@@ -20,6 +20,12 @@
 //! Entries are validated and stored in canonical form
 //! (`streamscope_client_templates::destination`). A list is not the platform's egress
 //! list and never widens it.
+//!
+//! Every list carries a **handle** (`[a-z0-9][a-z0-9-]*`): the name developers'
+//! network profiles and the client-access presets address it by. It is set
+//! once — the seed's key, the one a create gives, else a slug of the name —
+//! and never changes; it is unique over every row of the tenant, a hidden
+//! seeded list included.
 
 use std::collections::HashSet;
 
@@ -27,7 +33,8 @@ use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use streamscope_client_templates::destination::DestinationSet;
+use streamscope_client_templates::destination::{DestinationSet, INTERNET};
+use streamscope_client_templates::network_profile::{is_handle, slug, ProfileDocument};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -76,6 +83,8 @@ pub enum DestinationConsumer {
     Sandbox,
     /// The built-in Web tool.
     Web,
+    /// A network preset of a client-access profile, naming it by handle.
+    Preset,
 }
 
 /// One place a list is attached.
@@ -83,8 +92,10 @@ pub enum DestinationConsumer {
 pub struct DestinationListUse {
     pub consumer: DestinationConsumer,
     pub mode: DestinationMode,
-    /// The client-access profile attaching it (`sandbox` only).
+    /// The client-access profile attaching it (`sandbox`, `preset`).
     pub profile_id: Option<Uuid>,
+    /// The preset naming it (`preset` only).
+    pub preset: Option<String>,
 }
 
 /// A destination list.
@@ -93,6 +104,10 @@ pub struct DestinationList {
     pub id: Uuid,
     /// The seed's handle for a seeded list; `null` on a list an admin created.
     pub seed_key: Option<String>,
+    /// The name network profiles address the list by; never changes. `null`
+    /// only on a list written by an earlier release that admin-api has not
+    /// given one yet (it does at boot).
+    pub handle: Option<String>,
     pub name: String,
     pub description: String,
     /// Canonical entries: `<target>:<ports>`.
@@ -111,6 +126,7 @@ pub struct DestinationList {
 struct ListRow {
     id: Uuid,
     seed_key: Option<String>,
+    handle: Option<String>,
     name: String,
     description: String,
     entries: serde_json::Value,
@@ -125,6 +141,7 @@ impl ListRow {
         DestinationList {
             id: self.id,
             seed_key: self.seed_key,
+            handle: self.handle,
             name: self.name,
             description: self.description,
             entries: stored_entries(self.entries),
@@ -146,11 +163,16 @@ pub(crate) fn stored_entries(v: serde_json::Value) -> Vec<String> {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateDestinationListRequest {
     pub name: String,
+    /// The name network profiles address the list by: lowercase letters,
+    /// digits and `-`, at most 63. Absent: a slug of the name, or
+    /// `list-<id>` when that is empty or taken. It never changes.
+    #[serde(default)]
+    pub handle: Option<String>,
     #[serde(default)]
     pub description: String,
-    /// Entries, one destination each: a host name, `*.suffix`, an IP address
-    /// or a CIDR prefix, then optionally `:` and ports (`443,8000-8100`;
-    /// `443` when absent).
+    /// Entries, one destination each: a host name, `*.suffix`, an IP address,
+    /// a CIDR prefix or `@internet` (every public address), then optionally
+    /// `:` and ports (`443,8000-8100`; `443` when absent).
     pub entries: Vec<String>,
 }
 
@@ -163,6 +185,12 @@ pub struct UpdateDestinationListRequest {
     /// The full new entry set.
     #[serde(default)]
     pub entries: Option<Vec<String>>,
+    /// Accepted only as the stored one (a client echoing the list); any
+    /// other, `null` included, is refused: a handle never changes
+    /// (`destination_list_handle_invalid`).
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<String>)]
+    pub handle: Option<Option<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -188,7 +216,7 @@ pub async fn list(
     let (limit, offset) = page.resolve();
     let rows: Vec<ListRow> =
         sqlx::query_as(
-        "SELECT id, seed_key, name, description, entries, is_builtin, seeded, created_at, updated_at \
+        "SELECT id, seed_key, handle, name, description, entries, is_builtin, seeded, created_at, updated_at \
          FROM destination_lists WHERE NOT suppressed ORDER BY name, id LIMIT $1 OFFSET $2",
     )
             .bind(limit + 1)
@@ -234,8 +262,8 @@ pub async fn get_one(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<De
     request_body = CreateDestinationListRequest,
     responses(
         (status = 201, description = "Created", body = DestinationList),
-        (status = 400, description = "An entry or the name is invalid", body = ApiErrorResponse),
-        (status = 409, description = "Name taken", body = ApiErrorResponse),
+        (status = 400, description = "An entry, the name or the handle is invalid", body = ApiErrorResponse),
+        (status = 409, description = "Name or handle taken", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -247,16 +275,36 @@ pub async fn create(
     let name = valid_name(&req.name)?;
     let description = valid_description(&req.description)?;
     let entries = canonical_entries(&req.entries)?;
-    let row: ListRow = sqlx::query_as(
-        "INSERT INTO destination_lists (tenant_id, name, description, entries) VALUES ($1, $2, $3, $4) \
-         RETURNING id, seed_key, name, description, entries, is_builtin, seeded, created_at, updated_at",
-    )
-    .bind(db.tenant_uuid())
-    .bind(name)
-    .bind(description)
-    .bind(serde_json::json!(entries))
-    .fetch_one(db.conn())
-    .await
+    let id = Uuid::new_v4();
+    let handle = match req.handle.as_deref() {
+        Some(h) if shipped_seed_keys().iter().any(|k| k == h) => {
+            return Err(ApiError::conflict(format!("the handle '{h}' is a seeded list's"), ApiErrorCode::DestinationListHandleTaken));
+        }
+        Some(h) if is_handle(h) => h.to_string(),
+        Some(_) => return Err(bad_handle()),
+        None => free_handle(db.conn(), name, id).await?,
+    };
+    let tenant_id = db.tenant_uuid();
+    let insert = |handle: String| {
+        sqlx::query_as::<_, ListRow>(
+            "INSERT INTO destination_lists (tenant_id, id, handle, name, description, entries) VALUES ($1, $2, $3, $4, $5, $6) \
+             RETURNING id, seed_key, handle, name, description, entries, is_builtin, seeded, created_at, updated_at",
+        )
+        .bind(tenant_id)
+        .bind(id)
+        .bind(handle)
+        .bind(name)
+        .bind(description)
+        .bind(serde_json::json!(entries))
+    };
+    let row = match insert(handle).fetch_one(db.conn()).await {
+        // The slug was free when checked and taken since: the list's own
+        // fallback, never a conflict on a handle the caller did not send.
+        Err(e) if req.handle.is_none() && is_handle_conflict(&e) => {
+            insert(fallback_handle(id)).fetch_one(db.conn()).await
+        }
+        other => other,
+    }
     .map_err(name_conflict("create destination list"))?;
     Ok((StatusCode::CREATED, Json(row.into_list(Vec::new()))))
 }
@@ -269,7 +317,7 @@ pub async fn create(
     request_body = UpdateDestinationListRequest,
     responses(
         (status = 200, description = "Updated", body = DestinationList),
-        (status = 400, description = "An entry or the name is invalid", body = ApiErrorResponse),
+        (status = 400, description = "An entry or the name is invalid, a handle sent, or `@internet` added to a list the Web tool attaches", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 409, description = "Name taken", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -281,9 +329,16 @@ pub async fn update(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateDestinationListRequest>,
 ) -> Result<Json<DestinationList>, ApiError> {
+    // A handle sent back unchanged is accepted (a client echoing the list);
+    // any other, `null` included, is refused after the row is read below.
+    let sent_handle = req.handle.clone();
     let name = req.name.as_deref().map(valid_name).transpose()?;
     let description = req.description.as_deref().map(valid_description).transpose()?;
     let entries = req.entries.as_deref().map(canonical_entries).transpose()?;
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("update destination list (begin): {e}");
+        ApiError::internal("failed to update destination list")
+    })?;
     // A field written with a different value makes the list the admin's own:
     // seed sync stops rewriting it. A save that changes nothing keeps it the
     // seed's (`is_builtin` is read before the SET, on the old row).
@@ -300,14 +355,32 @@ pub async fn update(
     .bind(id)
     .bind(name)
     .bind(description)
-    .bind(entries.map(|e| serde_json::json!(e)))
-    .fetch_optional(db.conn())
+    .bind(entries.as_ref().map(|e| serde_json::json!(e)))
+    .fetch_optional(&mut *tx)
     .await
     .map_err(name_conflict("update destination list"))?;
     if updated.is_none() {
         return Err(not_found());
     }
-    Ok(Json(load_one(db.conn(), id).await?))
+    // Checked after the row is locked by the update: an attach to the Web
+    // tool in flight (which share-locks the list) has committed, and its row
+    // is seen here.
+    if entries.as_deref().is_some_and(holds_internet) {
+        refuse_internet_on_web(&mut tx, id).await?;
+    }
+    let list = load_one(&mut tx, id).await?;
+    if let Some(sent) = &sent_handle
+        && sent.as_deref() != list.handle.as_deref()
+    {
+        // The transaction is dropped unpersisted: nothing is written.
+        return Err(ApiError::bad_request("a destination list's handle never changes")
+            .code(ApiErrorCode::DestinationListHandleInvalid));
+    }
+    tx.commit().await.map_err(|e| {
+        tracing::error!("update destination list (commit): {e}");
+        ApiError::internal("failed to update destination list")
+    })?;
+    Ok(Json(list))
 }
 
 #[utoipa::path(
@@ -334,14 +407,15 @@ pub async fn delete(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Act
     // first, against an attach in flight (`validate_attachments` share-locks
     // it), then the Web tool's attachments, so two deletes cannot each see the
     // other's list still attached.
-    sqlx::query("SELECT 1 FROM destination_lists WHERE id = $1 FOR UPDATE")
+    let handle: Option<String> = sqlx::query_scalar("SELECT handle FROM destination_lists WHERE id = $1 FOR UPDATE")
         .bind(id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| {
             tracing::error!("delete destination list (lock): {e}");
             ApiError::internal("failed to delete destination list")
-        })?;
+        })?
+        .flatten();
     sqlx::query("SELECT 1 FROM web_destination_lists FOR UPDATE")
         .execute(&mut *tx)
         .await
@@ -379,6 +453,9 @@ pub async fn delete(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Act
             ApiError::internal("failed to delete destination list")
         })?.rows_affected();
     }
+    if let Some(handle) = &handle {
+        detached += remove_from_presets(&mut tx, handle).await?;
+    }
     let acted: i64 = sqlx::query_scalar(
         "WITH hidden AS ( \
            UPDATE destination_lists SET suppressed = true, updated_at = now() \
@@ -414,8 +491,9 @@ pub async fn delete(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Act
     params(("id" = Uuid, Path, description = "Destination list id")),
     responses(
         (status = 200, description = "Restored from the seed", body = DestinationList),
+        (status = 400, description = "The seed holds `@internet` and the Web tool attaches the list", body = ApiErrorResponse),
         (status = 404, description = "Not found, or not a seeded list the seed still ships", body = ApiErrorResponse),
-        (status = 409, description = "Another list holds the seed's name", body = ApiErrorResponse),
+        (status = 409, description = "Another list holds the seed's name or handle", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -435,8 +513,17 @@ pub async fn reset(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Dest
         .and_then(|k| SeedLoader::new().load_destination_lists().into_iter().find(|s| s.key == k))
         .ok_or_else(not_found)?;
     let tenant_id = db.tenant_uuid();
-    restore_seed(db.conn(), tenant_id, &seed).await?;
-    Ok(Json(load_one(db.conn(), id).await?))
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("reset destination list (begin): {e}");
+        ApiError::internal("failed to reset destination list")
+    })?;
+    restore_seed(&mut tx, tenant_id, &seed).await?;
+    let list = load_one(&mut tx, id).await?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("reset destination list (commit): {e}");
+        ApiError::internal("failed to reset destination list")
+    })?;
+    Ok(Json(list))
 }
 
 #[utoipa::path(
@@ -445,7 +532,8 @@ pub async fn reset(mut db: TenantConn, Path(id): Path<Uuid>) -> Result<Json<Dest
     tag = "Destination Lists",
     responses(
         (status = 200, description = "Every seeded list restored", body = ActionResponse),
-        (status = 409, description = "Another list holds a seed's name", body = ApiErrorResponse),
+        (status = 400, description = "A seed holds `@internet` and the Web tool attaches its list", body = ApiErrorResponse),
+        (status = 409, description = "Another list holds a seed's name or handle", body = ApiErrorResponse),
         (status = 500, description = "No seeded lists on disk", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -474,8 +562,49 @@ pub async fn reset_all(mut db: TenantConn) -> Result<Json<ActionResponse>, ApiEr
         tracing::error!("destination lists reset (count): {e}");
         ApiError::internal("failed to reset destination lists")
     })?;
+    // A seed whose name or handle a list of the admin's holds is skipped and
+    // named, as the boot sync skips it: restoring it would be a 409 and fail
+    // every other seed's restore with it.
+    let mut skipped = Vec::new();
+    let mut web_refused = Vec::new();
     for seed in &seeds {
-        restore_seed(&mut tx, tenant_id, seed).await?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM destination_lists \
+             WHERE (name = $1 OR handle = $2) AND seed_key IS DISTINCT FROM $2)",
+        )
+        .bind(&seed.name)
+        .bind(&seed.key)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!("destination lists reset (taken): {e}");
+            ApiError::internal("failed to reset destination lists")
+        })?;
+        if taken {
+            skipped.push(seed.name.as_str());
+            continue;
+        }
+        // Under a savepoint: a seed holding `@internet` on a list the Web tool
+        // attaches is refused after its write, and is rolled back and named
+        // alone rather than failing every other seed's restore.
+        let mut sp = tx.begin().await.map_err(|e| {
+            tracing::error!("destination lists reset (savepoint): {e}");
+            ApiError::internal("failed to reset destination lists")
+        })?;
+        match restore_seed(&mut sp, tenant_id, seed).await {
+            Ok(()) => sp.commit().await.map_err(|e| {
+                tracing::error!("destination lists reset (release): {e}");
+                ApiError::internal("failed to reset destination lists")
+            })?,
+            Err(e) if e.code == ApiErrorCode::DestinationInternetNotForWeb => {
+                sp.rollback().await.map_err(|e| {
+                    tracing::error!("destination lists reset (rollback): {e}");
+                    ApiError::internal("failed to reset destination lists")
+                })?;
+                web_refused.push(seed.name.as_str());
+            }
+            Err(e) => return Err(e),
+        }
     }
     let preserved: i64 = sqlx::query_scalar("SELECT count(*) FROM destination_lists WHERE seed_key IS NULL")
         .fetch_one(&mut *tx)
@@ -488,8 +617,18 @@ pub async fn reset_all(mut db: TenantConn) -> Result<Json<ActionResponse>, ApiEr
         tracing::error!("destination lists reset (commit): {e}");
         ApiError::internal("failed to reset destination lists")
     })?;
-    Ok(Json(ActionResponse::ok().with_message("Seeded destination lists restored.").with_impact(ActionImpact {
-        builtins_restored: Some(seeds.len()),
+    let mut message = "Seeded destination lists restored.".to_string();
+    if !skipped.is_empty() {
+        message.push_str(&format!(" Not {}: a list of yours holds its name or handle.", skipped.join(", ")));
+    }
+    if !web_refused.is_empty() {
+        message.push_str(&format!(
+            " Not {}: the Web tool attaches it, and the seed holds @internet — detach it there first.",
+            web_refused.join(", ")
+        ));
+    }
+    Ok(Json(ActionResponse::ok().with_message(message).with_impact(ActionImpact {
+        builtins_restored: Some(seeds.len() - skipped.len() - web_refused.len()),
         custom_preserved: Some(preserved as usize),
         deleted_builtins_cleared: Some(cleared as usize),
         ..Default::default()
@@ -533,11 +672,27 @@ pub(crate) async fn set_web_attachments(
     attachments: &[super::client_access_profiles::DestinationAttachment],
 ) -> Result<(), ApiError> {
     validate_attachments(conn, attachments).await?;
+    let ids: Vec<Uuid> = attachments.iter().map(|a| a.list_id).collect();
+    let classed: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM destination_lists \
+         WHERE id = ANY($1) AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(entries) e WHERE e LIKE $2) \
+         ORDER BY name LIMIT 1",
+    )
+    .bind(&ids)
+    .bind(format!("{INTERNET}%"))
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("validate web destination lists: {e}");
+        ApiError::internal("failed to update web destination lists")
+    })?;
+    if let Some(name) = classed {
+        return Err(internet_not_for_web(&name));
+    }
     let fail = |e: sqlx::Error| {
         tracing::error!("write web destination lists: {e}");
         ApiError::internal("failed to update web destination lists")
     };
-    let ids: Vec<Uuid> = attachments.iter().map(|a| a.list_id).collect();
     sqlx::query("DELETE FROM web_destination_lists WHERE tenant_id = $1")
         .bind(tenant_id)
         .execute(&mut *conn)
@@ -587,10 +742,6 @@ pub(crate) async fn validate_attachments(
     }
     Ok(())
 }
-
-/// The seeded list of internal address ranges, blocked by default for the
-/// sandbox of a profile created from the seed.
-pub(crate) const INTERNAL_NETWORKS_SEED: &str = "internal-networks";
 
 /// The Web tool's attached lists as the config body carries them: every
 /// attached list's canonical entries, flattened by mode.
@@ -653,9 +804,19 @@ fn not_found() -> ApiError {
     ApiError::not_found("destination list not found", ApiErrorCode::DestinationListNotFound)
 }
 
+/// The unique index on a list's handle.
+const HANDLE_INDEX: &str = "destination_lists_handle";
+
+/// A unique violation on a list's handle.
+fn is_handle_conflict(e: &sqlx::Error) -> bool {
+    super::is_unique_violation(e) && e.as_database_error().and_then(|d| d.constraint()) == Some(HANDLE_INDEX)
+}
+
 fn name_conflict(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
     move |e| {
-        if super::is_unique_violation(&e) {
+        if is_handle_conflict(&e) {
+            ApiError::conflict("a destination list with this handle already exists", ApiErrorCode::DestinationListHandleTaken)
+        } else if super::is_unique_violation(&e) {
             ApiError::conflict("a destination list with this name already exists", ApiErrorCode::DestinationListNameTaken)
         } else {
             tracing::error!("{what}: {e}");
@@ -691,7 +852,7 @@ pub(crate) fn canonical_entries(entries: &[String]) -> Result<Vec<String>, ApiEr
 
 async fn load_one(conn: &mut Scoped, id: Uuid) -> Result<DestinationList, ApiError> {
     let row: ListRow = sqlx::query_as(
-        "SELECT id, seed_key, name, description, entries, is_builtin, seeded, created_at, updated_at \
+        "SELECT id, seed_key, handle, name, description, entries, is_builtin, seeded, created_at, updated_at \
          FROM destination_lists WHERE id = $1 AND NOT suppressed",
     )
         .bind(id)
@@ -711,11 +872,20 @@ async fn load_uses(
     conn: &mut Scoped,
     ids: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, Vec<DestinationListUse>>, ApiError> {
-    let rows: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT list_id, 'sandbox', mode, profile_id FROM client_access_destinations WHERE list_id = ANY($1) \
+    // (list, consumer, mode, profile, preset)
+    type UseRow = (Uuid, String, String, Option<Uuid>, Option<String>);
+    let rows: Vec<UseRow> = sqlx::query_as(
+        "SELECT list_id, 'sandbox', mode, profile_id, NULL FROM client_access_destinations WHERE list_id = ANY($1) \
          UNION ALL \
-         SELECT list_id, 'web', mode, NULL FROM web_destination_lists WHERE list_id = ANY($1) \
-         ORDER BY 1, 2, 4",
+         SELECT list_id, 'web', mode, NULL, NULL FROM web_destination_lists WHERE list_id = ANY($1) \
+         UNION ALL \
+         SELECT l.id, 'preset', n.mode, p.profile_id, p.name FROM client_access_presets p \
+         CROSS JOIN LATERAL ( \
+           SELECT 'allow' AS mode, h FROM jsonb_array_elements_text(p.document->'allow_lists') AS h \
+           UNION ALL \
+           SELECT 'block', h FROM jsonb_array_elements_text(p.document->'block_lists') AS h) n \
+         JOIN destination_lists l ON l.tenant_id = p.tenant_id AND l.handle = n.h AND l.id = ANY($1) \
+         ORDER BY 1, 2, 4, 5",
     )
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -725,10 +895,14 @@ async fn load_uses(
         ApiError::internal("failed to load destination lists")
     })?;
     let mut out: std::collections::HashMap<Uuid, Vec<DestinationListUse>> = std::collections::HashMap::new();
-    for (list_id, consumer, mode, profile_id) in rows {
+    for (list_id, consumer, mode, profile_id, preset) in rows {
         let Some(mode) = DestinationMode::parse(&mode) else { continue };
-        let consumer = if consumer == "web" { DestinationConsumer::Web } else { DestinationConsumer::Sandbox };
-        out.entry(list_id).or_default().push(DestinationListUse { consumer, mode, profile_id });
+        let consumer = match consumer.as_str() {
+            "web" => DestinationConsumer::Web,
+            "preset" => DestinationConsumer::Preset,
+            _ => DestinationConsumer::Sandbox,
+        };
+        out.entry(list_id).or_default().push(DestinationListUse { consumer, mode, profile_id, preset });
     }
     Ok(out)
 }
@@ -737,22 +911,194 @@ async fn load_uses(
 /// over an admin's edit. A list an admin created under the seed's name is a
 /// 409: the seed is not written over it.
 async fn restore_seed(conn: &mut Scoped, tenant_id: Uuid, seed: &DestinationListSeed) -> Result<(), ApiError> {
-    sqlx::query(
-        "INSERT INTO destination_lists (tenant_id, seed_key, name, description, entries, is_builtin, suppressed) \
-         VALUES ($1, $2, $3, $4, $5, true, false) \
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO destination_lists (tenant_id, seed_key, handle, name, description, entries, is_builtin, suppressed) \
+         VALUES ($1, $2, $2, $3, $4, $5, true, false) \
          ON CONFLICT (tenant_id, seed_key) DO UPDATE SET \
            name = EXCLUDED.name, description = EXCLUDED.description, entries = EXCLUDED.entries, \
-           is_builtin = true, suppressed = false, updated_at = now()",
+           is_builtin = true, suppressed = false, updated_at = now() \
+         RETURNING id",
     )
     .bind(tenant_id)
     .bind(&seed.key)
     .bind(&seed.name)
     .bind(&seed.description)
     .bind(serde_json::json!(seed.entries))
-    .execute(&mut *conn)
+    .fetch_one(&mut *conn)
     .await
     .map_err(name_conflict("restore destination list"))?;
+    if holds_internet(&seed.entries) {
+        refuse_internet_on_web(conn, id).await?;
+    }
     Ok(())
+}
+
+/// True when `entries` (canonical) hold the `@internet` class.
+pub(crate) fn holds_internet(entries: &[String]) -> bool {
+    entries.iter().any(|e| e.starts_with(INTERNET))
+}
+
+/// The Web tool never attaches a list holding `@internet`: its filter reads
+/// names, never addresses, so the class would refuse every URL there — and
+/// with no allowed list the Web tool already reaches every public site.
+fn internet_not_for_web(name: &str) -> ApiError {
+    ApiError::bad_request(format!(
+        "'{name}' holds `@internet`, which the Web tool does not take: with no allowed list it already reaches every public site"
+    ))
+    .code(ApiErrorCode::DestinationInternetNotForWeb)
+}
+
+/// Refuse when the Web tool attaches the list `id`, in the caller's
+/// transaction, after the list's row is written (and so locked).
+async fn refuse_internet_on_web(conn: &mut Scoped, id: Uuid) -> Result<(), ApiError> {
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT l.name FROM destination_lists l JOIN web_destination_lists w ON w.list_id = l.id WHERE l.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("check web attachment: {e}");
+        ApiError::internal("failed to write destination list")
+    })?;
+    match name {
+        Some(name) => Err(internet_not_for_web(&name)),
+        None => Ok(()),
+    }
+}
+
+fn bad_handle() -> ApiError {
+    ApiError::bad_request("a handle is lowercase letters, digits and '-', starting with a letter or a digit, at most 63")
+        .code(ApiErrorCode::DestinationListHandleInvalid)
+}
+
+/// The handle a list created without one gets: a slug of its name, or
+/// `list-<first 8 of its id>` when the slug is empty or taken by any row
+/// (a hidden one included).
+async fn free_handle(conn: &mut Scoped, name: &str, id: Uuid) -> Result<String, ApiError> {
+    let wanted = slug(name);
+    if !wanted.is_empty() && !shipped_seed_keys().contains(&wanted) {
+        let taken: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM destination_lists WHERE handle = $1)")
+            .bind(&wanted)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| {
+                tracing::error!("check destination list handle: {e}");
+                ApiError::internal("failed to write destination list")
+            })?;
+        if !taken {
+            return Ok(wanted);
+        }
+    }
+    Ok(fallback_handle(id))
+}
+
+/// The shipped destination-list seeds' keys, read once per process: a list
+/// an admin creates never takes one as its handle, or that seed would be
+/// skipped as taken on every boot.
+pub(crate) fn shipped_seed_keys() -> &'static [String] {
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| SeedLoader::new().destination_list_keys())
+}
+
+fn fallback_handle(id: Uuid) -> String {
+    format!("list-{}", &id.simple().to_string()[..8])
+}
+
+/// Give every list of the tenant without a handle one: a seeded list its seed
+/// key, any other a slug of its name (or `list-<id>` when that is empty, a
+/// key of `seed_keys` or taken), never one another row holds. Run at every boot, in a transaction (its row locks keep two
+/// replicas from handing two rows one handle), and after the seeded lists
+/// are written; a list written by an earlier release has none.
+pub(crate) async fn assign_handles(conn: &mut Scoped, tenant_id: Uuid, seed_keys: &[String]) -> Result<u64, sqlx::Error> {
+    let rows: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, seed_key, name FROM destination_lists WHERE tenant_id = $1 AND handle IS NULL \
+         ORDER BY seed_key IS NULL, created_at, id FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut taken: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT handle FROM destination_lists WHERE tenant_id = $1 AND handle IS NOT NULL",
+    )
+    .bind(tenant_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let mut assigned = 0;
+    for (id, seed_key, name) in rows {
+        // A list an admin created never takes a shipped seed's key: the seed
+        // would then be skipped as taken (a seed's row may be written later
+        // in the same boot).
+        let wanted = match seed_key.filter(|k| is_handle(k)) {
+            Some(key) => key,
+            None => Some(slug(&name)).filter(|s| !seed_keys.contains(s)).unwrap_or_default(),
+        };
+        let mut handle = if !wanted.is_empty() && !taken.contains(&wanted) { wanted } else { fallback_handle(id) };
+        // Under a savepoint: a list created through the API meanwhile may
+        // have taken the slug, and then this one takes `list-<id>` rather
+        // than failing the whole pass.
+        let set = |handle: String| {
+            sqlx::query("UPDATE destination_lists SET handle = $3 WHERE tenant_id = $1 AND id = $2 AND handle IS NULL")
+                .bind(tenant_id)
+                .bind(id)
+                .bind(handle)
+        };
+        let mut sp = conn.begin().await?;
+        match set(handle.clone()).execute(&mut *sp).await {
+            Ok(_) => sp.commit().await?,
+            Err(e) if is_handle_conflict(&e) => {
+                sp.rollback().await?;
+                handle = fallback_handle(id);
+                set(handle.clone()).execute(&mut *conn).await?;
+            }
+            Err(e) => return Err(e),
+        }
+        taken.insert(handle);
+        assigned += 1;
+    }
+    Ok(assigned)
+}
+
+/// Remove `handle` from every preset naming it, as the list it names is
+/// deleted, in the caller's transaction. Returns the number of presets
+/// changed.
+async fn remove_from_presets(conn: &mut Scoped, handle: &str) -> Result<u64, ApiError> {
+    let fail = |e: sqlx::Error| {
+        tracing::error!("delete destination list (presets): {e}");
+        ApiError::internal("failed to delete destination list")
+    };
+    let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT profile_id, name, document FROM client_access_presets \
+         WHERE document->'allow_lists' ? $1 OR document->'block_lists' ? $1 FOR UPDATE",
+    )
+    .bind(handle)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(fail)?;
+    let mut changed = 0;
+    for (profile_id, name, document) in rows {
+        let mut doc: ProfileDocument = serde_json::from_value(document).map_err(|e| {
+            tracing::error!(%profile_id, preset = %name, "a stored preset does not read: {e}");
+            ApiError::internal("failed to delete destination list")
+        })?;
+        doc.allow_lists.retain(|h| h != handle);
+        doc.block_lists.retain(|h| h != handle);
+        let document = serde_json::to_value(&doc).map_err(|e| {
+            tracing::error!("encode preset: {e}");
+            ApiError::internal("failed to delete destination list")
+        })?;
+        sqlx::query("UPDATE client_access_presets SET document = $3, updated_at = now() WHERE profile_id = $1 AND name = $2")
+            .bind(profile_id)
+            .bind(&name)
+            .bind(document)
+            .execute(&mut *conn)
+            .await
+            .map_err(fail)?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]

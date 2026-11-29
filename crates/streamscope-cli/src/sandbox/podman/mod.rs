@@ -41,7 +41,7 @@ const COMPOSE_OVERLAY: &str = "compose-overlay.json";
 const HOST_CA_FILE: &str = "host-ca.pem";
 
 /// Launch `spec` in a container; the client's exit code.
-pub async fn launch(mut spec: LaunchSpec, verbose: bool) -> Result<i32> {
+pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
     let root = spec.project_root.clone();
     let config = read_config(&root, spec.default_image.as_ref())?;
     for note in &config.notes {
@@ -68,18 +68,13 @@ pub async fn launch(mut spec: LaunchSpec, verbose: bool) -> Result<i32> {
         let npm = super::profiles::agent_for(&spec.command).and_then(|a| a.npm_package);
         tokio::task::spawn_blocking(move || prepare::prepare(&root, &config, &command, npm, false)).await??
     };
-    // `network: gateway` in sandbox.json narrows the run, unless `--network` said otherwise.
-    if spec.network.or(config.network) == Some(super::NetworkChoice::Gateway) {
-        spec.destinations.posture =
-            spec.destinations.posture.narrower(streamscope_client_templates::destination::Posture::Gateway);
-    }
     eprintln!(
         "ssai: sandbox=docker — rootless podman {}, image {}, the project at {}, egress only to {}{}",
         facts.version,
         config.source_name(),
         workspace(&config, &root),
         spec.proxy_origins.join(", "),
-        super::destinations_note(&spec.destinations),
+        super::destinations_note(&spec),
     );
 
     let container_root = prepared.container_root;
@@ -110,34 +105,39 @@ pub async fn launch(mut spec: LaunchSpec, verbose: bool) -> Result<i32> {
     result
 }
 
-/// The project's `sandbox.json`; without one, the workspace's default image
-/// (`default_image`), said; without either, refused naming the file.
+/// The project's `sandbox.json`; without one — or with one naming no image
+/// (only a network profile) — the workspace's default image (`default_image`),
+/// said; without either, refused naming the file.
 fn read_config(
     root: &Path,
     default_image: Option<&streamscope_client_templates::sandbox_image::DefaultImage>,
 ) -> Result<config::DockerConfig> {
     let file = root.join(config::SANDBOX_FILE);
-    let text = match std::fs::read_to_string(&file) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && default_image.is_some() => {
-            let default = default_image.context("checked above")?;
-            let mut config = config::from_profile_default(default)?;
-            config.notes.push(format!(
-                "no {} here — the image is your organisation's default for this workspace, {}",
-                config::SANDBOX_FILE,
-                default.image
-            ));
-            return Ok(config);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+    let resolved = match std::fs::read_to_string(&file) {
+        Ok(text) => config::resolve(root, &text, &|p| read_in_project(root, p))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    if let Some(config) = resolved {
+        return Ok(config);
+    }
+    let present = file.exists();
+    let Some(default) = default_image else {
+        bail!(
             "--sandbox docker needs {} naming the image, or a default image your administrator sets on the workspace — e.g. {} or {}",
             file.display(),
             config::example(r#"{"image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04"}"#),
             config::example(r#"{"devcontainer": ".devcontainer/devcontainer.json"}"#)
-        ),
-        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+        );
     };
-    config::resolve(root, &text, &|p| read_in_project(root, p))
+    let mut config = config::from_profile_default(default)?;
+    config.notes.push(format!(
+        "{} {} — the image is your organisation's default for this workspace, {}",
+        if present { "no image in" } else { "no" },
+        if present { config::SANDBOX_FILE.to_string() } else { format!("{} here", config::SANDBOX_FILE) },
+        default.image
+    ));
+    Ok(config)
 }
 
 /// `names` added to every proxy exemption the run's environment holds:
@@ -694,13 +694,8 @@ async fn run_container(
     let status = super::wait_client(&mut cmd, &mut signals).await.context("run podman")?;
     signals.restore_defaults();
 
-    let refused = guard.refused();
-    if !refused.is_empty() {
-        eprintln!(
-            "ssai: the sandbox refused egress to {} — ask your administrator to add what the project \
-             needs to an allowed destination list",
-            refused.join(", ")
-        );
+    if let Some(line) = super::refused_note(spec, &guard.refused()) {
+        eprintln!("{line}");
     }
     let written = read_exit(&exit_file);
     // Podman killed by a signal `n` reads as 128 + n, as the agent's would.
@@ -1169,7 +1164,8 @@ mod tests {
             cwd: PathBuf::from("/p"),
             proxy_origins: vec![],
             destinations: Default::default(),
-            network: None,
+            network_label: String::new(),
+            local_profile: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -1200,6 +1196,15 @@ mod tests {
         // A default the rules refuse is refused here too.
         let bad = DefaultImage { image: "dir:/etc".into(), ..default.clone() };
         assert!(read_config(&root, Some(&bad)).is_err());
+        // A file naming only a network profile names no image: the default
+        // applies, said, and the file's network is still read.
+        std::fs::write(root.join(config::SANDBOX_FILE), config::example(r#"{"network": "corp-dev"}"#)).unwrap();
+        let c = read_config(&root, Some(&default)).unwrap();
+        assert_eq!(c.source, config::ImageSource::Image("ghcr.io/team/dev:1".into()));
+        assert!(c.notes.iter().any(|n| n.contains("no image in")), "{:?}", c.notes);
+        assert_eq!(config::network_of(&root).unwrap().as_deref(), Some("corp-dev"));
+        let err = read_config(&root, None).unwrap_err();
+        assert!(format!("{err:#}").contains("sandbox.json naming the image"), "without a default it is refused: {err:#}");
         // The project's own file wins whole.
         std::fs::write(root.join(config::SANDBOX_FILE), config::example(r#"{"image": "ubuntu:24.04"}"#)).unwrap();
         let c = read_config(&root, Some(&default)).unwrap();

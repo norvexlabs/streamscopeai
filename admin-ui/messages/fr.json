@@ -1170,6 +1170,8 @@
   "badge_help_web_substitution_mixed_pending": "Le modèle a appelé des outils web et des outils du client dans le même tour ; les résultats web ont été gardés pour la requête suivante.",
   "badge_help_web_substitution_mixed_pending_spliced": "Des résultats web gardés d'une requête précédente ont été intégrés à la conversation de celle-ci.",
   "badge_help_web_substitution_mixed_pending_splice_failed": "Des résultats web gardés d'une requête précédente n'ont pas pu être intégrés à celle-ci et ont été abandonnés.",
+  "badge_help_web_replay_folded": "Des résultats web renvoyés par le client n'ont pas pu être rétablis comme l'appel exécuté par la passerelle ; ils ont été transmis comme texte signalé.",
+  "badge_help_web_substitution_withheld": "Le modèle a appelé un outil web à côté d'un outil du client ; l'appel web a été retenu sans être exécuté, et le modèle le redemande une fois les résultats reçus.",
   "badge_help_web_substitution_forward_failed": "Une requête de suite de la boucle de recherche web n'a pas atteint le fournisseur.",
   "badge_help_web_substitution_serialize_failed": "La passerelle n'a pas pu construire une requête de suite de la boucle de recherche web.",
   "badge_help_web_substitution_non_streaming": "La requête n'était pas en flux, et la substitution web ne s'applique qu'aux requêtes en flux : l'appel de recherche web du modèle a atteint le client inchangé, sans filtrage.",

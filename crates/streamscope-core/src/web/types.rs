@@ -203,8 +203,13 @@ impl FetchResult {
     /// invariant (and same exhaustive-destructuring guard) as
     /// [`SearchResult::classifiable`]: the page body is not the only
     /// attacker-controlled string the model reads — the response `content_type`
-    /// header is free-form prose the origin server chooses, and the final URL and
-    /// every redirect hop are picked by the attacker's own `Location` headers.
+    /// header is free-form prose the origin server chooses, the final URL and
+    /// every redirect hop are picked by the attacker's own `Location` headers,
+    /// and every metadata field is the page's own text.
+    ///
+    /// **The short fields come FIRST, the body last**: the scan reads a
+    /// bounded head of this text, so on a page longer than that window a
+    /// field placed after the body would reach the model unscanned.
     pub fn classifiable(&self) -> String {
         let FetchResult {
             url,
@@ -219,10 +224,45 @@ impl FetchResult {
             total_length: _,   // gateway-computed
             next_start_index: _, // gateway-computed
             notice: _,         // gateway-written
+            title,
+            description,
+            site_name,
+            language,
+            published_at,
+            extraction_notice: _, // gateway-written
         } = self;
-        let mut parts = vec![extracted_text.clone(), url.clone(), final_url.clone(), content_type.clone()];
+        let mut parts = vec![url.clone(), final_url.clone(), content_type.clone()];
         parts.extend(redirect_chain.iter().cloned());
+        parts.extend([title, description, site_name, language, published_at].into_iter().flatten().cloned());
+        parts.push(extracted_text.clone());
         parts.join("\n")
+    }
+
+    /// What the model reads: a short header (the page's title, its final
+    /// URL, date and language, the gateway's notes), a blank line, then the
+    /// page's text — never a JSON string, which would turn every newline of
+    /// the markdown into `\n`. Every field here is in [`Self::classifiable`]
+    /// or gateway-written; the title is escaped as the page's text is and the
+    /// URL encoded as a link target is, so neither forms markdown (a
+    /// `![x](…)` title would be an image a rendering client requests). A text
+    /// body (plain text, markdown, JSON) is the site's own and passed as
+    /// served — markdown it holds is its markdown.
+    pub fn model_text(&self) -> String {
+        use super::extract::markdown::{encode_destination, escape_field};
+        let mut head = Vec::new();
+        if let Some(t) = &self.title {
+            head.push(format!("Title: {}", escape_field(t)));
+        }
+        head.push(format!("URL: {}", encode_destination(&self.final_url)));
+        if let Some(d) = &self.published_at {
+            head.push(format!("Published: {d}"));
+        }
+        if let Some(l) = &self.language {
+            head.push(format!("Language: {l}"));
+        }
+        head.extend(self.extraction_notice.iter().cloned());
+        head.extend(self.notice.iter().cloned());
+        format!("{}\n\n{}", head.join("\n"), self.extracted_text)
     }
 }
 
@@ -384,9 +424,9 @@ impl FetchResult {
     }
 }
 
-/// Fetch result. The extracted text is what the model sees in the MCP
-/// content block; the raw bytes flow into `audit_media_blobs` for audit
-/// reproducibility.
+/// Fetch result. The model reads it as [`FetchResult::model_text`] (a
+/// header, then `extracted_text`); a visible-mode client is shown the
+/// structure itself; the `web_audit` row keeps it as `response_summary`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct FetchResult {
     pub url: String,
@@ -394,9 +434,9 @@ pub struct FetchResult {
     pub final_url: String,
     pub content_type: String,
     pub status: u16,
-    /// Markdown-ish extracted text (HTML tag-stripped + entity decode +
-    /// whitespace normalised), or a text body as it came: the slice of it
-    /// the request asked for ([`FetchResult::take_slice`]).
+    /// The page's main content as markdown (HTML), or a text body decoded
+    /// as it came: the slice of it the request asked for
+    /// ([`FetchResult::take_slice`]).
     pub extracted_text: String,
     /// Hop-by-hop redirect URLs the fetcher traversed (excluding the final
     /// URL). Empty when no redirects occurred.
@@ -419,6 +459,24 @@ pub struct FetchResult {
     /// left. Absent for a whole page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// The page's title (`og:title`, `<title>`, or its first heading). Page
+    /// metadata — attacker-chosen, scanned like the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_name: Option<String>,
+    /// The page's `<html lang>`, when it is a language tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// `YYYY-MM-DD`, when the page states a date that parses as one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    /// The gateway's note on the extraction (cut at the budget, built by
+    /// script in the browser). Gateway-written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_notice: Option<String>,
 }
 
 /// Typed errors surfaced from any layer of the websearch pipeline. A model is
@@ -468,6 +526,50 @@ pub enum WebError {
     /// response-phase tool-call rule blocked: never run.
     #[error("blocked by policy: {0}")]
     PolicyBlocked(String),
+    /// The page answered with a type the gateway does not read. `class`
+    /// names the kind of file (the model is told only that);
+    /// `content_type` is the header as sent, for the audit row.
+    #[error("content type `{content_type}` is not read ({class})")]
+    UnsupportedContentType { class: &'static str, content_type: String },
+    /// A bot-protection service answered in place of the page — a
+    /// challenge for a browser, or a refusal — whatever the status (AWS WAF
+    /// challenges with a 202). The page is not delivered.
+    #[error("bot protection ({}) answered in place of the page (HTTP {status})", .by.name())]
+    BotChallenge { status: u16, by: BotWall },
+}
+
+/// A bot-protection service, named by the header it marks its own answers
+/// with — any value: a challenge and a refusal are both not the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotWall {
+    /// `cf-mitigated` (Cloudflare challenge pages).
+    Cloudflare,
+    /// `x-vercel-mitigated` (`challenge`, `deny`).
+    Vercel,
+    /// `x-amzn-waf-action` (`challenge` with a 202, `captcha` with a 405).
+    AwsWaf,
+}
+
+impl BotWall {
+    /// Each service's marker header.
+    pub const MARKERS: [(&'static str, BotWall); 3] =
+        [("cf-mitigated", Self::Cloudflare), ("x-vercel-mitigated", Self::Vercel), ("x-amzn-waf-action", Self::AwsWaf)];
+
+    /// The service whose marker an answer carries (the first marker among
+    /// its header names), if any.
+    pub fn of<'a>(header_names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        header_names.into_iter().find_map(|name| {
+            Self::MARKERS.iter().find(|(marker, _)| name.eq_ignore_ascii_case(marker)).map(|(_, wall)| *wall)
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "Cloudflare",
+            Self::Vercel => "Vercel",
+            Self::AwsWaf => "AWS WAF",
+        }
+    }
 }
 
 impl WebError {
@@ -493,6 +595,8 @@ impl WebError {
             Self::Internal(_) => "internal_error",
             Self::Cancelled => "cancelled",
             Self::PolicyBlocked(_) => "policy_blocked",
+            Self::UnsupportedContentType { .. } => "unsupported_content_type",
+            Self::BotChallenge { .. } => "bot_challenge",
         }
     }
 
@@ -508,19 +612,24 @@ impl WebError {
             (Self::InvalidArguments(_), _) => ModelErrorCode::InvalidToolInput,
             (Self::InvalidUrl(_) | Self::SchemeRefused(_), Fetch) => ModelErrorCode::InvalidToolInput,
             (Self::SsrfRefused(_) | Self::UrlFilterDenied { .. }, Fetch) => ModelErrorCode::UrlNotAllowed,
-            (Self::UpstreamError { .. } | Self::Transport(_), Fetch) => ModelErrorCode::UrlNotAccessible,
+            (Self::UpstreamError { .. } | Self::BotChallenge { .. } | Self::Transport(_), Fetch) => {
+                ModelErrorCode::UrlNotAccessible
+            }
             (Self::Oversized { .. }, Fetch) => ModelErrorCode::ContentTooLarge,
             (Self::RateLimited { .. }, _) => ModelErrorCode::TooManyRequests,
             (Self::PolicyBlocked(_), Fetch) => ModelErrorCode::UrlNotAllowed,
             (Self::PolicyBlocked(_), Search) => ModelErrorCode::InvalidToolInput,
+            (Self::UnsupportedContentType { .. }, Fetch) => ModelErrorCode::UnsupportedContentType,
             (
                 Self::InvalidUrl(_)
                 | Self::SchemeRefused(_)
                 | Self::SsrfRefused(_)
                 | Self::UrlFilterDenied { .. }
                 | Self::UpstreamError { .. }
+                | Self::BotChallenge { .. }
                 | Self::Transport(_)
-                | Self::Oversized { .. },
+                | Self::Oversized { .. }
+                | Self::UnsupportedContentType { .. },
                 Search,
             )
             | (
@@ -573,6 +682,16 @@ impl WebError {
                 optional(Search)
             ),
             (Self::PolicyBlocked(_), _) => self.to_string(),
+            (Self::UpstreamError { status: Some(status), .. }, Fetch) => format!(
+                "the site answered HTTP {status}, so there is no page to read at this address; try another source."
+            ),
+            (Self::BotChallenge { status, by }, Fetch) => format!(
+                "the site's bot protection ({}) answered HTTP {status} in place of the page: it lets browsers through, not automated fetches; try another source.",
+                by.name()
+            ),
+            (Self::UnsupportedContentType { class, .. }, Fetch) => format!(
+                "the address serves a file that is not read here (its kind: {class}); fetch an HTML or text page instead."
+            ),
             _ => match code {
                 ModelErrorCode::InvalidToolInput => {
                     "the URL is not an absolute http or https address; pass one such as https://example.com/page.".to_string()
@@ -585,6 +704,9 @@ impl WebError {
                 }
                 ModelErrorCode::ContentTooLarge => {
                     "the page is larger than the most that may be fetched from here, whatever the arguments; use another source.".to_string()
+                }
+                ModelErrorCode::UnsupportedContentType => {
+                    "the address serves a file type that is not read here; fetch an HTML or text page instead.".to_string()
                 }
                 ModelErrorCode::TooManyRequests => {
                     "too many web requests right now; wait a moment before trying again.".to_string()
@@ -616,6 +738,7 @@ pub enum ModelErrorCode {
     ContentTooLarge,
     TooManyRequests,
     Unavailable,
+    UnsupportedContentType,
 }
 
 impl ModelErrorCode {
@@ -627,6 +750,7 @@ impl ModelErrorCode {
             Self::ContentTooLarge => "content_too_large",
             Self::TooManyRequests => "too_many_requests",
             Self::Unavailable => "unavailable",
+            Self::UnsupportedContentType => "unsupported_content_type",
         }
     }
 }
@@ -700,6 +824,9 @@ mod tests {
             WebError::Cancelled,
             WebError::PolicyBlocked("no fetches of example.org".into()),
             WebError::InvalidArguments("missing field `url`".into()),
+            WebError::UnsupportedContentType { class: "pdf", content_type: "application/pdf; secret upstream body".into() },
+            WebError::UpstreamError { status: None, detail: "redirect limit (5) exceeded".into() },
+            WebError::BotChallenge { status: 202, by: BotWall::AwsWaf },
         ];
         for e in &all {
             for op in [Search, Fetch] {
@@ -734,6 +861,37 @@ mod tests {
         assert_eq!(all[14].category(), "invalid_arguments");
         assert_eq!(WebError::InvalidConfig("x".into()).category(), "config_invalid");
         assert_eq!(all[4].category(), "ssrf_refused");
+        // A page the site answers with an error status: the status, never its body.
+        assert_eq!(
+            all[7].model_text(Fetch, DeclaredArgs::ALL),
+            "url_not_accessible: the site answered HTTP 500, so there is no page to read at this address; try another source."
+        );
+        assert_eq!(code(&all[15], Fetch), UnsupportedContentType);
+        assert_eq!(code(&all[15], Search), Unavailable);
+        assert_eq!(all[15].category(), "unsupported_content_type");
+        assert!(all[15].model_text(Fetch, DeclaredArgs::ALL).contains("(its kind: pdf)"));
+        // No status: the generic words (positive control for the status arm).
+        assert!(all[16].model_text(Fetch, DeclaredArgs::ALL).starts_with("url_not_accessible: the page could not be reached"));
+        // A bot wall: named, with its status.
+        assert_eq!(code(&all[17], Fetch), UrlNotAccessible);
+        assert_eq!(code(&all[17], Search), Unavailable);
+        assert_eq!(all[17].category(), "bot_challenge");
+        assert_eq!(
+            all[17].model_text(Fetch, DeclaredArgs::ALL),
+            "url_not_accessible: the site's bot protection (AWS WAF) answered HTTP 202 in place of the page: it lets browsers through, not automated fetches; try another source."
+        );
+    }
+
+    /// Each service is read from its own marker, in any case, whatever its
+    /// value; an answer carrying none is no bot wall.
+    #[test]
+    fn a_bot_wall_is_named_by_its_marker_header() {
+        for (marker, wall) in BotWall::MARKERS {
+            assert_eq!(BotWall::of(["content-type", marker]), Some(wall), "{marker}");
+            assert_eq!(BotWall::of([marker.to_ascii_uppercase().as_str()]), Some(wall), "{marker}");
+        }
+        assert_eq!(BotWall::of(["server", "cf-ray", "x-vercel-id", "x-amzn-requestid"]), None);
+        assert_eq!(BotWall::of(std::iter::empty()), None);
     }
 
     /// The parser's detail reaches the model bounded: one quoting a 200 KB
@@ -834,6 +992,12 @@ mod tests {
             total_length: 0,
             next_start_index: None,
             notice: None,
+            title: None,
+            description: None,
+            site_name: None,
+            language: None,
+            published_at: None,
+            extraction_notice: None,
         }
     }
 
@@ -914,25 +1078,82 @@ mod tests {
     /// model that the page body alone does not cover.
     #[test]
     fn fetch_classifiable_covers_every_untrusted_field() {
-        let r = FetchResult {
+        let r = untrusted_page("PAYLOAD_BODY".into());
+        let c = r.classifiable();
+        for marker in [
+            "PAYLOAD_BODY",
+            "PAYLOAD_URL",
+            "PAYLOAD_FINAL",
+            "PAYLOAD_CTYPE",
+            "PAYLOAD_HOP",
+            "PAYLOAD_TITLE",
+            "PAYLOAD_DESCRIPTION",
+            "PAYLOAD_SITE",
+            "PAYLOAD_LANG",
+            "PAYLOAD_DATE",
+        ] {
+            assert!(c.contains(marker), "{marker} reaches the model unscanned:\n{c}");
+        }
+    }
+
+    fn untrusted_page(body: String) -> FetchResult {
+        FetchResult {
             url: "https://evil.example/PAYLOAD_URL".into(),
             final_url: "https://evil.example/PAYLOAD_FINAL".into(),
             content_type: "text/html; PAYLOAD_CTYPE".into(),
             status: 200,
-            extracted_text: "PAYLOAD_BODY".into(),
+            extracted_size: body.len(),
+            extracted_text: body,
             redirect_chain: vec!["https://evil.example/PAYLOAD_HOP".into()],
-            extracted_size: 12,
             raw_size: 34,
             start_index: 0,
             total_length: 12,
             next_start_index: None,
             notice: None,
-        };
-        let c = r.classifiable();
-        for marker in
-            ["PAYLOAD_BODY", "PAYLOAD_URL", "PAYLOAD_FINAL", "PAYLOAD_CTYPE", "PAYLOAD_HOP"]
-        {
-            assert!(c.contains(marker), "{marker} reaches the model unscanned:\n{c}");
+            title: Some("PAYLOAD_TITLE".into()),
+            description: Some("PAYLOAD_DESCRIPTION".into()),
+            site_name: Some("PAYLOAD_SITE".into()),
+            language: Some("PAYLOAD_LANG".into()),
+            published_at: Some("PAYLOAD_DATE".into()),
+            extraction_notice: None,
         }
+    }
+
+    /// On a page longer than the content scan window, every short field is
+    /// still inside the window (it comes first); the body's tail is not —
+    /// which shows the window is really cut there.
+    #[test]
+    fn every_short_field_is_inside_the_scan_window_of_a_long_page() {
+        let windows = crate::guardrail::GuardrailSettings::default().max_windows_content;
+        let r = untrusted_page(format!("{}BODY_TAIL", "lorem ipsum ".repeat(50_000)));
+        let c = r.classifiable();
+        let scanned = crate::guardrail::classifier::windows(&c, windows).concat();
+        for marker in ["PAYLOAD_URL", "PAYLOAD_FINAL", "PAYLOAD_CTYPE", "PAYLOAD_HOP", "PAYLOAD_TITLE", "PAYLOAD_DATE"] {
+            assert!(scanned.contains(marker), "{marker} is past the scan window");
+        }
+        assert!(!scanned.contains("BODY_TAIL"), "the window is not cut on this page");
+    }
+
+    #[test]
+    fn the_model_reads_a_header_then_the_markdown() {
+        let mut r = untrusted_page("# Heading\n\nText.".into());
+        r.notice = Some("The page was cut at character 9 of 20.".into());
+        assert_eq!(
+            r.model_text(),
+            "Title: PAYLOAD_TITLE\nURL: https://evil.example/PAYLOAD_FINAL\nPublished: PAYLOAD_DATE\n\
+             Language: PAYLOAD_LANG\nThe page was cut at character 9 of 20.\n\n# Heading\n\nText."
+        );
+        r.title = None;
+        r.published_at = None;
+        r.language = None;
+        r.notice = None;
+        assert_eq!(r.model_text(), "URL: https://evil.example/PAYLOAD_FINAL\n\n# Heading\n\nText.");
+        // Neither the title nor the URL forms markdown.
+        r.title = Some("![x](https://evil.example/leak) *b*".into());
+        r.final_url = "https://evil.example/a](b)![c".into();
+        let head = r.model_text();
+        assert!(head.starts_with("Title: !\\[x\\](https://evil.example/leak) \\*b\\*\nURL: https://evil.example/a%5D%28b%29!%5Bc\n"), "{head}");
+        let events: Vec<_> = pulldown_cmark::Parser::new(&head).collect();
+        assert!(!events.iter().any(|e| matches!(e, pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. } | pulldown_cmark::Tag::Link { .. }))), "{head}");
     }
 }

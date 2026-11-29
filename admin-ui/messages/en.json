@@ -1170,6 +1170,8 @@
   "badge_help_web_substitution_mixed_pending": "The model called web and client tools in one turn; the web results were kept for the next request.",
   "badge_help_web_substitution_mixed_pending_spliced": "Web results kept from an earlier request were folded into this one's conversation.",
   "badge_help_web_substitution_mixed_pending_splice_failed": "Web results kept from an earlier request could not be folded into this one and were dropped.",
+  "badge_help_web_replay_folded": "Web results the client sent back could not be restored as the call the gateway ran; they were forwarded as marked text.",
+  "badge_help_web_substitution_withheld": "The model called a web tool beside one of the client's tools; the web call was held back and not run, and the model asks again once it has the results.",
   "badge_help_web_substitution_forward_failed": "A follow-up request of the web search loop failed to reach the upstream.",
   "badge_help_web_substitution_serialize_failed": "The gateway could not build a follow-up request of the web search loop.",
   "badge_help_web_substitution_non_streaming": "The request did not stream, and web substitution runs only on streamed requests: the model's web search call reached the client unchanged, unfiltered.",

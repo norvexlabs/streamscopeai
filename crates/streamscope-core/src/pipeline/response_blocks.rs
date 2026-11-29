@@ -3706,6 +3706,10 @@ pub struct VisibleModeCall {
     pub input: serde_json::Value,
     /// Dispatch outcome — projected to native wire shape per protocol.
     pub outcome: VisibleModeOutcome,
+    /// The [`crate::web::replay_seal`] of what the upstream model was sent
+    /// for a successful call, carried where the protocol's result block has
+    /// an opaque member (Anthropic `web_search_result.encrypted_content`).
+    pub sealed: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -3772,10 +3776,10 @@ pub struct UrlCitation {
 /// Pull URL+title pairs from a single dispatched search/fetch result
 /// payload (the `Value` carried in `ServerToolResult.content` /
 /// `VisibleModeOutcome::Success`). Recognises the same shapes as
-/// `anthropic_search_result_content`:
+/// `translate::anthropic_server_tool_result_block`:
 /// - `SearchResult` → each entry of `hits[]` becomes one source
 /// - `FetchResult` → `final_url` (or `url`) becomes one source, with the
-///   `content_type` mapped to `title`
+///   page's `title`
 /// - opaque payloads contribute nothing
 pub fn extract_url_citation_sources_from_search_content(
     content: &serde_json::Value,
@@ -3807,7 +3811,7 @@ pub fn extract_url_citation_sources_from_search_content(
         .filter(|s| !s.is_empty())
     {
         let title = content
-            .get("content_type")
+            .get("title")
             .and_then(|t| t.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from);
@@ -3980,24 +3984,20 @@ pub fn inject_visible_mode_blocks_into_response_json(
                     }));
                     let result_block = match &call.outcome {
                         VisibleModeOutcome::Success(content) => {
-                            let result_content =
-                                crate::pipeline::translate::anthropic_search_result_content(
-                                    content,
-                                );
-                            serde_json::json!({
-                                "type": "web_search_tool_result",
-                                "tool_use_id": call.tool_use_id,
-                                "content": result_content,
-                            })
+                            crate::pipeline::translate::anthropic_server_tool_result_block(
+                                &call.tool_use_id,
+                                &call.name,
+                                content,
+                                call.sealed.as_deref(),
+                            )
                         }
-                        VisibleModeOutcome::Error(code) => serde_json::json!({
-                            "type": "web_search_tool_result",
-                            "tool_use_id": call.tool_use_id,
-                            "content": {
-                                "type": "web_search_tool_result_error",
-                                "error_code": crate::pipeline::translate::anthropic_web_search_error_code(*code),
-                            },
-                        }),
+                        VisibleModeOutcome::Error(code) => {
+                            crate::pipeline::translate::anthropic_server_tool_error_block(
+                                &call.tool_use_id,
+                                &call.name,
+                                *code,
+                            )
+                        }
                     };
                     prepend.push(result_block);
                 }
@@ -4047,7 +4047,7 @@ pub fn inject_visible_mode_blocks_into_response_json(
                             .or_else(|| content.get("url").and_then(|u| u.as_str()))
                         {
                             let title = content
-                                .get("content_type")
+                                .get("title")
                                 .and_then(|c| c.as_str())
                                 .unwrap_or(url);
                             push_chunk(url, title);
@@ -9895,6 +9895,7 @@ mod tests {
         VisibleModeRound {
             preamble: preamble.to_string(),
             calls: vec![VisibleModeCall {
+                sealed: None,
                 tool_use_id: "tu_sub_test_0".to_string(),
                 server_type: server_type.to_string(),
                 name: "web_search".to_string(),
@@ -9985,6 +9986,7 @@ mod tests {
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
             calls: vec![VisibleModeCall {
+                sealed: None,
                 tool_use_id: "tu_sub_test_err".to_string(),
                 server_type: "web_search_20250305".to_string(),
                 name: "web_search".to_string(),
@@ -10030,6 +10032,7 @@ mod tests {
             (UrlNotAllowed, "invalid_tool_input"),
             (UrlNotAccessible, "unavailable"),
             (ContentTooLarge, "unavailable"),
+            (UnsupportedContentType, "unavailable"),
             (TooManyRequests, "too_many_requests"),
             (Unavailable, "unavailable"),
         ];
@@ -10038,6 +10041,7 @@ mod tests {
             let rounds = vec![VisibleModeRound {
                 preamble: String::new(),
                 calls: vec![VisibleModeCall {
+                    sealed: None,
                     tool_use_id: "srvtoolu_x".to_string(),
                     server_type: "web_search_20250305".to_string(),
                     name: "web_search".to_string(),
@@ -10074,6 +10078,7 @@ mod tests {
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
             calls: vec![VisibleModeCall {
+                sealed: None,
                 tool_use_id: "ws_1".to_string(),
                 server_type: "web_search_preview".to_string(),
                 name: "web_search".to_string(),
@@ -10096,6 +10101,7 @@ mod tests {
     #[test]
     fn a_failed_server_side_search_grounds_nothing_on_gemini() {
         let call = |outcome| VisibleModeCall {
+            sealed: None,
             tool_use_id: "g_1".to_string(),
             server_type: "google_search".to_string(),
             name: "web_search".to_string(),
@@ -10253,6 +10259,7 @@ mod tests {
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
             calls: vec![VisibleModeCall {
+                sealed: None,
                 tool_use_id: "tu_sub_err".to_string(),
                 server_type: "web_search_preview".to_string(),
                 name: "web_search".to_string(),
@@ -10350,6 +10357,7 @@ mod tests {
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
             calls: vec![VisibleModeCall {
+                sealed: None,
                 tool_use_id: "tu_x".to_string(),
                 server_type: "web_search_preview".to_string(),
                 name: "web_search".to_string(),
@@ -10457,13 +10465,17 @@ mod tests {
         let content = json!({
             "url": "https://example.com/page",
             "final_url": "https://example.com/page-canonical",
-            "content_type": "text/html",
+            "content_type": "text/html; note=not a title",
+            "title": "The Page",
             "extracted_text": "body",
         });
         let sources = extract_url_citation_sources_from_search_content(&content);
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].url, "https://example.com/page-canonical");
-        assert_eq!(sources[0].title.as_deref(), Some("text/html"));
+        assert_eq!(sources[0].title.as_deref(), Some("The Page"), "the page's title, never its content type");
+        let mut untitled = content.clone();
+        untitled.as_object_mut().unwrap().remove("title");
+        assert_eq!(extract_url_citation_sources_from_search_content(&untitled)[0].title, None);
     }
 
     #[test]
@@ -10537,6 +10549,7 @@ mod tests {
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
             calls: vec![VisibleModeCall {
+                sealed: None,
                 tool_use_id: "tu_sub_e".to_string(),
                 server_type: "google_search".to_string(),
                 name: "web_search".to_string(),

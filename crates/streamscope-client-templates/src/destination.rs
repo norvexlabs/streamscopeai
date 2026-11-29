@@ -15,17 +15,20 @@
 //!   suffix has at least two labels, so `*.com` is refused;
 //! - an IPv4 or IPv6 address, or a CIDR prefix (`10.0.0.0/8`,
 //!   `[fd00::]/8`; an IPv6 target carrying ports is bracketed);
+//! - `@internet` — the address class of every public address: each address
+//!   the server's SSRF guard does not call internal ([`is_internal_ip`]);
 //! - `<ports>`: a comma-separated list of ports and ranges (`443,8000-8100`).
 //!   Without it, what the entry names is the attachment's ([`Mode`]): an
 //!   allowed entry is port 443 only, a blocked one every port — a host an
 //!   administrator blocks is blocked whole.
 //!
-//! Refused: `*`, a prefix of length zero, a scheme or a path. The cloud
-//! instance-metadata address never matches any entry, whatever the list says.
+//! Refused: `*`, a prefix of length zero, a scheme or a path, and any other
+//! `@` class. The cloud instance-metadata address never matches any entry,
+//! whatever the list says.
 //!
-//! A name entry matches a name; an address or prefix entry matches an address —
-//! an IP-literal target, or (for the sandbox guard, which resolves) the
-//! address a name resolved to. Matching never resolves.
+//! A name entry matches a name; an address, prefix or class entry matches an
+//! address — an IP-literal target, or (for the sandbox guard, which resolves)
+//! the address a name resolved to. Matching never resolves.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -52,7 +55,12 @@ enum Target {
     Exact(String),
     Suffix(String),
     Net(Prefix),
+    /// `@internet`: every address [`is_internal_ip`] does not call internal.
+    Internet,
 }
+
+/// The spelling of the [`Target::Internet`] class.
+pub const INTERNET: &str = "@internet";
 
 /// An inclusive port range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,6 +95,8 @@ pub enum DestinationError {
     BareSuffix(String),
     #[error("'{0}' carries a bad port list: ports are 1-65535, a range is `first-last`")]
     BadPorts(String),
+    #[error("'{0}' is not an address class: the one class is `@internet`")]
+    UnknownClass(String),
 }
 
 impl Destination {
@@ -100,6 +110,17 @@ impl Destination {
         }
         if entry.is_empty() {
             return Err(DestinationError::Empty(owned()));
+        }
+        if let Some(rest) = entry.strip_prefix(INTERNET) {
+            let ports = match rest.strip_prefix(':') {
+                Some(p) => Some(parse_ports(p).ok_or_else(|| DestinationError::BadPorts(owned()))?),
+                None if rest.is_empty() => None,
+                None => return Err(DestinationError::UnknownClass(owned())),
+            };
+            return Ok(Destination { target: Target::Internet, ports });
+        }
+        if entry.starts_with('@') {
+            return Err(DestinationError::UnknownClass(owned()));
         }
         if entry.contains("://") || entry.contains('?') || entry.contains('#') || entry.contains('@') {
             return Err(DestinationError::NotAHost(owned()));
@@ -136,23 +157,25 @@ impl Destination {
                     && host.ends_with(suffix.as_str())
                     && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
             }
-            Target::Net(_) => false,
+            Target::Net(_) | Target::Internet => false,
         }
     }
 
-    /// True when the address `ip` on `port` is inside this (address) entry.
-    /// The metadata address is never inside any entry.
+    /// True when the address `ip` on `port` is inside this (address or
+    /// class) entry. The metadata address is never inside any entry.
     pub fn matches_ip(&self, ip: IpAddr, port: u16, mode: Mode) -> bool {
-        match &self.target {
-            Target::Net(net) => self.has_port(port, mode) && !is_imds_ip(ip) && net.contains(ip),
-            _ => false,
-        }
+        let inside = match &self.target {
+            Target::Net(net) => net.contains(ip),
+            Target::Internet => !is_internal_ip(ip),
+            Target::Exact(_) | Target::Suffix(_) => return false,
+        };
+        inside && self.has_port(port, mode) && !is_imds_ip(ip)
     }
 
-    /// True for an address or prefix entry, which only a resolved or literal
-    /// address can match.
+    /// True for an address, prefix or class entry, which only a resolved or
+    /// literal address can match.
     pub fn is_address(&self) -> bool {
-        matches!(self.target, Target::Net(_))
+        matches!(self.target, Target::Net(_) | Target::Internet)
     }
 
     fn has_port(&self, port: u16, mode: Mode) -> bool {
@@ -171,6 +194,7 @@ impl fmt::Display for Destination {
         match &self.target {
             Target::Exact(name) => write!(f, "{name}")?,
             Target::Suffix(suffix) => write!(f, "*.{suffix}")?,
+            Target::Internet => f.write_str(INTERNET)?,
             Target::Net(net) => {
                 let full = if net.addr.is_ipv4() { 32 } else { 128 };
                 match (net.addr, net.len == full) {
@@ -251,8 +275,9 @@ fn parse_ports(list: &str) -> Option<Vec<Span>> {
             Some((a, b)) => (a.trim(), b.trim()),
             None => (part, part),
         };
+        // `last` is never 0: `first` is not, and is at most `last`.
         let first: u16 = first.parse().ok().filter(|p| *p > 0)?;
-        let last: u16 = last.parse().ok().filter(|p| *p > 0)?;
+        let last: u16 = last.parse().ok()?;
         if first > last {
             return None;
         }
@@ -426,62 +451,24 @@ pub enum NameDecision {
     Undecided,
 }
 
-/// What the sandbox may reach besides the gateway, before any list is read.
-/// Ordered narrowest first: `Gateway < Listed < Open`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Posture {
-    /// The gateway only: no list is read.
-    Gateway,
-    /// What an allow list names, unless a block list names it.
-    #[default]
-    Listed,
-    /// Everything a block list does not name.
-    Open,
-}
-
-impl Posture {
-    /// The narrower of two postures.
-    pub fn narrower(self, other: Posture) -> Posture {
-        self.min(other)
-    }
-
-    /// The spelling serde uses, and a stored column.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Posture::Gateway => "gateway",
-            Posture::Listed => "listed",
-            Posture::Open => "open",
-        }
-    }
-
-    /// The posture `as_str` spells `s`; `None` for any other text.
-    pub fn parse(s: &str) -> Option<Posture> {
-        [Posture::Gateway, Posture::Listed, Posture::Open].into_iter().find(|p| p.as_str() == s)
-    }
-}
-
-/// The sandbox's attached lists, flattened, under a [`Posture`]: a block
-/// match refuses; then, listed, an allow match permits and everything else
-/// is refused; open, everything else is permitted; gateway-only, nothing is.
-/// The gateway is decided before this, by the guard. In every posture the
-/// metadata address is refused, and a name never reaches a loopback or
-/// unspecified address unless an address entry allows it.
+/// A sandbox profile's allowed and blocked entries, flattened: a destination
+/// passes when an allow entry matches it and no block entry does; everything
+/// else is refused. The gateway is decided before this, by the guard. The
+/// metadata address is always refused, and a name never reaches a loopback or
+/// unspecified address unless an address entry allows it. The empty policy
+/// permits nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     pub allow: DestinationSet,
     pub block: DestinationSet,
-    pub posture: Posture,
 }
 
 impl Policy {
-    /// The verdict a name target's own entries give: open, a name no block
-    /// entry names is allowed (its addresses still checked).
+    /// The verdict a name target's own entries give.
     pub fn by_name(&self, host: &str, port: u16) -> NameDecision {
-        if self.posture == Posture::Gateway || self.block.matches_name(host, port, Mode::Block) {
+        if self.block.matches_name(host, port, Mode::Block) {
             NameDecision::Blocked
-        } else if self.posture == Posture::Open || self.allow.matches_name(host, port, Mode::Allow) {
+        } else if self.allow.matches_name(host, port, Mode::Allow) {
             NameDecision::Allowed
         } else {
             NameDecision::Undecided
@@ -498,28 +485,37 @@ impl Policy {
     /// interface — is dialled like any other: the guard does not enumerate
     /// interfaces.)
     pub fn permits_addr(&self, name_allowed: bool, ip: IpAddr, port: u16) -> bool {
-        let canon = canonical_ip(ip);
-        let local = canon.is_loopback() || canon.is_unspecified();
-        let allowed = name_allowed || self.posture == Posture::Open;
-        self.posture != Posture::Gateway
-            && !is_imds_ip(ip)
+        let local = is_local_addr(ip);
+        !is_imds_ip(ip)
             && !self.block.matches_ip(ip, port, Mode::Block)
-            && ((allowed && !local) || self.allow.matches_ip(ip, port, Mode::Allow))
+            && ((name_allowed && !local) || self.allow.matches_ip(ip, port, Mode::Allow))
+    }
+
+    /// The guard's whole verdict on dialling `ip` on `port` for the name
+    /// `name`, or for `ip` as a literal target (`None`): a name a block entry
+    /// names is refused unresolved, an allowed one has each address checked,
+    /// and one no name entry decides is dialled only where an address entry
+    /// allows the address.
+    pub fn permits(&self, name: Option<&str>, ip: IpAddr, port: u16) -> bool {
+        match name {
+            None => self.permits_addr(false, ip, port),
+            Some(n) => match self.by_name(n, port) {
+                NameDecision::Blocked => false,
+                NameDecision::Allowed => self.permits_addr(true, ip, port),
+                NameDecision::Undecided => self.allows_by_address() && self.permits_addr(false, ip, port),
+            },
+        }
     }
 
     /// True when the policy permits nothing besides the gateway.
     pub fn is_empty(&self) -> bool {
-        match self.posture {
-            Posture::Gateway => true,
-            Posture::Listed => self.allow.is_empty(),
-            Posture::Open => false,
-        }
+        self.allow.is_empty()
     }
 
     /// True when resolving a name the entries do not decide can still find an
     /// address an allow entry matches.
     pub fn allows_by_address(&self) -> bool {
-        self.posture != Posture::Gateway && self.allow.has_addresses()
+        self.allow.has_addresses()
     }
 }
 
@@ -579,6 +575,14 @@ fn is_host_name(s: &str) -> bool {
         })
 }
 
+/// An address an allowed name is never dialled at — loopback or unspecified,
+/// an IPv4-mapped form included: only an address entry opens it
+/// ([`Policy::permits_addr`]; the guard and `explain` name it apart).
+pub fn is_local_addr(ip: IpAddr) -> bool {
+    let canon = canonical_ip(ip);
+    canon.is_loopback() || canon.is_unspecified()
+}
+
 /// The cloud instance-metadata addresses — `169.254.169.254` and AWS's
 /// `fd00:ec2::254`, also as an IPv4-mapped, IPv4-compatible, NAT64
 /// (`64:ff9b::/96`) or 6to4 (`2002::/16`) address. The same set the server's SSRF guard refuses;
@@ -594,6 +598,53 @@ pub fn is_imds_ip(ip: IpAddr) -> bool {
             let nat64 = seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] && v4_in(seg[6], seg[7]) == V4;
             let six_to_four = seg[0] == 0x2002 && v4_in(seg[1], seg[2]) == V4;
             v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) || v6.to_ipv4() == Some(V4) || nat64 || six_to_four
+        }
+    }
+}
+
+/// The addresses the server's SSRF guard calls internal: private, loopback,
+/// link-local, carrier-grade NAT, multicast, broadcast, `0.0.0.0/8`, the IETF
+/// special-purpose and reserved IPv4 ranges, IPv6 unique-local and
+/// link-local, site-local `fec0::/10` and local-use NAT64 `64:ff9b:1::/48`,
+/// and an IPv6 address embedding an internal IPv4 one (IPv4-mapped,
+/// IPv4-compatible `::/96`, IPv4-translated `::ffff:0:0:0/96`, NAT64
+/// `64:ff9b::/96`, 6to4 `2002::/16`). [`INTERNET`] is its complement. The CLI cannot depend on the
+/// server's guard, so this is a copy; keep the two equal (locked by
+/// `the_internet_class_is_the_complement_of_the_ssrf_guards_internal_set`).
+pub fn is_internal_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_private()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 0x40)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let v4_in = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+            let embedded = v6.to_ipv4().or_else(|| {
+                if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || seg[..6] == [0, 0, 0, 0, 0xffff, 0] {
+                    Some(v4_in(seg[6], seg[7]))
+                } else if seg[0] == 0x2002 {
+                    Some(v4_in(seg[1], seg[2]))
+                } else {
+                    None
+                }
+            });
+            // `::1` and `::` embed `0.0.0.1` and `0.0.0.0`, internal below.
+            v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+                || seg[..3] == [0x0064, 0xff9b, 0x0001]
+                || embedded.is_some_and(|v4| is_internal_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -764,19 +815,19 @@ mod tests {
             assert!(!e.matches_ip(ip("fd00:ec2::254"), 443, A), "{e}");
         }
         assert!(d("169.254.0.0/16").matches_ip(ip("169.254.169.253"), 443, A), "its neighbour still matches");
-        let p = Policy { allow: DestinationSet::parse(&["169.254.0.0/16"]).unwrap(), block: DestinationSet::default(), ..Policy::default() };
+        let p = Policy { allow: DestinationSet::parse(&["169.254.0.0/16"]).unwrap(), block: DestinationSet::default() };
         assert!(!p.permits_addr(true, ip("169.254.169.254"), 443), "not even through an allowed name");
         assert!(p.permits_addr(true, ip("169.254.169.253"), 443));
     }
 
     #[test]
     fn an_allowed_name_never_reaches_a_local_address_an_address_entry_does_not_name() {
-        let p = Policy { allow: DestinationSet::parse(&["a.lan"]).unwrap(), block: DestinationSet::default(), ..Policy::default() };
+        let p = Policy { allow: DestinationSet::parse(&["a.lan"]).unwrap(), block: DestinationSet::default() };
         for local in ["127.0.0.1", "127.8.9.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1"] {
             assert!(!p.permits_addr(true, ip(local), 443), "{local}");
         }
         assert!(p.permits_addr(true, ip("10.0.0.1"), 443), "the positive control");
-        let named = Policy { allow: DestinationSet::parse(&["127.0.0.1:5000"]).unwrap(), block: DestinationSet::default(), ..Policy::default() };
+        let named = Policy { allow: DestinationSet::parse(&["127.0.0.1:5000"]).unwrap(), block: DestinationSet::default() };
         assert!(named.permits_addr(true, ip("127.0.0.1"), 5000), "an address entry naming it opens it");
         assert!(named.permits_addr(false, ip("127.0.0.1"), 5000));
     }
@@ -786,7 +837,6 @@ mod tests {
         let p = Policy {
             allow: DestinationSet::parse(&["*.corp.example", "10.0.0.0/8"]).unwrap(),
             block: DestinationSet::parse(&["hr.corp.example", "10.9.0.0/16"]).unwrap(),
-            ..Policy::default()
         };
         assert_eq!(p.by_name("git.corp.example", 443), NameDecision::Allowed);
         assert_eq!(p.by_name("hr.corp.example", 443), NameDecision::Blocked);
@@ -799,7 +849,7 @@ mod tests {
         assert!(p.permits_addr(true, ip("203.0.113.1"), 443), "an allowed name, any unblocked address");
         assert!(!p.permits_addr(false, ip("203.0.113.1"), 443), "nothing allows it");
         assert!(p.allows_by_address());
-        let names_only = Policy { allow: DestinationSet::parse(&["a.lan"]).unwrap(), block: DestinationSet::default(), ..Policy::default() };
+        let names_only = Policy { allow: DestinationSet::parse(&["a.lan"]).unwrap(), block: DestinationSet::default() };
         assert!(!names_only.allows_by_address());
         assert!(!names_only.is_empty());
         assert!(Policy::default().is_empty());
@@ -841,6 +891,44 @@ mod tests {
         assert!(Destination::parse(&at(MAX_ENTRY_LEN)).is_ok(), "an entry at the cap is read");
         assert_eq!(at(MAX_ENTRY_LEN + 1).len(), MAX_ENTRY_LEN + 1);
         assert_matches!(Destination::parse(&at(MAX_ENTRY_LEN + 1)), Err(DestinationError::TooLong(_)));
+    }
+
+    #[test]
+    fn the_internet_class_reads_only_in_its_exact_spelling_and_keeps_its_ports() {
+        let bare = d("@internet");
+        assert_eq!(bare.to_string(), "@internet");
+        assert!(bare.matches("8.8.8.8", 443, A) && !bare.matches("8.8.8.8", 80, A), "allowed bare is 443");
+        assert!(bare.matches("8.8.8.8", 80, Mode::Block), "blocked bare is every port");
+        assert!(!bare.matches("example.org", 443, A), "never a name");
+        assert!(!bare.matches("10.0.0.1", 443, A), "never a private address");
+        assert!(bare.is_address());
+        assert_eq!(d(" @internet:443,80 ").to_string(), "@internet:80,443");
+        assert_eq!(d("@internet:1-65535").to_string(), "@internet:1-65535");
+        for e in ["@Internet", "@internets", "@intranet", "@", "@internet/8", "@internet.com"] {
+            assert_matches!(Destination::parse(e), Err(DestinationError::UnknownClass(_)), "{e}");
+        }
+        for e in ["@internet:", "@internet:0", "@internet:x"] {
+            assert_matches!(Destination::parse(e), Err(DestinationError::BadPorts(_)), "{e}");
+        }
+        assert_matches!(Destination::parse("user@github.com"), Err(DestinationError::NotAHost(_)), "an `@` inside stays refused");
+    }
+
+    #[test]
+    fn the_internal_set_is_bounded_on_both_sides_of_each_range() {
+        for internal in ["0.255.255.255", "10.0.0.0", "100.64.0.0", "100.127.255.255", "127.0.0.1", "169.254.0.1", "172.16.0.0",
+                         "172.31.255.255", "192.0.0.255", "192.168.255.255", "198.18.0.0", "198.19.255.255", "224.0.0.1",
+                         "240.0.0.0", "255.255.255.255", "::", "::1", "fc00::", "fdff::1", "fe80::", "febf::1", "ff02::1",
+                         "::ffff:10.0.0.1", "::10.0.0.1", "64:ff9b::a00:1", "2002:a00:1::", "64:ff9b::c000:1", "2002:c000:1::",
+                         "fec0::1", "feff:ffff::1", "64:ff9b:1::808:808", "64:ff9b:1:ffff::1", "::ffff:0:a00:1"] {
+            assert!(is_internal_ip(ip(internal)), "{internal}");
+        }
+        for public in ["1.0.0.0", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0",
+                       "192.0.1.0", "192.167.255.255", "198.17.255.255", "198.20.0.0", "223.255.255.255", "fbff::1", "fe7f:ffff::1",
+                       "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::", "64:ff9b:2::a00:1",
+                       "64:ff9b:0:1::1", "::ffff:0:808:808", "::fffe:0:a00:1",
+                       "64:ff9b::c000:101", "2002:c000:101::", "::ffff:192.0.1.1"] {
+            assert!(!is_internal_ip(ip(public)), "{public}");
+        }
     }
 
     #[test]
@@ -910,6 +998,7 @@ mod tests {
             (any::<u32>(), 1u8..=32).prop_map(|(a, l)| format!("{}/{l}", std::net::Ipv4Addr::from(a))),
             any::<u32>().prop_map(|a| std::net::Ipv4Addr::from(a).to_string()),
             (any::<u128>(), 1u8..=128).prop_map(|(a, l)| format!("[{}]/{l}", std::net::Ipv6Addr::from(a))),
+            Just(INTERNET.to_string()),
         ];
         (target, ports).prop_map(|(t, p)| match p {
             Some(p) => format!("{t}:{p}"),
@@ -959,6 +1048,30 @@ mod tests {
             prop_assert_eq!(e.matches_ip(probe_ip, 443, A), inside);
         }
 
+        /// `@` opens only the one class: `@<t>` reads exactly when `t` is
+        /// `internet` alone or followed by a port list that reads.
+        #[test]
+        fn only_the_internet_class_reads_after_an_at(t in "[a-zA-Z0-9:,./\\-]{0,16}") {
+            let raw = format!("@{t}");
+            let expected = t == "internet" || t.strip_prefix("internet:").is_some_and(|p| parse_ports(p).is_some());
+            let parsed = Destination::parse(&raw);
+            prop_assert_eq!(parsed.is_ok(), expected, "{}", raw);
+            if let Ok(d) = parsed {
+                prop_assert_eq!(d.target, Target::Internet);
+            }
+        }
+
+        /// The class matches an address exactly when the SSRF classifier
+        /// copy calls it public, never the metadata address, never a name.
+        #[test]
+        fn internet_is_the_complement_of_the_internal_set(v4 in any::<u32>(), v6 in any::<u128>(), host in name()) {
+            let e = Destination::parse("@internet:1-65535").unwrap();
+            for ip in [IpAddr::V4(v4.into()), IpAddr::V6(v6.into())] {
+                prop_assert_eq!(e.matches_ip(ip, 443, A), !is_internal_ip(ip) && !is_imds_ip(ip), "{}", ip);
+            }
+            prop_assert!(!e.matches_name(&host, 443, A));
+        }
+
         /// No entry the parser accepts ever matches the metadata address.
         #[test]
         fn no_entry_matches_the_metadata_address(e in entry(), port in 1u16..=65535) {
@@ -974,15 +1087,18 @@ mod tests {
     // suffixes are refused by design; acceptance is pinned by the example
     // tests above.
 
-    mod posture {
+    mod policy {
         use super::super::*;
         use proptest::prelude::*;
 
         const NAMES: [&str; 6] = ["a.corp.example", "b.corp.example", "corp.example", "pypi.org", "x.pypi.org", "github.com"];
-        const ADDRS: [&str; 7] = ["10.1.2.3", "192.168.1.1", "8.8.8.8", "127.0.0.1", "169.254.169.254", "fd00::1", "2001:db8::1"];
-        const ENTRIES: [&str; 10] = [
+        const ADDRS: [&str; 9] = [
+            "10.1.2.3", "192.168.1.1", "8.8.8.8", "127.0.0.1", "169.254.169.254", "fd00::1", "2001:db8::1",
+            "2606:4700::1111", "::ffff:8.8.4.4",
+        ];
+        const ENTRIES: [&str; 12] = [
             "a.corp.example", "*.corp.example", "pypi.org:443,8080", "*.pypi.org", "10.0.0.0/8", "8.8.8.8",
-            "127.0.0.1", "[fd00::]/8", "github.com:22", "192.168.1.1:80",
+            "127.0.0.1", "[fd00::]/8", "github.com:22", "192.168.1.1:80", "@internet", "@internet:1-65535",
         ];
 
         fn set(picks: &[usize]) -> DestinationSet {
@@ -990,13 +1106,13 @@ mod tests {
             DestinationSet::parse(&entries).unwrap()
         }
 
-        fn arb_policy(posture: Posture) -> impl Strategy<Value = Policy> {
-            (proptest::collection::vec(0usize..10, 0..5), proptest::collection::vec(0usize..10, 0..4))
-                .prop_map(move |(a, b)| Policy { allow: set(&a), block: set(&b), posture })
+        fn arb_policy() -> impl Strategy<Value = Policy> {
+            (proptest::collection::vec(0usize..12, 0..5), proptest::collection::vec(0usize..12, 0..4))
+                .prop_map(|(a, b)| Policy { allow: set(&a), block: set(&b) })
         }
 
-        /// The listed verdict, spelled out: block, then allow, then refuse.
-        fn listed_reference(p: &Policy, name: Option<&str>, ip: IpAddr, port: u16) -> bool {
+        /// The verdict, spelled out: block, then allow, then refuse.
+        fn reference(p: &Policy, name: Option<&str>, ip: IpAddr, port: u16) -> bool {
             let name_allowed = match name {
                 Some(n) if p.block.matches_name(n, port, Mode::Block) => return false,
                 Some(n) => p.allow.matches_name(n, port, Mode::Allow),
@@ -1009,94 +1125,92 @@ mod tests {
                 && ((name_allowed && !local) || p.allow.matches_ip(ip, port, Mode::Allow))
         }
 
-        /// What the guard decides for a name resolving to `ip` (or the
-        /// address itself, without a name).
         fn verdict(p: &Policy, name: Option<&str>, ip: IpAddr, port: u16) -> bool {
-            match name {
-                None => p.permits_addr(false, ip, port),
-                Some(n) => match p.by_name(n, port) {
-                    NameDecision::Blocked => false,
-                    NameDecision::Allowed => p.permits_addr(true, ip, port),
-                    NameDecision::Undecided => p.allows_by_address() && p.permits_addr(false, ip, port),
-                },
-            }
+            p.permits(name, ip, port)
         }
 
         proptest! {
             #[test]
-            fn listed_is_block_then_allow_then_refuse(p in arb_policy(Posture::Listed), n in 0usize..7, a in 0usize..7, port in prop::sample::select(vec![22u16, 80, 443, 8080])) {
+            fn a_policy_is_block_then_allow_then_refuse(p in arb_policy(), n in 0usize..7, a in 0usize..9, port in prop::sample::select(vec![22u16, 80, 443, 8080])) {
                 let name = NAMES.get(n).copied();
                 let ip: IpAddr = ADDRS[a].parse().unwrap();
-                prop_assert_eq!(verdict(&p, name, ip, port), listed_reference(&p, name, ip, port));
+                prop_assert_eq!(verdict(&p, name, ip, port), reference(&p, name, ip, port));
             }
 
             #[test]
-            fn open_never_permits_what_a_block_entry_names(p in arb_policy(Posture::Open), n in 0usize..7, a in 0usize..7, port in prop::sample::select(vec![22u16, 80, 443, 8080])) {
+            fn nothing_a_block_entry_names_is_ever_permitted(p in arb_policy(), n in 0usize..7, a in 0usize..9, port in prop::sample::select(vec![22u16, 80, 443, 8080])) {
                 let name = NAMES.get(n).copied();
                 let ip: IpAddr = ADDRS[a].parse().unwrap();
                 let blocked = name.is_some_and(|n| p.block.matches_name(n, port, Mode::Block)) || p.block.matches_ip(ip, port, Mode::Block);
                 if blocked || is_imds_ip(ip) {
                     prop_assert!(!verdict(&p, name, ip, port));
                 }
-                // And it permits at least what listed does, under the same lists.
-                let listed = Policy { posture: Posture::Listed, ..p.clone() };
-                if verdict(&listed, name, ip, port) {
-                    prop_assert!(verdict(&p, name, ip, port));
-                }
             }
 
             #[test]
-            fn gateway_only_permits_nothing(p in arb_policy(Posture::Gateway), n in 0usize..7, a in 0usize..7, port in prop::sample::select(vec![22u16, 80, 443, 8080])) {
+            fn the_empty_policy_permits_nothing(n in 0usize..7, a in 0usize..9, port in prop::sample::select(vec![22u16, 80, 443, 8080])) {
+                let p = Policy::default();
                 let ip: IpAddr = ADDRS[a].parse().unwrap();
                 prop_assert!(!verdict(&p, NAMES.get(n).copied(), ip, port));
                 prop_assert!(p.is_empty());
             }
         }
 
+        fn internet_allowed(block: &[&str], allow_names: &[&str]) -> Policy {
+            let mut allow: Vec<&str> = vec!["@internet:1-65535"];
+            allow.extend_from_slice(allow_names);
+            Policy { allow: DestinationSet::parse(&allow).unwrap(), block: DestinationSet::parse(block).unwrap() }
+        }
+
         #[test]
-        fn open_permits_an_unlisted_public_host_and_keeps_loopback_and_metadata_out() {
-            let p = Policy { posture: Posture::Open, ..Policy::default() };
-            assert_eq!(p.by_name("example.org", 443), NameDecision::Allowed);
-            assert!(p.permits_addr(true, "93.184.215.14".parse().unwrap(), 443));
-            assert!(p.permits_addr(false, "93.184.215.14".parse().unwrap(), 22), "an address literal too");
-            assert!(!p.permits_addr(true, "127.0.0.1".parse().unwrap(), 443));
-            assert!(!p.permits_addr(false, "::".parse().unwrap(), 443));
-            assert!(!p.permits_addr(true, "169.254.169.254".parse().unwrap(), 80));
+        fn internet_reaches_a_public_host_and_no_private_loopback_or_metadata_one() {
+            let p = internet_allowed(&[], &[]);
+            assert_eq!(p.by_name("example.org", 443), NameDecision::Undecided, "a class never decides a name");
+            assert!(p.allows_by_address(), "so the guard resolves it and checks each address");
+            for public in ["93.184.215.14", "2606:4700::1111", "::ffff:93.184.215.14"] {
+                assert!(verdict(&p, Some("example.org"), public.parse().unwrap(), 443), "{public}");
+                assert!(verdict(&p, None, public.parse().unwrap(), 22), "{public} as a literal, any port");
+            }
+            for private in ["10.1.2.3", "192.168.0.1", "100.64.0.1", "127.0.0.1", "::1", "0.0.0.0", "fd12::1", "fe80::1",
+                            "169.254.169.254", "fd00:ec2::254", "::ffff:10.0.0.1", "2002:0a00:0001::"] {
+                assert!(!verdict(&p, Some("example.org"), private.parse().unwrap(), 443), "{private}");
+            }
             assert!(!p.is_empty());
-            // Listed, the same host is refused (the positive control above holds).
-            let listed = Policy::default();
-            assert_eq!(listed.by_name("example.org", 443), NameDecision::Undecided);
-            assert!(!listed.permits_addr(false, "93.184.215.14".parse().unwrap(), 443));
+            // The positive control's negative: without Internet the same host is refused.
+            assert!(!verdict(&Policy::default(), Some("example.org"), "93.184.215.14".parse().unwrap(), 443));
         }
 
         #[test]
-        fn a_posture_is_spelled_as_serde_spells_it() {
-            for p in [Posture::Gateway, Posture::Listed, Posture::Open] {
-                assert_eq!(serde_json::to_value(p).unwrap(), serde_json::Value::String(p.as_str().into()));
-                assert_eq!(Posture::parse(p.as_str()), Some(p));
-            }
-            assert_eq!(Posture::parse("everything"), None);
+        fn a_name_allowed_beside_internet_reaches_its_private_address_unless_a_block_names_it() {
+            let p = internet_allowed(&[], &["git.corp.example"]);
+            assert!(verdict(&p, Some("git.corp.example"), "10.1.2.3".parse().unwrap(), 443));
+            assert!(!verdict(&p, Some("other.corp.example"), "10.1.2.3".parse().unwrap(), 443), "an unnamed host is not");
+            let blocked = internet_allowed(&["10.0.0.0/8"], &["git.corp.example"]);
+            assert!(!verdict(&blocked, Some("git.corp.example"), "10.1.2.3".parse().unwrap(), 443), "a block still wins");
         }
 
         #[test]
-        fn the_narrower_posture_wins() {
-            use Posture::*;
-            for (a, b, want) in [(Open, Gateway, Gateway), (Gateway, Open, Gateway), (Open, Listed, Listed), (Listed, Open, Listed), (Open, Open, Open), (Listed, Gateway, Gateway)] {
-                assert_eq!(a.narrower(b), want, "{a:?} {b:?}");
-            }
+        fn internet_in_a_block_refuses_every_public_address() {
+            let p = Policy {
+                allow: DestinationSet::parse(&["github.com", "10.0.0.0/8:1-65535"]).unwrap(),
+                block: DestinationSet::parse(&["@internet"]).unwrap(),
+            };
+            assert!(!verdict(&p, Some("github.com"), "140.82.112.3".parse().unwrap(), 443));
+            assert!(!verdict(&p, None, "8.8.8.8".parse().unwrap(), 53), "a bare block is every port");
+            assert!(verdict(&p, None, "10.9.9.9".parse().unwrap(), 22), "a private address it does not name");
         }
 
         #[test]
-        fn the_seeded_internal_networks_list_parses_and_blocks_each_range() {
+        fn the_seeded_internal_networks_list_beside_internet_blocks_each_range() {
             let seed: serde_json::Value =
                 serde_json::from_str(include_str!("../../../seeds/destination_lists/internal-networks.json")).unwrap();
             let entries: Vec<String> = serde_json::from_value(seed["entries"].clone()).unwrap();
-            let p = Policy { block: DestinationSet::parse(&entries).unwrap(), posture: Posture::Open, ..Policy::default() };
-            for inside in ["10.1.2.3", "172.20.0.1", "192.168.0.10", "100.100.1.1", "169.254.1.1", "127.0.0.1", "192.0.0.8", "239.1.1.1", "250.0.0.1", "fd12::1", "fe80::1", "::ffff:10.0.0.1", "::10.0.0.1"] {
+            let p = Policy { block: DestinationSet::parse(&entries).unwrap(), allow: DestinationSet::parse(&["@internet:1-65535", "*.corp.example"]).unwrap() };
+            for inside in ["10.1.2.3", "172.20.0.1", "192.168.0.10", "100.100.1.1", "169.254.1.1", "127.0.0.1", "192.0.0.8", "239.1.1.1", "250.0.0.1", "fd12::1", "fe80::1", "::ffff:10.0.0.1", "::10.0.0.1", "fec0::1", "64:ff9b:1::a00:1", "::ffff:0:a00:1"] {
                 assert!(!p.permits_addr(true, inside.parse().unwrap(), 443), "{inside}");
             }
             for outside in ["8.8.8.8", "172.32.0.1", "2001:4860::8888"] {
-                assert!(p.permits_addr(true, outside.parse().unwrap(), 443), "{outside}");
+                assert!(p.permits_addr(false, outside.parse().unwrap(), 443), "{outside}");
             }
         }
     }

@@ -989,7 +989,7 @@ mod tests {
         let hash = |dc: &str| {
             std::fs::write(root.join(".devcontainer/devcontainer.json"), dc).unwrap();
             let entry = r#"{"devcontainer": ".devcontainer/devcontainer.json"}"#;
-            let config = super::super::config::resolve(&root, &super::super::config::example(entry), &|p| {
+            let config = super::super::config::resolve_image(&root, &super::super::config::example(entry), &|p| {
                 Ok(std::fs::read_to_string(p)?)
             })
             .unwrap();
@@ -1041,7 +1041,7 @@ mod tests {
         let dc = r#"{"build": {"dockerfile": "Dockerfile", "args": {"V": "${localWorkspaceFolderBasename}"}, "cacheFrom": "c/d"},
             "features": {"ghcr.io/x/y:1": {"v": "1"}}, "overrideFeatureInstallOrder": ["ghcr.io/x/y"],
             "remoteUser": "dev", "workspaceFolder": "/w", "postCreateCommand": "a", "remoteEnv": {"A": "1"}, "containerEnv": {"B": "2"}}"#;
-        let config = super::super::config::resolve(root, &super::super::config::example(r#"{"devcontainer": ".devcontainer/devcontainer.json"}"#), &|_| {
+        let config = super::super::config::resolve_image(root, &super::super::config::example(r#"{"devcontainer": ".devcontainer/devcontainer.json"}"#), &|_| {
             Ok(dc.to_string())
         })
         .unwrap();
@@ -1057,7 +1057,7 @@ mod tests {
                 "workspaceFolder": "/w",
             })
         );
-        let image = super::super::config::resolve(root, &super::super::config::example(r#"{"devcontainer": ".devcontainer/devcontainer.json"}"#), &|_| {
+        let image = super::super::config::resolve_image(root, &super::super::config::example(r#"{"devcontainer": ".devcontainer/devcontainer.json"}"#), &|_| {
             Ok(r#"{"image": "ubuntu", "features": {"f:1": {}}}"#.to_string())
         })
         .unwrap();

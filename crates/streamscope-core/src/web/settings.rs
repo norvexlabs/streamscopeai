@@ -166,28 +166,6 @@ pub struct WebSettings {
     /// serialize-failed path. Default 32 MB.
     #[serde(default = "default_substitution_history_max_bytes")]
     pub substitution_history_max_bytes: u64,
-
-    /// TTL for the cross-request mixed-pending cache, in seconds.
-    ///
-    /// When an upstream turn emits both real and intercepted `tool_use`
-    /// blocks in the same round ("mixed-pending"), the agent loop
-    /// dispatches the intercepted call for audit and parks the result in
-    /// [`crate::web::MixedPendingCache`] keyed on `(tenant_id,
-    /// session_id, tool_use_id)`. The next request in the same session
-    /// drains the cache and splices the parked result into the
-    /// conversation history as a synthesised
-    /// `assistant tool_use → user tool_result` pair so the model sees what
-    /// it asked for.
-    ///
-    /// Entries older than this TTL are pruned on read and on a periodic
-    /// background sweep. Set to `0` to disable cross-request splicing
-    /// entirely (mixed-pending then behaves as in step-1: dispatch +
-    /// audit + drop). Default 3600 (one hour) — long enough for a human
-    /// reading a model response and replying, short enough that a parked
-    /// search result doesn't surface days later when the conversation
-    /// has pivoted.
-    #[serde(default = "default_mixed_pending_cache_ttl_seconds")]
-    pub mixed_pending_cache_ttl_seconds: u64,
 }
 
 fn default_max_results() -> u32 {
@@ -218,10 +196,6 @@ fn default_substitution_history_max_bytes() -> u64 {
     32 * 1024 * 1024 // 32 MB
 }
 
-fn default_mixed_pending_cache_ttl_seconds() -> u64 {
-    3600
-}
-
 impl Default for WebSettings {
     fn default() -> Self {
         Self {
@@ -237,7 +211,6 @@ impl Default for WebSettings {
             substitution_max_parallel: default_substitution_max_parallel(),
             substitution_round_max_bytes: default_substitution_round_max_bytes(),
             substitution_history_max_bytes: default_substitution_history_max_bytes(),
-            mixed_pending_cache_ttl_seconds: default_mixed_pending_cache_ttl_seconds(),
         }
     }
 }
@@ -337,25 +310,6 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let back: WebSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.substitution_history_max_bytes, 16 * 1024 * 1024);
-    }
-
-    #[test]
-    fn mixed_pending_cache_ttl_seconds_default_is_one_hour() {
-        let s = WebSettings::default();
-        assert_eq!(s.mixed_pending_cache_ttl_seconds, 3600);
-        let s: WebSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(s.mixed_pending_cache_ttl_seconds, 3600);
-    }
-
-    #[test]
-    fn mixed_pending_cache_ttl_seconds_round_trips_through_json() {
-        let s = WebSettings {
-            mixed_pending_cache_ttl_seconds: 1800,
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&s).unwrap();
-        let back: WebSettings = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.mixed_pending_cache_ttl_seconds, 1800);
     }
 
     #[test]

@@ -1,0 +1,8 @@
+{
+  "key": "internet",
+  "name": "Internet",
+  "description": "Every public address, on every port, and nothing private: no private, shared, loopback, link-local, reserved or multicast range, IPv4 or IPv6, and never the cloud metadata address. A name is reached when it resolves to a public address. Allowed on a new profile. The Web tool does not take it: with no allowed list it already reaches every public site.",
+  "entries": [
+    "@internet:1-65535"
+  ]
+}

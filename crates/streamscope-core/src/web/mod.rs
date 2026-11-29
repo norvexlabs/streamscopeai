@@ -9,7 +9,8 @@
 //! - [`url_filter`] — pluggable hook chain run against every URL the system
 //!   considers (search hits, fetch targets)
 //! - [`filters`] — built-in filter implementations
-//! - [`fetch`] — generic HTTP fetch with SSRF guard + readability extraction
+//! - [`fetch`] — generic HTTP fetch with SSRF guard
+//! - [`extract`] — a fetched page as text: charset, main content as markdown, metadata
 //! - [`audit`] — the `WebAuditRecord` channel + forwarder trait,
 //!   mirroring `audit::mcp::McpAuditRecord`
 //! - [`service`] — orchestration: policy → filter → backend call → audit
@@ -29,10 +30,11 @@
 
 pub mod audit;
 pub mod backend;
+pub mod extract;
 pub mod fetch;
 pub mod filters;
-pub mod mixed_pending;
 pub mod providers;
+pub mod replay_seal;
 pub mod service;
 pub mod settings;
 pub mod types;
@@ -43,11 +45,10 @@ pub use audit::{
     WebAuditRecord,
 };
 pub use backend::Backend;
-pub use mixed_pending::{MixedPendingCache, MixedPendingEntry};
 pub use service::{dispatch_intercept, DispatchOutcome, WebContext, WebSurface};
 pub use settings::{FetchProvider, WebDestinationLists, WebDestinations, WebSettings};
 pub use types::{
-    DeclaredArgs, FetchRequest, FetchResult, ModelErrorCode, Paging, SearchHit, SearchRequest, SearchResult,
+    BotWall, DeclaredArgs, FetchRequest, FetchResult, ModelErrorCode, Paging, SearchHit, SearchRequest, SearchResult,
     StaanMarket, WebError, WebProvider,
 };
 pub use url_filter::{FilterChain, FilterContext, FilterVerdict, UrlFilter};
@@ -130,7 +131,7 @@ const BUILTIN_WEB_TOOLS: [BuiltinTool; 2] = [
     BuiltinTool {
         name: TOOL_WEB_FETCH,
         title: "Fetch a web page",
-        description: "Read one web page: pass its absolute http or https URL, such as one from a web_search result. Returns the page's readable text (HTML is reduced to text; other text types come as they are; any other type is named with its size, not returned), with its final URL after redirects, its content type and the HTTP status the site answered. Long pages: set max_length to receive at most that many characters; a cut result says so and gives next_start_index, to pass as start_index for the rest. Private-network addresses are refused.",
+        description: "Read one web page: pass its absolute http or https URL, such as one from a web_search result. Returns a few header lines (Title, URL after redirects, Published, Language, when known), a blank line, then the page's main content as markdown (navigation, footers and scripts left out); plain text, markdown, JSON and XML come as they are. A page the site answers with an error status, and any other file type (PDF, image, archive), is refused with a code saying so. Long pages: set max_length to receive at most that many characters; a cut result says so and names the start_index to pass for the rest. Private-network addresses are refused.",
         needs_search_backend: false,
     },
 ];

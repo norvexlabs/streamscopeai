@@ -471,6 +471,21 @@ impl SeedLoader {
         self.load_destination_lists_checked().0
     }
 
+    /// The keys the shipped destination-list seeds hold — of each that reads,
+    /// and the name of each file (a seed's file is named by its key), so a
+    /// file that does not read still keeps its key from an admin's list.
+    pub fn destination_list_keys(&self) -> Vec<String> {
+        let dir = self.base_dir.join("destination_lists");
+        let mut keys: Vec<String> = read_dir_sorted(&dir, "json")
+            .iter()
+            .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+            .chain(self.load_destination_lists().into_iter().map(|s| s.key))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
     /// [`Self::load_destination_lists`], and whether every seed file loaded —
     /// a prune of the lists the seed no longer ships may only read a complete
     /// load, or one broken file would delete its list in every tenant.

@@ -27,11 +27,16 @@
 
   const form = useDirtyForm();
   let editing = $state<{ open: boolean; id: string | null }>({ open: false, id: null });
-  let draft = $state({ name: '', description: '', entries: '' });
+  let draft = $state({ name: '', description: '', entries: '', handle: '' });
   let saving = $state(false);
   let formError = $state<string | null>(null);
   let confirmDelete = $state<DestinationList | null>(null);
   let confirmResetAll = $state(false);
+
+  /** How many network presets name `l`: a delete strips it from each. */
+  function presetUses(l: DestinationList): number {
+    return l.used_by.filter((u) => u.consumer === 'preset').length;
+  }
 
   async function load() {
     loading = true;
@@ -47,14 +52,14 @@
   }
 
   function openCreate() {
-    draft = { name: '', description: '', entries: '' };
+    draft = { name: '', description: '', entries: '', handle: '' };
     formError = null;
     editing = { open: true, id: null };
     form.markClean();
   }
 
   function openEdit(l: DestinationList) {
-    draft = { name: l.name, description: l.description, entries: l.entries.join('\n') };
+    draft = { name: l.name, description: l.description, entries: l.entries.join('\n'), handle: l.handle ?? '' };
     formError = null;
     editing = { open: true, id: l.id };
     form.markClean();
@@ -69,9 +74,10 @@
     saving = true;
     formError = null;
     const body = { name: draft.name, description: draft.description, entries: entriesFromText(draft.entries) };
+    const handle = draft.handle.trim();
     const { error } = editing.id
       ? await adminApi.PATCH('/api/v1/admin/destination-lists/{id}', { params: { path: { id: editing.id } }, body })
-      : await adminApi.POST('/api/v1/admin/destination-lists', { body });
+      : await adminApi.POST('/api/v1/admin/destination-lists', { body: handle ? { ...body, handle } : body });
     saving = false;
     if (error) {
       formError = extractError(error);
@@ -153,6 +159,9 @@
             <div class="min-w-0">
               <div class="flex items-center gap-2">
                 <span class="text-sm font-medium text-(--text-primary) truncate">{l.name}</span>
+                {#if l.handle}
+                  <code class="text-[11px] font-mono text-(--text-tertiary)" title="The name network profiles use for this list">{l.handle}</code>
+                {/if}
                 {#if l.seeded && l.is_builtin}
                   <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--bg-primary) text-(--text-secondary) border border-(--border)">built-in</span>
                 {:else if l.seeded}
@@ -200,14 +209,26 @@
     <label class="block text-xs text-(--text-secondary)">Description
       <TextInput bind:value={draft.description} oninput={form.markDirty} class="mt-1" />
     </label>
+    {#if editing.id}
+      <p class="text-xs text-(--text-secondary)">Handle <code class="font-mono text-(--text-primary)">{draft.handle || '—'}</code>
+        — the name network profiles use for this list. It never changes.</p>
+    {:else}
+      <label class="block text-xs text-(--text-secondary)">Handle (optional)
+        <TextInput bind:value={draft.handle} oninput={form.markDirty} mono placeholder="internal-services" class="mt-1" />
+        <span class="block mt-1 text-(--text-tertiary)">The name developers' and preset network profiles use for this list:
+          lowercase letters, digits and <code class="font-mono">-</code>. Empty: made from the name. It never changes.</span>
+      </label>
+    {/if}
     <label class="block text-xs text-(--text-secondary)">Entries, one per line
       <TextArea bind:value={draft.entries} oninput={form.markDirty} mono rows={10} class="mt-1"
         placeholder={'git.corp.example:443,22\n*.corp.example\n10.20.0.0/16:5000'} />
     </label>
     <p class="text-xs text-(--text-tertiary)">
       An entry is a host name, <code class="font-mono">*.suffix</code> (names under it, never the suffix itself), an IP
-      address or a CIDR prefix, then optionally <code class="font-mono">:</code> and ports
-      (<code class="font-mono">443,8000-8100</code>; 443 when absent). The cloud metadata address is never reachable.
+      address, a CIDR prefix or <code class="font-mono">@internet</code> (every public address, nothing private), then
+      optionally <code class="font-mono">:</code> and ports (<code class="font-mono">443,8000-8100</code>; 443 when
+      absent). The cloud metadata address is never reachable. The Web tool does not take a list holding
+      <code class="font-mono">@internet</code>.
     </p>
   </div>
 </FormModal>
@@ -216,9 +237,15 @@
   open={confirmDelete !== null}
   title="Delete destination list"
   message={confirmDelete
-    ? confirmDelete.seeded
-      ? `Delete "${confirmDelete.name}"? It came from the seed, so it is hidden rather than destroyed; "Restore seeded lists" brings it back. It is detached everywhere.`
-      : `Delete "${confirmDelete.name}"? It is removed permanently and detached everywhere.`
+    ? (confirmDelete.seeded
+        ? `Delete "${confirmDelete.name}"? It came from the seed, so it is hidden rather than destroyed; "Restore seeded lists" brings it back. It is detached everywhere.`
+        : `Delete "${confirmDelete.name}"? It is removed permanently and detached everywhere.` +
+          (confirmDelete.handle
+            ? ` A list created later with the handle "${confirmDelete.handle}" is the one developers' own network profiles naming it then reach.`
+            : '')) +
+      (presetUses(confirmDelete) > 0
+        ? ` ${presetUses(confirmDelete)} network preset${presetUses(confirmDelete) === 1 ? '' : 's'} name it, and no longer allow or block it.`
+        : '')
     : ''}
   confirmLabel="Delete"
   destructive

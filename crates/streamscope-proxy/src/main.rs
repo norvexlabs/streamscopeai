@@ -338,7 +338,6 @@ async fn run() -> anyhow::Result<()> {
         proxy_stats: proxy_stats.clone(),
         web_search_clients,
         web_audit_tx: Some(web_audit_tx.clone()),
-        mixed_pending_cache: Arc::new(streamscope_core::web::MixedPendingCache::default()),
         response_cache: Arc::new({
             let max_bytes = proxy_settings().response_cache_max_bytes();
             tracing::info!(
@@ -380,35 +379,18 @@ async fn run() -> anyhow::Result<()> {
         loops_shutdown_token.clone(),
     );
 
-    // Spawn periodic mixed-pending cache pruning. The cache is per-edge and
-    // grows on mixed-pending dispatches; prune at TTL/4 cadence so a quiet
-    // proxy doesn't accumulate stale entries indefinitely.
-    let mixed_pending_handle = {
+    // Spawn the periodic response-cache sweep: TTL-on-read alone would leave
+    // an entry nobody asks for again resident until eviction pressure
+    // reached it.
+    let response_cache_prune_handle = {
         let prune_state = state.clone();
         let token = loops_shutdown_token.clone();
         tokio::spawn(async move {
-            // Sweep cadence: TTL/4 with a 60s floor and 900s (15min) ceiling.
-            let ttl = prune_state.mixed_pending_cache.ttl();
-            let cadence = ttl
-                .checked_div(4)
-                .unwrap_or(std::time::Duration::from_secs(900))
-                .max(std::time::Duration::from_secs(60))
-                .min(std::time::Duration::from_secs(900));
+            let cadence = std::time::Duration::from_secs(900);
             loop {
                 tokio::select! {
                     _ = token.cancelled() => break,
                     _ = tokio::time::sleep(cadence) => {
-                        let pruned = prune_state.mixed_pending_cache.prune_expired();
-                        if pruned > 0 {
-                            tracing::debug!(
-                                pruned,
-                                sessions = prune_state.mixed_pending_cache.session_count(),
-                                "mixed-pending cache pruned expired entries"
-                            );
-                        }
-                        // Response cache shares the sweep: TTL-on-read alone
-                        // would leave an entry nobody asks for again resident
-                        // until eviction pressure reached it.
                         let expired = prune_state.response_cache.prune_expired();
                         if expired > 0 {
                             tracing::debug!(
@@ -699,7 +681,7 @@ async fn run() -> anyhow::Result<()> {
         loops_shutdown_token.cancel();
         let (e, f, g, h) = tokio::join!(
             edge_handle,
-            mixed_pending_handle,
+            response_cache_prune_handle,
             session_prune_handle,
             snapshot_handle,
         );

@@ -3398,16 +3398,11 @@ mod path_table_tests {
     /// `client_file_path` in sync with `seeds/client_profiles/`.
     #[test]
     fn every_seed_display_name_resolves() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../seeds/client_profiles");
+        const SEED_CLIENT_PROFILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/seed_client_profiles.rs"));
+        assert!(SEED_CLIENT_PROFILES.len() >= 10, "the seeds are embedded: {}", SEED_CLIENT_PROFILES.len());
         let mut checked = 0;
-        for entry in std::fs::read_dir(dir).expect("seeds/client_profiles readable") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let profile: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).expect("read seed"))
-                    .expect("seed parses");
+        for (file, text) in SEED_CLIENT_PROFILES {
+            let profile: serde_json::Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{file} parses: {e}"));
             let client_id = profile["id"].as_str().expect("seed has id");
             for template in profile["templates"].as_array().expect("templates array") {
                 let Some(filename) = template["filename"].as_str() else {
@@ -3631,10 +3626,8 @@ mod scope_split_tests {
     /// skip it. Guards the seed against a change that would silently alter that.
     #[test]
     fn continue_seed_is_global_only() {
-        let path =
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../seeds/client_profiles/continue.json");
         let profile: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).expect("read continue seed"))
+            serde_json::from_str(include_str!("../../../../seeds/client_profiles/continue.json"))
                 .expect("continue seed parses");
         let combined = profile["templates"]
             .as_array()

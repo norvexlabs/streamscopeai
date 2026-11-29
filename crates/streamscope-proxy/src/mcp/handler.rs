@@ -10329,8 +10329,8 @@ mod tests {
                 out.push(("tools/list", "tools/list", serde_json::to_value(&list).unwrap()));
                 // A `tools/call` one-shot reply, through `stamp_reply_for_era`.
                 for (name, mut reply) in [
-                    ("search ok", builtin::tool_result(id(), &search, true)),
-                    ("fetch ok", builtin::tool_result(id(), &json!({"final_url": "https://a.test/"}), false)),
+                    ("search ok", builtin::search_result(id(), &search)),
+                    ("fetch ok", builtin::fetch_result(id(), &crate::mcp::virtual_servers::web::tests::a_fetched_page())),
                     (
                         "tool error",
                         builtin::tool_error(id(), &WebError::InvalidArguments("missing field `url`".into()), WebInterceptKind::Fetch),

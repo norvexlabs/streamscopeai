@@ -5,6 +5,155 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.11.98]
+
+### Fixed
+
+- With a web search substitution rule on, an Anthropic client that declared Anthropic's server-side web
+  search can go on with its conversation: the search blocks it sends back are put back as the search the
+  gateway ran and the results the model read. Until now its next request was refused by an Anthropic
+  provider, and the results were lost on any other.
+
+### Changed
+
+- When the model calls a web tool the gateway runs in the same turn as one of the client's own tools, the
+  gateway no longer runs it: the call is held back, and the model asks again once it has the client's
+  results. Nothing is kept between requests for it, so the conversation reads the same on every replica.
+- A web fetch the gateway runs for an Anthropic client's server-side fetch tool reaches the client as
+  Anthropic's web fetch result, the page as a text document, rather than as a search result.
+
+### Removed
+
+- **BREAKING** (Web settings API): the `mixed_pending_cache_ttl_seconds` setting and its
+  **Mixed-Pending Cache TTL** field are gone; nothing is kept between requests any more.
+
+## [2026.11.97]
+
+### Changed
+
+- A web fetch answered by the challenge or refusal of a recognised bot-protection service in front of
+  the site (Cloudflare and AWS WAF among them) is no longer delivered as if it were the page, whatever its
+  status: the model is told which service answered, and the audit records the call as
+  `bot_challenge`.
+
+## [2026.11.96]
+
+### Changed
+
+- After an update from a release before 2026.11.95, `ssai` no longer reads the answer it recorded there
+  about what a workspace offers: the next `ssai run`, `provision` or `sync` asks the gateway again. Until the gateway has
+  answered once, a run made offline reaches the gateway only, but does not apply the workspace's
+  client list, its required sandbox or its turning the container sandbox off.
+
+### Fixed
+
+- On Linux, `ssai provision` and `ssai sync` no longer fail at random with "template render failed …
+  stack limit reached".
+- When a sandboxed run is refused a name that one of your network profiles allows but that resolves only
+  to this machine, its last line now says to allow the address itself, instead of suggesting the name
+  you already allowed.
+- A recorded answer about what a workspace offers that `ssai` cannot read is now said once, rather than
+  ignored silently.
+- Two administrators saving one Portal & clients profile at the same time each see their own change in
+  the audit log, and a reset to the seed made beside a destination list's deletion no longer fails.
+
+## [2026.11.95]
+
+### Added
+
+- Sandbox network profiles. What `ssai run` lets an agent reach besides the gateway is now a named
+  profile: the lists it allows, the lists it blocks, and its own entries — a destination passes when
+  something allows it and nothing blocks it. The workspace's profile is the lists its Portal & clients
+  profile attaches, as before, and stays the default. Beside it, an administrator offers **network
+  presets** (the **Sandbox** section of a Portal & clients profile), and a developer keeps profiles of
+  their own in `network.json` (unless the administrator turns them off): each **inherits** the
+  workspace's or a preset — its allows and blocks plus its own, a block always winning — or stands
+  alone. A run picks `--network <name>`, then, for the container sandbox, `network` in the project's
+  `sandbox.json` (`gateway` only), then the developer's own default, then the workspace's. `ssai network list`, `show`
+  and `check <host>` say which profiles a run may pick, what one allows, and the verdict on a
+  destination with what decided it. When a developer's own profile refuses a destination, the run's
+  last line names the entry to add — or, when a block refused it, says so: no allow undoes a block.
+  A project's `sandbox.json` names only `gateway`: it narrows a run, never widens it.
+- An **Internet** list, seeded: every public address and nothing private (`@internet`, a new kind of
+  entry). A new profile allows it. The Web tool does not take a list holding `@internet`, which it
+  would read as refusing every site.
+- Every destination list has a **handle** — the name profiles use for it: a seeded list's key, else one
+  given when the list is created or made from its name. It never changes; deleting a list an
+  administrator created frees it. A list shows the presets naming it among where it is used.
+- A project's `sandbox.json` holding only `network` names no image: the workspace's default container
+  image applies.
+
+### Changed
+
+- **BREAKING** The sandbox's **Network** setting (Internet / Allowed lists only / Gateway only) is
+  replaced by the lists themselves. A profile set to **Internet** gets the **Internet** list attached as
+  allow and keeps its blocked lists: it reaches what it reached, except a private address range it
+  reached because the **Internal networks** list was detached or edited — Internet leaves every private
+  range out, so attach a list naming those hosts to reach them again. A profile set to **Gateway only**
+  keeps its blocked lists, and the lists it allowed move to a preset named `allowed-lists`. An
+  organization that already had a list named **Internet** gets no seeded one, and its profiles set to
+  Internet keep only their lists: attach one that allows what they should reach. A request still sending
+  the sandbox's `network` setting is refused.
+- **BREAKING** The gateway's guard on outbound requests also refuses IPv6 site-local addresses, the
+  local-use NAT64 prefix `64:ff9b:1::/48` and an IPv4-translated internal address; the seeded
+  **Internal networks** list names those ranges too, and **Internet** leaves them out. On an IPv6-only
+  network whose DNS64 translates into the local-use prefix every public name resolves inside it: list
+  `64:ff9b:1::/48` on each egress list the deployment uses (Settings → Egress), and for the sandbox
+  attach a list allowing `[64:ff9b:1::]/48`.
+- **BREAKING** Every existing Portal & clients profile lets its developers add network profiles of
+  their own, and a standalone one is not bound by the profile's blocked lists. To keep the blocks
+  binding on every run, turn **Let developers add their own network profiles** off on the profile.
+- **BREAKING** `ssai` before this release cannot read what a workspace now offers: `ssai provision` and
+  `ssai sync` fail, and `ssai run` keeps the answer it recorded before, until `ssai update`.
+  `--network` names a profile (`gateway` and `policy` keep their meaning).
+
+## [2026.11.94]
+
+### Changed
+
+- The built-in `web_fetch` reads a page as a person would: its main content as markdown (headings,
+  lists, tables, code and links kept; navigation, menus, footers, cookie banners, scripts and, as far
+  as the page itself shows, text it hides left out; images never written), under a few header lines giving its title, address, date and
+  language. A page is read in the character set it declares, and a page built by JavaScript in the
+  browser says so. **BREAKING** for a client reading `/mcp/web` itself: `web_fetch` now answers this text,
+  no longer a JSON object of the result.
+- A fetched page that answers with an error status (404, 500, …) is no longer handed to the model as
+  content: the model is told `url_not_accessible` with the status, and the audit row records it. A file
+  that is not a web page or text (a PDF, an image, an archive) is refused as `unsupported_content_type`,
+  without being downloaded.
+- The page's title, date and every address it went through are scanned by the guardrail ahead of the
+  page's text, so on a long page they are never past the part the scan covers.
+
+## [2026.11.93]
+
+### Added
+
+- On the VM appliance, the sources SSH accepts can be changed after install: `ssai-stow ssh-allow set
+  CIDR,…` replaces them, and the change is undone unless `ssai-stow ssh-allow confirm`, run over a new SSH
+  connection, keeps it within its window (`--revert-secs`), as for a network change; `ssai-stow ssh-allow`
+  shows them and what set them, and `ssh-allow revert` undoes a change at once.
+- In the `acme` and `dns-cloudflare` TLS modes, every backup (VM appliance and Docker) also holds the
+  front's ACME account and certificates, and restoring it onto a machine rebuilt from the secrets export
+  puts them back, so a rebuild no longer asks Let's Encrypt for them again (it allows 5 duplicate
+  certificates a week). A backup taken before this release restores as before.
+
+### Changed
+
+- A machine rebuilt from the secrets export in the `acme` or `dns-cloudflare` mode keeps its front
+  stopped, its routes not served, until the restore brings its certificates back (or `provision` ends the
+  wait); `status` says so.
+
+### Fixed
+
+- A new VM appliance's first boot no longer stays in its recovery system when the disk's automatic reset
+  runs before the partitions are all recorded (`EFI partition not found`; seen on some clouds). This takes
+  this release's disk images.
+- On the VM appliance, a rollback or a failed upgrade's fallback no longer keeps a service of the newer
+  release; an upgrade refused before it changed anything no longer blocks `rollback` and the next `upgrade`
+  until a reboot.
+- On the VM appliance, `network confirm` is refused once the change's window has ended and its undo failed,
+  and the undo is tried again, rather than keeping a change its window had already ended.
+
 ## [2026.11.92]
 
 ### Added

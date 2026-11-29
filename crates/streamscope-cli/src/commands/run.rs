@@ -13,7 +13,8 @@ use crate::state::{
     gateway_bundle_file, gateway_ca_file, resolve_scope, ClientAccessRecord, ManagedClient, Manifest,
     ManifestScope, Paths, WorkspaceManifest,
 };
-use streamscope_client_templates::destination::{DestinationSet, Policy, Posture};
+use streamscope_client_templates::destination::Policy;
+use streamscope_client_templates::network_profile::GATEWAY;
 
 /// How old the record of what the workspace offers may be before `ssai run`
 /// asks the gateway again.
@@ -34,11 +35,13 @@ pub struct RunArgs {
     /// Podman container, Linux), learn, off.
     #[arg(long, default_value = "auto")]
     pub sandbox: String,
-    /// What the sandbox may reach besides the gateway: `policy` (the
-    /// workspace's, the default) or `gateway` (the gateway only). Wins over
-    /// `network` in the project's sandbox.json. A learn run reaches the
+    /// The network profile: what the sandbox may reach besides the gateway —
+    /// `workspace` (the workspace's), `gateway` (the gateway only), one of
+    /// your administrator's presets or one of your own (`network.json`);
+    /// `ssai network list` shows them. Wins over the docker sandbox's
+    /// sandbox.json `network` and your default. A learn run reaches the
     /// gateway alone.
-    #[arg(long, value_parser = ["gateway", "policy"])]
+    #[arg(long)]
     pub network: Option<String>,
     /// Surface the egress guard's per-connection denial lines (blocked domains,
     /// etc.). Off by default so they can't corrupt the client's terminal UI.
@@ -79,7 +82,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // the attached destination lists beside the gateway (a learn run the
     // gateway alone). Unknown (never
     // recorded, gateway unreachable): the gateway alone.
-    let access = current_access(&resolved).await;
+    let access = current_access(&resolved.access_source()).await;
     if let Some(a) = &access
         && !a.clients.contains(&resolved.client_id)
     {
@@ -116,25 +119,41 @@ pub async fn run(args: RunArgs) -> Result<()> {
              `--sandbox native`"
         );
     }
-    // Only a run that applies the lists reads them: `--sandbox off` applies
-    // none, and a learn run and `--network gateway` reach the gateway alone,
-    // so a block entry this build cannot read refuses none of them.
+    // Only a run that applies a network profile reads one: `--sandbox off`
+    // applies none, and a learn run reaches the gateway alone, so a block
+    // entry this build cannot read refuses neither.
     if args.network.is_some() && choice == SandboxChoice::Off {
-        bail!("`--network` narrows the sandbox, and `--sandbox off` runs without one — drop one of them");
+        bail!("`--network` picks the sandbox's network profile, and `--sandbox off` runs without one — drop one of them");
     }
-    if args.network.as_deref() == Some("policy") && choice == SandboxChoice::Learn {
+    if choice == SandboxChoice::Learn && args.network.as_deref().is_some_and(|n| n != GATEWAY) {
         bail!(
-            "a learn run reaches the gateway alone (its filesystem is left open), so `--network policy` \
-             cannot widen it — drop `--network`"
+            "a learn run reaches the gateway alone (its filesystem is left open), so `--network` cannot \
+             widen it — drop `--network`"
         );
     }
-    let network = match args.network.as_deref() {
-        Some("gateway") => Some(sandbox::NetworkChoice::Gateway),
-        Some(_) => Some(sandbox::NetworkChoice::Policy),
-        None => None,
-    };
-    let destinations =
-        run_destinations(choice, network, || Ok(access.as_ref().map(destinations_of).transpose()?.unwrap_or_default()))?;
+    let (destinations, network_label, local_profile) = run_destinations(choice, || {
+        // The docker sandbox reads the project's sandbox.json for a name.
+        let in_file =
+            if choice == SandboxChoice::Docker { sandbox::docker_network(&resolved.confine_root)? } else { None };
+        let Some(access) = &access else {
+            // Unknown: the gateway alone. A name other than `gateway` cannot
+            // be honoured, and a run is never made on another than it named.
+            let named = args.network.as_deref().map(|n| ("--network", n)).or(in_file.as_deref().map(|n| ("the project's sandbox.json", n)));
+            if let Some((source, name)) = named.filter(|(_, n)| *n != GATEWAY) {
+                bail!("{source} names '{name}', and what this workspace offers is unknown (never recorded, and the gateway did not answer) — run `ssai sync`, or use `--network gateway`");
+            }
+            return Ok((Policy::default(), "nothing else: what this workspace offers is unknown".to_string(), None));
+        };
+        let named = args.network.as_deref().or(in_file.as_deref());
+        let local = super::network::load_for_choice(access, &resolved.host_key, named)?;
+        let choice = super::network::choose(access, local.as_ref(), args.network.as_deref(), in_file.as_deref())?;
+        for w in &choice.warnings {
+            crate::ui::warn("", format_args!("{w}"));
+        }
+        let local = (choice.resolved.kind == streamscope_client_templates::network_profile::Kind::Local)
+            .then(|| choice.resolved.name.clone());
+        Ok((choice.policy(), choice.label(), local))
+    })?;
 
     let command = resolved.command;
     let proxy_origins = resolved.proxy_origins;
@@ -230,7 +249,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
         cwd,
         proxy_origins,
         destinations,
-        network,
+        network_label,
+        local_profile,
         default_image: access.as_ref().and_then(|a| a.sandbox.settings.default_image.clone()),
         env,
         ca_files,
@@ -395,26 +415,42 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
 
 /// What `ssai sandbox prepare` prepares for `client`, resolved as `run`
 /// resolves it (`host` as `--host`): the root the run confines to, the
-/// launch command, and — for a root without a `sandbox.json` — the default
-/// image the client's workspace sets.
+/// launch command, and the default image the client's workspace sets — used
+/// when the root's `sandbox.json` names no image, or there is none.
 pub(crate) async fn sandbox_target(
     client: &str,
     host: Option<&str>,
 ) -> Result<(PathBuf, String, Option<streamscope_client_templates::sandbox_image::DefaultImage>)> {
     let resolved = resolve_client(client, host)?;
-    let default_image = if resolved.confine_root.join(sandbox::DOCKER_SANDBOX_FILE).exists() {
-        None
-    } else {
-        current_access(&resolved).await.and_then(|a| a.sandbox.settings.default_image)
-    };
+    let default_image = current_access(&resolved.access_source()).await.and_then(|a| a.sandbox.settings.default_image);
     Ok((resolved.confine_root.clone(), resolved.command.clone(), default_image))
+}
+
+/// Where what a workspace offers is recorded: the gateway and workspace, the
+/// manifest recording them, and its record.
+struct AccessSource {
+    host_key: String,
+    workspace_id: Option<uuid::Uuid>,
+    manifest_scope: ManifestScope,
+    client_access: Option<ClientAccessRecord>,
+}
+
+impl ResolvedClient {
+    fn access_source(&self) -> AccessSource {
+        AccessSource {
+            host_key: self.host_key.clone(),
+            workspace_id: self.workspace_id,
+            manifest_scope: self.manifest_scope.clone(),
+            client_access: self.client_access.clone(),
+        }
+    }
 }
 
 /// What the client's workspace offers: the record, asked again when it is
 /// older than [`ACCESS_MAX_AGE_MINUTES`] (and recorded); the record as it is
 /// when the gateway cannot be asked, with a warning. `None`: never recorded
 /// and not answered.
-async fn current_access(resolved: &ResolvedClient) -> Option<ClientAccess> {
+async fn current_access(resolved: &AccessSource) -> Option<ClientAccess> {
     let recorded = resolved.client_access.as_ref();
     let fresh = recorded.is_some_and(|r| record_is_fresh(r.fetched_at, chrono::Utc::now()));
     if fresh {
@@ -447,7 +483,7 @@ fn record_is_fresh(fetched_at: chrono::DateTime<chrono::Utc>, now: chrono::DateT
 }
 
 /// Ask the gateway what the workspace offers, and record the answer.
-async fn refresh_access(resolved: &ResolvedClient) -> Result<ClientAccess> {
+async fn refresh_access(resolved: &AccessSource) -> Result<ClientAccess> {
     let workspace_id = resolved.workspace_id.context("no workspace is recorded — re-run: ssai sync")?;
     // The session opens outside the timeout: it may rotate the refresh token,
     // and an answer dropped after the rotation would retire the login.
@@ -464,40 +500,60 @@ async fn refresh_access(resolved: &ResolvedClient) -> Result<ClientAccess> {
     Ok(access)
 }
 
-/// The destinations a run may reach: none applied off the sandbox; the
-/// gateway alone for a learn run — its filesystem is left open, so its egress
-/// stays pinned to the gateway, as its banner says — and with `--network
-/// gateway`; the workspace's lists otherwise. `workspace` reads them, and is
-/// called only for a run that applies them.
+/// The destinations a run may reach, and the banner's name for them: none
+/// applied off the sandbox; the gateway alone for a learn run — its
+/// filesystem is left open, so its egress stays pinned to the gateway, as its
+/// banner says; the chosen network profile otherwise. `chosen` reads it, and
+/// is called only for a run that applies it.
 fn run_destinations(
     choice: SandboxChoice,
-    network: Option<sandbox::NetworkChoice>,
-    workspace: impl FnOnce() -> Result<Policy>,
-) -> Result<Policy> {
-    Ok(match (choice, network) {
-        (SandboxChoice::Off, _) => Policy::default(),
-        (SandboxChoice::Learn, _) | (_, Some(sandbox::NetworkChoice::Gateway)) => {
-            Policy { posture: Posture::Gateway, ..Policy::default() }
-        }
-        _ => workspace()?,
+    chosen: impl FnOnce() -> Result<Chosen>,
+) -> Result<Chosen> {
+    Ok(match choice {
+        SandboxChoice::Off => (Policy::default(), String::new(), None),
+        SandboxChoice::Learn => (Policy::default(), "the gateway-only network profile".to_string(), None),
+        _ => chosen()?,
     })
 }
 
-/// The sandbox's destination policy from what the workspace offers. Entries
-/// come canonical from the gateway. An allowed entry this build cannot read is
-/// left out with a warning (it allows less); a blocked one refuses the run —
-/// leaving it out would allow what the administrator blocked.
-fn destinations_of(access: &ClientAccess) -> Result<Policy> {
-    let (allow, skipped) = DestinationSet::parse_allowed(&access.sandbox.allow);
-    for (e, err) in skipped {
-        crate::ui::warn("", format_args!("ignoring the allowed destination {e:?} ({err})"));
+/// A run's network profile: its policy, the banner's name for it, and its
+/// name when it is one of the developer's own.
+type Chosen = (Policy, String, Option<String>);
+
+/// The gateway (`--host`, when several are provisioned) and what its
+/// workspace offers, for `ssai network`: from the project's manifest, else
+/// the global one; asked again when the record is stale, as `ssai run` does.
+/// With them, the gateway's origins a run always reaches.
+pub(crate) async fn access_for_host(host: Option<&str>) -> Result<(String, ClientAccess, Vec<String>)> {
+    let scope = resolve_scope(None, false, false)?;
+    let mut scopes = Vec::new();
+    if matches!(scope, ManifestScope::Project(_)) {
+        scopes.push(scope);
     }
-    let block = DestinationSet::parse_union(&access.sandbox.block).map_err(|err| {
-        anyhow::anyhow!(
-            "your administrator blocks a destination this ssai cannot read ({err}) — update it: ssai update"
-        )
-    })?;
-    Ok(Policy { allow, block, posture: access.sandbox.settings.network })
+    scopes.push(ManifestScope::Global);
+    for manifest_scope in scopes {
+        let manifest = Manifest::load(&Paths::for_scope(&manifest_scope)?)?;
+        let entries = host_entries(&manifest, host);
+        let (host_key, ws) = match entries.as_slice() {
+            [] => continue,
+            [one] => *one,
+            several => bail!(
+                "several gateways are provisioned here — pick one with --host: {}",
+                several.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        };
+        let source = AccessSource {
+            host_key: host_key.clone(),
+            workspace_id: ws.workspace_id,
+            manifest_scope,
+            client_access: ws.client_access.clone(),
+        };
+        let access = current_access(&source).await.context(
+            "what this workspace offers is not recorded, and the gateway did not answer — run: ssai sync",
+        )?;
+        return Ok((host_key.clone(), access, ws.proxy_origins.clone()));
+    }
+    bail!("no provisioned gateway here{} — `ssai status` lists them", host.map(|h| format!(" matches --host {h:?}")).unwrap_or_default())
 }
 
 /// The files `managed` was provisioned with, as canonical paths on disk (a
@@ -716,25 +772,20 @@ mod tests {
     use super::*;
 
     /// A learn run leaves the filesystem open, so its egress is the gateway
-    /// alone whatever the workspace allows — whatever `--network` says — and
-    /// it reads no list, so an unreadable block does not refuse it; a native
-    /// run keeps the workspace's posture (the positive control), and
-    /// `--network gateway` narrows any confined run.
+    /// alone whatever the workspace allows, and it reads no profile, so an
+    /// unreadable block does not refuse it; a native run uses the chosen
+    /// profile (the positive control); off applies none.
     #[test]
     fn a_learn_run_reaches_the_gateway_alone() {
-        let open = || Ok(Policy { posture: Posture::Open, ..Policy::default() });
-        let unreadable = || -> Result<Policy> { Err(anyhow::anyhow!("a block entry this build cannot read")) };
-        for network in [None, Some(sandbox::NetworkChoice::Policy), Some(sandbox::NetworkChoice::Gateway)] {
-            assert_eq!(run_destinations(SandboxChoice::Learn, network, open).unwrap().posture, Posture::Gateway, "{network:?}");
-            assert_eq!(run_destinations(SandboxChoice::Learn, network, unreadable).unwrap().posture, Posture::Gateway);
-        }
-        assert_eq!(run_destinations(SandboxChoice::Native, None, open).unwrap().posture, Posture::Open);
-        assert!(run_destinations(SandboxChoice::Native, None, unreadable).is_err(), "a run applying the lists reads them");
-        assert_eq!(
-            run_destinations(SandboxChoice::Native, Some(sandbox::NetworkChoice::Gateway), open).unwrap().posture,
-            Posture::Gateway
-        );
-        assert_eq!(run_destinations(SandboxChoice::Off, None, open).unwrap(), Policy::default());
+        let wide = || {
+            Ok((Policy { allow: streamscope_client_templates::destination::DestinationSet::parse(&["@internet"]).unwrap(), ..Policy::default() }, "wide".to_string(), None))
+        };
+        let unreadable = || -> Result<Chosen> { Err(anyhow::anyhow!("a block entry this build cannot read")) };
+        assert!(run_destinations(SandboxChoice::Learn, wide).unwrap().0.is_empty());
+        assert!(run_destinations(SandboxChoice::Learn, unreadable).unwrap().0.is_empty());
+        assert!(!run_destinations(SandboxChoice::Native, wide).unwrap().0.is_empty());
+        assert!(run_destinations(SandboxChoice::Native, unreadable).is_err(), "a run applying a profile reads it");
+        assert_eq!(run_destinations(SandboxChoice::Off, wide).unwrap().0, Policy::default());
     }
 
     fn manifest(json: serde_json::Value) -> crate::state::Manifest {

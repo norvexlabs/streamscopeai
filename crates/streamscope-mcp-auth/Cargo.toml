@@ -28,6 +28,7 @@ arc-swap.workspace = true
 
 [dev-dependencies]
 proptest = "1"
+streamscope-client-templates = { path = "../streamscope-client-templates" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

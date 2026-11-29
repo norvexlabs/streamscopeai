@@ -91,7 +91,6 @@ fn rig_with_metadata_cap(metadata_cap: u32) -> TestRig {
             .unwrap(),
         ),
         web_audit_tx: None,
-        mixed_pending_cache: Arc::new(streamscope_core::web::MixedPendingCache::default()),
         response_cache: Arc::new(
             streamscope_core::proxy::response_cache::ResponseCache::new(1024 * 1024, 16),
         ),

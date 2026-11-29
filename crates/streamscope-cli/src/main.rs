@@ -154,6 +154,10 @@ enum Command {
     /// egress allowed only to the gateway proxy. Requires the current dir to be
     /// provisioned (run `ssai provision` first).
     Run(commands::run::RunArgs),
+    /// The sandbox's network profiles: list them, show what one allows, check
+    /// a destination against one.
+    #[command(subcommand)]
+    Network(commands::network::NetworkCommand),
     /// Set up the Windows sandbox account; manage the docker sandbox's images
     /// and volumes (`ssai run --sandbox docker`).
     #[command(subcommand)]
@@ -297,12 +301,46 @@ fn main() {
         _ => {}
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("build tokio runtime");
-    let result = runtime.block_on(dispatch(cli.command));
-    finish(result);
+    finish(on_cli_runtime(move || dispatch(cli.command)));
+}
+
+/// Run the future `make` returns on the CLI's runtime, on [`on_cli_thread`].
+fn on_cli_runtime<T, F>(make: impl FnOnce() -> F + Send + 'static) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    on_cli_thread(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| anyhow::anyhow!("cannot start the CLI's runtime: {e}"))?;
+        let result = runtime.block_on(make());
+        // Not dropped: a drop waits for every blocking task, a name lookup
+        // left running after its timeout included, before the CLI can exit.
+        runtime.shutdown_background();
+        result
+    })
+}
+
+/// The stack of the thread the CLI's work runs on.
+const CLI_THREAD_STACK: usize = 8 << 20;
+
+/// Run `work` on a thread of [`CLI_THREAD_STACK`]. The template parser checks
+/// the stack it has left before each rule and refuses below 64 KiB; on a
+/// static musl build the main thread's stack reads as only the part mapped so
+/// far (about 128 KiB), so a render deep in a command failed at random. A
+/// thread made here reads its whole stack on every platform. The commands
+/// `main` handles before it (they fork while single-threaded) never reach the
+/// template parser.
+fn on_cli_thread<T: Send + 'static>(work: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+    std::thread::Builder::new()
+        .name("ssai".into())
+        .stack_size(CLI_THREAD_STACK)
+        .spawn(work)
+        .map_err(|e| anyhow::anyhow!("cannot start the CLI's thread: {e}"))?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Run an async subcommand. `RunConfined`, `SandboxInit`, `SandboxSweep`,
@@ -338,6 +376,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
             }
         }
         Command::Run(args) => commands::run::run(args).await,
+        Command::Network(command) => commands::network::run(command).await,
         Command::Sandbox(command) => commands::sandbox::run(command).await,
         Command::Connect { host, port } => sandbox::guard::connect_through(&host, port).await,
         Command::RunConfined { .. }
@@ -372,4 +411,15 @@ fn finish(result: anyhow::Result<()>) -> ! {
         std::process::exit(code);
     }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod cli_thread_tests {
+    /// A command's work sees the stack the CLI's thread was given, far above the
+    /// 64 KiB it refuses below.
+    #[test]
+    fn the_cli_thread_shows_the_parser_its_whole_stack() {
+        let left = super::on_cli_runtime(|| async { Ok(stacker::remaining_stack()) }).unwrap().expect("stack bounds known");
+        assert!(left > super::CLI_THREAD_STACK / 2, "{left} bytes left of {}", super::CLI_THREAD_STACK);
+    }
 }

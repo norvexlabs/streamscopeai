@@ -35,7 +35,6 @@
     substitution_max_parallel: 8,
     substitution_round_max_bytes: 8 * 1024 * 1024,
     substitution_history_max_bytes: 32 * 1024 * 1024,
-    mixed_pending_cache_ttl_seconds: 3600,
   };
 
   /** Staan's markets, as its API lists them; '' sends none (Staan's default). */
@@ -75,7 +74,6 @@
   let substitutionMaxParallel = $state(8);
   let substitutionRoundMaxBytes = $state(DEFAULTS.substitution_round_max_bytes);
   let substitutionHistoryMaxBytes = $state(DEFAULTS.substitution_history_max_bytes);
-  let mixedPendingCacheTtlSeconds = $state(3600);
 
   // Credential state — write-only on the wire. `hasCredential` reflects
   // backend storage; `credentialDraft` is the pending rotation value.
@@ -106,7 +104,6 @@
     substitutionMaxParallel = s.substitution_max_parallel ?? DEFAULTS.substitution_max_parallel;
     substitutionRoundMaxBytes = s.substitution_round_max_bytes ?? DEFAULTS.substitution_round_max_bytes;
     substitutionHistoryMaxBytes = s.substitution_history_max_bytes ?? DEFAULTS.substitution_history_max_bytes;
-    mixedPendingCacheTtlSeconds = s.mixed_pending_cache_ttl_seconds ?? DEFAULTS.mixed_pending_cache_ttl_seconds;
   }
 
   async function load() {
@@ -156,7 +153,6 @@
       substitution_max_parallel: substitutionMaxParallel,
       substitution_round_max_bytes: substitutionRoundMaxBytes,
       substitution_history_max_bytes: substitutionHistoryMaxBytes,
-      mixed_pending_cache_ttl_seconds: mixedPendingCacheTtlSeconds,
       // The Staan key is write-only; null keeps the stored one. While Staan
       // is selected it is sent only when typed (a blank field keeps the stored
       // key); saving another backend clears a stored one (""), which no
@@ -423,15 +419,6 @@
           bind:value={substitutionHistoryMaxBytes}
           min={64 * 1024}
           unit="bytes"
-        />
-        <NumberSetting
-          label="Mixed-Pending Cache TTL"
-          description="Cross-request splicing window. Set to 0 to disable."
-          help="When a single LLM response mixes substitution-bound tool_calls with caller-bound ones, the proxy splices: it runs the substitution side and stashes the caller-bound block for the next request to retrieve. This TTL bounds how long the stash lives — beyond it the partial state is discarded. 0 disables splicing entirely."
-          bind:value={mixedPendingCacheTtlSeconds}
-          min={0}
-          max={86400}
-          unit="sec"
         />
       </div>
     </div>

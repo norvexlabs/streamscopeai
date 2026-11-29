@@ -782,7 +782,8 @@ pub enum DomainEvent {
         /// The original `server_type` the client requested
         /// (`web_search_20250305`, `web_search_preview`, `google_search`).
         server_type: String,
-        /// Canonical executor tool name (`web_search` / `web_fetch`).
+        /// The client's name for the server tool it declared (Anthropic's
+        /// `web_search` / `web_fetch`), which the call is shown under.
         name: String,
         /// Incremental input arguments JSON.
         input_delta: String,
@@ -794,9 +795,17 @@ pub enum DomainEvent {
     ServerToolResult {
         index: usize,
         tool_use_id: String,
+        /// The client's name for the server tool it declared (Anthropic's
+        /// `web_search` / `web_fetch`): which of the protocol's result blocks
+        /// renders it.
+        name: String,
         /// Protocol-agnostic result payload — renderer projects to native
         /// shape per inbound protocol.
         content: serde_json::Value,
+        /// The [`crate::web::replay_seal`] of what the upstream model was sent
+        /// for this call, for a protocol whose result block has an opaque
+        /// member the client returns unchanged. `None` when no key is set.
+        sealed: Option<String>,
     },
     /// Error result for a substitution-loop executor call. Carries the
     /// failure as a model is told it; rendered as a protocol-native error
@@ -804,6 +813,8 @@ pub enum DomainEvent {
     ServerToolError {
         index: usize,
         tool_use_id: String,
+        /// The client's name for the server tool it declared.
+        name: String,
         error_kind: crate::web::ModelErrorCode,
     },
 }

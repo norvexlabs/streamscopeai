@@ -470,7 +470,6 @@ fn passthrough_meta_base(
         session_id: client.session_id.as_deref().map(|sid| {
             content::session_id_from_client(sid, ctx.user.tenant_id, ctx.user.user_id)
         }),
-        conversation_session_id: None,
         user_agent: client.user_agent.clone(),
         detection_method: app.detection_method,
         // The gateway-resolved end client, relayed by the trusted inline key.

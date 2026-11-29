@@ -791,6 +791,28 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
     iconName: 'alert',
   },
+  web_replay_folded: {
+    label: 'Web Replay Folded',
+    help: () => m.badge_help_web_replay_folded(),
+    family: 'web',
+    surfaces: ['llm'],
+    tooltip: (b) => {
+      if (b.code !== 'web_replay_folded') return '';
+      return `${b.count} web tool result${b.count === 1 ? '' : 's'} the client sent back could not be restored as the call the gateway ran and ${b.count === 1 ? 'was' : 'were'} forwarded as marked text instead`;
+    },
+    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    iconName: 'alert',
+  },
+  web_substitution_withheld: {
+    label: 'Substitution Withheld',
+    help: () => m.badge_help_web_substitution_withheld(),
+    family: 'web',
+    surfaces: ['llm'],
+    tooltip: () =>
+      'The model called a web tool beside a call the client runs, in one turn: the web call was withheld and not run (the model asks again once it has the client\'s results)',
+    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    iconName: 'alert',
+  },
   web_substitution_forward_failed: {
     label: 'Substitution Forward Failed',
     help: () => m.badge_help_web_substitution_forward_failed(),

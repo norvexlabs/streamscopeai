@@ -189,17 +189,6 @@ pub struct AppState {
     pub web_audit_tx: Option<
         crate::audit::AuditSender<crate::web::WebAuditRecord>,
     >,
-    /// Cross-request mixed-pending cache. Populated by the substitution
-    /// agent loop when an upstream turn emits both real and intercepted
-    /// `tool_use` blocks: the intercepted call is dispatched for audit and
-    /// the result is parked here so the next request in the same session
-    /// can splice it back into the conversation as a synthesised
-    /// `assistant tool_use → user tool_result` pair (strict reading of
-    /// Decision #4). TTL configured per tenant via
-    /// `web_search.mixed_pending_cache_ttl_seconds`. `Arc` so the agent
-    /// loop and the inbound splice path can share without taking
-    /// `&AppState`.
-    pub mixed_pending_cache: std::sync::Arc<crate::web::MixedPendingCache>,
     /// Response cache for the LLM plane. Only consulted for an alias whose route
     /// binds a cache preset, so an uncached deployment pays nothing for it.
     /// In-memory and per-replica; entries are lost on restart. See
@@ -322,10 +311,6 @@ pub struct RequestMeta {
     /// substitution) stores this same hashed form — never the raw header —
     /// so cross-protocol rows correlate directly on the column.
     pub session_id: Option<uuid::Uuid>,
-    /// The conversation session the session detector gave the request — what
-    /// the mixed-pending park files a result under, for the conversation's
-    /// next turn. `None` where nothing is parked (`/v1/analyze`).
-    pub conversation_session_id: Option<uuid::Uuid>,
     pub user_agent: Option<String>,
     pub detection_method: Option<String>,
     /// Forwarded end-client identity — set only for Inline AI traffic, where a
@@ -1403,22 +1388,6 @@ async fn proxy_handler_inner(
     // Determine if protocol translation is needed
     let needs_translation = client_api_version != upstream_api_version;
 
-    // 7d. Inbound mixed-pending splice. When the prior request in this
-    // conversation emitted both real and intercepted `tool_use` blocks in one
-    // round, the agent loop dispatched the intercepted call and parked the
-    // result in `state.mixed_pending_cache` under the detected session. Drain those entries here and
-    // append a synthesised `assistant tool_use → user tool_result` pair to
-    // the conversation so the model sees what it asked for. No-op when the
-    // cache is empty for this session (the typical case).
-    let mixed_pending_splice_outcome =
-        crate::pipeline::mixed_pending_splice::apply_inbound_mixed_pending_splice(
-            &mut api_request,
-            &state.mixed_pending_cache,
-            ctx.user.tenant_id,
-            session_info.session_id,
-            client_api_version,
-        );
-
     // 8. Apply request transforms (model rewrite, scripts, etc.)
     // Transform diffs are captured whenever content logging is on — there is no
     // separate toggle (the diff lives in the buffered-content path anyway).
@@ -1453,10 +1422,7 @@ async fn proxy_handler_inner(
         Some(&ctx.config.mcp),
         ctx.config.sanitize_tool_names,
         ctx.config.rhai_fail_mode_enum(),
-        // The splice rebuilds the request after its content was extracted:
-        // the extracted keys no longer name its items.
-        (mixed_pending_splice_outcome.spliced_count == 0 && mixed_pending_splice_outcome.failed_count == 0)
-            .then_some(&pre_content),
+        Some(&pre_content),
         Some(session_info.session_id),
         &ctx.config.loop_guard_for(Some(ctx.user.workspace_id)),
     )
@@ -1484,29 +1450,6 @@ async fn proxy_handler_inner(
     // chose and why it is not the one that answered.
     if let Some((from, reason)) = capability_reroute {
         badges.add_capability_rerouted(from, reason);
-    }
-
-    // Surface inbound mixed-pending splice on the audit row: one
-    // `WebSubstitutionMixedPendingSpliced` badge plus per-entry
-    // `mixed_pending_splice` injection blocks. Pairs with the
-    // `WebSubstitutionMixedPending` badge on the prior request that
-    // parked the result. The failed-splice path emits a separate badge
-    // (`MixedPendingSpliceFailed`) so an operator can distinguish folded-in
-    // from data-loss outcomes; the per-entry injection blocks use a
-    // distinct `action` so the audit trail stays unambiguous.
-    if mixed_pending_splice_outcome.spliced_count > 0 {
-        badges.add(crate::audit::badge::AuditBadge::WebSubstitutionMixedPendingSpliced {
-            count: mixed_pending_splice_outcome.spliced_count,
-        });
-        badges.add_modified();
-    }
-    if mixed_pending_splice_outcome.failed_count > 0 {
-        badges.add(crate::audit::badge::AuditBadge::WebSubstitutionMixedPendingSpliceFailed {
-            count: mixed_pending_splice_outcome.failed_count,
-        });
-    }
-    if !mixed_pending_splice_outcome.injection_blocks.is_empty() {
-        injection_blocks.extend(mixed_pending_splice_outcome.injection_blocks);
     }
 
     // Track whether the model-clamp added an injection_block so we can
@@ -2288,13 +2231,11 @@ async fn proxy_handler_inner(
         // Hash the raw `X-Session-Id` into the gateway session UUID — the same
         // form the MCP and A2A handlers store — so `gateway_audit.session_id`
         // correlates across protocols. The raw header stays available above for
-        // the consumers that hash it themselves (session detector, mixed-pending
-        // splice).
+        // the consumers that hash it themselves (the session detector).
         session_id: attr
             .session_id
             .as_deref()
             .map(|sid| content::session_id_from_client(sid, ctx.user.tenant_id, ctx.user.user_id)),
-        conversation_session_id: Some(session_info.session_id),
         user_agent: attr.user_agent,
         detection_method: attr.detection_method,
         client_ip: attr.client_ip,
@@ -3562,7 +3503,6 @@ pub(crate) mod tests {
             key_id: None,
             app_id: None,
             session_id: None,
-            conversation_session_id: None,
             user_agent: None,
             detection_method: None,
             client_ip: None,

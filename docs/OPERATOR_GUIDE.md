@@ -200,6 +200,7 @@ It walks the whole preparation end-to-end, asking what it was not given as a fla
    the other platforms every source, with a warning) and the time zone (`--timezone`, default UTC).
    On a cloud, name the operators' addresses with `--ssh-allow` when yours changes (a dynamic or VPN
    address): SSH from any other is refused, which is the *Lost SSH* case of the recovery playbook.
+   The sources are changed later over SSH (*Changing the SSH sources*).
 3. **The product** — the TLS mode, the five domains, and the install questions: the platform
    administrator's email, the organisation to create and its administrator, and the addresses
    allowed to scrape metrics. Every answer is reviewed before anything is written.
@@ -637,7 +638,10 @@ Postgres is the only state that cannot rebuild itself — certificates, the gate
 container images and seeded configuration all do. A backup is a `pg_dump` encrypted with age as it
 streams and uploaded with rclone to a destination off the VM; nothing is written to the VM's disk —
 unless you choose to keep the backups on the VM and pull them over SSH instead (*Backups kept on
-the appliance*, below).
+the appliance*, below). In the `acme` and `dns-cloudflare` TLS modes each backup also holds the
+front's ACME account and the certificates it was issued, so a VM rebuilt from it (scenario 6) does
+not ask Let's Encrypt for them again, which allows 5 duplicate certificates a week; from a backup
+taken before 2026.11.93 the rebuilt front asks for them.
 
 **The appliance is a single node: its database has no standby and no failover.** Its answer to a
 lost database or a lost VM is this backup and the *Recovery playbook* below (scenario 6), so what
@@ -792,9 +796,10 @@ Scenarios from least to most severe:
    *Zone → DNS → Edit* on the zone: give a new one with `sudo ssai-stow install --given - < token.yaml`
    (*TLS modes*). With `acme`, ports 80/443 must reach the VM and DNS must
    point at it. Let's Encrypt retries on a backoff.
-4. **Lost SSH** — SSH is key-only and there is no password anywhere, so a lost key or an
-   `--ssh-allow` that leaves you out is not repairable from inside: rebuild the VM from the secrets
-   export and the latest backup (scenario 6). Keep a second administrator key somewhere safe.
+4. **Lost SSH** — SSH is key-only and there is no password anywhere, so a lost key or SSH sources
+   that leave you out are not repairable from inside: rebuild the VM from the secrets export and
+   the latest backup (scenario 6). While you can still connect, change the sources before your
+   address does (*Changing the SSH sources*). Keep a second administrator key somewhere safe.
 5. **`ssai-stow` cannot reach the appliance's daemon** — restart the VM from your hypervisor's
    management interface. It is safe: the data, the install's settings and the certificates survive,
    and the boot finishes any job a reboot stopped.
@@ -825,10 +830,12 @@ Scenarios from least to most severe:
    The new VM starts unprovisioned and says so in `status` (`awaiting its data`) until the restore
    loads the data, so nothing is created on the empty database, and it takes **no backup** meanwhile
    — neither the schedule's nor an upgrade's — so the empty machine never lands beside the lost one's
-   backups. A lost VM that kept its backups on itself is restored from your own copy instead:
-   `scp backup.tar <user>@<vm>:`, then `ssh <user>@<vm> ssai-stow restore --input backup.tar
-   --unrecorded --identity - --yes < backup.key` (the private key never lands on the VM), and
-   remove `backup.tar` after it. Restore
+   backups. In the `acme` and `dns-cloudflare` modes its front stays stopped too, its routes not
+   served, until the restore puts the lost VM's certificates back (`status` says the front waits;
+   `ssai-stow provision` ends the wait without them). A lost VM that kept its backups on itself is
+   restored from your own copy instead: `scp backup.tar <user>@<vm>:`, then `ssh <user>@<vm>
+   ssai-stow restore --input backup.tar --unrecorded --identity - --yes < backup.key` (the private
+   key never lands on the VM), and remove `backup.tar` after it. Restore
    before flipping DNS, verify, then flip. Without backups **and** the secrets export, you
    re-provision from scratch and audit history is lost — which is why exporting the secrets and
    running off-VM backups is non-negotiable.
@@ -859,6 +866,7 @@ On the VM (over SSH):
 | `ssai-stow secrets rotate AUTH_SECRET [--stage \| --finish]` | Rotate the signing secret (see *Rotating `AUTH_SECRET`*) |
 | `ssai-stow secrets rotate INTERNAL_SERVICE_SECRET [--yes]` | Replace the internal service secret in one pass (see *Replacing `INTERNAL_SERVICE_SECRET`*) |
 | `ssai-stow network [set \| confirm \| revert \| reset]` | The network settings (see below) |
+| `ssai-stow ssh-allow [set CIDR,… \| confirm \| revert]` | The sources SSH accepts (see *Changing the SSH sources*) |
 | `ssai-stow provision [--set KEY=VALUE]…` | Run provisioning again (idempotent); `--set` corrects a value it recorded (§ E) |
 | `sudo ssai-stow install [--set KEY=VALUE]… [--tls …] [--domains …] [--cert … --key …]` | Change the install's settings (see below); on a VM without an install, make it |
 | `sudo ssai-stow install --given FILE\|-` | The same from a YAML file — `project: streamscopeai`, `inputs` of `KEY: value`, `tls` of `cert`, `key`, `ca` as PEM — read from a file or standard input, keeping a secret off the command line; how `vm create`'s `.given` file is delivered. The Docker install takes it too, and `k8s install` / `k8s upgrade` (without `tls`) |
@@ -924,6 +932,27 @@ can no longer reach the appliance afterwards.
 Two things the appliance cannot do for you: the **DNS records** for its hostnames still point at the
 old address, so update them to match; and with `--tls acme`, the new address must be reachable before
 the next renewal.
+
+### Changing the SSH sources
+
+The sources SSH accepts (`vm create --ssh-allow`) are changed on a running VM over SSH (not from
+the console):
+
+```bash
+ssh <user>@<vm> ssai-stow ssh-allow                                  # what they are, and what set them
+ssh <user>@<vm> ssai-stow ssh-allow set 203.0.113.0/24,2001:db8::/48  # replace them
+ssh -S none <user>@<vm> ssai-stow ssh-allow confirm                  # keep it, over a NEW connection
+```
+
+`set` replaces every source (each with its prefix; `0.0.0.0/0,::/0` accepts every source), and the
+change is undone unless confirmed within its window (90 seconds by default, `--revert-secs`, 30 to
+3600) — also across a restart or a reboot inside the window. Confirm over a **new** SSH connection
+from where you will connect from now on: that proves the new sources let you in (`-S none` keeps
+SSH from reusing the connection that ran `set`, which stays open either way). `ssai-stow ssh-allow
+revert` undoes it at once. A change confirmed here **outranks** `vm create --ssh-allow` and survives
+reboots and upgrades (a rollback to a release before 2026.11.93 boots with the `vm create` sources
+again). To move to an address you do not have yet, set the old and the new together,
+confirm from the new, then set the new alone.
 
 ### Duplicate an install (clone)
 
@@ -1084,10 +1113,14 @@ whole console shares one sign-in limit and one address in the audit trail. Put s
 
 **Internal-egress posture** — which private-network destinations the platform may call. By
 default it reaches none: an address in a private range (RFC 1918, loopback, link-local, unique-local
-IPv6 — typed as an IP literal or reached through a host name that *resolves* there) is refused on
+and site-local IPv6, the local-use NAT64 prefix `64:ff9b:1::/48` — typed as an IP literal or reached
+through a host name that *resolves* there) is refused on
 every outbound path, so nobody inside an organisation can point a provider, an MCP server,
 `web_fetch` or an A2A agent at your internal infrastructure. Public destinations always pass. The
-cloud metadata endpoint (e.g. `169.254.169.254`) is refused **always**, whatever a list says.
+cloud metadata endpoint (e.g. `169.254.169.254`) is refused **always**, whatever a list says. On an
+IPv6-only network whose DNS64 translates into the local-use NAT64 prefix, every public name resolves
+inside `64:ff9b:1::/48`: list that prefix on each kind of outbound call the deployment makes (the
+well-known prefix `64:ff9b::/96` needs nothing — its embedded IPv4 address is checked instead).
 
 The platform super-admin opens what a deployment needs in the console, **Settings → Egress** (the
 SYSTEM tenant, at `https://<console-host>/system`), or with `PATCH /api/v1/admin/global/egress` and an operator key. There is one list
@@ -2134,7 +2167,9 @@ playbook (appliance)*, scenario 6) — it starts without
 provisioning and takes no backup, waiting for your data (`status` says so) — then `restore
 --unrecorded` the backup into it (the new install
 took none of the lost one's backups, so it holds no record to check them against; see § D, *Backup &
-restore*). With `--tls internal`, the new
+restore*). In the `acme` and `dns-cloudflare` modes the backups hold the front's certificates too,
+and the new install's front waits for the restore to put them back, as on the VM (§ D, *Recovery
+playbook (appliance)*, scenario 6). With `--tls internal`, the new
 install keeps the lost one's root, so the clients that trusted it still do. If the database must
 survive the loss of a host, run a managed database or CloudNativePG on Kubernetes (§ F, *Backups,
 HA, and scaling*).

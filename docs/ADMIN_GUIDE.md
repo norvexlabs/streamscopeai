@@ -2221,13 +2221,26 @@ blocked.
 
 **What the model sees.** On `/mcp/web` each tool lists a title, a description saying when to use
 it and what comes back, read-only hints, and — for `web_search` — the shape of its result.
-`web_fetch` returns a page's readable text; a model can ask for at most `max_length` characters
-from `start_index` on, and a page cut short says so and where to resume. The fetch byte cap still
-bounds the whole page. A call that fails — arguments that do not match the tool, an address that may
-not be fetched, a site that does not answer, no search backend, too many requests — is answered as
-a failed tool result the model can act on, starting with a short code (`invalid_tool_input`,
-`url_not_allowed`, `url_not_accessible`, `content_too_large`, `too_many_requests`, `unavailable`)
-followed by what to do; the audit still records it as a failed call with its own category. A call a
+`web_fetch` returns a page as text: a few header lines (its title, its address after redirects, its
+date and language when it states them), then its main content as markdown — headings, paragraphs,
+lists, tables, code and links kept; navigation, menus, footers, cookie banners, scripts and, as far
+as the page itself shows, text it hides left out (the guardrail scans whatever is read); images
+never written. A site that answers in plain text or markdown is read as
+it wrote it. A page is read in the character set it declares. Only
+web pages and text are read (HTML, plain text, markdown, JSON, XML); any other file — a PDF, an image,
+an archive — is not, and a page the site answers with an error status (404, 500, …) is not delivered
+either: the model is told the status. Neither is the challenge or refusal of a bot-protection
+service the gateway recognises in front of the site (Cloudflare and AWS WAF among them, from the
+header each marks its answers with), whatever its status: the model is told which service answered,
+and the audit records the call as `bot_challenge`. Another service's page is read like any page,
+or refused for its error status. The gateway does not try to get past such a service. A page whose content is built by JavaScript in the browser
+says so. A model can ask for at most `max_length` characters from `start_index` on, and a page cut
+short says so and where to resume. The fetch byte cap still bounds the whole page. A call that fails
+— arguments that do not match the tool, an address that may not be fetched, a site that does not
+answer or answers with an error, a file type that is not read, no search backend, too many requests
+— is answered as a failed tool result the model can act on, starting with a short code
+(`invalid_tool_input`, `url_not_allowed`, `url_not_accessible`, `unsupported_content_type`,
+`content_too_large`, `too_many_requests`, `unavailable`) followed by what to do; the audit still records it as a failed call with its own category. A call a
 tool-call rule blocks on `/mcp/web` is still refused as a policy block. A substituted client tool
 keeps its own name and the rule's parameters: the built-in fetch rules offer the optional
 `max_length` and `start_index`, and a rule you edited down to `url` alone keeps working (a cut page
@@ -2235,6 +2248,14 @@ then says only that it was cut). A failed substituted call reaches the model as 
 with the same text. For a provider's server-side search the client receives the provider's own
 failure shape: an Anthropic client an error code from Anthropic's set, an OpenAI Responses client a
 search call marked `failed`, a Gemini client no grounding source for that search.
+
+An Anthropic client sends back, with its next request, the blocks it was given for a search the
+gateway ran; the gateway puts them back into the model's conversation as the search it ran and
+the result the model read. A fetch, a failed search, or a result the client changed is passed on
+as marked text instead (the **Web Replay Folded** badge). When the model calls a web tool the
+gateway runs in the same turn as a tool your user's client runs, the gateway does not run it: the
+call is held back, and the model asks again once it has the client's results (the **Substitution
+Withheld** badge). Nothing is kept between requests for it.
 
 When the gateway runs a provider's server-side web search itself, the limits the client set on
 that tool — a `max_uses`, a domain list, a `user_location`, a code-execution caller (the default of
@@ -2882,20 +2903,28 @@ per line:
 | `git.corp.example` | that exact name |
 | `*.corp.example` | every name under it (`a.corp.example`, `a.b.corp.example`) — never `corp.example` itself; at least two labels (`*.com` is refused) |
 | `10.20.0.0/16`, `10.20.1.7`, `[fd00::]/8` | addresses: an IP-literal destination, or (in the sandbox) the address a name resolves to |
+| `@internet` | every public address — nothing private, shared, loopback, link-local, reserved or multicast, IPv4 or IPv6. It never matches a name: the sandbox resolves the name and checks each address — so on an IPv6-only network whose DNS64 uses the local-use NAT64 prefix `64:ff9b:1::/48`, where every public name resolves inside it, attach a list allowing `[64:ff9b:1::]/48` beside it. The Web tool does not take a list holding it |
 | `…:443,22`, `…:8000-8100` | the ports, after a `:`. Without them, an allowed entry is port 443 only, and a blocked entry is every port — a host you block is blocked whole |
 
 `*`, a prefix of length zero, a scheme or a path are refused when you save, naming the line. The cloud
 metadata address is never reachable, whatever a list says. Lists ship **seeded** for the common
 developer destinations — Docker Hub, GitHub Container Registry, GitHub, GitLab.com, npm, PyPI,
 crates.io, Go modules, Maven Central and Gradle, Ubuntu, Debian and Alpine packages, Microsoft and
-Quay container registries, Kubernetes downloads, Dev Container features — plus **Paste and
-file-sharing sites** and **Internal networks** (the private, shared, loopback and link-local address
-ranges, IPv4 and IPv6), meant to be blocked — attached to every profile created fresh. Deleting it, or
-detaching it from a profile set to **Internet**, lets that profile's sandbox reach every private address. A seeded list behaves like every seeded item: editing it
+Quay container registries, Kubernetes downloads, Dev Container features — plus **Internet** (every
+public address, on every port: allowed on every profile created fresh), **Paste and file-sharing
+sites**, meant to be blocked, and **Internal networks** (the private, shared, loopback and link-local
+address ranges, IPv4 and IPv6 — what **Internet** leaves out), to block when a list naming an internal
+host must still not reach those ranges. Each list has a **handle** — `github`, `company-git` — the name
+network profiles use for it: a seeded list's is its seed's, yours is made from its name unless you give
+one when you create it, and it never changes. A seeded list behaves like every seeded item: editing it
 makes it yours (upgrades leave it alone), **Reset** puts it back, deleting it hides it, and
-**Restore seeded lists** brings back every one. Each list shows where it is attached. Deleting a list
-detaches it everywhere — except the Web tool's only allowed list, whose deletion is refused: without it
-the Web tool would pass every public site. Detach it on the Web tab first.
+**Restore seeded lists** brings back every one — but one whose name or handle a list of yours holds,
+which it names. Each list shows where it is attached, the presets
+naming it included. Deleting a list detaches it everywhere and removes it from every preset naming it
+— a preset that blocked it no longer does — except the Web tool's only allowed list, whose deletion is
+refused: without it the Web tool would pass every public site. Detach it on the Web tab first. A
+deleted seeded list keeps its handle; one you created frees it, and a list created later with that
+handle is the one developers' own profiles naming it then reach.
 
 **Portal & clients** decides what the portal and the CLI offer, per workspace. The page lists the
 **profiles**: the **Default**, which applies to every workspace with no profile of its own, and the
@@ -2903,8 +2932,7 @@ profiles you create for a team. Each line says which workspaces the profile is *
 many clients it offers.
 
 - **New profile** makes an independent copy — of the Default unless you pick another profile, or a
-  fresh one that offers every client, with the sandbox's network set to **Internet** and the
-  **Internal networks** list blocked. A profile owns its whole
+  fresh one that offers every client, with the sandbox allowing the **Internet** list. A profile owns its whole
   content: a later change to the Default does not reach it, and a change to it does not reach the
   Default. The one thing profiles share is a destination list's entries — a profile attaches a list,
   it does not copy it, so editing the list on **Destinations** reaches every profile that attaches it.
@@ -2947,27 +2975,37 @@ Open a profile to edit it:
   **New** means exactly that: the client was added after this profile was created and is not offered
   on it. A profile created afterwards never shows it as new — a copy starts with what its source
   offers, switched on or off. **Offer all** and **Offer none** switch every client in one step.
-- **Sandbox** — what `ssai run` lets an agent reach besides the gateway. The gateway is always
-  reachable. **Network** sets the rest:
-  - **Internet** — every destination a list attached as block does not name. A new organization's
-    Default, a profile created fresh, and a profile reset to the seed start here with **Internal
-    networks** blocked, so the sandbox reaches the internet but not the private address ranges; to let
-    it reach an internal service, remove that service's range from the list (a block always wins). An
-    internal service on a public or global IPv6 address — a developer's machine has one on a dual-stack
-    network — or reached through a NAT64 prefix is not covered: add it to the list.
-  - **Allowed lists only** — a blocked destination is refused, an allowed one permitted, and
-    anything else refused. A profile with no network setting stored reads this way.
-  - **Gateway only** — nothing besides the gateway; the attached lists are kept but not read.
+- **Sandbox** — what `ssai run` lets an agent reach besides the gateway, as **network profiles**. The
+  gateway is always reachable. A profile is the lists it allows, the lists it blocks and its own
+  entries: a destination passes when something allows it and nothing blocks it; a profile allowing
+  nothing reaches the gateway only.
+  - **Workspace network profile** — the lists attached here: what every run uses unless it picks
+    another profile. A new organization's Default, a profile created fresh and a profile reset to the
+    seed allow **Internet**: every public address, nothing private. To let the sandbox reach an
+    internal service, attach a list naming its host beside it — the name's private address is then
+    reached — unless a blocked list (**Internal networks**) names that range: a block always wins.
+  - **Network presets** — named profiles a developer picks for a run (`ssai run --network corp-dev`,
+    or as their own default; a project's `sandbox.json` names only `gateway`), each written
+    as a small JSON document: the lists it allows and blocks by handle (`allow_lists`,
+    `block_lists`), its own entries (`allow`, `block`), a `description`, and `extends`. With
+    `"extends": "workspace"` (or another preset's name) it **inherits** — its base's allows and blocks
+    plus its own, a block always winning; without it, it is **standalone**: only what it says.
+    **Save presets** checks every name, list, base and entry, and refuses the set naming what is
+    wrong. Deleting a list removes it from every preset.
+  - **Let developers add their own network profiles** (on by default) — a developer may keep profiles
+    of their own on their machine, in the same JSON form, each inheriting the workspace's or a preset,
+    or standalone; they choose one per run or as their default. On, every developer's `ssai` receives
+    every destination list (with its entries), so their profiles can name any. Off, their file is not
+    read, naming one of its profiles refuses the run, and `ssai` receives only the lists the
+    workspace's profile and the presets name.
 
-  A developer can narrow a run to the gateway alone (`ssai run --network gateway`, or, for the
-  container sandbox, `"network": "gateway"` in the project's `sandbox.json`; `--network policy` takes
-  the profile's again), never widen it. **Use the developer defaults** attaches, in one step, Docker Hub, GitHub Container
+  `ssai network list` shows a developer what they may pick, `ssai network show` what a profile
+  allows, `ssai network check <host>` the verdict on one destination. **Use the developer defaults** attaches, in one step, Docker Hub, GitHub Container
   Registry, GitHub, npm and Yarn, PyPI, crates.io, Go modules, Maven Central and Gradle and Ubuntu
   packages as allow, and the paste sites as block — each stays detachable; the other seeded lists
   (GitLab.com, Debian and Alpine packages, Microsoft and Quay registries, Kubernetes, Dev Container
   features) are yours to attach. Add your own internal services (registry, git server, artifact mirror) as a list of
-  your own and attach it beside them — and, while **Internal networks** is blocked, remove their
-  ranges from it: a block on an address wins over an allowed name. **Require the sandbox** refuses `ssai run --sandbox off` and `--sandbox learn`
+  your own and attach it beside them — or offer it in a preset, for the teams that need it. **Require the sandbox** refuses `ssai run --sandbox off` and `--sandbox learn`
   (which leaves the filesystem unconfined); on Windows and FreeBSD the developer first runs `ssai sandbox setup` once
   (see [The Windows sandbox](PORTAL_GUIDE.md#the-windows-sandbox) and [The FreeBSD sandbox](PORTAL_GUIDE.md#the-freebsd-sandbox) in the Portal Guide). **Allow the container sandbox** (on by default) lets developers
   run `ssai run --sandbox docker`, which starts the agent in a container on their Linux machine; turned
@@ -3020,7 +3058,8 @@ Open a profile to edit it:
   Finance's, whichever view they open. A session with no workspace follows the Default.
 
 The developers' CLI picks a change up on its next `ssai sync`, or on its next `ssai run` once its
-copy is an hour old. A CLI that has never received the settings and cannot reach the gateway runs
+copy is an hour old. A CLI that has never received the settings — or, just updated, holds only an earlier release's copy —
+and cannot reach the gateway runs
 with the gateway as its only destination, and cannot apply the client and sandbox requirements until
 it reaches it — nor can the tool reach its model.
 

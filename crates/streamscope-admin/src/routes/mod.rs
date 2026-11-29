@@ -926,6 +926,22 @@ pub enum ApiErrorCode {
     /// `FIGURE_SORT_MAX_DAYS` to its end: the order sorts every row of the
     /// window before the first page is known. Append-only.
     SortNeedsWindow,
+    /// Another destination list of the tenant (a deleted seeded one
+    /// included) holds the handle. Append-only.
+    DestinationListHandleTaken,
+    /// A destination list's handle is not lowercase letters, digits and `-`
+    /// (at most 63), or an update sends one: a handle never changes.
+    /// Append-only.
+    DestinationListHandleInvalid,
+    /// A list holding `@internet` attached to the Web tool, or `@internet`
+    /// added to a list the Web tool attaches. Append-only.
+    DestinationInternetNotForWeb,
+    /// A client-access preset is refused: a bad or reserved name, too many,
+    /// an unknown list handle or base, a cycle, a chain too deep, or an
+    /// entry that does not read. Append-only.
+    NetworkPresetInvalid,
+    /// Two presets of one client-access profile share a name. Append-only.
+    NetworkPresetNameTaken,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.

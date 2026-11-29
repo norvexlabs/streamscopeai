@@ -105,6 +105,9 @@ windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Ole"
 # against the server's verifier.
 streamscope-mcp-auth = { path = "../streamscope-mcp-auth" }
 proptest = "1"
+# The stack probe the template parser (pest) reads: keep it the version pest
+# depends on, so the test measures what the parser measures.
+stacker = "0.1"
 
 [lints]
 workspace = true

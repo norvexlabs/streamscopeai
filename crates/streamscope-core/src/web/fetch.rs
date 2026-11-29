@@ -9,12 +9,13 @@
 //!      that re-vets each resolved name against the internal-address list.
 //!      `Policy::custom` enforces the [`MAX_REDIRECTS`] cap and records the
 //!      chain for audit.
-//!   4. GET with bounded body read (`web_search.fetch_max_bytes`); abort
+//!   4. A bot wall's answer, a non-2xx answer or a type the gateway does not read is refused
+//!      without reading its body ([`Fetch::refused`]); the service decides it
+//!      after the redirect hops pass the URL filters.
+//!   5. GET with bounded body read (`web_search.fetch_max_bytes`); abort
 //!      with [`super::WebError::Oversized`] beyond the cap.
-//!   5. Tag-strip + entity-decode + whitespace-normalise to "extracted_text"
-//!      when content-type is `text/html`. Other text content types pass
-//!      through. Binary content types return the byte length only (no
-//!      extraction).
+//!   6. [`super::extract`]: decoded by charset; HTML as its main content in
+//!      markdown with its metadata, on a blocking thread.
 
 use std::sync::{Arc, Mutex};
 
@@ -28,15 +29,39 @@ use streamscope_mcp_auth::ssrf::{
 /// egress list lists it.
 const EGRESS: Egress = Egress::Surface(Surface::Web);
 
-use super::types::{FetchRequest, FetchResult, WebError};
+use super::extract::{self, ContentClass};
+use super::types::{BotWall, FetchRequest, FetchResult, WebError};
 
 /// Max redirect hops the fetcher follows. Tight on purpose — most
 /// legitimate fetches don't need more than 2–3 hops.
 pub const MAX_REDIRECTS: usize = 5;
 
-/// Built-in fetcher. SSRF + bounded body + extraction. Returns the result
-/// and the raw body bytes (caller persists raw bytes into
-/// `audit_media_blobs` when `media_blob_storage_enabled`).
+/// What a fetch asks for: markdown first, then HTML, then text.
+pub const ACCEPT: &str =
+    "text/markdown;q=1, text/html;q=0.9, application/xhtml+xml;q=0.9, text/plain;q=0.7, */*;q=0.1";
+
+/// A fetch's outcome once a response arrived.
+pub struct Fetch {
+    /// The envelope (URLs, type, status, hops) and, unless refused, the page.
+    pub result: FetchResult,
+    /// The body as received (empty when refused).
+    pub raw: bytes::Bytes,
+    /// Why the page is not delivered: a bot-protection service answered
+    /// ([`WebError::BotChallenge`], whatever the status), a non-2xx status
+    /// ([`WebError::UpstreamError`]) or a type the gateway does not read
+    /// ([`WebError::UnsupportedContentType`]).
+    pub refused: Option<WebError>,
+}
+
+/// Extractions running at once: one per worker thread. A blocking extraction
+/// cannot be cancelled, so it is bounded by its output budget and this gate —
+/// whose permit the blocking task itself holds, so a fetch dropped mid-way
+/// (a cancelled call, a client gone) frees it only when the extraction ends.
+static EXTRACT_GATE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(crate::runtime::worker_threads(crate::runtime::Role::DataPlane).max(1)))
+});
+
+/// Built-in fetcher. SSRF + bounded body + extraction.
 ///
 /// An internal target (RFC 1918 / loopback / link-local) is reached only when
 /// the platform's `web` egress list lists it; the scheme allowlist (http /
@@ -44,7 +69,7 @@ pub const MAX_REDIRECTS: usize = 5;
 pub async fn fetch_builtin(
     req: &FetchRequest,
     cap_bytes: u64,
-) -> Result<(FetchResult, bytes::Bytes), WebError> {
+) -> Result<Fetch, WebError> {
     // The administrator's cap on the whole body; what a caller asks for is a
     // slice of the extracted text, cut after extraction.
     let cap = cap_bytes;
@@ -103,6 +128,7 @@ pub async fn fetch_builtin(
     let resp = match client
         .get(parsed_initial.clone())
         .header(reqwest::header::USER_AGENT, "streamscope-web/1")
+        .header(reqwest::header::ACCEPT, ACCEPT)
         .send()
         .await
     {
@@ -139,37 +165,74 @@ pub async fn fetch_builtin(
         .unwrap_or("application/octet-stream")
         .to_string();
 
-    let bytes = read_capped_body(resp, cap).await?;
-    let raw_size = bytes.len();
-    let extracted = if is_html(&content_type) {
-        extract_text_from_html(&bytes)
-    } else if is_text(&content_type) {
-        String::from_utf8_lossy(&bytes).into_owned()
-    } else {
-        format!("[binary content: type={content_type}, size={raw_size} bytes]")
-    };
-    let extracted_size = extracted.len();
-
     let redirect_chain = redirect_chain.lock().unwrap().clone();
+    let class = extract::classify(&content_type);
+    let mut result = FetchResult {
+        url: req.url.clone(),
+        final_url: final_url.to_string(),
+        content_type,
+        status: status.as_u16(),
+        extracted_text: String::new(),
+        redirect_chain,
+        extracted_size: 0,
+        raw_size: 0,
+        // The whole text, until the service cuts the slice asked for.
+        start_index: 0,
+        total_length: 0,
+        next_start_index: None,
+        notice: None,
+        title: None,
+        description: None,
+        site_name: None,
+        language: None,
+        published_at: None,
+        extraction_notice: None,
+    };
+    // Neither body is read: the page is not delivered whatever it holds.
+    let refused = if let Some(by) = BotWall::of(resp.headers().keys().map(|n| n.as_str())) {
+        Some(WebError::BotChallenge { status: status.as_u16(), by })
+    } else if !status.is_success() {
+        Some(WebError::UpstreamError { status: Some(status.as_u16()), detail: format!("the page answered HTTP {}", status.as_u16()) })
+    } else if let ContentClass::Unsupported(class) = class {
+        Some(WebError::UnsupportedContentType { class, content_type: result.content_type.clone() })
+    } else {
+        None
+    };
+    if refused.is_some() {
+        return Ok(Fetch { result, raw: bytes::Bytes::new(), refused });
+    }
 
-    Ok((
-        FetchResult {
-            url: req.url.clone(),
-            final_url: final_url.to_string(),
-            content_type,
-            status: status.as_u16(),
-            extracted_text: extracted,
-            redirect_chain,
-            extracted_size,
-            raw_size,
-            // The whole text, until the service cuts the slice asked for.
-            start_index: 0,
-            total_length: 0,
-            next_start_index: None,
-            notice: None,
-        },
-        bytes,
-    ))
+    let bytes = read_capped_body(resp, cap).await?;
+    result.raw_size = bytes.len();
+    let extracted = extract_off_thread(bytes.clone(), result.content_type.clone(), class, final_url, cap).await?;
+    result.extracted_size = extracted.text.len();
+    result.extracted_text = extracted.text;
+    result.extraction_notice = extracted.notice;
+    let extract::Metadata { title, description, site_name, language, published_at } = extracted.meta;
+    result.title = title;
+    result.description = description;
+    result.site_name = site_name;
+    result.language = language;
+    result.published_at = published_at;
+    Ok(Fetch { result, raw: bytes, refused: None })
+}
+
+/// [`extract::extract`] on a blocking thread, behind [`EXTRACT_GATE`].
+async fn extract_off_thread(
+    body: bytes::Bytes,
+    content_type: String,
+    class: ContentClass,
+    page_url: reqwest::Url,
+    cap: u64,
+) -> Result<extract::Extracted, WebError> {
+    let permit =
+        EXTRACT_GATE.clone().acquire_owned().await.map_err(|_| WebError::Internal("extract gate closed".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _held = permit;
+        extract::extract(&body, &content_type, class, &page_url, cap)
+    })
+        .await
+        .map_err(|e| WebError::Internal(format!("extract: {e}")))
 }
 
 /// Stream the response body with a hard byte cap, mapping the shared
@@ -203,173 +266,10 @@ pub(crate) fn map_ssrf(e: SsrfError) -> WebError {
     }
 }
 
-fn is_html(ct: &str) -> bool {
-    ct.starts_with("text/html") || ct.starts_with("application/xhtml")
-}
-
-fn is_text(ct: &str) -> bool {
-    ct.starts_with("text/")
-        || ct.starts_with("application/json")
-        || ct.starts_with("application/xml")
-        || ct.contains("+json")
-        || ct.contains("+xml")
-}
-
-/// Cheap HTML→text extraction. Strips `<script>` and `<style>` blocks,
-/// removes all remaining tags, decodes a small set of HTML entities, and
-/// normalises whitespace. Navigation, footers and links are not told apart
-/// from the page's own content.
-pub fn extract_text_from_html(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes).into_owned();
-
-    // Strip `<script>...</script>` and `<style>...</style>` (case-insensitive)
-    // including their bodies. Without this, JS source pollutes the extract.
-    let s = strip_block(&s, "script");
-    let s = strip_block(&s, "style");
-
-    // Strip remaining tags.
-    let mut out = String::with_capacity(s.len() / 2);
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-
-    // Decode common entities.
-    let decoded = decode_entities(&out);
-
-    // Collapse runs of whitespace; preserve paragraph breaks.
-    collapse_whitespace(&decoded)
-}
-
-fn strip_block(s: &str, tag: &str) -> String {
-    let lower = s.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut out = String::with_capacity(s.len());
-    let mut idx = 0;
-    while idx < s.len() {
-        if let Some(rel) = lower[idx..].find(&open) {
-            let abs = idx + rel;
-            out.push_str(&s[idx..abs]);
-            // Find the closing `>` of the opening tag.
-            let after_open_lt = abs + 1;
-            let scan_lower = &lower[after_open_lt..];
-            let Some(open_close_rel) = scan_lower.find('>') else {
-                // Malformed; emit rest verbatim and stop.
-                out.push_str(&s[abs..]);
-                return out;
-            };
-            let after_open_tag = after_open_lt + open_close_rel + 1;
-            // Find `</tag>` after the opening tag.
-            if let Some(close_rel) = lower[after_open_tag..].find(&close) {
-                idx = after_open_tag + close_rel + close.len();
-            } else {
-                // No closing — drop the rest of the document.
-                return out;
-            }
-        } else {
-            out.push_str(&s[idx..]);
-            return out;
-        }
-    }
-    out
-}
-
-fn decode_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#039;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut last_was_space = false;
-    let mut blank_lines = 0;
-    for line in s.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if blank_lines == 0 && !out.is_empty() {
-                out.push('\n');
-            }
-            blank_lines += 1;
-            last_was_space = false;
-            continue;
-        }
-        blank_lines = 0;
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        for ch in trimmed.chars() {
-            if ch.is_whitespace() {
-                if !last_was_space {
-                    out.push(' ');
-                    last_was_space = true;
-                }
-            } else {
-                out.push(ch);
-                last_was_space = false;
-            }
-        }
-    }
-    out.trim().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::assert_matches;
-
-    #[test]
-    fn extract_strips_script_and_style() {
-        let html = b"<html><head><style>body{color:red}</style></head>\
-            <body><p>Hello</p><script>alert('x')</script></body></html>";
-        let out = extract_text_from_html(html);
-        assert!(!out.contains("color:red"));
-        assert!(!out.contains("alert"));
-        assert!(out.contains("Hello"));
-    }
-
-    #[test]
-    fn extract_decodes_entities() {
-        let html = b"<p>Tom &amp; Jerry &lt;rocks&gt; &nbsp;here</p>";
-        let out = extract_text_from_html(html);
-        assert!(out.contains("Tom & Jerry"));
-        assert!(out.contains("<rocks>"));
-    }
-
-    #[test]
-    fn extract_collapses_whitespace() {
-        let html = b"<p>line1</p>\n\n\n<p>line2   spaces</p>";
-        let out = extract_text_from_html(html);
-        // Single blank between paragraphs, single space inside a line.
-        assert!(out.contains("line1"));
-        assert!(out.contains("line2 spaces"));
-        assert!(!out.contains("line2   spaces"));
-    }
-
-    #[test]
-    fn extract_handles_malformed_input_without_panic() {
-        let html = b"<p>unclosed <script>alert(1)";
-        let _ = extract_text_from_html(html);
-    }
-
-    #[test]
-    fn is_html_classifier() {
-        assert!(is_html("text/html"));
-        assert!(is_html("text/html; charset=utf-8"));
-        assert!(is_html("application/xhtml+xml"));
-        assert!(!is_html("application/json"));
-    }
 
     #[test]
     fn redirect_ip_literal_refused_when_internal() {
@@ -409,17 +309,101 @@ mod tests {
         list_every_private_address_for_web();
         for url in ["http://169.254.169.254/latest/meta-data", "http://[fd00:ec2::254]/"] {
             let req = FetchRequest { url: url.to_string(), max_length: None, start_index: None };
-            assert_matches!(fetch_builtin(&req, 1024).await, Err(WebError::SsrfRefused(_)), "{url}");
+            assert_matches!(fetch_builtin(&req, 1024).await.err(), Some(WebError::SsrfRefused(_)), "{url}");
         }
     }
 
-    #[test]
-    fn is_text_classifier() {
-        assert!(is_text("text/plain"));
-        assert!(is_text("application/json"));
-        assert!(is_text("application/ld+json"));
-        assert!(is_text("text/markdown"));
-        assert!(!is_text("application/octet-stream"));
-        assert!(!is_text("image/png"));
+    /// One HTTP answer from a loopback server; the request it read comes back
+    /// on the channel.
+    async fn serve(head: &str, body: &[u8]) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        list_every_private_address_for_web();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/page", listener.local_addr().unwrap());
+        let mut answer = format!("{head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        answer.extend_from_slice(body);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            sock.write_all(&answer).await.unwrap();
+        });
+        (url, rx)
+    }
+
+    fn get(url: &str) -> FetchRequest {
+        FetchRequest { url: url.to_string(), max_length: None, start_index: None }
+    }
+
+    #[tokio::test]
+    async fn a_page_is_read_as_markdown_with_its_metadata_and_the_request_says_what_it_accepts() {
+        let page = "<title>Café</title><h1>Café</h1><p>Crème &amp; <a href='/x'>sucre</a></p>";
+        let (url, request) = serve(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=windows-1252",
+            &encoding_rs::WINDOWS_1252.encode(page).0,
+        )
+        .await;
+        let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
+        assert!(f.refused.is_none());
+        assert_eq!(f.result.title.as_deref(), Some("Café"));
+        let base = url.trim_end_matches("/page");
+        assert_eq!(f.result.extracted_text, format!("# Café\n\nCrème & [sucre]({base}/x)"));
+        assert_eq!(f.result.extracted_size, f.result.extracted_text.len());
+        assert_eq!(f.result.raw_size, f.raw.len());
+        let request = request.await.unwrap().to_ascii_lowercase();
+        assert!(request.contains(&format!("accept: {}", ACCEPT.to_ascii_lowercase())), "{request}");
+    }
+
+    /// A non-2xx answer is refused with its status and its body is not read;
+    /// a 2xx one is read (positive control above).
+    #[tokio::test]
+    async fn a_non_2xx_answer_is_refused_with_its_status() {
+        for status in ["404 Not Found", "500 Internal Server Error", "410 Gone"] {
+            let (url, _) = serve(&format!("HTTP/1.1 {status}\r\nContent-Type: text/html"), b"<p>error page text</p>").await;
+            let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
+            let code: u16 = status[..3].parse().unwrap();
+            assert_matches!(&f.refused, Some(WebError::UpstreamError { status: Some(s), .. }) if *s == code, "{status}");
+            assert_eq!((f.result.extracted_text.as_str(), f.raw.len(), f.result.status), ("", 0, code));
+        }
+    }
+
+    /// A bot wall's answer is refused naming the service, whatever its
+    /// status — AWS WAF challenges with a 202 — and its body is not read;
+    /// the same 403 without a marker is an error status (positive control).
+    #[tokio::test]
+    async fn a_bot_walls_answer_is_refused_naming_it_whatever_its_status() {
+        for (head, by, code) in [
+            ("HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge", BotWall::Cloudflare, 403),
+            ("HTTP/1.1 403 Forbidden\r\nx-vercel-mitigated: deny", BotWall::Vercel, 403),
+            ("HTTP/1.1 202 Accepted\r\nx-amzn-waf-action: challenge", BotWall::AwsWaf, 202),
+            ("HTTP/1.1 405 Method Not Allowed\r\nx-amzn-waf-action: captcha", BotWall::AwsWaf, 405),
+        ] {
+            let (url, _) = serve(&format!("{head}\r\nContent-Type: text/html"), b"<p>prove you are human</p>").await;
+            let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
+            assert_matches!(&f.refused, Some(WebError::BotChallenge { status, by: b }) if *status == code && *b == by, "{head}");
+            assert_eq!((f.result.extracted_text.as_str(), f.raw.len(), f.result.status), ("", 0, code));
+        }
+        let (url, _) = serve("HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html", b"<p>no</p>").await;
+        let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
+        assert_matches!(&f.refused, Some(WebError::UpstreamError { status: Some(403), .. }));
+        let (url, _) = serve("HTTP/1.1 202 Accepted\r\nContent-Type: text/html", b"<p>queued</p>").await;
+        assert!(fetch_builtin(&get(&url), 1 << 20).await.unwrap().refused.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_type_the_gateway_does_not_read_is_refused_by_its_class() {
+        for (ct, class) in [("application/pdf", "pdf"), ("image/png", "image"), ("application/octet-stream", "binary")] {
+            let (url, _) = serve(&format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}"), b"%PDF-1.7 bytes").await;
+            let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
+            assert_matches!(&f.refused, Some(WebError::UnsupportedContentType { class: c, .. }) if *c == class, "{ct}");
+            assert_eq!(f.raw.len(), 0);
+        }
+        // Positive control: a text type is read.
+        let (url, _) = serve("HTTP/1.1 200 OK\r\nContent-Type: application/json", br#"{"a": 1}"#).await;
+        let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
+        assert!(f.refused.is_none());
+        assert_eq!(f.result.extracted_text, r#"{"a": 1}"#);
     }
 }

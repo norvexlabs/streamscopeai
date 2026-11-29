@@ -86,17 +86,23 @@ pub enum Tier {
     Docker,
 }
 
-/// What a developer asks of a run's network: the workspace's policy, or
-/// the gateway only. It only ever narrows the workspace's posture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NetworkChoice {
-    Gateway,
-    Policy,
-}
-
 /// A project's container-sandbox file, relative to its root.
+#[cfg(target_os = "linux")]
 pub const DOCKER_SANDBOX_FILE: &str = ".streamscopeai/sandbox.json";
+
+/// The network profile the project's `sandbox.json` names for the docker
+/// sandbox, if any; none without the file.
+pub fn docker_network(root: &Path) -> Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        podman::config::network_of(root)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        Ok(None)
+    }
+}
 
 /// Everything needed to launch one confined client.
 pub struct LaunchSpec {
@@ -108,15 +114,15 @@ pub struct LaunchSpec {
     pub cwd: PathBuf,
     /// Gateway proxy origins (`scheme://host[:port]`) — always reachable.
     pub proxy_origins: Vec<String>,
-    /// What else the client may reach: the workspace's destination lists,
-    /// under its posture (narrowed to the gateway by `--network gateway`, and
-    /// for a learn run, which [`launch`] pins to the gateway whatever it is
-    /// handed).
+    /// What else the client may reach: the chosen network profile's policy
+    /// (empty for a learn run, which [`launch`] pins to the gateway whatever
+    /// it is handed).
     pub destinations: streamscope_client_templates::destination::Policy,
-    /// `--network`, when given: it wins over the project's sandbox.json (read
-    /// by the container tier, Linux only; the posture already carries it).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub network: Option<NetworkChoice>,
+    /// The banner's name for that profile.
+    pub network_label: String,
+    /// The developer's own profile in use (`network.json`), by name: what
+    /// the sandbox refused is then suggested as entries to add to it.
+    pub local_profile: Option<String>,
     /// The workspace's default container image, for a project without a
     /// `sandbox.json` (read by the container tier, Linux only).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -383,7 +389,7 @@ fn print_sandbox_banner(spec: &LaunchSpec, tier: Tier) {
                 "ssai: sandbox=native — filesystem confined to {}, egress only to {}{}",
                 spec.project_root.display(),
                 spec.proxy_origins.join(", "),
-                destinations_note(&spec.destinations),
+                destinations_note(spec),
             );
             // Landlock grants a tree whole: nothing inside the project can be
             // held read-only (`protect`), which the other backends do.
@@ -407,23 +413,73 @@ fn print_sandbox_banner(spec: &LaunchSpec, tier: Tier) {
     }
 }
 
-/// The banner's account of the posture and the destination lists, empty
-/// when the gateway alone is reached.
-fn destinations_note(policy: &streamscope_client_templates::destination::Policy) -> String {
-    use streamscope_client_templates::destination::Posture;
-    let (allow, block) = (policy.allow.len(), policy.block.len());
-    match policy.posture {
-        Posture::Gateway => return String::new(),
-        Posture::Open if block == 0 => return " and any other destination".to_string(),
-        Posture::Open => return format!(" and any destination but {block} blocked"),
-        Posture::Listed => {}
+/// The end-of-run line naming what the sandbox refused (`host:port` each),
+/// and what to do. With one of the developer's own profiles: the entries
+/// nothing allowed, to add to its `allow`; an allowed name that resolved only
+/// to a local address, whose address must be allowed instead; a block's
+/// refusal said apart — no allow undoes a block, and `ssai network check`
+/// names which one. Otherwise: another profile or the administrator.
+fn refused_note(spec: &LaunchSpec, refused: &[guard::Refused]) -> Option<String> {
+    if refused.is_empty() {
+        return None;
     }
-    match (allow, block) {
-        (0, 0) => String::new(),
-        (a, 0) => format!(" and {a} allowed destination(s)"),
-        (0, b) => format!(" ({b} blocked destination(s))"),
-        (a, b) => format!(" and {a} allowed destination(s), {b} blocked"),
+    use guard::RefusedWhy;
+    let quoted = |why: RefusedWhy| {
+        refused.iter().filter(|r| r.why == why).map(|r| format!("{:?}", r.dest)).collect::<Vec<_>>()
+    };
+    let what = match &spec.local_profile {
+        Some(name) => {
+            let (open, local, blocked) =
+                (quoted(RefusedWhy::Unlisted), quoted(RefusedWhy::LocalOnly), quoted(RefusedWhy::Blocked));
+            let mut parts = Vec::new();
+            if !open.is_empty() {
+                parts.push(format!(
+                    "to reach {}, add it to the `allow` of your profile '{name}' in {}",
+                    open.join(", "),
+                    crate::commands::network::FILE
+                ));
+            }
+            if !local.is_empty() {
+                parts.push(format!(
+                    "{} resolved to a local address, which a name never reaches: allow that address itself in your \
+                     profile '{name}' (`ssai network check <host>` names it)",
+                    local.join(", ")
+                ));
+            }
+            if !blocked.is_empty() {
+                parts.push(format!(
+                    "a block refused {} — an allow does not undo it (`ssai network check <host>` names the block; the cloud metadata address is never reached)",
+                    blocked.join(", ")
+                ));
+            }
+            parts.join("; ")
+        }
+        None => {
+            let local = quoted(RefusedWhy::LocalOnly);
+            let mut what = "use a network profile that allows them (`ssai network list`), or ask your administrator to \
+                            add what the project needs to an allowed destination list"
+                .to_string();
+            if !local.is_empty() {
+                what.push_str(&format!(
+                    "; {} resolved to a local address, which a name never reaches: only an entry for that address \
+                     opens it (`ssai network check <host>` names it)",
+                    local.join(", ")
+                ));
+            }
+            what
+        }
+    };
+    let all = refused.iter().map(|r| r.dest.as_str()).collect::<Vec<_>>().join(", ");
+    Some(format!("ssai: the sandbox refused egress to {all} — {what}"))
+}
+
+/// The banner's account of the network profile, empty when the gateway
+/// alone is reached.
+fn destinations_note(spec: &LaunchSpec) -> String {
+    if spec.destinations.is_empty() {
+        return String::new();
     }
+    format!(" and what {} allows", spec.network_label)
 }
 
 /// Launch `spec` under the resolved `tier`. Returns the client's exit code.
@@ -446,8 +502,7 @@ pub async fn launch(mut spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<i
         // A learn run leaves the filesystem open: its egress is the gateway
         // alone, as its banner says, whatever destinations it was handed.
         Tier::Learn => {
-            spec.destinations.posture =
-                spec.destinations.posture.narrower(streamscope_client_templates::destination::Posture::Gateway);
+            spec.destinations = Default::default();
             launch_confined(spec, verbose, true).await
         }
         #[cfg(target_os = "linux")]
@@ -1335,13 +1390,8 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     }
 
     // Once the client has the terminal back: what the sandbox refused.
-    let refused = guard.refused();
-    if !refused.is_empty() {
-        eprintln!(
-            "ssai: the sandbox refused egress to {} — ask your administrator to add what the project \
-             needs to an allowed destination list",
-            refused.join(", ")
-        );
+    if let Some(line) = refused_note(&spec, &guard.refused()) {
+        eprintln!("{line}");
     }
 
     Ok(status?.code().unwrap_or(1))
@@ -1830,7 +1880,8 @@ mod tests {
             cwd: PathBuf::from("/p"),
             proxy_origins: vec![],
             destinations: Default::default(),
-            network: None,
+            network_label: String::new(),
+            local_profile: None,
             default_image: None,
             env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             ca_files: vec![],
@@ -1856,7 +1907,8 @@ mod tests {
             cwd: PathBuf::from("/p"),
             proxy_origins: vec![],
             destinations: Default::default(),
-            network: None,
+            network_label: String::new(),
+            local_profile: None,
             default_image: None,
             env: vec![("SSL_CERT_FILE".into(), "/mine.pem".into())],
             ca_files: vec![],
@@ -1981,19 +2033,37 @@ mod tests {
     }
 
     #[test]
-    fn the_banner_names_the_destination_lists_only_when_some_apply() {
+    fn the_banner_names_the_network_profile_only_when_it_allows_something() {
         use streamscope_client_templates::destination::{DestinationSet, Policy};
-        assert_eq!(destinations_note(&Policy::default()), "");
-        let p = Policy {
-            allow: DestinationSet::parse(&["a.lan", "b.lan"]).unwrap(),
-            block: DestinationSet::parse(&["c.lan"]).unwrap(),
-            ..Policy::default()
-        };
-        assert_eq!(destinations_note(&p), " and 2 allowed destination(s), 1 blocked");
-        use streamscope_client_templates::destination::Posture;
-        assert_eq!(destinations_note(&Policy { posture: Posture::Open, ..p.clone() }), " and any destination but 1 blocked");
-        assert_eq!(destinations_note(&Policy { posture: Posture::Open, ..Policy::default() }), " and any other destination");
-        assert_eq!(destinations_note(&Policy { posture: Posture::Gateway, ..p }), "");
+        let mut spec = spec_env(&[]);
+        spec.network_label = "network profile 'dev' (local, inherits)".into();
+        spec.destinations = Policy { allow: DestinationSet::default(), block: DestinationSet::parse(&["c.lan"]).unwrap() };
+        assert_eq!(destinations_note(&spec), "", "blocks alone reach nothing more than the gateway");
+        spec.destinations.allow = DestinationSet::parse(&["a.lan"]).unwrap();
+        assert_eq!(destinations_note(&spec), " and what network profile 'dev' (local, inherits) allows");
+    }
+
+    #[test]
+    fn the_refused_line_suggests_the_entries_to_add_to_ones_own_profile() {
+        let mut spec = spec_env(&[]);
+        assert_eq!(refused_note(&spec, &[]), None, "nothing refused, nothing said");
+        use guard::RefusedWhy::{Blocked, LocalOnly, Unlisted};
+        let at = |dest: &str, why| guard::Refused { dest: dest.into(), why };
+        let refused = vec![at("github.com:22", Unlisted), at("[2001:db8::1]:443", Unlisted), at("pastebin.com:443", Blocked)];
+        let line = refused_note(&spec, &refused).unwrap();
+        assert!(line.contains("ssai network list") && !line.contains("network.json"), "{line}");
+        spec.local_profile = Some("dev".into());
+        let line = refused_note(&spec, &refused).unwrap();
+        assert!(line.contains(r#"to reach "github.com:22", "[2001:db8::1]:443", add it to the `allow` of your profile 'dev' in network.json"#), "{line}");
+        assert!(line.contains(r#"a block refused "pastebin.com:443" — an allow does not undo it"#), "{line}");
+        let line = refused_note(&spec, &[at("pastebin.com:443", Blocked)]).unwrap();
+        assert!(!line.contains("add it"), "a block alone suggests no allow: {line}");
+        let line = refused_note(&spec, &[at("dev.example:8080", LocalOnly)]).unwrap();
+        assert!(line.contains(r#""dev.example:8080" resolved to a local address"#) && line.contains("allow that address itself"), "{line}");
+        assert!(!line.contains("add it to the `allow`"), "adding the name would change nothing: {line}");
+        spec.local_profile = None;
+        let line = refused_note(&spec, &[at("dev.example:8080", LocalOnly)]).unwrap();
+        assert!(line.contains(r#""dev.example:8080" resolved to a local address"#) && line.contains("only an entry for that address"), "the workspace's or a preset's: {line}");
     }
 
     /// The engine plan puts the attach arguments where the profile says, with

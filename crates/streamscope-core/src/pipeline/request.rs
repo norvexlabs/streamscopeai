@@ -548,6 +548,48 @@ pub async fn transform_request(
                 flags.tools_modified = true;
             }
         }
+
+    }
+
+    // The client's replay of server-tool calls the gateway ran for it:
+    // restored as the call and result the upstream was sent, or folded
+    // into marked user text — before every request-phase rule below, so
+    // each reads a restored result as the tool result it is. Whatever the
+    // rules: a conversation outlives the rule that made its blocks (a rule
+    // turned off, a later request outside its filters), and those blocks
+    // must never reach an upstream that did not issue them.
+    if let ApiRequest::AnthropicMessages(req) = request {
+        let replay = crate::pipeline::web_replay::restore(
+            req,
+            crate::crypto::get_encryption_key().as_ref(),
+            user.tenant_id,
+            user.user_id,
+            &intercept_bindings,
+        );
+        if !replay.is_empty() {
+            // The forwarded history is no longer the one the client sent:
+            // its content keys are read again from it (the inbound
+            // guardrail), and the row is marked modified.
+            flags.messages_modified = true;
+            badges.add_modified();
+            if !replay.folded.is_empty() {
+                badges.add(crate::audit::badge::AuditBadge::WebReplayFolded {
+                    count: u32::try_from(replay.folded.len()).unwrap_or(u32::MAX),
+                });
+            }
+            if capture_diffs {
+                let diff = replay
+                    .restored
+                    .iter()
+                    .map(|id| format!("~ Restored: {id}"))
+                    .chain(replay.folded.iter().map(|id| format!("~ Folded: {id}")))
+                    .chain(replay.dropped.iter().map(|id| format!("~ Dropped: {id}")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                step_diffs.push(TransformStepDiff { name: "web_replay".to_string(), diff });
+            }
+            injection_blocks.extend(replay.injection_blocks());
+        }
     }
 
     // 0b. Tool-result redaction — rewrite tool_result blocks on the request

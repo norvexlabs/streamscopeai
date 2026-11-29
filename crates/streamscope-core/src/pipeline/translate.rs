@@ -490,21 +490,22 @@ impl AnthropicResponseBuilder {
             }
             DomainEvent::ServerToolResult {
                 tool_use_id,
+                name,
                 content,
+                sealed,
                 ..
             } => {
-                self.emit_web_search_tool_result(tool_use_id, content, &mut sse_events);
+                let block = anthropic_server_tool_result_block(tool_use_id, name, content, sealed.as_deref());
+                self.emit_server_tool_result(block, &mut sse_events);
             }
             DomainEvent::ServerToolError {
                 tool_use_id,
+                name,
                 error_kind,
                 ..
             } => {
-                self.emit_web_search_tool_result_error(
-                    tool_use_id,
-                    *error_kind,
-                    &mut sse_events,
-                );
+                let block = anthropic_server_tool_error_block(tool_use_id, name, *error_kind);
+                self.emit_server_tool_result(block, &mut sse_events);
             }
         }
 
@@ -564,58 +565,17 @@ impl AnthropicResponseBuilder {
         self.close_current_block(sse_events);
     }
 
-    /// Synthesise an Anthropic `web_search_tool_result` content block.
-    /// Detects the dispatched payload shape and projects to the protocol
-    /// native form: `SearchResult` (with `hits`) maps to a `web_search_result`
-    /// array; `FetchResult` (with `extracted_text`) is folded into a single
-    /// document; opaque payloads pass through as a stringified text result
-    /// so nothing is silently dropped.
-    fn emit_web_search_tool_result(
-        &mut self,
-        tool_use_id: &str,
-        content: &Value,
-        sse_events: &mut Vec<String>,
-    ) {
-        self.close_current_block(sse_events);
-        let result_content = anthropic_search_result_content(content);
-        sse_events.push(self.format_sse_event(
-            "content_block_start",
-            &serde_json::json!({
-                "type": "content_block_start",
-                "index": self.content_index,
-                "content_block": {
-                    "type": "web_search_tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": result_content
-                }
-            }),
-        ));
-        self.has_tool_block = true;
-        self.close_current_block(sse_events);
-    }
-
-    /// Synthesise the error variant of `web_search_tool_result` — Anthropic
-    /// nests the failure inline rather than emitting a separate error event.
-    fn emit_web_search_tool_result_error(
-        &mut self,
-        tool_use_id: &str,
-        error_kind: crate::web::ModelErrorCode,
-        sse_events: &mut Vec<String>,
-    ) {
+    /// Synthesise the Anthropic result block of a server-tool call the
+    /// gateway ran ([`anthropic_server_tool_result_block`]); a result arrives
+    /// whole, in one `content_block_start`, as the spec streams it.
+    fn emit_server_tool_result(&mut self, block: Value, sse_events: &mut Vec<String>) {
         self.close_current_block(sse_events);
         sse_events.push(self.format_sse_event(
             "content_block_start",
             &serde_json::json!({
                 "type": "content_block_start",
                 "index": self.content_index,
-                "content_block": {
-                    "type": "web_search_tool_result",
-                    "tool_use_id": tool_use_id,
-                    "content": {
-                        "type": "web_search_tool_result_error",
-                        "error_code": anthropic_web_search_error_code(error_kind)
-                    }
-                }
+                "content_block": block,
             }),
         ));
         self.has_tool_block = true;
@@ -1023,28 +983,90 @@ impl AnthropicResponseBuilder {
 
 // ─── Substitution result mappers (shared by streaming + non-streaming) ───
 //
-// `WebService::dispatch_intercept` returns a JSON-stringified
-// `SearchResult` (`{hits, total_filtered, backend}`) or `FetchResult`
-// (`{url, final_url, content_type, status, extracted_text, ...}`). The
-// substitution agent loop wraps that into `DomainEvent::ServerToolResult`
-// with `content: serde_json::Value`. These mappers project the typed
+// `WebService::dispatch_intercept` returns the structured `SearchResult`
+// (`{hits, total_filtered, backend}`) or `FetchResult` (`{url, final_url,
+// title, status, extracted_text, ...}`). The substitution agent loop wraps
+// that into `DomainEvent::ServerToolResult` with `content: serde_json::Value`. These mappers project the typed
 // payload to the wire shape each protocol's native server-tool emits.
 //
 // Pure functions, no per-builder state — reused by both the streaming
 // renderers (`process_event` arms) and the non-streaming JSON splice in
 // `pipeline::response_blocks`.
 
-/// Map dispatched search/fetch result content to Anthropic's
-/// `web_search_tool_result.content`. Search results become a typed array
-/// of `web_search_result` blocks; fetch results fold into a single
-/// document; opaque payloads pass through as `web_search_result` carrying
-/// the raw text under `title` so the model still sees something — nothing
-/// is silently discarded.
-pub(crate) fn anthropic_search_result_content(content: &Value) -> Value {
-    if let Some(hits) = content.get("hits").and_then(Value::as_array) {
-        let mapped: Vec<Value> = hits
+/// Whether a call the gateway ran is a fetch (rendered as the fetch tool's
+/// result block) rather than a search.
+pub(crate) fn is_fetch_tool(name: &str) -> bool {
+    name == "web_fetch"
+}
+
+/// The Anthropic result block for a server-tool call the gateway ran, in the
+/// spec's shape for that tool
+/// (<https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool>,
+/// `.../web-fetch-tool>`):
+///
+/// - a search is a `web_search_tool_result` whose `content` lists one
+///   `web_search_result` per hit (`url`, `title`, `page_age`); the first
+///   carries `sealed` as its `encrypted_content` — the member the client must
+///   send back unchanged — recording what the upstream model was told, once
+///   per call, the others an empty one, so the seal does not grow the
+///   history by the number of hits. No hit is an empty list, as the spec
+///   answers it;
+/// - a fetch is a `web_fetch_tool_result` whose `web_fetch_result` holds the
+///   page as a text `document` — the shape has no opaque member, so no seal;
+/// - a payload with no hits or page (a withheld result's placeholder, an
+///   opaque executor result) is one search result titled with its text, or a
+///   fetch document holding it: nothing is silently discarded.
+pub(crate) fn anthropic_server_tool_result_block(
+    tool_use_id: &str,
+    name: &str,
+    content: &Value,
+    sealed: Option<&str>,
+) -> Value {
+    let text_of = |content: &Value| -> String {
+        match content.get("text").and_then(Value::as_str) {
+            Some(t) => t.to_string(),
+            None => serde_json::to_string(content).unwrap_or_default(),
+        }
+    };
+    if is_fetch_tool(name) {
+        let url = content
+            .get("final_url")
+            .and_then(Value::as_str)
+            .or_else(|| content.get("url").and_then(Value::as_str))
+            .unwrap_or("");
+        let data = match content.get("extracted_text").and_then(Value::as_str) {
+            Some(t) => t.to_string(),
+            None => text_of(content),
+        };
+        let mut document = serde_json::json!({
+            "type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": data},
+        });
+        if let Some(title) = content.get("title").and_then(Value::as_str) {
+            document["title"] = Value::String(title.to_string());
+        }
+        return serde_json::json!({
+            "type": "web_fetch_tool_result",
+            "tool_use_id": tool_use_id,
+            "content": {
+                "type": "web_fetch_result",
+                "url": url,
+                "content": document,
+                "retrieved_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            },
+        });
+    }
+    let with_seal = |mut block: Value, first: bool| {
+        if let Some(s) = sealed {
+            block["encrypted_content"] = Value::String(if first { s.to_string() } else { String::new() });
+        }
+        block
+    };
+    let results: Vec<Value> = match content.get("hits").and_then(Value::as_array) {
+        Some(hits) => hits
             .iter()
-            .map(|h| {
+            .enumerate()
+            .map(|(i, h)| {
                 let mut block = serde_json::json!({
                     "type": "web_search_result",
                     "url": h.get("url").and_then(Value::as_str).unwrap_or(""),
@@ -1053,35 +1075,48 @@ pub(crate) fn anthropic_search_result_content(content: &Value) -> Value {
                 if let Some(published) = h.get("published").and_then(Value::as_str) {
                     block["page_age"] = serde_json::json!(published);
                 }
-                block
+                with_seal(block, i == 0)
             })
-            .collect();
-        return Value::Array(mapped);
+            .collect(),
+        None => vec![with_seal(
+            serde_json::json!({
+                "type": "web_search_result",
+                "url": "",
+                "title": text_of(content),
+            }),
+            true,
+        )],
+    };
+    serde_json::json!({
+        "type": "web_search_tool_result",
+        "tool_use_id": tool_use_id,
+        "content": results,
+    })
+}
+
+/// The Anthropic error result block for a server-tool call the gateway ran:
+/// each tool's own error object (`web_search_tool_result_error` /
+/// `web_fetch_tool_result_error`) with a code from that tool's list.
+pub(crate) fn anthropic_server_tool_error_block(
+    tool_use_id: &str,
+    name: &str,
+    code: crate::web::ModelErrorCode,
+) -> Value {
+    if is_fetch_tool(name) {
+        return serde_json::json!({
+            "type": "web_fetch_tool_result",
+            "tool_use_id": tool_use_id,
+            "content": {"type": "web_fetch_tool_result_error", "error_code": code.as_str()},
+        });
     }
-    if let Some(text) = content.get("extracted_text").and_then(Value::as_str) {
-        let url = content
-            .get("final_url")
-            .and_then(Value::as_str)
-            .or_else(|| content.get("url").and_then(Value::as_str))
-            .unwrap_or("");
-        return serde_json::json!([{
-            "type": "web_search_result",
-            "url": url,
-            "title": url,
-            "encrypted_content": text
-        }]);
-    }
-    // Opaque — wrap so the block isn't structurally empty (nothing is
-    // silently discarded). Stash the raw payload under
-    // `encrypted_content` (Anthropic's slot for prefetched body) rather
-    // than `title`, so UIs that render `web_search_result.title` don't
-    // surface a JSON blob.
-    serde_json::json!([{
-        "type": "web_search_result",
-        "url": "",
-        "title": "opaque executor result",
-        "encrypted_content": serde_json::to_string(content).unwrap_or_default(),
-    }])
+    serde_json::json!({
+        "type": "web_search_tool_result",
+        "tool_use_id": tool_use_id,
+        "content": {
+            "type": "web_search_tool_result_error",
+            "error_code": anthropic_web_search_error_code(code),
+        },
+    })
 }
 
 // ─── Part C: Non-streaming Response Translation (OpenAI → Anthropic) ───
@@ -2281,7 +2316,7 @@ pub(crate) fn anthropic_web_search_error_code(code: crate::web::ModelErrorCode) 
     match code {
         TooManyRequests => "too_many_requests",
         InvalidToolInput | UrlNotAllowed => "invalid_tool_input",
-        UrlNotAccessible | ContentTooLarge | Unavailable => "unavailable",
+        UrlNotAccessible | ContentTooLarge | UnsupportedContentType | Unavailable => "unavailable",
     }
 }
 
@@ -3524,7 +3559,7 @@ impl GeminiGrounding {
             .or_else(|| content.get("url").and_then(Value::as_str))
         {
             let title = content
-                .get("content_type")
+                .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or(url)
                 .to_string();
@@ -4957,6 +4992,8 @@ mod tests {
         let result_events = builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: call_id.to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({
                 "hits": [{"url": "https://example.com/a", "title": "Hit A"}],
                 "total_filtered": 0,
@@ -4974,6 +5011,7 @@ mod tests {
         let err_events = builder.process_event(&DomainEvent::ServerToolError {
             index: 1,
             tool_use_id: "tu_sub_abc_1".to_string(),
+            name: "web_search".to_string(),
             error_kind: crate::web::ModelErrorCode::TooManyRequests,
         });
         let joined = err_events.join("\n");
@@ -4982,9 +5020,10 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_search_result_content_maps_typed_payloads() {
-        // SearchResult → array of web_search_result blocks with page_age
-        // when published is set.
+    fn a_search_renders_the_specs_result_list_each_result_carrying_the_seal() {
+        // web-search-tool spec: `web_search_tool_result.content` lists
+        // `web_search_result {url, title, encrypted_content, page_age}`;
+        // `encrypted_content` is what the client must pass back.
         let search = serde_json::json!({
             "hits": [
                 {"url": "https://a", "title": "A", "published": "2026-01-02"},
@@ -4993,43 +5032,85 @@ mod tests {
             "total_filtered": 0,
             "backend": "searxng"
         });
-        let v = anthropic_search_result_content(&search);
-        let arr = v.as_array().unwrap();
+        let v = anthropic_server_tool_result_block("toolu_1", "web_search", &search, Some("ssw1.x"));
+        assert_eq!(v["type"], "web_search_tool_result");
+        assert_eq!(v["tool_use_id"], "toolu_1");
+        let arr = v["content"].as_array().unwrap();
         assert_eq!(arr.len(), 2);
+        assert!(arr.iter().all(|r| r["type"] == "web_search_result"));
+        assert_eq!(arr[0]["encrypted_content"], "ssw1.x");
+        assert_eq!(arr[1]["encrypted_content"], "", "the seal rides one result per call");
         assert_eq!(arr[0]["page_age"], "2026-01-02");
         assert!(arr[1].get("page_age").is_none());
+        // No key: no member (a replay then folds), never a made-up value.
+        let unsealed = anthropic_server_tool_result_block("toolu_1", "web_search", &search, None);
+        assert!(unsealed["content"][0].get("encrypted_content").is_none());
+        // No hit: the empty list the spec answers a search without matches with.
+        let empty = serde_json::json!({"hits": [], "total_filtered": 0, "backend": "searxng"});
+        assert_eq!(anthropic_server_tool_result_block("t", "web_search", &empty, Some("s"))["content"], serde_json::json!([]));
+        // A withheld result's placeholder, an opaque payload: one result titled
+        // with its text, sealed like any other — nothing silently dropped.
+        let withheld = serde_json::json!({"text": "[withheld]"});
+        let v = anthropic_server_tool_result_block("t", "web_search", &withheld, Some("s"));
+        assert_eq!(v["content"][0]["title"], "[withheld]");
+        assert_eq!(v["content"][0]["encrypted_content"], "s");
+        let opaque = serde_json::json!({"weird": "shape"});
+        let v = anthropic_server_tool_result_block("t", "web_search", &opaque, None);
+        assert!(v["content"][0]["title"].as_str().unwrap().contains("weird"));
+    }
 
-        // FetchResult → single document with extracted_text under
-        // encrypted_content (Anthropic's slot for prefetched body).
+    #[test]
+    fn a_fetch_renders_the_specs_fetch_result_with_the_page_as_a_text_document() {
+        // web-fetch-tool spec: `web_fetch_tool_result.content` is a
+        // `web_fetch_result {url, content: document{source{type: text,
+        // media_type: text/plain, data}, title}, retrieved_at}`; it has no
+        // opaque member, so no seal is written whatever is passed.
         let fetch = serde_json::json!({
             "url": "https://x",
             "final_url": "https://x/y",
-            "content_type": "text/html",
+            "title": "Page Title",
             "status": 200,
             "extracted_text": "Body",
-            "redirect_chain": [],
-            "extracted_size": 4,
-            "raw_size": 100
         });
-        let v = anthropic_search_result_content(&fetch);
-        let arr = v.as_array().unwrap();
-        assert_eq!(arr[0]["url"], "https://x/y");
-        assert_eq!(arr[0]["encrypted_content"], "Body");
-
-        // Opaque payload — wrapped, not silently dropped. Raw JSON lands
-        // in `encrypted_content` so UIs that surface `title` don't render
-        // a JSON blob.
-        let opaque = serde_json::json!({"weird": "shape"});
-        let v = anthropic_search_result_content(&opaque);
-        let block = &v.as_array().unwrap()[0];
-        assert_eq!(block["title"], "opaque executor result");
-        assert!(
-            block["encrypted_content"]
-                .as_str()
-                .unwrap()
-                .contains("weird"),
-            "raw payload must round-trip into encrypted_content: {block:?}"
+        let v = anthropic_server_tool_result_block("toolu_2", "web_fetch", &fetch, Some("ssw1.x"));
+        assert_eq!(v["type"], "web_fetch_tool_result");
+        assert_eq!(v["tool_use_id"], "toolu_2");
+        let r = &v["content"];
+        assert_eq!(r["type"], "web_fetch_result");
+        assert_eq!(r["url"], "https://x/y");
+        assert_eq!(r["content"]["type"], "document");
+        assert_eq!(
+            r["content"]["source"],
+            serde_json::json!({"type": "text", "media_type": "text/plain", "data": "Body"})
         );
+        assert_eq!(r["content"]["title"], "Page Title");
+        assert!(r["retrieved_at"].as_str().is_some_and(|t| t.ends_with('Z')));
+        assert!(!v.to_string().contains("ssw1.x"), "a fetch result carries no seal: {v}");
+        let withheld = serde_json::json!({"text": "[withheld]"});
+        let v = anthropic_server_tool_result_block("t", "web_fetch", &withheld, None);
+        assert_eq!(v["content"]["content"]["source"]["data"], "[withheld]");
+    }
+
+    #[test]
+    fn each_tool_fails_with_its_own_error_object_and_vocabulary() {
+        use crate::web::ModelErrorCode;
+        let s = anthropic_server_tool_error_block("t", "web_search", ModelErrorCode::UrlNotAccessible);
+        assert_eq!(
+            s,
+            serde_json::json!({"type": "web_search_tool_result", "tool_use_id": "t",
+                "content": {"type": "web_search_tool_result_error", "error_code": "unavailable"}})
+        );
+        // The fetch spec's codes are the model codes, one for one.
+        for code in [
+            ModelErrorCode::InvalidToolInput, ModelErrorCode::UrlNotAllowed, ModelErrorCode::UrlNotAccessible,
+            ModelErrorCode::ContentTooLarge, ModelErrorCode::TooManyRequests, ModelErrorCode::Unavailable,
+            ModelErrorCode::UnsupportedContentType,
+        ] {
+            let f = anthropic_server_tool_error_block("t", "web_fetch", code);
+            assert_eq!(f["type"], "web_fetch_tool_result");
+            assert_eq!(f["content"]["type"], "web_fetch_tool_result_error");
+            assert_eq!(f["content"]["error_code"], code.as_str());
+        }
     }
 
     #[test]
@@ -6399,6 +6480,8 @@ mod tests {
         let events = builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: call_id.to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({
                 "hits": [{"url": "https://example.com/spec", "title": "Spec"}],
                 "total_filtered": 0,
@@ -6460,6 +6543,7 @@ mod tests {
         let events = builder.process_event(&DomainEvent::ServerToolError {
             index: 0,
             tool_use_id: call_id.to_string(),
+            name: "web_search".to_string(),
             error_kind: crate::web::ModelErrorCode::Unavailable,
         });
         let joined = events.join("");
@@ -6500,6 +6584,8 @@ mod tests {
         let events = builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: "tu_a".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({"hits": []}),
         });
         let joined = events.join("");
@@ -6520,6 +6606,8 @@ mod tests {
         builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: "tu_b".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({"hits": []}),
         });
 
@@ -6606,6 +6694,8 @@ mod tests {
         builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: "tu_cite".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({"hits": [{"url": "https://example.com/doc", "title": "Example Doc"}]}),
         });
         let mut out = builder.process_event(&DomainEvent::TextDelta("See https://example.com/doc for more.".to_string()));
@@ -6639,6 +6729,8 @@ mod tests {
         builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: "tu_cite".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({
                 "hits": [{"url": "https://example.com/doc", "title": "Example Doc"}],
             }),
@@ -6696,6 +6788,8 @@ mod tests {
         builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: "tu_p".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({
                 "hits": [{"url": "https://example.com/blog", "title": "Some Blog"}],
             }),
@@ -6745,6 +6839,8 @@ mod tests {
         builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: "tu_d1".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({
                 "hits": [{"url": "https://example.com/x", "title": "X"}],
             }),
@@ -6761,6 +6857,8 @@ mod tests {
         builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: "tu_d2".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({
                 "hits": [{"url": "https://example.com/x", "title": "X"}],
             }),
@@ -7485,6 +7583,8 @@ mod tests {
         let out = builder.process_event(&DomainEvent::ServerToolResult {
             index: 0,
             tool_use_id: "tu_a".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({
                 "hits": [
                     {"url": "https://blog.rust-lang.org", "title": "Rust 2024 release"},
@@ -7509,6 +7609,8 @@ mod tests {
         let _ = builder.process_event(&DomainEvent::ServerToolResult {
             index: 1,
             tool_use_id: "tu_b".to_string(),
+            name: "web_search".to_string(),
+            sealed: None,
             content: serde_json::json!({
                 "hits": [
                     {"url": "https://blog.rust-lang.org", "title": "Already seen in round 1"},

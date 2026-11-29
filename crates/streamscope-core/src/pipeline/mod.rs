@@ -12,7 +12,7 @@
 pub mod capabilities;
 pub mod healing;
 pub mod loop_guard;
-pub mod mixed_pending_splice;
+pub mod web_replay;
 pub mod request;
 pub mod response;
 pub mod response_blocks;

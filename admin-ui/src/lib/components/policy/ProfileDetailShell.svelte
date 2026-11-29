@@ -173,7 +173,7 @@
   open={confirmReset}
   title="Reset to seed"
   message={info.standaloneOnly
-    ? 'Offer every client again, and put the sandbox back to a new profile\'s: its network on Internet with only the Internal networks list attached, blocked (on Allowed lists only, with nothing attached, if that list was deleted), and its other settings at their defaults?'
+    ? 'Offer every client again, and put the sandbox back to a new profile\'s: only the Internet list attached, allowed (nothing, so the gateway only, if that list was deleted), no preset, and its other settings at their defaults?'
     : isDefault
     ? 'Restore this Default profile to the built-in defaults? Your changes to it will be lost.'
     : 'Restore this profile to a fresh copy of the built-in defaults? Its current content will be replaced.'}

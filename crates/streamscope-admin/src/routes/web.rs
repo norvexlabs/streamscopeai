@@ -101,8 +101,6 @@ pub struct UpdateWebSettingsRequest {
     pub substitution_round_max_bytes: Option<u64>,
     #[serde(default)]
     pub substitution_history_max_bytes: Option<u64>,
-    #[serde(default)]
-    pub mixed_pending_cache_ttl_seconds: Option<u64>,
     /// The Staan API key, plaintext. Encrypted at rest with AES-256-GCM.
     /// A write-only secret: absent or `null` keeps the stored one, `""` clears
     /// it. Stored only with `backend = staan`, which cannot be left without
@@ -385,9 +383,6 @@ fn web_patch_json(body: &UpdateWebSettingsRequest) -> serde_json::Value {
     if let Some(n) = body.substitution_history_max_bytes {
         p.insert("substitution_history_max_bytes".into(), serde_json::json!(n));
     }
-    if let Some(n) = body.mixed_pending_cache_ttl_seconds {
-        p.insert("mixed_pending_cache_ttl_seconds".into(), serde_json::json!(n));
-    }
     serde_json::Value::Object(p)
 }
 
@@ -562,7 +557,7 @@ pub async fn test_web(
             );
             // Operator-config issues (no backend, missing credential, invalid
             // config / URL, scheme refused, filter denied) → 400. Upstream
-            // / transport / SSRF / oversized / cancelled → 502 (the gateway
+            // / bot wall / transport / SSRF / oversized / unsupported type / cancelled → 502 (the gateway
             // reached the operator's config but couldn't complete the call).
             // Internal errors → 500.
             use streamscope_core::web::WebError;
@@ -578,8 +573,10 @@ pub async fn test_web(
                 WebError::SsrfRefused(_)
                 | WebError::RateLimited { .. }
                 | WebError::UpstreamError { .. }
+                | WebError::BotChallenge { .. }
                 | WebError::Transport(_)
                 | WebError::Oversized { .. }
+                | WebError::UnsupportedContentType { .. }
                 | WebError::Cancelled => ApiError::bad_gateway(public),
                 WebError::Internal(_) => ApiError::internal("web test failed"),
             };
@@ -827,7 +824,6 @@ mod tests {
             substitution_max_parallel: Some(3),
             substitution_round_max_bytes: Some(555),
             substitution_history_max_bytes: Some(666),
-            mixed_pending_cache_ttl_seconds: Some(99),
             credential: None,
             destination_lists: None,
         };
@@ -846,7 +842,6 @@ mod tests {
         assert_eq!(got.substitution_max_parallel, 3);
         assert_eq!(got.substitution_round_max_bytes, 555);
         assert_eq!(got.substitution_history_max_bytes, 666);
-        assert_eq!(got.mixed_pending_cache_ttl_seconds, 99);
     }
 
     /// `"backend": null` removes a configured search backend (the stored blob

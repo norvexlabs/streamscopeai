@@ -1147,7 +1147,10 @@ pub struct WorkspaceManifest {
     pub proxy_origins: Vec<String>,
     /// What the workspace was last answered to offer: the clients `ssai run`
     /// may launch and what their sandbox may reach besides the gateway. `None`
-    /// until a provision, sync or run has asked.
+    /// until a provision, sync or run has asked, and for a record this version
+    /// cannot read: it is dropped, the next answer replaces it, and the rest
+    /// of the manifest still reads.
+    #[serde(default, deserialize_with = "readable_access")]
     pub client_access: Option<ClientAccessRecord>,
     pub clients: Vec<ManagedClient>,
 }
@@ -1163,6 +1166,56 @@ pub struct ClientAccessRecord {
 impl ClientAccessRecord {
     pub fn now(access: crate::api::ClientAccess) -> Self {
         Self { access, fetched_at: chrono::Utc::now() }
+    }
+}
+
+/// A recorded [`ClientAccessRecord`], or `None` for any record this version
+/// cannot read (an earlier or later release's, or an edited one): a record is
+/// a cache of the gateway's answer, so it is dropped rather than failing the
+/// whole manifest, and the next answer replaces it.
+/// A drop is noted in [`DROPPED_ACCESS`], which [`Manifest::read`] clears
+/// before it parses and reports once the whole manifest has read.
+fn readable_access<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<ClientAccessRecord>, D::Error> {
+    let Some(value) = Option::<serde_json::Value>::deserialize(d)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value(value)
+        .map_err(|e| {
+            DROPPED_ACCESS.with(|d| {
+                d.borrow_mut().get_or_insert(e.to_string());
+            });
+        })
+        .ok())
+}
+
+thread_local! {
+    /// Why [`readable_access`] dropped a record during the parse running on
+    /// this thread, if it did.
+    static DROPPED_ACCESS: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Say that the manifest at `path`, which read, dropped an access record —
+/// once per manifest and process. A manifest that did not read says so
+/// itself.
+fn report_dropped_access(path: &Path, manifest_read: bool) {
+    static SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let Some(why) = DROPPED_ACCESS.with(|d| d.borrow_mut().take()) else {
+        return;
+    };
+    let first = SAID.lock().is_ok_and(|mut said| {
+        let new = !said.iter().any(|p| p == path);
+        if new {
+            said.push(path.to_path_buf());
+        }
+        new
+    });
+    if manifest_read && first {
+        crate::ui::warn("", format_args!(
+            "{}: the recorded answer about what your workspace offers cannot be read ({why}) — it is asked \
+             again; until the gateway answers, a run applies none of the workspace's requirements (the \
+             clients it offers, a required sandbox), and a sandboxed run reaches the gateway only",
+            path.display()
+        ));
     }
 }
 
@@ -1243,7 +1296,12 @@ impl Manifest {
     /// not parse; an error reading the file is the outer one.
     fn read(path: &Path) -> Result<std::result::Result<Self, serde_json::Error>> {
         match std::fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)),
+            Ok(bytes) => {
+                DROPPED_ACCESS.with(|d| d.borrow_mut().take());
+                let parsed = serde_json::from_slice(&bytes);
+                report_dropped_access(path, parsed.is_ok());
+                Ok(parsed)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(Self::default())),
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
@@ -1896,6 +1954,51 @@ mod manifest_tests {
 
     fn paths_in(dir: &Path) -> Paths {
         Paths { base: dir.to_path_buf(), root: None }
+    }
+
+    /// A manifest written by the previous release, whose recorded access is
+    /// in the old shape (flattened entries, a posture, a revision), still
+    /// loads: that record reads as none, and every other field as written.
+    #[test]
+    fn a_manifest_with_an_earlier_access_record_drops_it_and_reads_the_rest() {
+        let earlier = serde_json::json!({
+            "clients": ["claude-code"],
+            "sandbox": {
+                "allow": ["github.com:22,443"], "block": ["pastebin.com"],
+                "settings": {"require_sandbox": false, "docker_tier": true, "network": "open", "default_image": null},
+                "revision": "0123456789abcdef01234567"
+            },
+            "fetched_at": "2026-11-01T00:00:00Z"
+        });
+        let host = |access: serde_json::Value| serde_json::json!({
+            "hosts": { "https://gw#acme": {
+                "workspace_id": null, "keys": {}, "external_key_sha256": null, "group_etags": {"m:p": "e"},
+                "proxy_origins": ["https://gw"], "client_access": access, "clients": []
+            } }
+        });
+        let m: Manifest = serde_json::from_value(host(earlier)).unwrap();
+        let ws = &m.hosts["https://gw#acme"];
+        assert!(ws.client_access.is_none(), "a record in an earlier shape is dropped");
+        let required = serde_json::json!({"clients": ["claude-code"], "sandbox": {"settings": {"require_sandbox": true, "docker_tier": false}}});
+        let m: Manifest = serde_json::from_value(host(required)).unwrap();
+        assert!(m.hosts["https://gw#acme"].client_access.is_none(), "a restricting one too: the next answer restores it");
+        assert_eq!(ws.proxy_origins, vec!["https://gw".to_string()], "the rest reads as written");
+        assert_eq!(ws.group_etags.len(), 1);
+
+        // The positive control: a record in this version's shape reads.
+        let current = serde_json::json!({
+            "clients": ["claude-code"],
+            "sandbox": {
+                "groups": [{"handle": "github", "name": "GitHub", "description": "", "entries": ["github.com"]}],
+                "workspace": {"allow_lists": ["github"], "block_lists": []},
+                "presets": [],
+                "settings": {"require_sandbox": false, "docker_tier": true, "local_profiles": true, "default_image": null}
+            },
+            "fetched_at": "2026-11-01T00:00:00Z"
+        });
+        let m: Manifest = serde_json::from_value(host(current)).unwrap();
+        let access = m.hosts["https://gw#acme"].client_access.as_ref().expect("read");
+        assert_eq!(access.access.sandbox.workspace.allow_lists, vec!["github".to_string()]);
     }
 
     /// A manifest this version cannot read stops every command but

@@ -71,6 +71,8 @@ anyhow = { workspace = true }
 utoipa = { workspace = true }
 url = { workspace = true }
 percent-encoding = { workspace = true }
+# A fetched page's charset (BOM, `Content-Type`, `<meta charset>`).
+encoding_rs = { workspace = true }
 
 # SSRF guard reused for outbound web_fetch.
 streamscope-mcp-auth = { path = "../streamscope-mcp-auth" }
@@ -93,6 +95,10 @@ proptest = "1"
 # carries the raw response body, so the "never leak it" guard needs to be
 # demonstrated rather than asserted.
 serde_path_to_error = "0.1"
+
+# An independent CommonMark reader for the fetch extractor's properties: the
+# markdown it writes is read back by a parser that is not ours.
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # Paused time and a one-shot router for the request-body deadline tests.
 tokio = { workspace = true, features = ["test-util"] }

@@ -5,9 +5,11 @@
 //! Each names its image one of two ways, exactly one of them:
 //! `{ "image": "<ref>" }`, or `{ "devcontainer": "<path>" }` — a
 //! `devcontainer.json` relative to the project root. Beside it: `docker`
-//! (run an engine inside), and the limits `memory`, `cpus`, `pids`. A run
-//! starts the one named [`DEFAULT_SANDBOX`]; any other name, or a name given
-//! twice, is refused.
+//! (run an engine inside), the limits `memory`, `cpus`, `pids`, and `network`,
+//! the network profile the run uses unless `--network` names another. A
+//! sandbox holding only `network` names no image: the workspace's default
+//! image applies. A run starts the one named [`DEFAULT_SANDBOX`]; any other
+//! name, or a name given twice, is refused.
 //!
 //! A `devcontainer.json` key that would widen what the container reaches on
 //! the host (`runArgs`, `mounts`, `privileged`, …) is refused by name, never
@@ -80,7 +82,7 @@ struct SandboxFile {
     devcontainer: Option<String>,
     #[serde(default)]
     docker: bool,
-    network: Option<crate::sandbox::NetworkChoice>,
+    network: Option<String>,
     memory: Option<String>,
     cpus: Option<f64>,
     pids: Option<u32>,
@@ -127,8 +129,6 @@ pub struct DockerConfig {
     pub workspace_folder: Option<String>,
     /// Run an engine (dockerd) inside.
     pub docker: bool,
-    /// `network`: `gateway` narrows the run to the gateway alone.
-    pub network: Option<crate::sandbox::NetworkChoice>,
     pub limits: Limits,
     /// A compose-based devcontainer: the side services init starts in the
     /// engine inside (`docker` is then on).
@@ -271,9 +271,8 @@ pub fn fill_container_env(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -
     out
 }
 
-/// Resolve `sandbox.json` (`text`) for the project at `root`, reading a
-/// referenced `devcontainer.json` with `read`.
-pub fn resolve(root: &Path, text: &str, read: &dyn Fn(&Path) -> Result<String>) -> Result<DockerConfig> {
+/// The default sandbox of `sandbox.json` (`text`), as written.
+fn default_sandbox(text: &str) -> Result<SandboxFile> {
     let file: SandboxesFile = serde_json::from_str(text).map_err(|e| {
         let e = anyhow::Error::new(e).context(format!("read {SANDBOX_FILE}"));
         // A sandbox's keys at the top: show the same keys in the form that holds them.
@@ -281,8 +280,32 @@ pub fn resolve(root: &Path, text: &str, read: &dyn Fn(&Path) -> Result<String>) 
             .is_ok_and(|v| v.as_object().is_some_and(|o| !o.contains_key("sandboxes") && (o.contains_key("image") || o.contains_key("devcontainer"))));
         if flat { e.context(format!("{SANDBOX_FILE} holds named sandboxes: {}", example(text.trim()))) } else { e }
     })?;
-    let file = file.sandboxes.default;
-    resolve_one(root, file, read)
+    Ok(file.sandboxes.default)
+}
+
+/// Resolve `sandbox.json` (`text`) for the project at `root`, reading a
+/// referenced `devcontainer.json` with `read`. `None`: the sandbox names no
+/// image and nothing else that needs one — only a `network` — so the
+/// workspace's default image applies.
+pub fn resolve(root: &Path, text: &str, read: &dyn Fn(&Path) -> Result<String>) -> Result<Option<DockerConfig>> {
+    resolve_one(root, default_sandbox(text)?, read)
+}
+
+/// [`resolve`] of a file that names an image, for a test.
+#[cfg(test)]
+pub fn resolve_image(root: &Path, text: &str, read: &dyn Fn(&Path) -> Result<String>) -> Result<DockerConfig> {
+    resolve(root, text, read)?.context("names no image")
+}
+
+/// The network profile the project's `sandbox.json` names, if any; none
+/// without the file.
+pub fn network_of(root: &Path) -> Result<Option<String>> {
+    let path = root.join(SANDBOX_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(default_sandbox(&text)?.network),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 /// The configuration of a project without a `sandbox.json`, from its
@@ -298,7 +321,6 @@ pub fn from_profile_default(default: &sandbox_image::DefaultImage) -> Result<Doc
         container_user: None,
         workspace_folder: None,
         docker: default.docker,
-        network: None,
         limits: Limits { memory: default.memory.clone(), cpus: default.cpus, pids: DEFAULT_PIDS },
         compose: None,
         lifecycle: Lifecycle::default(),
@@ -306,7 +328,9 @@ pub fn from_profile_default(default: &sandbox_image::DefaultImage) -> Result<Doc
     })
 }
 
-fn resolve_one(root: &Path, file: SandboxFile, read: &dyn Fn(&Path) -> Result<String>) -> Result<DockerConfig> {
+fn resolve_one(root: &Path, file: SandboxFile, read: &dyn Fn(&Path) -> Result<String>) -> Result<Option<DockerConfig>> {
+    let names_only_a_network =
+        !file.docker && file.memory.is_none() && file.cpus.is_none() && file.pids.is_none();
     let limits = limits(&file)?;
     match (file.image, file.devcontainer) {
         (Some(image), None) => {
@@ -314,7 +338,7 @@ fn resolve_one(root: &Path, file: SandboxFile, read: &dyn Fn(&Path) -> Result<St
             if !sandbox_image::image_reference(image) {
                 bail!("{SANDBOX_FILE}: `image` must be an image reference, got {image:?}");
             }
-            Ok(DockerConfig {
+            Ok(Some(DockerConfig {
                 source: ImageSource::Image(registry_reference(image)),
                 devcontainer: None,
                 features: None,
@@ -322,20 +346,20 @@ fn resolve_one(root: &Path, file: SandboxFile, read: &dyn Fn(&Path) -> Result<St
                 container_user: None,
                 workspace_folder: None,
                 docker: file.docker,
-                network: file.network,
                 limits,
                 compose: None,
                 lifecycle: Lifecycle::default(),
                 notes: Vec::new(),
-            })
+            }))
         }
         (None, Some(rel)) => {
             let path = inside(root, &rel).with_context(|| format!("{SANDBOX_FILE}: `devcontainer`"))?;
             let text = read(&path).with_context(|| format!("read {}", path.display()))?;
             let value = crate::writer::json::parse_jsonc(&text).with_context(|| format!("parse {}", path.display()))?;
-            devcontainer(root, &path, &value, file.docker, limits, read).map(|c| DockerConfig { network: file.network, ..c })
+            devcontainer(root, &path, &value, file.docker, limits, read).map(Some)
         }
         (Some(_), Some(_)) => bail!("{SANDBOX_FILE}: set `image` or `devcontainer`, not both"),
+        (None, None) if names_only_a_network => Ok(None),
         (None, None) => bail!("{SANDBOX_FILE}: set `image` (an image reference) or `devcontainer` (a devcontainer.json path)"),
     }
 }
@@ -522,7 +546,6 @@ fn devcontainer(
             .or_else(|| primary.and_then(|p| p.user)),
         workspace_folder,
         docker: docker || engine_needed,
-        network: None,
         limits,
         compose,
         lifecycle,
@@ -680,9 +703,14 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
+    /// `text` resolved, naming an image.
+    fn resolve_some(root: &Path, text: &str, read: &dyn Fn(&Path) -> Result<String>) -> Result<DockerConfig> {
+        resolve(root, text, read)?.context("names no image")
+    }
+
     /// `entry` as the project's default sandbox.
     fn resolve_entry(root: &Path, entry: &str, read: &dyn Fn(&Path) -> Result<String>) -> Result<DockerConfig> {
-        resolve(root, &example(entry), read)
+        resolve_some(root, &example(entry), read)
     }
 
     fn no_file(_: &Path) -> Result<String> {
@@ -707,20 +735,28 @@ mod tests {
     }
 
     #[test]
-    fn network_narrows_to_the_gateway_or_keeps_the_policy_and_nothing_else() {
-        use crate::sandbox::NetworkChoice;
-        let read = |net: &str| resolve(Path::new("/p"), &format!(r#"{{"sandboxes": {{"default": {{"image": "a", "network": {net}}}}}}}"#), &no_file);
-        assert_eq!(read(r#""gateway""#).unwrap().network, Some(NetworkChoice::Gateway));
-        assert_eq!(read(r#""policy""#).unwrap().network, Some(NetworkChoice::Policy));
-        assert_eq!(resolve(Path::new("/p"), r#"{"sandboxes": {"default": {"image": "a"}}}"#, &no_file).unwrap().network, None);
-        // It can only narrow: `open` is not a choice.
-        assert!(read(r#""open""#).is_err());
+    fn network_names_a_profile_and_a_sandbox_holding_only_it_names_no_image() {
+        let named = |entry: &str| default_sandbox(&example(entry)).unwrap().network;
+        assert_eq!(named(r#"{"image": "a", "network": "corp-dev"}"#).as_deref(), Some("corp-dev"));
+        assert_eq!(named(r#"{"image": "a", "network": "gateway"}"#).as_deref(), Some("gateway"));
+        assert_eq!(named(r#"{"image": "a"}"#), None);
+        assert!(default_sandbox(&example(r#"{"image": "a", "network": 3}"#)).is_err(), "a name is a string");
+        // Only a network: no image named, for the default image to apply.
+        assert!(resolve(Path::new("/p"), &example(r#"{"network": "corp-dev"}"#), &no_file).unwrap().is_none());
+        assert!(resolve(Path::new("/p"), &example(r#"{}"#), &no_file).unwrap().is_none());
+        // A setting that belongs to an image still needs one.
+        for entry in [r#"{"network": "a", "docker": true}"#, r#"{"memory": "6g"}"#, r#"{"cpus": 2}"#, r#"{"pids": 64}"#] {
+            assert!(resolve(Path::new("/p"), &example(entry), &no_file).is_err(), "{entry}");
+        }
+        // The positive control: with an image, it is that image.
+        let c = resolve_entry(Path::new("/p"), r#"{"image": "a", "network": "corp-dev"}"#, &no_file).unwrap();
+        assert_eq!(c.source, ImageSource::Image("a".into()));
     }
 
     #[test]
     fn the_file_holds_named_sandboxes_and_a_run_takes_the_default() {
         let ok = r#"{"sandboxes": {"default": {"image": "a"}}}"#;
-        assert_eq!(resolve(Path::new("/p"), ok, &no_file).unwrap().source, ImageSource::Image("a".into()));
+        assert_eq!(resolve_some(Path::new("/p"), ok, &no_file).unwrap().source, ImageSource::Image("a".into()));
         let named = "holds named sandboxes";
         for (text, says) in [
             // A sandbox's keys at the top: shown under `sandboxes`, and refused as unknown.
@@ -736,7 +772,7 @@ mod tests {
             (r#"{"sandboxes": {"default": {"image": "a"}, "default": {"image": "b", "docker": true}}}"#, vec!["duplicate field `default`"]),
             (r#"{"sandboxes": {"default": {"image": "a", "image": "b"}}}"#, vec!["duplicate field `image`"]),
         ] {
-            let err = format!("{:#}", resolve(Path::new("/p"), text, &no_file).unwrap_err());
+            let err = format!("{:#}", resolve_some(Path::new("/p"), text, &no_file).unwrap_err());
             for s in says {
                 assert!(err.contains(s), "{text}: {err}");
             }
@@ -803,7 +839,7 @@ mod tests {
 
     #[test]
     fn exactly_one_image_source_is_required() {
-        for text in [r#"{}"#, r#"{"image": "a", "devcontainer": "b"}"#, r#"{"image": ""}"#, r#"{"image": "-v"}"#, r#"{"image": "a b"}"#] {
+        for text in [r#"{"image": "a", "devcontainer": "b"}"#, r#"{"image": ""}"#, r#"{"image": "-v"}"#, r#"{"image": "a b"}"#] {
             assert!(resolve_entry(Path::new("/p"), text, &no_file).is_err(), "{text}");
         }
         // An unknown key is a typo, not a setting: refused.
@@ -876,7 +912,7 @@ mod tests {
         assert_eq!(c.lifecycle.container_env, [("A", "1"), ("B", "compose"), ("B", "dc")].map(|(k, v)| (k.to_string(), v.to_string())));
         assert_eq!((c.remote_user.as_deref(), c.container_user.as_deref()), (Some("vscode"), Some("dev")));
         // With `"docker": true` already, nothing to say.
-        let c = resolve(Path::new("/p"), &example(r#"{"devcontainer": ".devcontainer/devcontainer.json", "docker": true}"#), &read).unwrap();
+        let c = resolve_some(Path::new("/p"), &example(r#"{"devcontainer": ".devcontainer/devcontainer.json", "docker": true}"#), &read).unwrap();
         assert!(!c.notes.iter().any(|n| n.contains("is implied")));
         // With no other service, no engine is implied.
         let lone = |p: &Path| -> Result<String> {

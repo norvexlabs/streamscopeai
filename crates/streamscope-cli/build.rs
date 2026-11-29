@@ -41,4 +41,28 @@ fn main() {
     };
     let out = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("THIRD_PARTY_LICENSES");
     fs::write(out, text).expect("failed to write the third-party licence list");
+
+    // The seeded client profiles as a `&[(file, text)]` expression, embedded
+    // for the tests that check each against the CLI's path table, so a test
+    // binary run on another machine carries them. Empty where the tree has no
+    // seeds (a dependency-cache build); those tests then fail on the count.
+    let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seeds/client_profiles");
+    println!("cargo:rerun-if-changed={}", seeds.display());
+    let mut files: Vec<_> = fs::read_dir(&seeds)
+        .map(|dir| {
+            dir.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut list = String::from("&[\n");
+    for f in &files {
+        let abs = f.canonicalize().expect("canonical seed path");
+        let name = f.file_name().and_then(|n| n.to_str()).expect("seed file name");
+        list.push_str(&format!("    ({name:?}, include_str!({:?})),\n", abs.display().to_string()));
+    }
+    list.push_str("]\n");
+    let out = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("seed_client_profiles.rs");
+    fs::write(out, list).expect("failed to write the seed client profile list");
 }

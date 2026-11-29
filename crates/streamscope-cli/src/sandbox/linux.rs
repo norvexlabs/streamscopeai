@@ -663,7 +663,8 @@ mod learn_tests {
             cwd: home.join("proj"),
             proxy_origins: vec![],
             destinations: Default::default(),
-            network: None,
+            network_label: String::new(),
+            local_profile: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -682,6 +683,56 @@ mod learn_tests {
         for broad in ["/home/u/.cache", "/home/u/.cache/streamscopeai", "/home/u/.cache/streamscopeai/tmp"] {
             assert!(!policy.fs_rw.contains(&PathBuf::from(broad)), "{broad} granted");
         }
+    }
+
+    /// The CLI's config — login tokens, `network.json` — is reached by no
+    /// run, whichever client it launches: no write grant holds it. Every
+    /// directory a grant can name is created first (a grant is made only for
+    /// one that exists). `/tmp`, which every run may write, is left out of the
+    /// check: this test's home is there, and no developer's home is.
+    #[test]
+    fn no_client_is_granted_the_clis_config() {
+        let home = std::env::temp_dir().join(format!("ss-config-home-{}", std::process::id()));
+        let named = profiles::AGENTS.iter().flat_map(|a| a.state_dirs.iter())
+            .chain(profiles::TOOLCHAINS.iter().flat_map(|t| t.dirs.iter()))
+            .chain(profiles::PACKAGE_CACHES.iter().map(|c| &c.dir))
+            .chain(std::iter::once(&"~/.config/streamscopeai"));
+        for entry in named {
+            std::fs::create_dir_all(home.join(entry.trim_start_matches("~/"))).unwrap();
+        }
+        let config = home.join(".config/streamscopeai/network.json");
+        let scratch = home.join(".cache/streamscopeai/tmp/42-ab");
+        let mut granted_any = false;
+        for agent in profiles::AGENTS {
+            for command in agent.names {
+                let spec = LaunchSpec {
+                    command: command.to_string(),
+                    args: vec![],
+                    project_root: home.join("proj"),
+                    cwd: home.join("proj"),
+                    proxy_origins: vec![],
+                    destinations: Default::default(),
+                    network_label: String::new(),
+                    local_profile: None,
+                    default_image: None,
+                    env: vec![],
+                    ca_files: vec![],
+                    ca_bundle: None,
+                    home_files: vec![],
+                    client_files: vec![],
+                    private_root: false,
+                    opencode: None,
+                    tool_clients: Vec::new(),
+                };
+                let policy = build_policy_in(&home, &spec, &scratch).unwrap();
+                for granted in policy.fs_rw.iter().filter(|g| g.as_path() != Path::new("/tmp")) {
+                    granted_any |= granted.starts_with(&home) && granted != &home.join("proj") && granted != &scratch;
+                    assert!(!config.starts_with(granted), "{command}: {} grants the CLI's config", granted.display());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(granted_any, "the positive control: some client state dir in the home is granted");
     }
 
     #[test]
@@ -742,7 +793,8 @@ mod learn_tests {
             cwd: home.join("proj"),
             proxy_origins: vec![],
             destinations: Default::default(),
-            network: None,
+            network_label: String::new(),
+            local_profile: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -806,7 +858,8 @@ mod learn_tests {
             cwd: home.join("proj"),
             proxy_origins: vec![],
             destinations: Default::default(),
-            network: None,
+            network_label: String::new(),
+            local_profile: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -860,7 +913,8 @@ mod learn_tests {
                 cwd: home.join("proj"),
                 proxy_origins: vec![],
                 destinations: Default::default(),
-                network: None,
+                network_label: String::new(),
+                local_profile: None,
                 default_image: None,
                 env: vec![],
                 ca_files: vec![],
@@ -918,7 +972,8 @@ mod learn_tests {
             cwd: home.join("proj"),
             proxy_origins: vec![],
             destinations: Default::default(),
-            network: None,
+            network_label: String::new(),
+            local_profile: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],
@@ -974,7 +1029,8 @@ mod learn_tests {
             cwd: home.join("proj"),
             proxy_origins: vec![],
             destinations: Default::default(),
-            network: None,
+            network_label: String::new(),
+            local_profile: None,
             default_image: None,
             env: vec![],
             ca_files: vec![],

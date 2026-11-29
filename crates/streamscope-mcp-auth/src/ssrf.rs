@@ -426,6 +426,12 @@ fn is_internal_ip(ip: IpAddr) -> bool {
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 // Link-local (fe80::/10).
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // Site-local (fec0::/10, deprecated but still routed in
+                // places).
+                || (v6.segments()[0] & 0xffc0) == 0xfec0
+                // Local-use NAT64 (`64:ff9b:1::/48`, RFC 8215): a network's own
+                // translator, whatever IPv4 address it embeds.
+                || v6.segments()[..3] == [0x0064, 0xff9b, 0x0001]
                 // Addresses that embed an IPv4 address (IPv4-mapped,
                 // IPv4-compatible, NAT64, 6to4) — recurse to the v4 check on
                 // the embedded address so an internal v4 can't tunnel in.
@@ -446,6 +452,10 @@ fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         return Some(v4);
     }
     let seg = v6.segments();
+    // IPv4-translated (`::ffff:0:a.b.c.d`, `::ffff:0:0:0/96`, RFC 2765).
+    if seg[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some(Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8));
+    }
     // NAT64 well-known prefix `64:ff9b::/96` — embedded v4 is the last 32 bits.
     if seg[0] == 0x0064
         && seg[1] == 0xff9b
@@ -476,6 +486,72 @@ fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod internet_class {
+        use super::super::is_internal_ip;
+        use proptest::prelude::*;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use streamscope_client_templates::destination;
+
+        /// An IPv6 address drawn so every embedding form is hit: any, or a
+        /// random IPv4 address mapped, compatible, NAT64, translated,
+        /// local-use NAT64 or 6to4; or a site-local one.
+        fn v6() -> impl Strategy<Value = Ipv6Addr> {
+            (any::<u128>(), any::<u32>(), 0usize..8).prop_map(|(any, v4, form)| {
+                let [a, b, c, d] = Ipv4Addr::from(v4).octets();
+                let hi = u16::from_be_bytes([a, b]);
+                let lo = u16::from_be_bytes([c, d]);
+                match form {
+                    0 => Ipv6Addr::from(any),
+                    1 => Ipv4Addr::from(v4).to_ipv6_mapped(),
+                    2 => Ipv6Addr::new(0, 0, 0, 0, 0, 0, hi, lo),
+                    3 => Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, hi, lo),
+                    4 => Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, hi, lo),
+                    5 => Ipv6Addr::new(0x64, 0xff9b, 1, (any >> 16) as u16, 0, 0, hi, lo),
+                    6 => Ipv6Addr::new(0xfec0 | (any as u16 & 0x3f), 0, 0, 0, 0, 0, 0, 1),
+                    _ => Ipv6Addr::new(0x2002, hi, lo, (any >> 16) as u16, 0, 0, 0, any as u16),
+                }
+            })
+        }
+
+        proptest! {
+            /// The sandbox's `@internet` class is the complement of what this
+            /// guard calls internal, on every address.
+            #[test]
+            fn the_internet_class_is_the_complement_of_the_ssrf_guards_internal_set(v4 in any::<u32>(), v6 in v6()) {
+                for ip in [IpAddr::V4(v4.into()), IpAddr::V6(v6)] {
+                    prop_assert_eq!(destination::is_internal_ip(ip), is_internal_ip(ip), "{}", ip);
+                }
+            }
+        }
+
+        /// The server's guard itself, not only its agreement with the CLI's
+        /// copy: IPv6 site-local, local-use NAT64 and an IPv4-translated
+        /// internal address are internal; their neighbours are not.
+        #[test]
+        fn site_local_local_use_nat64_and_translated_addresses_are_internal() {
+            for internal in ["fec0::1", "feff:ffff::1", "64:ff9b:1::808:808", "64:ff9b:1:ffff::1", "::ffff:0:a00:1", "::ffff:0:7f00:1"] {
+                assert!(is_internal_ip(internal.parse().unwrap()), "{internal}");
+            }
+            for public in ["fe7f:ffff::1", "64:ff9b:2::808:808", "64:ff9b:0:1::1", "::ffff:0:808:808", "::fffe:0:a00:1"] {
+                assert!(!is_internal_ip(public.parse().unwrap()), "{public}");
+            }
+        }
+
+        #[test]
+        fn the_two_classifiers_agree_on_each_range_boundary() {
+            for p in ["0.0.0.0", "0.255.255.255", "1.0.0.0", "9.255.255.255", "10.0.0.0", "11.0.0.0", "100.63.255.255", "100.64.0.0",
+                      "100.127.255.255", "100.128.0.0", "127.0.0.1", "169.254.169.254", "172.15.255.255", "172.16.0.0", "172.32.0.0",
+                      "192.0.0.0", "192.0.1.0", "192.168.0.0", "198.17.255.255", "198.18.0.0", "198.20.0.0", "223.255.255.255",
+                      "224.0.0.0", "239.255.255.255", "240.0.0.0", "255.255.255.255", "::", "::1", "fbff::1", "fc00::", "fe80::",
+                      "febf::1", "fec0::1", "feff::1", "ff00::", "::ffff:10.0.0.1", "::ffff:0:a00:1", "::ffff:0:808:808",
+                      "64:ff9b:1::808:808", "64:ff9b:2::808:808", "::10.0.0.1", "64:ff9b::a00:1", "2002:a00:1::",
+                      "2002:808:808::", "2606:4700::1111"] {
+                let ip: IpAddr = p.parse().unwrap();
+                assert_eq!(destination::is_internal_ip(ip), is_internal_ip(ip), "{p}");
+            }
+        }
+    }
 
     /// The tests share one process-wide store, so every test installs the
     /// same lists: `web` lists only the name `localhost`, every other surface

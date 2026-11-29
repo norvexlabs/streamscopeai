@@ -170,6 +170,8 @@ fn badges_without_content(badges: &mut [AuditBadge]) {
             | AuditBadge::WebSubstitutionCancelled
             | AuditBadge::WebSubstitutionMixedPendingSpliced { .. }
             | AuditBadge::WebSubstitutionMixedPendingSpliceFailed { .. }
+            | AuditBadge::WebReplayFolded { .. }
+            | AuditBadge::WebSubstitutionWithheld
             | AuditBadge::Guardrail { .. }
             | AuditBadge::GuardrailError { .. }
             | AuditBadge::CacheHit { .. }

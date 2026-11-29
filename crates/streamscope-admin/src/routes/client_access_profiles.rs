@@ -1,9 +1,10 @@
 //! Client access — the CONTENT adapter for the `client_access` profile kind:
 //! which client profiles a workspace is offered (`client_access_members`), the
 //! destination lists its developers' sandbox attaches as allow or block
-//! (`client_access_destinations`), its sandbox settings
-//! (`client_access_sandbox`), and what it hides in the portal from its
-//! workspaces' members (`client_access_portal`).
+//! (`client_access_destinations`) — the workspace network profile — the named
+//! network profiles it offers beside it (`client_access_presets`), its sandbox
+//! settings (`client_access_sandbox`), and what it hides in the portal from
+//! its workspaces' members (`client_access_portal`).
 //!
 //! Every profile of the kind is **Standalone**: it owns its whole content, and
 //! an edit to the Default reaches no other profile (a destination list is
@@ -27,12 +28,13 @@
 use axum::extract::Path;
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::destination_lists::DestinationMode;
-use streamscope_client_templates::destination::Posture;
+use streamscope_client_templates::network_profile::{
+    check_name, Catalog, Group, Preset, ProfileDocument, WorkspaceLists, MAX_PROFILES,
+};
 use streamscope_client_templates::sandbox_image::DefaultImage;
 use super::portal_auth::PortalUser;
 use super::portal_manager::MemberOf;
@@ -77,13 +79,9 @@ pub struct SandboxSettings {
     pub require_sandbox: bool,
     /// Allow `ssai run --sandbox docker`. Default `true`.
     pub docker_tier: bool,
-    /// What the sandbox may reach besides the gateway, before any list:
-    /// `gateway` (nothing), `listed` (what an allow list names) or `open`
-    /// (everything a block list does not name). Unset reads `listed`; a
-    /// profile created from the seed or reset to it (a new tenant's Default
-    /// included) is `open` with the Internal networks list blocked — or
-    /// `listed`, with nothing attached, when the tenant deleted that list.
-    pub network: Posture,
+    /// Let developers add network profiles of their own (`network.json`),
+    /// beside the workspace profile and the presets. Default `true`.
+    pub local_profiles: bool,
     /// The container sandbox's image for a project without its own
     /// `.streamscopeai/sandbox.json`, with its engine and limits; a project's
     /// file replaces it whole. Unset: such a project is refused.
@@ -92,18 +90,17 @@ pub struct SandboxSettings {
 
 impl Default for SandboxSettings {
     fn default() -> Self {
-        Self { require_sandbox: false, docker_tier: true, network: Posture::Listed, default_image: None }
+        Self { require_sandbox: false, docker_tier: true, local_profiles: true, default_image: None }
     }
 }
 
-/// The posture a profile created from the seed gets.
-const SEED_POSTURE: Posture = Posture::Open;
+/// The seeded list a profile created from the seed allows: every public
+/// address.
+pub(crate) const INTERNET_SEED: &str = "internet";
 
-/// A stored posture; NULL (a row that never set one) reads `listed`. The
-/// column's CHECK admits only the three spellings.
-fn posture_of_column(v: Option<&str>) -> Posture {
-    v.and_then(Posture::parse).unwrap_or(Posture::Listed)
-}
+/// The preset a profile that reached the gateway only is given, holding the
+/// lists it allowed (see [`convert_postures`]).
+const GATEWAY_PRESET: &str = "allowed-lists";
 
 /// `GET /api/v1/admin/profiles/{id}/client-access`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -112,6 +109,9 @@ pub struct ClientAccessResponse {
     /// Every live client profile, offered or not.
     pub clients: Vec<ClientAccessClient>,
     pub destinations: Vec<AttachedDestinationList>,
+    /// The named network profiles offered beside the workspace profile, by
+    /// name.
+    pub presets: Vec<Preset>,
     pub settings: SandboxSettings,
     /// What the portal hides from the members of the workspaces on this
     /// profile, `sessions` before `requests`: `sessions` is the Sessions page
@@ -136,6 +136,11 @@ pub struct UpdateClientAccessRequest {
     /// The destination lists the sandbox attaches, each once.
     #[serde(default)]
     pub destinations: Option<Vec<DestinationAttachment>>,
+    /// The named network profiles offered beside the workspace profile, the
+    /// whole set: a preset left out is removed. Each is checked against the
+    /// tenant's lists and the other presets sent.
+    #[serde(default)]
+    pub presets: Option<Vec<Preset>>,
     #[serde(default)]
     pub settings: Option<SandboxSettingsPatch>,
     /// What the portal hides for the profile's workspaces: the whole set — a
@@ -149,33 +154,39 @@ pub struct UpdateClientAccessRequest {
     pub alerts_shown: Option<bool>,
 }
 
-/// The sandbox settings to change; a field absent is unchanged.
+/// The sandbox settings to change; a field absent is unchanged. An unknown
+/// field is refused, so a setting this release no longer has is never
+/// silently ignored.
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxSettingsPatch {
     #[serde(default)]
     pub require_sandbox: Option<bool>,
     #[serde(default)]
     pub docker_tier: Option<bool>,
     #[serde(default)]
-    pub network: Option<Posture>,
+    pub local_profiles: Option<bool>,
     /// The default container image, set whole; `null` removes it.
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     #[schema(value_type = Option<DefaultImage>)]
     pub default_image: Option<Option<DefaultImage>>,
 }
 
-/// What the sandbox of a workspace's developers may reach, flattened from
-/// the attached lists: the provision bundle's `sandbox` section and the
-/// portal's sandbox policy. The gateway is always reachable and is not listed.
+/// What the sandbox of a workspace's developers is offered: the provision
+/// bundle's `sandbox` section and the portal's sandbox policy. A run picks a
+/// network profile — the workspace profile, a preset, or (when
+/// `local_profiles`) one of the developer's own — built from the groups. The
+/// gateway is always reachable and is not listed.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct SandboxPolicy {
-    /// Canonical entries of every list attached as allow.
-    pub allow: Vec<String>,
-    /// Canonical entries of every list attached as block — a block wins.
-    pub block: Vec<String>,
+    /// Every live destination list of the tenant, by handle: what a profile
+    /// names.
+    pub groups: Vec<Group>,
+    /// The workspace profile: the lists this profile attaches, by handle.
+    pub workspace: WorkspaceLists,
+    /// The named profiles offered beside it.
+    pub presets: Vec<Preset>,
     pub settings: SandboxSettings,
-    /// Content hash of the three fields above: unchanged = nothing to rewrite.
-    pub revision: String,
 }
 
 /// What a workspace is offered, as the provision bundle and the portal's
@@ -242,16 +253,17 @@ pub async fn get_profile_client_access(
     request_body = UpdateClientAccessRequest,
     responses(
         (status = 200, description = "The updated content", body = ClientAccessResponse),
-        (status = 400, description = "Unknown client or list, or a list attached twice", body = ApiErrorResponse),
+        (status = 400, description = "Unknown client or list, a list attached twice, or a preset refused (`network_preset_invalid`)", body = ApiErrorResponse),
+        (status = 409, description = "Two presets share a name (`network_preset_name_taken`); nothing is written", body = ApiErrorResponse),
         (status = 404, description = "Profile not found / not a client-access profile", body = ApiErrorResponse),
-        (status = 422, description = "The body does not parse — a `hidden_pages` key that is not a portal page among them (`validation_failed`); nothing is written", body = ApiErrorResponse),
+        (status = 422, description = "The body does not parse — a `hidden_pages` key that is not a portal page, or an unknown `settings` field, among them (`validation_failed`); nothing is written", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 /// Replace the sections sent — the clients offered, the destination lists, the
-/// sandbox settings, the hidden portal pages, whether the portal shows expert
-/// alerts — and leave the others as they are.
+/// network presets, the sandbox settings, the hidden portal pages, whether the
+/// portal shows expert alerts — and leave the others as they are.
 pub async fn update_profile_client_access(
     mut db: TenantConn,
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
@@ -264,6 +276,9 @@ pub async fn update_profile_client_access(
         tracing::error!("update client access (begin): {e}");
         ApiError::internal("failed to update client access")
     })?;
+    // Locked before anything is read, so the audited diff is this save's own:
+    // see [`lock_for_write`].
+    let groups = lock_for_write(&mut tx, id).await?;
     let is_default = ensure_client_access_profile(&mut tx, id).await?;
     let before = load_content(&mut tx, id, is_default).await?;
     if let Some(clients) = &body.clients {
@@ -297,6 +312,8 @@ pub async fn update_profile_client_access(
         .await
         .map_err(write_failed("write clients"))?;
     }
+    // Presets are checked against the live lists, share-locked above.
+    let preset_groups = body.presets.as_ref().map(|_| groups);
     if let Some(destinations) = &body.destinations {
         super::destination_lists::validate_attachments(&mut tx, destinations).await?;
         sqlx::query("DELETE FROM client_access_destinations WHERE profile_id = $1")
@@ -318,13 +335,16 @@ pub async fn update_profile_client_access(
         .await
         .map_err(write_failed("write destinations"))?;
     }
+    if let (Some(presets), Some(groups)) = (&body.presets, &preset_groups) {
+        write_presets(&mut tx, tenant_id, id, groups, presets).await?;
+    }
     // A field absent leaves its column as it is (a new row: NULL, the
     // default); the default image's four columns are written together, all
     // NULL when it is removed.
     if let Some(settings) = &body.settings
         && (settings.require_sandbox.is_some()
             || settings.docker_tier.is_some()
-            || settings.network.is_some()
+            || settings.local_profiles.is_some()
             || settings.default_image.is_some())
     {
         let image = settings.default_image.as_ref().map(Option::as_ref);
@@ -335,14 +355,14 @@ pub async fn update_profile_client_access(
         }
         let set = image.flatten();
         sqlx::query(
-            "INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, network_posture, \
+            "INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, local_profiles, \
                default_image, default_docker, default_memory, default_cpus) \
              VALUES ($1, $2, $3, $4, $5, $7, $8, $9, $10) \
              ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
                require_sandbox = CASE WHEN $3::boolean IS NULL THEN client_access_sandbox.require_sandbox \
                                       ELSE $3 END, \
                docker_tier = CASE WHEN $4::boolean IS NULL THEN client_access_sandbox.docker_tier ELSE $4 END, \
-               network_posture = CASE WHEN $5::text IS NULL THEN client_access_sandbox.network_posture ELSE $5 END, \
+               local_profiles = CASE WHEN $5::boolean IS NULL THEN client_access_sandbox.local_profiles ELSE $5 END, \
                default_image = CASE WHEN $6 THEN $7 ELSE client_access_sandbox.default_image END, \
                default_docker = CASE WHEN $6 THEN $8 ELSE client_access_sandbox.default_docker END, \
                default_memory = CASE WHEN $6 THEN $9 ELSE client_access_sandbox.default_memory END, \
@@ -353,7 +373,7 @@ pub async fn update_profile_client_access(
         .bind(id)
         .bind(settings.require_sandbox)
         .bind(settings.docker_tier)
-        .bind(settings.network.map(Posture::as_str))
+        .bind(settings.local_profiles)
         .bind(image.is_some())
         .bind(set.map(|d| d.image.trim()))
         .bind(set.map(|d| d.docker))
@@ -427,12 +447,13 @@ pub async fn attach_developer_defaults(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     let tenant_id = db.tenant_uuid();
-    let is_default = ensure_client_access_profile(db.conn(), id).await?;
-    let before = load_content(db.conn(), id, is_default).await?;
     let mut tx = db.conn().begin().await.map_err(|e| {
         tracing::error!("attach developer defaults (begin): {e}");
         ApiError::internal("failed to update client access")
     })?;
+    lock_for_write(&mut tx, id).await?;
+    let is_default = ensure_client_access_profile(&mut tx, id).await?;
+    let before = load_content(&mut tx, id, is_default).await?;
     let (keys, modes): (Vec<String>, Vec<&str>) = SeedLoader::new()
         .load_destination_lists()
         .into_iter()
@@ -605,53 +626,182 @@ pub(crate) async fn offered_clients(
 /// caller that passed the membership gate for that workspace.
 pub(crate) async fn effective_client_access(conn: &mut Scoped, member: MemberOf) -> Result<ClientAccess, ApiError> {
     let Some(profile) = resolve_profile(conn, member.workspace_id()).await? else {
-        return Ok(ClientAccess { clients: Default::default(), sandbox: policy(Vec::new(), Vec::new(), SandboxSettings::default()) });
+        let sandbox = SandboxPolicy {
+            groups: Vec::new(),
+            workspace: WorkspaceLists::default(),
+            presets: Vec::new(),
+            settings: SandboxSettings::default(),
+        };
+        return Ok(ClientAccess { clients: Default::default(), sandbox });
     };
     let clients = profile_clients(conn, profile).await?;
-    let lists: Vec<(String, serde_json::Value)> = sqlx::query_as(
-        "SELECT d.mode, l.entries FROM client_access_destinations d \
-         JOIN destination_lists l ON l.id = d.list_id AND NOT l.suppressed \
-         WHERE d.profile_id = $1 ORDER BY l.name, l.id",
+    let workspace = workspace_lists(conn, profile).await?;
+    let presets = load_presets(conn, profile).await?;
+    let settings = load_settings(conn, profile).await?;
+    let mut groups = load_groups(conn, false).await?;
+    // A developer's own profiles may name any list; without them, only the
+    // lists the workspace profile and the presets name reach the CLI.
+    if !settings.local_profiles {
+        let named: std::collections::BTreeSet<&str> = workspace
+            .allow_lists
+            .iter()
+            .chain(&workspace.block_lists)
+            .chain(presets.iter().flat_map(|p| p.document.allow_lists.iter().chain(&p.document.block_lists)))
+            .map(String::as_str)
+            .collect();
+        groups.retain(|g| named.contains(g.handle.as_str()));
+    }
+    let sandbox = SandboxPolicy { groups, workspace, presets, settings };
+    Ok(ClientAccess { clients, sandbox })
+}
+
+/// Every live destination list with a handle, as a profile names it — by
+/// handle. `lock`: share-locked until the caller's transaction ends, against
+/// a delete in flight (which locks its list first).
+async fn load_groups(conn: &mut Scoped, lock: bool) -> Result<Vec<Group>, ApiError> {
+    let sql = if lock {
+        "SELECT handle, name, description, entries FROM destination_lists \
+         WHERE NOT suppressed AND handle IS NOT NULL ORDER BY handle FOR SHARE"
+    } else {
+        "SELECT handle, name, description, entries FROM destination_lists \
+         WHERE NOT suppressed AND handle IS NOT NULL ORDER BY handle"
+    };
+    let rows: Vec<(String, String, String, serde_json::Value)> =
+        sqlx::query_as(sql).fetch_all(&mut *conn).await.map_err(read_failed("load destination lists"))?;
+    Ok(rows
+        .into_iter()
+        .map(|(handle, name, description, entries)| Group {
+            handle,
+            name,
+            description,
+            entries: super::destination_lists::stored_entries(entries),
+        })
+        .collect())
+}
+
+/// The workspace profile of `profile_id`: the live lists it attaches, by
+/// handle.
+async fn workspace_lists(conn: &mut Scoped, profile_id: Uuid) -> Result<WorkspaceLists, ApiError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT l.handle, d.mode FROM client_access_destinations d \
+         JOIN destination_lists l ON l.id = d.list_id AND NOT l.suppressed AND l.handle IS NOT NULL \
+         WHERE d.profile_id = $1 ORDER BY l.handle",
     )
-    .bind(profile)
+    .bind(profile_id)
     .fetch_all(&mut *conn)
     .await
     .map_err(read_failed("load sandbox destinations"))?;
-    let flat = super::destination_lists::Flattened::from_rows(lists);
-    let settings = load_settings(conn, profile).await?;
-    Ok(ClientAccess { clients, sandbox: policy(flat.allow, flat.block, settings) })
+    let mut out = WorkspaceLists::default();
+    for (handle, mode) in rows {
+        match DestinationMode::parse(&mode) {
+            Some(DestinationMode::Allow) => out.allow_lists.push(handle),
+            Some(DestinationMode::Block) => out.block_lists.push(handle),
+            None => {}
+        }
+    }
+    Ok(out)
 }
 
-fn policy(allow: Vec<String>, block: Vec<String>, settings: SandboxSettings) -> SandboxPolicy {
-    // Gateway only: the lists stay attached but nothing is allowed, which a
-    // CLI that does not read the posture enforces too.
-    let allow = if settings.network == Posture::Gateway { Vec::new() } else { allow };
-    let mut h = Sha256::new();
-    for (tag, entries) in [("allow", &allow), ("block", &block)] {
-        h.update(tag.as_bytes());
-        for e in entries {
-            h.update([0]);
-            h.update(e.as_bytes());
+/// The presets `profile_id` offers, by name.
+async fn load_presets(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Preset>, ApiError> {
+    let rows: Vec<(String, serde_json::Value)> =
+        sqlx::query_as("SELECT name, document FROM client_access_presets WHERE profile_id = $1 ORDER BY name")
+            .bind(profile_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(read_failed("load network presets"))?;
+    rows.into_iter()
+        .map(|(name, document)| {
+            serde_json::from_value(document).map(|document| Preset { name, document }).map_err(|e| {
+                tracing::error!(%profile_id, "a stored network preset does not read: {e}");
+                ApiError::internal("failed to load client access")
+            })
+        })
+        .collect()
+}
+
+/// Take the locks a write to a profile's client access needs, before it reads
+/// what it replaces or touches anything: the profile row, so two writes of one
+/// profile are serialised (each replaces what it sends whole, so the later one
+/// stands, and each one's audited "before" is what the other left), then the
+/// tenant's live lists, share-locked against a delete in flight — a list
+/// delete locks its list first, then the rows naming it, so the two take their
+/// locks in the same order. The console's save, the developer-defaults action
+/// and seeding (a reset to the seed, a profile made from the seed) take it,
+/// before they read the profile. Returns those lists.
+async fn lock_for_write(conn: &mut Scoped, profile_id: Uuid) -> Result<Vec<Group>, ApiError> {
+    sqlx::query("SELECT 1 FROM profiles WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(profile_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(write_failed("lock the profile for its write"))?;
+    load_groups(conn, true).await
+}
+
+/// Check `presets` — names, count, and each one against `groups` (the live
+/// lists [`lock_for_write`] locked), the profile's own attachments as this
+/// transaction left them and the other presets sent — then replace the
+/// profile's presets with them.
+async fn write_presets(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    profile_id: Uuid,
+    groups: &[Group],
+    presets: &[Preset],
+) -> Result<(), ApiError> {
+    let workspace = workspace_lists(conn, profile_id).await?;
+    check_presets(groups, &workspace, presets)?;
+    sqlx::query("DELETE FROM client_access_presets WHERE profile_id = $1")
+        .bind(profile_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(write_failed("clear network presets"))?;
+    for p in presets {
+        let document = serde_json::to_value(&p.document).map_err(|e| {
+            tracing::error!("encode network preset: {e}");
+            ApiError::internal("failed to update client access")
+        })?;
+        sqlx::query("INSERT INTO client_access_presets (tenant_id, profile_id, name, document) VALUES ($1, $2, $3, $4)")
+            .bind(tenant_id)
+            .bind(profile_id)
+            .bind(&p.name)
+            .bind(document)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| {
+                if super::is_unique_violation(&e) {
+                    ApiError::conflict(format!("the preset '{}' is named twice", p.name), ApiErrorCode::NetworkPresetNameTaken)
+                } else {
+                    write_failed("write network presets")(e)
+                }
+            })?;
+    }
+    Ok(())
+}
+
+/// The refusal of a preset set, or none: each name a handle used once, at
+/// most [`MAX_PROFILES`], and every preset resolving — its lists known, its
+/// base known and no cycle, its entries readable (an allowed entry this build
+/// cannot read is refused here too, not left out).
+fn check_presets(groups: &[Group], workspace: &WorkspaceLists, presets: &[Preset]) -> Result<(), ApiError> {
+    let invalid = |m: String| ApiError::bad_request(m).code(ApiErrorCode::NetworkPresetInvalid);
+    if presets.len() > MAX_PROFILES {
+        return Err(invalid(format!("{} presets: at most {MAX_PROFILES}", presets.len())));
+    }
+    let mut by_name = std::collections::BTreeMap::new();
+    for p in presets {
+        check_name(&p.name).map_err(|e| invalid(e.to_string()))?;
+        if by_name.insert(p.name.clone(), p.document.clone()).is_some() {
+            return Err(ApiError::conflict(format!("the preset '{}' is named twice", p.name), ApiErrorCode::NetworkPresetNameTaken));
         }
-        h.update([1]);
     }
-    h.update([u8::from(settings.require_sandbox), u8::from(settings.docker_tier)]);
-    // `listed` contributes no bytes: a listed profile's revision depends on
-    // its lists and flags alone.
-    if settings.network != Posture::Listed {
-        h.update(settings.network.as_str().as_bytes());
+    let locals = std::collections::BTreeMap::new();
+    let catalog = Catalog { groups, workspace, presets: &by_name, locals: &locals };
+    let skipped = catalog.check().map_err(|e| invalid(e.to_string()))?;
+    if let Some(s) = skipped.first() {
+        return Err(invalid(format!("{}: {}", s.origin, s.error)));
     }
-    // No default image contributes no bytes either.
-    if let Some(d) = &settings.default_image {
-        h.update(b"\0default_image");
-        for part in [d.image.as_str(), if d.docker { "docker" } else { "" }, d.memory.as_deref().unwrap_or("")] {
-            h.update((part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
-        }
-        h.update(d.cpus.map_or([0; 8], f64::to_le_bytes));
-    }
-    let revision = h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
-    SandboxPolicy { allow, block, settings, revision }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -673,23 +823,23 @@ async fn ensure_client_access_profile(conn: &mut Scoped, id: Uuid) -> Result<boo
 }
 
 type SettingsRow =
-    (Option<bool>, Option<bool>, Option<String>, Option<String>, Option<bool>, Option<String>, Option<f64>);
+    (Option<bool>, Option<bool>, Option<bool>, Option<String>, Option<bool>, Option<String>, Option<f64>);
 
 async fn load_settings(conn: &mut Scoped, profile_id: Uuid) -> Result<SandboxSettings, ApiError> {
     let row: Option<SettingsRow> = sqlx::query_as(
-        "SELECT require_sandbox, docker_tier, network_posture, default_image, default_docker, default_memory, default_cpus \
+        "SELECT require_sandbox, docker_tier, local_profiles, default_image, default_docker, default_memory, default_cpus \
          FROM client_access_sandbox WHERE profile_id = $1",
     )
     .bind(profile_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(read_failed("load sandbox settings"))?;
-    let (require_sandbox, docker_tier, network, image, docker, memory, cpus) = row.unwrap_or_default();
+    let (require_sandbox, docker_tier, local_profiles, image, docker, memory, cpus) = row.unwrap_or_default();
     let default = SandboxSettings::default();
     Ok(SandboxSettings {
         require_sandbox: require_sandbox.unwrap_or(default.require_sandbox),
         docker_tier: docker_tier.unwrap_or(default.docker_tier),
-        network: posture_of_column(network.as_deref()),
+        local_profiles: local_profiles.unwrap_or(default.local_profiles),
         default_image: image.map(|image| DefaultImage { image, docker: docker.unwrap_or(false), memory, cpus }),
     })
 }
@@ -729,6 +879,7 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
                 Some(AttachedDestinationList { list_id, name, mode: DestinationMode::parse(&mode)? })
             })
             .collect(),
+        presets: load_presets(conn, id).await?,
         settings: load_settings(conn, id).await?,
         hidden_pages: portal.hidden_pages,
         alerts_shown: portal.alerts_shown,
@@ -756,18 +907,19 @@ struct PortalSwitches {
     alerts_shown: bool,
 }
 
-/// Seed a profile's content: every live client offered, the sandbox open
-/// with the Internal networks list blocked (`listed` when the tenant has no
-/// such list),
-/// the other settings at their defaults, no portal page hidden (the seed
-/// adapter — create-from-seed and reset-to-seed).
+/// Seed a profile's content: every live client offered, the sandbox allowing
+/// the Internet list (nothing when the tenant has none), no preset, the other
+/// settings at their defaults, no portal page hidden (the seed adapter —
+/// create-from-seed and reset-to-seed).
 /// Returns the number of clients offered.
 pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<i64, ApiError> {
+    lock_for_write(conn, profile_id).await?;
     for clear in [
         "DELETE FROM client_access_members WHERE profile_id = $1",
         "DELETE FROM client_access_destinations WHERE profile_id = $1",
         "DELETE FROM client_access_sandbox WHERE profile_id = $1",
         "DELETE FROM client_access_portal WHERE profile_id = $1",
+        "DELETE FROM client_access_presets WHERE profile_id = $1",
     ] {
         sqlx::query(clear).bind(profile_id).execute(&mut *conn).await.map_err(write_failed("clear for seed"))?;
     }
@@ -775,45 +927,142 @@ pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: Uuid, profile_id: U
     seed_members(conn, tenant_id, profile_id).await.map_err(write_failed("seed clients"))
 }
 
-/// A seeded profile's sandbox: the Internal networks list attached as block
-/// and [`SEED_POSTURE`] — or, when the tenant has no such list (deleted, or
-/// its seed did not load), `listed`: an open sandbox with nothing blocked
-/// would reach the company network.
+/// A seeded profile's sandbox: the Internet list attached as allow — every
+/// public address, nothing private. A tenant without it (deleted, or its seed
+/// did not load) gets nothing attached: the gateway only.
 async fn seed_sandbox(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<(), sqlx::Error> {
-    let attached = sqlx::query(
+    sqlx::query(
         "INSERT INTO client_access_destinations (tenant_id, profile_id, list_id, mode) \
-         SELECT $1, $2, l.id, 'block' FROM ( \
+         SELECT $1, $2, l.id, 'allow' FROM ( \
            SELECT id FROM destination_lists \
            WHERE tenant_id = $1 AND seed_key = $3 AND NOT suppressed FOR SHARE) l \
          ON CONFLICT (tenant_id, profile_id, list_id) DO NOTHING",
     )
     .bind(tenant_id)
     .bind(profile_id)
-    .bind(super::destination_lists::INTERNAL_NETWORKS_SEED)
+    .bind(INTERNET_SEED)
     .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    let posture = if attached > 0 { SEED_POSTURE } else { Posture::Listed };
-    // Two resets of one profile at once: the later one's rows already exist.
-    sqlx::query(
-        "INSERT INTO client_access_sandbox (tenant_id, profile_id, network_posture) VALUES ($1, $2, $3) \
-         ON CONFLICT (tenant_id, profile_id) DO UPDATE SET network_posture = EXCLUDED.network_posture",
+    .await?;
+    Ok(())
+}
+
+/// Turn each sandbox posture an earlier release stored into attachments,
+/// then clear it — at boot, after the seeded lists and every handle are
+/// written; a second run finds nothing to do:
+/// - `open` (everything a block list does not name): the Internet list is
+///   attached as allow and every block stays. A private range the profile
+///   reached because no block named it is now refused, until a list allows
+///   it. While the Internet seed has not read (`internet_read`) the posture
+///   is kept for a later boot; a tenant whose own list took the seed's name,
+///   or that deleted it, keeps its lists, and a warning says so;
+/// - `gateway` (nothing): the lists it allowed move to a standalone preset,
+///   [`GATEWAY_PRESET`], beside its blocks, and are detached;
+/// - `listed`: already what an attachment means.
+pub(crate) async fn convert_postures(conn: &mut Scoped, tenant_id: Uuid, internet_read: bool) -> Result<(), sqlx::Error> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT profile_id, network_posture FROM client_access_sandbox \
+         WHERE tenant_id = $1 AND network_posture IS NOT NULL FOR UPDATE",
     )
-        .bind(tenant_id)
-        .bind(profile_id)
-        .bind(posture.as_str())
-        .execute(&mut *conn)
-        .await?;
+    .bind(tenant_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // The seeded Internet list. Absent: while its seed did not read
+    // (`internet_read` false) an open posture waits for a later boot; when it
+    // read, the seed was skipped — a list of the tenant's holds its name or
+    // handle — and an open posture keeps its attached lists alone, as it does
+    // when the tenant deleted the list (hidden).
+    let internet: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id, suppressed FROM destination_lists WHERE tenant_id = $1 AND seed_key = $2 FOR SHARE",
+    )
+    .bind(tenant_id)
+    .bind(INTERNET_SEED)
+    .fetch_optional(&mut *conn)
+    .await?;
+    for (profile_id, posture) in rows {
+        match (posture.as_str(), internet) {
+            ("open", None) if !internet_read => {
+                tracing::warn!(%tenant_id, %profile_id,
+                    "a sandbox open to every destination waits for the seeded Internet list before it is converted");
+                continue;
+            }
+            ("open", None) => {
+                tracing::warn!(%tenant_id, %profile_id,
+                    "a sandbox open to every destination keeps only its attached lists: a list of the organization holds the Internet seed's name");
+            }
+            ("open", Some((list_id, false))) => {
+                sqlx::query(
+                    "INSERT INTO client_access_destinations (tenant_id, profile_id, list_id, mode) \
+                     VALUES ($1, $2, $3, 'allow') ON CONFLICT (tenant_id, profile_id, list_id) DO NOTHING",
+                )
+                .bind(tenant_id)
+                .bind(profile_id)
+                .bind(list_id)
+                .execute(&mut *conn)
+                .await?;
+            }
+            ("open", Some((_, true))) => {
+                tracing::warn!(%tenant_id, %profile_id,
+                    "a sandbox open to every destination keeps only its attached lists: the tenant deleted the Internet list");
+            }
+            ("gateway", _) => {
+                let lists: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT l.handle, d.mode FROM client_access_destinations d \
+                     JOIN destination_lists l ON l.tenant_id = d.tenant_id AND l.id = d.list_id \
+                       AND NOT l.suppressed AND l.handle IS NOT NULL \
+                     WHERE d.tenant_id = $1 AND d.profile_id = $2 ORDER BY l.handle",
+                )
+                .bind(tenant_id)
+                .bind(profile_id)
+                .fetch_all(&mut *conn)
+                .await?;
+                let (allow, block): (Vec<_>, Vec<_>) = lists.into_iter().partition(|(_, mode)| mode == "allow");
+                if !allow.is_empty() {
+                    let document = ProfileDocument {
+                        description: Some("The lists this profile allowed while it reached the gateway only.".into()),
+                        allow_lists: allow.into_iter().map(|(h, _)| h).collect(),
+                        block_lists: block.into_iter().map(|(h, _)| h).collect(),
+                        ..ProfileDocument::default()
+                    };
+                    sqlx::query(
+                        "INSERT INTO client_access_presets (tenant_id, profile_id, name, document) VALUES ($1, $2, $3, $4) \
+                         ON CONFLICT (tenant_id, profile_id, name) DO NOTHING",
+                    )
+                    .bind(tenant_id)
+                    .bind(profile_id)
+                    .bind(GATEWAY_PRESET)
+                    .bind(sqlx::types::Json(&document))
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(
+                        "DELETE FROM client_access_destinations WHERE tenant_id = $1 AND profile_id = $2 AND mode = 'allow'",
+                    )
+                    .bind(tenant_id)
+                    .bind(profile_id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+            _ => {}
+        }
+        sqlx::query("UPDATE client_access_sandbox SET network_posture = NULL WHERE tenant_id = $1 AND profile_id = $2")
+            .bind(tenant_id)
+            .bind(profile_id)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 
 /// Copy `source_id`'s whole content onto `dest_id`, a profile with none yet
 /// (the copy adapter — create-from-copy): the clients offered, the attached
-/// destination lists with their modes, the hidden portal pages, and the
-/// sandbox settings as stored (an unset one stays unset). Returns the number of
-/// live clients offered.
+/// destination lists with their modes, the presets, the hidden portal pages,
+/// and the sandbox settings as stored (an unset one stays unset). Returns the
+/// number of live clients offered.
 ///
-/// ONE statement: its four inserts read the source under one snapshot, so the
+/// ONE statement: its five inserts read the source under one snapshot, so the
 /// copy is one state of it — never the clients from before an edit and the
 /// sandbox from after. It copies what is live: a client or a destination list
 /// already removed (or hidden) is left out rather than copied as a reference to
@@ -824,6 +1073,16 @@ pub(crate) async fn copy_content(
     source_id: Uuid,
     dest_id: Uuid,
 ) -> Result<i64, ApiError> {
+    // The presets name lists by handle, with no key a delete would wait on:
+    // the live lists are share-locked first, so a list delete in flight
+    // either commits before the copy reads (and its strip of the source's
+    // presets is what is copied) or waits for the copy to commit (and strips
+    // the copy too).
+    sqlx::query("SELECT 1 FROM destination_lists WHERE tenant_id = $1 AND NOT suppressed FOR SHARE")
+        .bind(tenant_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(write_failed("lock the destination lists for the copy"))?;
     sqlx::query(
         "WITH members AS ( \
            INSERT INTO client_access_members (tenant_id, profile_id, client_profile_id) \
@@ -838,10 +1097,14 @@ pub(crate) async fn copy_content(
          hidden AS ( \
            INSERT INTO client_access_portal (tenant_id, profile_id, hide_sessions, hide_requests, hide_alerts) \
            SELECT $1, $3, hide_sessions, hide_requests, hide_alerts FROM client_access_portal \
+           WHERE tenant_id = $1 AND profile_id = $2), \
+         presets AS ( \
+           INSERT INTO client_access_presets (tenant_id, profile_id, name, document) \
+           SELECT $1, $3, name, document FROM client_access_presets \
            WHERE tenant_id = $1 AND profile_id = $2) \
-         INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, network_posture, \
+         INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, local_profiles, \
            default_image, default_docker, default_memory, default_cpus) \
-         SELECT $1, $3, require_sandbox, docker_tier, network_posture, \
+         SELECT $1, $3, require_sandbox, docker_tier, local_profiles, \
            default_image, default_docker, default_memory, default_cpus FROM client_access_sandbox \
          WHERE tenant_id = $1 AND profile_id = $2",
     )
@@ -975,59 +1238,50 @@ fn write_failed(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_revision_moves_with_every_field_and_only_with_them() {
-        let base = policy(vec!["a.lan:443".into()], vec!["b.lan:443".into()], SandboxSettings::default());
-        let same = policy(vec!["a.lan:443".into()], vec!["b.lan:443".into()], SandboxSettings::default());
-        assert_eq!(base.revision, same.revision);
-        let moved = [
-            policy(vec!["a.lan:22".into()], vec!["b.lan:443".into()], SandboxSettings::default()),
-            policy(vec!["a.lan:443".into()], vec![], SandboxSettings::default()),
-            policy(vec!["a.lan:443".into(), "b.lan:443".into()], vec![], SandboxSettings::default()),
-            policy(
-                vec!["a.lan:443".into()],
-                vec!["b.lan:443".into()],
-                SandboxSettings { require_sandbox: true, ..SandboxSettings::default() },
-            ),
-            policy(
-                vec!["a.lan:443".into()],
-                vec!["b.lan:443".into()],
-                SandboxSettings { docker_tier: false, ..SandboxSettings::default() },
-            ),
-            policy(
-                vec!["a.lan:443".into()],
-                vec!["b.lan:443".into()],
-                SandboxSettings { network: Posture::Open, ..SandboxSettings::default() },
-            ),
-        ];
-        for p in moved {
-            assert_ne!(base.revision, p.revision, "{p:?}");
-        }
-        // An entry moved from allow to block is a different policy.
-        let swapped = policy(vec!["b.lan:443".into()], vec!["a.lan:443".into()], SandboxSettings::default());
-        assert_ne!(base.revision, swapped.revision);
+    fn group(handle: &str, entries: &[&str]) -> Group {
+        Group { handle: handle.into(), name: handle.to_uppercase(), description: String::new(), entries: entries.iter().map(|e| e.to_string()).collect() }
+    }
+
+    fn preset(name: &str, json: serde_json::Value) -> Preset {
+        Preset { name: name.into(), document: serde_json::from_value(json).unwrap() }
     }
 
     #[test]
-    fn the_revision_moves_with_every_field_of_the_default_image() {
-        let image = DefaultImage { image: "ubuntu:24.04".into(), docker: false, memory: None, cpus: None };
-        let with = |d: DefaultImage| {
-            policy(vec![], vec![], SandboxSettings { default_image: Some(d), ..SandboxSettings::default() }).revision
-        };
-        let none = policy(vec![], vec![], SandboxSettings::default()).revision;
-        let base = with(image.clone());
-        assert_ne!(none, base, "setting one");
-        let others = [
-            with(DefaultImage { image: "ubuntu:26.04".into(), ..image.clone() }),
-            with(DefaultImage { docker: true, ..image.clone() }),
-            with(DefaultImage { memory: Some("8g".into()), ..image.clone() }),
-            with(DefaultImage { cpus: Some(2.0), ..image.clone() }),
-            with(DefaultImage { cpus: Some(4.0), ..image.clone() }),
+    fn a_preset_set_is_checked_whole_and_refused_with_its_code() {
+        let groups = vec![group("internet", &["@internet:1-65535"]), group("github", &["github.com"]), group("newer", &["@future"])];
+        let ws = WorkspaceLists { allow_lists: vec!["internet".into()], block_lists: vec![] };
+        let ok = [
+            preset("corp", serde_json::json!({"extends": "workspace", "allow_lists": ["github"]})),
+            preset("corp-plus", serde_json::json!({"extends": "corp", "allow": ["a.lan"]})),
         ];
-        for (i, other) in others.iter().enumerate() {
-            assert_ne!(&base, other, "field {i}");
+        assert!(check_presets(&groups, &ws, &ok).is_ok(), "the positive control");
+        assert!(check_presets(&groups, &ws, &[]).is_ok(), "no preset");
+        let twice = check_presets(&groups, &ws, &[preset("corp", serde_json::json!({})), preset("corp", serde_json::json!({}))]).unwrap_err();
+        assert_eq!((twice.status, twice.code), (axum::http::StatusCode::CONFLICT, ApiErrorCode::NetworkPresetNameTaken));
+        let refused: Vec<Vec<Preset>> = vec![
+            vec![preset("Corp", serde_json::json!({}))],
+            vec![preset("workspace", serde_json::json!({}))],
+            vec![preset("p", serde_json::json!({"allow_lists": ["nope"]}))],
+            vec![preset("p", serde_json::json!({"extends": "q"}))],
+            vec![preset("p", serde_json::json!({"extends": "p"}))],
+            vec![preset("p", serde_json::json!({"allow": ["*"]}))],
+            vec![preset("p", serde_json::json!({"allow_lists": ["newer"]}))],
+            (0..=MAX_PROFILES).map(|i| preset(&format!("p{i}"), serde_json::json!({}))).collect(),
+        ];
+        for set in refused {
+            let err = check_presets(&groups, &ws, &set).unwrap_err();
+            assert_eq!(err.code, ApiErrorCode::NetworkPresetInvalid, "{}", err.message);
+            assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
         }
-        assert_eq!(base, with(image), "the same default, the same revision");
+        let at_cap: Vec<Preset> = (0..MAX_PROFILES).map(|i| preset(&format!("p{i}"), serde_json::json!({}))).collect();
+        assert!(check_presets(&groups, &ws, &at_cap).is_ok(), "the cap itself is allowed");
+    }
+
+    #[test]
+    fn a_settings_patch_refuses_a_field_it_does_not_have() {
+        assert!(serde_json::from_value::<SandboxSettingsPatch>(serde_json::json!({"network": "open"})).is_err());
+        let patch: SandboxSettingsPatch = serde_json::from_value(serde_json::json!({"local_profiles": false})).unwrap();
+        assert_eq!(patch.local_profiles, Some(false));
     }
 
     #[test]

@@ -478,8 +478,8 @@ pub async fn fetch(
     // Internal targets only as the platform's `web` egress list lists them —
     // web-fetch targets are end-user supplied, so this is never a tenant knob.
     let fetch_fut = fetch_builtin(&req, cap);
-    let (result, raw_bytes) = match select_with_cancel(ctx, fetch_fut).await {
-        Ok(pair) => pair,
+    let super::fetch::Fetch { result, raw: raw_bytes, refused } = match select_with_cancel(ctx, fetch_fut).await {
+        Ok(fetched) => fetched,
         Err(e) => {
             let mut record =
                 base_record(ctx, "fetch", &backend_code, &req.url, started.elapsed().as_millis() as u64);
@@ -567,6 +567,37 @@ pub async fn fetch(
                 return Err(err);
             }
         }
+    }
+
+    // The hops passed the filters: a page the gateway does not deliver (an
+    // error status, a type it does not read) is refused now, its status on
+    // the row.
+    if let Some(err) = refused {
+        let mut record =
+            base_record(ctx, "fetch", &backend_code, &req.url, started.elapsed().as_millis() as u64);
+        record.request_args = request_args;
+        record.error_category = Some(err.category().to_string());
+        record.error_detail = Some(err.to_string());
+        record.upstream_status = Some(i32::from(result.status));
+        // Where the fetch landed, as on a delivered page's row.
+        record.fetch_content_summary = Some(serde_json::json!({
+            "raw_size": 0,
+            "fetch_url": result.url,
+            "final_url": result.final_url,
+            "redirect_chain": result.redirect_chain,
+            "content_type": result.content_type,
+        }));
+        record.url_results = serde_json::to_value(&[UrlVerdictRecord {
+            url: req.url.clone(),
+            title: None,
+            verdict: "allow".into(),
+            filter_id: None,
+            reason: None,
+        }])
+        .ok();
+        record.filter_chain = serde_json::to_value(&chain_ids).ok();
+        emit(ctx, record).await;
+        return Err(err);
     }
 
     // The whole page's untrusted text, taken BEFORE the cut: every guardrail
@@ -792,12 +823,12 @@ async fn guardrail_observe_badges(ctx: &WebContext<'_>, classifiable: &str) -> V
 }
 
 /// Execute one substituted tool call through the configured backend and
-/// return the JSON-stringified result the agent loop will feed back to the
-/// model as a `tool_result`. The same audit / URL-filter / SSRF surface as a
-/// direct MCP call — the only differences are `surface` and
+/// return what the agent loop will feed back to the model as a
+/// `tool_result` ([`DispatchOutcome`]). The same audit / URL-filter / SSRF
+/// surface as a direct MCP call — the only differences are `surface` and
 /// `parent_request_id` on `ctx`, set by the caller.
 ///
-/// Returns the serialized [`SearchResult`] / [`FetchResult`] on success, or a
+/// Returns the [`DispatchOutcome`] on success, or a
 /// [`WebError`] the agent loop surfaces as an `is_error: true`
 /// `tool_result` (the model can then decide to retry or apologise — the
 /// upstream call is never aborted on a tool-execution failure).
@@ -820,10 +851,11 @@ pub async fn dispatch_intercept(
                 // `SearchResult::classifiable`. Captured before serialization so
                 // the classifier sees clean text, not JSON punctuation.
                 let classifiable = result.classifiable();
-                let folded = serde_json::to_string(&result).map_err(|e| {
+                let structured = serde_json::to_value(&result).map_err(|e| {
                     WebError::Internal(format!("serialize search result: {e}"))
                 })?;
-                Ok(DispatchOutcome { folded, classifiable, target })
+                let folded = structured.to_string();
+                Ok(DispatchOutcome { folded, structured, classifiable, target })
             }
             WebInterceptKind::Fetch => {
                 let req: FetchRequest = parse_audited_args(ctx, "fetch", arguments_json).await?;
@@ -831,21 +863,27 @@ pub async fn dispatch_intercept(
                 let Fetched { result, classifiable, .. } = fetch(ctx, req, paging).await?;
                 // The WHOLE page's untrusted text (see `Fetched`): the fold-back
                 // decides withholding on it, then hands the model the slice. The
-                // page body is not the only untrusted surface the model reads —
-                // the response content-type and every redirect hop are
-                // attacker-chosen too. See `FetchResult::classifiable`.
+                // page body is not the only untrusted text: its title, date and
+                // final URL head what the model reads, and the content type and
+                // every redirect hop reach a visible-mode client. See
+                // `FetchResult::classifiable`.
                 let target = result.final_url.clone();
-                let folded = serde_json::to_string(&result)
+                let structured = serde_json::to_value(&result)
                     .map_err(|e| WebError::Internal(format!("serialize fetch result: {e}")))?;
-                Ok(DispatchOutcome { folded, classifiable, target })
+                // The model reads the page as text (a header, then the
+                // markdown); a client is shown the structured result.
+                let folded = result.model_text();
+                Ok(DispatchOutcome { folded, structured, classifiable, target })
             }
         },
     }
 }
 
-/// Result of one intercepted web tool-call. `folded` is the JSON-stringified
-/// `SearchResult`/`FetchResult` the agent loop feeds back to the model as a
-/// `tool_result`; `classifiable` is the raw untrusted text (the WHOLE fetched
+/// Result of one intercepted web tool-call. `folded` is what the agent loop
+/// feeds back to the model as a `tool_result`: the JSON of a `SearchResult`,
+/// a fetched page as [`FetchResult::model_text`]. `structured` is the result
+/// itself, which a visible-mode rendering shows the client (citations, the
+/// fetched URL and title). `classifiable` is the raw untrusted text (the WHOLE fetched
 /// page, whatever slice `folded` carries — see [`Fetched`] — or the joined
 /// search snippets) the inline guardrail scores — kept separate so the
 /// classifier sees clean prose, not the JSON envelope. `target` is the fetched
@@ -853,6 +891,7 @@ pub async fn dispatch_intercept(
 #[derive(Debug, Clone)]
 pub struct DispatchOutcome {
     pub folded: String,
+    pub structured: serde_json::Value,
     pub classifiable: String,
     pub target: String,
 }
@@ -978,6 +1017,12 @@ mod tests {
             total_length: 0,
             next_start_index: None,
             notice: None,
+            title: None,
+            description: None,
+            site_name: None,
+            language: None,
+            published_at: None,
+            extraction_notice: None,
         };
         let ask = |max_length, start_index| FetchRequest { url: "https://a.test/".into(), max_length, start_index };
         let payload = "INJECTION_CANARY";
@@ -998,7 +1043,7 @@ mod tests {
         let sliced = Fetched::cut(page(clean), &ask(Some(7), None), super::super::types::Paging::Offered);
         assert_eq!(sliced.result.extracted_text, "Revenue");
         assert_eq!(sliced.result.next_start_index, Some(7));
-        assert!(sliced.classifiable.starts_with(clean), "{:?}", sliced.classifiable);
+        assert!(sliced.classifiable.ends_with(clean), "the whole page, after the envelope: {:?}", sliced.classifiable);
         assert_eq!((sliced.page_extracted_size, sliced.result.extracted_size), (clean.len(), 7));
     }
 

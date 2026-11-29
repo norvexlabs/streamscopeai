@@ -299,11 +299,11 @@ pub enum AuditBadge {
     /// operators can attribute the loss.
     WebSubstitutionTruncatedStream,
 
-    /// One upstream turn emitted both real and intercepted tool_use
-    /// blocks. The buffered-discard path forwarded the real blocks as-is
-    /// and DROPPED the intercepted ones (no executor ran). Decision #4
-    /// requires splicing both — full implementation pending PR-3. The
-    /// badge surfaces the partial behaviour for now.
+    /// Rows written before mixed rounds were withheld: one upstream turn
+    /// emitted both real and intercepted calls, and the intercepted ones
+    /// were run and kept for the next request. Nothing emits it now; the
+    /// code stays so those rows still read (codes are append-only). See
+    /// `WebSubstitutionWithheld`.
     WebSubstitutionMixedPending,
 
     /// Re-issuing the upstream call after a substitution round failed
@@ -342,27 +342,33 @@ pub enum AuditBadge {
     /// surface as `injection_blocks[]` with `reason="cancelled"`.
     WebSubstitutionCancelled,
 
-    /// One or more parked mixed-pending entries from a prior request in the
-    /// same session were spliced into the inbound conversation as
-    /// synthesised `assistant tool_use → user tool_result` pairs before the
-    /// request was forwarded upstream. Pairs with the
-    /// `WebSubstitutionMixedPending` badge on the *prior* request
-    /// (which dispatched and parked the result); this badge surfaces on
-    /// the *next* request, completing the audit trail for the
-    /// cross-request strict-Decision-#4 splice. `count` is the number of
-    /// parked entries actually folded in.
+    /// Rows written before mixed rounds were withheld: `count` results kept
+    /// from an earlier request were added to this one's history. Nothing
+    /// emits it now; the code stays so those rows still read.
     WebSubstitutionMixedPendingSpliced { count: u32 },
 
-    /// Inbound mixed-pending splice was attempted but failed mid-flight —
-    /// either the `DomainRequest` → wire translation errored, or the
-    /// re-parse of the translated bytes errored. The cache entries had
-    /// already been drained, so `count` parked dispatched results were
-    /// dropped without reaching the model. The "Nothing is silently
-    /// discarded" invariant: every dropped parked entry shows up on this
-    /// row's `injection_blocks[]` with `transform="mixed_pending_splice"`
-    /// and `action="drop_on_translation_failure"` so operators can see
-    /// what was lost.
+    /// Rows written before mixed rounds were withheld: `count` results kept
+    /// from an earlier request could not be added to this one. Nothing emits
+    /// it now; the code stays so those rows still read.
     WebSubstitutionMixedPendingSpliceFailed { count: u32 },
+
+    /// The client sent back server-tool blocks the gateway could not put
+    /// back as the call and result the upstream was sent — an Anthropic
+    /// `server_tool_use` + `web_search_tool_result` / `web_fetch_tool_result`
+    /// pair whose seal did not open (a fetch, an error, an edited block, a
+    /// rotated key) or whose tool this request no longer runs. Each was
+    /// forwarded as marked user text instead; `count` is how many. Each also
+    /// leaves an `injection_blocks[]` entry with `transform="web_replay"` and
+    /// `action="fold"`.
+    WebReplayFolded { count: u32 },
+
+    /// The model called a substituted web tool beside a call the client runs,
+    /// in one round. The round's results are the client's to send, so the web
+    /// call was not run: it was withheld from the client, and the model asks
+    /// again once it has the client's results. Nothing is kept between
+    /// requests. Each also leaves an `injection_blocks[]` entry with reason
+    /// `withheld`.
+    WebSubstitutionWithheld,
 
     /// The inline injection guardrail scanned untrusted fetched/searched
     /// content and flagged at least one item. `action=flag` in observe mode
@@ -590,6 +596,8 @@ badge_codes! {
     WebSubstitutionCancelled => "web_substitution_cancelled",
     WebSubstitutionMixedPendingSpliced => "web_substitution_mixed_pending_spliced",
     WebSubstitutionMixedPendingSpliceFailed => "web_substitution_mixed_pending_splice_failed",
+    WebReplayFolded => "web_replay_folded",
+    WebSubstitutionWithheld => "web_substitution_withheld",
     Guardrail => "guardrail",
     GuardrailError => "guardrail_error",
 }
@@ -667,6 +675,8 @@ impl AuditBadge {
             Self::WebSubstitutionCancelled => AuditBadgeCode::WebSubstitutionCancelled,
             Self::WebSubstitutionMixedPendingSpliced { .. } => AuditBadgeCode::WebSubstitutionMixedPendingSpliced,
             Self::WebSubstitutionMixedPendingSpliceFailed { .. } => AuditBadgeCode::WebSubstitutionMixedPendingSpliceFailed,
+            Self::WebReplayFolded { .. } => AuditBadgeCode::WebReplayFolded,
+            Self::WebSubstitutionWithheld => AuditBadgeCode::WebSubstitutionWithheld,
             Self::Guardrail { .. } => AuditBadgeCode::Guardrail,
             Self::GuardrailError { .. } => AuditBadgeCode::GuardrailError,
         }
@@ -737,6 +747,9 @@ pub struct BadgeBuilder {
     /// emission. Drained entries that couldn't be folded into the wire
     /// request and were dropped.
     web_search_substitution_mixed_pending_splice_failed_count: u32,
+    /// Sum of `count` across every `WebReplayFolded` emission.
+    web_replay_folded_count: u32,
+    web_search_substitution_withheld: bool,
     /// Accumulated guardrail finding for this row: distinct categories (union),
     /// the running max confidence, and the strongest action seen (`Block`
     /// wins). `None` action = no flagged verdict yet.
@@ -962,6 +975,12 @@ impl BadgeBuilder {
                 self.web_search_substitution_mixed_pending_splice_failed_count = self
                     .web_search_substitution_mixed_pending_splice_failed_count
                     .saturating_add(count);
+            }
+            AuditBadge::WebReplayFolded { count } => {
+                self.web_replay_folded_count = self.web_replay_folded_count.saturating_add(count);
+            }
+            AuditBadge::WebSubstitutionWithheld => {
+                self.web_search_substitution_withheld = true;
             }
             AuditBadge::Guardrail {
                 categories,
@@ -1354,6 +1373,10 @@ impl BadgeBuilder {
         self.web_search_substitution_mixed_pending_splice_failed_count = self
             .web_search_substitution_mixed_pending_splice_failed_count
             .saturating_add(other.web_search_substitution_mixed_pending_splice_failed_count);
+        self.web_replay_folded_count = self.web_replay_folded_count.saturating_add(other.web_replay_folded_count);
+        if other.web_search_substitution_withheld {
+            self.web_search_substitution_withheld = true;
+        }
         if let Some(action) = other.guardrail_action {
             self.add_guardrail(
                 other.guardrail_categories,
@@ -1421,6 +1444,8 @@ impl BadgeBuilder {
             && !self.web_search_substitution_cancelled
             && self.web_search_substitution_mixed_pending_spliced_count == 0
             && self.web_search_substitution_mixed_pending_splice_failed_count == 0
+            && self.web_replay_folded_count == 0
+            && !self.web_search_substitution_withheld
             && self.guardrail_action.is_none()
             && self.guardrail_error.is_none()
             && self.cache_serve.is_none()
@@ -1594,6 +1619,12 @@ impl BadgeBuilder {
             out.push(AuditBadge::WebSubstitutionMixedPendingSpliceFailed {
                 count: self.web_search_substitution_mixed_pending_splice_failed_count,
             });
+        }
+        if self.web_replay_folded_count > 0 {
+            out.push(AuditBadge::WebReplayFolded { count: self.web_replay_folded_count });
+        }
+        if self.web_search_substitution_withheld {
+            out.push(AuditBadge::WebSubstitutionWithheld);
         }
         if let Some(action) = self.guardrail_action {
             out.push(AuditBadge::Guardrail {
@@ -1967,6 +1998,8 @@ mod tests {
             AuditBadge::WebSubstitutionCancelled => {}
             AuditBadge::WebSubstitutionMixedPendingSpliced { .. } => {}
             AuditBadge::WebSubstitutionMixedPendingSpliceFailed { .. } => {}
+            AuditBadge::WebReplayFolded { .. } => {}
+            AuditBadge::WebSubstitutionWithheld => {}
             AuditBadge::Guardrail { .. } => {}
             AuditBadge::GuardrailError { .. } => {}
             AuditBadge::CacheHit { .. } => {}
@@ -2055,6 +2088,8 @@ mod tests {
             AuditBadge::WebSubstitutionCancelled,
             AuditBadge::WebSubstitutionMixedPendingSpliced { count: 1 },
             AuditBadge::WebSubstitutionMixedPendingSpliceFailed { count: 1 },
+            AuditBadge::WebReplayFolded { count: 1 },
+            AuditBadge::WebSubstitutionWithheld,
             AuditBadge::Guardrail {
                 categories: vec![crate::guardrail::GuardrailCategory::PromptInjection],
                 max_confidence: 0.95,
@@ -2420,6 +2455,8 @@ mod tests {
             web_search_substitution_cancelled: true,
             web_search_substitution_mixed_pending_spliced_count: 7,
             web_search_substitution_mixed_pending_splice_failed_count: 8,
+            web_replay_folded_count: 9,
+            web_search_substitution_withheld: true,
             guardrail_categories: vec![crate::guardrail::GuardrailCategory::PromptInjection],
             guardrail_max_confidence: 0.9,
             guardrail_action: Some(GuardrailAction::Block),

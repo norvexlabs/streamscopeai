@@ -267,7 +267,7 @@ async fn handle_tools_call(
                     Err(e) => return tool_error(id, &e, op),
                 };
             match web::service::search(&ctx, req).await {
-                Ok(result) => tool_result(id, &result, true),
+                Ok(result) => search_result(id, &result),
                 Err(e) => tool_error(id, &e, op),
             }
         }
@@ -281,7 +281,7 @@ async fn handle_tools_call(
             // This server's `web_fetch` declares `start_index`. The client is
             // handed the slice; the service scanned the whole page.
             match web::service::fetch(&ctx, req, web::Paging::Offered).await {
-                Ok(fetched) => tool_result(id, &fetched.result, false),
+                Ok(fetched) => fetch_result(id, &fetched.result),
                 Err(e) => tool_error(id, &e, op),
             }
         }
@@ -346,20 +346,28 @@ fn build_ctx<'a>(
     }
 }
 
-/// A successful call as an MCP result: the result's JSON in a text block —
-/// what the model reads — and, for a tool declaring an `outputSchema`, the
-/// same object as `structuredContent`.
-pub(crate) fn tool_result<T: serde::Serialize>(id: RpcId, result: &T, structured: bool) -> JsonRpcResponse {
+/// A fetched page as an MCP result: one text block the model reads as it is
+/// — a short header, then the page's markdown ([`web::FetchResult::model_text`]),
+/// never a JSON string. `web_fetch` declares no `outputSchema`, so no
+/// `structuredContent`.
+pub(crate) fn fetch_result(id: RpcId, result: &web::FetchResult) -> JsonRpcResponse {
+    JsonRpcResponse::ok(id, json!({
+        "content": [ { "type": "text", "text": result.model_text() } ],
+        "isError": false
+    }))
+}
+
+/// A search as an MCP result: the result's JSON in a text block — what the
+/// model reads — and the same object as `structuredContent`, which
+/// `web_search`'s `outputSchema` declares.
+pub(crate) fn search_result(id: RpcId, result: &web::SearchResult) -> JsonRpcResponse {
     let value = serde_json::to_value(result).unwrap_or(Value::Null);
     let text = serde_json::to_string_pretty(&value).unwrap_or_default();
-    let mut body = json!({
+    JsonRpcResponse::ok(id, json!({
         "content": [ { "type": "text", "text": text } ],
-        "isError": false
-    });
-    if structured {
-        body["structuredContent"] = value;
-    }
-    JsonRpcResponse::ok(id, body)
+        "isError": false,
+        "structuredContent": value
+    }))
 }
 
 /// A failed call as an MCP tool execution error: `isError`, and the text the
@@ -381,7 +389,7 @@ pub(crate) fn tool_error(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use streamscope_core::web::types::WebProvider;
 
@@ -519,7 +527,7 @@ mod tests {
             total_filtered: 0,
             backend: WebProvider::Searxng,
         };
-        let ok = tool_result(RpcId::Null, &result, true);
+        let ok = search_result(RpcId::Null, &result);
         let body = ok.result.unwrap();
         assert_eq!(body["isError"], false);
         let text: Value = serde_json::from_str(body["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -556,9 +564,27 @@ mod tests {
         let audited = refused.audited_error().unwrap();
         assert_eq!((audited.code, audited.message.as_str()), (MCP_TOOL_EXECUTION_ERROR, "URL refused by SSRF guard: internal address"));
 
-        let ok = tool_result(RpcId::Null, &json!({"final_url": "https://a.test/"}), false);
+        let ok = fetch_result(RpcId::Null, &a_fetched_page());
         assert!(ok.audited_error().is_none());
         assert_eq!(ok.result.as_ref().unwrap()["isError"], false);
         assert!(ok.result.as_ref().unwrap().get("structuredContent").is_none());
+    }
+
+    pub(crate) fn a_fetched_page() -> web::FetchResult {
+        serde_json::from_value(json!({
+            "url": "https://a.test/", "final_url": "https://a.test/", "content_type": "text/html",
+            "status": 200, "extracted_text": "# A\n\nText.", "redirect_chain": [], "extracted_size": 11,
+            "raw_size": 40, "title": "A"
+        }))
+        .unwrap()
+    }
+
+    /// The model reads a fetched page as text: the header, then the markdown
+    /// with its real newlines — never a JSON string of it.
+    #[test]
+    fn a_fetched_page_is_text_the_model_reads() {
+        let ok = fetch_result(RpcId::Null, &a_fetched_page());
+        let text = ok.result.as_ref().unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+        assert_eq!(text, "Title: A\nURL: https://a.test/\n\n# A\n\nText.");
     }
 }

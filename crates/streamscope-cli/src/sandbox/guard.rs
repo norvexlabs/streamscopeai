@@ -21,12 +21,12 @@
 //! `http://` request in absolute form (forwarded to the origin, one request per
 //! connection) for tools that speak plain HTTP through a proxy — apt does.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use streamscope_client_templates::destination::{host_ip, NameDecision, Policy};
+use streamscope_client_templates::destination::{host_ip, is_imds_ip, is_local_addr, Mode, NameDecision, Policy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -49,19 +49,47 @@ pub struct EgressPolicy {
     pub destinations: Policy,
 }
 
+/// A destination the guard refused: `host:port` (an IPv6 host bracketed),
+/// and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub dest: String,
+    pub why: RefusedWhy,
+}
+
+/// Why a destination was refused, in the order a later refusal of the same
+/// destination overrides an earlier one (the strongest is kept).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RefusedWhy {
+    /// Nothing allows it: an `allow` entry naming it opens it.
+    Unlisted,
+    /// An allowed name that resolved to no address it may dial, a local one
+    /// (loopback, unspecified) among them, which a name entry never opens:
+    /// only an address entry does.
+    LocalOnly,
+    /// A block refuses it, or it is the metadata address: no allow opens it.
+    Blocked,
+}
+
+type Refusals = Arc<Mutex<BTreeMap<String, RefusedWhy>>>;
+
+fn listed(r: &Refusals) -> Vec<Refused> {
+    r.lock().map(|r| r.iter().map(|(dest, why)| Refused { dest: dest.clone(), why: *why }).collect()).unwrap_or_default()
+}
+
 /// A running guard: its loopback port and the background accept task.
 #[cfg_attr(target_os = "freebsd", allow(dead_code, reason = "the jail reaches the guard on its unix socket"))]
 pub struct Guard {
     pub port: u16,
-    refused: Arc<Mutex<BTreeSet<String>>>,
+    refused: Refusals,
     _task: tokio::task::JoinHandle<()>,
 }
 
 #[cfg_attr(target_os = "freebsd", allow(dead_code, reason = "the jail reaches the guard on its unix socket"))]
 impl Guard {
     /// The destinations refused so far (`host:port`), at most [`MAX_REFUSED`].
-    pub fn refused(&self) -> Vec<String> {
-        self.refused.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default()
+    pub fn refused(&self) -> Vec<Refused> {
+        listed(&self.refused)
     }
 }
 
@@ -108,7 +136,7 @@ async fn listen(policy: EgressPolicy, verbose: bool, check: Option<PeerCheck>) -
     let listener = TcpListener::bind("127.0.0.1:0").await.context("bind egress guard on loopback")?;
     let port = listener.local_addr()?.port();
     let policy = Arc::new(policy);
-    let refused: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    let refused: Refusals = Arc::default();
     let task = {
         let refused = refused.clone();
         tokio::spawn(async move {
@@ -183,15 +211,15 @@ impl Admit {
 /// A running guard on a unix socket and its background accept task.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub struct SocketGuard {
-    refused: Arc<Mutex<BTreeSet<String>>>,
+    refused: Refusals,
     _task: tokio::task::JoinHandle<()>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl SocketGuard {
     /// The destinations refused so far (`host:port`), at most [`MAX_REFUSED`].
-    pub fn refused(&self) -> Vec<String> {
-        self.refused.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default()
+    pub fn refused(&self) -> Vec<Refused> {
+        listed(&self.refused)
     }
 }
 
@@ -207,7 +235,7 @@ pub async fn start_unix(policy: EgressPolicy, verbose: bool, path: &std::path::P
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))
         .with_context(|| format!("open {} to the container", path.display()))?;
     let policy = Arc::new(policy);
-    let refused: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    let refused: Refusals = Arc::default();
     let task = {
         let refused = refused.clone();
         tokio::spawn(async move {
@@ -231,7 +259,7 @@ pub async fn start_unix(policy: EgressPolicy, verbose: bool, path: &std::path::P
 }
 
 /// Handle one admitted connection on its own task.
-fn serve_detached<S>(sock: S, policy: Arc<EgressPolicy>, refused: Arc<Mutex<BTreeSet<String>>>, verbose: bool)
+fn serve_detached<S>(sock: S, policy: Arc<EgressPolicy>, refused: Refusals, verbose: bool)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -260,8 +288,13 @@ enum Dial {
 /// Why a target is not dialled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
-    /// The policy refuses it.
+    /// The policy refuses it: nothing allows it.
     Policy,
+    /// A block refuses it, or it is the metadata address: no allow opens it.
+    Blocked,
+    /// An allowed name resolved to no address it may dial, a local one among
+    /// them, which a name entry never opens.
+    LocalOnly,
     /// The name did not resolve, so no address could be checked.
     Unresolved,
 }
@@ -287,14 +320,23 @@ impl EgressPolicy {
             return Ok(Dial::Gateway(host.to_string(), port));
         }
         let policy = &self.destinations;
+        // Blocked when no allow could open any of the addresses: each is
+        // blocked, or the metadata address (refused as a block is).
+        let refusal = |mut ips: Box<dyn Iterator<Item = std::net::IpAddr> + '_>| {
+            if ips.all(|ip| is_imds_ip(ip) || policy.block.matches_ip(ip, port, Mode::Block)) {
+                Refusal::Blocked
+            } else {
+                Refusal::Policy
+            }
+        };
         if let Some(ip) = host_ip(host) {
             return match policy.permits_addr(false, ip, port) {
                 true => Ok(Dial::Addrs(vec![SocketAddr::new(ip, port)])),
-                false => Err(Refusal::Policy),
+                false => Err(refusal(Box::new(std::iter::once(ip)))),
             };
         }
         let name_allowed = match policy.by_name(host, port) {
-            NameDecision::Blocked => return Err(Refusal::Policy),
+            NameDecision::Blocked => return Err(Refusal::Blocked),
             NameDecision::Allowed => true,
             NameDecision::Undecided if policy.allows_by_address() => false,
             NameDecision::Undecided => return Err(Refusal::Policy),
@@ -304,8 +346,17 @@ impl EgressPolicy {
             return Err(Refusal::Unresolved);
         }
         let permitted: Vec<SocketAddr> =
-            resolved.into_iter().filter(|a| policy.permits_addr(name_allowed, a.ip(), port)).collect();
-        if permitted.is_empty() { Err(Refusal::Policy) } else { Ok(Dial::Addrs(permitted)) }
+            resolved.iter().copied().filter(|a| policy.permits_addr(name_allowed, a.ip(), port)).collect();
+        if permitted.is_empty() {
+            match refusal(Box::new(resolved.iter().map(|a| a.ip()))) {
+                // Some address was local (and not blocked, or the refusal
+                // would be a block): only an address entry opens it.
+                Refusal::Policy if name_allowed && resolved.iter().any(|a| is_local_addr(a.ip())) => Err(Refusal::LocalOnly),
+                other => Err(other),
+            }
+        } else {
+            Ok(Dial::Addrs(permitted))
+        }
     }
 }
 
@@ -316,7 +367,7 @@ async fn resolve(host: String, port: u16) -> Vec<SocketAddr> {
     }
 }
 
-async fn handle<S>(mut client: S, policy: &EgressPolicy, refused: &Mutex<BTreeSet<String>>, verbose: bool) -> Result<()>
+async fn handle<S>(mut client: S, policy: &EgressPolicy, refused: &Mutex<BTreeMap<String, RefusedWhy>>, verbose: bool) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -354,15 +405,23 @@ where
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
             return Ok(());
         }
-        Err(Refusal::Policy) => {
+        Err(refusal @ (Refusal::Policy | Refusal::Blocked | Refusal::LocalOnly)) => {
             let shown = printable(host);
+            // An IPv6 host bracketed, so the line reads back as the address.
+            let dest = if shown.contains(':') { format!("[{shown}]:{port}") } else { format!("{shown}:{port}") };
             if verbose {
-                eprintln!("ssai: guard refused egress to {shown}:{port}");
+                eprintln!("ssai: guard refused egress to {dest}");
             }
             if let Ok(mut r) = refused.lock()
-                && r.len() < MAX_REFUSED
+                && (r.len() < MAX_REFUSED || r.contains_key(&dest))
             {
-                r.insert(format!("{shown}:{port}"));
+                let why = match refusal {
+                    Refusal::Blocked => RefusedWhy::Blocked,
+                    Refusal::LocalOnly => RefusedWhy::LocalOnly,
+                    _ => RefusedWhy::Unlisted,
+                };
+                let kept = r.entry(dest).or_insert(why);
+                *kept = (*kept).max(why);
             }
             let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
             return Ok(());
@@ -583,7 +642,6 @@ mod tests {
             destinations: Policy {
                 allow: DestinationSet::parse(allow).unwrap(),
                 block: DestinationSet::parse(block).unwrap(),
-                ..Policy::default()
             },
         }
     }
@@ -609,13 +667,14 @@ mod tests {
     }
 
     const REFUSED: Result<Dial, Refusal> = Err(Refusal::Policy);
+    const BLOCKED: Result<Dial, Refusal> = Err(Refusal::Blocked);
 
     #[tokio::test]
     async fn the_gateway_is_always_allowed_even_when_a_block_names_it() {
         let p = policy(&[], &["gw.example", "10.0.0.0/8"]);
         assert_eq!(decide(&p, "gw.example", 443, &[]).await, Ok(Dial::Gateway("gw.example".into(), 443)));
         assert_eq!(decide(&p, "GW.example.", 443, &[]).await, Ok(Dial::Gateway("GW.example.".into(), 443)));
-        assert_eq!(decide(&p, "gw.example", 8443, &["203.0.113.5"]).await, REFUSED, "another port is not the gateway");
+        assert_eq!(decide(&p, "gw.example", 8443, &["203.0.113.5"]).await, BLOCKED, "another port is not the gateway");
         let v6 = EgressPolicy { gateway: vec![("[::1]".into(), 8443)], destinations: Policy::default() };
         assert_eq!(decide(&v6, "::1", 8443, &[]).await, Ok(Dial::Gateway("::1".into(), 8443)), "a bracketed gateway host");
     }
@@ -626,6 +685,26 @@ mod tests {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         assert_eq!(p.decide("github.com", 443, answering(&["140.82.112.3"], &calls)).await, REFUSED);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no address entry: no resolution");
+    }
+
+    #[tokio::test]
+    async fn an_allowed_name_that_resolves_only_to_a_local_address_is_refused_as_local() {
+        let p = policy(&["dev.example"], &[]);
+        assert_eq!(decide(&p, "dev.example", 443, &["127.0.0.1"]).await, Err(Refusal::LocalOnly));
+        assert_eq!(decide(&p, "dev.example", 443, &["::1", "0.0.0.0"]).await, Err(Refusal::LocalOnly));
+        assert_eq!(decide(&p, "dev.example", 443, &["::ffff:127.0.0.1"]).await, Err(Refusal::LocalOnly), "a mapped loopback");
+        // Beside a public address, the public one is dialled.
+        assert_eq!(decide(&p, "dev.example", 443, &["127.0.0.1", "203.0.113.5"]).await, at("203.0.113.5", 443));
+        // Beside a blocked address, the local one is what an address entry opens.
+        let blocks = policy(&["dev.example"], &["10.0.0.0/8"]);
+        assert_eq!(decide(&blocks, "dev.example", 443, &["127.0.0.1", "10.1.2.3"]).await, Err(Refusal::LocalOnly));
+        assert_eq!(decide(&blocks, "dev.example", 443, &["10.1.2.3"]).await, BLOCKED, "a blocked address alone is a block");
+        // A name nothing allows stays unlisted, wherever it resolves.
+        let none = policy(&["other.example", "10.0.0.0/8"], &[]);
+        assert_eq!(decide(&none, "dev.example", 443, &["127.0.0.1"]).await, REFUSED);
+        // The positive control: the address entry opens it.
+        let by_addr = policy(&["dev.example", "127.0.0.1:443"], &[]);
+        assert_eq!(decide(&by_addr, "dev.example", 443, &["127.0.0.1"]).await, at("127.0.0.1", 443));
     }
 
     #[tokio::test]
@@ -672,8 +751,15 @@ mod tests {
     async fn a_block_wins_over_an_allow_by_name_and_by_address() {
         let p = policy(&["*.corp.example", "10.0.0.0/8"], &["hr.corp.example", "10.9.0.0/16"]);
         assert_eq!(decide(&p, "git.corp.example", 443, &["10.1.0.5"]).await, at("10.1.0.5", 443));
-        assert_eq!(decide(&p, "hr.corp.example", 443, &["10.1.0.6"]).await, REFUSED, "blocked by name");
-        assert_eq!(decide(&p, "wiki.corp.example", 443, &["10.9.0.1"]).await, REFUSED, "resolves into a blocked prefix");
+        assert_eq!(decide(&p, "hr.corp.example", 443, &["10.1.0.6"]).await, BLOCKED, "blocked by name");
+        assert_eq!(decide(&p, "wiki.corp.example", 443, &["10.9.0.1"]).await, BLOCKED, "resolves into a blocked prefix");
+        assert_eq!(decide(&p, "10.9.0.1", 443, &[]).await, BLOCKED, "a blocked address literal");
+        assert_eq!(
+            decide(&p, "mixed.example", 443, &["10.9.0.1", "203.0.113.7"]).await,
+            REFUSED,
+            "one address an allow could open: not a block"
+        );
+        assert_eq!(decide(&p, "example.org", 443, &["93.184.215.14"]).await, REFUSED, "nothing allows it: not a block");
         assert_eq!(
             decide(&p, "wiki.corp.example", 443, &["10.9.0.1", "10.1.0.9"]).await,
             at("10.1.0.9", 443),
@@ -693,8 +779,8 @@ mod tests {
     #[tokio::test]
     async fn the_metadata_address_is_refused_through_every_path() {
         let p = policy(&["169.254.0.0/16", "metadata.lan"], &[]);
-        assert_eq!(decide(&p, "169.254.169.254", 443, &[]).await, REFUSED);
-        assert_eq!(decide(&p, "metadata.lan", 443, &["169.254.169.254"]).await, REFUSED);
+        assert_eq!(decide(&p, "169.254.169.254", 443, &[]).await, BLOCKED, "no allow opens it");
+        assert_eq!(decide(&p, "metadata.lan", 443, &["169.254.169.254"]).await, BLOCKED);
         assert_eq!(decide(&p, "metadata.lan", 443, &["169.254.169.254", "169.254.1.1"]).await, at("169.254.1.1", 443));
     }
 
@@ -754,7 +840,6 @@ mod tests {
                 destinations: Policy {
                     allow: DestinationSet::parse(&[format!("127.0.0.1:{up_port}")]).unwrap(),
                     block: DestinationSet::default(),
-                    ..Policy::default()
                 },
             },
             false,
@@ -772,7 +857,7 @@ mod tests {
         assert!(allowed.starts_with("HTTP/1.1 200") && allowed.ends_with("hello"), "{allowed}");
         let refused = ask(format!("127.0.0.1:{}", up_port.wrapping_add(1))).await;
         assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
-        assert_eq!(guard.refused(), vec![format!("127.0.0.1:{}", up_port.wrapping_add(1))]);
+        assert_eq!(guard.refused(), vec![Refused { dest: format!("127.0.0.1:{}", up_port.wrapping_add(1)), why: RefusedWhy::Unlisted }]);
     }
 
     /// A guard with a peer check: CONNECT to a target that answers "hello",
@@ -794,7 +879,6 @@ mod tests {
             destinations: Policy {
                 allow: DestinationSet::parse(&[format!("127.0.0.1:{up_port}")]).unwrap(),
                 block: DestinationSet::default(),
-                ..Policy::default()
             },
         };
         let guard = start_guard(policy).await;
@@ -871,7 +955,6 @@ mod tests {
             destinations: Policy {
                 allow: DestinationSet::parse(&[format!("127.0.0.1:{up_port}")]).unwrap(),
                 block: DestinationSet::default(),
-                ..Policy::default()
             },
         };
         let dir = std::env::temp_dir().join(format!("ssai-guard-test-{}-{up_port}", std::process::id()));

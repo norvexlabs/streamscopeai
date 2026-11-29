@@ -208,6 +208,20 @@ pub async fn sync_seeds_for_tenant(
     loader: &SeedLoader,
     stamp: Option<&str>,
 ) {
+    // Every list has a handle, whatever the stamp: a list written by a replica
+    // of the previous release (during a rolling upgrade, after this tenant
+    // was stamped) has none, and a profile names lists by handle only — one
+    // without is in no developer's sandbox, its block included. The rows
+    // without one are locked and updated in one transaction: its row locks
+    // keep two replicas booting together from handing two rows one handle.
+    let seed_keys = loader.destination_list_keys();
+    if !run_seed_group(pool, tenant_id, "destination list handles", async |c| {
+        crate::routes::destination_lists::assign_handles(c, tenant_id.as_uuid(), &seed_keys).await.map(|_| ())
+    })
+    .await
+    {
+        tracing::error!(%tenant_id, "destination lists without a handle are left without one until the next boot");
+    }
     // Skip a tenant whose seed tree and binary version are both unchanged since
     // its last fully-successful pass: every write below is an idempotent
     // UPSERT of that same seed content, so it would land zero net changes while
@@ -1703,13 +1717,26 @@ async fn sync_client_profiles(
 /// `IS DISTINCT FROM` tuples list exactly the columns `SET` writes (locked by
 /// `every_builtin_upsert_compares_exactly_the_columns_it_sets`).
 pub(crate) const DESTINATION_LIST_UPSERT: &str = "INSERT INTO destination_lists \
-               (tenant_id, seed_key, name, description, entries, is_builtin, suppressed) \
-             VALUES ($1, $2, $3, $4, $5, true, false) \
+               (tenant_id, seed_key, handle, name, description, entries, is_builtin, suppressed) \
+             VALUES ($1, $2, $2, $3, $4, $5, true, false) \
              ON CONFLICT (tenant_id, seed_key) DO UPDATE SET \
                name = EXCLUDED.name, description = EXCLUDED.description, entries = EXCLUDED.entries, updated_at = now() \
              WHERE destination_lists.is_builtin AND NOT destination_lists.suppressed \
                AND (destination_lists.name, destination_lists.description, destination_lists.entries) \
                    IS DISTINCT FROM (EXCLUDED.name, EXCLUDED.description, EXCLUDED.entries)";
+
+/// Every list gets its handle, then the sandbox postures an earlier release
+/// stored become attachments — after the seeded lists are written, which
+/// both read.
+async fn convert_network_profiles(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    seed_keys: &[String],
+    internet_read: bool,
+) -> Result<(), sqlx::Error> {
+    crate::routes::destination_lists::assign_handles(&mut *conn, tenant_id, seed_keys).await?;
+    crate::routes::client_access_profiles::convert_postures(&mut *conn, tenant_id, internet_read).await
+}
 
 async fn sync_destination_lists(
     tenant_id: uuid::Uuid,
@@ -1717,16 +1744,21 @@ async fn sync_destination_lists(
     loader: &SeedLoader,
 ) -> Result<usize, sqlx::Error> {
     let (seeds, complete) = loader.load_destination_lists_checked();
+    // Whether the Internet seed read: absent, an open posture waits for it.
+    let internet_read = seeds.iter().any(|s| s.key == crate::routes::client_access_profiles::INTERNET_SEED);
+    let seed_keys = loader.destination_list_keys();
     if seeds.is_empty() {
+        convert_network_profiles(conn, tenant_id, &seed_keys, internet_read).await?;
         return Ok(0);
     }
     let mut synced = 0usize;
     for s in &seeds {
-        // A list the admin created under the seed's name keeps it: the seed
-        // row is not written (the name is unique per tenant).
+        // A list the admin created under the seed's name or with its key as
+        // handle keeps it: the seed row is not written (both are unique per
+        // tenant).
         let taken: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM destination_lists \
-             WHERE tenant_id = $1 AND name = $2 AND seed_key IS DISTINCT FROM $3)",
+             WHERE tenant_id = $1 AND (name = $2 OR handle = $3) AND seed_key IS DISTINCT FROM $3)",
         )
         .bind(tenant_id)
         .bind(&s.name)
@@ -1734,7 +1766,7 @@ async fn sync_destination_lists(
         .fetch_one(&mut *conn)
         .await?;
         if taken {
-            tracing::warn!(%tenant_id, key = %s.key, "a destination list holds the seed's name: seed skipped");
+            tracing::warn!(%tenant_id, key = %s.key, "a destination list holds the seed's name or handle: seed skipped");
             continue;
         }
         sqlx::query(DESTINATION_LIST_UPSERT)
@@ -1748,11 +1780,13 @@ async fn sync_destination_lists(
             .inspect_err(|e| tracing::error!(%tenant_id, key = %s.key, "failed to sync destination list: {e}"))?;
         synced += 1;
     }
+    convert_network_profiles(conn, tenant_id, &seed_keys, internet_read).await?;
     // Orphan cleanup, as the other seeded collections: a builtin the seed no
     // longer ships goes; an edited or deleted one stays, and so does one a
-    // consumer attaches — removing it would silently drop the attachment (a
-    // block among them) with no admin action. Only after a complete
-    // load: a seed file that failed to read is not a list the seed dropped.
+    // consumer attaches or a preset names — removing it would silently drop
+    // the attachment (a block among them) with no admin action. Only after a
+    // complete load: a seed file that failed to read is not a list the seed
+    // dropped.
     if !complete {
         tracing::warn!(%tenant_id, "a destination list seed did not load: orphan cleanup skipped");
         return Ok(synced);
@@ -1776,7 +1810,10 @@ async fn sync_destination_lists(
          WHERE l.tenant_id = $1 AND l.is_builtin AND NOT l.suppressed AND l.seed_key <> ALL($2) \
            AND NOT EXISTS (SELECT 1 FROM web_destination_lists w WHERE w.tenant_id = l.tenant_id AND w.list_id = l.id) \
            AND NOT EXISTS (SELECT 1 FROM client_access_destinations d \
-                           WHERE d.tenant_id = l.tenant_id AND d.list_id = l.id)",
+                           WHERE d.tenant_id = l.tenant_id AND d.list_id = l.id) \
+           AND NOT EXISTS (SELECT 1 FROM client_access_presets p \
+                           WHERE p.tenant_id = l.tenant_id \
+                             AND (p.document->'allow_lists' ? l.handle OR p.document->'block_lists' ? l.handle))",
     )
     .bind(tenant_id)
     .bind(&keys)

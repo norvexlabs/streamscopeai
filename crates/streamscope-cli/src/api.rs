@@ -172,15 +172,14 @@ pub struct ClientAccess {
     pub sandbox: SandboxPolicy,
 }
 
-/// What the sandbox may reach besides the gateway.
+/// What the sandbox is offered: the groups (the tenant's destination lists,
+/// by handle), the workspace network profile, the administrator's presets.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 pub struct SandboxPolicy {
-    /// Canonical destination entries attached as allow.
-    pub allow: Vec<String>,
-    /// Canonical destination entries attached as block — a block wins.
-    pub block: Vec<String>,
+    pub groups: Vec<streamscope_client_templates::network_profile::Group>,
+    pub workspace: streamscope_client_templates::network_profile::WorkspaceLists,
+    pub presets: Vec<streamscope_client_templates::network_profile::Preset>,
     pub settings: SandboxSettings,
-    pub revision: String,
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
@@ -189,9 +188,8 @@ pub struct SandboxSettings {
     pub require_sandbox: bool,
     /// `ssai run --sandbox docker` is allowed.
     pub docker_tier: bool,
-    /// What the sandbox may reach besides the gateway, before any list.
-    #[serde(default)]
-    pub network: streamscope_client_templates::destination::Posture,
+    /// The developer's own network profiles (`network.json`) are read.
+    pub local_profiles: bool,
     /// The container sandbox's image for a project without a
     /// `.streamscopeai/sandbox.json`; none = such a project is refused.
     #[serde(default)]
@@ -201,7 +199,7 @@ pub struct SandboxSettings {
 impl Default for SandboxSettings {
     /// The server's default: the container sandbox is allowed.
     fn default() -> Self {
-        Self { require_sandbox: false, docker_tier: true, network: Default::default(), default_image: None }
+        Self { require_sandbox: false, docker_tier: true, local_profiles: true, default_image: None }
     }
 }
 

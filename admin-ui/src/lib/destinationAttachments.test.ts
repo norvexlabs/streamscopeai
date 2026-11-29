@@ -10,6 +10,11 @@ describe('useLabel', () => {
     expect(useLabel({ consumer: 'web', mode: 'allow', profile_id: null }, names)).toBe('Web allow');
   });
 
+  it('a preset use names its profile and the preset', () => {
+    expect(useLabel({ consumer: 'preset', mode: 'block', profile_id: 'p-finance', preset: 'corp-dev' }, names)).toBe('Preset block · Finance / corp-dev');
+    expect(useLabel({ consumer: 'preset', mode: 'allow', profile_id: 'p-other', preset: 'corp-dev' }, names)).toBe('Preset allow · corp-dev');
+  });
+
   it('a profile whose name is not known is left unnamed', () => {
     expect(useLabel({ consumer: 'sandbox', mode: 'allow', profile_id: 'p-other' }, names)).toBe('Sandbox allow');
     expect(useLabel({ consumer: 'sandbox', mode: 'allow' }, names)).toBe('Sandbox allow');
