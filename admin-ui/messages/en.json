@@ -1154,7 +1154,7 @@
   "badge_help_tool_loop": "The agent repeated the same tool calls several times in a row. The row says whether the gateway only recorded it, nudged the agent or stopped it.",
   "badge_help_upstream_adapted": "The request was conformed to the upstream's API dialect; what was rewritten, and what could not be carried, is named on the row.",
   "badge_help_web_blocked": "A web search or fetch was blocked by the tool policy.",
-  "badge_help_web_url_filtered": "Some web results or fetched URLs were dropped by the URL filter (deny list, scheme, host).",
+  "badge_help_web_url_filtered": "Some web results or fetched URLs were dropped by a URL filter: the Web tool's destination lists, or the domain list the client set on its own tool. The web audit row names which.",
   "badge_help_web_all_results_filtered": "Every web search result was dropped by the URL filter: the model received none.",
   "badge_help_web_rate_limited": "The web call was refused by the rate limit.",
   "badge_help_web_content_stripped": "Part of a fetched page was removed before it reached the model; the row says why.",

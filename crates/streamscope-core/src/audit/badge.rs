@@ -263,8 +263,8 @@ pub enum AuditBadge {
     /// `parent_request_id` linking back.
     ///
     /// `not_honoured` names, keys only and sorted, the members of the
-    /// client's own definition the gateway's search does not apply
-    /// (`max_uses`, `allowed_domains`, `user_location`, …, an unlisted member
+    /// client's own definition the gateway's search or fetch does not apply
+    /// (`user_location`, `url_sources`, `allowed_callers`, …, an unlisted member
     /// as `other`; `api::SUBSTITUTION_MEMBERS`) — never a value. Absent on a
     /// row that has none.
     WebSubstitutedServer {

@@ -132,30 +132,46 @@ impl FilterChain {
     /// `fail_open` controls the recovery semantic on filter error: `true`
     /// → treat as Allow (used for search by default); `false` → treat as
     /// Deny with reason `"filter_chain_failed"` (default for fetch).
+    #[cfg(test)]
     pub async fn evaluate(
         &self,
         url: &Url,
         ctx: &FilterContext,
         fail_open: bool,
     ) -> FilterVerdict {
+        match self.denied_by(url, ctx, fail_open).await {
+            Some((_, reason)) => FilterVerdict::Deny { reason },
+            None => FilterVerdict::Allow,
+        }
+    }
+
+    /// Run the chain against a single URL, first deny wins: `Some((id,
+    /// reason))` names the filter that denied, the id being what the audit's
+    /// `url_results[].filter_id` records; `None` when every filter allows.
+    /// `fail_open` decides a filter's error: `true` skips it (search), `false`
+    /// denies with reason `filter_chain_failed` (fetch).
+    pub async fn denied_by(
+        &self,
+        url: &Url,
+        ctx: &FilterContext,
+        fail_open: bool,
+    ) -> Option<(&'static str, String)> {
         for f in &self.filters {
             match f.evaluate(url, ctx).await {
                 Ok(FilterVerdict::Allow) => continue,
-                Ok(deny @ FilterVerdict::Deny { .. }) => return deny,
+                Ok(FilterVerdict::Deny { reason }) => return Some((f.id(), reason)),
                 Err(e) => {
                     if fail_open {
                         tracing::warn!(filter_id = f.id(), "filter failed open: {e}");
                         continue;
                     } else {
                         tracing::warn!(filter_id = f.id(), "filter failed closed: {e}");
-                        return FilterVerdict::Deny {
-                            reason: format!("filter_chain_failed: {e}"),
-                        };
+                        return Some((f.id(), format!("filter_chain_failed: {e}")));
                     }
                 }
             }
         }
-        FilterVerdict::Allow
+        None
     }
 }
 
@@ -252,6 +268,10 @@ mod tests {
             FilterVerdict::Deny { reason } => assert_eq!(reason, "nope"),
             v => panic!("expected deny, got {v:?}"),
         }
+        let named = chain.denied_by(&url(), &FilterContext::default(), true).await;
+        assert_eq!(named, Some(("always_deny", "nope".to_string())));
+        let failed = FilterChain::new(vec![Arc::new(AlwaysErr)]).denied_by(&url(), &FilterContext::default(), false).await;
+        assert_matches!(failed, Some(("always_err", _)));
     }
 
     #[tokio::test]

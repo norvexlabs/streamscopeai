@@ -3692,7 +3692,7 @@ pub struct CrossAttentionQuery {
     pub start: Option<DateTime<Utc>>,
     /// Exclusive window end (RFC3339).
     pub end: Option<DateTime<Utc>>,
-    /// Forward window for credential expiry warnings, in days. Default 7.
+    /// Forward window for key expiry warnings, in days. Default 7.
     pub expiry_window_days: Option<i32>,
     /// Comma-separated workspace ids to include (UUIDs). Omit for all workspaces.
     #[param(value_type = Option<String>)]
@@ -4011,7 +4011,7 @@ pub struct AttentionResponse {
     tag = "Analytics",
     params(CrossAttentionQuery),
     responses(
-        (status = 200, description = "Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus credentials expiring within `expiry_window_days`, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface.", body = AttentionResponse),
+        (status = 200, description = "Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface.", body = AttentionResponse),
         (status = 400, description = "Invalid time window", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),

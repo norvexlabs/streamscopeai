@@ -942,6 +942,9 @@ pub enum ApiErrorCode {
     NetworkPresetInvalid,
     /// Two presets of one client-access profile share a name. Append-only.
     NetworkPresetNameTaken,
+    /// A grant of a pass-through provider whose upstream server is off: it
+    /// reaches nothing, so it is not granted. Append-only.
+    PassthroughServerOff,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.

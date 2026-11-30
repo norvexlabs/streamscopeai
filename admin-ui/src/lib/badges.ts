@@ -619,7 +619,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['web'],
     tooltip: (b) => {
       if (b.code !== 'web_url_filtered') return '';
-      return `${b.count} fetched URL(s) dropped by the per-tenant URL filter chain (denylist / scheme / host)`;
+      return `${b.count} URL(s) dropped by a URL filter: the Web tool's destination lists, or the client's own domain list (the web audit row names which)`;
     },
     classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
     iconName: 'shield',

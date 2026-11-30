@@ -259,6 +259,29 @@ pub struct InterceptBinding {
     /// Never sent anywhere.
     #[serde(skip)]
     pub not_honoured: Vec<String>,
+    /// The limits of the client's own definition the gateway honours (an
+    /// Anthropic web tool's `max_uses` and domain lists), read where the
+    /// binding is made, before the members are cleared. Default (nothing
+    /// limited) for every other binding. Never sent anywhere.
+    #[serde(skip)]
+    pub client_limits: ClientToolLimits,
+}
+
+/// What the client's own web tool definition limits, honoured on the calls
+/// the gateway runs under its binding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientToolLimits {
+    /// `max_uses`: the calls the tool may make in one turn, failed ones
+    /// included; a call past it is answered `max_uses_exceeded`, not run.
+    pub max_uses: Option<u32>,
+    /// `allowed_domains` / `blocked_domains`, a filter after the operator's.
+    pub domains: Option<std::sync::Arc<crate::web::filters::ClientDomains>>,
+    /// A web fetch's `max_content_tokens`, as the characters a fetch hands
+    /// the model ([`crate::api::CHARS_PER_CONTENT_TOKEN`] each).
+    pub max_content_chars: Option<u64>,
+    /// The calls of this tool the client's history shows earlier in the
+    /// turn — what `max_uses` counts from.
+    pub used_before: u32,
 }
 
 impl InterceptBinding {

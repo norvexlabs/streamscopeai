@@ -32,6 +32,7 @@ pub mod audit;
 pub mod backend;
 pub mod extract;
 pub mod fetch;
+pub mod fetch_memory;
 pub mod filters;
 pub mod providers;
 pub mod replay_seal;

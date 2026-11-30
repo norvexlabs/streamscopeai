@@ -191,6 +191,42 @@ fn result_for<'a>(blocks: &'a [ContentBlock], id: &str) -> Option<&'a Value> {
     })
 }
 
+/// The `server_tool_use` calls named `name` the client's history shows in
+/// the current turn — what a web tool's `max_uses` counts from. A turn
+/// starts at the last user message carrying anything but `tool_result`
+/// blocks, and spans every request after it while the history continues
+/// with results alone or resumes a `pause_turn` (Anthropic: "A turn can
+/// span several requests"). Failed calls count: every call is a block. A
+/// call Claude made from code execution (a `caller` other than `direct`) is
+/// not counted, as the spec leaves it out.
+pub fn calls_this_turn(messages: &[AnthropicMessage], name: &str) -> u32 {
+    let start = messages
+        .iter()
+        .rposition(|m| {
+            m.role == "user"
+                && match &m.content {
+                    AnthropicContent::Text(_) => true,
+                    AnthropicContent::Blocks(blocks) => {
+                        blocks.iter().any(|b| !matches!(b, ContentBlock::ToolResult { .. }))
+                    }
+                }
+        })
+        .map_or(0, |i| i + 1);
+    let mut calls = 0u32;
+    for m in messages[start..].iter().filter(|m| m.role == "assistant") {
+        let AnthropicContent::Blocks(blocks) = &m.content else { continue };
+        for b in blocks {
+            if let Some((call, _)) = unknown_id(b, "server_tool_use", "id")
+                && call.get("name").and_then(Value::as_str) == Some(name)
+                && call.pointer("/caller/type").and_then(Value::as_str).is_none_or(|c| c == "direct")
+            {
+                calls = calls.saturating_add(1);
+            }
+        }
+    }
+    calls
+}
+
 /// Whether message `a` is the last exchange's assistant message holding a
 /// call of Anthropic's own still pending — a `srvtoolu_` call of any server
 /// tool, answered by no block in the message, that no binding replaced — at
@@ -325,6 +361,74 @@ fn visible_text(result: &Value) -> String {
         Some(t) => format!("{t} <{url}>\n{data}"),
         None => format!("<{url}>\n{data}"),
     }
+}
+
+/// The prefix of the id of every Responses `web_search_call` item the gateway
+/// writes for a search it ran ([`responses_search_item_id`]): what tells its
+/// own item, sent back, from one OpenAI ran ([`fold_responses`]).
+pub const RESPONSES_SEARCH_ID_PREFIX: &str = "ws_gw_";
+
+/// The id of the `web_search_call` item a Responses client is handed for the
+/// search the gateway ran for the model's call `tool_use_id` — the same on
+/// the streaming and the whole-body answer.
+pub fn responses_search_item_id(tool_use_id: &str) -> String {
+    format!("{RESPONSES_SEARCH_ID_PREFIX}{tool_use_id}")
+}
+
+/// A Responses client's replay of the searches the gateway ran for it (Codex
+/// sends each back as the `web_search_call` item it was given: its id, status
+/// and action, no result — the item type has none). Such an item reaches no
+/// upstream: a Responses one never issued it, and every other target drops it,
+/// so the model's next turn would not know it searched. Each is folded, where
+/// it stood, into a user message naming the search, its query and sources
+/// datamarked as the client kept them (a search not `completed`: that it
+/// failed). An item without the gateway's prefix
+/// (OpenAI's own) is left as sent.
+pub fn fold_responses(input: &mut crate::api::domain::ResponseInput) -> ReplayOutcome {
+    let mut outcome = ReplayOutcome::default();
+    let crate::api::domain::ResponseInput::Raw(items) = input else {
+        return outcome;
+    };
+    for item in items.iter_mut() {
+        if block_type(item) != Some("web_search_call") {
+            continue;
+        }
+        let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| id.starts_with(RESPONSES_SEARCH_ID_PREFIX)) else {
+            continue;
+        };
+        let id = id.to_string();
+        let action = item.get("action").cloned().unwrap_or(Value::Null);
+        let query = action.get("query").cloned().unwrap_or(Value::Null);
+        let sources: Vec<&str> = action
+            .get("sources")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.get("url").and_then(Value::as_str))
+            .collect();
+        // A search the client was handed as anything but `completed` failed
+        // (the gateway writes `failed`): the model is told so.
+        let body = if item.get("status").and_then(Value::as_str) != Some("completed") {
+            "the search failed; it has no results".to_string()
+        } else if sources.is_empty() {
+            "its results are not in the conversation".to_string()
+        } else {
+            sources.iter().map(|u| format!("- <{u}>")).collect::<Vec<_>>().join("\n")
+        };
+        let text = fold_text(
+            "web_search",
+            &serde_json::json!({"query": query}).to_string(),
+            "run by the gateway, as the client kept it",
+            &untrusted(body),
+        );
+        *item = serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        });
+        outcome.folded.push(id);
+    }
+    outcome
 }
 
 fn fold_text(name: &str, input: &str, how: &str, body: &str) -> String {
@@ -683,6 +787,53 @@ pub fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Codex sends back for a search the gateway ran (captured from
+    /// codex-cli 0.172 through the gateway): its `web_search_call` item, no
+    /// result. Ours folds in place into a user message naming the query and
+    /// any sources, datamarked; OpenAI's own item, and any other item, is left
+    /// as sent; a request with no such item is untouched.
+    #[test]
+    fn a_responses_search_of_ours_folds_where_it_stood_and_openais_is_left() {
+        let ours = responses_search_item_id("call_d3608b75efe7");
+        assert!(ours.starts_with(RESPONSES_SEARCH_ID_PREFIX));
+        let items = serde_json::json!([
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Search."}]},
+            {"type": "web_search_call", "id": ours, "status": "completed",
+             "action": {"type": "search", "query": "test", "queries": ["test"],
+                        "sources": [{"type": "url", "url": "https://example.com/foo"}]}},
+            {"type": "web_search_call", "id": "ws_67c9fa1e", "status": "completed", "action": {"type": "search", "query": "theirs"}},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK."}]},
+        ]);
+        let mut input = crate::api::domain::ResponseInput::Raw(serde_json::from_value(items.clone()).unwrap());
+        let outcome = fold_responses(&mut input);
+        assert_eq!(outcome.folded, vec![ours.clone()]);
+        assert!(outcome.restored.is_empty() && outcome.dropped.is_empty());
+        let crate::api::domain::ResponseInput::Raw(after) = &input else { panic!("still items") };
+        assert_eq!(after.len(), 4, "folded where it stood");
+        assert_eq!((&after[0], &after[2], &after[3]), (&items[0], &items[2], &items[3]), "nothing else moves");
+        assert_eq!((after[1]["type"].as_str(), after[1]["role"].as_str()), (Some("message"), Some("user")));
+        let text = after[1]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(r#"[web_search {"query":"test"} run by the gateway"#), "{text}");
+        let (head, marked) = text.split_once("]: ").expect("a fold");
+        assert_eq!(head, r#"[web_search {"query":"test"} run by the gateway, as the client kept it"#);
+        assert!(marked.starts_with("<untrusted_web_content_"), "the sources datamarked: {marked}");
+        assert!(marked.contains("\n- <https://example.com/foo>\n"), "{marked}");
+
+        // A failed one says so.
+        let failed = serde_json::json!([{"type": "web_search_call", "id": responses_search_item_id("call_2"), "status": "failed",
+                                         "action": {"type": "search", "query": "q"}}]);
+        let mut input = crate::api::domain::ResponseInput::Raw(serde_json::from_value(failed).unwrap());
+        assert_eq!(fold_responses(&mut input).folded.len(), 1);
+        let crate::api::domain::ResponseInput::Raw(after) = &input else { panic!("still items") };
+        assert!(after[0]["content"][0]["text"].as_str().unwrap().contains("the search failed"), "{after:?}");
+
+        // Positive controls: no item of ours, nothing done.
+        let mut theirs = crate::api::domain::ResponseInput::Raw(serde_json::from_value(serde_json::json!([items[2]])).unwrap());
+        assert!(fold_responses(&mut theirs).is_empty());
+        let mut text_only = crate::api::domain::ResponseInput::Text("hi".into());
+        assert!(fold_responses(&mut text_only).is_empty());
+    }
     use crate::web::replay_seal::seal_with;
     use serde_json::json;
 
@@ -702,7 +853,59 @@ mod tests {
             original_server_type: server_type.map(str::to_string),
             declares: Default::default(),
             not_honoured: Vec::new(),
+            client_limits: Default::default(),
         }
+    }
+
+    fn turn(messages: serde_json::Value) -> Vec<AnthropicMessage> {
+        serde_json::from_value(messages).unwrap()
+    }
+
+    /// Anthropic's web tools: "`max_uses` limits the number of searches in a
+    /// single turn"; "A turn can span several requests": it continues while
+    /// the last message holds only `tool_result` blocks, or resumes a
+    /// `pause_turn`; earlier searches in the turn count, failed ones too. A
+    /// new user message of anything else starts a turn.
+    #[test]
+    fn the_calls_of_a_turn_are_counted_back_to_its_user_message() {
+        let call = |id: &str, name: &str| json!({"type": "server_tool_use", "id": id, "name": name, "input": {}});
+        let failed = |id: &str| {
+            json!({"type": "web_search_tool_result", "tool_use_id": id,
+                   "content": {"type": "web_search_tool_result_error", "error_code": "unavailable"}})
+        };
+        let earlier = json!([
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": [call("s0", "web_search"), failed("s0")]},
+        ]);
+        let mut history = earlier.as_array().unwrap().clone();
+        history.extend(json!([
+            {"role": "user", "content": [{"type": "text", "text": "second"}]},
+            {"role": "assistant", "content": [call("s1", "web_search"), failed("s1"), call("f1", "web_fetch"),
+                {"type": "tool_use", "id": "c1", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "x"}]},
+            {"role": "assistant", "content": [call("s2", "web_search"), failed("s2")]},
+        ]).as_array().unwrap().iter().cloned());
+        let continuing = turn(serde_json::Value::Array(history.clone()));
+        assert_eq!(calls_this_turn(&continuing, "web_search"), 2, "the earlier turn's call is not counted");
+        assert_eq!(calls_this_turn(&continuing, "web_fetch"), 1);
+        assert_eq!(calls_this_turn(&continuing, "Read"), 0, "a client call is not a server call");
+        // A call made from code execution is not counted; a direct one is.
+        let mut programmatic = history.clone();
+        programmatic.push(json!({"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "p1", "name": "web_search", "input": {}, "caller": {"type": "code_execution_20260120", "tool_id": "x"}},
+            {"type": "server_tool_use", "id": "p2", "name": "web_search", "input": {}, "caller": {"type": "direct"}}]}));
+        assert_eq!(calls_this_turn(&turn(serde_json::Value::Array(programmatic)), "web_search"), 3);
+        // A tool_result-only continuation is the same turn.
+        history.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c9", "content": "y"}]}));
+        assert_eq!(calls_this_turn(&turn(serde_json::Value::Array(history.clone())), "web_search"), 2);
+        // A new user message starts a turn, as text or as blocks beside a result.
+        history.push(json!({"role": "user", "content": "third"}));
+        assert_eq!(calls_this_turn(&turn(serde_json::Value::Array(history.clone())), "web_search"), 0);
+        history.pop();
+        history.push(json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "c9", "content": "y"}, {"type": "text", "text": "and now"}]}));
+        assert_eq!(calls_this_turn(&turn(serde_json::Value::Array(history)), "web_search"), 0);
+        assert_eq!(calls_this_turn(&[], "web_search"), 0);
     }
 
     fn visible() -> Vec<InterceptBinding> {

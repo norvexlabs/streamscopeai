@@ -1239,8 +1239,9 @@ A workspace is where access, budget, and key issuance come together.
    When the organisation, a workspace, a member, or a key crosses ~80% (approaching) or reaches 100% (breached) of its
    budget for the current window, the gateway records an operator notification — once per
    crossing, so you're alerted when a budget gets tight, not on every check. Major session
-   alerts from the review agent, **API keys within 7 days of expiry** (so you can rotate
-   before they break), and **MCP servers every call fails on** (an administrator value missing
+   alerts from the review agent, **keys within 7 days of expiry** — users' keys and
+   service accounts' automation keys alike, a key made to last a week or less excepted (so you can
+   rotate before they break; the Keys page's **Expired or expiring keys** status lists them), and **MCP servers every call fails on** (an administrator value missing
    or unreadable, an incomplete OAuth client) are recorded the same way. These notifications surface in the
    **Notifications feed on the dashboard Overview** (scoped to the selected workspace, newest
    first; each row links to where you act on it) and in the operator log; deliverable channels
@@ -2235,12 +2236,15 @@ header each marks its answers with), whatever its status: the model is told whic
 and the audit records the call as `bot_challenge`. Another service's page is read like any page,
 or refused for its error status. The gateway does not try to get past such a service. A page whose content is built by JavaScript in the browser
 says so. A model can ask for at most `max_length` characters from `start_index` on, and a page cut
-short says so and where to resume. The fetch byte cap still bounds the whole page. A call that fails
+short says so and where to resume. One fetch never hands the model more than **Fetch Max Content**
+characters (100,000 by default, about 25,000 tokens; at least 1,000), whatever it asks for, so a long page cannot fill
+the model's context and fail the turn; the cut says so, and a tool that can ask for a start position
+is told where the rest starts. The fetch byte cap still bounds the whole page. A call that fails
 — arguments that do not match the tool, an address that may not be fetched, a site that does not
 answer or answers with an error, a file type that is not read, no search backend, too many requests
 — is answered as a failed tool result the model can act on, starting with a short code
 (`invalid_tool_input`, `url_not_allowed`, `url_not_accessible`, `unsupported_content_type`,
-`content_too_large`, `too_many_requests`, `unavailable`) followed by what to do; the audit still records it as a failed call with its own category. A call a
+`content_too_large`, `too_many_requests`, `max_uses_exceeded`, `unavailable`) followed by what to do; the audit still records it as a failed call with its own category. A call a
 tool-call rule blocks on `/mcp/web` is still refused as a policy block. A substituted client tool
 keeps its own name and the rule's parameters: the built-in fetch rules offer the optional
 `max_length` and `start_index`, and a rule you edited down to `url` alone keeps working (a cut page
@@ -2252,16 +2256,36 @@ search call marked `failed`, a Gemini client no grounding source for that search
 An Anthropic client sends back, with its next request, the blocks it was given for a search the
 gateway ran; the gateway puts them back into the model's conversation as the search it ran and
 the result the model read. A fetch, a failed search, or a result the client changed is passed on
-as marked text instead (the **Web Replay Folded** badge). When the model calls a web tool the
+as marked text instead (the **Web Replay Folded** badge). An OpenAI Responses client (Codex) sends
+back only the search call it was given, without its results: it is passed on as marked text naming
+the search. When the model calls a web tool the
 gateway runs in the same turn as a tool your user's client runs, the gateway does not run it: the
 call is held back, and the model asks again once it has the client's results (the **Substitution
 Withheld** badge). Nothing is kept between requests for it.
 
-When the gateway runs a provider's server-side web search itself, the limits the client set on
-that tool — a `max_uses`, a domain list, a `user_location`, a code-execution caller (the default of
-Anthropic's `_20260209` and later web tools) — are not applied; this tab's settings are. The
-request's **Server Tool Substituted** badge lists them by name only, never their values (a setting
-the gateway has no name for reads `other`), on a request in which the model searched.
+When the gateway runs an Anthropic client's server-side web search or web fetch itself, it applies
+the limits the client set on that tool, after this tab's settings:
+- **`max_uses`**: a call past the number the turn allows (failed calls count, and so do the calls
+  the conversation shows earlier in the turn) is answered `max_uses_exceeded` and not run;
+- **`allowed_domains` / `blocked_domains`**: a domain covers its subdomains. Search results outside
+  them are left out — the search itself is not narrowed, so a short allowed list can leave a search
+  with no result — and an entry's path narrows a search to the pages whose path starts with it
+  (`example.com/blog` keeps `/blog/…`, and `/blogroll` too). A fetch outside them
+  is answered `url_not_allowed`; a fetch matches the domain only, so an entry with a path never lets
+  one through. Each URL left out is on the web audit row with the client's list as the filter that
+  refused it;
+- **`max_content_tokens`** (web fetch): a fetch hands the model at most about four characters per
+  token of it, when that is below **Fetch Max Content**, and says where it was cut.
+
+A tool definition naming both lists, an entry Anthropic refuses (a scheme, a wildcard in the
+domain), or a `max_uses` or `max_content_tokens` that is not a positive whole number, is refused
+with a 400. The other limits
+a client sets on a provider's server-side search or fetch are not applied; this tab's settings are:
+a `user_location`, a code-execution caller (the default of Anthropic's `_20260209` and later web
+tools), Anthropic's check that a fetched URL appeared earlier in the conversation (`url_sources`,
+on by default), every limit of an OpenAI or Gemini search tool. The request's **Server Tool
+Substituted** badge lists them by name only, never their values (a setting the gateway has no name
+for reads `other`), on a request in which the model searched or fetched.
 
 A non-bypassable SSRF guard refuses private
 targets on fetch unless the platform's **Web fetch** egress list lists them, and the cloud metadata

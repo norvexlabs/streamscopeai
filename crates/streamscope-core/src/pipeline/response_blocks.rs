@@ -3558,6 +3558,31 @@ pub fn extract_round_parts_from_response_json(
     parts
 }
 
+/// The sealed thinking of one round of an Anthropic upstream's whole-body
+/// answer, each block as the upstream wrote it: a `thinking` block that
+/// carries its signature, and every `redacted_thinking` block. Empty for any
+/// other upstream, whose reasoning carries no seal to hand back.
+pub fn round_sealed_thinking_blocks(
+    response_json: &serde_json::Value,
+    upstream_version: crate::api::sse::ApiVersion,
+) -> Vec<serde_json::Value> {
+    if upstream_version != crate::api::sse::ApiVersion::AnthropicMessages {
+        return Vec::new();
+    }
+    let Some(content) = response_json.get("content").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+    content
+        .iter()
+        .filter(|block| match block.get("type").and_then(|t| t.as_str()) {
+            Some("thinking") => block.get("signature").and_then(|s| s.as_str()).is_some_and(|s| !s.is_empty()),
+            Some("redacted_thinking") => true,
+            _ => false,
+        })
+        .cloned()
+        .collect()
+}
+
 /// Extract the assistant's text content that precedes the *first* tool_use
 /// block in a non-streaming upstream JSON response. Mirrors
 /// `capture_preamble` on the streaming side: the model's pre-tool reasoning
@@ -3685,6 +3710,12 @@ pub struct VisibleModeRound {
     /// (already byte-capped + UTF-8-safe by the caller). Empty string when
     /// the model went straight to a tool call with no preamble.
     pub preamble: String,
+    /// The round's sealed thinking, whole and in order: each signed
+    /// `thinking` block and each `redacted_thinking` block of an Anthropic
+    /// upstream's round ([`round_sealed_thinking_blocks`]). Rendered ahead of
+    /// the preamble, as the streaming path emits them: Anthropic refuses a
+    /// manual-thinking turn handed back without the thinking it sealed.
+    pub thinking: Vec<serde_json::Value>,
     /// Visible-mode calls dispatched this round, in order. Each entry is
     /// the upstream's intercepted `tool_use` plus the dispatched outcome.
     pub calls: Vec<VisibleModeCall>,
@@ -3969,6 +4000,7 @@ pub fn inject_visible_mode_blocks_into_response_json(
             };
             let mut prepend: Vec<serde_json::Value> = Vec::new();
             for round in rounds {
+                prepend.extend(round.thinking.iter().cloned());
                 if !round.preamble.is_empty() {
                     prepend.push(serde_json::json!({
                         "type": "text",
@@ -4096,7 +4128,7 @@ pub fn inject_visible_mode_blocks_into_response_json(
                     let action = crate::pipeline::translate::responses_web_search_action_of(&call.input);
                     prepend.push(serde_json::json!({
                         "type": "web_search_call",
-                        "id": call.tool_use_id,
+                        "id": crate::pipeline::web_replay::responses_search_item_id(&call.tool_use_id),
                         "status": status,
                         "action": action,
                     }));
@@ -8595,6 +8627,7 @@ mod tests {
                 original_server_type: None,
                 declares: Default::default(),
                 not_honoured: Vec::new(),
+                client_limits: Default::default(),
             },
             InterceptBinding {
                 original_name: "WebSearch".to_string(),
@@ -8607,6 +8640,7 @@ mod tests {
                 original_server_type: None,
                 declares: Default::default(),
                 not_honoured: Vec::new(),
+                client_limits: Default::default(),
             },
         ];
         let interests = BlockInterests {
@@ -8655,6 +8689,7 @@ mod tests {
             original_server_type: None,
             declares: Default::default(),
             not_honoured: Vec::new(),
+            client_limits: Default::default(),
         }];
         let interests = BlockInterests {
             buffer_tool_blocks: true,
@@ -8716,6 +8751,7 @@ mod tests {
                 original_server_type: None,
                 declares: Default::default(),
                 not_honoured: Vec::new(),
+                client_limits: Default::default(),
             },
             InterceptBinding {
                 original_name: "second_original".to_string(),
@@ -8728,6 +8764,7 @@ mod tests {
                 original_server_type: None,
                 declares: Default::default(),
                 not_honoured: Vec::new(),
+                client_limits: Default::default(),
             },
         ];
         let acc = BlockAccumulator::new(
@@ -8802,6 +8839,7 @@ mod tests {
             original_server_type: original_server_type.map(str::to_string),
             declares: Default::default(),
             not_honoured: Vec::new(),
+            client_limits: Default::default(),
         }
     }
 
@@ -9645,6 +9683,7 @@ mod tests {
             original_server_type: None,
             declares: Default::default(),
             not_honoured: Vec::new(),
+            client_limits: Default::default(),
         }];
         let response = json!({
             "type": "message",
@@ -9894,6 +9933,7 @@ mod tests {
     ) -> VisibleModeRound {
         VisibleModeRound {
             preamble: preamble.to_string(),
+            thinking: Vec::new(),
             calls: vec![VisibleModeCall {
                 sealed: None,
                 tool_use_id: "tu_sub_test_0".to_string(),
@@ -9919,6 +9959,50 @@ mod tests {
             &[],
         );
         assert_eq!(response, original, "empty rounds must be a no-op");
+    }
+
+    #[test]
+    fn a_rounds_sealed_thinking_is_handed_to_the_client_ahead_of_its_call() {
+        let round_body = json!({"content": [
+            {"type": "thinking", "thinking": "I should search.", "signature": "sig-1"},
+            {"type": "thinking", "thinking": "unsigned", "signature": ""},
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": "Let me search for that."},
+            {"type": "tool_use", "id": "tu_1", "name": "web_search", "input": {"query": "x"}},
+        ]});
+        let thinking = round_sealed_thinking_blocks(&round_body, crate::api::sse::ApiVersion::AnthropicMessages);
+        assert_eq!(
+            thinking,
+            vec![
+                json!({"type": "thinking", "thinking": "I should search.", "signature": "sig-1"}),
+                json!({"type": "redacted_thinking", "data": "opaque"}),
+            ],
+            "every sealed block, whole and in order; an unsigned one has no seal to hand back"
+        );
+        assert!(
+            round_sealed_thinking_blocks(&round_body, crate::api::sse::ApiVersion::Responses).is_empty(),
+            "only an Anthropic upstream's round carries a seal"
+        );
+
+        let mut response = json!({"content": [{"type": "text", "text": "Based on the search, X is..."}]});
+        let mut round = vm_round_with_one_search("web_search_20250305", "Let me search for that.", "x", "https://example.com/x", "X");
+        round.thinking = thinking;
+        inject_visible_mode_blocks_into_response_json(
+            &mut response,
+            crate::api::sse::ApiVersion::AnthropicMessages,
+            &[round],
+        );
+        let types: Vec<&str> = response["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            ["thinking", "redacted_thinking", "text", "server_tool_use", "web_search_tool_result", "text"]
+        );
+        assert_eq!(response["content"][0]["signature"], "sig-1");
     }
 
     #[test]
@@ -9985,6 +10069,7 @@ mod tests {
         let mut response = json!({"content": [{"type": "text", "text": "I couldn't search."}]});
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
+            thinking: Vec::new(),
             calls: vec![VisibleModeCall {
                 sealed: None,
                 tool_use_id: "tu_sub_test_err".to_string(),
@@ -10035,11 +10120,13 @@ mod tests {
             (UnsupportedContentType, "unavailable"),
             (TooManyRequests, "too_many_requests"),
             (Unavailable, "unavailable"),
+            (MaxUsesExceeded, "max_uses_exceeded"),
         ];
         for (code, want) in expected {
             let mut response = json!({"content": [{"type": "text", "text": "No luck."}]});
             let rounds = vec![VisibleModeRound {
                 preamble: String::new(),
+                thinking: Vec::new(),
                 calls: vec![VisibleModeCall {
                     sealed: None,
                     tool_use_id: "srvtoolu_x".to_string(),
@@ -10077,6 +10164,7 @@ mod tests {
         let mut response = json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "No luck."}]}]});
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
+            thinking: Vec::new(),
             calls: vec![VisibleModeCall {
                 sealed: None,
                 tool_use_id: "ws_1".to_string(),
@@ -10110,7 +10198,7 @@ mod tests {
         };
         let render = |outcome| {
             let mut response = json!({"candidates": [{"content": {"parts": [{"text": "x"}]}}]});
-            let rounds = vec![VisibleModeRound { preamble: String::new(), calls: vec![call(outcome)] }];
+            let rounds = vec![VisibleModeRound { preamble: String::new(), thinking: Vec::new(), calls: vec![call(outcome)] }];
             inject_visible_mode_blocks_into_response_json(&mut response, crate::api::sse::ApiVersion::GoogleGemini, &rounds);
             response["candidates"][0]["groundingMetadata"].clone()
         };
@@ -10245,7 +10333,7 @@ mod tests {
         let output = response.get("output").and_then(|o| o.as_array()).unwrap();
         assert_eq!(output.len(), 2, "web_search_call prepended ahead of message");
         assert_eq!(output[0]["type"], "web_search_call");
-        assert_eq!(output[0]["id"], "tu_sub_test_0");
+        assert_eq!(output[0]["id"], "ws_gw_tu_sub_test_0", "the gateway's own prefix, as the streaming answer names it");
         assert_eq!(output[0]["status"], "completed");
         // The Responses search action: its query as `queries` and as
         // `query`, both members the specification defines.
@@ -10258,6 +10346,7 @@ mod tests {
         let mut response = json!({"output": []});
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
+            thinking: Vec::new(),
             calls: vec![VisibleModeCall {
                 sealed: None,
                 tool_use_id: "tu_sub_err".to_string(),
@@ -10356,6 +10445,7 @@ mod tests {
         });
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
+            thinking: Vec::new(),
             calls: vec![VisibleModeCall {
                 sealed: None,
                 tool_use_id: "tu_x".to_string(),
@@ -10548,6 +10638,7 @@ mod tests {
         });
         let rounds = vec![VisibleModeRound {
             preamble: String::new(),
+            thinking: Vec::new(),
             calls: vec![VisibleModeCall {
                 sealed: None,
                 tool_use_id: "tu_sub_e".to_string(),

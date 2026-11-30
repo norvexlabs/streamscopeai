@@ -287,59 +287,64 @@ async fn produce_budget_crossings(db: &mut TenantConn, tenant_id: Uuid) {
     }
 }
 
-/// Emit a notification for each long-lived API key within the expiry
-/// window (or already past expiry but unrevoked). Deduped per key per expiry
-/// date, so rotating/extending a key re-alerts when its new expiry approaches.
-/// MCP OAuth credentials are excluded — they auto-refresh. Keys *born* inside
-/// the warning window (lifetime ≤ 7 days — the CLI's per-run CI keys) never
-/// alert: expiring is their design, not an operator-attention event.
+/// Emit a notification for each long-lived key within the expiry window (or
+/// already past expiry but unrevoked) — gateway (`api_keys`) and automation
+/// (`automation_keys`, an `ak-` of a service account) alike, the keys the
+/// Dashboard's "Expiring keys" tile counts. Deduped per key per expiry date,
+/// so rotating/extending a key re-alerts when its new expiry approaches. MCP
+/// OAuth credentials are excluded — they auto-refresh. Keys *born* inside the
+/// warning window (lifetime ≤ 7 days — the CLI's per-run CI keys) never alert:
+/// expiring is their design, not an operator-attention event.
 async fn produce_expiring_credentials(db: &mut TenantConn, tenant_id: Uuid) {
-    // (id, workspace_id, name, expires_at, days_left)
-    type ExpiringRow = (Uuid, Uuid, Option<String>, DateTime<Utc>, i64);
-    let rows: Vec<ExpiringRow> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, workspace_id, name, expires_at, \
-                FLOOR(EXTRACT(EPOCH FROM (expires_at - NOW())) / 86400)::int8 AS days_left \
-           FROM api_keys \
-          WHERE tenant_id = $1 AND {}",
-        crate::routes::keys::KEY_EXPIRY_NOTICE
-    )))
-    .bind(tenant_id)
-    .fetch_all(db.conn())
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(tenant_id = %tenant_id, "alert: expiring-credential query failed: {e}");
-            return;
-        }
-    };
+    // (table, target kind, what the notification calls it)
+    for (table, target, noun) in [("api_keys", "api_key", "API key"), ("automation_keys", "automation_key", "Automation key")] {
+        // (id, workspace_id, name, expires_at, days_left)
+        type ExpiringRow = (Uuid, Option<Uuid>, Option<String>, DateTime<Utc>, i64);
+        let rows: Vec<ExpiringRow> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, workspace_id, name, expires_at, \
+                    FLOOR(EXTRACT(EPOCH FROM (expires_at - NOW())) / 86400)::int8 AS days_left \
+               FROM {table} \
+              WHERE tenant_id = $1 AND {}",
+            crate::routes::keys::KEY_EXPIRY_NOTICE
+        )))
+        .bind(tenant_id)
+        .fetch_all(db.conn())
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(tenant_id = %tenant_id, "alert: expiring-credential query ({table}) failed: {e}");
+                continue;
+            }
+        };
 
-    for (id, workspace_id, name, expires_at, days_left) in rows {
-        // Expiry day as the dedup discriminator — a rotated/extended key carries
-        // a new expires_at and so re-alerts; the same key/date is a no-op.
-        let dedup_key = format!("cred_expiring:api_key:{id}:{}", expires_at.timestamp() / 86400);
-        let label = name.unwrap_or_else(|| "Unnamed".to_string());
-        let summary = if days_left < 0 {
-            format!("API key \"{label}\" has expired and is not yet revoked.")
-        } else if days_left == 0 {
-            format!("API key \"{label}\" expires within a day.")
-        } else {
-            format!("API key \"{label}\" expires in {days_left} day(s).")
-        };
-        let n = NewNotification {
-            workspace_id: Some(workspace_id),
-            kind: NotificationKind::CredentialExpiring,
-            dedup_key,
-            title: format!("API key expiring: {label}"),
-            summary,
-            target_kind: Some("api_key"),
-            target_id: Some(id),
-            payload: serde_json::json!({
-                "expires_at": expires_at.to_rfc3339(),
-                "days_left": days_left,
-            }),
-        };
-        let _ = crate::notifications::notify(db.conn(), tenant_id, n).await;
+        for (id, workspace_id, name, expires_at, days_left) in rows {
+            // Expiry day as the dedup discriminator — a rotated/extended key carries
+            // a new expires_at and so re-alerts; the same key/date is a no-op.
+            let dedup_key = format!("cred_expiring:{target}:{id}:{}", expires_at.timestamp() / 86400);
+            let label = name.unwrap_or_else(|| "Unnamed".to_string());
+            let summary = if days_left < 0 {
+                format!("{noun} \"{label}\" has expired and is not yet revoked.")
+            } else if days_left == 0 {
+                format!("{noun} \"{label}\" expires within a day.")
+            } else {
+                format!("{noun} \"{label}\" expires in {days_left} day(s).")
+            };
+            let n = NewNotification {
+                workspace_id,
+                kind: NotificationKind::CredentialExpiring,
+                dedup_key,
+                title: format!("{noun} expiring: {label}"),
+                summary,
+                target_kind: Some(target),
+                target_id: Some(id),
+                payload: serde_json::json!({
+                    "expires_at": expires_at.to_rfc3339(),
+                    "days_left": days_left,
+                }),
+            };
+            let _ = crate::notifications::notify(db.conn(), tenant_id, n).await;
+        }
     }
 }
 

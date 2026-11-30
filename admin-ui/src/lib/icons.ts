@@ -225,7 +225,7 @@ export const TONE_BG: Record<Tone, string> = {
 
 /** Default category tone for each icon. Override per callsite when the same
  *  glyph carries different category meaning (e.g. `clock` is `info` for
- *  "Latency" but `warning` for "Expiring creds"). */
+ *  "Latency" but `warning` for "Expiring keys"). */
 export const ICON_TONE: Record<IconName, Tone> = {
   // Status
   alert: 'warning',

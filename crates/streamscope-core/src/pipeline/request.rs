@@ -405,7 +405,19 @@ pub async fn transform_request(
         let substitutions: Vec<(String, String)> =
             substituted.iter().map(|s| (s.original.clone(), s.replaced.clone())).collect();
         rename_steps.push(substitutions.clone());
-        for crate::api::ToolSubstitution { original, replaced, not_honoured } in &substituted {
+        for crate::api::ToolSubstitution { original, replaced, not_honoured, limits } in &substituted {
+            // A definition the provider refuses (both domain lists, a
+            // malformed entry) is refused here as it would be there: the
+            // gateway runs its calls, so no upstream would see it.
+            let mut client_limits = match limits {
+                Ok(l) => l.clone(),
+                Err(why) => return Err(AppError::BadRequest(format!("tool `{original}`: {why}"))),
+            };
+            if client_limits.max_uses.is_some()
+                && let ApiRequest::AnthropicMessages(req) = &*request
+            {
+                client_limits.used_before = crate::pipeline::web_replay::calls_this_turn(&req.messages, original);
+            }
             // `name_to_rule` was built from the same `tool_defs` walk that
             // `substitute_tools` mutated, so a hit must exist — but guard
             // defensively (e.g. if the closure logic above ever drifts) and
@@ -442,6 +454,7 @@ pub async fn transform_request(
                 original_server_type,
                 declares,
                 not_honoured: not_honoured.clone(),
+                client_limits,
             });
             injection_blocks.push(crate::proxy::content::InjectionBlock {
                 transform: "tool_policy".to_string(),
@@ -483,6 +496,7 @@ pub async fn transform_request(
                     // cut, and a failed call names no optional argument.
                     declares: crate::web::DeclaredArgs::default(),
                     not_honoured: Vec::new(),
+                    client_limits: Default::default(),
                 });
             }
         }
@@ -531,6 +545,7 @@ pub async fn transform_request(
                     original_server_type: None,
                     declares: crate::web::DeclaredArgs::of_schema(&with.parameters),
                     not_honoured: Vec::new(),
+                    client_limits: Default::default(),
                 });
                 injection_blocks.push(crate::proxy::content::InjectionBlock {
                     transform: "tool_policy".to_string(),
@@ -558,38 +573,40 @@ pub async fn transform_request(
     // rules: a conversation outlives the rule that made its blocks (a rule
     // turned off, a later request outside its filters), and those blocks
     // must never reach an upstream that did not issue them.
-    if let ApiRequest::AnthropicMessages(req) = request {
-        let replay = crate::pipeline::web_replay::restore(
+    let replay = match request {
+        ApiRequest::AnthropicMessages(req) => Some(crate::pipeline::web_replay::restore(
             req,
             crate::crypto::get_encryption_key().as_ref(),
             user.tenant_id,
             user.user_id,
             &intercept_bindings,
-        );
-        if !replay.is_empty() {
-            // The forwarded history is no longer the one the client sent:
-            // its content keys are read again from it (the inbound
-            // guardrail), and the row is marked modified.
-            flags.messages_modified = true;
-            badges.add_modified();
-            if !replay.folded.is_empty() {
-                badges.add(crate::audit::badge::AuditBadge::WebReplayFolded {
-                    count: u32::try_from(replay.folded.len()).unwrap_or(u32::MAX),
-                });
-            }
-            if capture_diffs {
-                let diff = replay
-                    .restored
-                    .iter()
-                    .map(|id| format!("~ Restored: {id}"))
-                    .chain(replay.folded.iter().map(|id| format!("~ Folded: {id}")))
-                    .chain(replay.dropped.iter().map(|id| format!("~ Dropped: {id}")))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                step_diffs.push(TransformStepDiff { name: "web_replay".to_string(), diff });
-            }
-            injection_blocks.extend(replay.injection_blocks());
+        )),
+        ApiRequest::Responses(req) => Some(crate::pipeline::web_replay::fold_responses(&mut req.input)),
+        _ => None,
+    };
+    if let Some(replay) = replay.filter(|r| !r.is_empty()) {
+        // The forwarded history is no longer the one the client sent:
+        // its content keys are read again from it (the inbound
+        // guardrail), and the row is marked modified.
+        flags.messages_modified = true;
+        badges.add_modified();
+        if !replay.folded.is_empty() {
+            badges.add(crate::audit::badge::AuditBadge::WebReplayFolded {
+                count: u32::try_from(replay.folded.len()).unwrap_or(u32::MAX),
+            });
         }
+        if capture_diffs {
+            let diff = replay
+                .restored
+                .iter()
+                .map(|id| format!("~ Restored: {id}"))
+                .chain(replay.folded.iter().map(|id| format!("~ Folded: {id}")))
+                .chain(replay.dropped.iter().map(|id| format!("~ Dropped: {id}")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            step_diffs.push(TransformStepDiff { name: "web_replay".to_string(), diff });
+        }
+        injection_blocks.extend(replay.injection_blocks());
     }
 
     // 0b. Tool-result redaction — rewrite tool_result blocks on the request
@@ -2994,9 +3011,11 @@ mod tests {
             result.intercept_bindings[0].original_server_type.as_deref(),
             Some("web_search_20250305"),
         );
-        // The client's `max_uses` was cleared with the definition: the binding
-        // carries its key to the badge a search emits.
-        assert_eq!(result.intercept_bindings[0].not_honoured, vec!["max_uses".to_string()]);
+        // The client's `max_uses` was cleared with the definition and is
+        // honoured: the binding carries it, and no badge names it.
+        assert!(result.intercept_bindings[0].not_honoured.is_empty());
+        assert_eq!(result.intercept_bindings[0].client_limits.max_uses, Some(5));
+        assert_eq!(result.intercept_bindings[0].client_limits.used_before, 0);
     }
 
     #[tokio::test]

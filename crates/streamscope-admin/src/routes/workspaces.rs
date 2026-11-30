@@ -1579,6 +1579,7 @@ pub async fn list_workspace_providers(
     request_body = AddProviderRequest,
     responses(
         (status = 200, description = "Provider allowlisted", body = ActionResponse),
+        (status = 400, description = "A pass-through whose server is off (`passthrough_server_off`)", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -1592,19 +1593,63 @@ pub async fn add_provider(
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
     let tenant_id = db.tenant_uuid();
+    let failed = |what: &'static str| {
+        move |e: sqlx::Error| {
+            tracing::error!("add provider ({what}): {e}");
+            ApiError::internal("failed to allowlist provider")
+        }
+    };
+    let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
     // FK validation bypasses RLS, so a cross-tenant provider_id would otherwise
     // insert silently. Confirm the provider belongs to this tenant first (this
-    // SELECT is RLS-scoped) and 404 if not.
-    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM downstream_providers WHERE id = $1")
+    // SELECT is RLS-scoped) and 404 if not. Its server row is held (FOR SHARE)
+    // until the grant commits, so a server turned off meanwhile waits and finds
+    // the grant made — kept, and inert while the server is off.
+    let provider: Option<Option<Uuid>> = sqlx::query_scalar("SELECT upstream_server_id FROM downstream_providers WHERE id = $1")
         .bind(req.provider_id)
-        .fetch_optional(db.conn())
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| {
-            tracing::error!("check provider: {e}");
-            ApiError::internal("failed to allowlist provider")
-        })?;
-    if exists.is_none() {
+        .map_err(failed("provider"))?;
+    let Some(server_id) = provider else {
         return Err(ApiError::not_found("provider not found", ApiErrorCode::DownstreamNotFound));
+    };
+    if let Some(server_id) = server_id {
+        sqlx::query("SELECT 1 FROM upstream_servers WHERE id = $1 FOR SHARE")
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed("lock server"))?;
+    }
+    // A pass-through whose server is off reaches nothing and is not offered for
+    // grants, so a NEW grant of one is refused here too — the console is not the
+    // only caller — read by the predicate every grant list shows "off" by. A
+    // grant that already exists is granted again, as it stands; its row is held
+    // (FOR UPDATE) so a removal meanwhile waits, and cannot turn this into a new
+    // grant of an off pass-through.
+    let granted = sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM workspace_downstream_access \
+          WHERE workspace_id = $1 AND downstream_provider_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(req.provider_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed("grant"))?
+    .is_some();
+    let live: bool = sqlx::query_scalar(concat!(
+        "SELECT ",
+        live_passthrough_sql!("dp.byok", "s.enabled"),
+        " FROM downstream_providers dp \
+         LEFT JOIN upstream_servers s ON s.id = dp.upstream_server_id \
+         WHERE dp.id = $1",
+    ))
+    .bind(req.provider_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(failed("live"))?;
+    if !granted && !live {
+        return Err(ApiError::bad_request("this pass-through's server is off: turn it on before granting it")
+            .code(ApiErrorCode::PassthroughServerOff));
     }
     sqlx::query(
         "INSERT INTO workspace_downstream_access (workspace_id, downstream_provider_id, tenant_id) \
@@ -1613,12 +1658,10 @@ pub async fn add_provider(
     .bind(id)
     .bind(req.provider_id)
     .bind(tenant_id)
-    .execute(db.conn())
+    .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        tracing::error!("add provider: {e}");
-        ApiError::internal("failed to allowlist provider")
-    })?;
+    .map_err(failed("insert"))?;
+    tx.commit().await.map_err(failed("commit"))?;
     audit_sink.set(
         serde_json::Value::Null,
         serde_json::json!({ "workspace_id": id, "downstream_provider_id": req.provider_id }),

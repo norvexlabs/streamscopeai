@@ -34,7 +34,7 @@
     icon: IconName;
     /** Override the icon's default category tone — use when the same glyph
      *  carries different meaning across pages (e.g. `clock` is `info` for
-     *  latency but `warning` for expiring creds). */
+     *  latency but `warning` for expiring keys). */
     iconTone?: Tone;
     subtitle?: string;
     href: string;

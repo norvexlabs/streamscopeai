@@ -44,8 +44,12 @@ pub const ACCEPT: &str =
 pub struct Fetch {
     /// The envelope (URLs, type, status, hops) and, unless refused, the page.
     pub result: FetchResult,
-    /// The body as received (empty when refused).
-    pub raw: bytes::Bytes,
+    /// The body's length as received (0 when refused).
+    pub raw_size: usize,
+    /// The page's share of the process's fetch memory
+    /// ([`super::fetch_memory`]), held while its text lives; `None` when
+    /// refused (no body was read).
+    pub memory: Option<super::fetch_memory::Hold>,
     /// Why the page is not delivered: a bot-protection service answered
     /// ([`WebError::BotChallenge`], whatever the status), a non-2xx status
     /// ([`WebError::UpstreamError`]) or a type the gateway does not read
@@ -53,22 +57,78 @@ pub struct Fetch {
     pub refused: Option<WebError>,
 }
 
-/// Extractions running at once: one per worker thread. A blocking extraction
-/// cannot be cancelled, so it is bounded by its output budget and this gate —
-/// whose permit the blocking task itself holds, so a fetch dropped mid-way
-/// (a cancelled call, a client gone) frees it only when the extraction ends.
-static EXTRACT_GATE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
-    Arc::new(tokio::sync::Semaphore::new(crate::runtime::worker_threads(crate::runtime::Role::DataPlane).max(1)))
-});
+/// The threads extractions run on: one per worker thread, fixed. An
+/// extraction allocates several times its page and frees it all when it ends;
+/// on the runtime's elastic blocking pool that churn would land in the
+/// allocator heap of whichever of its many threads is free, and each heap keeps
+/// what it freed — so a fetch flood held several times its live memory. On a
+/// fixed pool it stays in as many heaps as there are threads. A running
+/// extraction cannot be cancelled: one whose fetch was dropped (a cancelled
+/// call, a client gone) runs to its end, bounded by its output budget.
+struct ExtractPool {
+    /// `None` when no thread could be started: every extraction then fails
+    /// at once instead of waiting on a queue nothing reads.
+    jobs: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+}
+
+impl ExtractPool {
+    fn new(threads: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let rx = Arc::new(Mutex::new(rx));
+        let mut started = 0;
+        for n in 0..threads.max(1) {
+            let rx = rx.clone();
+            let spawned = std::thread::Builder::new().name(format!("web-extract-{n}")).spawn(move || loop {
+                // The lock is held only to take the next job, never while it runs.
+                let job = match rx.lock() {
+                    Ok(rx) => rx.recv(),
+                    Err(_) => return,
+                };
+                let Ok(job) = job else { return };
+                // A job that panics loses its answer (its sender is dropped), not the thread.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            });
+            match spawned {
+                Ok(_) => started += 1,
+                Err(e) => tracing::error!(error = %e, "could not start a web extraction thread"),
+            }
+        }
+        Self { jobs: (started > 0).then_some(tx) }
+    }
+
+    /// Run `f` on the pool; `None` when it could not run or panicked. A job
+    /// whose caller is gone by the time a thread takes it is not run: `f`,
+    /// and what it owns, are dropped then.
+    async fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if tx.is_closed() {
+                return;
+            }
+            let _ = tx.send(f());
+        });
+        self.jobs.as_ref()?.send(job).ok()?;
+        rx.await.ok()
+    }
+}
+
+static EXTRACT_POOL: std::sync::LazyLock<ExtractPool> =
+    std::sync::LazyLock::new(|| ExtractPool::new(crate::runtime::worker_threads(crate::runtime::Role::DataPlane)));
 
 /// Built-in fetcher. SSRF + bounded body + extraction.
 ///
 /// An internal target (RFC 1918 / loopback / link-local) is reached only when
 /// the platform's `web` egress list lists it; the scheme allowlist (http /
 /// https only) is always enforced, and IMDS is refused whatever the list says.
-pub async fn fetch_builtin(
+pub async fn fetch_builtin(req: &FetchRequest, cap_bytes: u64) -> Result<Fetch, WebError> {
+    fetch_within(req, cap_bytes, super::fetch_memory::FetchMemory::global()).await
+}
+
+/// [`fetch_builtin`] under the fetch memory `memory`.
+async fn fetch_within(
     req: &FetchRequest,
     cap_bytes: u64,
+    memory: &super::fetch_memory::FetchMemory,
 ) -> Result<Fetch, WebError> {
     // The administrator's cap on the whole body; what a caller asks for is a
     // slice of the extracted text, cut after extraction.
@@ -199,12 +259,21 @@ pub async fn fetch_builtin(
         None
     };
     if refused.is_some() {
-        return Ok(Fetch { result, raw: bytes::Bytes::new(), refused });
+        return Ok(Fetch { result, raw_size: 0, memory: None, refused });
     }
 
-    let bytes = read_capped_body(resp, cap).await?;
+    // The body's share of the process's fetch memory grows as its bytes
+    // arrive, never waiting (`fetch_memory`).
+    let mut hold = memory.hold();
+    let bytes = read_capped_body(resp, cap, &mut hold).await?;
     result.raw_size = bytes.len();
-    let extracted = extract_off_thread(bytes.clone(), result.content_type.clone(), class, final_url, cap).await?;
+    let raw_size = bytes.len();
+    // The body and its share go into the extraction together: the share
+    // comes back only once the body is freed.
+    let (extracted, mut hold) =
+        extract_off_thread(bytes, hold, result.content_type.clone(), class, final_url, cap).await?;
+    // What stays is the text, and the copy of it a guardrail scores.
+    hold.shrink_to((extracted.text.len() as u64).saturating_mul(2));
     result.extracted_size = extracted.text.len();
     result.extracted_text = extracted.text;
     result.extraction_notice = extracted.notice;
@@ -214,26 +283,33 @@ pub async fn fetch_builtin(
     result.site_name = site_name;
     result.language = language;
     result.published_at = published_at;
-    Ok(Fetch { result, raw: bytes, refused: None })
+    Ok(Fetch { result, raw_size, memory: Some(hold), refused: None })
 }
 
-/// [`extract::extract`] on a blocking thread, behind [`EXTRACT_GATE`].
+/// [`extract::extract`] on the [`ExtractPool`], with the body's share of the
+/// fetch memory: the body is freed there, with the extraction, and the share
+/// comes back with the page — or, the fetch dropped, is released with the body.
 async fn extract_off_thread(
     body: bytes::Bytes,
+    hold: super::fetch_memory::Hold,
     content_type: String,
     class: ContentClass,
     page_url: reqwest::Url,
     cap: u64,
-) -> Result<extract::Extracted, WebError> {
-    let permit =
-        EXTRACT_GATE.clone().acquire_owned().await.map_err(|_| WebError::Internal("extract gate closed".into()))?;
-    tokio::task::spawn_blocking(move || {
-        let _held = permit;
-        extract::extract(&body, &content_type, class, &page_url, cap)
-    })
+) -> Result<(extract::Extracted, super::fetch_memory::Hold), WebError> {
+    EXTRACT_POOL
+        .run(move || {
+            let page = extract::extract(&body, &content_type, class, &page_url, cap);
+            drop(body);
+            (page, hold)
+        })
         .await
-        .map_err(|e| WebError::Internal(format!("extract: {e}")))
+        .ok_or_else(|| WebError::Internal("extract: the extraction did not finish".into()))
 }
+
+/// The most a body's buffer is allocated for before its bytes arrive: an
+/// advertised length is not memory to hold yet.
+const FIRST_CAPACITY: u64 = 64 * 1024;
 
 /// Stream the response body with a hard byte cap, mapping the shared
 /// [`crate::http_body`] errors onto [`WebError`]. A hostile target advertising
@@ -242,14 +318,13 @@ async fn extract_off_thread(
 async fn read_capped_body(
     resp: reqwest::Response,
     cap: u64,
+    hold: &mut super::fetch_memory::Hold,
 ) -> Result<bytes::Bytes, WebError> {
-    crate::http_body::read_body_capped(resp, cap).await.map_err(|e| match e {
-        crate::http_body::CappedReadError::Oversized { limit_bytes } => {
-            WebError::Oversized { limit_bytes }
-        }
-        crate::http_body::CappedReadError::Transport(e) => {
-            WebError::Transport(format!("read body: {e}"))
-        }
+    use crate::http_body::{CappedReadError, MeteredReadError};
+    crate::http_body::read_body_capped_admitted(resp, cap, FIRST_CAPACITY, |len| hold.grow_to(len)).await.map_err(|e| match e {
+        MeteredReadError::Capped(CappedReadError::Oversized { limit_bytes }) => WebError::Oversized { limit_bytes },
+        MeteredReadError::Capped(CappedReadError::Transport(e)) => WebError::Transport(format!("read body: {e}")),
+        MeteredReadError::Refused(e) => e,
     })
 }
 
@@ -297,6 +372,37 @@ mod tests {
         crate::test_egress::install();
     }
 
+    /// The pool runs every job on its own threads, never more at once than it
+    /// has; a job that panics loses its answer and not the thread.
+    #[tokio::test]
+    async fn the_extraction_pool_runs_at_most_its_threads_and_survives_a_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = Arc::new(ExtractPool::new(2));
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let jobs: Vec<_> = (0..8)
+            .map(|i| {
+                let (pool, now, most) = (pool.clone(), now.clone(), most.clone());
+                tokio::spawn(async move {
+                    pool.run(move || {
+                        let running = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(running, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        (i, std::thread::current().name().map(str::to_string))
+                    })
+                    .await
+                })
+            })
+            .collect();
+        for job in jobs {
+            let (_, thread) = job.await.unwrap().expect("ran");
+            assert!(thread.is_some_and(|t| t.starts_with("web-extract-")), "on the pool's own threads");
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 2, "both threads used, never more");
+        assert_eq!(pool.run(|| -> u8 { panic!("a page the extractor chokes on") }).await, None);
+        assert_eq!(pool.run(|| 7).await, Some(7), "the pool still runs after a panic");
+    }
+
     #[test]
     fn a_listed_internal_literal_is_followed() {
         list_every_private_address_for_web();
@@ -337,6 +443,32 @@ mod tests {
         FetchRequest { url: url.to_string(), max_length: None, start_index: None }
     }
 
+    /// The body reader grows the fetch's share as bytes arrive: a page the
+    /// whole budget cannot hold is too large for it, one that would need what
+    /// another fetch holds is busy — and the same page fits once that is given
+    /// back (the positive control). A kept page's share is its text's, not
+    /// its body's.
+    #[tokio::test]
+    async fn the_body_reader_takes_its_share_from_the_fetch_memory() {
+        let memory = super::super::fetch_memory::FetchMemory::exactly(64 * 1024 * super::super::fetch_memory::FOOTPRINT_PER_BODY_BYTE);
+        let page = vec![b'a'; 40 * 1024];
+        let (url, _) = serve("HTTP/1.1 200 OK\r\nContent-Type: text/plain", &vec![b'a'; 65 * 1024]).await;
+        assert_matches!(fetch_within(&get(&url), 1 << 20, &memory).await.err(), Some(WebError::FetchMemoryExceeded { limit_bytes: 65536 }));
+
+        let mut other = memory.hold();
+        other.grow_to(30 * 1024).unwrap();
+        let (url, _) = serve("HTTP/1.1 200 OK\r\nContent-Type: text/plain", &page).await;
+        assert_matches!(fetch_within(&get(&url), 1 << 20, &memory).await.err(), Some(WebError::FetchMemoryBusy));
+        drop(other);
+        let (url, _) = serve("HTTP/1.1 200 OK\r\nContent-Type: text/plain", &page).await;
+        let f = fetch_within(&get(&url), 1 << 20, &memory).await.expect("room once given back");
+        assert_eq!(f.raw_size, page.len());
+        let kept = f.memory.as_ref().expect("a read page holds a share").held();
+        assert_eq!(u64::from(kept), (2 * page.len() as u64).div_ceil(1024), "the text and its scanned copy");
+        drop(f);
+        assert!(memory.hold().grow_to(64 * 1024).is_ok(), "all of it given back with the page");
+    }
+
     #[tokio::test]
     async fn a_page_is_read_as_markdown_with_its_metadata_and_the_request_says_what_it_accepts() {
         let page = "<title>Café</title><h1>Café</h1><p>Crème &amp; <a href='/x'>sucre</a></p>";
@@ -351,7 +483,7 @@ mod tests {
         let base = url.trim_end_matches("/page");
         assert_eq!(f.result.extracted_text, format!("# Café\n\nCrème & [sucre]({base}/x)"));
         assert_eq!(f.result.extracted_size, f.result.extracted_text.len());
-        assert_eq!(f.result.raw_size, f.raw.len());
+        assert_eq!(f.result.raw_size, f.raw_size);
         let request = request.await.unwrap().to_ascii_lowercase();
         assert!(request.contains(&format!("accept: {}", ACCEPT.to_ascii_lowercase())), "{request}");
     }
@@ -365,7 +497,7 @@ mod tests {
             let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
             let code: u16 = status[..3].parse().unwrap();
             assert_matches!(&f.refused, Some(WebError::UpstreamError { status: Some(s), .. }) if *s == code, "{status}");
-            assert_eq!((f.result.extracted_text.as_str(), f.raw.len(), f.result.status), ("", 0, code));
+            assert_eq!((f.result.extracted_text.as_str(), f.raw_size, f.result.status), ("", 0, code));
         }
     }
 
@@ -383,7 +515,7 @@ mod tests {
             let (url, _) = serve(&format!("{head}\r\nContent-Type: text/html"), b"<p>prove you are human</p>").await;
             let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
             assert_matches!(&f.refused, Some(WebError::BotChallenge { status, by: b }) if *status == code && *b == by, "{head}");
-            assert_eq!((f.result.extracted_text.as_str(), f.raw.len(), f.result.status), ("", 0, code));
+            assert_eq!((f.result.extracted_text.as_str(), f.raw_size, f.result.status), ("", 0, code));
         }
         let (url, _) = serve("HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html", b"<p>no</p>").await;
         let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
@@ -398,7 +530,7 @@ mod tests {
             let (url, _) = serve(&format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}"), b"%PDF-1.7 bytes").await;
             let f = fetch_builtin(&get(&url), 1 << 20).await.unwrap();
             assert_matches!(&f.refused, Some(WebError::UnsupportedContentType { class: c, .. }) if *c == class, "{ct}");
-            assert_eq!(f.raw.len(), 0);
+            assert_eq!(f.raw_size, 0);
         }
         // Positive control: a text type is read.
         let (url, _) = serve("HTTP/1.1 200 OK\r\nContent-Type: application/json", br#"{"a": 1}"#).await;

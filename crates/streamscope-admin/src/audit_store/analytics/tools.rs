@@ -830,12 +830,10 @@ pub(crate) async fn cross_attention(
     query: &CrossAttentionQuery,
 ) -> Result<AttentionResponse, ApiError> {
     // An activity tile's statement binds the tenant at $1, the window at $2/$3
-    // and the workspace filter at $4; the expiring-credentials tile (no window)
-    // binds the workspace at $2. The expiry day count reaches the SQL as an
+    // and the workspace filter at $4; the expiring-keys tile (no window, no
+    // workspace) binds the tenant alone. The expiry day count reaches the SQL as an
     // `INTERVAL` literal via `interval_days` (Postgres takes no bind inside an
-    // INTERVAL literal); that helper's `i32` parameter is what keeps it safe. The
-    // expiring-credentials tile drops the workspace-less `mcp_user_credentials`
-    // union when a workspace is set.
+    // INTERVAL literal); that helper's `i32` parameter is what keeps it safe.
     let (start, end) = window;
     let expiry_sql = interval_days(expiry_window_days);
     let workspace_ids = parse_workspace_ids(&query.workspace_ids);
@@ -981,33 +979,28 @@ pub(crate) async fn cross_attention(
         ApiError::internal("database query failed")
     })?;
 
-    // 3. Expiring credentials — union of api_keys and mcp_user_credentials.
-    //    Both have indexes on (expires_at WHERE expires_at IS NOT NULL).
-    //    The "expired" bucket counts rows already past expiry but not yet
-    //    revoked, so they still show up as live credentials to the user.
-    // `mcp_user_credentials` carry no workspace dimension, so a workspace scope
-    // narrows the tile to that workspace's expiring `api_keys` only.
-    let ws_keys = if workspace_ids.is_some() { " AND k.workspace_id = ANY($2)" } else { "" };
-    let mcp_union = if workspace_ids.is_some() {
-        String::new()
-    } else {
-        format!(
-            " UNION ALL \
-            SELECT mc.expires_at \
-            FROM mcp_user_credentials mc \
-            WHERE mc.tenant_id = $1 \
-              AND mc.expires_at IS NOT NULL \
-              AND mc.expires_at < NOW() + {expiry_sql}"
-        )
-    };
+    // 3. Expiring keys — every unrevoked key of the organisation past or within
+    //    the window of its expiry, gateway (`api_keys`) and automation
+    //    (`automation_keys`) alike: the set the Keys page's "Expired or expiring keys"
+    //    status lists, which reads every key. A key's expiry is no traffic of a
+    //    workspace, so the workspace scope does not narrow it — an admin `ak-`
+    //    has no workspace at all. A key made to last 7 days or less (a
+    //    per-run CI or CLI key) is not counted, whatever the window, as
+    //    `keys::KEY_EXPIRY_NOTICE` leaves it out of the expiry notifications:
+    //    expiring is its design (keep the 7 days in step with it). An
+    //    MCP sign-in is not counted: its access token's expiry is renewed by
+    //    the gateway, and only its user can sign in again.
     let expiring_sql = format!(
         "WITH all_expiring AS ( \
-            SELECT k.expires_at \
-            FROM api_keys k \
-            WHERE k.tenant_id = $1 \
-              AND k.revoked_at IS NULL \
-              AND k.expires_at IS NOT NULL \
-              AND k.expires_at < NOW() + {expiry_sql}{ws_keys}{mcp_union} \
+            SELECT k.expires_at FROM api_keys k \
+            WHERE k.tenant_id = $1 AND k.revoked_at IS NULL \
+              AND k.expires_at IS NOT NULL AND k.expires_at < NOW() + {expiry_sql} \
+              AND k.created_at < k.expires_at - INTERVAL '7 days' \
+            UNION ALL \
+            SELECT a.expires_at FROM automation_keys a \
+            WHERE a.tenant_id = $1 AND a.revoked_at IS NULL \
+              AND a.expires_at IS NOT NULL AND a.expires_at < NOW() + {expiry_sql} \
+              AND a.created_at < a.expires_at - INTERVAL '7 days' \
         ) \
         SELECT \
             COUNT(*)::bigint AS total, \
@@ -1016,17 +1009,15 @@ pub(crate) async fn cross_attention(
             COUNT(*)::bigint AS lt_7d \
          FROM all_expiring"
     );
-    let expiring: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = {
-        let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*expiring_sql)).bind(tenant_id);
-        if let Some(ref ws) = workspace_ids {
-            q = q.bind(ws.clone());
-        }
-        q.fetch_one(db.conn()).await
-    }
-    .map_err(|e| {
-        tracing::error!("cross attention expiring: {e}");
-        ApiError::internal("database query failed")
-    })?;
+    let expiring: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(&*expiring_sql))
+            .bind(tenant_id)
+            .fetch_one(db.conn())
+            .await
+            .map_err(|e| {
+                tracing::error!("cross attention expiring: {e}");
+                ApiError::internal("database query failed")
+            })?;
 
     // 4. Errors — any gateway_audit row with a populated error_category in
     //    the window, regardless of HTTP status. Covers upstream errors, auth

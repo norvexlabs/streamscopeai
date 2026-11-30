@@ -450,8 +450,8 @@ pub(crate) async fn ensure_default_workspace(
 ///
 /// On **first creation only** it bootstraps the workspace so the agent works the
 /// instant it loses the old identity-wildcard reach:
-/// - grants `workspace_downstream_access` to every downstream provider that
-///   exists at that point (none on a brand-new tenant — providers are added
+/// - grants `workspace_downstream_access` to every downstream provider but the
+///   pass-throughs that exists at that point (none on a brand-new tenant — providers are added
 ///   later, and the operator then grants the agent's one in the Access tab; the
 ///   backfill path on an existing tenant picks up its current pool), and
 /// - sets **all four policy kinds to Off** (NULL-profile assignment rows) so the
@@ -486,10 +486,13 @@ pub(crate) async fn ensure_agent_workspace(
 
     let ws_id = match created {
         Some(id) => {
-            // First creation — bootstrap reach + guardrail-off.
+            // First creation — bootstrap reach + guardrail-off. Every provider
+            // but a pass-through: one forwards its caller's own vendor
+            // credential, which the agent's key has none of, and grants are
+            // refused for one whose server is off.
             sqlx::query(
                 "INSERT INTO workspace_downstream_access (workspace_id, downstream_provider_id, tenant_id) \
-                 SELECT $1, dp.id, $2 FROM downstream_providers dp WHERE dp.tenant_id = $2 \
+                 SELECT $1, dp.id, $2 FROM downstream_providers dp WHERE dp.tenant_id = $2 AND NOT dp.byok \
                  ON CONFLICT DO NOTHING",
             )
             .bind(id)

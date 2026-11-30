@@ -296,6 +296,15 @@ models — each the default model unless your administrator fills that client sl
 | Aider | `model` | `weak-model` | — |
 | Goose | `GOOSE_MODEL` | — | the `/plan` planner |
 
+Claude Code takes one context window and one output cap for its conversation. When the gateway
+knows them, its settings state the smaller window of the default and plan models and, when it is
+below Claude Code's own 32,000, an output cap — the models' own, at most a quarter of that window —
+so every call leaves room for the conversation: for a model it does not know, Claude Code otherwise
+assumes a 1M-token window and asks for 32,000 output tokens. The fast model is not counted, so a
+fast model smaller than the default one can still overrun its own window (Claude Code also runs
+sub-agents on it), and a model your administrator advertises to Claude Code with a larger window
+than its own gets neither.
+
 The other clients have one model setting, which gets the default model.
 
 Clients that list providers by name (OpenCode, Crush, Codex) get the gateway under a provider named

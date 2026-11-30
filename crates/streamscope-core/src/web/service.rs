@@ -30,7 +30,7 @@ use super::settings::WebSettings;
 use super::types::{
     FetchRequest, FetchResult, SearchHit, SearchRequest, SearchResult, WebError,
 };
-use super::url_filter::{FilterChain, FilterContext, FilterVerdict, UrlFilter, UrlVerdictRecord};
+use super::url_filter::{FilterChain, FilterContext, UrlFilter, UrlVerdictRecord};
 use crate::audit::badge::AuditBadge;
 
 /// The gateway surface a web call flows through. Folds the audit `surface`
@@ -118,16 +118,29 @@ pub struct WebContext<'a> {
     /// future is dropped by the JSON-RPC layer when the client disconnects,
     /// so a token isn't needed there.
     pub cancel_token: Option<&'a tokio_util::sync::CancellationToken>,
+    /// The `allowed_domains` / `blocked_domains` of the client's own tool
+    /// definition the call stands for, run after the operator's filters (so
+    /// they only narrow). `None` outside a substitution, and for a
+    /// definition that names neither.
+    pub client_domains: Option<std::sync::Arc<super::filters::ClientDomains>>,
+    /// The client's own `max_content_tokens`, in characters: a fetch is cut
+    /// there when it is below the tenant's `fetch_max_content_chars`.
+    /// `None` outside a substitution and when the definition names none.
+    pub client_max_content_chars: Option<u64>,
 }
 
 impl WebContext<'_> {
     fn filter_chain(&self) -> FilterChain {
+        let mut filters: Vec<Arc<dyn UrlFilter>> = Vec::new();
         let dlf = DestinationListFilter::new(self.settings.destinations.clone());
-        if dlf.is_inert() {
-            FilterChain::default()
-        } else {
-            FilterChain::new(vec![Arc::new(dlf) as Arc<dyn UrlFilter>])
+        if !dlf.is_inert() {
+            filters.push(Arc::new(dlf));
         }
+        // The client's own lists after the operator's: they narrow only.
+        if let Some(client) = &self.client_domains {
+            filters.push(client.clone());
+        }
+        FilterChain::new(filters)
     }
 
     fn filter_context(&self, op: &'static str) -> FilterContext {
@@ -258,8 +271,8 @@ pub async fn search(
             allowed.push(hit);
         } else {
             // Search side defaults to fail-open per plan.
-            match chain.evaluate(&parsed, &filter_ctx, true).await {
-                FilterVerdict::Allow => {
+            match chain.denied_by(&parsed, &filter_ctx, true).await {
+                None => {
                     url_results.push(UrlVerdictRecord {
                         url: hit.url.clone(),
                         title: Some(hit.title.clone()),
@@ -269,13 +282,12 @@ pub async fn search(
                     });
                     allowed.push(hit);
                 }
-                FilterVerdict::Deny { reason } => {
+                Some((filter_id, reason)) => {
                     url_results.push(UrlVerdictRecord {
                         url: hit.url.clone(),
                         title: Some(hit.title.clone()),
                         verdict: "deny".into(),
-                        // The destination-list filter is the chain's only deny source.
-                        filter_id: Some("destination_list"),
+                        filter_id: Some(filter_id),
                         reason: Some(reason),
                     });
                     denied += 1;
@@ -374,17 +386,46 @@ pub struct Fetched {
     /// The whole extracted page's size in bytes — what was scanned, beside
     /// the slice's own `extracted_size`.
     pub page_extracted_size: usize,
+    /// The page's share of the process's fetch memory, sized to the scanned
+    /// text and the copies of the slice the answer keeps: released when this
+    /// answer is dropped.
+    pub memory: Option<super::fetch_memory::Hold>,
 }
 
 impl Fetched {
     /// Take the whole page's untrusted text, THEN cut the slice `req` asks
     /// for — the one order that keeps the invariant on [`Fetched`].
-    fn cut(mut page: FetchResult, req: &FetchRequest, paging: super::types::Paging) -> Self {
+    fn cut(
+        mut page: FetchResult,
+        req: &FetchRequest,
+        paging: super::types::Paging,
+        mut memory: Option<super::fetch_memory::Hold>,
+    ) -> Self {
         let classifiable = page.classifiable();
         let page_extracted_size = page.extracted_text.len();
         page.take_slice(req, paging);
-        Self { result: page, classifiable, page_extracted_size }
+        // What the answer keeps: the scanned text, and the slice three times —
+        // as delivered, as the model's text and as the structured result.
+        if let Some(hold) = &mut memory {
+            hold.shrink_to((classifiable.len() + 3 * page.extracted_text.len()) as u64);
+        }
+        Self { result: page, classifiable, page_extracted_size, memory }
     }
+}
+
+/// The slice a fetch hands its caller: what `req` asks for, never longer than
+/// the tenant's `fetch_max_content_chars` or the client's own
+/// `max_content_tokens` (`client_chars`); a caller asking for less is handed
+/// less. Each cap is at least one character, as a slice must be.
+fn capped_slice(req: &FetchRequest, tenant_chars: u64, client_chars: Option<u64>) -> FetchRequest {
+    let mut sliced = req.clone();
+    sliced.max_length = Some(
+        req.max_length
+            .unwrap_or(u64::MAX)
+            .min(tenant_chars.max(1))
+            .min(client_chars.unwrap_or(u64::MAX).max(1)),
+    );
+    sliced
 }
 
 /// Run a fetch. Same audit/policy/filter pipeline. The page is scanned whole
@@ -436,24 +477,22 @@ pub async fn fetch(
         }
     };
 
-    let filter_verdict = if chain.is_empty() {
-        FilterVerdict::Allow
+    let denied = if chain.is_empty() {
+        None
     } else {
-        chain
-            .evaluate(&parsed, &ctx.filter_context("fetch"), false)
-            .await
+        chain.denied_by(&parsed, &ctx.filter_context("fetch"), false).await
     };
 
-    if let FilterVerdict::Deny { reason } = filter_verdict {
+    if let Some((filter_id, reason)) = denied {
         let url_results = vec![UrlVerdictRecord {
             url: req.url.clone(),
             title: None,
             verdict: "deny".into(),
-            filter_id: Some("destination_list"),
+            filter_id: Some(filter_id),
             reason: Some(reason.clone()),
         }];
         let err = WebError::UrlFilterDenied {
-            filter_id: "destination_list".into(),
+            filter_id: filter_id.into(),
             reason,
             url: req.url.clone(),
         };
@@ -478,7 +517,7 @@ pub async fn fetch(
     // Internal targets only as the platform's `web` egress list lists them —
     // web-fetch targets are end-user supplied, so this is never a tenant knob.
     let fetch_fut = fetch_builtin(&req, cap);
-    let super::fetch::Fetch { result, raw: raw_bytes, refused } = match select_with_cancel(ctx, fetch_fut).await {
+    let super::fetch::Fetch { result, raw_size, memory, refused } = match select_with_cancel(ctx, fetch_fut).await {
         Ok(fetched) => fetched,
         Err(e) => {
             let mut record =
@@ -509,6 +548,11 @@ pub async fn fetch(
                         reason: "oversized".into(),
                     });
                 }
+                WebError::FetchMemoryExceeded { .. } => {
+                    record.badges.push(AuditBadge::WebContentStripped {
+                        reason: "fetch_memory".into(),
+                    });
+                }
                 _ => {}
             }
             emit(ctx, record).await;
@@ -534,12 +578,11 @@ pub async fn fetch(
             let Ok(parsed_hop) = url::Url::parse(hop) else {
                 continue;
             };
-            if let FilterVerdict::Deny { reason } = chain
-                .evaluate(&parsed_hop, &ctx.filter_context("fetch"), false)
-                .await
+            if let Some((filter_id, reason)) =
+                chain.denied_by(&parsed_hop, &ctx.filter_context("fetch"), false).await
             {
                 let err = WebError::UrlFilterDenied {
-                    filter_id: "destination_list".into(),
+                    filter_id: filter_id.into(),
                     reason: reason.clone(),
                     url: hop.to_string(),
                 };
@@ -556,7 +599,7 @@ pub async fn fetch(
                     url: hop.to_string(),
                     title: None,
                     verdict: "deny".into(),
-                    filter_id: Some("destination_list"),
+                    filter_id: Some(filter_id),
                     reason: Some(reason),
                 }])
                 .ok();
@@ -602,14 +645,14 @@ pub async fn fetch(
 
     // The whole page's untrusted text, taken BEFORE the cut: every guardrail
     // scores it (see `Fetched`), so a slice boundary cannot split a payload.
-    let Fetched { result, classifiable, page_extracted_size } = Fetched::cut(result, &req, paging);
+    let sliced = capped_slice(&req, ctx.settings.fetch_max_content_chars, ctx.client_max_content_chars);
+    let Fetched { result, classifiable, page_extracted_size, memory } = Fetched::cut(result, &sliced, paging, memory);
 
     // Build content-summary stub for audit. Phase 1 doesn't actually persist
     // the bytes into audit_media_blobs — that wiring lives at the edge audit
     // layer; the summary fields here are placeholders for that hop.
     // `extracted_size` is the slice delivered, `page_extracted_size` the whole
     // extracted page the guardrail scanned.
-    let raw_size = raw_bytes.len();
     let extracted_size = result.extracted_text.len();
     let fetch_content_summary = serde_json::json!({
         "raw_size": raw_size,
@@ -655,7 +698,7 @@ pub async fn fetch(
     record.badges.extend(guardrail_badges);
     emit(ctx, record).await;
 
-    Ok(Fetched { result, classifiable, page_extracted_size })
+    Ok(Fetched { result, classifiable, page_extracted_size, memory })
 }
 
 /// Build the common audit-row skeleton.
@@ -855,12 +898,12 @@ pub async fn dispatch_intercept(
                     WebError::Internal(format!("serialize search result: {e}"))
                 })?;
                 let folded = structured.to_string();
-                Ok(DispatchOutcome { folded, structured, classifiable, target })
+                Ok(DispatchOutcome { folded, structured, classifiable, target, memory: None })
             }
             WebInterceptKind::Fetch => {
                 let req: FetchRequest = parse_audited_args(ctx, "fetch", arguments_json).await?;
                 let paging = binding.declares.paging();
-                let Fetched { result, classifiable, .. } = fetch(ctx, req, paging).await?;
+                let Fetched { result, classifiable, memory, .. } = fetch(ctx, req, paging).await?;
                 // The WHOLE page's untrusted text (see `Fetched`): the fold-back
                 // decides withholding on it, then hands the model the slice. The
                 // page body is not the only untrusted text: its title, date and
@@ -873,7 +916,7 @@ pub async fn dispatch_intercept(
                 // The model reads the page as text (a header, then the
                 // markdown); a client is shown the structured result.
                 let folded = result.model_text();
-                Ok(DispatchOutcome { folded, structured, classifiable, target })
+                Ok(DispatchOutcome { folded, structured, classifiable, target, memory })
             }
         },
     }
@@ -888,12 +931,15 @@ pub async fn dispatch_intercept(
 /// search snippets) the inline guardrail scores — kept separate so the
 /// classifier sees clean prose, not the JSON envelope. `target` is the fetched
 /// URL or search query, shown on the guardrail trace step.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DispatchOutcome {
     pub folded: String,
     pub structured: serde_json::Value,
     pub classifiable: String,
     pub target: String,
+    /// A fetched page's share of the process's fetch memory, held while
+    /// `classifiable` (the whole page) lives; `None` for a search.
+    pub memory: Option<super::fetch_memory::Hold>,
 }
 
 /// Empty argument strings are treated as `{}` — a model that emits a
@@ -997,6 +1043,23 @@ fn cap_provider_response(
 mod tests {
     use super::*;
 
+    /// A slice is never longer than the tenant's cap or the client's, each on
+    /// both sides of its boundary; a caller asking for less is handed less.
+    #[test]
+    fn a_fetch_slice_is_never_longer_than_either_cap() {
+        let ask = |max_length| FetchRequest { url: "https://a.test/".into(), max_length, start_index: Some(3) };
+        let len = |req: FetchRequest, tenant, client| capped_slice(&req, tenant, client).max_length;
+        assert_eq!(len(ask(None), 100, None), Some(100), "unasked: the tenant's cap");
+        assert_eq!(len(ask(Some(99)), 100, None), Some(99));
+        assert_eq!(len(ask(Some(100)), 100, None), Some(100));
+        assert_eq!(len(ask(Some(101)), 100, None), Some(100));
+        assert_eq!(len(ask(None), 100, Some(99)), Some(99), "the client's own, below the tenant's");
+        assert_eq!(len(ask(None), 100, Some(101)), Some(100), "never above the tenant's");
+        assert_eq!(len(ask(Some(5)), 100, Some(50)), Some(5));
+        assert_eq!(len(ask(None), 0, Some(0)), Some(1), "at least one character");
+        assert_eq!(capped_slice(&ask(None), 100, None).start_index, Some(3), "where it starts is the caller's");
+    }
+
     /// The guardrail scores the WHOLE page, whatever slice the caller asks
     /// for: a payload the caller's `max_length` / `start_index` split across
     /// two slices is whole in the text each slice's scan reads, while each
@@ -1029,8 +1092,8 @@ mod tests {
         let text = format!("Revenue grew steadily. {payload} Revenue grew again.");
         let cut = (text.find(payload).expect("payload") + payload.len() / 2) as u64;
 
-        let first = Fetched::cut(page(&text), &ask(Some(cut), None), super::super::types::Paging::Offered);
-        let second = Fetched::cut(page(&text), &ask(None, Some(cut)), super::super::types::Paging::Offered);
+        let first = Fetched::cut(page(&text), &ask(Some(cut), None), super::super::types::Paging::Offered, None);
+        let second = Fetched::cut(page(&text), &ask(None, Some(cut)), super::super::types::Paging::Offered, None);
         for slice in [&first, &second] {
             assert!(!slice.result.extracted_text.contains(payload), "the slice holds part of it: {slice:?}");
             assert!(slice.classifiable.contains(payload), "the scan reads it whole: {slice:?}");
@@ -1040,7 +1103,7 @@ mod tests {
         assert_eq!(format!("{}{}", first.result.extracted_text, second.result.extracted_text), text);
 
         let clean = "Revenue grew steadily across all regions.";
-        let sliced = Fetched::cut(page(clean), &ask(Some(7), None), super::super::types::Paging::Offered);
+        let sliced = Fetched::cut(page(clean), &ask(Some(7), None), super::super::types::Paging::Offered, None);
         assert_eq!(sliced.result.extracted_text, "Revenue");
         assert_eq!(sliced.result.next_start_index, Some(7));
         assert!(sliced.classifiable.ends_with(clean), "the whole page, after the envelope: {:?}", sliced.classifiable);
@@ -1198,6 +1261,8 @@ mod tests {
             parent_request_id: None,
             tool_use_id: None,
             cancel_token: None,
+            client_domains: None,
+            client_max_content_chars: None,
         }
     }
 
@@ -1291,6 +1356,8 @@ mod tests {
             parent_request_id: Some(Uuid::new_v4()),
             tool_use_id: None,
             cancel_token: None,
+            client_domains: None,
+            client_max_content_chars: None,
         };
         let binding = InterceptBinding {
             original_name: "WebSearch".into(),
@@ -1303,6 +1370,7 @@ mod tests {
             original_server_type: None,
             declares: Default::default(),
             not_honoured: Vec::new(),
+            client_limits: Default::default(),
         };
 
         let err = dispatch_intercept(&binding, r#"{"query":"x"}"#, &ctx)
@@ -1331,6 +1399,7 @@ mod tests {
             original_server_type: None,
             declares: Default::default(),
             not_honoured: Vec::new(),
+            client_limits: Default::default(),
         };
         let err = dispatch_intercept(&fetch_binding, r#"{"url":"not a url"}"#, &ctx)
             .await
@@ -1373,6 +1442,8 @@ mod tests {
             parent_request_id: Some(Uuid::new_v4()),
             tool_use_id: None,
             cancel_token: None,
+            client_domains: None,
+            client_max_content_chars: None,
         };
         let binding = InterceptBinding {
             original_name: "WebFetch".into(),
@@ -1385,6 +1456,7 @@ mod tests {
             original_server_type: None,
             declares: Default::default(),
             not_honoured: Vec::new(),
+            client_limits: Default::default(),
         };
 
         // Valid JSON, wrong shape — a known field with the wrong type, the shape
@@ -1452,6 +1524,8 @@ mod tests {
             parent_request_id: Some(Uuid::new_v4()),
             tool_use_id: None,
             cancel_token: Some(&token),
+            client_domains: None,
+            client_max_content_chars: None,
         };
         let req = SearchRequest {
             query: "x".into(),
@@ -1502,6 +1576,8 @@ mod tests {
             parent_request_id: Some(Uuid::new_v4()),
             tool_use_id: None,
             cancel_token: Some(&token),
+            client_domains: None,
+            client_max_content_chars: None,
         };
         let req = FetchRequest {
             url: "http://example.test/page".into(),
@@ -1547,6 +1623,8 @@ mod tests {
             parent_request_id: Some(Uuid::new_v4()),
             tool_use_id: None,
             cancel_token: None,
+            client_domains: None,
+            client_max_content_chars: None,
         };
         let ask = |max_length| FetchRequest { url: "not a url".into(), max_length, start_index: Some(3) };
         let err = fetch(&ctx, ask(Some(0)), super::super::types::Paging::Offered).await.unwrap_err();

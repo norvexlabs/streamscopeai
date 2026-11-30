@@ -108,6 +108,13 @@ pub struct WebSettings {
     #[serde(default = "default_fetch_max_bytes")]
     pub fetch_max_bytes: u64,
 
+    /// The most characters of a fetched page one call hands the caller: a
+    /// call asking for more (or naming no `max_length`) is cut there, with a
+    /// notice saying where the rest starts. A page past a model's context
+    /// window would otherwise fail the whole turn.
+    #[serde(default = "default_fetch_max_content_chars")]
+    pub fetch_max_content_chars: u64,
+
     /// Cap on `web_audit.provider_response` size (KB). Oversized
     /// payloads are stored as a `Stripped` placeholder per the
     /// "Nothing is silently discarded" invariant.
@@ -176,6 +183,10 @@ fn default_fetch_max_bytes() -> u64 {
     10 * 1024 * 1024 // 10 MB
 }
 
+fn default_fetch_max_content_chars() -> u64 {
+    100_000
+}
+
 fn default_provider_response_max_kb() -> u64 {
     1024
 }
@@ -206,6 +217,7 @@ impl Default for WebSettings {
             max_results: default_max_results(),
             destinations: WebDestinations::default(),
             fetch_max_bytes: default_fetch_max_bytes(),
+            fetch_max_content_chars: default_fetch_max_content_chars(),
             audit_provider_response_max_kb: default_provider_response_max_kb(),
             substitution_max_iterations: default_substitution_max_iterations(),
             substitution_max_parallel: default_substitution_max_parallel(),

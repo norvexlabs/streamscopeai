@@ -205,7 +205,7 @@ fn tool_schema_web_fetch(tool: &web::BuiltinTool) -> Value {
                 "max_length": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "The most characters of the page's text to return. Omit for the whole page."
+                    "description": "The most characters of the page's text to return. Omit for as much as one call returns; a page cut there says where the rest starts."
                 },
                 "start_index": {
                     "type": "integer",
@@ -343,6 +343,8 @@ fn build_ctx<'a>(
         // client disconnects, which already cancels in-flight HTTP via
         // reqwest's connection drop. No explicit token threaded today.
         cancel_token: None,
+        client_domains: None,
+        client_max_content_chars: None,
     }
 }
 

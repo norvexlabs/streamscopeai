@@ -155,7 +155,11 @@ a few seconds between steps), the gateway used about 300 MB and was still growin
 minutes at the end of a 15-minute hold. What 512 MB does
 not hold is a burst of large turns all in flight together — hundreds of agents each sending its
 next turn the instant the last one ends: for that load, raise the gateway's memory or run more
-gateway replicas.
+gateway replicas. Web fetches are held to their own share of the gateway's memory (96 MiB by default,
+`WEB_FETCH_MEMORY_MIB` in Settings → System, at least 16, a gateway picks a change up when it restarts): under a flood of large pages a fetch is answered
+"too many requests" rather than the gateway running out of memory. Measured with 64 callers fetching
+pages without pause through a 512 MB gateway, it peaked at about 220 MB with 8 MB pages and stayed
+inside its limit with 256 KB ones; 400 agents fetching on 40 % of their steps used about 310 MB.
 
 The VM's network is tuned at each boot for its size and for the gateway's many connections (the
 `network` profile).

@@ -68,6 +68,67 @@ pub struct ArgumentFingerprints {
     pub segments: Vec<i64>,
 }
 
+/// The blocks an answer may carry that a client leaves out when it sends
+/// the answer on: Claude Code asks its compaction for an `<analysis>` block
+/// before the `<summary>` and drops the analysis from the summary it continues
+/// with, and a model that writes its reasoning as text wraps it in a
+/// `<thinking>` or `<think>` block. Left in, they fill the answer's
+/// [`ANSWER_MAX`] segments before the text a quote can carry.
+const UNQUOTED_BLOCKS: [(&str, &str); 3] =
+    [("<analysis>", "</analysis>"), ("<thinking>", "</thinking>"), ("<think>", "</think>")];
+
+/// The segments of an answer's text: [`segments`] of `text` with each closed
+/// [`UNQUOTED_BLOCKS`] block cut out as the client cuts it — to nothing, so
+/// the text on either side stands as it does in what the client sends on — at
+/// most [`ANSWER_MAX`]. A block never closed is kept, as the client keeps it.
+/// Not claimed: that text a block encloses is never prose of the answer — an
+/// answer about these tags loses what stands between them, a link missed.
+pub fn answer_segments(text: &str) -> Vec<i64> {
+    segments(&without_unquoted_blocks(text), ANSWER_MAX)
+}
+
+/// Where `needle` first stands in `hay` — `str::find`, the bytes it read
+/// counted under test (up to the match's end, or all of `hay`).
+fn find(hay: &str, needle: &str) -> Option<usize> {
+    let at = hay.find(needle);
+    #[cfg(test)]
+    tests::SCANNED.with(|n| n.set(n.get() + at.map_or(hay.len(), |i| i + needle.len())));
+    at
+}
+
+/// `text` without its closed [`UNQUOTED_BLOCKS`], in one pass: each `<` is
+/// looked at once, and a close tag found missing once is missing past any
+/// later open tag too, so it is never searched for again.
+fn without_unquoted_blocks(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut at = 0;
+    let mut closeless = [false; UNQUOTED_BLOCKS.len()];
+    while let Some(lt) = find(&text[at..], "<").map(|i| at + i) {
+        let rest = &text[lt..];
+        let Some(k) = UNQUOTED_BLOCKS.iter().position(|(open, _)| rest.starts_with(open)) else {
+            at = lt + 1;
+            continue;
+        };
+        let (open, close) = UNQUOTED_BLOCKS[k];
+        let body = lt + open.len();
+        let found = if closeless[k] { None } else { find(&text[body..], close) };
+        let Some(e) = found else {
+            closeless[k] = true;
+            at = body;
+            continue;
+        };
+        out.push_str(&text[copied..lt]);
+        at = body + e + close.len();
+        copied = at;
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// The segments of `text`, in order, each once, at most `max`.
 pub fn segments(text: &str, max: usize) -> Vec<i64> {
     let mut out = Vec::new();
@@ -328,6 +389,78 @@ mod tests {
         assert_eq!(opening_of(&late, 0..late.len()), Some(0));
         // Nothing to open with.
         assert_eq!(opening_of(&messages, [7]), None);
+    }
+
+    #[test]
+    fn an_answer_leaves_out_its_closed_analysis_and_thinking_blocks() {
+        let kept = "The summary line a continued conversation carries along.";
+        let dropped = "An analysis line the client drops before it continues.";
+        let fp = |line: &str| segments(line, ANSWER_MAX)[0];
+        for (open, close) in UNQUOTED_BLOCKS {
+            let answer = answer_segments(&format!("{open}\n{dropped}\n{close}\n\n<summary>\n{kept}\n</summary>"));
+            assert_eq!(answer, vec![fp(kept)], "{open}");
+            // On one line with the text around it, the text stands as the
+            // client leaves it: joined, never split into new lines.
+            let inline = answer_segments(&format!("{open}{dropped}{close}{kept}"));
+            assert_eq!(inline, vec![fp(kept)], "{open}");
+            let joined = answer_segments(&format!("{kept}{open}{dropped}{close}{kept}"));
+            assert_eq!(joined, segments(&format!("{kept}{kept}"), ANSWER_MAX), "{open}");
+            // Never closed: kept, as the client keeps it.
+            let open_only = answer_segments(&format!("{open}\n{dropped}\n{kept}"));
+            assert_eq!(open_only, vec![fp(dropped), fp(kept)], "{open}");
+        }
+        // The prod shape: leaked thinking, then the analysis, then the summary.
+        let both = format!("<thinking>\n{dropped} 1\n</thinking>\n\n<analysis>\n{dropped} 2\n</analysis>\n\n{kept}");
+        assert_eq!(answer_segments(&both), vec![fp(kept)]);
+        // An unclosed tag ahead of a closed block leaves the block out all the same.
+        let unclosed_first = format!("<think> is a tag\n<analysis>\n{dropped}\n</analysis>\n{kept}");
+        assert_eq!(answer_segments(&unclosed_first), vec![fp(kept)]);
+        // A close tag with no open one cuts nothing.
+        assert_eq!(answer_segments(&format!("{kept}\n</think>\n{dropped}")), vec![fp(kept), fp(dropped)]);
+        // An answer with no block is read as it is.
+        assert_eq!(answer_segments(kept), segments(kept, ANSWER_MAX));
+    }
+
+    thread_local! {
+        /// The bytes this thread's block cuts searched.
+        pub(super) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Many blocks, closed or not, cost one pass over the answer: the bytes
+    /// searched stay within a small multiple of its length — counted, not
+    /// timed. A search repeated from each block would read the answer once per
+    /// block.
+    #[test]
+    fn many_blocks_are_left_out_in_one_pass() {
+        let line = "The summary line a continued conversation carries along.";
+        for text in [
+            format!("{}\n{line}", "<think></think>".repeat(20_000)),
+            format!("{}\n{line}", "<thinking>x<analysis>".repeat(20_000)),
+            format!("{}\n{line}", "<think>a</think>b<analysis>".repeat(20_000)),
+        ] {
+            SCANNED.with(|n| n.set(0));
+            assert_eq!(answer_segments(&text), segments(line, ANSWER_MAX));
+            let read = SCANNED.with(std::cell::Cell::get);
+            assert!(read <= 4 * text.len(), "{read} bytes searched for a {}-byte answer", text.len());
+        }
+    }
+
+    proptest! {
+        /// A line after a closed analysis block is a segment of the answer
+        /// however long the analysis. Not claimed: that a line inside the
+        /// block is never a segment, since the same line may stand outside it
+        /// too.
+        #[test]
+        fn a_summary_after_any_analysis_is_in_the_answer(
+            analysis in proptest::collection::vec("[a-z]{2,8}( [a-z]{2,8}){3,9}", 0..80),
+            words in proptest::collection::vec("[A-Z][a-z]{2,10}", 3..12),
+        ) {
+            let line = words.join(" ");
+            let quoted = segments(&line, ANSWER_MAX);
+            prop_assume!(!quoted.is_empty());
+            let answer = answer_segments(&format!("<analysis>\n{}\n</analysis>\n\n<summary>\n{line}\n</summary>", analysis.join("\n")));
+            prop_assert_eq!(answer, quoted);
+        }
     }
 
     proptest! {

@@ -1749,7 +1749,7 @@ struct SlotMoved {
 /// the one replaced and two writers never lock slot rows in opposite orders.
 /// Which kind of model the route serves is not checked here: a model's type
 /// can change later, so the render skips a slot whose alias is not a chat
-/// model (`slot_alias`).
+/// model (`slot_route`).
 async fn set_client_slots(
     conn: &mut Scoped,
     tenant_id: Uuid,

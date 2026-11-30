@@ -2151,17 +2151,63 @@ fn select_default_route<'a>(
 }
 
 
-/// The alias filling client model `slot` among `routes` (the template's
-/// tag-filtered set), else the default route's. A holder whose targets are not
+/// The route filling client model `slot` among `routes` (the template's
+/// tag-filtered set), else the default route. A holder whose targets are not
 /// all chat models is skipped: the client would send it chat requests it
 /// cannot answer, and a model's type can change after the slot was set.
-fn slot_alias(routes: &[ResolvedRoute], default_route: &ResolvedRoute, slot: ClientSlot) -> String {
+fn slot_route<'a>(routes: &'a [ResolvedRoute], default_route: &'a ResolvedRoute, slot: ClientSlot) -> &'a ResolvedRoute {
     routes
         .iter()
         .find(|r| r.chat && r.client_slots.contains(&slot))
         .unwrap_or(default_route)
-        .alias
-        .clone()
+}
+
+/// One slot's input to [`slots_limits`]: its scope, its route's real window
+/// and its route's known output cap.
+struct SlotLimits<'a> {
+    scope: &'a BTreeMap<String, Value>,
+    real_window: Option<i32>,
+    known_cap: Option<i32>,
+}
+
+/// The window and output cap ONE client setting must hold for the models a
+/// client's main conversation runs on — the default and plan slots. The fast
+/// slot is left out: the setting is one value per process, and a smaller fast
+/// model's window would cut the main conversation short, so a fast model (or a
+/// sub-agent run on it) keeps the client's own default — from each slot's scope, its route's real
+/// `context_window` and its route's KNOWN output cap ([`route_max_output`]):
+/// the smallest window any scope states (`None` when none does), in the units
+/// its usage is sent in as `context_window` is, and the output cap: the
+/// smallest known cap, bounded by a quarter of the smallest REAL window — an
+/// output cap is sent as `max_tokens` unscaled, so it must leave the prompt room
+/// under the window the upstream enforces — `None` when neither is known. The
+/// scope's `max_output_tokens` is not read: its fallback is a guess, not a cap.
+/// A slot whose scope states a SCALED window (a translated leg's
+/// `client_context_window`) states neither: the client would reserve the cap
+/// in scaled units and send it unscaled, so no fixed cap leaves the prompt room.
+fn slots_limits(slots: &[SlotLimits<'_>]) -> (Option<i64>, Option<i64>) {
+    let scaled = slots.iter().any(|s| match s.scope.get("context_window") {
+        Some(Value::Int(n)) => s.real_window.map(i64::from) != Some(*n),
+        _ => false,
+    });
+    if scaled {
+        return (None, None);
+    }
+    let window = slots
+        .iter()
+        .filter_map(|s| match s.scope.get("context_window") {
+            Some(Value::Int(n)) => Some(*n),
+            _ => None,
+        })
+        .filter(|&w| w > 0)
+        .min();
+    let real = slots.iter().filter_map(|s| s.real_window).filter(|&w| w > 0).map(|w| i64::from(w) / 4).min();
+    let known = slots.iter().filter_map(|s| s.known_cap).filter(|&c| c > 0).map(i64::from).min();
+    let out = match (known, real) {
+        (Some(c), Some(q)) => Some(c.min(q)),
+        (c, q) => c.or(q),
+    };
+    (window, out.map(|o| o.max(1)))
 }
 
 /// Build the `base_url` placeholder for a given protocol.
@@ -2420,11 +2466,23 @@ fn populate_provider_placeholders(
     // `plan` are the route of the template's tag-filtered set holding that
     // slot, else the default route — so a client with several model settings
     // names one model everywhere until an admin fills a slot.
-    for (placeholder, slot) in [("model_slot_fast", ClientSlot::Fast), ("model_slot_plan", ClientSlot::Plan)] {
-        placeholders.insert(placeholder.into(), Value::String(slot_alias(routes, default_route, slot)));
-    }
+    let fast = slot_route(routes, default_route, ClientSlot::Fast);
+    let plan = slot_route(routes, default_route, ClientSlot::Plan);
+    placeholders.insert("model_slot_fast".into(), Value::String(fast.alias.clone()));
+    placeholders.insert("model_slot_plan".into(), Value::String(plan.alias.clone()));
     placeholders.insert("model_slot_default".into(), Value::String(default_route.alias.clone()));
     let first_scope = build_route_scope(default_route, public_origin, client_protocol, forward_auth);
+    let plan_scope = build_route_scope(plan, public_origin, client_protocol, forward_auth);
+    let (window, out) = slots_limits(&[
+        SlotLimits { scope: &first_scope, real_window: default_route.context_window, known_cap: route_max_output(default_route) },
+        SlotLimits { scope: &plan_scope, real_window: plan.context_window, known_cap: route_max_output(plan) },
+    ]);
+    if let Some(window) = window {
+        placeholders.insert("slots_context_window".into(), Value::Int(window));
+    }
+    if let Some(out) = out {
+        placeholders.insert("slots_max_output_tokens".into(), Value::Int(out));
+    }
     placeholders.extend(first_scope);
     let items: Vec<BTreeMap<String, Value>> = routes
         .iter()
@@ -2544,6 +2602,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_slots_hold_the_smallest_window_and_an_output_cap_that_leaves_the_prompt_room() {
+        let scope = |cw, out| build_route_scope(&route(cw, out), "https://gw.example.com", None, false);
+        let limits = |slots: &[(Option<i32>, Option<i32>)]| {
+            let scopes: Vec<_> = slots.iter().map(|&(cw, out)| (scope(cw, out), cw, out)).collect();
+            let refs: Vec<_> = scopes
+                .iter()
+                .map(|(scope, cw, out)| SlotLimits { scope, real_window: *cw, known_cap: *out })
+                .collect();
+            slots_limits(&refs)
+        };
+        // The smallest stated window wins; an unstated one is unknown, not zero.
+        assert_eq!(limits(&[(Some(200_000), Some(64_000)), (Some(65_536), Some(32_768)), (None, Some(32_768))]), (Some(65_536), Some(16_384)));
+        // A known cap under a quarter of the window is kept as it is.
+        assert_eq!(limits(&[(Some(200_000), Some(64_000)), (Some(65_536), Some(4_096))]), (Some(65_536), Some(4_096)));
+        // At exactly a quarter, and one token over it.
+        assert_eq!(limits(&[(Some(40_000), Some(10_000))]), (Some(40_000), Some(10_000)));
+        assert_eq!(limits(&[(Some(40_000), Some(10_001))]), (Some(40_000), Some(10_000)));
+        // No window stated anywhere: no window, the smallest known cap.
+        assert_eq!(limits(&[(None, Some(32_768)), (None, Some(8_000))]), (None, Some(8_000)));
+        // No cap known: a quarter of the window, never the scope's guessed fallback.
+        assert_eq!(limits(&[(Some(262_144), None)]), (Some(262_144), Some(65_536)));
+        // Neither known: nothing to state.
+        assert_eq!(limits(&[(None, None)]), (None, None));
+        // A window too small for a quarter still leaves a positive cap.
+        assert_eq!(limits(&[(Some(3), Some(100))]), (Some(3), Some(1)));
+        // A translated leg advertising a scaled window states neither, beside
+        // an unscaled slot too; the same route untranslated states both (the
+        // positive control).
+        let scaled = ResolvedRoute { client_context_window: Some(200_000), ..route(Some(65_536), Some(65_536)) };
+        let advertised = build_route_scope(&scaled, "https://gw.example.com", Some(ANTHROPIC_MESSAGES_FORMAT), false);
+        let plain = scope(Some(65_536), Some(65_536));
+        let slot = |scope| SlotLimits { scope, real_window: Some(65_536), known_cap: Some(65_536) };
+        assert_eq!(slots_limits(&[slot(&advertised), slot(&plain)]), (None, None));
+        assert_eq!(slots_limits(&[slot(&plain)]), (Some(65_536), Some(16_384)));
+    }
+
+    /// The fast slot names no window or cap for the main conversation: a small
+    /// fast model leaves the default model's window whole (the positive
+    /// control: a small plan model, which runs the main conversation, wins).
+    #[test]
+    fn the_fast_slot_does_not_narrow_the_main_conversations_window() {
+        let slotted = |alias: &str, cw: i32, slots: &[ClientSlot]| ResolvedRoute {
+            client_slots: slots.to_vec(),
+            ..ResolvedRoute { alias: alias.into(), ..route(Some(cw), None) }
+        };
+        let window = |routes: &[ResolvedRoute]| {
+            let mut placeholders = BTreeMap::new();
+            populate_provider_placeholders(&mut placeholders, routes, "https://gw.example.com", "k", None, None, false);
+            placeholders.get("slots_context_window").cloned()
+        };
+        let fast = [slotted("main", 200_000, &[]), slotted("small", 32_768, &[ClientSlot::Fast])];
+        assert_matches!(window(&fast), Some(Value::Int(200_000)));
+        let plan = [slotted("main", 200_000, &[]), slotted("small", 32_768, &[ClientSlot::Plan])];
+        assert_matches!(window(&plan), Some(Value::Int(32_768)));
+    }
+
     /// A slot names the chat alias holding it within the set the template
     /// sees; an empty slot, or one held by a non-chat alias, names the default.
     #[test]
@@ -2554,18 +2669,18 @@ mod tests {
         };
         let routes = [slotted("main", &[]), slotted("small", &[ClientSlot::Fast])];
         let default = &routes[0];
-        assert_eq!(slot_alias(&routes, default, ClientSlot::Fast), "small");
-        assert_eq!(slot_alias(&routes, default, ClientSlot::Plan), "main");
+        assert_eq!(slot_route(&routes, default, ClientSlot::Fast).alias, "small");
+        assert_eq!(slot_route(&routes, default, ClientSlot::Plan).alias, "main");
         // An alias whose targets hold both slots fills both.
         let both = [slotted("main", &[]), slotted("duo", &[ClientSlot::Plan, ClientSlot::Fast])];
-        assert_eq!(slot_alias(&both, &both[0], ClientSlot::Fast), "duo");
-        assert_eq!(slot_alias(&both, &both[0], ClientSlot::Plan), "duo");
+        assert_eq!(slot_route(&both, &both[0], ClientSlot::Fast).alias, "duo");
+        assert_eq!(slot_route(&both, &both[0], ClientSlot::Plan).alias, "duo");
         let without = [slotted("main", &[])];
-        assert_eq!(slot_alias(&without, &without[0], ClientSlot::Fast), "main");
+        assert_eq!(slot_route(&without, &without[0], ClientSlot::Fast).alias, "main");
         // A holder that is not a chat model — on any of its targets — is skipped.
         let embed = ResolvedRoute { chat: false, ..slotted("vectors", &[ClientSlot::Fast]) };
         let skipped = [slotted("main", &[]), embed.clone()];
-        assert_eq!(slot_alias(&skipped, &skipped[0], ClientSlot::Fast), "main");
+        assert_eq!(slot_route(&skipped, &skipped[0], ClientSlot::Fast).alias, "main");
         let mixed = fold_failover_targets(vec![
             slotted("small", &[ClientSlot::Fast]),
             ResolvedRoute { chat: false, ..slotted("small", &[ClientSlot::Fast]) },

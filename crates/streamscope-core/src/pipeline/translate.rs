@@ -2152,7 +2152,7 @@ impl ResponsesResponseBuilder {
     ) {
         self.close_open(None, out);
         let oi = self.open_item(ResponsesItemKind::WebSearchCall, true, out);
-        let item_id = format!("ws_{tool_use_id}");
+        let item_id = crate::pipeline::web_replay::responses_search_item_id(tool_use_id);
         self.items[oi].id.clone_from(&item_id);
         let action = responses_web_search_action(input_delta);
         out.push(self.responses_sse(
@@ -2315,6 +2315,7 @@ pub(crate) fn anthropic_web_search_error_code(code: crate::web::ModelErrorCode) 
     use crate::web::ModelErrorCode::*;
     match code {
         TooManyRequests => "too_many_requests",
+        MaxUsesExceeded => "max_uses_exceeded",
         InvalidToolInput | UrlNotAllowed => "invalid_tool_input",
         UrlNotAccessible | ContentTooLarge | UnsupportedContentType | Unavailable => "unavailable",
     }
@@ -5104,13 +5105,15 @@ mod tests {
         for code in [
             ModelErrorCode::InvalidToolInput, ModelErrorCode::UrlNotAllowed, ModelErrorCode::UrlNotAccessible,
             ModelErrorCode::ContentTooLarge, ModelErrorCode::TooManyRequests, ModelErrorCode::Unavailable,
-            ModelErrorCode::UnsupportedContentType,
+            ModelErrorCode::UnsupportedContentType, ModelErrorCode::MaxUsesExceeded,
         ] {
             let f = anthropic_server_tool_error_block("t", "web_fetch", code);
             assert_eq!(f["type"], "web_fetch_tool_result");
             assert_eq!(f["content"]["type"], "web_fetch_tool_result_error");
             assert_eq!(f["content"]["error_code"], code.as_str());
         }
+        let past = anthropic_server_tool_error_block("t", "web_search", ModelErrorCode::MaxUsesExceeded);
+        assert_eq!(past["content"]["error_code"], "max_uses_exceeded");
     }
 
     #[test]
@@ -6459,7 +6462,7 @@ mod tests {
             "web_search_call should land at output_index 0: {joined}"
         );
         assert!(
-            joined.contains(&format!("\"id\":\"ws_{call_id}\"")),
+            joined.contains(&format!("\"id\":\"ws_gw_{call_id}\"")),
             "web_search_call.id derived from tool_use_id: {joined}"
         );
         assert!(

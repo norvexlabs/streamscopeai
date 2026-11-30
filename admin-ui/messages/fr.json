@@ -1154,7 +1154,7 @@
   "badge_help_tool_loop": "L'agent a répété les mêmes appels d'outil plusieurs fois de suite. La ligne indique si la passerelle l'a seulement noté, a relancé l'agent ou l'a arrêté.",
   "badge_help_upstream_adapted": "La requête a été adaptée au dialecte de l'API du fournisseur ; ce qui a été réécrit, et ce qui n'a pas pu être porté, est indiqué sur la ligne.",
   "badge_help_web_blocked": "Une recherche ou une lecture web a été bloquée par la politique d'outils.",
-  "badge_help_web_url_filtered": "Des résultats web ou des URL lues ont été écartés par le filtre d'URL (liste de refus, schéma, hôte).",
+  "badge_help_web_url_filtered": "Des résultats web ou des URL lues ont été écartés par un filtre d'URL : les listes de destinations de l'outil Web, ou la liste de domaines que le client a fixée sur son propre outil. La ligne d'audit web indique lequel.",
   "badge_help_web_all_results_filtered": "Tous les résultats de la recherche web ont été écartés par le filtre d'URL : le modèle n'en a reçu aucun.",
   "badge_help_web_rate_limited": "L'appel web a été refusé par la limite de débit.",
   "badge_help_web_content_stripped": "Une partie d'une page lue a été retirée avant d'atteindre le modèle ; la ligne indique pourquoi.",

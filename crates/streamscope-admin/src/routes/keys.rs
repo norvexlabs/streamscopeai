@@ -38,7 +38,7 @@ pub(crate) const KEY_LIVE: &str = "(revoked_at IS NULL AND (expires_at IS NULL O
 /// per-run keys — expiring is their design). The expiry notifications, the
 /// portal Home and the portal's "expiring soon" count all read it; each adds
 /// its own lower bound on `expires_at`. Spliced unqualified into a query on
-/// `api_keys`.
+/// `api_keys` or `automation_keys` (the same column names).
 pub(crate) const KEY_EXPIRY_NOTICE: &str = "(revoked_at IS NULL AND expires_at IS NOT NULL \
       AND expires_at < NOW() + INTERVAL '7 days' \
       AND created_at < expires_at - INTERVAL '7 days')";

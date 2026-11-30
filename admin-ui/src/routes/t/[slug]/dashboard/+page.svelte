@@ -20,6 +20,7 @@
 	import Sparkline from '#lib/components/Sparkline.svelte';
 	import { bucketState, bucketStateLabel, niceMaxWithMidpoint, trailingIncomplete } from '#lib/chartHelpers.js';
 	import { upstreamAttention } from '#lib/endpoints.js';
+	import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
 
 	// Deep-links carry the dashboard's live scope (header workspace pin + period)
 	// so the audit/sessions list opens on exactly what this dashboard shows.
@@ -88,7 +89,9 @@
 		// no longer inflates the attention counts.
 		const params = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
 		const [att, ts, er, llm, mcp, mcpServers, a2a, llmSpark, mcpSpark, a2aSpark, cacheRes] = await Promise.all([
-			adminApi.GET('/api/v1/admin/analytics/cross/attention', { params: { query: params } }),
+			adminApi.GET('/api/v1/admin/analytics/cross/attention', {
+				params: { query: { ...params, expiry_window_days: KEY_EXPIRY_WINDOW_DAYS } },
+			}),
 			adminApi.GET('/api/v1/admin/analytics/cross/timeseries', { params: { query: params } }),
 			adminApi.GET('/api/v1/admin/notifications', {
 				params: { query: { ...currentWorkspaceQuery(), limit: 8 } },
@@ -204,6 +207,10 @@
 				? 'critical'
 				: 'warning',
 	);
+	// The Keys page's "Expired or expiring keys" status lists what the tile counts: every
+	// unrevoked key of the organisation past or within KEY_EXPIRY_WINDOW_DAYS
+	// of its expiry, whatever the workspace selector says.
+	const expiringHref = $derived(thref(slug, '/users?status=expiring'));
 	const expiringSubtitle = $derived.by(() => {
 		if (!attention || attention.expiring.total === 0) return undefined;
 		const parts: string[] = [];
@@ -330,8 +337,11 @@
 			case 'session':
 				return n.target_id ? thref(slug, `/sessions/${n.target_id}`) : thref(slug, '/sessions');
 			// Keys and users are both managed on the /users inventory page (no
-			// per-user / per-key detail route); workspaces have a detail page.
+			// per-user / per-key detail route); workspaces have a detail page. A
+			// key coming due opens the list the "Expiring keys" tile opens.
 			case 'api_key':
+			case 'automation_key':
+				return n.kind === 'credential_expiring' ? expiringHref : thref(slug, '/users');
 			case 'user':
 				return thref(slug, '/users');
 			case 'workspace':
@@ -374,7 +384,7 @@
 	<!-- Attention queue: 7 tiles linking the operator to where they can act.
 	     Counts come from /analytics/cross/attention over the header period, like
 	     every other panel of the page; the tiles that are not about the period
-	     say what they cover instead (credentials expiring ahead, the current
+	     say what they cover instead (keys expiring ahead, the current
 	     budget day/month, upstream health now). Each tile shows a ↑/↓ chip
 	     inline with the number when the count moved in the latest refresh. -->
 	<MetricGrid class="mb-8">
@@ -420,14 +430,14 @@
 		/>
 		<AttentionCard
 			{loading}
-			label="Expiring creds"
+			label="Expiring keys"
 			period={attention ? `<${attention.expiry_window_days}d` : ''}
 			count={attention?.expiring.total}
 			severity={expiringSeverity}
 			subtitle={expiringSubtitle}
 			icon="clock"
 			iconTone="warning"
-			href={thref(slug, '/keys')}
+			href={expiringHref}
 		/>
 		<AttentionCard
 			{loading}

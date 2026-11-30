@@ -536,6 +536,19 @@ pub enum WebError {
     /// challenges with a 202). The page is not delivered.
     #[error("bot protection ({}) answered in place of the page (HTTP {status})", .by.name())]
     BotChallenge { status: u16, by: BotWall },
+    /// The client's own definition of the tool limits its calls in a turn
+    /// (`max_uses`), and this call is past it: never run.
+    #[error("the tool's max_uses for this turn is reached")]
+    MaxUsesExceeded,
+    /// The web fetches in flight on this process hold all the memory they may
+    /// together (`WEB_FETCH_MEMORY_MIB`), so this page's body could not grow:
+    /// the gateway's own load, not the site's.
+    #[error("the web fetches in flight hold all the memory they may on this process")]
+    FetchMemoryBusy,
+    /// The page's body needs more than the whole of the process's fetch memory
+    /// admits for one page, whatever else is in flight.
+    #[error("the page exceeds the {limit_bytes} bytes this process's fetch memory admits for one page")]
+    FetchMemoryExceeded { limit_bytes: u64 },
 }
 
 /// A bot-protection service, named by the header it marks its own answers
@@ -597,6 +610,9 @@ impl WebError {
             Self::PolicyBlocked(_) => "policy_blocked",
             Self::UnsupportedContentType { .. } => "unsupported_content_type",
             Self::BotChallenge { .. } => "bot_challenge",
+            Self::MaxUsesExceeded => "max_uses_exceeded",
+            Self::FetchMemoryBusy => "fetch_memory_busy",
+            Self::FetchMemoryExceeded { .. } => "fetch_memory_exceeded",
         }
     }
 
@@ -616,7 +632,9 @@ impl WebError {
                 ModelErrorCode::UrlNotAccessible
             }
             (Self::Oversized { .. }, Fetch) => ModelErrorCode::ContentTooLarge,
-            (Self::RateLimited { .. }, _) => ModelErrorCode::TooManyRequests,
+            (Self::RateLimited { .. } | Self::FetchMemoryBusy, _) => ModelErrorCode::TooManyRequests,
+            (Self::FetchMemoryExceeded { .. }, Fetch) => ModelErrorCode::ContentTooLarge,
+            (Self::MaxUsesExceeded, _) => ModelErrorCode::MaxUsesExceeded,
             (Self::PolicyBlocked(_), Fetch) => ModelErrorCode::UrlNotAllowed,
             (Self::PolicyBlocked(_), Search) => ModelErrorCode::InvalidToolInput,
             (Self::UnsupportedContentType { .. }, Fetch) => ModelErrorCode::UnsupportedContentType,
@@ -629,6 +647,7 @@ impl WebError {
                 | Self::BotChallenge { .. }
                 | Self::Transport(_)
                 | Self::Oversized { .. }
+                | Self::FetchMemoryExceeded { .. }
                 | Self::UnsupportedContentType { .. },
                 Search,
             )
@@ -682,6 +701,9 @@ impl WebError {
                 optional(Search)
             ),
             (Self::PolicyBlocked(_), _) => self.to_string(),
+            (Self::UrlFilterDenied { filter_id, .. }, Fetch) if filter_id == crate::web::filters::ClientDomains::ID => {
+                "this address is outside the domains the tool may fetch from; fetch a page from an allowed domain instead.".to_string()
+            }
             (Self::UpstreamError { status: Some(status), .. }, Fetch) => format!(
                 "the site answered HTTP {status}, so there is no page to read at this address; try another source."
             ),
@@ -711,6 +733,9 @@ impl WebError {
                 ModelErrorCode::TooManyRequests => {
                     "too many web requests right now; wait a moment before trying again.".to_string()
                 }
+                ModelErrorCode::MaxUsesExceeded => {
+                    "the tool's limit of calls for this turn is reached; answer with what you have.".to_string()
+                }
                 ModelErrorCode::Unavailable => match op {
                     Search => "web search is not available right now; answer without it, or try again later.".to_string(),
                     Fetch => "fetching pages is not available right now; answer without it, or try again later.".to_string(),
@@ -739,6 +764,7 @@ pub enum ModelErrorCode {
     TooManyRequests,
     Unavailable,
     UnsupportedContentType,
+    MaxUsesExceeded,
 }
 
 impl ModelErrorCode {
@@ -751,6 +777,7 @@ impl ModelErrorCode {
             Self::TooManyRequests => "too_many_requests",
             Self::Unavailable => "unavailable",
             Self::UnsupportedContentType => "unsupported_content_type",
+            Self::MaxUsesExceeded => "max_uses_exceeded",
         }
     }
 }
@@ -827,6 +854,10 @@ mod tests {
             WebError::UnsupportedContentType { class: "pdf", content_type: "application/pdf; secret upstream body".into() },
             WebError::UpstreamError { status: None, detail: "redirect limit (5) exceeded".into() },
             WebError::BotChallenge { status: 202, by: BotWall::AwsWaf },
+            WebError::MaxUsesExceeded,
+            WebError::UrlFilterDenied { filter_id: crate::web::filters::ClientDomains::ID.into(), reason: "r".into(), url: "u".into() },
+            WebError::FetchMemoryBusy,
+            WebError::FetchMemoryExceeded { limit_bytes: 12 },
         ];
         for e in &all {
             for op in [Search, Fetch] {
@@ -852,6 +883,17 @@ mod tests {
             all[9].model_text(Fetch, DeclaredArgs::ALL),
             "content_too_large: the page is larger than the most that may be fetched from here, whatever the arguments; use another source."
         );
+        // The process's own fetch memory: busy is a retry, too large for it is
+        // a page to fetch elsewhere — each under its own audit category.
+        assert_eq!((code(&all[20], Fetch), code(&all[20], Search)), (TooManyRequests, TooManyRequests));
+        assert_eq!((code(&all[21], Fetch), code(&all[21], Search)), (ContentTooLarge, Unavailable));
+        assert_eq!((all[20].category(), all[21].category()), ("fetch_memory_busy", "fetch_memory_exceeded"));
+        assert_eq!(code(&all[18], Search), MaxUsesExceeded);
+        assert_eq!(code(&all[18], Fetch), MaxUsesExceeded);
+        // A client's own domain list is named as the tool's, an operator's
+        // filter as an administrator's (positive control beside it).
+        assert!(all[19].model_text(Fetch, DeclaredArgs::ALL).contains("domains the tool may fetch from"));
+        assert!(all[6].model_text(Fetch, DeclaredArgs::ALL).contains("an administrator does not allow"));
         assert_eq!(code(&all[14], Search), InvalidToolInput);
         assert_eq!(code(&all[13], Fetch), UrlNotAllowed);
         assert!(all[13].model_text(Fetch, DeclaredArgs::ALL).contains("no fetches of example.org"), "a block names its rule");

@@ -83,6 +83,11 @@ export const EXPERT_COLORS = [
 // render over a constant recent window with no interactive control.
 export const CONFIG_USAGE_WINDOW_DAYS = 30;
 
+/** How far ahead a key counts as expiring: the Dashboard's "Expiring keys"
+ *  tile counts over it, and the Keys page's "Expiring" status lists over it —
+ *  keep the two on this one value, or the tile opens on a different list. */
+export const KEY_EXPIRY_WINDOW_DAYS = 7;
+
 /** Where this build's source is offered (AGPL-3.0 §13: every user of the console
  *  is offered the source of the version it runs — `SourceLink` links the
  *  release's tag, `v<version>`). A modified build points this at its own

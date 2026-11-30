@@ -1446,7 +1446,7 @@ impl ApiRequest {
                             });
                             tool.r#type = "function".to_string();
                             tool.extra.clear();
-                            out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured });
+                            out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured, limits: Ok(Default::default()) });
                         }
                     }
                 }
@@ -1481,7 +1481,7 @@ impl ApiRequest {
                                 tool.extra.insert("description".into(), Value::from(d.clone()));
                             }
                             tool.extra.insert("parameters".into(), replacement.parameters.clone());
-                            out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured });
+                            out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured, limits: Ok(Default::default()) });
                         }
                     }
                 }
@@ -1491,12 +1491,16 @@ impl ApiRequest {
                     for tool in tools.iter_mut() {
                         let original = tool.name.clone();
                         if let Some(replacement) = lookup(&original) {
-                            let not_honoured = substitution_not_honoured(tool.server_type(), &tool.extra);
+                            let mut not_honoured = substitution_not_honoured(tool.server_type(), &tool.extra);
+                            let limits = honoured_limits(tool.server_type(), &tool.extra);
+                            if let Some(server_type) = tool.server_type().filter(|t| is_anthropic_web_tool(t)) {
+                                not_honoured.retain(|k| !honours(server_type, k));
+                            }
                             tool.name = replacement.name.clone();
                             tool.description = replacement.description.clone();
                             tool.input_schema = Some(replacement.parameters.clone());
                             tool.extra.clear();
-                            out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured });
+                            out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured, limits });
                         }
                     }
                 }
@@ -1516,7 +1520,7 @@ impl ApiRequest {
                                 decl.name = replacement.name.clone();
                                 decl.description = replacement.description.clone();
                                 decl.parameters = Some(replacement.parameters.clone());
-                                out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured });
+                                out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured, limits: Ok(Default::default()) });
                             }
                         }
                     }
@@ -2212,8 +2216,36 @@ pub struct ToolSubstitution {
     /// The name of the definition that replaced it.
     pub replaced: String,
     /// The members of the client's definition the substitute does not honour,
-    /// as keys only, sorted — see [`SUBSTITUTION_MEMBERS`].
+    /// as keys only, sorted — see [`SUBSTITUTION_MEMBERS`]. The members the
+    /// gateway honours ([`Self::limits`]) are not among them.
     pub not_honoured: Vec<String>,
+    /// The limits of the client's definition the gateway honours: an
+    /// Anthropic web tool's `max_uses` and domain lists. `Err` names a value
+    /// Anthropic refuses with a 400 (both domain lists, a malformed entry, a
+    /// `max_uses` that is not a positive integer), which the gateway refuses
+    /// the same way.
+    pub limits: Result<crate::proxy::content::ClientToolLimits, LimitsError>,
+}
+
+/// A limit of a client's web tool definition Anthropic refuses with a 400.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitsError {
+    /// `max_uses` is not a positive integer.
+    MaxUsesNotPositive,
+    /// A web fetch's `max_content_tokens` is not a positive integer.
+    MaxContentTokensNotPositive,
+    /// The domain lists are refused.
+    Domains(crate::web::filters::client_domains::DomainListError),
+}
+
+impl std::fmt::Display for LimitsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MaxUsesNotPositive => f.write_str("max_uses must be a positive integer"),
+            Self::MaxContentTokensNotPositive => f.write_str("max_content_tokens must be a positive integer"),
+            Self::Domains(e) => e.fmt(f),
+        }
+    }
 }
 
 /// The members of a provider's own tool definition a substitution can drop
@@ -2278,7 +2310,67 @@ fn substitution_not_honoured(server_type: Option<&str>, members: &std::collectio
     if !members.contains_key("allowed_callers") && server_type.is_some_and(defaults_to_a_code_execution_caller) {
         out.insert("allowed_callers");
     }
+    // Unset, a web fetch's `url_sources` still means a check the gateway's
+    // fetch does not make: Anthropic fetches only a URL that appeared
+    // earlier in the conversation (each source defaults to `all`).
+    if !members.contains_key("url_sources") && server_type.is_some_and(|t| t.starts_with("web_fetch_")) {
+        out.insert("url_sources");
+    }
     out.into_iter().map(str::to_string).collect()
+}
+
+/// Whether a substitution honours `member` of an Anthropic web tool's
+/// definition ([`honoured_limits`]): `max_uses` and the domain lists on both
+/// tools, `max_content_tokens` on a web fetch.
+fn honours(server_type: &str, member: &str) -> bool {
+    matches!(member, "allowed_domains" | "blocked_domains" | "max_uses")
+        || (member == "max_content_tokens" && server_type.starts_with("web_fetch_"))
+}
+
+/// The characters a fetch hands the model per token of a web fetch's
+/// `max_content_tokens`: the limit is approximate on Anthropic's side too
+/// ("the actual number of input tokens used can vary by a small amount").
+pub const CHARS_PER_CONTENT_TOKEN: u64 = 4;
+
+/// Whether `server_type` names an Anthropic web search or web fetch tool, of
+/// any version (`web_search_*`, `web_fetch_*`).
+fn is_anthropic_web_tool(server_type: &str) -> bool {
+    server_type.starts_with("web_search_") || server_type.starts_with("web_fetch_")
+}
+
+/// The limits an Anthropic web tool's definition sets that the gateway
+/// honours on the calls it runs for it: `max_uses` and `allowed_domains` /
+/// `blocked_domains` (Anthropic's web search and web fetch tools), and a web
+/// fetch's `max_content_tokens`. Nothing
+/// for any other definition. `Err` is what Anthropic refuses with a 400.
+fn honoured_limits(
+    server_type: Option<&str>,
+    members: &std::collections::BTreeMap<String, Value>,
+) -> Result<crate::proxy::content::ClientToolLimits, LimitsError> {
+    if !server_type.is_some_and(is_anthropic_web_tool) {
+        return Ok(Default::default());
+    }
+    let max_uses = match members.get("max_uses") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().filter(|n| *n >= 1) {
+            Some(n) => Some(u32::try_from(n).unwrap_or(u32::MAX)),
+            None => return Err(LimitsError::MaxUsesNotPositive),
+        },
+    };
+    let domains = crate::web::filters::ClientDomains::parse(members.get("allowed_domains"), members.get("blocked_domains"))
+        .map_err(LimitsError::Domains)?
+        .map(std::sync::Arc::new);
+    // `max_content_tokens` is a web fetch's member; on a search it stays not
+    // honoured.
+    let max_content_chars = match members.get("max_content_tokens") {
+        _ if !server_type.is_some_and(|t| t.starts_with("web_fetch_")) => None,
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().filter(|n| *n >= 1) {
+            Some(n) => Some(n.saturating_mul(CHARS_PER_CONTENT_TOKEN)),
+            None => return Err(LimitsError::MaxContentTokensNotPositive),
+        },
+    };
+    Ok(crate::proxy::content::ClientToolLimits { max_uses, domains, max_content_chars, used_before: 0 })
 }
 
 /// Whether an Anthropic web tool's `allowed_callers` defaults to the code
@@ -2869,9 +2961,10 @@ mod tests {
     /// `url_sources`, `use_cache` on fetch; `response_inclusion` from
     /// `_20260318`) and the tool reference the properties every tool takes
     /// (`allowed_callers`, `defer_loading`, `strict`; `cache_control`, which
-    /// a substitution keeps). A substitution clears them all, so it names
-    /// each, sorted, keys only; a member outside that vocabulary is the
-    /// fixed token `other`, never its own name; `cache_control` is not named.
+    /// a substitution keeps). A substitution clears them all and names each it
+    /// does not honour, sorted, keys only — not `max_uses`, the domain
+    /// lists and a fetch's `max_content_tokens`, which it honours; a member outside that vocabulary is the fixed
+    /// token `other`, never its own name; `cache_control` is not named.
     #[test]
     fn a_substitution_names_the_members_of_the_clients_definition_it_drops() {
         let out = not_honoured_by_substitution(
@@ -2884,7 +2977,7 @@ mod tests {
                 "a_clients_own_member": 1, "another_one": true,
             }])),
         );
-        assert_eq!(out, vec![vec!["allowed_domains", "max_uses", "other", "user_location"]]);
+        assert_eq!(out, vec![vec!["other", "user_location"]]);
         // Positive control: a definition naming none of them drops nothing.
         let none = not_honoured_by_substitution(
             ApiVersion::AnthropicMessages,
@@ -2902,7 +2995,103 @@ mod tests {
         );
         assert_eq!(
             fetch,
-            vec![vec!["blocked_domains", "citations", "defer_loading", "max_content_tokens", "strict", "url_sources"]]
+            vec![vec!["citations", "defer_loading", "strict", "url_sources"]]
+        );
+        // `max_content_tokens` is a fetch's member: set on a search, it is named.
+        let on_search = not_honoured_by_substitution(
+            ApiVersion::AnthropicMessages,
+            anthropic_tools(serde_json::json!([{"type": "web_search_20250305", "name": "web_search", "max_content_tokens": 9}])),
+        );
+        assert_eq!(on_search, vec![vec!["max_content_tokens"]]);
+        // Outside Anthropic's web tools the same keys are not honoured, so named.
+        let hosted = not_honoured_by_substitution(
+            ApiVersion::AnthropicMessages,
+            anthropic_tools(serde_json::json!([{"type": "code_execution_20250825", "name": "web_search", "max_uses": 3}])),
+        );
+        assert_eq!(hosted, vec![vec!["max_uses"]]);
+    }
+
+    /// Web fetch: "Claude can only fetch URLs that have previously appeared in
+    /// the conversation", each `url_sources` source defaulting to `all`. The
+    /// gateway's fetch makes no such check, so an unset `url_sources` is named
+    /// on every `web_fetch_*` version, as a sent one is; a search names none.
+    #[test]
+    fn a_fetch_names_the_prior_context_check_it_does_not_make() {
+        let keys = |tool: serde_json::Value| {
+            not_honoured_by_substitution(ApiVersion::AnthropicMessages, anthropic_tools(serde_json::json!([tool]))).remove(0)
+        };
+        for ty in ["web_fetch_20250910", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318"] {
+            assert!(keys(serde_json::json!({"type": ty, "name": "web_fetch"})).contains(&"url_sources".to_string()), "{ty}");
+        }
+        assert_eq!(
+            keys(serde_json::json!({"type": "web_fetch_20250910", "name": "web_fetch", "url_sources": {"user_input": {"type": "all"}}})),
+            vec!["url_sources"]
+        );
+        assert_eq!(keys(serde_json::json!({"type": "web_search_20250305", "name": "web_search"})), Vec::<String>::new());
+    }
+
+    fn substituted_limits(tool: serde_json::Value) -> Result<crate::proxy::content::ClientToolLimits, LimitsError> {
+        let mut req = ApiRequest::parse(
+            ApiVersion::AnthropicMessages,
+            &bytes::Bytes::from(anthropic_tools(serde_json::json!([tool])).to_string()),
+        )
+        .unwrap();
+        let sub = |_: &str| {
+            Some(crate::config::tool_rules::ToolDefValue {
+                name: "web_search".into(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+            })
+        };
+        req.substitute_tools_noting(sub).remove(0).limits
+    }
+
+    /// Anthropic's web tools: `max_uses` "limits the number of searches in a
+    /// single turn"; `allowed_domains` / `blocked_domains` — "If a request
+    /// includes both, the API returns a 400 error", and a malformed entry is
+    /// "rejected at request time with a 400". A substitution carries what it
+    /// honours and names what the API would refuse, on every web tool
+    /// version; any other definition sets no limit.
+    #[test]
+    fn a_web_tools_limits_are_carried_and_what_the_api_refuses_is_named() {
+        for ty in ["web_search_20250305", "web_search_20260209", "web_search_20260318", "web_fetch_20250910", "web_fetch_20260318"] {
+            let l = substituted_limits(serde_json::json!({"type": ty, "name": "w", "max_uses": 2, "allowed_domains": ["a.example"]})).unwrap();
+            assert_eq!(l.max_uses, Some(2), "{ty}");
+            assert!(l.domains.is_some(), "{ty}");
+            assert_eq!(l.used_before, 0);
+            assert_eq!(
+                substituted_limits(serde_json::json!({"type": ty, "name": "w", "allowed_domains": ["a.example"], "blocked_domains": ["b.example"]})),
+                Err(LimitsError::Domains(crate::web::filters::client_domains::DomainListError::BothLists)),
+                "{ty}"
+            );
+        }
+        // A fetch's `max_content_tokens`, in characters; the smallest accepted,
+        // anything else refused as Anthropic refuses it; on a search, no limit.
+        let fetch = |v: serde_json::Value| substituted_limits(serde_json::json!({"type": "web_fetch_20250910", "name": "w", "max_content_tokens": v}));
+        assert_eq!(fetch(serde_json::json!(1)).unwrap().max_content_chars, Some(CHARS_PER_CONTENT_TOKEN));
+        assert_eq!(fetch(serde_json::json!(1000)).unwrap().max_content_chars, Some(1000 * CHARS_PER_CONTENT_TOKEN));
+        for bad in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!("3"), serde_json::json!(1.5)] {
+            assert_eq!(fetch(bad.clone()), Err(LimitsError::MaxContentTokensNotPositive), "{bad}");
+        }
+        assert_eq!(
+            substituted_limits(serde_json::json!({"type": "web_search_20250305", "name": "w", "max_content_tokens": 0})),
+            Ok(Default::default())
+        );
+        let one = substituted_limits(serde_json::json!({"type": "web_search_20250305", "name": "w", "max_uses": 1})).unwrap();
+        assert_eq!(one.max_uses, Some(1), "the smallest limit is accepted");
+        for bad in [serde_json::json!(0), serde_json::json!(-1), serde_json::json!("3"), serde_json::json!(1.5)] {
+            assert_eq!(
+                substituted_limits(serde_json::json!({"type": "web_search_20250305", "name": "w", "max_uses": bad})),
+                Err(LimitsError::MaxUsesNotPositive),
+                "{bad}"
+            );
+        }
+        assert!(substituted_limits(serde_json::json!({"type": "web_search_20250305", "name": "w", "allowed_domains": ["https://a.example"]})).is_err());
+        // Positive controls: nothing set, nothing limited; another tool's members set no limit.
+        assert_eq!(substituted_limits(serde_json::json!({"type": "web_search_20250305", "name": "w"})), Ok(Default::default()));
+        assert_eq!(
+            substituted_limits(serde_json::json!({"type": "code_execution_20250825", "name": "w", "max_uses": 0, "allowed_domains": 7})),
+            Ok(Default::default())
         );
     }
 
@@ -2915,9 +3104,12 @@ mod tests {
     /// execution caller is.
     #[test]
     fn allowed_callers_is_named_where_its_default_or_its_value_is_a_caller_the_gateway_is_not() {
+        // A fetch's unset `url_sources` is named too, held by its own test.
         let one = |tool: serde_json::Value| {
-            not_honoured_by_substitution(ApiVersion::AnthropicMessages, anthropic_tools(serde_json::json!([tool])))
-                .remove(0)
+            let mut keys = not_honoured_by_substitution(ApiVersion::AnthropicMessages, anthropic_tools(serde_json::json!([tool])))
+                .remove(0);
+            keys.retain(|k| k != "url_sources");
+            keys
         };
         let implied = vec!["allowed_callers".to_string()];
         for ty in ["web_search_20260209", "web_search_20260318", "web_fetch_20260209", "web_fetch_20260309", "web_fetch_20260318"] {

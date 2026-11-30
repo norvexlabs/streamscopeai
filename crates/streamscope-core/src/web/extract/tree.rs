@@ -164,6 +164,8 @@ impl Builder {
     /// Close every open element from position `pos` up.
     fn truncate(&mut self, pos: usize) {
         for &id in &self.open[pos..] {
+            #[cfg(test)]
+            tests::STACK_VISITS.with(|n| n.set(n.get() + 1));
             if let Some(name) = self.nodes[id].name()
                 && let Some(n) = self.open_names.get_mut(name)
             {
@@ -200,6 +202,8 @@ impl Builder {
     /// `names`, not looking past a scope boundary.
     fn in_scope(&self, names: &[&str], boundary: &[&str]) -> Option<usize> {
         for (pos, &id) in self.open.iter().enumerate().rev().take_while(|(pos, _)| *pos > 0) {
+            #[cfg(test)]
+            tests::STACK_VISITS.with(|n| n.set(n.get() + 1));
             let name = self.nodes[id].name().unwrap_or("");
             if names.contains(&name) {
                 return Some(pos);
@@ -220,7 +224,11 @@ impl Builder {
             "option" => (&["option"], &["select", "html"]),
             _ => (&[], &[]),
         };
-        if let Some(pos) = self.in_scope(targets, boundary) {
+        // A tag that implies no close walks no stack: a page of them at depth
+        // would cost a walk each.
+        if !targets.is_empty()
+            && let Some(pos) = self.in_scope(targets, boundary)
+        {
             self.truncate(pos);
         }
         // A new link takes the open one off the stack, and only it: what was
@@ -342,14 +350,47 @@ mod tests {
         assert_eq!(parse("<head><title>T</title><style>s</style></head><p>x"), r#"head(title("T"),style("s")),p("x")"#);
     }
 
-    /// A page of end tags matching nothing parses in time linear in it.
+    thread_local! {
+        /// How many open-stack elements this thread's parses visited
+        /// (`Builder::in_scope`, `Builder::truncate`).
+        pub(super) static STACK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The open-stack elements one parse of `html` visits.
+    fn visits(html: &str) -> (Tree, usize) {
+        STACK_VISITS.with(|n| n.set(0));
+        let t = Tree::parse(html);
+        (t, STACK_VISITS.with(std::cell::Cell::get))
+    }
+
+    /// A page of end tags matching nothing visits the open stack no more than
+    /// a page without them — counted, not timed: a clock bound cannot tell the
+    /// two costs apart on a loaded machine. The positive control: an end tag
+    /// matching the innermost element visits it twice (found, then closed).
+    /// Not claimed: the cost of a path that reads the stack another way —
+    /// `is_open` is a map lookup, and a stack walk added elsewhere is review's.
     #[test]
     fn unmatched_end_tags_are_dropped_cheaply() {
-        let html = format!("{}x{}", "<div>".repeat(MAX_DEPTH), "</nope>".repeat(1_000_000));
-        let started = std::time::Instant::now();
-        let t = Tree::parse(&html);
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        let deep = "<div>".repeat(MAX_DEPTH - 1);
+        let (_, base) = visits(&format!("{deep}x"));
+        let (t, unmatched) = visits(&format!("{deep}x{}", "</nope>".repeat(100_000)));
+        assert_eq!(unmatched, base, "an unmatched end tag visited the open stack");
         assert!(t.descendants(0).any(|id| matches!(&t.node(id).kind, NodeKind::Text(s) if s == "x")));
+        let (_, matched) = visits(&format!("{deep}x{}", "</div>".repeat(10)));
+        assert_eq!(matched - base, 20);
+    }
+
+    /// A start tag that implies no close visits no open element; one that does
+    /// walks to what it closes (the positive control: a second `li` closes the
+    /// first, found at the top of the stack).
+    #[test]
+    fn a_start_tag_at_depth_walks_the_stack_only_to_close_something() {
+        let deep = "<div>".repeat(MAX_DEPTH - 2);
+        let (_, base) = visits(&format!("{deep}<ul>"));
+        let (_, siblings) = visits(&format!("{deep}<ul>{}", "<br>".repeat(1_000)));
+        assert_eq!(siblings, base);
+        let (_, items) = visits(&format!("{deep}<ul><li>a<li>b"));
+        assert_eq!(items - base, 1 + 2);
     }
 
     #[test]

@@ -5,6 +5,86 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.11.101]
+
+### Changed
+
+- A Claude Code configured for the gateway is told its conversation's context window (the smaller of
+  the default and plan models') and, when it is lower than Claude Code's own 32,000, an output cap:
+  the models' own, at most a quarter of their window. For a model it does not know, Claude Code assumed a 1M-token window and asked for
+  32,000 output tokens on every call, so on a small self-hosted model it overran the window and
+  compacted again and again.
+- The Dashboard's expiring-credentials tile is now **Expiring keys**: it counts every unrevoked key
+  of the organisation, gateway and automation keys alike, expired or expiring within 7 days, and
+  opens the Keys page on its new **Expired or expiring keys** status. A key made to last less than
+  the window (a per-run CI or CLI key) is not counted, as the expiry notifications leave it out. The
+  workspace selector no longer narrows the tile, and it no longer counts MCP sign-ins, which the
+  gateway renews on its own.
+- An automation key (`ak-`) coming due raises an expiring-key notification, as a gateway key does.
+
+### Fixed
+
+- The Dashboard's expiring-credentials tile opened a page that does not exist.
+- A workspace could be granted a pass-through whose server is off through the API; the grant is now
+  refused (`passthrough_server_off`). A grant made while the server was on is kept, and does nothing
+  while the server is off.
+- A Claude Code compaction whose answer opened with its analysis (or with the model's reasoning
+  written as text) was not linked to the conversation it continues.
+
+## [2026.11.100]
+
+### Added
+
+- **Fetch Max Content** (Web settings, 100,000 characters by default): one web fetch never hands the
+  model more of a page than that, whatever it asks for, and says where it was cut (and, to a tool
+  that can ask for a start position, where the rest starts). A long page could fill the model's
+  context and fail the turn.
+- A substituted Anthropic web fetch honours the client's `max_content_tokens`, at about four
+  characters per token; a value that is not a positive whole number is refused with a 400, as
+  Anthropic refuses it.
+
+### Changed
+
+- The web fetches a gateway has in flight share a bounded amount of its memory (96 MiB by default,
+  `WEB_FETCH_MEMORY_MIB` in Settings → System), counted from the bytes each has received: a fetch
+  that would need more than is free is answered `too_many_requests` at once, and a page larger than
+  the whole budget is refused as too large.
+  Many large pages fetched at once could take a gateway past its memory limit, and down for every
+  organisation it serves.
+- Page extraction runs on a fixed set of threads, which keeps a gateway's memory under a burst of
+  fetches at about two thirds of what it reached.
+
+### Fixed
+
+- With a web search substitution rule on, a non-streaming Anthropic answer that ran a search now
+  carries the round's signed thinking before the search, as a streaming one does; a manual-thinking
+  model's next turn lost it.
+- With a web search substitution rule on, an OpenAI Responses client (Codex) that sends back the
+  search call it was given for a search the gateway ran is passed on: the call is put into the
+  conversation as marked text naming the search. It was forwarded to an OpenAI provider, which never
+  issued it, and dropped on any other.
+
+## [2026.11.99]
+
+### Added
+
+- With a web substitution rule on, the gateway honours the limits an Anthropic client sets on its
+  server-side web search and web fetch tools:
+  - `max_uses`: a call past the number the turn allows is answered `max_uses_exceeded` and not run;
+  - `allowed_domains` / `blocked_domains`: search results outside them are left out and a fetch outside
+    them is refused `url_not_allowed`, after the organisation's own destination lists, each recorded
+    on the web audit row.
+
+  A tool definition naming both domain lists, or a malformed entry, is refused with a 400, as Anthropic
+  refuses it.
+
+### Changed
+
+- The **Server Tool Substituted** badge of a substituted Anthropic web fetch now names `url_sources`
+  when the client left it unset: Anthropic then fetches only a URL that appeared earlier in the
+  conversation, a check the gateway's fetch does not make.
+- The database image takes the current rebuild of PostgreSQL 18.7.
+
 ## [2026.11.98]
 
 ### Fixed

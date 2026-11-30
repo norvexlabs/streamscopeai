@@ -92,6 +92,8 @@ pub struct UpdateWebSettingsRequest {
     #[serde(default)]
     pub fetch_max_bytes: Option<u64>,
     #[serde(default)]
+    pub fetch_max_content_chars: Option<u64>,
+    #[serde(default)]
     pub audit_provider_response_max_kb: Option<u64>,
     #[serde(default)]
     pub substitution_max_iterations: Option<u32>,
@@ -255,7 +257,16 @@ pub async fn update_web_settings(
 /// name is resolved only at call time), and SearXNG needs one. Refusing here
 /// avoids committing a row that would fail every dispatch; called on the
 /// post-merge value so a partial PATCH can't land an invalid combination.
+/// The fewest characters one fetch may be set to hand back: below it a page is
+/// paged through a sentence at a time.
+pub(crate) const FETCH_MAX_CONTENT_CHARS_MIN: u64 = 1_000;
+
 fn validate_web_settings(current: &WebSettings) -> Result<(), ApiError> {
+    if current.fetch_max_content_chars < FETCH_MAX_CONTENT_CHARS_MIN {
+        return Err(ApiError::bad_request(format!(
+            "fetch_max_content_chars must be at least {FETCH_MAX_CONTENT_CHARS_MIN}"
+        )));
+    }
     // Only SearXNG reads the endpoint: one left from it is checked again only
     // when SearXNG is selected, so it cannot block another backend's saves.
     if current.backend == Some(WebProvider::Searxng)
@@ -367,6 +378,9 @@ fn web_patch_json(body: &UpdateWebSettingsRequest) -> serde_json::Value {
     }
     if let Some(n) = body.fetch_max_bytes {
         p.insert("fetch_max_bytes".into(), serde_json::json!(n));
+    }
+    if let Some(n) = body.fetch_max_content_chars {
+        p.insert("fetch_max_content_chars".into(), serde_json::json!(n));
     }
     if let Some(n) = body.audit_provider_response_max_kb {
         p.insert("audit_provider_response_max_kb".into(), serde_json::json!(n));
@@ -485,6 +499,8 @@ pub async fn test_web(
             parent_request_id: None,
             tool_use_id: None,
             cancel_token: None,
+            client_domains: None,
+            client_max_content_chars: None,
         };
         streamscope_core::web::service::search(
             &ctx,
@@ -569,15 +585,19 @@ pub async fn test_web(
                 | WebError::InvalidUrl(_)
                 | WebError::SchemeRefused(_)
                 | WebError::UrlFilterDenied { .. }
-                | WebError::PolicyBlocked(_) => ApiError::bad_request(public),
+                | WebError::PolicyBlocked(_)
+                | WebError::MaxUsesExceeded => ApiError::bad_request(public),
                 WebError::SsrfRefused(_)
                 | WebError::RateLimited { .. }
                 | WebError::UpstreamError { .. }
                 | WebError::BotChallenge { .. }
                 | WebError::Transport(_)
                 | WebError::Oversized { .. }
+                | WebError::FetchMemoryExceeded { .. }
                 | WebError::UnsupportedContentType { .. }
                 | WebError::Cancelled => ApiError::bad_gateway(public),
+                // This process's own fetch memory, not the site.
+                WebError::FetchMemoryBusy => ApiError::service_unavailable(public),
                 WebError::Internal(_) => ApiError::internal("web test failed"),
             };
             Err(err.code(ApiErrorCode::WebTestFailed))
@@ -810,6 +830,17 @@ mod tests {
     // the SQL `value || patch` merge. Round-tripping a full body through
     // `default_merged` (the same shallow merge the SQL `||` applies) proves every
     // key is a real serde field and the per-field normalization survives.
+    /// One fetch's slice may not be set below the floor; the floor itself
+    /// and the default are accepted.
+    #[test]
+    fn fetch_max_content_chars_has_a_floor() {
+        let at = |n| WebSettings { fetch_max_content_chars: n, ..WebSettings::default() };
+        assert!(validate_web_settings(&at(FETCH_MAX_CONTENT_CHARS_MIN - 1)).is_err());
+        assert!(validate_web_settings(&at(0)).is_err());
+        assert!(validate_web_settings(&at(FETCH_MAX_CONTENT_CHARS_MIN)).is_ok());
+        assert!(validate_web_settings(&WebSettings::default()).is_ok());
+    }
+
     #[test]
     fn web_patch_round_trips_every_field() {
         let body = UpdateWebSettingsRequest {
@@ -819,6 +850,7 @@ mod tests {
             fetch_provider: Some(FetchProvider::Builtin),
             max_results: Some(42),
             fetch_max_bytes: Some(1234),
+            fetch_max_content_chars: Some(4321),
             audit_provider_response_max_kb: Some(77),
             substitution_max_iterations: Some(11),
             substitution_max_parallel: Some(3),
@@ -837,6 +869,7 @@ mod tests {
         assert_eq!(got.fetch_provider, FetchProvider::Builtin);
         assert_eq!(got.max_results, 42);
         assert_eq!(got.fetch_max_bytes, 1234);
+        assert_eq!(got.fetch_max_content_chars, 4321);
         assert_eq!(got.audit_provider_response_max_kb, 77);
         assert_eq!(got.substitution_max_iterations, 11);
         assert_eq!(got.substitution_max_parallel, 3);

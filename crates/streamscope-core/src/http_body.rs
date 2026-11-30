@@ -34,16 +34,42 @@ pub async fn read_body_capped(
     resp: reqwest::Response,
     cap: u64,
 ) -> Result<Bytes, CappedReadError> {
-    let mut buf = BytesMut::with_capacity(
-        resp.content_length()
-            .map(|n| n.min(cap.saturating_add(1)) as usize)
-            .unwrap_or(8192),
-    );
+    match read_body_capped_admitted(resp, cap, u64::MAX, |_| Ok::<(), std::convert::Infallible>(())).await {
+        Ok(body) => Ok(body),
+        Err(MeteredReadError::Capped(e)) => Err(e),
+        Err(MeteredReadError::Refused(never)) => match never {},
+    }
+}
+
+/// Failure reading a body under [`read_body_capped_admitted`].
+#[derive(Debug)]
+pub enum MeteredReadError<E> {
+    /// The cap or the transport, as [`read_body_capped`] fails.
+    Capped(CappedReadError),
+    /// `admit` refused the body's next length.
+    Refused(E),
+}
+
+/// [`read_body_capped`], asking `admit` before the buffer takes each chunk,
+/// with the length the body then reaches — only bytes received, never an
+/// advertised `Content-Length`, which also preallocates at most
+/// `first_capacity` bytes. A refusal aborts the read, dropping `resp`, so a
+/// body is never kept past what was admitted.
+pub async fn read_body_capped_admitted<E>(
+    resp: reqwest::Response,
+    cap: u64,
+    first_capacity: u64,
+    mut admit: impl FnMut(u64) -> Result<(), E>,
+) -> Result<Bytes, MeteredReadError<E>> {
+    let first = resp.content_length().map_or(8192, |n| n.min(cap.saturating_add(1))).min(first_capacity);
+    let mut buf = BytesMut::with_capacity(usize::try_from(first).unwrap_or(usize::MAX));
     let mut stream = resp;
-    while let Some(chunk) = stream.chunk().await? {
-        if buf.len() as u64 + chunk.len() as u64 > cap {
-            return Err(CappedReadError::Oversized { limit_bytes: cap });
+    while let Some(chunk) = stream.chunk().await.map_err(|e| MeteredReadError::Capped(e.into()))? {
+        let len = buf.len() as u64 + chunk.len() as u64;
+        if len > cap {
+            return Err(MeteredReadError::Capped(CappedReadError::Oversized { limit_bytes: cap }));
         }
+        admit(len).map_err(MeteredReadError::Refused)?;
         buf.extend_from_slice(&chunk);
     }
     Ok(buf.freeze())

@@ -154,6 +154,10 @@ pub struct CoreSettings {
     /// Total HTTP timeout for the built-in web-fetch tool (arbitrary end-user /
     /// agent supplied URLs). Env: `WEB_FETCH_TIMEOUT_SECS`.
     pub web_fetch_timeout: Duration,
+    /// The memory, in MiB, a process's in-flight built-in web fetches may hold
+    /// together — their bodies and the extraction of each
+    /// ([`crate::web::fetch_memory`]). Env: `WEB_FETCH_MEMORY_MIB`.
+    pub web_fetch_memory_mib: u64,
     /// Origin of the Staan search API the Web tool's Staan backend calls (and
     /// sends the tenant's key to). Not per tenant: a tenant cannot redirect
     /// its key. Env: `WEB_SEARCH_STAAN_URL`.
@@ -201,6 +205,7 @@ impl Default for CoreSettings {
             audit_batch_deadline_ms: 100,
             edge_blob_max_mb: 32,
             web_fetch_timeout: Duration::from_secs(30),
+            web_fetch_memory_mib: 96,
             web_search_staan_url: crate::web::providers::staan::DEFAULT_BASE.to_string(),
             trusted_proxy_hops: 1,
             loaded_overrides: HashMap::new(),
@@ -295,6 +300,7 @@ impl CoreSettings {
         parse_setting!("AUDIT_BATCH_DEADLINE_MS", cfg.audit_batch_deadline_ms);
         parse_setting!("EDGE_BLOB_MAX_MB", cfg.edge_blob_max_mb);
         parse_setting!("WEB_FETCH_TIMEOUT_SECS", cfg.web_fetch_timeout, secs);
+        parse_setting!("WEB_FETCH_MEMORY_MIB", cfg.web_fetch_memory_mib);
         // An absolute http(s) URL. Anything else is kept as given, so every
         // Staan search fails as a configuration error rather than sending the
         // keys to the public default the operator meant to route around — said
@@ -382,6 +388,7 @@ impl CoreSettings {
                 "WEB_FETCH_TIMEOUT_SECS".to_string(),
                 self.web_fetch_timeout.as_secs().to_string(),
             ),
+            ("WEB_FETCH_MEMORY_MIB".to_string(), self.web_fetch_memory_mib.to_string()),
             ("WEB_SEARCH_STAAN_URL".to_string(), self.web_search_staan_url.clone()),
             ("TRUSTED_PROXY_HOPS".to_string(), self.trusted_proxy_hops.to_string()),
         ])

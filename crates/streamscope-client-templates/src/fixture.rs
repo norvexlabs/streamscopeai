@@ -62,6 +62,8 @@ pub fn validation_placeholders() -> BTreeMap<String, Value> {
     for k in ["context_window", "max_output_tokens", "client_context_window"] {
         phs.insert(k.into(), Value::Int(200_000));
     }
+    phs.insert("slots_context_window".into(), Value::Int(200_000));
+    phs.insert("slots_max_output_tokens".into(), Value::Int(50_000));
 
     // Seed a representative `routes` list so `{{#each routes}}…{{/each}}`
     // bodies actually iterate at validation time.
@@ -231,7 +233,7 @@ fn retyped_local_value(doc: &yaml_serde::Value) -> Option<&'static str> {
 /// self-hosted route resolves none of these, and a body that renders broken
 /// config when they're missing must fail at build time, not in the field.
 fn strip_optional_fields(phs: &mut BTreeMap<String, Value>) {
-    for k in ["context_window", "reasoning_effort"] {
+    for k in ["context_window", "slots_context_window", "slots_max_output_tokens", "reasoning_effort"] {
         phs.remove(k);
     }
     if let Some(Value::List(routes)) = phs.get_mut("routes") {
@@ -965,6 +967,52 @@ mod tests {
             anthropic.keyed_arrays.get("/set-env").map(String::as_str),
             Some(crate::types::STRING_ENTRIES)
         );
+    }
+
+    /// Each Claude Code settings file on a gateway key states the slots'
+    /// window and, below Claude Code's own 32,000 default, their output cap —
+    /// Claude Code assumes 1M tokens and asks 32,000 output tokens for a model
+    /// it does not know, and a cap at or above its default is never raised to.
+    /// The window is left out when none is known, the cap when none is; a BYOK
+    /// render (the user's own Anthropic models, which Claude Code knows)
+    /// states neither.
+    #[test]
+    fn every_claude_code_settings_file_states_the_slots_window_and_output_cap() {
+        let claude = seed("claude-code");
+        let llm: Vec<_> = claude.templates.iter().filter(|t| t.body.contains("ANTHROPIC_BASE_URL")).collect();
+        assert_eq!(llm.len(), 2);
+        for t in llm {
+            // (forward_auth, window known, output cap): the cap one token
+            // under the default, at it, and above it.
+            for (forward_auth, window, out) in [
+                (false, true, 31_999),
+                (false, true, 32_000),
+                (false, true, 50_000),
+                (false, false, 16_384),
+                (true, true, 16_384),
+                (false, true, 0),
+            ] {
+                let mut phs = validation_placeholders();
+                phs.insert("forward_auth".into(), Value::Bool(forward_auth));
+                phs.insert("slots_context_window".into(), Value::Int(65_536));
+                // 0 stands for no cap known: the placeholder is absent.
+                if out > 0 {
+                    phs.insert("slots_max_output_tokens".into(), Value::Int(out));
+                } else {
+                    phs.remove("slots_max_output_tokens");
+                }
+                if !window {
+                    phs.remove("slots_context_window");
+                }
+                let doc: serde_json::Value =
+                    serde_json::from_str(&crate::render::render(&t.body, t.format, &phs).unwrap()).unwrap();
+                let env = &doc["env"];
+                let stated = !forward_auth && window;
+                let cap = (!forward_auth && out > 0 && out < 32_000).then(|| out.to_string());
+                assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"].as_str(), stated.then_some("65536"), "{}: {doc}", t.title);
+                assert_eq!(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"].as_str(), cap.as_deref(), "{}: {doc}", t.title);
+            }
+        }
     }
 
     /// Each Aider config file ships `~/.aider.model.metadata.json`, naming

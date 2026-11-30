@@ -30,6 +30,7 @@
     fetch_provider: 'builtin' as FetchProvider,
     max_results: 5,
     fetch_max_bytes: 10 * 1024 * 1024,
+    fetch_max_content_chars: 100_000,
     audit_provider_response_max_kb: 1024,
     substitution_max_iterations: 5,
     substitution_max_parallel: 8,
@@ -69,6 +70,7 @@
   let attachments = $state<Attachment[]>([]);
   let lists = $state<DestinationList[]>([]);
   let fetchMaxBytes = $state(DEFAULTS.fetch_max_bytes);
+  let fetchMaxContentChars = $state(DEFAULTS.fetch_max_content_chars);
   let auditProviderResponseMaxKb = $state(1024);
   let substitutionMaxIterations = $state(5);
   let substitutionMaxParallel = $state(8);
@@ -99,6 +101,7 @@
     fetchProvider = s.fetch_provider ?? 'builtin';
     maxResults = s.max_results ?? DEFAULTS.max_results;
     fetchMaxBytes = s.fetch_max_bytes ?? DEFAULTS.fetch_max_bytes;
+    fetchMaxContentChars = s.fetch_max_content_chars ?? DEFAULTS.fetch_max_content_chars;
     auditProviderResponseMaxKb = s.audit_provider_response_max_kb ?? DEFAULTS.audit_provider_response_max_kb;
     substitutionMaxIterations = s.substitution_max_iterations ?? DEFAULTS.substitution_max_iterations;
     substitutionMaxParallel = s.substitution_max_parallel ?? DEFAULTS.substitution_max_parallel;
@@ -148,6 +151,7 @@
       fetch_provider: fetchProvider,
       max_results: maxResults,
       fetch_max_bytes: fetchMaxBytes,
+      fetch_max_content_chars: fetchMaxContentChars,
       audit_provider_response_max_kb: auditProviderResponseMaxKb,
       substitution_max_iterations: substitutionMaxIterations,
       substitution_max_parallel: substitutionMaxParallel,
@@ -349,6 +353,13 @@
           bind:value={fetchMaxBytes}
           min={1024}
           unit="bytes"
+        />
+        <NumberSetting
+          label="Fetch Max Content"
+          description="Most characters of a page one fetch hands the model; a cut page says so"
+          bind:value={fetchMaxContentChars}
+          min={1000}
+          unit="chars"
         />
         <NumberSetting
           label="Audit Provider Response Max"

@@ -28,7 +28,7 @@ pub struct NotificationItem {
     pub severity: i16,
     pub title: String,
     pub summary: String,
-    /// `workspace` | `user` | `session` | `api_key` | `guardrail` |
+    /// `workspace` | `user` | `session` | `api_key` | `automation_key` | `guardrail` |
     /// `upstream_server` | `mcp_upstream_server` — drives the UI deep-link.
     pub target_kind: Option<String>,
     pub target_id: Option<Uuid>,

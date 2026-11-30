@@ -24,6 +24,8 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { UrlFilters } from '#lib/hooks.svelte.js';
   import { keyKindLabel } from '#lib/keyScopes.js';
+  import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
+  import { isExpiring } from '#lib/keyComingDue.js';
 
   interface Props {
     owners: KeyOwner[];
@@ -108,7 +110,9 @@
    *  it is hidden inside its owner group — never "owner matched, show all". */
   function keyMatches(key: KeyListItem, q: string): boolean {
     const status = filters.get('status');
-    if (status && ['active', 'expired', 'revoked'].includes(status) && getKeyStatus(key) !== status) {
+    if (status === 'expiring') {
+      if (!isExpiring(key, Date.now())) return false;
+    } else if (status && ['active', 'expired', 'revoked'].includes(status) && getKeyStatus(key) !== status) {
       return false;
     }
     const kind = filters.get('kind');
@@ -212,6 +216,7 @@
     <SelectInput bind:value={filters.values.status}>
       <option value="">All</option>
       <option value="active">Active keys</option>
+      <option value="expiring">Expired or expiring keys (&lt;{KEY_EXPIRY_WINDOW_DAYS}d)</option>
       <option value="expired">Expired keys</option>
       <option value="revoked">Revoked keys</option>
       <option value="disabled_owner">Disabled owners</option>

@@ -292,12 +292,75 @@ fn without_blocked(
 /// without being run. Every substitution dispatch goes through here.
 pub(crate) async fn dispatch_pending(
     p: &crate::pipeline::response_blocks::PendingInterceptedCall,
+    past_max_uses: bool,
     ctx: &crate::web::WebContext<'_>,
 ) -> Result<crate::web::DispatchOutcome, crate::web::WebError> {
     if let Some(reason) = &p.blocked {
         return Err(crate::web::WebError::PolicyBlocked(reason.clone()));
     }
+    if past_max_uses {
+        return Err(crate::web::WebError::MaxUsesExceeded);
+    }
     crate::web::dispatch_intercept(&p.binding, &p.arguments_json, ctx).await
+}
+
+/// The calls one request has made under each binding whose client's
+/// definition sets `max_uses`, keyed by the client's tool name (what the
+/// history's calls are counted by), counted from
+/// the calls the history shows earlier in the turn
+/// (`ClientToolLimits::used_before`). One per agent loop, across its rounds.
+#[derive(Debug, Default)]
+struct ClientUses(std::collections::HashMap<String, u32>);
+
+impl ClientUses {
+    /// Count this round's calls, in order, and say which are past their
+    /// tool's `max_uses` (answered `max_uses_exceeded`, never run). A call a
+    /// rule blocked counts, as failed calls do, but is never past the limit:
+    /// it is answered as blocked, the one reason it is recorded with. A call
+    /// past the limit is not counted again.
+    fn admit(&mut self, pending: &[crate::pipeline::response_blocks::PendingInterceptedCall]) -> Vec<bool> {
+        pending
+            .iter()
+            .map(|p| {
+                let limits = &p.binding.client_limits;
+                let Some(cap) = limits.max_uses else { return false };
+                let used = self.0.entry(p.binding.original_name.clone()).or_insert(limits.used_before);
+                if *used >= cap {
+                    return p.blocked.is_none();
+                }
+                *used += 1;
+                false
+            })
+            .collect()
+    }
+}
+
+/// Record each call past its tool's `max_uses` (`ClientUses::admit`) on the
+/// request's `transform_diff.injection_blocks[]`: it is answered without
+/// running, so no `web_audit` row names it.
+fn push_past_max_uses_injection_blocks(
+    sink: &mut Vec<crate::proxy::content::InjectionBlock>,
+    pending: &[crate::pipeline::response_blocks::PendingInterceptedCall],
+    past_max_uses: &[bool],
+    round_offset: usize,
+    request_id: uuid::Uuid,
+) {
+    for (p, _) in pending.iter().zip(past_max_uses).filter(|(_, past)| **past) {
+        sink.push(crate::proxy::content::InjectionBlock {
+            transform: "agent_loop".to_string(),
+            scope: "tool_use".to_string(),
+            field: "tool_call".to_string(),
+            action: "refuse".to_string(),
+            content: serde_json::json!({
+                "reason": "max_uses_exceeded",
+                "tool_use_id": resolve_sub_tool_use_id(&p.tool_use_id, round_offset + p.tool_call_index, request_id),
+                "rule_id": p.binding.rule_id,
+                "original_name": p.binding.original_name,
+                "max_uses": p.binding.client_limits.max_uses,
+            })
+            .to_string(),
+        });
+    }
 }
 
 /// Resolve the stable per-call `tool_use_id` for a substitution dispatch: the
@@ -1276,6 +1339,7 @@ impl ResponsePipeline {
             // records calls by number, so a round restarting at 0 would merge
             // its calls into an earlier round's.
             let mut stream_parser = sse::StreamParser::new(upstream_api_version).identifying_calls(request_id);
+            let mut client_uses = ClientUses::default();
             'rounds: for round in 0..=max_iter {
                 // Reset round-local stream counters so timeout / Done
                 // detection fires per round.
@@ -1970,8 +2034,12 @@ impl ResponsePipeline {
             let dispatch_semaphore = std::sync::Arc::new(
                 tokio::sync::Semaphore::new(max_parallel),
             );
+            let past_max_uses = client_uses.admit(&pending);
+            if let Some(acc) = &mut accumulator {
+                push_past_max_uses_injection_blocks(&mut acc.injection_blocks, &pending, &past_max_uses, 0, request_id);
+            }
             let dispatch_results: Vec<Result<crate::web::DispatchOutcome, crate::web::WebError>> =
-                futures::future::join_all(pending.iter().map(|p| {
+                futures::future::join_all(pending.iter().zip(past_max_uses).map(|(p, past_max_uses)| {
                     let sem = dispatch_semaphore.clone();
                     // Per-call request_id so each `web_audit` row gets
                     // a unique PK — sharing one across parallel dispatches in
@@ -2002,10 +2070,12 @@ impl ResponsePipeline {
                         )),
                         parent_request_id: Some(ws_parent_request_id),
                         cancel_token: Some(&cancel_token),
+                        client_domains: p.binding.client_limits.domains.clone(),
+                        client_max_content_chars: p.binding.client_limits.max_content_chars,
                     };
                     async move {
                         let _permit = sem.acquire_owned().await.ok();
-                        dispatch_pending(p, &ctx).await
+                        dispatch_pending(p, past_max_uses, &ctx).await
                     }
                 }))
                 .await;
@@ -2116,7 +2186,7 @@ impl ResponsePipeline {
                         tool_results.push((tool_use_id.clone(), folded, false));
                     }
                     Err(e) => {
-                        had_executor_error |= !matches!(e, crate::web::WebError::PolicyBlocked(_));
+                        had_executor_error |= !matches!(e, crate::web::WebError::PolicyBlocked(_) | crate::web::WebError::MaxUsesExceeded);
                         let safe_msg = e.model_text(p.binding.web_op(), p.binding.declares);
                         tool_results.push((tool_use_id.clone(), safe_msg, true));
                     }
@@ -2873,6 +2943,7 @@ impl ResponsePipeline {
             // a synthetic substitution id takes the calls of the earlier rounds
             // as an offset, so no two rounds' ids collide.
             let mut sub_call_offset = 0usize;
+            let mut client_uses = ClientUses::default();
             'rounds: for round in 0..=max_iter {
                 // Parse round body. If JSON parses to Null or has an error
                 // payload, fall through to the existing post-processing
@@ -3114,6 +3185,8 @@ impl ResponsePipeline {
                     preamble_full
                 };
 
+                let past_max_uses = client_uses.admit(&pending);
+                push_past_max_uses_injection_blocks(&mut sub_injection_blocks, &pending, &past_max_uses, round_offset, request_id);
                 // Cap concurrent dispatch fan-out via a Semaphore (same
                 // bound as the streaming loop).
                 let max_parallel =
@@ -3122,7 +3195,7 @@ impl ResponsePipeline {
                     std::sync::Arc::new(tokio::sync::Semaphore::new(max_parallel));
                 let dispatch_results: Vec<
                     Result<crate::web::DispatchOutcome, crate::web::WebError>,
-                > = futures::future::join_all(pending.iter().map(|p| {
+                > = futures::future::join_all(pending.iter().zip(past_max_uses).map(|(p, past_max_uses)| {
                     let sem = dispatch_semaphore.clone();
                     let ctx = crate::web::WebContext {
                         settings: &ws_settings_owned,
@@ -3149,10 +3222,12 @@ impl ResponsePipeline {
                         )),
                         parent_request_id: Some(self.meta.request_id),
                         cancel_token: Some(&cancel_token),
+                        client_domains: p.binding.client_limits.domains.clone(),
+                        client_max_content_chars: p.binding.client_limits.max_content_chars,
                     };
                     async move {
                         let _permit = sem.acquire_owned().await.ok();
-                        dispatch_pending(p, &ctx).await
+                        dispatch_pending(p, past_max_uses, &ctx).await
                     }
                 }))
                 .await;
@@ -3223,7 +3298,7 @@ impl ResponsePipeline {
                             tool_results.push((tool_use_id, folded, false));
                         }
                         Err(e) => {
-                            had_executor_error |= !matches!(e, crate::web::WebError::PolicyBlocked(_));
+                            had_executor_error |= !matches!(e, crate::web::WebError::PolicyBlocked(_) | crate::web::WebError::MaxUsesExceeded);
                             let safe_msg = e.model_text(p.binding.web_op(), p.binding.declares);
                             tool_results.push((tool_use_id, safe_msg, true));
                         }
@@ -3331,6 +3406,10 @@ impl ResponsePipeline {
                     if !visible_calls.is_empty() {
                         sub_visible_rounds.push(response_blocks::VisibleModeRound {
                             preamble: preamble.clone(),
+                            thinking: response_blocks::round_sealed_thinking_blocks(
+                                &response_json,
+                                self.upstream_api_version,
+                            ),
                             calls: visible_calls,
                         });
                     }
@@ -8932,7 +9011,7 @@ fn synthesize_responses_frames(
         DomainEvent::ServerToolCallDelta { tool_use_id, input_delta, .. } => {
             let output_index = pos.responses_next_index;
             pos.responses_next_index += 1;
-            let item_id = format!("ws_{tool_use_id}");
+            let item_id = crate::pipeline::web_replay::responses_search_item_id(tool_use_id);
             let action = translate::responses_web_search_action(input_delta);
             push(pos, "response.output_item.added", serde_json::json!({
                 "type": "response.output_item.added",
@@ -9206,7 +9285,7 @@ fn turn_fingerprints(state: &TransformState, content: Option<&ContentMeta>) -> T
         .collect();
     TurnFingerprints {
         opening,
-        answer: fingerprint::segments(&state.accumulated_text, fingerprint::ANSWER_MAX),
+        answer: fingerprint::answer_segments(&state.accumulated_text),
         arguments,
     }
 }
@@ -9937,6 +10016,7 @@ mod tests {
                 original_server_type: None,
                 declares: Default::default(),
                 not_honoured: Vec::new(),
+                client_limits: Default::default(),
             },
             tool_use_id: id.map(|s| s.to_string()),
             tool_name: name.to_string(),
@@ -9945,6 +10025,77 @@ mod tests {
             thought_signature: None,
             blocked: None,
         }
+    }
+
+    fn capped(name: &str, cap: u32, used_before: u32) -> PendingInterceptedCall {
+        let mut p = make_pending(name, None, 0, "{}");
+        p.binding.client_limits = crate::proxy::content::ClientToolLimits {
+            max_uses: Some(cap),
+            domains: None,
+            max_content_chars: None,
+            used_before,
+        };
+        p
+    }
+
+    /// `max_uses` counts every call of the turn, from what the history shows
+    /// (`used_before`), across the request's rounds, per tool; the call that
+    /// reaches the cap runs and the next does not (both sides of it); a
+    /// blocked call counts; a tool without the member is never capped.
+    #[test]
+    fn max_uses_admits_calls_up_to_the_cap_across_rounds_and_per_tool() {
+        let mut uses = crate::pipeline::response_pipeline::ClientUses::default();
+        assert_eq!(uses.admit(&[capped("web_search", 3, 1), capped("web_search", 3, 1)]), vec![false, false]);
+        assert_eq!(uses.admit(&[capped("web_search", 3, 1)]), vec![true], "the cap holds across rounds");
+        let mut blocked = capped("web_fetch", 1, 0);
+        blocked.blocked = Some("rule".into());
+        assert_eq!(uses.admit(&[blocked.clone(), capped("web_fetch", 1, 0)]), vec![false, true], "a blocked call counts");
+        // Past the limit, a blocked call is still answered as blocked alone.
+        assert_eq!(uses.admit(&[blocked]), vec![false]);
+        assert_eq!(uses.admit(&[make_pending("web_search_free", None, 0, "{}")]), vec![false]);
+        assert_eq!(crate::pipeline::response_pipeline::ClientUses::default().admit(&[capped("web_search", 2, 2)]), vec![true], "a turn already at its cap");
+        // Each refused call is on the row's injection blocks; an admitted one is not.
+        let mut sink = Vec::new();
+        let round = [capped("web_search", 1, 0), capped("web_search", 1, 0)];
+        crate::pipeline::response_pipeline::push_past_max_uses_injection_blocks(&mut sink, &round, &[false, true], 0, uuid::Uuid::nil());
+        assert_eq!(sink.len(), 1);
+        assert_eq!(sink[0].action, "refuse");
+        assert!(sink[0].content.contains("max_uses_exceeded"), "{}", sink[0].content);
+    }
+
+    #[tokio::test]
+    async fn a_call_past_max_uses_is_answered_without_running() {
+        let settings = crate::web::WebSettings::default();
+        let clients = crate::extension_http::ExtensionClients::build("search", reqwest::Client::builder).unwrap();
+        let ctx = crate::web::WebContext {
+            settings: &settings,
+            credential: None,
+            search_clients: &clients,
+            audit_tx: None,
+            request_id: uuid::Uuid::nil(),
+            tenant_id: uuid::Uuid::nil(),
+            workspace_id: uuid::Uuid::nil(),
+            user_id: uuid::Uuid::nil(),
+            upstream_server_id: uuid::Uuid::nil(),
+            key_id: None,
+            app_id: None,
+            session_id: None,
+            user_agent: None,
+            detection_method: None,
+            ip: None,
+            surface: crate::web::WebSurface::Substitution,
+            parent_request_id: None,
+            tool_use_id: None,
+            cancel_token: None,
+            client_domains: None,
+            client_max_content_chars: None,
+        };
+        let p = capped("web_search", 1, 1);
+        assert_matches!(crate::pipeline::response_pipeline::dispatch_pending(&p, true, &ctx).await, Err(crate::web::WebError::MaxUsesExceeded));
+        // Positive control: the same call not past the limit reaches the
+        // executor, which refuses it for its own reason (no search backend).
+        let ran = crate::pipeline::response_pipeline::dispatch_pending(&p, false, &ctx).await;
+        assert!(!matches!(ran, Err(crate::web::WebError::MaxUsesExceeded)), "{:?}", ran.err());
     }
 
     /// Regression: a non-streaming Anthropic-upstream response must have its
