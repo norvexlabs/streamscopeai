@@ -310,12 +310,13 @@ fn forget_pulls_gone(pulled: &BTreeSet<String>) {
     }
 }
 
-/// The sandbox's volumes of `root` among `all`: every client's home and the
-/// engine's cache (their names lead with the project's key).
-fn project_volumes(root: &Path, all: &[String]) -> Vec<String> {
-    let home = format!("{}-", super::home_volume_prefix(root));
-    let engine = super::engine_volume(root);
-    all.iter().filter(|v| v.starts_with(&home) || **v == engine).cloned().collect()
+/// The sandbox's volumes of the project keyed `key` among `all`: every
+/// client's home and the engine's cache (their names lead with the key), and
+/// the tools' state as `state` says.
+fn project_volumes(key: &str, all: &[String], state: &crate::sandbox::StatePrune) -> Vec<String> {
+    let home = format!("{}-", super::home_volume_prefix(key));
+    let engine = super::engine_volume(key);
+    all.iter().filter(|v| v.starts_with(&home) || **v == engine || super::state::pruned(v, Some(key), state)).cloned().collect()
 }
 
 fn volume_names() -> Result<Vec<String>> {
@@ -351,7 +352,8 @@ fn parse_volume_sizes(text: &str) -> BTreeMap<String, u64> {
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             let [name, _links, size] = f[..] else { return None };
-            (name.starts_with("ssai-home-") || name.starts_with("ssai-engine-")).then(|| Some((name.to_string(), parse_size(size)?)))?
+            (name.starts_with("ssai-home-") || name.starts_with("ssai-engine-") || name.starts_with(super::state::VOLUME_PREFIX))
+                .then(|| Some((name.to_string(), parse_size(size)?)))?
         })
         .collect()
 }
@@ -401,6 +403,9 @@ pub fn status() -> Result<()> {
     let by_id: BTreeMap<&str, &Image> = list.iter().map(|i| (i.id.as_str(), i)).collect();
     let (mut seen_images, mut seen_volumes) = (BTreeSet::new(), BTreeSet::new());
     let mut total = 0u64;
+    // The tools' state: listed, counted apart — a plain prune keeps it.
+    let mut state_total = 0u64;
+    let is_state = |v: &str| v.starts_with(super::state::VOLUME_PREFIX);
     let mut count = |id: &str, bytes: u64, seen: &mut BTreeSet<String>| {
         if seen.insert(id.to_string()) {
             total += bytes;
@@ -439,10 +444,18 @@ pub fn status() -> Result<()> {
             None => println!("  image   {name} — not on this machine"),
         }
         if let Some(root) = &record.project {
-            for volume in project_volumes(root, &volume_list) {
+            let all = &crate::sandbox::StatePrune::All;
+            for volume in project_volumes(&super::project_key(root), &volume_list, all) {
                 let size = volumes.get(&volume).copied().unwrap_or_default();
-                println!("  volume  {volume} — {}", human(size));
-                count(&volume, size, &mut seen_volumes);
+                if is_state(&volume) {
+                    if seen_volumes.insert(volume.clone()) {
+                        println!("  state   {volume} — {}", human(size));
+                        state_total += size;
+                    }
+                } else {
+                    println!("  volume  {volume} — {}", human(size));
+                    count(&volume, size, &mut seen_volumes);
+                }
             }
         }
     }
@@ -459,14 +472,22 @@ pub fn status() -> Result<()> {
             count(&image.id, adds, &mut seen_images);
         }
         for (volume, size) in other_volumes {
-            println!("  volume  {volume} — {}", human(*size));
-            count(volume, *size, &mut seen_volumes);
+            if is_state(volume) {
+                println!("  state   {volume} — {}", human(*size));
+                state_total += *size;
+            } else {
+                println!("  volume  {volume} — {}", human(*size));
+                count(volume, *size, &mut seen_volumes);
+            }
         }
     }
     println!(
         "Total: about {} — `ssai sandbox prune --project [<dir>]` removes one project's, `ssai sandbox prune` all of them.",
         human(total)
     );
+    if state_total > 0 {
+        println!("The tools' state (`state` above): about {}, kept by a prune unless `--state`.", human(state_total));
+    }
     Ok(())
 }
 
@@ -474,7 +495,7 @@ pub fn status() -> Result<()> {
 /// made it (its build, or a registry image its pull added) and no other
 /// project's record names it, the agent layers on it, and the project's
 /// volumes. Its record stays: it is what a changed image is compared with.
-pub fn prune_project(root: &Path) -> Result<()> {
+pub fn prune_project(root: &Path, state: &crate::sandbox::StatePrune) -> Result<()> {
     let mine = record_path(root)?;
     let records = all()?;
     let record = records.iter().find(|(p, _)| *p == mine).map(|(_, r)| r.clone());
@@ -503,7 +524,7 @@ pub fn prune_project(root: &Path) -> Result<()> {
     }
     forget_pulls_gone(&marked());
     let mut volumes = 0;
-    for volume in project_volumes(root, &volume_names()?) {
+    for volume in project_volumes(&super::project_key(root), &volume_names()?, state) {
         let ok = Command::new("podman")
             .args(["volume", "rm", &volume])
             .stdin(Stdio::null())
@@ -518,6 +539,12 @@ pub fn prune_project(root: &Path) -> Result<()> {
         }
     }
     eprintln!("ssai: removed {images} image(s) and {volumes} volume(s) of {}", root.display());
+    let key = super::project_key(root);
+    if *state == crate::sandbox::StatePrune::Keep
+        && volume_names().is_ok_and(|all| all.iter().any(|v| super::state::pruned(v, Some(&key), &crate::sandbox::StatePrune::All)))
+    {
+        eprintln!("ssai: the tools' state is kept (`--state` removes it too)");
+    }
     if !failed.is_empty() {
         bail!("could not remove (in use, or named by you too): {}", failed.join(", "));
     }
@@ -641,18 +668,29 @@ mod tests {
         assert_eq!(parse_size("3XB"), None);
     }
 
+    /// The tools' state goes only when asked, all of it or one client's,
+    /// and never another project's.
     #[test]
     fn a_projects_volumes_are_found_by_its_key_and_no_other_projects() {
-        let (a, b) = (Path::new("/w/a"), Path::new("/w/ab"));
+        use crate::sandbox::StatePrune;
+        use super::super::state::volume_name;
+        let (a, b) = ("0123456789abcdef", "0123456789abcdee");
         let all = vec![
             super::super::home_volume(a, "claude"),
             super::super::home_volume(a, "my-custom-tool"),
             super::super::engine_volume(a),
+            volume_name(a, "claude"),
+            volume_name(a, "codex"),
             super::super::home_volume(b, "claude"),
             super::super::engine_volume(b),
+            volume_name(b, "claude"),
             "ssai-home-unrelated".to_string(),
+            "ssai-state-unrelated-claude".to_string(),
         ];
-        assert_eq!(project_volumes(a, &all), all[..3].to_vec());
-        assert_eq!(project_volumes(b, &all), all[3..5].to_vec());
+        assert_eq!(project_volumes(a, &all, &StatePrune::Keep), all[..3].to_vec());
+        assert_eq!(project_volumes(a, &all, &StatePrune::All), all[..5].to_vec());
+        assert_eq!(project_volumes(a, &all, &StatePrune::Client("codex".into())), [&all[..3], &all[4..5]].concat());
+        assert_eq!(project_volumes(b, &all, &StatePrune::All), all[5..8].to_vec());
+        assert_eq!(project_volumes(b, &all, &StatePrune::Client("codex".into())), all[5..7].to_vec());
     }
 }

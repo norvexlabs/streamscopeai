@@ -239,6 +239,12 @@ fn token_egress_client(egress: Egress) -> Result<reqwest::Client, AppError> {
         crate::mcp::oauth_http::guarded_egress_builder(egress, TOKEN_MAX_REDIRECTS, ca.as_deref())
             .connect_timeout(s.upstream_connect_timeout)
             .timeout(TOKEN_REQUEST_TIMEOUT)
+            // No idle connection is kept: a mint is minutes apart per
+            // credential, so a pooled connection is one the endpoint has
+            // usually closed (servers close idle keep-alives well inside
+            // reqwest's 90 s), and a POST sent on it as the close lands fails
+            // and is not retried, since a POST is not idempotent.
+            .pool_max_idle_per_host(0)
             .tcp_nodelay(true)
             .build()
             .map_err(|e| AppError::Internal(format!("failed to build the token egress client: {e}")))
@@ -507,6 +513,51 @@ mod tests {
             format!("{refused}").contains("could not reach"),
             "expected the hop to be refused, got: {refused}"
         );
+        server.abort();
+    }
+
+    /// A server that answers one request per connection and closes the
+    /// connection when a second request arrives on it: an idle keep-alive
+    /// the server closes just as the client reuses it.
+    async fn one_request_per_connection_server() -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    // A second request on this connection is met with the close.
+                    let _ = sock.read(&mut buf).await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    /// Three mints in a row each reach the endpoint, even when it closes a
+    /// connection it already answered on: a mint never rides a pooled one.
+    #[tokio::test]
+    async fn a_mint_never_reuses_a_connection_the_endpoint_may_have_closed() {
+        let (port, server) = one_request_per_connection_server().await;
+        let url = format!("http://127.0.0.1:{port}/token");
+        for attempt in 1..=3 {
+            let served = post_token_form_guarded(&url, "the test endpoint", &[], listed())
+                .await
+                .unwrap_or_else(|e| panic!("mint {attempt} must reach the endpoint: {e}"));
+            assert_eq!(served.status, 200);
+        }
+        // The positive control: a pooled client reuses the connection, and
+        // the server's close fails its second POST.
+        let pooled = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(pooled.post(&url).send().await.is_ok());
+        assert!(pooled.post(&url).send().await.is_err(), "the pooled client reuses the connection the server closes");
         server.abort();
     }
 

@@ -18,8 +18,19 @@
 //!
 //! A path entry is a plain prefix of the URL's path, as the spec words it
 //! ("match anything after the path"): `example.com/blog` also matches
-//! `/blogroll`. The path is compared as the URL carries it (percent-encoded),
-//! so an entry path is matched as written in ASCII.
+//! `/blogroll`. An entry's path is put through the same URL parser as the
+//! URL it is compared with (non-ASCII and spaces percent-encoded, dot
+//! segments resolved, `\` read as `/`), and a percent-escape compares
+//! whatever the case of its hex digits.
+//!
+//! A port in an entry: an allowed entry with a port lets through that port
+//! only (an entry without one, any port); a blocked entry blocks its host on
+//! every port, the wider refusal. A wildcard path carries no `.` or `..`
+//! segment, which the parser would resolve across the wildcard.
+//!
+//! A URL with no host (`data:`, `javascript:`) is no domain's: an allowed
+//! list refuses it, a blocked list refuses it as a search hit (nothing
+//! checks a hit's scheme) and leaves a fetch to the fetcher's scheme check.
 //!
 //! Not a claim: the gateway does not apply the provider's organisation-level
 //! lists, nor check a request-level list against them.
@@ -57,6 +68,8 @@ struct Entry {
     /// The host as a URL carries it: punycode, case folded, no port, no
     /// trailing dot.
     domain: String,
+    /// The port the entry names, if any.
+    port: Option<u16>,
     /// The path after the domain, starting with `/`, when the entry has one.
     path: Option<String>,
 }
@@ -83,13 +96,23 @@ enum Op {
     Fetch,
 }
 
+impl Op {
+    /// Only a search matches a path entry: any other operation is read as a
+    /// fetch, the stricter rule.
+    fn of(operation: &str) -> Self {
+        if operation == "search" { Op::Search } else { Op::Fetch }
+    }
+}
+
 impl ClientDomains {
     /// Parse the definition's two members. `Ok(None)` when it sends neither
     /// (or an empty list); `Err` names what the spec refuses with a 400:
     /// both lists, a value that is not a list of strings, an entry with a
     /// scheme, no domain, a wildcard in its domain, or anything a URL would
-    /// not read as its host (userinfo, a query, a fragment, a space). Any
-    /// other domain is read as the host a URL carries (punycode, no port).
+    /// not read as its host (userinfo, a query, a fragment, a space, an
+    /// empty label, an empty port). Any other domain is read as the host a
+    /// URL carries (punycode, case folded), its port kept apart, and its path
+    /// as a URL's path.
     pub fn parse(
         allowed: Option<&serde_json::Value>,
         blocked: Option<&serde_json::Value>,
@@ -127,10 +150,15 @@ impl ClientDomains {
 
     /// Whether the client's list lets `url` through for `op`.
     fn permits(&self, url: &Url, op: Op) -> bool {
-        let Some(host) = url.host_str() else { return false };
+        // A URL with no host is no domain's: an allowed list never lets it
+        // through; a blocked one lets only a fetch through, which the
+        // fetcher's scheme check refuses — a search hit's scheme is checked
+        // nowhere else.
+        let Some(host) = url.host_str() else { return self.kind == Kind::Blocked && op == Op::Fetch };
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let path = url.path();
-        let listed = self.entries.iter().any(|e| e.matches(&host, path, op));
+        let path = upper_escapes(url.path());
+        let port = url.port_or_known_default();
+        let listed = self.entries.iter().any(|e| e.matches(&host, port, &path, op, &self.kind));
         match self.kind {
             Kind::Allowed => listed,
             Kind::Blocked => !listed,
@@ -141,13 +169,21 @@ impl ClientDomains {
 impl Entry {
     fn parse(text: &str) -> Result<Self, &'static str> {
         let text = text.trim();
-        if text.contains("://") {
-            return Err("a domain carries no scheme");
-        }
         let (domain, path) = match text.find('/') {
             Some(i) => (&text[..i], Some(&text[i..])),
             None => (text, None),
         };
+        // A scheme ends before the first `/` (`https://x`, `https:/x`); a
+        // `://` later is part of the path (`web.archive.org/web/*/https://x`).
+        if let Some(before) = domain.strip_suffix(':') {
+            return Err(if before.is_empty() {
+                "no domain"
+            } else if path.is_some_and(|p| p.starts_with('/')) && before.chars().all(|c| c.is_ascii_alphabetic()) {
+                "a domain carries no scheme"
+            } else {
+                "a port is empty"
+            });
+        }
         if domain.trim_end_matches('.').is_empty() {
             return Err("no domain");
         }
@@ -160,23 +196,32 @@ impl Entry {
         if path.is_some_and(|p| p.contains(['?', '#'])) {
             return Err("a path carries no query or fragment");
         }
+        if path.is_some_and(|p| p.contains('*') && p.split(['/', '\\']).any(|seg| seg == "." || seg == "..")) {
+            return Err("a wildcard path carries no `.` or `..` segment");
+        }
+        // The host and path as a URL carries them (punycode, case folded, the
+        // path percent-encoded and its dot segments resolved): a URL is
+        // compared in that form, so an entry written otherwise matches what it
+        // names.
+        let parsed = url::Url::parse(&format!("http://{domain}{}", path.unwrap_or("/"))).map_err(|_| "not a domain name")?;
+        let host = parsed.host_str().map(|h| h.trim_end_matches('.').to_string()).unwrap_or_default();
+        if host.is_empty() || host.split('.').any(str::is_empty) {
+            return Err("not a domain name");
+        }
+        // As written, not as the parser keeps it (it drops `:80` on http).
+        let port = domain.rsplit_once(':').filter(|_| !domain.ends_with(']')).and_then(|(_, p)| p.parse::<u16>().ok());
         // A bare `/` names the whole domain, as no path does.
-        let path = path.filter(|p| *p != "/");
-        // The host as a URL carries it (punycode, case folded, no port): a
-        // URL's host is compared in that form, so an entry written in Unicode
-        // or with a port matches what it names.
-        let domain = url::Url::parse(&format!("http://{domain}/"))
-            .ok()
-            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_string()))
-            .filter(|h| !h.is_empty())
-            .ok_or("not a domain name")?;
-        Ok(Self { domain, path: path.map(str::to_string) })
+        let path = path.map(|_| upper_escapes(parsed.path())).filter(|p| p != "/");
+        Ok(Self { domain: host, port, path })
     }
 
-    fn matches(&self, host: &str, path: &str, op: Op) -> bool {
+    fn matches(&self, host: &str, port: Option<u16>, path: &str, op: Op, kind: &Kind) -> bool {
         let covered = host == self.domain
             || host.strip_suffix(self.domain.as_str()).is_some_and(|rest| rest.ends_with('.'));
         if !covered {
+            return false;
+        }
+        if *kind == Kind::Allowed && self.port.is_some() && self.port != port {
             return false;
         }
         match (&self.path, op) {
@@ -185,6 +230,27 @@ impl Entry {
             (Some(pattern), Op::Search) => path_matches(pattern, path),
         }
     }
+}
+
+/// `path` with every percent-escape's hex digits upper-cased, the case a URL
+/// parser writes them in, so an entry written `%c3%a9` meets `%C3%A9`.
+fn upper_escapes(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit() {
+            out.push('%');
+            out.push(bytes[i + 1].to_ascii_uppercase() as char);
+            out.push(bytes[i + 2].to_ascii_uppercase() as char);
+            i += 3;
+        } else {
+            let ch = path[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8().max(1);
+        }
+    }
+    out
 }
 
 /// Whether `path` starts with `pattern`, each `*` in it standing for any
@@ -221,7 +287,7 @@ impl UrlFilter for ClientDomains {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<FilterVerdict, FilterError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let op = if ctx.operation == "fetch" { Op::Fetch } else { Op::Search };
+            let op = Op::of(ctx.operation);
             if self.permits(url, op) {
                 return Ok(FilterVerdict::Allow);
             }
@@ -271,13 +337,21 @@ mod tests {
         for bad in [
             "https://example.com", "*.example.com", "ex*.com", "", "/blog", "docs.example.com@evil.test",
             "example.com?x", "example.com#y", "exa mple.com", "example.com/search?q=", "example.com\\evil.test",
+            // An empty label, a one-slash scheme, an empty port, a wildcard
+            // path with a dot segment: each names nothing a URL carries, so it
+            // is refused rather than accepted as a list entry matching nothing.
+            ".evil.com", "evil..com", "\u{ff0e}evil.com", "https:/evil.com", "evil.com:", ":", "example.com/*/..", "example.com/docs/*/./x",
         ] {
             assert!(ClientDomains::parse(Some(&json!([bad])), None).is_err(), "{bad:?}");
         }
         assert!(ClientDomains::parse(Some(&json!("example.com")), None).is_err());
         assert!(ClientDomains::parse(Some(&json!([1])), None).is_err());
         // The positive control: the spec's own valid forms.
-        for good in ["example.com", "example.com/blog", "example.com/*", "example.com/*/articles", "Docs.Example.COM", "example.com:8443"] {
+        for good in [
+            "example.com", "example.com/blog", "example.com/*", "example.com/*/articles", "Docs.Example.COM", "example.com:8443",
+            // A `://` after the first `/` is part of the path.
+            "web.archive.org/web/*/https://example.com",
+        ] {
             assert!(ClientDomains::parse(Some(&json!([good])), None).is_ok(), "{good:?}");
         }
     }
@@ -314,8 +388,56 @@ mod tests {
         let f = blocked(&["bücher.example", "example.com:8443"]);
         assert!(!f.permits(&url("https://bücher.example/x"), Op::Fetch), "a Unicode entry blocks its punycode host");
         assert!(!f.permits(&url("https://xn--bcher-kva.example/x"), Op::Search));
-        assert!(!f.permits(&url("https://example.com/x"), Op::Fetch), "an entry's port is not part of the domain");
+        assert!(!f.permits(&url("https://example.com/x"), Op::Fetch), "a blocked entry's port blocks every port");
         assert!(f.permits(&url("https://other.example/x"), Op::Fetch));
+    }
+
+    /// An entry's path is read as the URL parser reads a URL's, so a blocked
+    /// path written in Unicode, with a space, dot segments, a backslash or
+    /// lowercase escapes blocks what it names (positive control: another
+    /// path is let through).
+    #[test]
+    fn an_entry_path_is_read_as_a_url_carries_it() {
+        let f = blocked(&["example.com/café", "example.com/my docs", "example.com/a/../secret", "example.com/admin\\x", "example.com/t%c3%a9"]);
+        for hit in ["https://example.com/café/menu", "https://example.com/my%20docs/a", "https://example.com/secret/x", "https://example.com/admin/x/y", "https://example.com/t%C3%A9/1"] {
+            assert!(!f.permits(&url(hit), Op::Search), "{hit}");
+        }
+        assert!(f.permits(&url("https://example.com/other"), Op::Search));
+        let archive = allowed(&["web.archive.org/web/*/https://example.com"]);
+        assert!(archive.permits(&url("https://web.archive.org/web/2024/https://example.com/x"), Op::Search));
+    }
+
+    /// An allowed entry's port lets through that port alone; a blocked one
+    /// blocks the host on every port.
+    #[test]
+    fn a_port_narrows_an_allowed_entry_and_never_a_blocked_one() {
+        let f = allowed(&["internal.example.com:8443", "plain.example.com:80"]);
+        assert!(f.permits(&url("https://internal.example.com:8443/x"), Op::Fetch));
+        assert!(!f.permits(&url("https://internal.example.com/x"), Op::Fetch));
+        assert!(!f.permits(&url("https://internal.example.com:1234/x"), Op::Fetch));
+        assert!(f.permits(&url("http://plain.example.com/x"), Op::Fetch), "the scheme's default port is the port");
+        assert!(!f.permits(&url("https://plain.example.com/x"), Op::Fetch));
+        let b = blocked(&["internal.example.com:8443"]);
+        assert!(!b.permits(&url("https://internal.example.com/x"), Op::Fetch));
+        assert!(b.permits(&url("https://other.example.com/x"), Op::Fetch));
+    }
+
+    /// A URL with no host is no domain's: an allowed list refuses it, a
+    /// blocked one leaves it to the scheme guards. Any operation but a
+    /// search is read as a fetch.
+    #[test]
+    fn a_url_without_a_host_and_an_unknown_operation_read_the_stricter_way() {
+        let data = url("data:text/plain,hi");
+        assert!(!allowed(&["example.com"]).permits(&data, Op::Fetch));
+        assert!(blocked(&["example.com"]).permits(&data, Op::Fetch), "left to the fetcher's scheme check");
+        assert!(!blocked(&["example.com"]).permits(&url("javascript:alert(1)"), Op::Search), "a search hit's scheme is checked nowhere else");
+        let err = |e: &str| ClientDomains::parse(None, Some(&json!([e]))).unwrap_err().to_string();
+        assert!(err("localhost:").contains("a port is empty"), "{}", err("localhost:"));
+        assert!(err("https:/evil.com").contains("no scheme"));
+        assert_eq!(Op::of("search"), Op::Search);
+        for other in ["fetch", "web_fetch", ""] {
+            assert_eq!(Op::of(other), Op::Fetch, "{other:?}");
+        }
     }
 
     #[test]
@@ -343,6 +465,18 @@ mod tests {
         "[a-c/]{0,4}"
     }
 
+    fn path_piece() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[a-c]{1,3}",
+            Just("é".to_string()),
+            Just("my docs".to_string()),
+            Just("%c3%a9".to_string()),
+            Just("%C3%A9".to_string()),
+            Just("..".to_string()),
+            Just(".".to_string()),
+        ]
+    }
+
     proptest! {
         /// A pattern without `*` matches exactly the paths it is a prefix of;
         /// with `*`, a path matches when its pieces occur in it in order, the
@@ -367,9 +501,30 @@ mod tests {
             prop_assert_eq!(path_matches(&pattern, &path), reference(&pieces, &path, true), "{} vs {}", pattern, path);
         }
 
+        /// The claim: an entry's path names what the URL parser makes of the
+        /// same text — a blocked `d/<p>` blocks a search of `https://d/<p>/…`
+        /// for a path of letters, non-ASCII text, spaces, escapes in either
+        /// case, `\\` and dot segments (positive control: another domain is
+        /// let through). Not claimed: an escaped unreserved character
+        /// (`%41`) meeting its plain form (`A`), which the parser keeps apart.
+        #[test]
+        fn an_entry_path_names_what_the_url_parser_makes_of_it(
+            pieces in prop::collection::vec(path_piece(), 1..5),
+            sep in prop::sample::select(vec!["/", "\\"]),
+        ) {
+            let path = pieces.join(sep);
+            let b = blocked(&[&format!("example.com/{path}")]);
+            let hit = url(&format!("https://example.com/{path}/z"));
+            prop_assert!(!b.permits(&hit, Op::Search), "{} vs {}", path, hit.path());
+            let elsewhere = url(&format!("https://other.example/{path}/z"));
+            prop_assert!(b.permits(&elsewhere, Op::Search));
+        }
+
         /// The domain match is exactly "the host is the domain or one of its
         /// subdomains", label by label: no host whose text merely ends with
         /// the domain's passes an allowed list, and none is blocked by it.
+        /// Not claimed: anything about a host or an entry the URL parser
+        /// refuses (an invalid punycode label), which is refused before.
         #[test]
         fn a_domain_entry_matches_exactly_itself_and_its_subdomains(
             domain in prop::collection::vec(label(), 1..3),
@@ -378,6 +533,11 @@ mod tests {
         ) {
             let domain = domain.join(".");
             let host = format!("{glue}{}", host.join("."));
+            // A host the URL parser refuses (an invalid punycode `xn--` label,
+            // which the glue can make) never reaches this match; every entry
+            // the generator makes is a domain the list accepts.
+            prop_assume!(Url::parse(&format!("https://{host}/p")).is_ok());
+            prop_assert!(Entry::parse(&domain).is_ok(), "{}", domain);
             let expect = host == domain || host.ends_with(&format!(".{domain}"));
             let u = url(&format!("https://{host}/p"));
             prop_assert_eq!(allowed(&[&domain]).permits(&u, Op::Fetch), expect);

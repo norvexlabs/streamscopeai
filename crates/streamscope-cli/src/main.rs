@@ -165,6 +165,10 @@ enum Command {
     /// PID 1 of a docker-sandbox container. Not for direct use.
     #[command(name = "__sandbox-init", hide = true)]
     SandboxInit { start_file: std::path::PathBuf },
+    /// Inside a docker-sandbox container, as the agent user: prepare the
+    /// tools' state volumes the start file names. Not for direct use.
+    #[command(name = "__sandbox-state", hide = true)]
+    SandboxState { start_file: std::path::PathBuf },
     /// Inside a docker-sandbox container, as the agent user: print what
     /// OpenCode's configs there do to the provisioned one. Not for direct use.
     #[command(name = "__opencode-check", hide = true)]
@@ -178,6 +182,10 @@ enum Command {
         /// A global provisioning: the config's own pins are judged too.
         #[arg(long)]
         global: bool,
+        /// The config is given inline (`OPENCODE_CONFIG_CONTENT`): judged as
+        /// the document OpenCode loads last.
+        #[arg(long)]
+        inline: bool,
     },
     /// Give back to the developer the files a docker-sandbox container wrote
     /// under `root` (run under `podman unshare`). Not for direct use.
@@ -270,10 +278,13 @@ fn main() {
         Command::JailExec { run, command } => finish(sandbox::jail_exec(run, command)),
         Command::JailRelay { guard, port, engine } => finish(sandbox::jail_relay(guard, *port, engine.as_deref())),
         Command::SandboxInit { start_file } => finish(sandbox::podman_init(start_file)),
+        Command::SandboxState { start_file } => finish(sandbox::podman_state(start_file)),
         Command::SandboxSweep { root, container_root_uid, container_root_gid } => {
             finish(sandbox::podman_sweep(root, *container_root_uid, *container_root_gid))
         }
-        Command::OpencodeCheck { provider, config, global } => finish(sandbox::opencode_check(provider, config, *global)),
+        Command::OpencodeCheck { provider, config, global, inline } => {
+            finish(sandbox::opencode_check(provider, config, *global, *inline))
+        }
         #[cfg(windows)]
         Command::SandboxSetup { request } => finish(sandbox::windows::setup::helper(request)),
         #[cfg(not(windows))]
@@ -343,7 +354,7 @@ fn on_cli_thread<T: Send + 'static>(work: impl FnOnce() -> anyhow::Result<T> + S
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-/// Run an async subcommand. `RunConfined`, `SandboxInit`, `SandboxSweep`,
+/// Run an async subcommand. `RunConfined`, `SandboxInit`, `SandboxState`, `SandboxSweep`,
 /// `OpencodeCheck`, `SandboxSetup`, `SandboxHost`, `Jaild`, `JailExec` and `JailRelay` are handled in `main` before
 /// the runtime starts, so they never reach here.
 async fn dispatch(command: Command) -> anyhow::Result<()> {
@@ -384,6 +395,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         | Command::JailExec { .. }
         | Command::JailRelay { .. }
         | Command::SandboxInit { .. }
+        | Command::SandboxState { .. }
         | Command::SandboxSweep { .. }
         | Command::OpencodeCheck { .. }
         | Command::SandboxSetup { .. }

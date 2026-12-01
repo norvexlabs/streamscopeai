@@ -37,7 +37,9 @@ pub struct AgentProfile {
     /// Windows, where the client runs as the sandbox account and the
     /// account's own profile holds its state: each entry points the client
     /// at its configuration among the developer's folders.
-    #[cfg_attr(not(windows), allow(dead_code, reason = "the Windows column, for the run as the sandbox account"))]
+    /// Its `var`s are also where a client reads its configuration on every
+    /// system when the developer sets one: the end-of-run report reads the
+    /// client's settings there ([`super::config_watch`]).
     pub windows_config: &'static [WindowsConfig],
     /// Windows: arguments put before the client's own.
     #[cfg_attr(not(windows), allow(dead_code, reason = "the Windows column, for the run as the sandbox account"))]
@@ -54,7 +56,193 @@ pub struct AgentProfile {
     /// grant gives the account, unless the run sets the variable itself.
     #[cfg_attr(not(windows), allow(dead_code, reason = "the Windows column, for the run as the sandbox account"))]
     pub windows_skills: Option<&'static str>,
+    /// The configuration that can make the client run a command the next
+    /// time it starts — confined or not: what `run` reports a run changed
+    /// ([`super::config_watch`]).
+    pub runs_commands: &'static [RunsCommands],
+    /// The container sandbox: where the client keeps its state, in a volume
+    /// of its own per project ([`ContainerState`]). `None`: its home files
+    /// are mounted read-only into a home that is the project's alone.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "the container sandbox is Linux-only"))]
+    pub container: Option<&'static ContainerState>,
 }
+
+/// Where the container sandbox keeps a client's state — a volume of the
+/// project's, mounted at `/ssai-state/<the client's first name>` — and how
+/// the gateway's settings reach the client there: through a layer it reads
+/// above (or instead of) the developer's own file, never written into the
+/// volume.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "the container sandbox is Linux-only"))]
+pub struct ContainerState {
+    /// `(variable, folder under the volume)`: the variables that move the
+    /// client's state into its volume (`""` is the volume's top).
+    pub vars: &'static [(&'static str, &'static str)],
+    /// `(~/…, folder under the volume)`: home folders linked into the volume,
+    /// for a client no variable moves.
+    pub links: &'static [(&'static str, &'static str)],
+    /// `(~/…, file at the volume's top, its first text)`: home files linked
+    /// into the volume, for a client no variable moves; the file is made with
+    /// that text when absent (a client may refuse a link to no file).
+    pub file_links: &'static [(&'static str, &'static str, &'static str)],
+    /// `(~/… as the client's record names the file, layer)`: how each home
+    /// file the client is provisioned with reaches it. Every home file of a
+    /// seeded template has one (locked by
+    /// `every_home_file_of_a_client_with_a_container_row_has_a_layer`).
+    pub layers: &'static [(&'static str, Layer)],
+    /// `(file under the volume, key)`: a JSON file whose top-level `key` is
+    /// set to `true` when absent — the first-run state the client asks for.
+    pub seed: &'static [(&'static str, &'static str)],
+}
+
+/// How the gateway's part of a provisioned file (its projection,
+/// [`crate::writer::project`]) reaches a client in the container.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "the container sandbox is Linux-only"))]
+pub enum Layer {
+    /// A file the client reads above the developer's own, at this path,
+    /// written by init as the container's root (the agent cannot change it).
+    Managed(&'static str),
+    /// A settings file the client reads above the developer's own wherever
+    /// `var` names it: written by init as root under `/etc/ssai-layer`. With
+    /// `defaults`, the leaves under those pointers go instead to a file the
+    /// client reads BELOW the developer's own, named by the defaults
+    /// variable — the model, so a pick the developer saves is kept.
+    Settings { var: &'static str, defaults: Option<(&'static str, &'static [&'static str])> },
+    /// Its variables, as the client's environment (an env file).
+    Env,
+    /// Its text, in this variable.
+    Content(&'static str),
+    /// Each top-level entry, as the variable `prefix` + its key (uppercased,
+    /// `-` as `_`): a scalar as its text, anything else as JSON — or, with
+    /// `rest`, every entry that is not a scalar goes instead to a file at
+    /// that path, written by init as root, in the file's own format. With
+    /// `lines`, the setting of that key — a list of `NAME=value` lines, which
+    /// the client sets as its environment (Aider's `set-env`) — gives those
+    /// variables themselves: as one variable, it would replace the list the
+    /// developer's own file holds instead of adding to it.
+    Vars { prefix: &'static str, rest: Option<&'static str>, lines: Option<&'static str> },
+    /// The provisioned file itself, mounted read-only at this path under the
+    /// volume: for a client with no layer above its own file, the gateway's
+    /// settings ARE its file (the rest of it the developer's own, kept).
+    Bound(&'static str),
+}
+
+/// A configuration file, or folder, whose content can make a client run a
+/// command when it next starts: a hook, an MCP server's command, a plugin, a
+/// permission to run commands unasked, a folder of hook scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunsCommands {
+    /// `~/…`: under the home; `%APPDATA%/…`: under the roaming folder, on
+    /// Windows; `./…`: under the project root and the folder the run starts
+    /// in (not the folders between). Ending in `/`: a folder, its entries
+    /// watched.
+    pub path: &'static str,
+    /// The settings in the file that do, each a path of keys
+    /// ([`ANY_KEY`] standing for every key at its level); none: the whole
+    /// file. Read by the file's extension: `.json`/`.jsonc`, `.toml`,
+    /// `.yaml`/`.yml`; a `.env` file as its `NAME=value` lines.
+    pub keys: &'static [&'static [&'static str]],
+}
+
+/// In a [`RunsCommands`] key path: every key at that level — a client's
+/// per-project settings (Claude Code's `~/.claude.json` `projects`), which
+/// the agent may write for any project, not only the run's.
+pub const ANY_KEY: &str = "*";
+
+const CLAUDE_SETTINGS: &[&[&str]] = &[
+    &["hooks"],
+    &["apiKeyHelper"],
+    &["statusLine"],
+    &["env"],
+    &["permissions"],
+    &["enabledPlugins"],
+    &["extraKnownMarketplaces"],
+    &["enableAllProjectMcpServers"],
+    &["enabledMcpjsonServers"],
+    &["awsAuthRefresh"],
+    &["awsCredentialExport"],
+    &["otelHeadersHelper"],
+    &["fileSuggestion"],
+    // Its own sandbox's switches, which let commands run unasked.
+    &["sandbox"],
+];
+const CLAUDE_STATE: &[&[&str]] = &[
+    &["mcpServers"],
+    &["projects", ANY_KEY, "mcpServers"],
+    &["projects", ANY_KEY, "enabledMcpjsonServers"],
+    &["projects", ANY_KEY, "allowedTools"],
+    // A trusted folder's own hooks and MCP servers run without the prompt.
+    &["projects", ANY_KEY, "hasTrustDialogAccepted"],
+];
+const CODEX_CONFIG: &[&[&str]] = &[
+    &["mcp_servers"],
+    &["notify"],
+    &["profile"],
+    &["hooks"],
+    &["profiles"],
+    &["projects"],
+    &["approval_policy"],
+    &["sandbox_mode"],
+    &["shell_environment_policy"],
+    &["sandbox_workspace_write"],
+];
+const GEMINI_SETTINGS: &[&[&str]] = &[
+    &["mcpServers"],
+    &["mcp"],
+    &["hooks"],
+    &["tools"],
+    // Not all of `security`: signing in writes its `auth`.
+    &["security", "folderTrust"],
+    &["security", "enablePermanentToolApproval"],
+    // The flat keys of the older format, which the client still reads.
+    &["toolDiscoveryCommand"],
+    &["toolCallCommand"],
+    &["allowMCPServers"],
+    &["autoAccept"],
+    &["coreTools"],
+    &["excludeTools"],
+];
+const OPENCODE_CONFIG: &[&[&str]] = &[
+    &["mcp"],
+    &["plugin"],
+    &["provider"],
+    &["formatter"],
+    &["lsp"],
+    &["permission"],
+    &["agent"],
+    &["command"],
+    // The same, as the 2.x configuration spells them.
+    &["plugins"],
+    &["providers"],
+    &["permissions"],
+    &["agents"],
+    &["policies"],
+    &["experimental"],
+];
+// `<<`: a YAML merge, which the client applies and which could bring any key.
+const AIDER_CONFIG: &[&[&str]] = &[
+    &["lint-cmd"],
+    &["test-cmd"],
+    &["auto-lint"],
+    &["auto-test"],
+    &["yes-always"],
+    // A file of commands run at start, `/run` included; another `.env`.
+    &["load"],
+    &["env-file"],
+    &["<<"],
+];
+const AIDER_ENV: &[&[&str]] =
+    &[
+        &["AIDER_LINT_CMD"],
+        &["AIDER_TEST_CMD"],
+        &["AIDER_AUTO_TEST"],
+        &["AIDER_YES_ALWAYS"],
+        &["AIDER_AUTO_LINT"],
+        &["AIDER_LOAD"],
+        &["AIDER_ENV_FILE"],
+    ];
+const GOOSE_CONFIG: &[&[&str]] = &[&["extensions"], &["GOOSE_MODE"]];
+const CRUSH_CONFIG: &[&[&str]] = &[&["mcp"], &["lsp"], &["permissions"], &["hooks"]];
 
 /// One configuration variable of the Windows column: `var` is set to
 /// `value`, and `granted` (relative to it, `""` for the value itself) is the
@@ -190,6 +378,155 @@ pub const OPENCODE_ENGINE: EngineSpec = EngineSpec {
     upgrade_hint: "npm install -g --allow-scripts=@opencode/cli @opencode/cli",
 };
 
+/// Folders no grant reaches, a learned one included: Claude Code's native
+/// install keeps the program there (`versions/<v>`), which the developer
+/// next runs unconfined. Kept out of Claude's `state_dirs` too.
+#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code, reason = "read by the Landlock and jail allow-list"))]
+pub const NEVER_WRITTEN: &[&str] = &["~/.local/share/claude"];
+
+/// Claude Code: its whole state under `CLAUDE_CONFIG_DIR`, the gateway in a
+/// managed-settings drop-in (above every other scope).
+const CLAUDE_CONTAINER: ContainerState = ContainerState {
+    vars: &[("CLAUDE_CONFIG_DIR", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[("~/.claude/settings.json", Layer::Managed("/etc/claude-code/managed-settings.d/ssai.json"))],
+    seed: &[(".claude.json", "hasCompletedOnboarding")],
+};
+
+/// Codex: `CODEX_HOME`, the gateway in the managed configuration layer.
+const CODEX_CONTAINER: ContainerState = ContainerState {
+    vars: &[("CODEX_HOME", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[("~/.codex/config.toml", Layer::Managed("/etc/codex/managed_config.toml"))],
+    seed: &[],
+};
+
+/// Gemini CLI: `GEMINI_CLI_HOME` (it keeps `.gemini/` inside); the gateway
+/// as system settings, its model as system defaults (below the developer's
+/// own, so `/model` sticks); the `.env` as the environment.
+const GEMINI_CONTAINER: ContainerState = ContainerState {
+    vars: &[("GEMINI_CLI_HOME", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[
+        (
+            "~/.gemini/settings.json",
+            Layer::Settings {
+                var: "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+                defaults: Some(("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", &["/model", "/agents"])),
+            },
+        ),
+        ("~/.gemini/.env", Layer::Env),
+    ],
+    seed: &[],
+};
+
+/// Qwen Code: `QWEN_HOME`; the `.env` as the environment (the developer's
+/// own `model.name` outranks `OPENAI_MODEL`, so `/model` sticks), the
+/// settings as system settings.
+const QWEN_CONTAINER: ContainerState = ContainerState {
+    vars: &[("QWEN_HOME", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[
+        ("~/.qwen/.env", Layer::Env),
+        ("~/.qwen/settings.json", Layer::Settings { var: "QWEN_CODE_SYSTEM_SETTINGS_PATH", defaults: None }),
+    ],
+    seed: &[],
+};
+
+/// OpenCode: no one variable moves its state — its four XDG folders are
+/// linked into the volume (never `XDG_*`, which every tool reads); the
+/// gateway in `OPENCODE_CONFIG_CONTENT`, above its global and project
+/// configs.
+const OPENCODE_CONTAINER: ContainerState = ContainerState {
+    vars: &[],
+    links: &[
+        ("~/.config/opencode", "config"),
+        ("~/.local/share/opencode", "share"),
+        ("~/.local/state/opencode", "state"),
+        ("~/.cache/opencode", "cache"),
+    ],
+    file_links: &[],
+    layers: &[("~/.config/opencode/opencode.json", Layer::Content("OPENCODE_CONFIG_CONTENT"))],
+    seed: &[],
+};
+
+/// Open Code Review: `OCR_HOME`. Its config file outranks every variable it
+/// reads, so the gateway's settings are that file, mounted read-only.
+const OCR_CONTAINER: ContainerState = ContainerState {
+    vars: &[("OCR_HOME", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[("~/.opencodereview/config.json", Layer::Bound("config.json"))],
+    seed: &[],
+};
+
+/// Goose: `GOOSE_PATH_ROOT`; the gateway as variables (goose reads a key's
+/// uppercased name from the environment before any config file — its
+/// `GOOSE_MODEL` over a `providers.<p>.model` the developer's own file holds,
+/// measured with goose 1.61 and checked by the docker sandbox smoke), its
+/// extensions and providers in its system config, the lowest of its files.
+const GOOSE_CONTAINER: ContainerState = ContainerState {
+    vars: &[("GOOSE_PATH_ROOT", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[
+        ("~/.config/goose/config.yaml", Layer::Vars { prefix: "", rest: Some("/etc/goose/config.yaml"), lines: None }),
+        ("~/.config/goose/secrets.yaml", Layer::Vars { prefix: "", rest: None, lines: None }),
+    ],
+    seed: &[],
+};
+
+/// Crush: its global config and data folders; the gateway in its system
+/// config, the lowest of its files (every file of the developer's outranks
+/// it, as natively).
+const CRUSH_CONTAINER: ContainerState = ContainerState {
+    vars: &[("CRUSH_GLOBAL_CONFIG", "config"), ("CRUSH_GLOBAL_DATA", "data")],
+    links: &[],
+    file_links: &[],
+    layers: &[("~/.config/crush/crush.json", Layer::Managed("/etc/crush/crush.json"))],
+    seed: &[],
+};
+
+/// Continue (`cn`): `CONTINUE_GLOBAL_DIR`. Its config file is the only one
+/// it reads, so the gateway's settings are that file, mounted read-only.
+const CONTINUE_CONTAINER: ContainerState = ContainerState {
+    vars: &[("CONTINUE_GLOBAL_DIR", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[("~/.continue/config.yaml", Layer::Bound("config.yaml"))],
+    seed: &[],
+};
+
+/// Mistral Vibe: `VIBE_HOME`; the gateway as `VIBE_*` variables (above its
+/// config files), the key from the `.env`.
+const VIBE_CONTAINER: ContainerState = ContainerState {
+    vars: &[("VIBE_HOME", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[("~/.vibe/config.toml", Layer::Vars { prefix: "VIBE_", rest: None, lines: None }), ("~/.vibe/.env", Layer::Env)],
+    seed: &[],
+};
+
+/// Aider: no variable moves its state — `~/.aider` and the developer's own
+/// `~/.aider.conf.yml` are linked into the volume; the gateway as `AIDER_*`
+/// variables (above every `.aider.conf.yml`), its model metadata a file the
+/// variable names.
+const AIDER_CONTAINER: ContainerState = ContainerState {
+    vars: &[],
+    links: &[("~/.aider", "aider")],
+    // Aider refuses a config file that is no mapping: an empty one included.
+    file_links: &[("~/.aider.conf.yml", "aider.conf.yml", "{}\n")],
+    layers: &[
+        ("~/.aider.conf.yml", Layer::Vars { prefix: "AIDER_", rest: None, lines: Some("set-env") }),
+        ("~/.aider.model.metadata.json", Layer::Settings { var: "AIDER_MODEL_METADATA_FILE", defaults: None }),
+    ],
+    seed: &[],
+};
+
 /// Built-in per-agent profiles. Derived from the clients Streamscope provisions
 /// (`seeds/client_profiles/`) and cross-checked against
 /// the per-OS profiles. Network is NOT here — every client's single allowed
@@ -203,7 +540,9 @@ pub const AGENTS: &[AgentProfile] = &[
             "~/.claude.json.lock",
             "~/.config/claude",
             "~/.cache/claude",
-            "~/.local/share/claude",
+            // Not `~/.local/share/claude`: the native install keeps the
+            // program there (`versions/<v>`), read + execute only, so the
+            // agent cannot replace what the developer next runs unconfined.
             "~/.local/state/claude",
             "~/.mcp.json",
         ],
@@ -217,6 +556,25 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[(".claude.json", "hasCompletedOnboarding")],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.claude/settings.json", keys: CLAUDE_SETTINGS },
+            RunsCommands { path: "~/.claude.json", keys: CLAUDE_STATE },
+            // Where it keeps `.claude.json` under its own folder (Windows).
+            RunsCommands { path: "~/.claude/.claude.json", keys: CLAUDE_STATE },
+            // What is installed and where from — not the marketplaces' own
+            // clones or refresh times, which Claude Code updates itself.
+            RunsCommands { path: "~/.claude/plugins/installed_plugins.json", keys: &[] },
+            RunsCommands { path: "~/.claude/plugins/known_marketplaces.json", keys: &[&[ANY_KEY, "source"], &[ANY_KEY, "installLocation"]] },
+            // The clones plugins are installed and updated from.
+            RunsCommands { path: "~/.claude/plugins/marketplaces/", keys: &[] },
+            RunsCommands { path: "~/.claude/plugins/cache/", keys: &[] },
+            RunsCommands { path: "~/.claude/hooks/", keys: &[] },
+            RunsCommands { path: "./.claude/hooks/", keys: &[] },
+            RunsCommands { path: "./.claude/settings.json", keys: CLAUDE_SETTINGS },
+            RunsCommands { path: "./.claude/settings.local.json", keys: CLAUDE_SETTINGS },
+            RunsCommands { path: "./.mcp.json", keys: &[&["mcpServers"]] },
+        ],
+        container: Some(&CLAUDE_CONTAINER),
     },
     AgentProfile {
         names: &["codex"],
@@ -233,6 +591,13 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &["-c", "sandbox_mode=danger-full-access"],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.codex/config.toml", keys: CODEX_CONFIG },
+            // The commands approved to run unasked ("approve and remember").
+            RunsCommands { path: "~/.codex/rules/", keys: &[] },
+            RunsCommands { path: "./.codex/config.toml", keys: CODEX_CONFIG },
+        ],
+        container: Some(&CODEX_CONTAINER),
     },
     AgentProfile {
         names: &["gemini", "gemini-cli"],
@@ -246,6 +611,15 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.gemini/settings.json", keys: GEMINI_SETTINGS },
+            RunsCommands { path: "~/.gemini/extensions/", keys: &[] },
+            // A trusted folder's own settings (its MCP servers) are loaded.
+            RunsCommands { path: "~/.gemini/trustedFolders.json", keys: &[] },
+            RunsCommands { path: "./.gemini/settings.json", keys: GEMINI_SETTINGS },
+            RunsCommands { path: "./.gemini/extensions/", keys: &[] },
+        ],
+        container: Some(&GEMINI_CONTAINER),
     },
     AgentProfile {
         names: &["qwen", "qwen-code"],
@@ -259,6 +633,14 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.qwen/settings.json", keys: GEMINI_SETTINGS },
+            RunsCommands { path: "~/.qwen/extensions/", keys: &[] },
+            RunsCommands { path: "~/.qwen/trustedFolders.json", keys: &[] },
+            RunsCommands { path: "./.qwen/settings.json", keys: GEMINI_SETTINGS },
+            RunsCommands { path: "./.qwen/extensions/", keys: &[] },
+        ],
+        container: Some(&QWEN_CONTAINER),
     },
     AgentProfile {
         names: &["opencode"],
@@ -288,6 +670,24 @@ pub const AGENTS: &[AgentProfile] = &[
         // paths add to the ones its files give (2.x — 1.x, which runs here
         // only for the commands that start no engine, takes them in place).
         windows_skills: Some("OPENCODE_CONFIG_CONTENT"),
+        runs_commands: &[
+            RunsCommands { path: "~/.config/opencode/opencode.json", keys: OPENCODE_CONFIG },
+            RunsCommands { path: "~/.config/opencode/opencode.jsonc", keys: OPENCODE_CONFIG },
+            RunsCommands { path: "~/.config/opencode/config.json", keys: OPENCODE_CONFIG },
+            RunsCommands { path: "~/.config/opencode/plugin/", keys: &[] },
+            RunsCommands { path: "~/.config/opencode/plugins/", keys: &[] },
+            RunsCommands { path: "~/.config/opencode/tool/", keys: &[] },
+            RunsCommands { path: "~/.config/opencode/tools/", keys: &[] },
+            RunsCommands { path: "./opencode.json", keys: OPENCODE_CONFIG },
+            RunsCommands { path: "./opencode.jsonc", keys: OPENCODE_CONFIG },
+            RunsCommands { path: "./.opencode/opencode.json", keys: OPENCODE_CONFIG },
+            RunsCommands { path: "./.opencode/opencode.jsonc", keys: OPENCODE_CONFIG },
+            RunsCommands { path: "./.opencode/plugin/", keys: &[] },
+            RunsCommands { path: "./.opencode/plugins/", keys: &[] },
+            RunsCommands { path: "./.opencode/tool/", keys: &[] },
+            RunsCommands { path: "./.opencode/tools/", keys: &[] },
+        ],
+        container: Some(&OPENCODE_CONTAINER),
     },
     AgentProfile {
         names: &["goose"],
@@ -310,6 +710,14 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.config/goose/config.yaml", keys: GOOSE_CONFIG },
+            RunsCommands { path: "~/.config/goose/permission.yaml", keys: &[] },
+            // Where it keeps it on Windows (`GOOSE_PATH_ROOT`).
+            RunsCommands { path: "%APPDATA%/Block/goose/config/config.yaml", keys: GOOSE_CONFIG },
+            RunsCommands { path: "%APPDATA%/Block/goose/config/permission.yaml", keys: &[] },
+        ],
+        container: Some(&GOOSE_CONTAINER),
     },
     AgentProfile {
         // Open Code Review keeps its config, sessions and rules under one
@@ -327,6 +735,8 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[],
+        container: Some(&OCR_CONTAINER),
     },
     AgentProfile {
         names: &["aider"],
@@ -342,6 +752,14 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.aider.conf.yml", keys: AIDER_CONFIG },
+            RunsCommands { path: "./.aider.conf.yml", keys: AIDER_CONFIG },
+            // The same options as variables, read from these `.env` files.
+            RunsCommands { path: "~/.env", keys: AIDER_ENV },
+            RunsCommands { path: "./.env", keys: AIDER_ENV },
+        ],
+        container: Some(&AIDER_CONTAINER),
     },
     AgentProfile {
         // The Continue CLI (`cn`). Its hub call (api.continue.dev) is refused by
@@ -358,6 +776,14 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.continue/config.yaml", keys: &[&["mcpServers"]] },
+            RunsCommands { path: "~/.continue/config.json", keys: &[&["experimental", "modelContextProtocolServers"]] },
+            RunsCommands { path: "~/.continue/mcpServers/", keys: &[] },
+            RunsCommands { path: "~/.continue/permissions.yaml", keys: &[] },
+            RunsCommands { path: "./.continue/mcpServers/", keys: &[] },
+        ],
+        container: Some(&CONTINUE_CONTAINER),
     },
     AgentProfile {
         names: &["crush"],
@@ -371,6 +797,13 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.config/crush/crush.json", keys: CRUSH_CONFIG },
+            RunsCommands { path: "~/.local/share/crush/crush.json", keys: CRUSH_CONFIG },
+            RunsCommands { path: "./crush.json", keys: CRUSH_CONFIG },
+            RunsCommands { path: "./.crush.json", keys: CRUSH_CONFIG },
+        ],
+        container: Some(&CRUSH_CONTAINER),
     },
     AgentProfile {
         names: &["vibe"],
@@ -383,6 +816,11 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
+        runs_commands: &[
+            RunsCommands { path: "~/.vibe/config.toml", keys: &[&["mcp_servers"], &["tools"]] },
+            RunsCommands { path: "./.vibe/config.toml", keys: &[&["mcp_servers"], &["tools"]] },
+        ],
+        container: Some(&VIBE_CONTAINER),
     },
 ];
 
@@ -661,6 +1099,109 @@ mod tests {
 
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A folder under a client's volume, as a row names one: relative,
+    /// plain components only.
+    fn plain_under(path: &str) -> bool {
+        !path.starts_with('/') && std::path::Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    }
+
+    #[test]
+    fn the_container_rows_are_well_formed() {
+        for agent in AGENTS {
+            let Some(row) = agent.container else { continue };
+            assert!(!row.vars.is_empty() || !row.links.is_empty() || !row.file_links.is_empty(), "{:?} moves no state", agent.names);
+            for (var, under) in row.vars {
+                assert!(!var.is_empty() && var.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_' || ch.is_ascii_digit()), "{var}");
+                assert!(under.is_empty() || plain_under(under), "{under}");
+            }
+            // A file's link goes to the volume's top: nothing makes a folder
+            // for it.
+            for (_, under, _) in row.file_links {
+                assert!(!under.contains('/'), "{under}");
+            }
+            for (home, under) in row.links.iter().copied().chain(row.file_links.iter().map(|(h, u, _)| (*h, *u))) {
+                assert!(home.strip_prefix("~/").is_some_and(plain_under) && plain_under(under), "{home} → {under}");
+            }
+            for (file, layer) in row.layers {
+                assert!(file.strip_prefix("~/").is_some_and(plain_under), "{file}");
+                match layer {
+                    // In the container's own system folders, never under a
+                    // home or the volumes.
+                    Layer::Managed(at) => assert!(at.starts_with("/etc/") && !at.contains(".."), "{at}"),
+                    Layer::Settings { var, defaults } => {
+                        assert!(var.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_'), "{var}");
+                        for pointer in defaults.iter().flat_map(|(_, p)| p.iter()) {
+                            assert!(pointer.starts_with('/') && pointer.len() > 1, "{pointer}");
+                        }
+                    }
+                    Layer::Bound(at) => assert!(plain_under(at), "{at}"),
+                    Layer::Vars { prefix, rest, lines } => {
+                        assert!(lines.is_none_or(|k| !k.is_empty()), "{lines:?}");
+                        assert!(prefix.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_'), "{prefix}");
+                        assert!(rest.is_none_or(|at| at.starts_with("/etc/") && !at.contains("..")), "{rest:?}");
+                    }
+                    Layer::Env | Layer::Content(_) => {}
+                }
+            }
+            for (file, key) in row.seed {
+                assert!(plain_under(file) && !key.is_empty(), "{file}");
+            }
+        }
+    }
+
+    /// The layers name every home file a client with a row is provisioned
+    /// with, its templates' and their companions' alike: a file without one
+    /// would reach the container no more, and the client would run without
+    /// the gateway's settings.
+    #[test]
+    fn every_home_file_of_a_client_with_a_container_row_has_a_layer() {
+        // Compiled in, so the test runs where the tree is not (a FreeBSD or
+        // Windows test host). Keep in sync with `seeds/client_profiles/`
+        // (locked by the count below).
+        const SEEDS: &[&str] = &[
+            include_str!("../../../../seeds/client_profiles/aider.json"),
+            include_str!("../../../../seeds/client_profiles/claude-code.json"),
+            include_str!("../../../../seeds/client_profiles/claude-desktop.json"),
+            include_str!("../../../../seeds/client_profiles/cline.json"),
+            include_str!("../../../../seeds/client_profiles/codex.json"),
+            include_str!("../../../../seeds/client_profiles/continue.json"),
+            include_str!("../../../../seeds/client_profiles/crush.json"),
+            include_str!("../../../../seeds/client_profiles/curl-generic.json"),
+            include_str!("../../../../seeds/client_profiles/cursor.json"),
+            include_str!("../../../../seeds/client_profiles/gemini-cli.json"),
+            include_str!("../../../../seeds/client_profiles/goose.json"),
+            include_str!("../../../../seeds/client_profiles/open-code-review.json"),
+            include_str!("../../../../seeds/client_profiles/opencode.json"),
+            include_str!("../../../../seeds/client_profiles/qwen-code.json"),
+            include_str!("../../../../seeds/client_profiles/vibe.json"),
+            include_str!("../../../../seeds/client_profiles/zed.json"),
+        ];
+        let on_disk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seeds/client_profiles");
+        if let Ok(dir) = std::fs::read_dir(&on_disk) {
+            assert_eq!(dir.filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "json"))).count(), SEEDS.len(), "a seed is missing from SEEDS");
+        }
+        let mut checked = 0;
+        for text in SEEDS {
+            let seed: serde_json::Value = serde_json::from_str(text).unwrap();
+            let named = |k: &str| seed[k].as_str().and_then(agent_for);
+            let Some(agent) = named("launch_command").or_else(|| named("id")) else { continue };
+            let Some(row) = agent.container else { continue };
+            for t in seed["templates"].as_array().unwrap() {
+                let companions = t["companions"].as_array().into_iter().flatten();
+                // A text companion is shown, never written.
+                let files = std::iter::once(&t["filename"])
+                    .chain(companions.filter(|c| c["format"] != "text").map(|c| &c["path"]))
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|f| f.starts_with("~/"));
+                for file in files {
+                    assert!(row.layers.iter().any(|(f, _)| *f == file), "{:?}: {file} has no layer", agent.names);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 6, "the seeds were not read: {checked}");
     }
 
     #[test]

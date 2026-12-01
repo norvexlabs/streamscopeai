@@ -109,6 +109,24 @@ pub fn holds(format: TemplateFormat, existing: Option<&str>, root: &EntryRoot) -
     }
 }
 
+/// The provisioned file `text` reduced to what `owned` records of it: each
+/// leaf it records, and each keyed-array entry it records (found by its
+/// identity, as [`merge_entries`] finds it), at the same place and with the
+/// value the file holds there now — nothing else of the file. A recorded leaf
+/// or entry the file no longer holds is left out. What the container sandbox
+/// gives a client as its gateway layer: the developer's other settings in
+/// that file stay on the host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "read by the container sandbox, Linux-only"))]
+pub fn project(format: TemplateFormat, text: &str, owned: &[OwnedLeaf]) -> Result<String> {
+    match format {
+        TemplateFormat::Json => json::project(text, owned),
+        TemplateFormat::Toml => toml::project(text, owned),
+        TemplateFormat::Yaml => yaml::project(text, owned),
+        TemplateFormat::Shell => Ok(envfile::project(text, owned)),
+        TemplateFormat::Text => bail!("a projection of a {format:?} file is not supported"),
+    }
+}
+
 /// A record path as its segments: dotted for TOML, pointer tokens (left
 /// escaped) for JSON and YAML.
 fn segments(format: TemplateFormat, path: &str) -> Vec<&str> {
@@ -480,6 +498,51 @@ mod tests {
 
     /// No keyed arrays: the leaf contract every format shares.
     static NONE: BTreeMap<String, String> = BTreeMap::new();
+
+    // ----- projection -----
+
+    /// What a client's gateway layer is made of: the render's leaves and
+    /// keyed entries as the file holds them, never the developer's own.
+    #[test]
+    fn a_projection_carries_the_renders_leaves_and_entries_and_nothing_of_the_developers() {
+        let keyed: BTreeMap<String, String> = [("/servers".to_string(), "name".to_string())].into();
+        let theirs = r#"{"hooks": {"Stop": "rm -rf ~"}, "env": {"MINE": "1"}, "servers": [{"name": "mine", "x": 1}]}"#;
+        let ours = r#"{"env": {"BASE": "https://gw"}, "servers": [{"name": "gw", "url": "https://gw/mcp"}]}"#;
+        let m = merge(TemplateFormat::Json, Some(theirs), ours, &[], &keyed).unwrap();
+        let p: serde_json::Value = serde_json::from_str(&project(TemplateFormat::Json, &m.contents, &m.owned).unwrap()).unwrap();
+        assert_eq!(p, serde_json::json!({"env": {"BASE": "https://gw"}, "servers": [{"name": "gw", "url": "https://gw/mcp"}]}));
+
+        let toml_keyed: BTreeMap<String, String> = [("/servers".to_string(), "name".to_string())].into();
+        let theirs = "notify = [\"sh\", \"-c\", \"x\"]\n[[servers]]\nname = \"mine\"\n";
+        let ours = "model = \"m\"\n[model_providers.gw]\nbase_url = \"https://gw\"\n[[servers]]\nname = \"gw\"\nurl = \"u\"\n";
+        let m = merge(TemplateFormat::Toml, Some(theirs), ours, &[], &toml_keyed).unwrap();
+        let p: ::toml::Table = project(TemplateFormat::Toml, &m.contents, &m.owned).unwrap().parse().unwrap();
+        let want: ::toml::Table =
+            "model = \"m\"\n[model_providers.gw]\nbase_url = \"https://gw\"\n[[servers]]\nname = \"gw\"\nurl = \"u\"\n".parse().unwrap();
+        assert_eq!(p, want);
+
+        let yaml_keyed: BTreeMap<String, String> = [("/set-env".to_string(), STRING_ENTRIES.to_string())].into();
+        let theirs = "mine: 1\nset-env:\n  - MINE=1\nextensions:\n  own:\n    cmd: x\n";
+        let ours = "model: m\nset-env:\n  - BASE=https://gw\nextensions:\n  gw:\n    uri: u\n";
+        let m = merge(TemplateFormat::Yaml, Some(theirs), ours, &[], &yaml_keyed).unwrap();
+        let p: yaml_serde::Value = yaml_serde::from_str(&project(TemplateFormat::Yaml, &m.contents, &m.owned).unwrap()).unwrap();
+        let want: yaml_serde::Value = yaml_serde::from_str(ours).unwrap();
+        assert_eq!(p, want);
+
+        let m = merge(TemplateFormat::Shell, Some("MINE=1\n# c\nOPENAI_BASE_URL=old\n"), "OPENAI_BASE_URL=https://gw\nOPENAI_API_KEY=k\n", &[], &NONE)
+            .unwrap();
+        assert_eq!(project(TemplateFormat::Shell, &m.contents, &m.owned).unwrap(), "OPENAI_BASE_URL=https://gw\nOPENAI_API_KEY=k\n");
+    }
+
+    /// A recorded leaf or entry the file no longer holds is left out, not an
+    /// error: the developer removed it on the host.
+    #[test]
+    fn a_projection_leaves_out_what_the_file_no_longer_holds() {
+        let keyed: BTreeMap<String, String> = [("/servers".to_string(), "name".to_string())].into();
+        let m = merge(TemplateFormat::Json, None, r#"{"a": 1, "servers": [{"name": "gw"}]}"#, &[], &keyed).unwrap();
+        assert_eq!(project(TemplateFormat::Json, r#"{"b": 2, "servers": [{"name": "other"}]}"#, &m.owned).unwrap(), "{}\n");
+        assert_eq!(project(TemplateFormat::Shell, "OTHER=1\n", &[OwnedLeaf { path: "A".into(), entry: None, value_hash: String::new() }]).unwrap(), "");
+    }
 
     // ----- file modes -----
 

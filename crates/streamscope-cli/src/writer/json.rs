@@ -152,6 +152,29 @@ fn remove_root(doc: &mut Value, root: &EntryRoot) -> bool {
     true
 }
 
+/// [`super::project`] for a JSON or JSONC file; printed as plain JSON.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "read by the container sandbox, Linux-only"))]
+pub(super) fn project(text: &str, owned: &[OwnedLeaf]) -> Result<String> {
+    let doc = parse_jsonc(text).context("the provisioned file is not valid JSON")?;
+    let mut out = Value::Object(Map::new());
+    for record in owned {
+        let Some(live) = doc.pointer(&record.path) else { continue };
+        let Some(entry) = &record.entry else {
+            set_pointer(&mut out, &record.path, live.clone());
+            continue;
+        };
+        let Value::Array(entries) = live else { continue };
+        let Some(found) = entries.iter().find(|e| e.identity(&entry.key).as_deref() == Some(entry.id.as_str())) else {
+            continue;
+        };
+        match out.pointer_mut(&record.path) {
+            Some(Value::Array(projected)) => projected.push(found.clone()),
+            _ => set_pointer(&mut out, &record.path, Value::Array(vec![found.clone()])),
+        }
+    }
+    Ok(serde_json::to_string_pretty(&out)? + "\n")
+}
+
 /// Whether something stands at `root` in the file `existing`.
 pub(super) fn holds(existing: &str, root: &EntryRoot) -> Result<bool> {
     let mut doc = parse_jsonc(existing).context("the existing config file is not valid JSON")?;
@@ -465,7 +488,7 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::{json, Map, Value};
 
-    use super::{edit_in_place, parse_jsonc};
+    use super::{collect_leaves, edit_in_place, merge, parse_jsonc, project};
 
     fn leaf() -> impl Strategy<Value = Value> {
         prop_oneof![
@@ -546,6 +569,25 @@ mod tests {
             prop_assert_eq!(parse_jsonc(&text).unwrap(), before.clone());
             let out = edit_in_place(&text, &before, &after).unwrap();
             prop_assert_eq!(parse_jsonc(&out).unwrap(), after);
+        }
+
+        /// A projection of a file holds exactly the leaves the merge that
+        /// wrote it recorded, each with the value it recorded — whatever the
+        /// developer's own members around them, overlapping ones included.
+        /// Not a property: a projection of a file edited since (it then
+        /// carries the edited value, by design).
+        #[test]
+        fn a_projection_holds_exactly_the_recorded_leaves_with_their_values(theirs in object(), ours in object()) {
+            let merged = merge(Some(&theirs.to_string()), &ours.to_string(), &[], &Default::default(), &[]).unwrap();
+            let projected: Value = serde_json::from_str(&project(&merged.contents, &merged.owned).unwrap()).unwrap();
+            let mut leaves = Vec::new();
+            collect_leaves("", &projected, &mut leaves);
+            let got: Vec<(String, String)> = leaves.into_iter().map(|l| (l.path, l.value_hash)).collect();
+            let mut want: Vec<(String, String)> = merged.owned.iter().map(|l| (l.path.clone(), l.value_hash.clone())).collect();
+            let mut got = got;
+            got.sort();
+            want.sort();
+            prop_assert_eq!(got, want, "projection {}", projected);
         }
 
         /// A member the edit does not change keeps its comments: only what

@@ -416,8 +416,10 @@ impl<'a> Catalog<'a> {
         }
         let found = match kind {
             Kind::Local if extends != name && self.locals.contains_key(extends) => Some(Kind::Local),
+            // A local profile extending its own name means the preset of that
+            // name and only that: once withdrawn, the base is unknown (which
+            // a default falls back from), never the profile itself.
             Kind::Local | Kind::Preset if self.presets.contains_key(extends) => Some(Kind::Preset),
-            Kind::Local if extends == name => Some(Kind::Local),
             _ => None,
         };
         match found {
@@ -615,8 +617,9 @@ mod tests {
         assert!(w.permits("corp-dev", Some("my-box.example.org"), "93.184.215.15", 443));
         assert!(!w.permits("corp-dev", Some("api.github.com"), "10.0.0.1", 443), "the workspace block still wins");
         assert_eq!(c.names(), vec!["gateway", "workspace", "corp-dev"], "listed once, as the local one");
+        // The preset withdrawn: the base is unknown, not the profile itself.
         let alone = World::new(&[], &[("me", serde_json::json!({"extends": "me"}))]);
-        assert_matches!(alone.catalog().resolve("me"), Err(ProfileError::Cycle { .. }));
+        assert_matches!(alone.catalog().resolve("me"), Err(ProfileError::UnknownBase { extends, .. }) if extends == "me");
         let unknown = World::new(&[("p", serde_json::json!({}))], &[
             ("me", serde_json::json!({"extends": "nope"})),
             ("other", serde_json::json!({})),

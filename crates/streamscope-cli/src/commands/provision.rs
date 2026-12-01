@@ -1597,7 +1597,7 @@ fn in_job_scope(recorded: &str, path: &Path, project_root: Option<&Path>) -> boo
 
 /// The format a managed file was recorded with, and that format's empty
 /// document — `None` for one the structured writer does not merge.
-fn recorded_format(format: &str) -> Option<(TemplateFormat, &'static str)> {
+pub(crate) fn recorded_format(format: &str) -> Option<(TemplateFormat, &'static str)> {
     match format {
         "json" => Some((TemplateFormat::Json, "{}")),
         "yaml" => Some((TemplateFormat::Yaml, "{}")),

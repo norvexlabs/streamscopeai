@@ -5,6 +5,8 @@
 //! zero-prerequisite in-process path (Landlock + seccomp + a loopback egress
 //! guard). Fail-closed.
 
+mod config_watch;
+pub mod git_identity;
 pub mod doctor;
 pub mod guard;
 pub mod profiles;
@@ -142,10 +144,12 @@ pub struct LaunchSpec {
     /// other confined run can add a CA to it — else a private temp file.
     pub ca_bundle: Option<Vec<u8>>,
     /// A home-scoped client's provisioned files, under the developer's home:
-    /// the docker tier mounts each read-only at its place under the
-    /// container's home. The native tiers reach them where they are.
+    /// the docker tier gives the client what the gateway wrote in each
+    /// ([`profiles::ContainerState`]), or, for a client without a container
+    /// row, mounts each read-only at its place under the container's home.
+    /// The native tiers reach them where they are.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub home_files: Vec<PathBuf>,
+    pub home_files: Vec<HomeFile>,
     /// Every file the client was provisioned with, in the project or the
     /// home. Windows grants the sandbox account each one to read: they are
     /// written readable by the developer alone (they hold the gateway key),
@@ -170,6 +174,21 @@ pub struct LaunchSpec {
     pub tool_clients: Vec<ToolClient>,
 }
 
+/// A provisioned file under the developer's home, with its record.
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct HomeFile {
+    /// On disk, canonical.
+    pub path: PathBuf,
+    /// As its record names it (`~/.claude/settings.json`): what a profile
+    /// row's layer is found by.
+    pub named: String,
+    /// Its format, `None` for one this ssai cannot read.
+    pub format: Option<streamscope_client_templates::TemplateFormat>,
+    /// What the gateway wrote in it.
+    pub owned: Vec<crate::state::OwnedLeaf>,
+}
+
 /// A client the launched agent may run as a tool ([`LaunchSpec::tool_clients`]).
 pub struct ToolClient {
     /// Its client id (`open-code-review`).
@@ -178,10 +197,13 @@ pub struct ToolClient {
     /// client's, and its Windows column.
     pub profile: &'static profiles::AgentProfile,
     /// Every file it was provisioned with (a global record's: under the
-    /// home), granted on Windows as `LaunchSpec::client_files` are and
-    /// mounted by the docker tier as `LaunchSpec::home_files` are.
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    /// home), granted on Windows as `LaunchSpec::client_files` are.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub files: Vec<PathBuf>,
+    /// The same files with their records, for the docker tier, as
+    /// `LaunchSpec::home_files`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub home_files: Vec<HomeFile>,
 }
 
 /// What an OpenCode client was provisioned with, for its launch to be judged.
@@ -485,8 +507,30 @@ fn destinations_note(spec: &LaunchSpec) -> String {
 /// Launch `spec` under the resolved `tier`. Returns the client's exit code.
 /// `verbose` surfaces the egress guard's per-connection denial lines; they stay
 /// silent by default so they can't corrupt the client's TUI.
-pub async fn launch(mut spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<i32> {
+pub async fn launch(spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<i32> {
     print_sandbox_banner(&spec, tier);
+    // What the run changes that makes a client run a command when it next
+    // starts: the project's settings on every sandbox, the home's too where
+    // the run reaches it. Read before anything starts.
+    let watch = match tier {
+        Tier::Off => None,
+        Tier::Docker => Some(config_watch::Watch::for_run(&spec, false)),
+        Tier::Native | Tier::Learn => Some(config_watch::Watch::for_run(&spec, true)),
+    };
+    // Blocking reads (a folder's entries, a large file): off the runtime's
+    // worker, as the other blocking steps of a launch are.
+    let read = |w: &config_watch::Watch| tokio::task::block_in_place(|| w.snapshot());
+    let before = watch.as_ref().map(read);
+    let result = launch_tier(spec, tier, verbose).await;
+    if let (Some(watch), Some(before)) = (&watch, &before)
+        && let Some(note) = config_watch::Watch::report(before, &read(watch))
+    {
+        eprintln!("{note}");
+    }
+    result
+}
+
+async fn launch_tier(mut spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<i32> {
     match tier {
         Tier::Off => {
             let bundle = match spec.ca_bundle.take() {
@@ -569,23 +613,41 @@ pub fn podman_init(start_file: &Path) -> Result<()> {
     }
 }
 
-/// `ssai __opencode-check --provider <key> --config <path> [--global]`: run
-/// by a docker-sandbox container's init as the agent user, in the agent's
-/// working directory and environment, so it reads only what the agent can.
-pub fn opencode_check(provider: &str, config: &Path, global: bool) -> Result<()> {
+/// `__sandbox-state`: prepare, as the agent, the tools' state volumes the
+/// start file names.
+pub fn podman_state(start_file: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        podman::init::state_step(start_file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = start_file;
+        bail!("__sandbox-state runs only in a Linux container")
+    }
+}
+
+/// `ssai __opencode-check --provider <key> --config <path> [--global] [--inline]`:
+/// run by a docker-sandbox container's init as the agent user, in the
+/// agent's working directory and environment, so it reads only what the
+/// agent can. With `--inline`, `config` is the layer OpenCode is given in
+/// `OPENCODE_CONFIG_CONTENT`: judged as the document it loads last, never as
+/// a file it must find.
+pub fn opencode_check(provider: &str, config: &Path, global: bool, inline: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let cwd = std::env::current_dir().context("read the working directory")?;
         let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
         let user_dir = crate::opencode_global::config_dir_in(&|k| std::env::var(k).ok(), &home, &cwd);
-        for warning in crate::opencode_global::at_launch(provider, config, global, &user_dir, &cwd) {
+        let judge = if inline { crate::opencode_global::at_launch_inline } else { crate::opencode_global::at_launch };
+        for warning in judge(provider, config, global, &user_dir, &cwd) {
             eprintln!("ssai: {warning}");
         }
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (provider, config, global);
+        let _ = (provider, config, global, inline);
         bail!("__opencode-check runs only in a Linux container")
     }
 }
@@ -623,19 +685,29 @@ pub fn podman_prepare(
     }
 }
 
+/// Which of the tools' state volumes a prune removes: none (the default),
+/// all, or one client's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatePrune {
+    Keep,
+    All,
+    /// By the client's first name in its profile row (`claude`).
+    Client(String),
+}
+
 /// `ssai sandbox prune`: remove every docker-sandbox volume and image, or
-/// (`project`) one project's.
-pub fn podman_prune(project: Option<&Path>) -> Result<()> {
+/// (`project`) one project's — the tools' state as `state` says.
+pub fn podman_prune(project: Option<&Path>, state: StatePrune) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         match project {
-            Some(root) => podman::prune_project(root),
-            None => podman::prune(),
+            Some(root) => podman::prune_project(root, &state),
+            None => podman::prune(&state),
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = project;
+        let _ = (project, state);
         bail!("the docker sandbox runs on Linux only")
     }
 }

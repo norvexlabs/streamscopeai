@@ -127,6 +127,42 @@ pub fn merge(
     })
 }
 
+/// [`super::project`] for a YAML file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "read by the container sandbox, Linux-only"))]
+pub(super) fn project(text: &str, owned: &[OwnedLeaf]) -> Result<String> {
+    let doc: Value = if text.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        yaml_serde::from_str(text).context("the provisioned file is not valid YAML")?
+    };
+    let mut out = Value::Mapping(Mapping::new());
+    for record in owned {
+        let Some(live) = lookup(&doc, &record.path) else { continue };
+        let Some(entry) = &record.entry else {
+            set_pointer(&mut out, &record.path, live.clone());
+            continue;
+        };
+        let Value::Sequence(entries) = live else { continue };
+        let Some(found) = entries.iter().find(|e| e.identity(&entry.key).as_deref() == Some(entry.id.as_str())) else {
+            continue;
+        };
+        match lookup_mut(&mut out, &record.path) {
+            Some(Value::Sequence(projected)) => projected.push(found.clone()),
+            _ => set_pointer(&mut out, &record.path, Value::Sequence(vec![found.clone()])),
+        }
+    }
+    Ok(yaml_serde::to_string(&out)?)
+}
+
+fn lookup_mut<'a>(doc: &'a mut Value, pointer: &str) -> Option<&'a mut Value> {
+    let mut cur = doc;
+    for token in pointer.split('/').skip(1) {
+        let key = Value::String(unescape_token(token));
+        cur = cur.as_mapping_mut()?.get_mut(&key)?;
+    }
+    Some(cur)
+}
+
 /// Take the entry at `root` out of `doc`; `false` when nothing stood there.
 /// A keyed sequence emptied by it goes too — same contract as the JSON
 /// writer's.
@@ -323,5 +359,88 @@ fn set_pointer(doc: &mut Value, pointer: &str, value: Value) {
     }
     if let Some(map) = cur.as_mapping_mut() {
         map.insert(Value::String(last.clone()), value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    use super::{collect_leaves, merge, project, Value};
+
+    fn leaf() -> impl Strategy<Value = serde_json::Value> {
+        prop_oneof![
+            Just(serde_json::Value::Null),
+            any::<bool>().prop_map(serde_json::Value::Bool),
+            (-1000i64..1000).prop_map(|n| json!(n)),
+            "[a-z/*\" :#,-]{0,6}".prop_map(serde_json::Value::String),
+        ]
+    }
+
+    fn tree() -> impl Strategy<Value = serde_json::Value> {
+        leaf().prop_recursive(3, 24, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..3).prop_map(serde_json::Value::Array),
+                prop::collection::btree_map("[a-d]", inner, 0..4).prop_map(|m| serde_json::Value::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    fn object() -> impl Strategy<Value = serde_json::Value> {
+        prop::collection::btree_map("[a-d]", tree(), 0..4).prop_map(|m| serde_json::Value::Object(m.into_iter().collect()))
+    }
+
+    /// A keyed list: entries named by `name` (one of a few, so the two sides
+    /// share some), each with a value.
+    fn keyed() -> impl Strategy<Value = serde_json::Value> {
+        prop::collection::btree_map("[a-c]", leaf(), 0..3)
+            .prop_map(|m| serde_json::Value::Array(m.into_iter().map(|(name, v)| json!({"name": name, "v": v})).collect()))
+    }
+
+    proptest! {
+        /// Keyed entries too: the projection holds the render's entries of a
+        /// keyed list, as the file holds them, and none of the developer's.
+        #[test]
+        fn a_yaml_projection_holds_the_renders_keyed_entries_and_none_of_the_developers(theirs in keyed(), ours in keyed()) {
+            let keyed_arrays = [("/k".to_string(), "name".to_string())].into();
+            let text = |v: &serde_json::Value| yaml_serde::to_string(&json!({"k": v})).unwrap();
+            let merged = merge(Some(&text(&theirs)), &text(&ours), &[], &keyed_arrays, &[]).unwrap();
+            let projected: serde_json::Value = yaml_serde::from_str(&project(&merged.contents, &merged.owned).unwrap()).unwrap();
+            let names = |v: &serde_json::Value| -> Vec<String> {
+                v.as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(str::to_string)).collect()
+            };
+            let mut want = names(&ours);
+            want.sort();
+            let mut got = names(&projected["k"]);
+            got.sort();
+            prop_assert_eq!(got, want.clone(), "projection {}", projected);
+            for e in ours.as_array().into_iter().flatten() {
+                let found = projected["k"].as_array().into_iter().flatten().find(|p| p["name"] == e["name"]);
+                prop_assert_eq!(found, Some(e));
+            }
+            if want.is_empty() {
+                prop_assert!(projected.get("k").is_none_or(|k| k.as_array().is_some_and(Vec::is_empty)), "{}", projected);
+            }
+        }
+
+        /// A projection of a YAML file holds exactly the leaves the merge
+        /// that wrote it recorded, each with the value it recorded — whatever
+        /// the developer's own members around them, overlapping ones
+        /// included. Not a property: a projection of a file edited since (it
+        /// then carries the edited value, by design).
+        #[test]
+        fn a_yaml_projection_holds_exactly_the_recorded_leaves_with_their_values(theirs in object(), ours in object()) {
+            let text = |v: &serde_json::Value| yaml_serde::to_string(v).unwrap();
+            let merged = merge(Some(&text(&theirs)), &text(&ours), &[], &Default::default(), &[]).unwrap();
+            let projected: Value = yaml_serde::from_str(&project(&merged.contents, &merged.owned).unwrap()).unwrap();
+            let mut leaves = Vec::new();
+            collect_leaves("", &projected, &mut leaves);
+            let mut got: Vec<(String, String)> = leaves.into_iter().map(|l| (l.path, l.value_hash)).collect();
+            let mut want: Vec<(String, String)> = merged.owned.iter().map(|l| (l.path.clone(), l.value_hash.clone())).collect();
+            got.sort();
+            want.sort();
+            prop_assert_eq!(got, want, "projection {:?}", projected);
+        }
     }
 }

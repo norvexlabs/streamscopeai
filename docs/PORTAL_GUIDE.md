@@ -328,7 +328,7 @@ and `ssai run`.
 | Continue | Home-directory configuration only (its editor extension and its CLI read one file). Node.js 22.21 or newer, or the CLI stops with "MCP server(s) failed to load". Its YAML configuration keeps your settings but not your comments. |
 | Codex | Home-directory configuration only. Under the Windows sandbox its own sandbox is turned off; the sandbox account confines it instead. |
 | Crush | Home-directory configuration only. |
-| Aider | Its YAML configuration keeps your settings but not your comments. Under the Windows sandbox it needs a git identity, global or the project's own (or `--no-git`). In the container sandbox it must already be in the image. No MCP servers. |
+| Aider | Its YAML configuration keeps your settings but not your comments. Under the Windows sandbox it needs a git identity, global or the project's own (or `--no-git`). In the container sandbox it must already be in the image, and it needs a git identity, yours (which the sandbox gives it) or the project's own (or `--no-git`). No MCP servers. |
 | Goose | Home-directory configuration only; its YAML keeps your settings but not your comments. In the container sandbox it must already be in the image. |
 | Mistral Vibe | Home-directory configuration only. It stops at its first session under the Windows sandbox, and must already be in the image for the container sandbox. |
 | Open Code Review | Home-directory configuration only. `ssai run` turns its update check off. |
@@ -418,12 +418,14 @@ list` shows the ones you can pick, and `ssai run --network <name> <tool>` picks 
 
 ```bash
 ssai network list                         # the profiles you can pick, ★ the one a run uses
+ssai network lists                        # the lists your administrator defines, to reuse in yours
 ssai network check registry.npmjs.org     # would this destination pass? and why
 ssai run --network corp-dev claude        # this run uses the corp-dev preset
 ```
 
 A profile allows and blocks **lists** — **Internet** (every public address), **GitHub**, **npm**,
-your company's own — and a block always wins. If your administrator lets you, you can keep profiles of
+your company's own — and a block always wins. `ssai network lists` shows every list your administrator
+defines, its entries and which profiles use it. If your administrator lets you, you can keep profiles of
 your own in `network.json` (`~/.config/streamscopeai/` on Linux and macOS,
 `%LOCALAPPDATA%\streamscopeai\config\` on Windows), each building on the workspace's, a preset or another
 of yours, or standing alone:
@@ -475,6 +477,27 @@ outside the sandbox, when you use git yourself.
 
 What is and is not held: [Git holds in depth](#git-holds-in-depth). The sandbox guards against an
 agent's mistakes and the instructions injected into it, not against an agent built to get out.
+
+#### Settings that make a tool run commands
+
+The agent may change the tool's own settings and the project's, so the sandbox cannot hold those
+that make a tool run a command when it next starts, sandboxed or not: hooks and the scripts in a
+hooks folder (`.claude/hooks`), the commands of MCP servers, plugins and extensions, and the tool's
+permission to run commands without asking. When a run ends, `run` names each one the run changed —
+in the tool's settings in your home (`~/.claude/settings.json`, `~/.claude.json`,
+`~/.codex/config.toml`, …, and where your own `CLAUDE_CONFIG_DIR` or similar variable points) and
+in the project's (`.claude/settings.json`, `.mcp.json`, `opencode.json`, …) at the project's top
+and in the folder the run started in. Look at them before you run the tool outside the sandbox.
+
+It names the setting, never its value, and says when a folder was too large to read whole. It reads
+the settings each tool documents for this — a best effort, not a hold — and names a change another
+program made meanwhile too (an unconfined tool in another terminal). It does not see a setting file
+in another folder of the project, nor a script a hook names outside a hooks folder, nor a change
+made after the run ends by a program the agent left running in the background — on macOS, which
+leaves such a program running, and on Windows while another sandboxed run is still open. On Windows
+it also misses a script rewritten to its old length with its old time put back. Look at those
+yourself. Every sandbox does this, Windows included; the container sandbox names the project's
+settings only, since its home is not yours.
 
 #### Stopping a run
 
@@ -626,7 +649,7 @@ one (on `provision`, `sync`, `status`, `forget`, `logout`, `update`, `run` and `
 | `ssai sync` | brings every provisioned configuration up to date ([section 6](#6-keep-your-setup-current)) | `--watch` with `--interval` (5 minutes by default), `--client` / `--skip`, `--key-ttl` for a replacement key, `--yes` |
 | `ssai status` | what you are logged in to, what is provisioned, what was edited since | |
 | `ssai run <tool>` | starts a provisioned tool in the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--ca-file`, `-e KEY=VALUE`, `--verbose`, `--private-root` (Windows); the tool's own arguments after `--` |
-| `ssai network list\|show\|check` | the sandbox's network profiles: which a run may pick, what one allows, the verdict on a destination ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`; `check <host[:port]> [--network <name>]` |
+| `ssai network list\|lists\|show\|check` | the sandbox's network profiles: which a run may pick, the administrator's destination lists to reuse in your own, what one allows, the verdict on a destination ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`; `check <host[:port]> [--network <name>]` |
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
 | `ssai sandbox prepare <tool>` · `status` · `prune` | the container sandbox's images ([The container sandbox](#the-container-sandbox-linux)) | `prune --project [<folder>]` |
@@ -1324,7 +1347,9 @@ allows it and nothing blocks it. A run uses, first that applies:
 
 A name is `workspace` (also `policy`), `gateway` (the gateway alone), one of your administrator's
 **presets**, or one of your own. `ssai network list` shows them, the one a run picks marked ★;
-`ssai network show <name>` what one allows and blocks, list by list; `ssai network check
+`ssai network show <name>` what one allows and blocks, list by list; `ssai network lists` every list
+your administrator defines — its handle, entries, and which of the workspace's profile and the presets
+allow or block it by name — whether or not a profile uses it; `ssai network check
 <host[:port]> [--network <name>]` the verdict on one destination and what decided it. Your CLI picks
 an administrator's change up on its next `ssai sync`, or on its next `ssai run` once its copy is an
 hour old. A name that does not resolve refuses the run. While what the workspace offers is unknown
@@ -1334,35 +1359,95 @@ but `gateway` refuses it.
 
 **Your own profiles** live in `network.json` in the CLI's configuration folder (`~/.config/streamscopeai/`
 on Linux and macOS, `%LOCALAPPDATA%\streamscopeai\config\` on Windows) — never granted to a run, so an
-agent cannot change them (except under `--sandbox learn`, which leaves the filesystem open). The file is keyed by gateway, as `ssai status` names it:
-
-```json
-{
-  "https://gateway.example.com": {
-    "default": "dev",
-    "profiles": {
-      "dev":      { "extends": "corp-dev", "allow": ["my-test-box.example.org"] },
-      "frontend": { "extends": "workspace", "allow_lists": ["npm"] },
-      "solo":     { "allow_lists": ["internet"], "block_lists": ["paste-sites"] },
-      "offline":  {}
-    }
-  }
-}
-```
+agent cannot change them (except under `--sandbox learn`, which leaves the filesystem open). The file is
+keyed by gateway, as `ssai status` names it, and read once this machine is provisioned: until a client
+is (`ssai provision`; one that only prints a command, such as `curl-generic`, does not count), every
+`ssai network` command answers `no provisioned gateway here`.
 
 A profile with `extends` — `workspace`, a preset or another of yours — **inherits**: its base's allows
 and blocks plus its own, and a block always wins, so it can add destinations but never undo one the
-base blocks. One without is **standalone**: only what it says (`offline` reaches the gateway alone).
-Lists are named by handle (`allow_lists`, `block_lists`; `ssai network show workspace` lists them),
-entries are written as on the **Destinations** page (`host`, `*.suffix`, an address or prefix,
-`@internet`, each with `:ports`). One of yours with a preset's name replaces it for you. One named `workspace`, `policy` or `gateway`, or with a name that is
-not lowercase letters, digits and `-`, is left out, said. `default`
-is what a run picks when nothing else names a profile; one naming what was withdrawn (a preset or a
-list your administrator removed) falls back to the gateway alone, said, and one that does not resolve
-otherwise — a block entry this `ssai` cannot read — refuses the run. A `network.json` that does not
-read refuses every run that would read it; `--network gateway` and `--network workspace` run without
-it, said. Your administrator can turn your own profiles off for a workspace: the file is then not
-read, and naming one of its profiles refuses the run.
+base blocks. One without is **standalone**: only what it says (`{}` reaches the gateway alone). Lists
+are named by handle (`allow_lists`, `block_lists`; `ssai network lists` names them all, the seeded ones
+— `github`, `npm`, `pypi`, `internet`, `paste-sites`, … — included), entries are written as on the
+**Destinations** page (`host`, `*.suffix`, an address or prefix, `@internet`, each with `:ports`; an
+allowed entry without ports is port 443 only, a blocked one every port).
+
+**Step by step.** The steps below build on a preset your administrator offers, `corp-internal`,
+reaching two internal servers, git and a wiki, and nothing else (how it is made:
+[Admin Guide § 9c](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations)).
+Steps 2 to 4 each show the whole file; replace the gateway with yours.
+
+1. **Use the preset as it is.** Nothing to write: `ssai network show corp-internal` prints what it
+   allows, and `ssai network check git.corp.example:22 --network corp-internal` says it is allowed,
+   `ssai network check github.com --network corp-internal` that nothing allows it.
+
+2. **Build on it with a list.** `corp-github` is the preset plus GitHub:
+
+   ```json
+   { "https://gateway.example.com": {
+       "profiles": {
+         "corp-github": { "extends": "corp-internal", "allow_lists": ["github"] } } } }
+   ```
+
+   `ssai network check github.com:22 --network corp-github` is now allowed by GitHub, and the wiki
+   still by the list the preset allows (`Corp internal`).
+
+3. **Build on it with one destination.** Beside it, `corp-registry` adds a single host and ports:
+
+   ```json
+   { "https://gateway.example.com": {
+       "profiles": {
+         "corp-github":   { "extends": "corp-internal", "allow_lists": ["github"] },
+         "corp-registry": { "extends": "corp-internal", "allow": ["registry.corp.example:443,5000"] } } } }
+   ```
+
+   Each profile is its own branch: `corp-registry` reaches the registry, not GitHub.
+
+4. **Chain, block and make it your default.** `corp-dev` builds on `corp-github`, adds npm and the
+   registry, and blocks the paste sites; `default` makes every run use it when nothing else names a
+   profile:
+
+   ```json
+   { "https://gateway.example.com": {
+       "default": "corp-dev",
+       "profiles": {
+         "corp-github":   { "extends": "corp-internal", "allow_lists": ["github"] },
+         "corp-registry": { "extends": "corp-internal", "allow": ["registry.corp.example:443,5000"] },
+         "corp-dev": {
+           "description": "Internal + GitHub + npm + registry, no paste sites",
+           "extends": "corp-github",
+           "allow_lists": ["npm"],
+           "allow": ["registry.corp.example:443,5000"],
+           "block_lists": ["paste-sites"] } } } }
+   ```
+
+   `ssai network list` marks it ★; `ssai network show` prints its chain (`corp-dev → corp-github →
+   corp-internal`) and every list it allows and blocks; `ssai network check pastebin.com` names the
+   paste-sites block. A profile building on `corp-dev` keeps that block — no allow undoes it.
+
+5. **Add to the preset itself, for you.** One of yours with a preset's name replaces it for you, and
+   its `extends` of that same name is the preset, so everything that names `corp-internal` — your
+   profiles above included — gets the addition. Add it to step 4's `profiles`:
+
+   ```json
+   "corp-internal": { "extends": "corp-internal", "allow": ["my-test-box.corp.example:443,8443"] }
+   ```
+
+   `ssai network list` marks the preset *shadowed by yours*; `corp-dev`'s chain is now `corp-dev →
+   corp-github → corp-internal → corp-internal`. A chain is at most four `extends` deep, and a loop is
+   refused. If your administrator withdraws the preset, this profile builds on nothing: a default that
+   reaches it falls back to the gateway alone, and `run` says so; `--network` naming it is refused
+   until you remove it or change its `extends`.
+
+A check resolves the name it is given — so it needs a name this machine resolves — unless a name
+entry blocks it, or nothing in the profile could allow it; an address is never resolved. One of yours named `workspace`, `policy` or
+`gateway`, or with a name that is not lowercase letters, digits and `-` starting with a letter or a
+digit (at most 63), is left out, said.
+A `default` naming what was withdrawn (a preset or a list your administrator removed) falls back to the
+gateway alone, said, and one that does not resolve otherwise — a block entry this `ssai` cannot read —
+refuses the run. A `network.json` that does not read refuses every run that would read it; `--network
+gateway` and `--network workspace` run without it, said. Your administrator can turn your own profiles
+off for a workspace: the file is then not read, and naming one of its profiles refuses the run.
 
 **Seeing what was refused.** `run` starts with a one-line summary naming the sandbox, what it
 confines and the network profile, with where the choice came from. Once the tool exits, `run` names
@@ -1442,6 +1527,13 @@ whatever the profile.
   `uv tool install` or `pipx install` puts it. The rest of uv's folder, its logins included, is
   writable by a Python-based tool only.
 - A tool's own state folders are created on its first run.
+- **Never Claude Code's native install.** It keeps its versions in `~/.local/share/claude`, which
+  stays read-only, even to a folder `--sandbox learn` recorded: the agent cannot replace the program
+  you next run outside the sandbox, so an update Claude Code starts inside the sandbox fails —
+  update it outside. A program kept in a folder its tool may write is not held: Claude Code's older
+  local install (`~/.claude/local`), OpenCode's own installer (`~/.opencode/bin`), a tool installed
+  with npm or uv in your home. Install those where the sandbox does not write, such as your package
+  manager's system folders.
 
 **The temporary folder.** Each run gets its own under `~/.cache/streamscopeai/tmp` — or
 `$XDG_CACHE_HOME/streamscopeai/tmp`, or a folder of your own inside `STREAMSCOPE_TMPDIR` when you set
@@ -1500,7 +1592,9 @@ there cannot send a run elsewhere.
   start it in, so it names that one too — as it does, for a global provisioning, a config in a folder
   outside your home directory.
 - Under `--sandbox docker` the container keeps a home of its own, so the run checks the OpenCode
-  configs it loads inside the container. Under the Windows sandbox the run does not check them.
+  configs it loads inside the container (a global provisioning reaches OpenCode there as the config
+  it loads last — [What a tool keeps between runs](#what-a-tool-keeps-between-runs)). Under the
+  Windows sandbox the run does not check them.
 - Outside such a project (a global provisioning), OpenCode reads your home-directory config as usual.
 
 **Scripts.** Give `opencode run` a stdin that ends (`ssai run opencode -- run "…" < /dev/null`):
@@ -1949,7 +2043,7 @@ project's own folder in `volumes`, and `network_mode: service:…`.
   `workspaceFolder`. A named volume (a `node_modules` cache) is not kept — nor one whose name a
   variable fills (`${NM:-nm}:/w/node_modules`). `/var/run/docker.sock` and a file or folder under
   `~/.ssh`, `~/.gitconfig` or `~/.aws` are not mounted, since the sandbox hands the agent none of your
-  credentials; `run` names each. Any other folder — of your machine, or of the project at another
+  credentials (of your git configuration, only your identity); `run` names each. Any other folder — of your machine, or of the project at another
   path — is refused.
 - **Refused:** `devices`, `extends`, `secrets`, `configs`, `volumes_from`, `extra_hosts`, `dns`,
   `sysctls`, `ulimits`, `pid`, `ipc`, `platform`, a `network_mode` other than `service:…`, a top-level
@@ -1991,6 +2085,62 @@ container (an update the tool makes of itself there does not replace that instal
 commands, `containerEnv`, `memory`, `cpus` and `network` need no `prepare`: they apply on the next
 run.
 
+#### What a tool keeps between runs
+
+Each tool keeps what it saves — settings, permissions, trusted folders, the MCP servers you add,
+sessions (`/resume`, `--continue`), memory, skills, plugins — in a volume of the project's for each
+tool, mounted at `/ssai-state/<tool>` (Continue's is `/ssai-state/cn`). It is kept between the project's runs, under another image too.
+
+- **Per project.** Each project starts with fresh tool state, and nothing of the tools' state on your
+  machine reaches the container (your home is never mounted). A setting you make in one project is
+  not in the next. A hook or MCP server a run adds there runs only in later sandboxed runs of the same
+  project, never on your machine.
+- **The gateway's settings** reach the tool from a place it cannot change, above its own settings
+  except where said below: the gateway's part of its provisioned configuration (its address, key,
+  model and the MCP servers that file holds — nothing else of it; Continue's and Open Code Review's
+  whole file, below). The key is never written into the volume. Claude Code keeps
+  your MCP servers in its own state, so the `claude mcp add-json` commands the provisioning gives you
+  are run once in a shell inside the sandbox, for each project — or provision Claude Code for
+  the project, whose `.mcp.json` it reads there. So:
+  - Claude Code, Codex and OpenCode: the gateway's model is back on every run — `/model` lasts for the
+    session, as on your machine, where the provisioned file sets it too.
+  - Gemini CLI and Qwen Code: a model you pick with `/model` is kept.
+  - Goose, Mistral Vibe and Aider: the gateway's settings are the tool's environment variables (which
+    the commands the agent runs see too, as with Gemini CLI's and Qwen Code's `.env`), read above
+    every config file of yours — so the gateway's model is back on every run (the tool's
+    own model option picks another for a run). Goose's MCP extensions are in its system
+    configuration, below yours: an extension of yours with the same name wins, and one of the
+    gateway's cannot be turned off from Goose (its toggle does not stay). Aider still reads a `.env`
+    file in the home, the repository or the folder you run in above them, as on your machine; its
+    `set-env` entries of yours are kept beside the gateway's.
+  - Crush: the gateway's settings are its system configuration, the lowest of its files — every Crush
+    configuration of yours, and the one Crush writes itself, outranks them, as on your machine; a
+    model you pick is kept.
+  - Continue: like Open Code Review, its provisioned configuration is mounted whole, read-only (it
+    reads no other) — models and MCP servers of your own cannot be added to it there; a model you pick
+    is kept.
+  - Gemini CLI trusts no folder in a new project's state: it asks once per project, and a script run
+    (`-p`) needs `--skip-trust`.
+  - Open Code Review: its provisioned configuration is mounted whole, read-only (its config file
+    outranks every other setting) — `ocr config set` and `ocr provider` cannot save it;
+    `ocr review --model <name>` picks another model for a run.
+  - An image's own administrator settings for these tools give way: Codex's
+    `/etc/codex/managed_config.toml`, Crush's `/etc/crush/crush.json` and Goose's
+    `/etc/goose/config.yaml` are replaced for the run (and `run` says so), and Gemini CLI and Qwen Code
+    read the gateway's system settings instead of the image's.
+- **A configuration file the sandbox does not know.** A tool provisioned from a template that writes
+  a file the sandbox has no place for keeps its state in the project's home in that run, its files
+  mounted read-only there, and `run` says so; OpenCode and Aider, whose folders are linked, are
+  refused instead (run them with `--sandbox native`). `ssai run -v` names each volume.
+- **A folder already in the home.** OpenCode's folders, Aider's `~/.aider` and your own
+  `~/.aider.conf.yml` are linked from the home into the tool's volume. One the image or an earlier
+  run already put there is left as it is and named: what it holds stays in the project's home
+  (`ssai sandbox prune --project` starts the home afresh). Used as a tool by another tool, OpenCode or
+  Aider gets none of its provisioned settings in the container sandbox (`run` names it): run it on
+  its own for them.
+- **Removing it.** `ssai sandbox prune` keeps the tools' state; `--state` removes it too, and
+  `--state --client <tool>` that tool's state alone, nothing else (with `--project`, this project's).
+
 #### Free disk space
 
 A run never removes an image: an image replaced by a rebuild or another reference stays until you
@@ -2000,13 +2150,16 @@ remove it.
 ssai sandbox status                       # the native sandbox's state, then each project's image, tool layers and volumes, with sizes
 ssai sandbox prune --project [<folder>]   # one project's (the project at or above the folder, the current one by default)
 ssai sandbox prune                        # every image and volume the container sandbox made
+ssai sandbox prune [--project] --state    # … and the tools' state too
+ssai sandbox prune [--project] --state --client <tool>   # one tool's state, nothing else
 ```
 
 - `status` lists each project's image, tool layers and volumes with their sizes (a project whose
-  folder was deleted is not listed), what no project uses any more, and the total a prune frees.
+  folder was deleted is not listed), what no project uses any more, and the total a prune frees —
+  the tools' state listed and counted apart, since a prune keeps it.
 - `prune --project` removes that project's image when the sandbox built or pulled it and no other
-  project uses it, its tool layers and its volumes. An image you had before, or named yourself,
-  always stays.
+  project uses it, its tool layers and its volumes — the tools' state only with `--state`. An image
+  you had before, or named yourself, always stays.
 
 #### Container sandbox troubleshooting
 
@@ -2120,9 +2273,23 @@ can edit all of it, and a pull or a build reaches the network before the sandbox
 - **What it sees.** The project at its `workspaceFolder` (or, without one, at the same path as on your
   machine); a home of its own kept between runs of that tool in that project (filled from the image
   on its first run: what a rebuilt image changes under the home reaches it only after
-  `ssai sandbox prune`); and, for a tool provisioned in your home directory, its provisioned
-  configuration, read-only — so a tool that rewrites its own configuration cannot save it there (a
-  provisioned file `run` cannot hand over is named, and the tool runs without it).
+  `ssai sandbox prune`); the tool's own state ([What a tool keeps between runs](#what-a-tool-keeps-between-runs));
+  and, for a tool provisioned in your home directory, the gateway's settings — for a tool listed there,
+  the gateway's part of its provisioned configuration (a missing or broken provisioned file of the
+  tool you run stops the run, naming it — `ssai sync` writes it again; one of a tool it runs drops
+  that tool to its read-only files in the home for the run, named); for any other, its provisioned configuration,
+  read-only, so a tool that rewrites its own configuration cannot save it there (a provisioned file
+  `run` cannot hand over is named, and the tool runs without it).
+- **The project**, for what is kept between runs: a provisioned project's folder, else the folder you
+  run in. Only that folder is mounted: run from a subfolder of a repository, git in the
+  container sees no repository — Aider then makes one in that folder, inside yours. Run such a tool
+  from the repository's top folder (or provision the project), or give Aider `--no-git`.
+- **Your git identity.** The agent's commits carry the `user.name` and `user.email` your global git
+  configuration gives you in the project (an `includeIf` for its folder included), added to the image's
+  system git configuration for the run; an identity the repository, or a git configuration in the
+  container's home, sets still wins. Nothing else of your git configuration is handed over. A git the
+  image installed elsewhere than `/usr` or `/usr/local`, or told to read another system file or
+  none (`GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` — `run` names them), is not given it.
 - **What else is mounted**, read-only: the CA bundles (`--ca-file` and the gateway's) and any file or
   directory an `-e KEY=/path` names. Nothing else of your machine is: not your home, your SSH keys,
   nor the host's Podman or Docker socket.

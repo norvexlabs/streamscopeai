@@ -42,10 +42,7 @@ pub fn prepare(spec: &mut LaunchSpec) -> Result<RunDirs> {
     // The developer's global git identity as git gives it in the project
     // (an `includeIf` for its folder applies), which the account's global
     // configuration then holds.
-    let git_identity: Vec<(&'static str, String)> = ["user.name", "user.email"]
-        .into_iter()
-        .filter_map(|key| global_git_config(&spec.project_root, key).map(|v| (key, v)))
-        .collect();
+    let git_identity = crate::sandbox::git_identity::developer(&spec.project_root);
     // Not essential to the run: without a config folder, no identity.
     let git_global = crate::state::config_dir().ok().map(|d| d.join("sandbox-git"));
     let host = prepare::Host {
@@ -59,24 +56,6 @@ pub fn prepare(spec: &mut LaunchSpec) -> Result<RunDirs> {
         git_global: git_global.as_deref(),
     };
     prepare::prepare(spec, agent, &host)
-}
-
-/// The developer's global git configuration's value for `key` in `cwd`, its
-/// includes followed (git reads none for `--global` unless asked), a
-/// conditional one as it applies there; `None` when unset or git cannot be
-/// run.
-fn global_git_config(cwd: &Path, key: &str) -> Option<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["config", "--global", "--includes", "--get", key])
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"] {
-        cmd.env_remove(var);
-    }
-    let out = cmd.output().ok()?;
-    let v = String::from_utf8(out.stdout).ok()?.trim_end_matches(['\r', '\n']).to_string();
-    (out.status.success() && !v.is_empty()).then_some(v)
 }
 
 /// The private roots of a run: for each folder its grant reaches outside the

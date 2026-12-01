@@ -2272,8 +2272,12 @@ the limits the client set on that tool, after this tab's settings:
   with no result — and an entry's path narrows a search to the pages whose path starts with it
   (`example.com/blog` keeps `/blog/…`, and `/blogroll` too). A fetch outside them
   is answered `url_not_allowed`; a fetch matches the domain only, so an entry with a path never lets
-  one through. Each URL left out is on the web audit row with the client's list as the filter that
-  refused it;
+  one through. An entry's path is read as an address's path is (`example.com/café` and
+  `example.com/my docs` match what they name). An allowed entry with a port lets through that port
+  only; a blocked one blocks its domain on every port. An entry that names no domain a URL could
+  carry — an empty label (`.example.com`), a scheme (`https:/example.com`), an empty port — is
+  refused with the request. Each URL left out is on the web audit row with the client's list as the
+  filter that refused it;
 - **`max_content_tokens`** (web fetch): a fetch hands the model at most about four characters per
   token of it, when that is below **Fetch Max Content**, and says where it was cut.
 
@@ -3016,6 +3020,30 @@ Open a profile to edit it:
     plus its own, a block always winning; without it, it is **standalone**: only what it says.
     **Save presets** checks every name, list, base and entry, and refuses the set naming what is
     wrong. Deleting a list removes it from every preset.
+
+    **Example — a preset reaching two internal servers and nothing else.** On **Destinations**,
+    create a list named `Corp internal` with the handle `corp-internal` and one entry per server:
+
+    ```
+    git.corp.example:443,22
+    wiki.corp.example
+    ```
+
+    Then, on the profile's **Sandbox** section, add the preset `corp-internal`:
+
+    ```json
+    { "description": "Internal git and wiki only", "allow_lists": ["corp-internal"] }
+    ```
+
+    It has no `extends`, so a run that picks it reaches the gateway, git (HTTPS and SSH) and the
+    wiki (HTTPS), and nothing else — not the Internet, not the lists the workspace's profile
+    attaches. The same preset could name the servers inline (`"allow": ["git.corp.example:443,22",
+    "wiki.corp.example"]`); the list is better once more than one profile needs them: edit it once
+    and every preset and profile naming it follows. The list and the preset may share a name — one
+    is a list, the other a profile. Developers see it on their next `ssai sync`, or within the hour
+    on their next run or `ssai network` command: `ssai network show corp-internal` prints what it
+    allows, and their own profiles can build on it
+    ([Portal Guide § Network profiles in depth](PORTAL_GUIDE.md#network-profiles-in-depth)).
   - **Let developers add their own network profiles** (on by default) — a developer may keep profiles
     of their own on their machine, in the same JSON form, each inheriting the workspace's or a preset,
     or standalone; they choose one per run or as their default. On, every developer's `ssai` receives

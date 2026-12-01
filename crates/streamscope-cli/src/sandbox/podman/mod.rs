@@ -18,6 +18,7 @@ mod plan;
 mod prepare;
 pub mod preflight;
 mod routing;
+pub mod state;
 pub mod sweep;
 
 use std::path::{Path, PathBuf};
@@ -415,8 +416,36 @@ async fn run_container(
              devcontainer.json (`\"devcontainer\"` in sandbox.json) with a `workspaceFolder` elsewhere"
         );
     }
-    let FileMounts { mounts: mut files, rebased, home_dirs } =
-        file_mounts(spec, &home, crate::state::home_dir().ok().as_deref())?;
+    // The state volumes, per client, keyed by the project (`state`).
+    if config::overlaps(&workspace, state::MOUNT) || config::overlaps(&home, state::MOUNT) {
+        bail!(
+            "the workspace path {workspace} or the agent's home {home} overlaps {}, where the sandbox keeps the \
+             tools' state — name another `workspaceFolder`",
+            state::MOUNT
+        );
+    }
+    let key = project_key(root);
+    let planned = state::plan(spec, &key, &home, &run.run)?;
+    if verbose {
+        for (volume, at) in &planned.volumes {
+            eprintln!("ssai: kept between this project's runs: {at} (volume {volume})");
+        }
+        let own = super::profiles::agent_for(&spec.command).map(|a| format!("{}/{}", state::MOUNT, a.names[0]));
+        if own.as_ref().is_some_and(|own| !planned.volumes.iter().any(|(_, at)| at == own)) {
+            eprintln!(
+                "ssai: {} keeps its state in this project's home (volume {}), its settings mounted read-only",
+                spec.command,
+                home_volume(&key, &spec.command)
+            );
+        }
+    }
+    let FileMounts { mounts: mut files, rebased, mut home_dirs } =
+        file_mounts(spec, &home, crate::state::home_dir().ok().as_deref(), &planned.carried)?;
+    for dir in &planned.home_dirs {
+        if !home_dirs.contains(dir) {
+            home_dirs.push(dir.clone());
+        }
+    }
     // What is mounted read-only is a copy in the run dir, never the original:
     // with an engine the container is privileged, and its root could remount
     // a bind read-write and change the developer's file — the `ssai` binary
@@ -439,6 +468,8 @@ async fn run_container(
     // Where each file is in the container, by its original path: the copies
     // below replace the paths the mounts read from.
     let mounted: Vec<(PathBuf, String)> = files.clone();
+    // After the state volumes: a layer the client reads in its volume.
+    files.extend(planned.bound.iter().cloned());
     for (i, (from, _)) in files.iter_mut().enumerate() {
         if config.docker && from.is_file() {
             *from = copy_into(&run.run, from, &format!("file-{i}"), None)?;
@@ -491,6 +522,26 @@ async fn run_container(
         user_env.push((k.clone(), config::fill_container_env(v, &container_env)));
     }
     keep_tool(&mut user_env);
+    // A client whose state is linked from the home's default folders loses
+    // it to an image or a devcontainer that moves them.
+    let h = home.trim_end_matches('/');
+    for (var, default) in [("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"), ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache")] {
+        let under = format!("{h}/{default}/");
+        let linked: Vec<&str> =
+            planned.clients.iter().filter(|c| c.links.iter().any(|(at, _)| at.starts_with(&under))).map(|c| c.id.as_str()).collect();
+        if linked.is_empty() {
+            continue;
+        }
+        // The run's own `-e` wins over the image's and the project's.
+        let set = spec.env.iter().rev().find(|(k, _)| k == var).map(|(_, v)| v.clone()).or_else(|| lookup(&user_env, var));
+        if let Some(v) = set.filter(|v| !v.is_empty() && v.trim_end_matches('/') != format!("{h}/{default}")) {
+            eprintln!(
+                "ssai: {var} is {v} in this sandbox, so {} keeps what it writes there — not in its state volume \
+                 (inside the home it lasts the project's runs, elsewhere only this run)",
+                linked.join(", ")
+            );
+        }
+    }
     let inherited = |key: &str| {
         if key == super::GIT_CORE_SSH_COMMAND {
             return super::git_core_ssh_command(root);
@@ -508,6 +559,16 @@ async fn run_container(
             *v = to;
         }
     }
+    // The clients' state and content layers: first, so a `-e` of the run's
+    // wins; their env-file and variables layers' variables only where
+    // neither the image nor the project sets one, as a dotenv loader gives
+    // them.
+    let defaults = planned
+        .defaults
+        .iter()
+        .filter(|(k, _)| lookup(&user_env, k).is_none() && !planned.env.iter().any(|(own, _)| own == k))
+        .cloned();
+    env.splice(0..0, planned.env.iter().cloned().chain(defaults));
     // A compose service is reached directly, by its name (the stub answers it
     // with its own address): a client honouring the proxy variables would
     // otherwise send `http://api:8080` to the guard, never to the service.
@@ -519,11 +580,15 @@ async fn run_container(
         exempt_from_proxy(&mut env, &names);
     }
     // A config the container does not have is reported by init as one OpenCode
-    // does not load there.
+    // does not load there. One a layer carries rides `OPENCODE_CONFIG_CONTENT`:
+    // judged from its projection in the run dir, as the document OpenCode
+    // loads last.
     let opencode = spec.opencode.as_ref().map(|launch| {
+        let layer = planned.carried.iter().find(|(f, at)| *f == launch.config && !at.is_empty()).map(|(_, at)| at.clone());
         let shown = launch.config.to_string_lossy().into_owned();
-        let config = host_to_container(&rebased, &mounted, root, &workspace, &shown).unwrap_or(shown);
-        init::OpencodeCheck { provider: launch.provider.clone(), config, global: launch.global }
+        let inline = layer.is_some();
+        let config = layer.or_else(|| host_to_container(&rebased, &mounted, root, &workspace, &shown)).unwrap_or(shown);
+        init::OpencodeCheck { provider: launch.provider.clone(), config, global: launch.global, inline }
     });
     // A `--ca-file` bundle: in the run dir, every trust-store variable on
     // it — first, so a user's own `-e` for one of them still wins.
@@ -625,6 +690,12 @@ async fn run_container(
 
     let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let exit_file = run.sock.join("exit");
+    // Two `git` processes: off the runtime's threads.
+    let git_identity = {
+        let root = spec.project_root.clone();
+        tokio::task::spawn_blocking(move || crate::sandbox::git_identity::developer(&root)).await.unwrap_or_default()
+    };
+    let git_identity: Vec<(String, String)> = git_identity.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     let start = init::Start {
         argv: std::iter::once(spec.command.clone()).chain(spec.args.iter().cloned()).collect(),
         env,
@@ -644,6 +715,10 @@ async fn run_container(
         tty,
         opencode,
         compose,
+        state: planned.clients.clone(),
+        layers: planned.layers.clone(),
+        // The agent's commits carry the developer's identity, as natively.
+        git_identity,
     };
     let start_file = run.run.join(plan::START_FILE);
     {
@@ -680,9 +755,10 @@ async fn run_container(
         run_dir: run.run.clone(),
         sock_dir: run.sock.clone(),
         files,
-        home_volume: home_volume(root, &spec.command),
+        home_volume: home_volume(&key, &spec.command),
         home,
-        engine_volume: config.docker.then(|| engine_volume(root)),
+        state_volumes: planned.volumes.clone(),
+        engine_volume: config.docker.then(|| engine_volume(&key)),
         limits: config.limits.clone(),
         tty,
         project_mounts,
@@ -739,7 +815,7 @@ struct FileMounts {
 /// client's provisioned files, and those of each client it may run as a tool,
 /// at their place under the container's home, whose folders the agent is
 /// given (a tool writes its state beside its config).
-fn file_mounts(spec: &LaunchSpec, home: &str, host_home: Option<&Path>) -> Result<FileMounts> {
+fn file_mounts(spec: &LaunchSpec, home: &str, host_home: Option<&Path>, carried: &[(PathBuf, String)]) -> Result<FileMounts> {
     let mut out = FileMounts::default();
     let FileMounts { mounts, rebased, home_dirs } = &mut out;
     for (i, file) in spec.ca_files.iter().enumerate() {
@@ -759,8 +835,11 @@ fn file_mounts(spec: &LaunchSpec, home: &str, host_home: Option<&Path>) -> Resul
         rebased.push((shown, to));
     }
     let home = home.trim_end_matches('/');
-    let tool_files = spec.tool_clients.iter().flat_map(|t| &t.files);
-    for file in spec.home_files.iter().chain(tool_files) {
+    // A file a layer carries ([`state`]) is not mounted: the client reads
+    // the gateway's part of it there.
+    let tool_files = spec.tool_clients.iter().flat_map(|t| &t.home_files);
+    let files = spec.home_files.iter().chain(tool_files).map(|f| &f.path).filter(|p| !carried.iter().any(|(c, _)| c == *p));
+    for file in files {
         let rel = host_home.and_then(|h| file.strip_prefix(h).ok());
         // Plain components only: a `..` would place the mount, and the
         // directories init gives the agent, outside the home.
@@ -814,7 +893,8 @@ fn copy_into(run: &Path, from: &Path, name: &str, mode: Option<u32>) -> Result<P
     Ok(to)
 }
 
-/// A short stable key for the project, leading its volumes' names.
+/// A short stable key for the project at `root` (a provisioned project's
+/// root, else the folder the run started in), leading its volumes' names.
 fn project_key(root: &Path) -> String {
     let mut h = Sha256::new();
     h.update(root.as_os_str().as_encoded_bytes());
@@ -824,18 +904,18 @@ fn project_key(root: &Path) -> String {
 
 /// `ssai-home-<project key>`: what every home volume of the project's clients
 /// starts with, then `-<client key>`.
-fn home_volume_prefix(root: &Path) -> String {
-    format!("ssai-home-{}", project_key(root))
+fn home_volume_prefix(key: &str) -> String {
+    format!("ssai-home-{key}")
 }
 
 /// The agent's home for `client` (its launch command) in the project.
-fn home_volume(root: &Path, client: &str) -> String {
-    format!("{}-{}", home_volume_prefix(root), hex::encode(&Sha256::digest(client.as_bytes())[..4]))
+fn home_volume(key: &str, client: &str) -> String {
+    format!("{}-{}", home_volume_prefix(key), hex::encode(&Sha256::digest(client.as_bytes())[..4]))
 }
 
 /// The engine's cache (`/var/lib/docker`) of the project.
-fn engine_volume(root: &Path) -> String {
-    format!("ssai-engine-{}", project_key(root))
+fn engine_volume(key: &str) -> String {
+    format!("ssai-engine-{key}")
 }
 
 /// Sweep the project under `podman unshare` (see [`sweep`]); `container_root`
@@ -1032,18 +1112,52 @@ pub fn status() -> Result<()> {
     images::status()
 }
 
-/// `ssai sandbox prune --project`: remove one project's images and volumes;
-/// refused while a run is live on it.
-pub fn prune_project(root: &Path) -> Result<()> {
+/// `ssai sandbox prune --project`: remove one project's images and volumes —
+/// the tools' state as `state` says; refused while a run is live on it.
+pub fn prune_project(root: &Path, state: &super::StatePrune) -> Result<()> {
     if records_root().is_ok_and(|r| live_run_on(&r, &boot_id(), root)) {
         bail!("a `--sandbox docker` run is still running on {} — end it first, then prune", root.display());
     }
-    images::prune_project(root)
+    if matches!(state, super::StatePrune::Client(_)) {
+        return prune_state(Some(&project_key(root)), state);
+    }
+    images::prune_project(root, state)
+}
+
+/// `prune [--project] --state --client <tool>`: that tool's state volumes
+/// (the project's, or every project's), nothing else. A volume a run uses
+/// stays: podman refuses to remove it.
+fn prune_state(project: Option<&str>, state: &super::StatePrune) -> Result<()> {
+    let out = std::process::Command::new("podman")
+        .args(["volume", "ls", "--format", "{{.Name}}"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("list podman volumes")?;
+    if !out.status.success() {
+        bail!("could not list the sandbox's volumes — {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let names: Vec<String> =
+        String::from_utf8_lossy(&out.stdout).lines().filter(|n| state::pruned(n, project, state)).map(str::to_string).collect();
+    let mut failed = Vec::new();
+    for name in &names {
+        let out = std::process::Command::new("podman").args(["volume", "rm", name.as_str()]).stdin(std::process::Stdio::null()).output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => failed.push(format!("{name} ({})", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => failed.push(format!("{name} ({e})")),
+        }
+    }
+    eprintln!("ssai: removed {} tool state volume(s)", names.len() - failed.len());
+    if !failed.is_empty() {
+        bail!("could not remove: {}", failed.join("; "));
+    }
+    Ok(())
 }
 
 /// `ssai sandbox prune`: remove every docker-tier volume and image of this
-/// user (the agents' homes and engine caches of every project).
-pub fn prune() -> Result<()> {
+/// user (the agents' homes and engine caches of every project, and the tools'
+/// state as `state` says).
+pub fn prune(state: &super::StatePrune) -> Result<()> {
     let run = |args: &[&str]| std::process::Command::new("podman").args(args).stdin(std::process::Stdio::null()).output();
     // A forced volume removal would take a live run's container with it.
     let label = format!("label={}", plan::RUN_LABEL);
@@ -1057,10 +1171,17 @@ pub fn prune() -> Result<()> {
     if String::from_utf8_lossy(&owners.stdout).lines().any(|o| owner_alive(o, &boot)) {
         bail!("a `--sandbox docker` run is still running — end it first, then prune");
     }
+    if matches!(state, super::StatePrune::Client(_)) {
+        return prune_state(None, state);
+    }
     let volumes = run(&["volume", "ls", "--format", "{{.Name}}"]).context("list podman volumes")?;
+    if !volumes.status.success() {
+        bail!("could not list the sandbox's volumes — {}", String::from_utf8_lossy(&volumes.stderr).trim());
+    }
+    let volumes_listed = volumes.stdout.clone();
     let names: Vec<String> = String::from_utf8_lossy(&volumes.stdout)
         .lines()
-        .filter(|n| n.starts_with("ssai-home-") || n.starts_with("ssai-engine-"))
+        .filter(|n| n.starts_with("ssai-home-") || n.starts_with("ssai-engine-") || state::pruned(n, None, state))
         .map(str::to_string)
         .collect();
     let removed = |args: &[&str]| run(args).is_ok_and(|o| o.status.success());
@@ -1075,6 +1196,10 @@ pub fn prune() -> Result<()> {
         let _ = std::fs::remove_dir_all(cache.join("sandbox-ids"));
     }
     eprintln!("ssai: removed {volumes} sandbox volume(s) and {images} image(s)");
+    let kept_state = String::from_utf8_lossy(&volumes_listed).lines().any(|n| state::pruned(n, None, &super::StatePrune::All));
+    if *state == super::StatePrune::Keep && kept_state {
+        eprintln!("ssai: the tools' state is kept (`--state` removes it too)");
+    }
     if kept > 0 {
         eprintln!("ssai: kept {kept} image(s) a container uses or you named too");
     }
@@ -1156,6 +1281,10 @@ mod tests {
         assert_eq!(at("/home/dev/other.json"), None);
     }
 
+    fn home_file(path: PathBuf) -> crate::sandbox::HomeFile {
+        crate::sandbox::HomeFile { path, named: String::new(), format: None, owned: vec![] }
+    }
+
     fn spec(home_files: Vec<PathBuf>) -> LaunchSpec {
         LaunchSpec {
             command: "codex".into(),
@@ -1170,7 +1299,7 @@ mod tests {
             env: vec![],
             ca_files: vec![],
             ca_bundle: None,
-            home_files,
+            home_files: home_files.into_iter().map(home_file).collect(),
             client_files: vec![],
             private_root: false,
             opencode: None,
@@ -1227,7 +1356,7 @@ mod tests {
             host.join(".config/../.codex.toml"),
             host.join(".config/missing.toml"),
         ];
-        let m = file_mounts(&spec(files), "/home/vscode/", Some(&host)).unwrap();
+        let m = file_mounts(&spec(files), "/home/vscode/", Some(&host), &[]).unwrap();
         assert_eq!(
             m.mounts,
             [
@@ -1237,7 +1366,7 @@ mod tests {
         );
         assert_eq!(m.home_dirs, ["/home/vscode/.config", "/home/vscode/.config/goose"]);
         // No host home: nothing under it to mount.
-        let none = file_mounts(&spec(vec![host.join(".codex.toml")]), "/home/vscode", None).unwrap();
+        let none = file_mounts(&spec(vec![host.join(".codex.toml")]), "/home/vscode", None, &[]).unwrap();
         assert!(none.mounts.is_empty() && none.home_dirs.is_empty());
         let _ = std::fs::remove_dir_all(&host);
     }
@@ -1251,17 +1380,23 @@ mod tests {
         std::fs::create_dir_all(host.join(".opencodereview")).unwrap();
         let config = host.join(".opencodereview/config.json");
         std::fs::write(&config, "{}").unwrap();
-        let without = file_mounts(&spec(vec![]), "/home/vscode", Some(&host)).unwrap();
+        let without = file_mounts(&spec(vec![]), "/home/vscode", Some(&host), &[]).unwrap();
         assert!(without.mounts.is_empty() && without.home_dirs.is_empty());
         let mut with = spec(vec![]);
         with.tool_clients.push(crate::sandbox::ToolClient {
             client_id: "open-code-review".into(),
             profile: crate::sandbox::profiles::agent_for("open-code-review").unwrap(),
             files: vec![config.clone()],
+            home_files: vec![home_file(config.clone())],
         });
-        let m = file_mounts(&with, "/home/vscode", Some(&host)).unwrap();
-        assert_eq!(m.mounts, [(config, "/home/vscode/.opencodereview/config.json".to_string())]);
+        let m = file_mounts(&with, "/home/vscode", Some(&host), &[]).unwrap();
+        assert_eq!(m.mounts, [(config.clone(), "/home/vscode/.opencodereview/config.json".to_string())]);
         assert_eq!(m.home_dirs, ["/home/vscode/.opencodereview"]);
+        // One a layer carries (OCR's row) is not mounted: the client reads
+        // the gateway's part of it in its state volume.
+        let carried = [(config, "/run/ssai/layers/ocr/0-config.json".to_string())];
+        let m = file_mounts(&with, "/home/vscode", Some(&host), &carried).unwrap();
+        assert!(m.mounts.is_empty() && m.home_dirs.is_empty());
         let _ = std::fs::remove_dir_all(&host);
     }
 

@@ -46,6 +46,9 @@ tokio = { workspace = true }
 # Structured TOML merge that preserves the user's comments and formatting —
 # the plain `toml` crate (used for render validation) round-trips values only.
 toml_edit = "0.25"
+# Read-only TOML parsing to values: what a run changed in a client's
+# configuration (the sandbox's end-of-run report).
+toml = { workspace = true }
 # Canonical paths without Windows' verbatim `\\?\` prefix (recorded in the
 # manifest and written into client configs, which do not all read it); the
 # same as `std::fs::canonicalize` elsewhere.

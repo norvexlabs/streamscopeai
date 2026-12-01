@@ -178,6 +178,34 @@ fn remove_root(doc: &mut DocumentMut, root: &EntryRoot) -> bool {
     true
 }
 
+/// [`super::project`] for a TOML file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "read by the container sandbox, Linux-only"))]
+pub(super) fn project(text: &str, owned: &[OwnedLeaf]) -> Result<String> {
+    let doc: DocumentMut = text.parse().context("the provisioned file is not valid TOML")?;
+    let mut out = DocumentMut::new();
+    for record in owned {
+        let segments: Vec<&str> = record.path.split('.').collect();
+        let Some(live) = lookup(doc.as_table(), &segments) else { continue };
+        let Some(entry) = &record.entry else {
+            set_path(out.as_table_mut(), &segments, live.clone());
+            continue;
+        };
+        let Ok(tables) = tables_of(live) else { continue };
+        let Some(found) = tables.into_iter().find(|t| t.identity(&entry.key).as_deref() == Some(entry.id.as_str())) else {
+            continue;
+        };
+        match lookup_mut(out.as_table_mut(), &segments) {
+            Some(Item::ArrayOfTables(projected)) => projected.push(found),
+            _ => {
+                let mut array = ArrayOfTables::new();
+                array.push(found);
+                set_path(out.as_table_mut(), &segments, Item::ArrayOfTables(array));
+            }
+        }
+    }
+    Ok(out.to_string())
+}
+
 /// Whether something stands at `root` in the file `existing`.
 pub(super) fn holds(existing: &str, root: &EntryRoot) -> Result<bool> {
     let mut doc: DocumentMut = existing.parse().context("the existing config file is not valid TOML")?;

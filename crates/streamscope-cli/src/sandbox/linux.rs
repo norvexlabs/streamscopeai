@@ -820,6 +820,56 @@ mod learn_tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Claude Code's native install keeps its program under
+    /// `~/.local/share/claude/versions` (`~/.local/bin/claude` links there):
+    /// read + execute, never written, so the agent cannot replace the program
+    /// the developer next runs unconfined. Positive control: its state
+    /// folders are written.
+    #[test]
+    fn claude_codes_native_install_is_never_writable() {
+        let home = std::env::temp_dir().join(format!("ss-claude-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for dir in [".local/share/claude/versions", ".local/state/claude", ".claude", "proj"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let spec = LaunchSpec {
+            command: "claude".into(),
+            args: vec![],
+            project_root: home.join("proj"),
+            cwd: home.join("proj"),
+            proxy_origins: vec![],
+            destinations: Default::default(),
+            network_label: String::new(),
+            local_profile: None,
+            default_image: None,
+            env: vec![],
+            ca_files: vec![],
+            ca_bundle: None,
+            home_files: vec![],
+            client_files: vec![],
+            private_root: false,
+            opencode: None,
+            tool_clients: Vec::new(),
+        };
+        let policy = build_policy_in(&home, &spec, &home.join(".cache/streamscopeai/tmp/run")).unwrap();
+        let install = home.join(".local/share/claude/versions");
+        assert!(
+            !policy.fs_rw.iter().any(|g| g.starts_with(&home) && install.starts_with(g)),
+            "a grant reaches Claude Code's install: {:?}",
+            policy.fs_rw
+        );
+        for written in [home.join(".claude"), home.join(".local/state/claude")] {
+            assert!(policy.fs_rw.contains(&written), "{} not writable: {:?}", written.display(), policy.fs_rw);
+        }
+        // Nor through a learned profile, on the folder or above it; another
+        // learned folder is kept (positive control).
+        let learned = serde_json::json!({"fs_rw": [
+            home.join(".local/share"), home.join(".local/share/claude/versions"), home.join(".tool"),
+        ]});
+        assert_eq!(allowlist::learned_from(&home, &learned), [home.join(".tool")]);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// A client the agent may run as a tool is granted its state directories
     /// as the launched client is (positive: Open Code Review's under an
     /// OpenCode run; negative: the same run without it), filtered the same
@@ -838,6 +888,8 @@ mod learn_tests {
             windows_args: &[],
             windows_seed: &[],
             windows_skills: None,
+            runs_commands: &[],
+            container: None,
         };
         let home = std::env::temp_dir().join(format!("ss-tool-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -850,6 +902,7 @@ mod learn_tests {
             client_id: profile.names[0].to_string(),
             profile,
             files: vec![],
+            home_files: vec![],
         };
         let spec = |tool_clients| LaunchSpec {
             command: "opencode".into(),

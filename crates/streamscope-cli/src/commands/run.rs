@@ -303,8 +303,9 @@ struct ResolvedClient {
     /// An OpenCode client's gateway, for its launch to be judged: by `ssai run`
     /// itself, or under the docker tier by the agent in the container.
     opencode: Option<sandbox::OpencodeLaunch>,
-    /// A globally provisioned client's files (under the home).
-    home_files: Vec<PathBuf>,
+    /// A globally provisioned client's files (under the home), with their
+    /// records.
+    home_files: Vec<sandbox::HomeFile>,
     /// Every file the client was provisioned with, either scope.
     client_files: Vec<PathBuf>,
     /// The clients of the same global manifest and workspace it may run as tools.
@@ -393,7 +394,7 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
             }),
             // A global client's config lives under the home, which the
             // docker tier does not mount: it mounts these files instead.
-            home_files: if *is_project { Vec::new() } else { files.clone() },
+            home_files: if *is_project { Vec::new() } else { home_files_of(managed) },
             client_files: files,
             tool_clients,
             unknown_tools,
@@ -574,6 +575,24 @@ fn provisioned_files(managed: &ManagedClient, project_root: Option<&Path>) -> Ve
         .collect()
 }
 
+/// A global record's files with what each holds of the gateway's, at their
+/// canonical place on disk (a file not there yet as written).
+fn home_files_of(managed: &ManagedClient) -> Vec<sandbox::HomeFile> {
+    managed
+        .files
+        .iter()
+        .filter_map(|f| {
+            let path = crate::state::expand_tilde(&f.path).ok()?;
+            Some(sandbox::HomeFile {
+                path: dunce::canonicalize(&path).unwrap_or(path),
+                named: f.path.clone(),
+                format: crate::commands::provision::recorded_format(&f.format).map(|(format, _)| format),
+                owned: f.owned.clone(),
+            })
+        })
+        .collect()
+}
+
 /// The clients of `ws` — the launched client's own manifest and workspace,
 /// never the other manifest, which may name another gateway or workspace —
 /// other than `launched` whose template is `usable_as_tool`, each with the
@@ -594,7 +613,12 @@ fn tool_clients_of(ws: &WorkspaceManifest, launched: &ManagedClient, in_project:
             .and_then(sandbox::profiles::agent_for)
             .or_else(|| sandbox::profiles::agent_for(&c.client_id));
         match profile {
-            Some(profile) => tools.push(sandbox::ToolClient { client_id: c.client_id.clone(), profile, files: provisioned_files(c, None) }),
+            Some(profile) => tools.push(sandbox::ToolClient {
+                client_id: c.client_id.clone(),
+                profile,
+                files: provisioned_files(c, None),
+                home_files: home_files_of(c),
+            }),
             None => unknown.push(c.client_id.clone()),
         }
     }

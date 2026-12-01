@@ -7,6 +7,44 @@ use anyhow::{bail, Result};
 use super::MergeOutcome;
 use crate::state::{sha256_hex, OwnedLeaf};
 
+/// [`super::project`] for an env file: the line of each recorded variable
+/// (the first, which [`merge`] edits), in the records' order.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "read by the container sandbox, Linux-only"))]
+pub(super) fn project(text: &str, owned: &[OwnedLeaf]) -> String {
+    let lines = variables(text);
+    let mut out = String::new();
+    for record in owned {
+        // The last line of a name: what a dotenv loader gives.
+        if let Some((name, value)) = lines.iter().rev().find(|(name, _)| *name == record.path) {
+            out.push_str(&format!("{name}={value}\n"));
+        }
+    }
+    out
+}
+
+/// The `KEY=VALUE` lines of an env file, as [`merge`] reads them: blank lines
+/// and `#` comments skipped, both sides trimmed, the value as written.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "read by the container sandbox, Linux-only"))]
+pub(crate) fn variables(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+/// A variable of an env file as a dotenv loader gives it to the tool: an
+/// `export ` before its name dropped, and one pair of matching quotes around
+/// its value.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "read by the container sandbox, Linux-only"))]
+pub(crate) fn as_loaded(name: &str, value: &str) -> (String, String) {
+    let name = name.strip_prefix("export ").map_or(name, str::trim_start);
+    let quoted = |q: char| value.len() >= 2 && value.starts_with(q) && value.ends_with(q);
+    let value = if quoted('"') || quoted('\'') { &value[1..value.len() - 1] } else { value };
+    (name.to_string(), value.to_string())
+}
+
 pub fn merge(
     existing: Option<&str>,
     rendered: &str,

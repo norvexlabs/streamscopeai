@@ -4405,6 +4405,7 @@ dependencies = [
  "streamscope-mcp-auth",
  "termcolor",
  "tokio",
+ "toml",
  "toml_edit",
  "url",
  "uuid",

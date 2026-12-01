@@ -369,34 +369,37 @@ fn strip_bearer_pattern(input: &str) -> String {
 /// (hostname targets) and the redirect policy below (IP-literal targets).
 const MCP_MAX_REDIRECTS: usize = 3;
 
-/// Build a reqwest client that enforces the SSRF guard on **every** connection:
+/// A reqwest client builder that enforces the SSRF guard on **every** connection:
 /// the resolved IP is validated at DNS time (closing the DNS-rebinding window
 /// the hostname-only [`check_url_for`](streamscope_mcp_auth::ssrf::check_url_for)
 /// pre-check leaves open), IP-literal redirect targets are re-vetted, and IMDS
 /// is refused whatever the egress list says. Used for all *external* MCP egress
-/// (upstream calls, per-user OAuth token refresh, legacy-SSE POST) and, via
-/// [`guarded_stream_client`], for its long-lived streams. The loopback sampling path keeps
+/// (upstream calls and legacy-SSE POST, pooled; per-user OAuth token refresh, via
+/// [`guarded_token_client`], unpooled) and, via [`guarded_stream_client`], for
+/// its long-lived streams. The loopback sampling path keeps
 /// the unguarded shared client.
 ///
 /// `streaming` selects the deadline shape: a request/response client gets one
 /// total timeout, while a client that carries long-lived SSE gets a generous
 /// wall-clock ceiling plus an idle read bound — a single short total deadline
 /// would kill a legitimately long stream mid-flight.
-fn build_guarded_client(egress: Egress, streaming: bool) -> reqwest::Client {
-    // The guard itself (resolver + redirect re-vetting + trusted roots) is
-    // shared with admin-api's upstream OAuth hop, so there is one definition
-    // of what "guarded MCP egress" means. Only the deadline shape and pool
-    // sizing are local.
-    with_deadlines(
-        streamscope_core::mcp::oauth_http::guarded_same_origin_builder(
-            egress,
-            MCP_MAX_REDIRECTS,
-            streamscope_core::settings::core_settings().custom_ca_bundle.as_deref(),
-        ),
-        streaming,
+fn guarded_builder(egress: Egress, streaming: bool) -> reqwest::ClientBuilder {
+    with_deadlines(guard_only(egress), streaming)
+}
+
+/// The guard itself (resolver + redirect re-vetting + trusted roots), shared
+/// with admin-api's upstream OAuth hop, so there is one definition of what
+/// "guarded MCP egress" means. Only the deadline shape and pool sizing are local.
+fn guard_only(egress: Egress) -> reqwest::ClientBuilder {
+    streamscope_core::mcp::oauth_http::guarded_same_origin_builder(
+        egress,
+        MCP_MAX_REDIRECTS,
+        streamscope_core::settings::core_settings().custom_ca_bundle.as_deref(),
     )
-    .build()
-    .expect("build guarded mcp http client")
+}
+
+fn build_guarded_client(egress: Egress, streaming: bool) -> reqwest::Client {
+    guarded_builder(egress, streaming).build().expect("build guarded mcp http client")
 }
 
 /// The pooled client for an https A2A agent: the `a2a` guard's resolver, and
@@ -485,11 +488,29 @@ pub(crate) fn guarded_upstream_client(egress: Egress) -> reqwest::Client {
     cached(&SLOTS, egress, false)
 }
 
+/// The guarded request/response client for a token endpoint (a per-user
+/// OAuth refresh): the same guard and deadline, and no idle connection kept.
+/// A refresh is about an hour apart per user, so a pooled connection to the
+/// identity provider is one it has usually closed, and a POST sent on it as
+/// the close lands fails and is not retried, since a POST is not idempotent.
+pub(crate) fn guarded_token_client(egress: Egress) -> Result<reqwest::Client, reqwest::Error> {
+    static SLOTS: ClientSlots = [const { Cached::new() }; Surface::ALL.len() + 1];
+    SLOTS[egress_slot(egress)].get_or_try_build(egress, || token_client_builder(guard_only(egress)).build())
+}
+
+/// A token endpoint's client over `guard`: the request/response deadline, and a
+/// connection per request, none kept idle. The pool setting comes last, so no
+/// deadline helper can set it back.
+fn token_client_builder(guard: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    with_deadlines(guard, false).pool_max_idle_per_host(0)
+}
+
 /// The same SSRF-guarded egress, with the deadline shape a long-lived SSE
 /// stream needs (ceiling + idle bound instead of one short total timeout).
 /// Used by the MCP notification listener and the legacy-SSE drain; a
-/// request/response call MUST keep using
-/// [`guarded_upstream_client`], whose total timeout is the correct bound there.
+/// request/response call MUST keep using [`guarded_upstream_client`] (or, for a
+/// token endpoint, [`guarded_token_client`]), whose total timeout is the
+/// correct bound there.
 pub(crate) fn guarded_stream_client(egress: Egress) -> reqwest::Client {
     static SLOTS: ClientSlots = [const { Cached::new() }; Surface::ALL.len() + 1];
     cached(&SLOTS, egress, true)
@@ -842,6 +863,51 @@ fn parse_sse_outcome(bytes: &[u8]) -> SseOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that answers one request per connection and closes the
+    /// connection when a second request arrives on it: an idle keep-alive the
+    /// server closes just as the client reuses it.
+    async fn one_request_per_connection() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}";
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    let _ = sock.read(&mut buf).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/token"), task)
+    }
+
+    /// A refresh never rides a pooled connection the identity provider may
+    /// have closed. The pooled request/response shape on the same server is
+    /// the positive control: it does reuse the connection, and its second POST
+    /// fails. Built without the egress guard, whose lists are process-wide
+    /// and replaced by other tests' config snapshots.
+    #[tokio::test]
+    async fn a_token_refresh_never_reuses_a_connection_the_endpoint_may_have_closed() {
+        let (url, server) = one_request_per_connection().await;
+
+        let token = token_client_builder(reqwest::Client::builder().no_proxy()).build().unwrap();
+        for attempt in 1..=3 {
+            let resp = token.post(&url).body("grant_type=refresh_token").send().await;
+            assert_eq!(resp.map(|r| r.status().as_u16()).ok(), Some(200), "refresh {attempt}");
+        }
+
+        let pooled = with_deadlines(reqwest::Client::builder().no_proxy(), false).build().unwrap();
+        assert!(pooled.post(&url).send().await.is_ok());
+        assert!(pooled.post(&url).send().await.is_err(), "the pooled client reuses the connection the server closes");
+        server.abort();
+    }
 
     fn response_of(bytes: &[u8]) -> Option<String> {
         match parse_sse_outcome(bytes) {

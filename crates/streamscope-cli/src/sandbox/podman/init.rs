@@ -72,6 +72,14 @@ pub struct Start {
     /// A compose-based devcontainer's side services, started in the engine
     /// before the lifecycle commands.
     pub compose: Option<ComposeUp>,
+    /// Each client's state volume ([`super::state`]): its top given to the
+    /// agent, then prepared as the agent by `__sandbox-state`.
+    pub state: Vec<super::state::ClientState>,
+    /// The layers installed as the container's root before the agent runs.
+    pub layers: Vec<super::state::LayerCopy>,
+    /// The developer's git identity (`user.name`, `user.email`), added to the
+    /// image's system git configuration as root.
+    pub git_identity: Vec<(String, String)>,
 }
 
 /// What init starts in the engine for a compose-based devcontainer.
@@ -108,6 +116,9 @@ pub struct OpencodeCheck {
     pub config: String,
     /// A global provisioning: the config's own pins are judged too.
     pub global: bool,
+    /// `config` is the layer OpenCode is given inline
+    /// (`OPENCODE_CONFIG_CONTENT`): judged as the document it loads last.
+    pub inline: bool,
 }
 
 /// How long the engine may take to answer on its socket.
@@ -145,6 +156,9 @@ pub fn main(path: &Path) -> Result<()> {
     // An engine that started is stopped on every way out: its cache is a
     // volume the next run starts from.
     let agent = match prepare_home(&start)
+        .and_then(|()| super::state::install(&start.state, &start.layers, start.uid, start.gid))
+        .and_then(|()| super::state::install_git_identity(&start.git_identity, &start.env, start.uid))
+        .and_then(|()| prepare_state(&start, path, &signals, &mut engine))
         .and_then(|()| {
             if Path::new(&start.cwd).is_dir() { Ok(()) } else { bail!("the working directory {} is not in the sandbox", start.cwd) }
         })
@@ -176,6 +190,39 @@ pub fn main(path: &Path) -> Result<()> {
     std::process::exit(code);
 }
 
+/// `__sandbox-state` as the agent: its clients' folders, links and first-run
+/// keys in their volumes ([`super::state::prepare`]). Its failure stops the
+/// run: the client would start without its state.
+fn prepare_state(start: &Start, path: &Path, signals: &SignalSet, engine: &mut Option<libc::pid_t>) -> Result<()> {
+    if start.state.is_empty() {
+        return Ok(());
+    }
+    let argv = [super::plan::INIT_BINARY.to_string(), "__sandbox-state".into(), path.to_string_lossy().into_owned()];
+    if signals.stop_pending(engine) {
+        bail!("the run was stopped before the agent started");
+    }
+    // In `/`: it needs no project folder, and a missing one is named by the
+    // check after it.
+    let mut cmd = agent_command(start, &argv, "/")?;
+    cmd.stdin(std::process::Stdio::null());
+    let child = cmd.spawn().map_err(|e| spawn_error(e, &argv[0], "/"))?;
+    let code = signals.wait_for(child.id() as libc::pid_t, engine);
+    if signals.stopping.get() {
+        bail!("the run was stopped while the tools' state was prepared — the agent was not started");
+    }
+    if code != 0 {
+        bail!("the tools' state could not be prepared (exit {code}) — the agent was not started");
+    }
+    Ok(())
+}
+
+/// `__sandbox-state`: the start file's clients prepared, as the agent.
+pub fn state_step(path: &Path) -> Result<()> {
+    let start: Start = serde_json::from_str(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
+        .context("read the start file")?;
+    super::state::prepare(&start.state)
+}
+
 /// Print what OpenCode's configs in the container do to the provisioned one —
 /// read after the lifecycle commands that may write a config, by
 /// `__opencode-check` started as the agent (its user, groups, environment and
@@ -189,6 +236,9 @@ fn report_opencode(start: &Start, signals: &SignalSet, engine: &mut Option<libc:
         format!("--provider={}", check.provider),
         format!("--config={}", check.config),
     ];
+    if check.inline {
+        argv.push("--inline".into());
+    }
     if check.global {
         argv.push("--global".into());
     }
@@ -893,6 +943,16 @@ mod tests {
                 hosts: vec!["app".into(), "db".into()],
                 lookup: vec!["app".into(), "db".into(), "redis".into()],
             }),
+            state: vec![super::super::state::ClientState {
+                id: "opencode".into(),
+                mount: "/ssai-state/opencode".into(),
+                dirs: vec!["/ssai-state/opencode/config".into()],
+                links: vec![("/home/vscode/.config/opencode".into(), "/ssai-state/opencode/config".into())],
+                seeds: vec![],
+                files: vec![],
+            }],
+            layers: vec![super::super::state::LayerCopy { from: "/run/ssai/layers/claude/0-settings.json".into(), to: "/etc/claude-code/managed-settings.d/ssai.json".into() }],
+            git_identity: vec![("user.name".into(), "Dev".into())],
         };
         let back: Start = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
@@ -954,6 +1014,9 @@ mod tests {
             tty: false,
             opencode: None,
             compose: None,
+            state: vec![],
+            layers: vec![],
+            git_identity: vec![],
         };
         let (dir, marker) = create_marker(&h, "k");
         // `~/.ssai` a symlink the agent left: refused, its target untouched.

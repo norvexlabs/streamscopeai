@@ -179,6 +179,12 @@ pub(super) fn learned_override_dirs(home: &Path) -> Vec<PathBuf> {
     let Some(path) = override_file_path() else { return Vec::new() };
     let Ok(bytes) = std::fs::read(&path) else { return Vec::new() };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Vec::new() };
+    learned_from(home, &value)
+}
+
+/// The grants a learned profile's `value` adds for the user whose home is
+/// `home`.
+pub(super) fn learned_from(home: &Path, value: &serde_json::Value) -> Vec<PathBuf> {
     let deny = secret_deny(home);
     let own = own_trees(None);
     value
@@ -191,11 +197,21 @@ pub(super) fn learned_override_dirs(home: &Path) -> Vec<PathBuf> {
                 .filter(|p| p.is_absolute() && p.starts_with(home) && !dir_touches_secret(p, &deny))
                 // Never a grant on or above the CLI's own trees, whatever the file says.
                 .filter(|p| !dir_touches_secret(p, &own))
+                // Nor on or above a folder no profile may write (Claude Code's
+                // native install).
+                .filter(|p| !dir_touches_secret(p, &never_written(home)))
                 .collect()
         })
         .unwrap_or_default()
 }
 
+
+/// Folders no grant may reach, a learned one included: Claude Code's native
+/// install, the program the developer next runs unconfined
+/// ([`profiles::NEVER_WRITTEN`]).
+pub(super) fn never_written(home: &Path) -> Vec<PathBuf> {
+    profiles::NEVER_WRITTEN.iter().flat_map(|e| resolve_in(home, e)).collect()
+}
 
 /// The user-installed tool directories granted read + execute
 /// ([`profiles::USER_TOOL_READ`]), minus any whose grant would touch a

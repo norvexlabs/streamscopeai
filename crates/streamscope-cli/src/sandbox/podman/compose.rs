@@ -143,7 +143,7 @@ const BUILD_IGNORED: &[&str] = &["cache_from", "cache_to", "labels", "tags", "pu
 /// is a convenience of the developer's machine, left out with a note.
 const HOME_CONVENIENCES: &[(&str, &str)] = &[
     (".ssh", "the sandbox hands the agent no SSH key of yours"),
-    (".gitconfig", "the sandbox hands the agent none of your git configuration"),
+    (".gitconfig", "the sandbox hands the agent none of your git configuration but your identity"),
     (".aws", "the sandbox hands the agent no cloud credential of yours"),
 ];
 

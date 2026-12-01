@@ -197,12 +197,27 @@ fn conflicts_in(host: &Host, provider: &str, recorded: Option<&Path>, project: O
 /// config's place there, `global` whether it is a global provisioning, whose
 /// own pins are judged too.
 pub fn at_launch(provider: &str, provisioned: &Path, global: bool, user_dir: &Path, cwd: &Path) -> Vec<String> {
+    judge_launch(provider, provisioned, global, false, user_dir, cwd)
+}
+
+/// [`at_launch`] for a provisioned config OpenCode is given inline
+/// (`OPENCODE_CONFIG_CONTENT`, the docker sandbox's layer): read from
+/// `provisioned`, judged as the document it loads last.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "read by the container sandbox, Linux-only"))]
+pub fn at_launch_inline(provider: &str, provisioned: &Path, global: bool, user_dir: &Path, cwd: &Path) -> Vec<String> {
+    judge_launch(provider, provisioned, global, true, user_dir, cwd)
+}
+
+fn judge_launch(provider: &str, provisioned: &Path, global: bool, inline: bool, user_dir: &Path, cwd: &Path) -> Vec<String> {
     let provisioned = &canonical(provisioned);
-    let order = load_order(user_dir, Some(cwd));
+    let mut order = load_order(user_dir, Some(cwd));
+    if inline {
+        order.push(Source { path: provisioned.clone(), agent: None, cut: false });
+    }
     let documents = read_documents(&order);
     let launches = Launches { plain: &documents, run: None, single: "this run" };
     let mut out = Vec::new();
-    if !order.iter().any(|s| s.path.is_file() && canonical(&s.path) == *provisioned) {
+    if !inline && !order.iter().any(|s| s.path.is_file() && canonical(&s.path) == *provisioned) {
         out.push(format!(
             "OpenCode does not load the provisioned config {} in this run: it reads its user config from {} \
              and starts in {} — this run may not use the gateway.",
@@ -1395,6 +1410,25 @@ mod tests {
         // A config the container never loads is named.
         let w = at_launch(P, &home.join("elsewhere/opencode.json"), false, &work.join(".opencode"), &work);
         assert!(w.len() == 1 && w[0].contains("does not load the provisioned config"), "{w:#?}");
+    }
+
+    /// The docker sandbox's inline layer is judged as the document OpenCode
+    /// loads last: never "not loaded", and a project's agent pinning another
+    /// provider is still named — it wins whatever the load order.
+    #[test]
+    fn an_inline_config_is_judged_as_the_last_document() {
+        let dir = scratch("inline");
+        let (home, work) = (dir.join("home"), dir.join("ws"));
+        let user = home.join(".config/opencode");
+        let layer = dir.join("run/layers/opencode/0-opencode.json");
+        write(&layer, &provisioned_form());
+        assert!(at_launch_inline(P, &layer, true, &user, &work).is_empty());
+        write(&work.join(".opencode/agents/rev.md"), "---\nmodel: other/x\n---\n");
+        let w = at_launch_inline(P, &layer, true, &user, &work);
+        assert!(w.iter().any(|t| t.contains("rev.md")), "{w:#?}");
+        assert!(w.iter().all(|t| !t.contains("does not load the provisioned config")), "{w:#?}");
+        // The same layer judged as a file OpenCode must find: never loaded.
+        assert!(at_launch(P, &layer, true, &user, &work).iter().any(|t| t.contains("does not load the provisioned config")));
     }
 
     /// `ssai run` judges its launch with the config dir it sets for the client

@@ -5,6 +5,84 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.1]
+
+### Added
+
+- The container sandbox now keeps what Goose, Crush, Continue, Mistral Vibe and Aider save between a
+  project's runs too, in the same volume per project and tool as the other tools. Goose, Vibe and
+  Aider read the gateway's settings as environment variables, above their own configuration files
+  (Goose's MCP extensions sit below yours); Crush reads them as its system configuration, under every
+  Crush configuration of yours; Continue gets its whole provisioned file, read-only. The gateway's
+  key never lands in the volume.
+
+- In the container sandbox the agent's commits carry your git identity (`user.name` and `user.email`
+  as your global git configuration gives them in the project), as in the Windows sandbox: Aider no
+  longer stops at start in a repository that sets no identity of its own. An identity the
+  repository sets still wins.
+
+## [2026.11.104]
+
+### Added
+
+- The container sandbox (`ssai run --sandbox docker`) keeps what Claude Code, Codex, Gemini CLI, Qwen
+  Code, OpenCode and Open Code Review save — settings, trusted folders, the MCP servers you add,
+  sessions (`/resume`, `--continue`), memory, skills and plugins — between a project's runs, under
+  another image too, in a volume per project and tool, never in your home directory. The tool reads
+  the gateway's part of its provisioned configuration above its own settings (Open Code Review, whose
+  file outranks every setting, its whole provisioned file, read-only), and the gateway's key never
+  lands in the volume. A project is a provisioned project's folder, else
+  the folder you run in. `ssai sandbox prune` keeps this state; `--state` removes it too, and
+  `--state --client <tool>` that tool's state alone.
+
+## [2026.11.103]
+
+### Fixed
+
+- An Anthropic client's web tool domain lists now mean what they say. A `blocked_domains` entry
+  with an empty label (`.evil.com`, `evil..com`) or a scheme typed with one slash
+  (`https:/evil.com`) is refused as invalid, where it used to block nothing; a path entry written
+  with non-ASCII text, a space, `..`, a backslash or lowercase escapes matches the address it names;
+  a path entry carrying `://` later in its path (`web.archive.org/web/*/https://example.com`) is
+  accepted; and an `allowed_domains` entry with a port lets through that port only.
+
+- A network profile of yours that shadows a preset by extending its own name no longer refuses every
+  run as a loop once your administrator withdraws that preset: a default reaching it falls back to
+  the gateway alone, as for any other withdrawn preset, and says so.
+
+- A sandboxed agent can no longer replace the program of Claude Code's native install: the folder
+  where it keeps its versions (`~/.local/share/claude`) is read-only in the native sandbox, even to
+  a folder `--sandbox learn` recorded, so the program you next run outside the sandbox is the one
+  you installed. Update Claude Code outside the sandbox.
+
+### Added
+
+- When a sandboxed run ends, `ssai run` names every setting the run changed that can make a tool
+  run a command the next time it starts, sandboxed or not — hooks and the hooks folder's scripts,
+  MCP servers' commands, plugins and extensions, permission to run commands without asking — in
+  the tool's settings in your home and in the project's, so you can look at them before running
+  the tool outside the sandbox. It names the setting, never its value.
+
+## [2026.11.102]
+
+### Added
+
+- `ssai network lists` shows every destination list your administrator defines — its handle,
+  entries, and which of the workspace's profile and the presets allow or block it — so a profile of
+  your own in `network.json` can name the lists it reuses. `ssai network list` says how one of
+  yours builds on the profiles it shows.
+
+### Fixed
+
+- Downloading `ssai` through the console's address (`curl <console>/api/v1/cli/install.sh | sh`) no
+  longer fails over a slow link: the download was cut after 30 seconds, and the installer then
+  refused it on its checksum. Only the wait for the server's first answer is bounded, and a
+  download ends when its client leaves or the server stops sending.
+- A token exchange — for a cloud server whose credential is exchanged for one (Vertex AI, Microsoft
+  Entra), when saving it or before a request, and when renewing a member's MCP sign-in — could fail
+  as "could not be reached" when the identity provider had just closed the connection the gateway
+  kept from its previous exchange. A token exchange now opens a connection of its own each time.
+
 ## [2026.11.101]
 
 ### Changed

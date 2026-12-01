@@ -309,10 +309,14 @@ async fn call_token_endpoint(
     // The guarded client pins the resolved IP at DNS time and re-vets redirect
     // hops, so the refresh_token + client_secret in the form body can't be
     // delivered to an internal target via DNS-rebinding or a 3xx. It is the
-    // process-cached MCP egress client, so connections stay pooled; the
+    // process-cached MCP token client, which keeps no idle connection; the
     // per-upstream deadline rides the request rather than the client.
+    let token_client = super::upstream::guarded_token_client(egress).map_err(|e| {
+        tracing::error!(upstream = %upstream.id, "build the token endpoint client: {e}");
+        UpstreamError::UserOauthRefreshFailed("the gateway could not build its token client".into())
+    })?;
     let http = GuardedOauthHttpClient::new(
-        super::upstream::guarded_upstream_client(egress),
+        token_client,
         egress,
         Some(Duration::from_millis(upstream.request_timeout_ms.max(1) as u64)),
     );

@@ -477,7 +477,7 @@ fn commit_as_developer(spec: &mut LaunchSpec, host: &Host, dirs: &mut RunDirs) {
         );
         return;
     }
-    let placed = place_named(dir, "gitconfig", gitconfig(host.git_identity).as_bytes())
+    let placed = place_named(dir, "gitconfig", crate::sandbox::git_identity::config_text(host.git_identity).as_bytes())
         .and_then(|f| dunce::canonicalize(&f).with_context(|| format!("resolve {}", f.display())));
     let real = match placed {
         Ok(file) => file,
@@ -529,23 +529,6 @@ pub(super) fn place_named(dir: &Path, ext: &str, bytes: &[u8]) -> Result<PathBuf
         bail!("{} does not hold what its name says (remove it)", file.display());
     }
     Ok(file)
-}
-
-/// `entries` (`section.name`, value) as a git configuration file, each value
-/// quoted and escaped as git reads it back.
-fn gitconfig(entries: &[(&'static str, String)]) -> String {
-    let mut out = String::new();
-    let mut section = "";
-    for (key, value) in entries {
-        let (sec, name) = key.split_once('.').unwrap_or(("user", key));
-        if sec != section {
-            out.push_str(&format!("[{sec}]\n"));
-            section = sec;
-        }
-        let quoted = value.replace('\\', r"\\").replace('"', r#"\""#).replace('\n', r"\n");
-        out.push_str(&format!("\t{name} = \"{quoted}\"\n"));
-    }
-    out
 }
 
 /// A folder as git writes it, which is what `safe.directory` is compared
@@ -912,6 +895,7 @@ mod tests {
             client_id: OCR_CLIENT_ID.into(),
             profile: agent_for(OCR_CLIENT_ID).unwrap(),
             files: vec![config.clone()],
+            home_files: vec![],
         });
         (profile, spec, config)
     }
@@ -1340,6 +1324,7 @@ mod tests {
             client_id: "opencode".into(),
             profile: agent_for("opencode").unwrap(),
             files: vec![],
+            home_files: vec![],
         });
         run(&mut spec, &profile);
         let named = inline(&spec);

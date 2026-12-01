@@ -77,12 +77,21 @@ pub enum SandboxCommand {
     },
     /// Remove every docker-sandbox image and volume of yours (the agents'
     /// homes and the engines' caches go with them), or with `--project` one
-    /// project's only.
+    /// project's only. What the tools keep between runs (settings, sessions)
+    /// stays unless `--state`.
     Prune {
         /// Only this project's: the one at or above DIR (default: the current
         /// folder), else that folder itself.
         #[arg(long, value_name = "DIR", num_args = 0..=1)]
         project: Option<Option<std::path::PathBuf>>,
+        /// Also remove the tools' state: their settings, sessions and
+        /// history kept between runs.
+        #[arg(long)]
+        state: bool,
+        /// With `--state`: remove this client's state alone (e.g. `claude`) —
+        /// no image, home or engine cache, and no other client's state.
+        #[arg(long, requires = "state")]
+        client: Option<String>,
     },
 }
 
@@ -97,8 +106,18 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
             tokio::task::spawn_blocking(move || crate::sandbox::podman_prepare(&root, &command, default_image.as_ref())).await?
         }
         SandboxCommand::Status { verbose } => tokio::task::spawn_blocking(move || crate::sandbox::status(verbose)).await?,
-        SandboxCommand::Prune { project: None } => tokio::task::spawn_blocking(|| crate::sandbox::podman_prune(None)).await?,
-        SandboxCommand::Prune { project: Some(dir) } => {
+        SandboxCommand::Prune { project, state, client } => {
+            let state = match (state, client) {
+                (false, _) => crate::sandbox::StatePrune::Keep,
+                (true, None) => crate::sandbox::StatePrune::All,
+                (true, Some(name)) => match crate::sandbox::profiles::agent_for(&name).filter(|a| a.container.is_some()) {
+                    Some(agent) => crate::sandbox::StatePrune::Client(agent.names[0].to_string()),
+                    None => bail!("{name} keeps no state of its own in the docker sandbox — name a client such as `claude`"),
+                },
+            };
+            let Some(dir) = project else {
+                return tokio::task::spawn_blocking(move || crate::sandbox::podman_prune(None, state)).await?;
+            };
             // The root a run there confines to: the provisioned project at or
             // above the folder (DIR, else this one), else the folder itself
             // (a home-scoped client's run).
@@ -107,7 +126,7 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
                 None => std::env::current_dir()?,
             })?;
             let root = start.ancestors().find(|d| d.join(".streamscopeai").is_dir()).unwrap_or(&start).to_path_buf();
-            tokio::task::spawn_blocking(move || crate::sandbox::podman_prune(Some(&root))).await?
+            tokio::task::spawn_blocking(move || crate::sandbox::podman_prune(Some(&root), state)).await?
         }
         #[cfg(windows)]
         SandboxCommand::Setup { check } => {

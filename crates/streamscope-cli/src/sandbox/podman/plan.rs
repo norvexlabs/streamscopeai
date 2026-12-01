@@ -55,6 +55,8 @@ pub struct RunFacts {
     /// The agent's home: a named volume and where it is mounted.
     pub home_volume: String,
     pub home: String,
+    /// `(volume, mount point)`: each client's state ([`super::state`]).
+    pub state_volumes: Vec<(String, String)>,
     /// An engine inside: its cache volume (`/var/lib/docker`).
     pub engine_volume: Option<String>,
     pub limits: super::config::Limits,
@@ -136,7 +138,11 @@ pub fn run_argv(f: &RunFacts) -> Vec<String> {
     a.push(volume(&f.run_dir, RUN_MOUNT, ":ro"));
     a.push(volume(&f.sock_dir, SOCK_MOUNT, ""));
     a.push(format!("--volume={}:{}", f.home_volume, f.home));
-    // After the home volume: a file under the home is mounted on top of it.
+    for (volume, at) in &f.state_volumes {
+        a.push(format!("--volume={volume}:{at}"));
+    }
+    // After the volumes: a file under the home, or a layer in a client's
+    // state, is mounted on top of them.
     for (host, container) in &f.files {
         a.push(volume(host, container, ":ro"));
     }
@@ -192,11 +198,28 @@ mod tests {
             files: vec![("/home/dev/.codex/config.toml".into(), "/home/vscode/.codex/config.toml".into())],
             home_volume: "ssai-home-x".into(),
             home: "/home/vscode".into(),
+            state_volumes: vec![],
             engine_volume: None,
             limits: Limits { memory: Some("6g".into()), cpus: Some(3.0), pids: 4096 },
             tty: false,
             project_mounts: vec![],
         }
+    }
+
+    /// Each client's state volume after the home volume, and a file bound
+    /// into one after both: podman mounts in order, so a file mounted before
+    /// the volume it lands in would be hidden by it.
+    #[test]
+    fn the_state_volumes_come_after_the_home_and_before_the_files() {
+        let mut f = facts();
+        f.state_volumes = vec![("ssai-state-0123456789abcdef-ocr".into(), "/ssai-state/ocr".into())];
+        f.files.push(("/run/user/1000/ssai/r1/layers/ocr/0-config.json".into(), "/ssai-state/ocr/config.json".into()));
+        let a = run_argv(&f);
+        let at = |x: &str| a.iter().position(|y| y == x).unwrap_or_else(|| panic!("{x} not in {a:?}"));
+        let home = at("--volume=ssai-home-x:/home/vscode");
+        let state = at("--volume=ssai-state-0123456789abcdef-ocr:/ssai-state/ocr");
+        let layer = at("--volume=/run/user/1000/ssai/r1/layers/ocr/0-config.json:/ssai-state/ocr/config.json:ro");
+        assert!(home < state && state < layer, "{a:?}");
     }
 
     /// A linked worktree under `/home/dev/app` whose main checkout is

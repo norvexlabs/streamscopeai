@@ -434,6 +434,7 @@ mod tests {
             client_id: "open-code-review".into(),
             profile: profiles::agent_for("open-code-review").unwrap(),
             files: vec![],
+            home_files: vec![],
         });
         let prof = profile_with_ttys(&spec, &[12345], Path::new(SCRATCH), &ProjectGrants::default(), &[]).unwrap();
         assert!(prof.lines().any(|l| l == rule), "{prof}");

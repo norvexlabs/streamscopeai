@@ -26,7 +26,7 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use streamscope_client_templates::destination::{Mode, NameDecision, Policy};
 use streamscope_client_templates::network_profile::{
-    check_name, Catalog, Kind, Origin, ProfileDocument, ProfileError, Resolved, Verdict, GATEWAY, RESERVED, WORKSPACE,
+    check_name, Catalog, Kind, Origin, Part, ProfileDocument, ProfileError, Resolved, Verdict, GATEWAY, RESERVED, WORKSPACE,
 };
 
 use crate::api::ClientAccess;
@@ -276,6 +276,14 @@ pub enum NetworkCommand {
         #[arg(long)]
         host: Option<String>,
     },
+    /// The destination lists your administrator defines, to name in your own
+    /// profiles (`allow_lists`, `block_lists`): their entries, and which of
+    /// the workspace profile and the presets allow or block each.
+    Lists {
+        /// Gateway, when several are provisioned (origin or origin#slug).
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// What a profile allows and blocks, by group.
     Show {
         /// The profile (default: the one a run picks).
@@ -314,6 +322,16 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
                 crate::ui::warn("", format_args!("{w}"));
             }
             print!("{}", list_text(&access, local.as_ref(), &picked));
+            Ok(())
+        }
+        NetworkCommand::Lists { host } => {
+            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+            // A file that does not read only loses the note on what it replaces.
+            let local = load_for_choice(&access, &host_key, None).unwrap_or_else(|e| {
+                crate::ui::warn("", format_args!("{e:#} — not read"));
+                None
+            });
+            print!("{}", lists_text(&access, local.as_ref()));
             Ok(())
         }
         NetworkCommand::Show { name, host } => {
@@ -456,6 +474,95 @@ fn list_text(access: &ClientAccess, local: Option<&GatewayProfiles>, picked: &Ch
     }
     let state = if access.sandbox.settings.local_profiles { "allowed" } else { "turned off by your administrator" };
     out.push_str(&format!("\nYour profiles ({}): {state}. A run picks {}.\n", FILE, picked.label()));
+    if access.sandbox.settings.local_profiles {
+        out.push_str(
+            "One of yours builds on the workspace, a preset or another of yours with \"extends\": \"<name>\"; `ssai network lists` names the lists it may add.\n",
+        );
+    }
+    out
+}
+
+/// `ssai network lists`: every destination list, and which of the workspace
+/// profile and the administrator's presets name it once resolved — inherited
+/// lists included, a list both allowed and blocked shown blocked. It says what
+/// a profile names, not a run's verdict on each entry (another block can
+/// cover an allowed list's host): `ssai network check` gives that. A preset
+/// one of the developer's own profiles replaces is named so.
+fn lists_text(access: &ClientAccess, local: Option<&GatewayProfiles>) -> String {
+    let sandbox = &access.sandbox;
+    let mut out = if sandbox.groups.is_empty() {
+        "Your administrator defines no destination list.\n".to_string()
+    } else {
+        let mut warnings = Vec::new();
+        let (presets, locals) = catalog_parts(access, None, &mut warnings);
+        let catalog = Catalog { groups: &sandbox.groups, workspace: &sandbox.workspace, presets: &presets, locals: &locals };
+        // A preset one of the developer's own profiles replaces does not apply
+        // to their runs: it gets no use line, and a note below.
+        let replaced: Vec<&str> = sandbox
+            .presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .filter(|n| {
+                sandbox.settings.local_profiles
+                    && local.is_some_and(|l| l.profiles.contains_key(*n))
+                    && check_name(n).is_ok()
+            })
+            .collect();
+        let names = std::iter::once(WORKSPACE)
+            .chain(sandbox.presets.iter().map(|p| p.name.as_str()))
+            .filter(|n| !replaced.contains(n));
+        let resolved: Vec<(&str, Option<Resolved>)> = names.map(|n| (n, catalog.resolve(n).ok())).collect();
+        let names_group = |parts: &[Part], handle: &str| {
+            parts.iter().any(|p| matches!(&p.origin, Origin::Group { handle: h, .. } if h == handle))
+        };
+        let mut out = String::from(if sandbox.settings.local_profiles {
+            "Destination lists — name one by its handle in a profile's allow_lists or block_lists; \
+             under each, the profiles that allow or block it (`ssai network check <host>` gives a run's verdict):\n"
+        } else {
+            "Destination lists — under each, the profiles that allow or block it \
+             (`ssai network check <host>` gives a run's verdict):\n"
+        });
+        for g in &sandbox.groups {
+            out.push_str(&format!("\n  {:<24} {}", g.handle, g.name));
+            if !g.description.is_empty() {
+                out.push_str(&format!(" — {}", g.description));
+            }
+            out.push('\n');
+            let entries = if g.entries.is_empty() { "(no entry)".to_string() } else { g.entries.join(", ") };
+            out.push_str(&format!("  {:<24} {entries}\n", ""));
+            let mut used = Vec::new();
+            for (who, r) in &resolved {
+                let Some(r) = r else { continue };
+                if names_group(&r.block, &g.handle) {
+                    used.push(format!("blocked by {who}"));
+                } else if names_group(&r.allow, &g.handle) {
+                    used.push(format!("allowed by {who}"));
+                }
+            }
+            if !used.is_empty() {
+                out.push_str(&format!("  {:<24} {}\n", "", used.join(", ")));
+            }
+        }
+        for (who, r) in &resolved {
+            if r.is_some() {
+                continue;
+            }
+            if *who == WORKSPACE {
+                out.push_str("\nThe workspace profile does not resolve: `ssai network show workspace` says why.\n");
+            } else {
+                out.push_str(&format!("\nThe preset {who} does not resolve.\n"));
+            }
+        }
+        for name in replaced {
+            out.push_str(&format!(
+                "\nYour own {name} replaces the preset of that name for you, so it is left out above: `ssai network show {name}` shows yours.\n"
+            ));
+        }
+        out
+    };
+    if !sandbox.settings.local_profiles {
+        out.push_str("\nYour own profiles are turned off by your administrator.\n");
+    }
     out
 }
 
@@ -565,6 +672,20 @@ mod tests {
         let c = choose(&a, Some(&broken), None, None).unwrap();
         assert_eq!(c.resolved.kind, Kind::Gateway, "the narrowest, never wider than the default chose");
         assert!(c.warnings.iter().any(|w| w.contains("default network profile does not apply")), "{:?}", c.warnings);
+        // A profile shadowing a preset the administrator then withdrew, the
+        // default reaching it through another: the gateway alone, said.
+        let shadow = local(serde_json::json!({"default": "dev", "profiles": {
+            "dev": {"extends": "corp-shadow"},
+            "corp-shadow": {"extends": "corp-shadow", "allow": ["my-box.example.org"]}
+        }}));
+        let c = choose(&a, Some(&shadow), None, None).unwrap();
+        assert_eq!(c.resolved.kind, Kind::Gateway);
+        assert!(
+            c.warnings.iter().any(|w| w.contains("default network profile does not apply") && w.contains("corp-shadow")),
+            "{:?}",
+            c.warnings
+        );
+        assert!(choose(&a, Some(&shadow), Some("corp-shadow"), None).is_err(), "--network naming it is refused");
         let unreadable_block = local(serde_json::json!({"default": "strict", "profiles": {"strict": {"extends": "workspace", "block": ["@intranet"]}}}));
         let err = choose(&a, Some(&unreadable_block), None, None).err().expect("a block it cannot read refuses").to_string();
         assert!(err.contains("your default"), "{err}");
@@ -580,6 +701,59 @@ mod tests {
         assert!(c.warnings.iter().any(|w| w.contains("'workspace' is a reserved name")), "{:?}", c.warnings);
         let listed = list_text(&a, Some(&m), &c);
         assert!(listed.contains(" ok ") && !listed.contains("Bad") && !listed.contains("workspace                yours"), "{listed}");
+    }
+
+    #[test]
+    fn every_list_is_shown_with_its_entries_and_where_the_administrator_uses_it() {
+        let shown = lists_text(&access(true), None);
+        for (handle, entries) in
+            [("internet", "@internet:1-65535"), ("company-git", "git.corp.example"), ("paste-sites", "pastebin.com")]
+        {
+            let at = shown.find(&format!("  {handle} ")).unwrap_or_else(|| panic!("{handle} listed: {shown}"));
+            assert!(shown[at..].contains(entries), "{handle}'s entries: {shown}");
+        }
+        let uses = |shown: &str, handle: &str| -> String {
+            let at = shown.find(&format!("  {handle} ")).unwrap();
+            shown[at..].lines().nth(2).unwrap_or("").to_string()
+        };
+        // corp-dev extends the workspace: what it inherits is its own too.
+        assert_eq!(uses(&shown, "internet").trim(), "allowed by workspace, allowed by corp-dev", "{shown}");
+        assert_eq!(uses(&shown, "paste-sites").trim(), "blocked by workspace, blocked by corp-dev", "{shown}");
+        assert_eq!(uses(&shown, "company-git").trim(), "allowed by corp-dev", "{shown}");
+        assert!(!shown.contains("turned off"), "{shown}");
+
+        // A block wins: a preset allowing what its base blocks reads blocked.
+        let mut a = access(true);
+        a.sandbox.presets[0].document.allow_lists.push("paste-sites".into());
+        assert_eq!(uses(&lists_text(&a, None), "paste-sites").trim(), "blocked by workspace, blocked by corp-dev");
+
+        // A list nothing uses is still shown, with no use line.
+        let mut a = access(true);
+        a.sandbox.presets.clear();
+        let shown = lists_text(&a, None);
+        assert!(!uses(&shown, "company-git").contains("by "), "{shown}");
+
+        // One of yours named like a preset is said to replace it, only while
+        // your own profiles are read.
+        let m = local(serde_json::json!({"profiles": {"corp-dev": {"allow_lists": ["company-git"]}}}));
+        let shown = lists_text(&access(true), Some(&m));
+        assert!(shown.contains("Your own corp-dev replaces the preset"), "{shown}");
+        assert!(!shown.contains("by corp-dev"), "the administrator's corp-dev does not apply to your runs: {shown}");
+        assert!(!lists_text(&access(false), Some(&m)).contains("replaces the preset"));
+
+        // A workspace profile that does not resolve is named as such.
+        let mut a = access(true);
+        a.sandbox.workspace.allow_lists.push("withdrawn".into());
+        let shown = lists_text(&a, None);
+        assert!(shown.contains("The workspace profile does not resolve"), "{shown}");
+
+        // Local profiles off is said, with lists or without.
+        let off = lists_text(&access(false), None);
+        assert!(off.contains("turned off by your administrator") && !off.contains("name one by its handle"), "{off}");
+        let mut a = access(false);
+        a.sandbox.groups.clear();
+        let shown = lists_text(&a, None);
+        assert!(shown.contains("defines no destination list") && shown.contains("turned off"), "{shown}");
     }
 
     #[test]
