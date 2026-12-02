@@ -9,6 +9,7 @@
   import SandboxRunHelp from '#lib/components/portal/SandboxRunHelp.svelte';
   import { serversNeedingConnection } from '#lib/mcp/connectionState.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import Tabs from '#lib/components/Tabs.svelte';
   import { getTabFromUrl } from '#lib/tabs.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -57,7 +58,8 @@
   type QuickstartKey = components['schemas']['QuickstartKey'];
   type McpServerWarning = components['schemas']['McpServerWarning'];
 
-  /** Why the render left a selected MCP server out, in the reader's language;
+  /** Why a selected MCP server is not in the render as selected (left out, or
+   *  written on though selected off), in the reader's language;
    *  the server's own text for a reason this console does not know. */
   function mcpWarningText(w: McpServerWarning): string {
     const serverText = w.message;
@@ -70,6 +72,10 @@
         return m.portal_qs_mcp_warning_local_server_not_supported();
       case 'local_server_project_only':
         return m.portal_qs_mcp_warning_local_server_project_only();
+      case 'disabled_not_supported':
+        return m.portal_qs_mcp_warning_disabled_not_supported();
+      case 'disabled_project_only':
+        return m.portal_qs_mcp_warning_disabled_project_only();
       default:
         return serverText;
     }
@@ -167,6 +173,13 @@
   // and which of them are ticked.
   let localServers = $state<PortalMcpLocalServer[]>([]);
   let localSelected = $state<Record<string, boolean>>({});
+  // Each ticked server, gateway or local (by id), written on or OFF: listed in
+  // the client, which the member turns on there. Not ticked: not written.
+  let mcpOff = $state<Record<string, boolean>>({});
+  const stateOptions = [
+    { value: 'on' as const, label: m.portal_qs_mcp_state_on() },
+    { value: 'off' as const, label: m.portal_qs_mcp_state_off(), title: m.portal_qs_mcp_state_off_title() },
+  ];
 
   $effect(() => {
     void loadInitial();
@@ -311,6 +324,7 @@
     byokProviders = [];
     mcpSelected = {};
     localSelected = {};
+    mcpOff = {};
     loadError = '';
     // A member of no workspace: nothing to read, and no earlier entry's read
     // will clear the flag (it is dropped when it lands).
@@ -417,6 +431,9 @@
   const gatewayPicked = $derived(virtualServers.filter((v) => mcpSelected[v.id]));
   /** The ticked local servers the chosen template can write here. */
   const localPicked = $derived(localMcp === 'config' ? localServers.filter((l) => localSelected[l.id]) : []);
+  /** How the chosen template holds a server off, and whether a ticked server is set off. */
+  const mcpDisabledForm = $derived(chosenTemplate()?.mcp_disabled ?? 'none');
+  const offPicked = $derived([...gatewayPicked, ...localPicked].some((s) => mcpOff[s.id]));
   /** Only local servers are ticked, on a template with no LLM section:
    *  nothing in the render reaches the gateway, so it needs no key. */
   const localOnlySelection = $derived.by(() => {
@@ -660,12 +677,12 @@
 
   function buildMcpServers(tmpl: ClientProfileTemplate): components['schemas']['McpServerSelection'][] {
     if (!templateNeedsMcp(tmpl)) return [];
-    return gatewayPicked.map((v) => ({ virtual_server_id: v.id }));
+    return gatewayPicked.map((v) => ({ virtual_server_id: v.id, enabled: !mcpOff[v.id] }));
   }
 
   function buildMcpLocalServers(tmpl: ClientProfileTemplate): components['schemas']['McpLocalServerSelection'][] {
     if (!templateNeedsMcp(tmpl)) return [];
-    return localPicked.map((l) => ({ local_server_id: l.id }));
+    return localPicked.map((l) => ({ local_server_id: l.id, enabled: !mcpOff[l.id] }));
   }
 
   function buildKeySpec(): components['schemas']['KeySpec'] | undefined {
@@ -715,7 +732,14 @@
         renderErrorCode = extractErrorCode(err);
         return;
       }
-      const leftOut = new Set(data.warnings.map((w) => w.local_server_id).filter((id) => id != null));
+      // Only a server the config leaves out has nothing to fill; one written
+      // on though selected off is in it, its variables with it.
+      const leftOut = new Set(
+        data.warnings
+          .filter((w) => w.reason === 'local_server_not_supported' || w.reason === 'local_server_project_only')
+          .map((w) => w.local_server_id)
+          .filter((id) => id != null),
+      );
       renderedLocalFill = [
         ...new Set(localSent.filter((l) => !leftOut.has(l.id)).flatMap((l) => localEnvToFill(l))),
       ];
@@ -1189,8 +1213,26 @@
             {#if v.client_headers.length > 0}
               <span class="text-[10px] text-(--text-tertiary) font-mono" data-testid="qs-client-headers">{m.portal_qs_client_headers({ headers: v.client_headers.join(', ') })}</span>
             {/if}
+            {#if mcpSelected[v.id]}
+              <!-- A click on the control is never the row's: the label would toggle the server. -->
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <span class="ml-auto" data-testid="qs-mcp-state" role="none" onclick={(e: MouseEvent) => e.preventDefault()}>
+                <SegmentedControl
+                  options={stateOptions}
+                  value={mcpOff[v.id] ? 'off' : 'on'}
+                  label={m.portal_qs_mcp_state_label({ slug: v.slug })}
+                  onchange={(s) => (mcpOff[v.id] = s === 'off')}
+                  size="xs"
+                />
+              </span>
+            {/if}
           </label>
         {/each}
+        {#if offPicked && mcpDisabledForm === 'none'}
+          <p class="text-[11px] text-(--warning-text)" data-testid="qs-mcp-off-unsupported">{m.portal_qs_mcp_off_unsupported()}</p>
+        {:else if offPicked && mcpDisabledForm === 'project'}
+          <p class="text-[11px] text-(--warning-text)" data-testid="qs-mcp-off-project-only">{m.portal_qs_mcp_off_project_only()}</p>
+        {/if}
 
         {#if sortedVirtualServers().some((v) => v.connection_status === 'needs_connection')}
           <p class="text-[11px] text-(--text-tertiary)">
@@ -1227,6 +1269,19 @@
                   <span class="font-semibold">{l.name}</span>
                   <span class="text-xs text-(--text-tertiary)">{m.portal_qs_slug_label({ slug: l.slug })}</span>
                   <span class="px-1 py-0.5 rounded-sm bg-(--bg-card) text-[10px] text-(--text-secondary)">{m.portal_qs_local_badge()}</span>
+                  {#if !projectOnly && localSelected[l.id]}
+                    <!-- A click on the control is never the row's: the label would toggle the server. -->
+                    <!-- svelte-ignore a11y_click_events_have_key_events -->
+                    <span class="ml-auto" data-testid="qs-mcp-state" role="none" onclick={(e: MouseEvent) => e.preventDefault()}>
+                      <SegmentedControl
+                        options={stateOptions}
+                        value={mcpOff[l.id] ? 'off' : 'on'}
+                        label={m.portal_qs_mcp_state_label({ slug: l.slug })}
+                        onchange={(s) => (mcpOff[l.id] = s === 'off')}
+                        size="xs"
+                      />
+                    </span>
+                  {/if}
                 </span>
                 {#if l.description}
                   <span class="block text-xs text-(--text-secondary)">{l.description}</span>

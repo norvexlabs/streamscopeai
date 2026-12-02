@@ -1261,9 +1261,7 @@ async fn media_handler_inner(
 ) -> Result<Response, AppError> {
     let request_id = crate::ids::mint_request_id();
     let request_started_at = std::time::Instant::now();
-
-    // Track request stats.
-    state.proxy_stats.inc_requests();
+    state.proxy_stats.count_model_request();
 
     // Identify endpoint from path.
     let endpoint = MediaEndpoint::from_path(&path).ok_or_else(|| {
@@ -1613,7 +1611,12 @@ async fn media_handler_inner(
     let resp_headers = upstream_resp.headers().clone();
     let resp_bytes = crate::http_body::read_body_capped(upstream_resp, MAX_MEDIA_RESPONSE_SIZE as u64)
         .await
-        .map_err(|e| AppError::Internal(format!("failed to read upstream media response: {e}")))?;
+        .map_err(|e| {
+            // The upstream's answer broke off (or outgrew its cap): its
+            // failure, answered as the gateway's internal error.
+            super::outcome::report(super::outcome::Reason::UpstreamError);
+            AppError::Internal(format!("failed to read upstream media response: {e}"))
+        })?;
     // What the answer states, for billing and the audit: the body, or a
     // streamed answer's final result event. The client is sent the body.
     let result_bytes = media_result(endpoint, &resp_bytes);
@@ -1901,9 +1904,10 @@ async fn media_handler_inner(
     }
 
     let media_cost = record.cost;
-    // /metrics outcome: media requests carry the upstream's actual status
-    // (record.status_code is only set on failure).
-    state.proxy_stats.record_request_outcome(upstream_status.as_u16(), Some(latency_total_ms));
+    // /metrics: media requests carry the upstream's actual status
+    // (record.status_code is only set on failure), relayed to the client.
+    state.proxy_stats.record_upstream_duration(super::outcome::ProviderLabel::of(&record.provider), latency_total_ms);
+    super::outcome::report(super::outcome::Reason::of_upstream_status(upstream_status.as_u16()));
     send_audit(&state.audit_tx, record, &request_id.to_string()).await;
 
     // --- Budget accrual (post-response) ---
@@ -2074,9 +2078,7 @@ async fn catchall_handler_inner(
 ) -> Result<Response, AppError> {
     let request_id = crate::ids::mint_request_id();
     let request_started_at = std::time::Instant::now();
-
-    // Track request stats.
-    state.proxy_stats.inc_requests();
+    state.proxy_stats.count_model_request();
 
     // Extract canonical path (strip /fwd/{key} prefix if present).
     let canonical_path = match extract_catchall_path(&path) {
@@ -2383,7 +2385,12 @@ async fn catchall_handler_inner(
     let resp_headers = upstream_resp.headers().clone();
     let resp_bytes = crate::http_body::read_body_capped(upstream_resp, MAX_MEDIA_RESPONSE_SIZE as u64)
         .await
-        .map_err(|e| AppError::Internal(format!("failed to read upstream catchall response: {e}")))?;
+        .map_err(|e| {
+            // The upstream's answer broke off (or outgrew its cap): its
+            // failure, answered as the gateway's internal error.
+            super::outcome::report(super::outcome::Reason::UpstreamError);
+            AppError::Internal(format!("failed to read upstream catchall response: {e}"))
+        })?;
 
     // --- Build audit record (minimal — path, status, latency, body size) ---
     // Forwarded end-client identity is honored only from an inline key (the
@@ -2459,8 +2466,9 @@ async fn catchall_handler_inner(
         );
     }
 
-    // /metrics outcome: same single-completion-point rule as the JSON media path.
-    state.proxy_stats.record_request_outcome(upstream_status.as_u16(), Some(latency_total_ms));
+    // /metrics: same single-completion-point rule as the JSON media path.
+    state.proxy_stats.record_upstream_duration(super::outcome::ProviderLabel::of(&record.provider), latency_total_ms);
+    super::outcome::report(super::outcome::Reason::of_upstream_status(upstream_status.as_u16()));
     super::send_audit(&state.audit_tx, record, &request_id.to_string()).await;
 
     // --- Build client response ---

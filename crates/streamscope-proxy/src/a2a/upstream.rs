@@ -51,7 +51,7 @@ async fn agent_client(agent: &A2aUpstreamAgent, streaming: bool) -> Result<reqwe
         .map_err(|e| match e {
             SsrfError::DnsLookup(_) | SsrfError::NoAddresses => {
                 tracing::warn!(agent = %agent.slug, "a2a upstream did not resolve: {e}");
-                AppError::Internal("upstream agent unreachable".into())
+                unreachable("connection")
             }
             SsrfError::PlainHttp => {
                 tracing::warn!(
@@ -81,7 +81,13 @@ fn send_failure(agent: &A2aUpstreamAgent, e: &reqwest::Error, what: &str) -> App
         return AppError::EgressRefused(NOT_LISTED.to_string());
     }
     tracing::warn!(agent = %agent.slug, "a2a upstream {what} failed: {e}");
-    AppError::Internal("upstream agent unreachable".into())
+    unreachable(if e.is_timeout() { "timeout" } else { "connection" })
+}
+
+/// An agent that did not answer — the path to it, not the gateway. The detail
+/// is fixed: the transport's own text stays in the log.
+fn unreachable(kind: &'static str) -> AppError {
+    AppError::UpstreamUnreachable { kind, detail: "upstream agent unreachable".into(), model: None }
 }
 
 /// Total per-call timeout toward the upstream agent. `SendMessage` blocks

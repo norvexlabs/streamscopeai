@@ -10,7 +10,7 @@
 //!    crossings plus event-driven ones like agent major-session alerts) to the
 //!    configured channels and mark them.
 //!
-//! Single-runner via [`leader::LOCK_ALERTS`] so an alarm fires once fleet-wide;
+//! Single-runner via [`leader::WorkerLock::Alerts`] so an alarm fires once fleet-wide;
 //! the unique constraint is the correctness backstop for the brief two-leaders
 //! window during a lock handoff. Woken on demand by `pg_notify('notify_pending')`
 //! (a producer inserted a row) with a periodic fallback.
@@ -81,6 +81,7 @@ pub async fn alert_dispatcher(state: Arc<AdminState>, token: tokio_util::sync::C
         loop {
             let interval =
                 Duration::from_secs(crate::settings::admin_settings().alert_dispatch_interval_secs);
+            leader::LEADER_METRICS.set_interval(leader::WorkerLock::Alerts, interval);
             // Producers (e.g. agent major-session alerts) fire
             // `pg_notify('notify_pending')` when they insert a row. An
             // event-driven wake only needs to DELIVER pending rows — it must not
@@ -104,12 +105,12 @@ pub async fn alert_dispatcher(state: Arc<AdminState>, token: tokio_util::sync::C
 
             // Try to acquire leader lock. Non-leaders skip.
             let Some(leader_conn) =
-                leader::try_acquire_leader(&state.db, leader::LOCK_ALERTS).await
+                leader::try_acquire_leader(&state.db, leader::WorkerLock::Alerts).await
             else {
                 continue;
             };
             run_cycle(&state.db, produce).await;
-            leader::release_leader(leader_conn, leader::LOCK_ALERTS).await;
+            leader::release_leader(leader_conn).await;
         }
     }
 }
@@ -626,7 +627,7 @@ async fn dispatch_pending(db: &mut TenantConn, tenant_id: Uuid) {
     for n in pending {
         let delivered = deliver(tenant_id, &n);
         let new_state = if delivered { "delivered" } else { "failed" };
-        if let Err(e) = sqlx::query(
+        match sqlx::query(
             "UPDATE notifications \
                 SET delivery_state = $2, attempts = attempts + 1, \
                     delivered_at = CASE WHEN $2 = 'delivered' THEN now() ELSE delivered_at END \
@@ -638,10 +639,38 @@ async fn dispatch_pending(db: &mut TenantConn, tenant_id: Uuid) {
         .execute(db.conn())
         .await
         {
-            tracing::warn!(tenant_id = %tenant_id, "alert: mark delivery failed: {e}");
+            // Left pending: the next cycle hands it over again and counts it then.
+            Err(e) => tracing::warn!(tenant_id = %tenant_id, "alert: mark delivery failed: {e}"),
+            Ok(_) => NOTIFICATIONS_DISPATCHED.record(delivered),
         }
     }
 }
+
+/// The notifications this process handed to their channel, by result
+/// (`NOTIFICATION_RESULTS` order: delivered, failed) — counted once per
+/// [`deliver`] call whose result was recorded on its row (its one caller being
+/// the dispatch loop): a row left pending is handed over again and counted then.
+pub struct DispatchCounts {
+    counts: [std::sync::atomic::AtomicU64; 2],
+}
+
+impl DispatchCounts {
+    const fn new() -> Self {
+        Self { counts: [const { std::sync::atomic::AtomicU64::new(0) }; 2] }
+    }
+
+    fn record(&self, delivered: bool) {
+        self.counts[usize::from(!delivered)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `[delivered, failed]`.
+    pub fn counts(&self) -> [u64; 2] {
+        std::array::from_fn(|i| self.counts[i].load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// This process's dispatch counts (`streamscope_admin_notifications_dispatched_total`).
+pub static NOTIFICATIONS_DISPATCHED: DispatchCounts = DispatchCounts::new();
 
 /// Deliver one notification. v1 ships the operator-log channel only; webhook /
 /// email channels slot in here (read per-tenant channel config, fan out) without
@@ -658,4 +687,23 @@ fn deliver(tenant_id: Uuid, n: &PendingNotification) -> bool {
         n.title,
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A delivery is counted under delivered and a failure under failed, in
+    /// the catalog's order.
+    #[test]
+    fn a_dispatch_is_counted_under_its_result() {
+        use streamscope_core::metrics::catalog::{ADMIN_NOTIFICATIONS_DISPATCHED_TOTAL, NOTIFICATION_RESULTS};
+        assert_eq!(NOTIFICATION_RESULTS, ["delivered", "failed"]);
+        assert_eq!(ADMIN_NOTIFICATIONS_DISPATCHED_TOTAL.label_values("result"), Some(&NOTIFICATION_RESULTS[..]));
+        let c = DispatchCounts::new();
+        c.record(true);
+        c.record(false);
+        c.record(true);
+        assert_eq!(c.counts(), [2, 1]);
+    }
 }

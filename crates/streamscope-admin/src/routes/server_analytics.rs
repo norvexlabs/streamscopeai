@@ -185,6 +185,13 @@ pub struct EngineLive {
     pub running: Option<i64>,
     /// KV-cache use, a fraction in `[0, 1]`; `null` when not published.
     pub kv_usage: Option<f64>,
+    /// Tokens the KV cache holds — what `kv_usage` is a fraction of. `null`
+    /// when the engine does not publish its cache configuration, or the
+    /// gateway does not report it.
+    pub kv_capacity_tokens: Option<i64>,
+    /// Data-parallel ranks running requests (≥ 1); `null` from a gateway
+    /// that does not report it.
+    pub ranks: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -324,6 +331,13 @@ pub struct EndpointLoadSeries {
     /// publish the counter.
     pub engine_prompt_tokens_per_s: Vec<Option<f64>>,
     pub engine_generation_tokens_per_s: Vec<Option<f64>>,
+    /// The prompt and answer tokens of the requests that FINISHED, per second,
+    /// each request's counted once it ended — read like the two above. A long
+    /// answer lands whole in the bucket it ended in, where
+    /// `engine_generation_tokens_per_s` spreads it over the buckets it was
+    /// made in. `null` where the engine does not publish them.
+    pub engine_finished_prompt_tokens_per_s: Vec<Option<f64>>,
+    pub engine_finished_generation_tokens_per_s: Vec<Option<f64>>,
     /// Requests the engine preempted (evicted from its KV cache to recompute
     /// later), per minute.
     pub engine_preemptions_per_min: Vec<Option<f64>>,
@@ -338,17 +352,27 @@ pub struct EndpointLoadSeries {
     /// found neither there nor in its CPU tier — per second: a recomputed
     /// history shows here, not in the prompt tokens served.
     pub engine_computed_prompt_tokens_per_s: Vec<Option<f64>>,
-    /// Mean time between two output tokens of one request, in milliseconds —
-    /// what a learned limit's token-latency target is held against.
+    /// MEAN time between two output tokens of one request, in milliseconds:
+    /// the histogram's sum over its count. A few prefill stalls dominate it on
+    /// an engine whose prompts outweigh its decode; a learned limit is held
+    /// against the median (`engine_itl_median_ms`), never this.
     pub engine_itl_ms: Vec<Option<f64>>,
+    /// MEDIAN time between two output tokens of one request, in milliseconds
+    /// — the figure a learned limit's token-latency target is held against:
+    /// the median of every gap the engine made in the bucket, read off its
+    /// cumulative inter-token histogram as the gateway replicas reported it.
+    /// `null` where the engine publishes no histogram, or made no token.
+    pub engine_itl_median_ms: Vec<Option<f64>>,
     /// What the learned limits did in the bucket, summed over the replicas
     /// (each runs its own): windows raised, stepped down for a round of token
-    /// latency above the target, and back-offs by cause. `null` where the
+    /// latency above the target, back-offs by cause, and restarts to the
+    /// starting size after a spell unused (no back-off). `null` where the
     /// limit is not learned.
     pub adaptive_grew: Vec<Option<f64>>,
     pub adaptive_stepped_down: Vec<Option<f64>>,
     pub adaptive_cut_preemption: Vec<Option<f64>>,
     pub adaptive_cut_kv_full: Vec<Option<f64>>,
+    pub adaptive_idle_restarts: Vec<Option<f64>>,
 }
 
 impl EndpointLoadSeries {
@@ -358,16 +382,20 @@ impl EndpointLoadSeries {
             engine_queueing_at: None,
             engine_prompt_tokens_per_s: vec![None; len],
             engine_generation_tokens_per_s: vec![None; len],
+            engine_finished_prompt_tokens_per_s: vec![None; len],
+            engine_finished_generation_tokens_per_s: vec![None; len],
             engine_preemptions_per_min: vec![None; len],
             engine_prefix_hit_rate: vec![None; len],
             engine_queue_time_ms: vec![None; len],
             engine_ttft_ms: vec![None; len],
             engine_computed_prompt_tokens_per_s: vec![None; len],
             engine_itl_ms: vec![None; len],
+            engine_itl_median_ms: vec![None; len],
             adaptive_grew: vec![None; len],
             adaptive_stepped_down: vec![None; len],
             adaptive_cut_preemption: vec![None; len],
             adaptive_cut_kv_full: vec![None; len],
+            adaptive_idle_restarts: vec![None; len],
         }
     }
 }
@@ -479,6 +507,8 @@ pub(crate) struct LoadRow {
     engine_kv_usage: Option<f64>,
     /// How old the engine reading was when the replica sent it.
     engine_age_ms: Option<i32>,
+    engine_kv_capacity_tokens: Option<i64>,
+    engine_ranks: Option<i32>,
     /// The endpoint's in-flight bound as configured now (its own, else its
     /// server's).
     max_in_flight: Option<i32>,
@@ -516,7 +546,7 @@ pub(crate) async fn latest_load(db: &mut TenantConn, server: Option<Uuid>) -> Re
     sqlx::query_as::<_, LoadRow>(
         "SELECT l.server_id, l.endpoint_id, l.edge_instance_id, l.sampled_at, l.in_flight, \
                 l.server_held, l.engine_read, l.engine_waiting, l.engine_running, l.engine_kv_usage, \
-                l.engine_age_ms, COALESCE(e.max_in_flight, s.max_in_flight) AS max_in_flight, \
+                l.engine_age_ms, l.engine_kv_capacity_tokens, l.engine_ranks, COALESCE(e.max_in_flight, s.max_in_flight) AS max_in_flight, \
                 COALESCE(e.waiting_threshold, s.waiting_threshold) AS waiting_threshold, l.gated, \
                 l.server_held_by_class, l.adaptive_limit, l.adaptive_state, l.adaptive_low_load_itl_us \
          FROM upstream_load_samples l \
@@ -632,6 +662,8 @@ pub(crate) fn summarize_live(rows: &[LoadRow]) -> (HashMap<Uuid, ServerLive>, Ha
                         waiting: i64::from(waiting),
                         running: r.engine_running.map(i64::from),
                         kv_usage: r.engine_kv_usage,
+                        kv_capacity_tokens: r.engine_kv_capacity_tokens,
+                        ranks: r.engine_ranks.map(i64::from),
                     });
                 }
             }
@@ -863,6 +895,7 @@ pub async fn server_recent_load(
     let mut load_series: Vec<EndpointLoadSeries> =
         gauges.into_iter().map(|g| EndpointLoadSeries::from_gauges(g, len)).collect();
     engine_history(&mut db, server_id, from, end, grain, &index, &mut load_series).await?;
+    itl_median_history(&mut db, server_id, from, end, grain, &index, &mut load_series).await?;
     let class_held_series = class_held_history(&mut db, server_id, from, end, grain, &index).await?;
     let (mut live_servers, live_endpoints) = summarize_live(&latest_load(&mut db, Some(server_id)).await?);
     let mut endpoints_live: Vec<EndpointLiveEntry> =
@@ -1014,6 +1047,7 @@ pub async fn server_dashboard(
         })
         .collect();
     engine_history(&mut db, server_id, start, end, grain, &index, &mut load_series).await?;
+    itl_median_history(&mut db, server_id, start, end, grain, &index, &mut load_series).await?;
     let class_held_series = class_held_history(&mut db, server_id, start, end, grain, &index).await?;
 
     Ok(Json(ServerDashboardResponse {
@@ -1312,6 +1346,8 @@ struct EngineBucket {
     endpoint_id: Uuid,
     prompt_per_s: Option<f64>,
     generation_per_s: Option<f64>,
+    finished_prompt_per_s: Option<f64>,
+    finished_generation_per_s: Option<f64>,
     preemptions_per_min: Option<f64>,
     prefix_hit_rate: Option<f64>,
     queue_time_ms: Option<f64>,
@@ -1322,6 +1358,7 @@ struct EngineBucket {
     stepped_down: Option<f64>,
     cut_preemption: Option<f64>,
     cut_kv_full: Option<f64>,
+    idle_restarts: Option<f64>,
 }
 
 /// The engine's own counters over the window, as rates per bucket, written
@@ -1334,6 +1371,14 @@ struct EngineBucket {
 /// are then averaged. Summing across replicas would count the engine's
 /// work once per gateway. Samples up to ten minutes before the window give the
 /// first bucket a predecessor.
+///
+/// A window longer than [`EDGES_AFTER`] is read at the buckets' edges instead
+/// ([`bucket_edges`], as [`itl_edge_sums`] reads its histograms): each
+/// replica's last sample before each edge, so a bucket's change on a replica
+/// is its closing sample less its opening one, over the time between them —
+/// the same rate where nothing fell, and one with no interval where anything
+/// did. A replica with no sample within the connected-gateway window before
+/// either edge adds nothing to that bucket.
 async fn engine_history(
     db: &mut TenantConn,
     server_id: Uuid,
@@ -1373,9 +1418,11 @@ async fn engine_history(
     fn lagged(col: &'static str) -> String {
         format!("l.{col}, LAG(l.{col}) OVER w AS p_{col}")
     }
-    const COUNTERS: [&str; 15] = [
+    const COUNTERS: [&str; 18] = [
         "engine_prompt_tokens",
         "engine_generation_tokens",
+        "engine_finished_prompt_tokens",
+        "engine_finished_generation_tokens",
         "engine_preemptions",
         "engine_prefix_queries",
         "engine_prefix_hits",
@@ -1389,6 +1436,7 @@ async fn engine_history(
         "adaptive_stepped_down",
         "adaptive_cut_preemption",
         "adaptive_cut_kv_full",
+        "adaptive_idle_restarts",
     ];
     let lags = COUNTERS.map(lagged).join(", ");
     // More hits than lookups over an interval is no hit rate — a series of
@@ -1403,27 +1451,64 @@ async fn engine_history(
     let queue = d_pair("engine_queue_time_sum", "engine_queue_time_count");
     let ttft = d_pair("engine_ttft_sum", "engine_ttft_count");
     let itl = d_pair("engine_itl_sum", "engine_itl_count");
+    let by_edges = matches!(grain, LoadGrain::Period(_)) && end - start > EDGES_AFTER;
+    // Every beat: consecutive samples of one replica, the predecessor within
+    // the connected-gateway window ($5). By edges: one sample per replica per
+    // edge ($3, floors $4: `ITL_EDGE_SQL`'s probe), consecutive edges paired.
+    let (ordered, pairs) = if by_edges {
+        let columns = COUNTERS.map(|c| format!("s.{c}")).join(", ");
+        (
+            format!(
+                "WITH probes AS ( \
+                     SELECT e.k AS edge, p.* \
+                     FROM unnest($3::timestamptz[], $4::timestamptz[]) WITH ORDINALITY AS e(at, lo, k) \
+                     CROSS JOIN LATERAL ( \
+                         SELECT DISTINCT ON (s.endpoint_id, s.edge_instance_id) \
+                                s.endpoint_id, s.edge_instance_id, s.sampled_at, {columns} \
+                         FROM upstream_load_samples s \
+                         WHERE s.tenant_id = $1 AND s.server_id = $2 AND s.sampled_at < e.at AND s.sampled_at >= e.lo \
+                         ORDER BY s.endpoint_id, s.edge_instance_id, s.sampled_at DESC \
+                     ) p \
+                 ), ordered AS ( \
+                     SELECT l.endpoint_id, l.edge_instance_id, l.sampled_at, l.edge, \
+                            LAG(l.sampled_at) OVER w AS p_sampled_at, LAG(l.edge) OVER w AS p_edge, {lags} \
+                     FROM probes l \
+                     WINDOW w AS (PARTITION BY l.endpoint_id, l.edge_instance_id ORDER BY l.edge) \
+                 )"
+            ),
+            "p_edge = edge - 1",
+        )
+    } else {
+        (
+            format!(
+                "WITH ordered AS ( \
+                     SELECT l.endpoint_id, l.edge_instance_id, l.sampled_at, \
+                            LAG(l.sampled_at) OVER w AS p_sampled_at, {lags} \
+                     FROM upstream_load_samples l \
+                     WHERE l.tenant_id = $1 AND l.server_id = $2 \
+                       AND l.sampled_at >= $3 - INTERVAL '10 minutes' AND l.sampled_at < $4 \
+                     WINDOW w AS (PARTITION BY l.endpoint_id, l.edge_instance_id ORDER BY l.sampled_at) \
+                 )"
+            ),
+            "sampled_at >= $3 AND sampled_at - p_sampled_at <= make_interval(secs => $5)",
+        )
+    };
     let sql = format!(
-        "WITH ordered AS ( \
-             SELECT l.endpoint_id, l.edge_instance_id, l.sampled_at, \
-                    LAG(l.sampled_at) OVER w AS p_sampled_at, {lags} \
-             FROM upstream_load_samples l \
-             WHERE l.tenant_id = $1 AND l.server_id = $2 \
-               AND l.sampled_at >= $3 - INTERVAL '10 minutes' AND l.sampled_at < $4 \
-             WINDOW w AS (PARTITION BY l.endpoint_id, l.edge_instance_id ORDER BY l.sampled_at) \
-         ), deltas AS ( \
+        "{ordered}, deltas AS ( \
              SELECT {bucket} AS bucket, endpoint_id, edge_instance_id, \
                     EXTRACT(EPOCH FROM sampled_at - p_sampled_at)::float8 AS dt, \
-                    {pt} AS d_pt, {gt} AS d_gt, {pre} AS d_pre, {pq} AS d_pq, {ph} AS d_ph, \
+                    {pt} AS d_pt, {gt} AS d_gt, {fpt} AS d_fpt, {fgt} AS d_fgt, {pre} AS d_pre, {pq} AS d_pq, {ph} AS d_ph, \
                     {qs} AS d_qs, {qc} AS d_qc, {ts} AS d_ts, {tc} AS d_tc, \
-                    {is_} AS d_is, {ic} AS d_ic, {ag} AS d_ag, {asd} AS d_asd, {acp} AS d_acp, {ack} AS d_ack \
+                    {is_} AS d_is, {ic} AS d_ic, {ag} AS d_ag, {asd} AS d_asd, {acp} AS d_acp, {ack} AS d_ack, \
+                    {air} AS d_air \
              FROM ordered \
-             WHERE p_sampled_at IS NOT NULL AND sampled_at >= $3 \
-               AND sampled_at - p_sampled_at <= make_interval(secs => $5) \
+             WHERE p_sampled_at IS NOT NULL AND {pairs} \
          ), per_replica AS ( \
              SELECT bucket, endpoint_id, edge_instance_id, \
                     SUM(d_pt) / NULLIF(SUM(dt) FILTER (WHERE d_pt IS NOT NULL), 0) AS prompt_per_s, \
                     SUM(d_gt) / NULLIF(SUM(dt) FILTER (WHERE d_gt IS NOT NULL), 0) AS generation_per_s, \
+                    SUM(d_fpt) / NULLIF(SUM(dt) FILTER (WHERE d_fpt IS NOT NULL), 0) AS finished_prompt_per_s, \
+                    SUM(d_fgt) / NULLIF(SUM(dt) FILTER (WHERE d_fgt IS NOT NULL), 0) AS finished_generation_per_s, \
                     SUM(d_pre) * 60 / NULLIF(SUM(dt) FILTER (WHERE d_pre IS NOT NULL), 0) AS preemptions_per_min, \
                     SUM(d_ph) / NULLIF(SUM(d_pq), 0) AS prefix_hit_rate, \
                     SUM(d_qs) * 1000 / NULLIF(SUM(d_qc), 0) AS queue_time_ms, \
@@ -1431,20 +1516,25 @@ async fn engine_history(
                     (SUM(d_pq) - SUM(d_ph)) / NULLIF(SUM(dt) FILTER (WHERE d_pq IS NOT NULL), 0) \
                         AS computed_per_s, \
                     SUM(d_is) * 1000 / NULLIF(SUM(d_ic), 0) AS itl_ms, \
-                    SUM(d_ag) AS grew, SUM(d_asd) AS stepped_down, SUM(d_acp) AS cut_preemption, SUM(d_ack) AS cut_kv_full \
+                    SUM(d_ag) AS grew, SUM(d_asd) AS stepped_down, SUM(d_acp) AS cut_preemption, SUM(d_ack) AS cut_kv_full, \
+                    SUM(d_air) AS idle_restarts \
              FROM deltas GROUP BY 1, 2, 3 \
          ) \
          SELECT bucket, endpoint_id, AVG(prompt_per_s)::float8 AS prompt_per_s, \
                 AVG(generation_per_s)::float8 AS generation_per_s, \
+                AVG(finished_prompt_per_s)::float8 AS finished_prompt_per_s, \
+                AVG(finished_generation_per_s)::float8 AS finished_generation_per_s, \
                 AVG(preemptions_per_min)::float8 AS preemptions_per_min, \
                 AVG(prefix_hit_rate)::float8 AS prefix_hit_rate, \
                 AVG(queue_time_ms)::float8 AS queue_time_ms, AVG(ttft_ms)::float8 AS ttft_ms, \
                 AVG(computed_per_s)::float8 AS computed_per_s, AVG(itl_ms)::float8 AS itl_ms, \
                 SUM(grew)::float8 AS grew, SUM(stepped_down)::float8 AS stepped_down, SUM(cut_preemption)::float8 AS cut_preemption, \
-                SUM(cut_kv_full)::float8 AS cut_kv_full \
+                SUM(cut_kv_full)::float8 AS cut_kv_full, SUM(idle_restarts)::float8 AS idle_restarts \
          FROM per_replica GROUP BY 1, 2",
         pt = d("engine_prompt_tokens"),
         gt = d("engine_generation_tokens"),
+        fpt = d("engine_finished_prompt_tokens"),
+        fgt = d("engine_finished_generation_tokens"),
         pre = d("engine_preemptions"),
         pq = prefix.0,
         ph = prefix.1,
@@ -1458,20 +1548,20 @@ async fn engine_history(
         asd = d("adaptive_stepped_down"),
         acp = d("adaptive_cut_preemption"),
         ack = d("adaptive_cut_kv_full"),
+        air = d("adaptive_idle_restarts"),
     );
     // A predecessor further back than the connected-gateway window is not the
     // previous beat: the engine went unread (switched off, a replica gone), and
     // its work over that gap cannot be placed in any one bucket.
-    let max_gap = crate::routes::upstream_endpoints::connected_within_secs() as f64;
-    let rows = sqlx::query_as::<_, EngineBucket>(sqlx::AssertSqlSafe(&*sql))
-        .bind(tenant_id)
-        .bind(server_id)
-        .bind(start)
-        .bind(end)
-        .bind(max_gap)
-        .fetch_all(db.conn())
-        .await
-        .map_err(db_error("engine history"))?;
+    let max_gap = crate::routes::upstream_endpoints::connected_within_secs();
+    let query = sqlx::query_as::<_, EngineBucket>(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id).bind(server_id);
+    let query = if by_edges {
+        let (edges, floors) = edges_and_floors(index, start, end, max_gap);
+        query.bind(edges).bind(floors)
+    } else {
+        query.bind(start).bind(end).bind(max_gap as f64)
+    };
+    let rows = query.fetch_all(db.conn()).await.map_err(db_error("engine history"))?;
     let len = index.len();
     for row in rows {
         let Some(&i) = index.get(&row.bucket) else { continue };
@@ -1484,6 +1574,8 @@ async fn engine_history(
         };
         s.engine_prompt_tokens_per_s[i] = row.prompt_per_s;
         s.engine_generation_tokens_per_s[i] = row.generation_per_s;
+        s.engine_finished_prompt_tokens_per_s[i] = row.finished_prompt_per_s;
+        s.engine_finished_generation_tokens_per_s[i] = row.finished_generation_per_s;
         s.engine_preemptions_per_min[i] = row.preemptions_per_min;
         s.engine_prefix_hit_rate[i] = row.prefix_hit_rate;
         s.engine_queue_time_ms[i] = row.queue_time_ms;
@@ -1494,9 +1586,306 @@ async fn engine_history(
         s.adaptive_stepped_down[i] = row.stepped_down;
         s.adaptive_cut_preemption[i] = row.cut_preemption;
         s.adaptive_cut_kv_full[i] = row.cut_kv_full;
+        s.adaptive_idle_restarts[i] = row.idle_restarts;
     }
     series.sort_by_key(|s| s.gauges.endpoint_id);
     Ok(())
+}
+
+/// One endpoint's inter-token gaps over one chart bucket, as
+/// [`itl_median_history`]'s query sums them: the finite bucket bounds, and
+/// the gaps at or below each, then all of them (`GapHistogramWire`).
+#[derive(sqlx::FromRow, Debug, Clone)]
+struct ItlBucketSum {
+    bucket: DateTime<Utc>,
+    endpoint_id: Uuid,
+    bounds: Vec<f64>,
+    counts: Vec<f64>,
+}
+
+/// The SQL of [`itl_median_history`] for a window up to [`EDGES_AFTER`]
+/// (the recent view's, a day's), over buckets of `bucket` (a
+/// `LoadGrain::bucket_sql` of `l.sampled_at`): every beat is read. Binds: tenant, server, window
+/// start and end, the longest interval differenced (seconds). Returns one row
+/// per (endpoint, chart bucket, bucket bounds): the gaps the engine made in
+/// the chart bucket, summed across its intervals and the replicas — only those
+/// sums leave the database.
+///
+/// Each replica's samples of one endpoint are taken in order. An interval
+/// between two is BROKEN where the bounds (their key in `engine_itl_bounds`)
+/// changed, the number of counts changed, it is
+/// longer than the connected-gateway window, or the first or the total count
+/// fell (an engine restart, one series gone): `GapHistogram::rises_since`'s
+/// rules, but for the counts between the first and the total, which are
+/// checked once per span instead — a span being the unbroken intervals of one
+/// replica inside one chart bucket, whose gaps telescope to its last counts
+/// less its first, checked by the same rules (no count fell, none rose more
+/// below a bound than at the next) and dropped whole otherwise. Checking every
+/// bucket of every interval in SQL costs ~3 µs a sample (2.5 s on a full
+/// fleet's week); a bucket's count that falls while the first and the total do
+/// not is not an engine restart, and inside a span that is otherwise sound its
+/// net is what is counted. Every replica reads the same engine, so each gap
+/// is counted once per replica — the same weight for all, which moves no
+/// quantile. Samples up to ten minutes before the window give the first chart
+/// bucket a predecessor, as in [`engine_history`]. The bounds are joined once
+/// per summed row, which is dropped when its counts are not one more than its
+/// bounds.
+fn itl_sums_sql(bucket: &str) -> String {
+    format!(
+        "WITH ordered AS ( \
+             SELECT {bucket} AS bucket, l.endpoint_id, l.edge_instance_id, l.sampled_at, \
+                    l.engine_itl_bounds_key AS b, l.engine_itl_bucket_counts AS c, \
+                    LAG(l.sampled_at) OVER w AS p_at, LAG(l.engine_itl_bounds_key) OVER w AS p_b, \
+                    LAG(l.engine_itl_bucket_counts) OVER w AS p_c \
+             FROM upstream_load_samples l \
+             WHERE l.tenant_id = $1 AND l.server_id = $2 \
+               AND l.sampled_at >= $3 - INTERVAL '10 minutes' AND l.sampled_at < $4 \
+               AND l.engine_itl_bounds_key IS NOT NULL AND l.engine_itl_bucket_counts IS NOT NULL \
+             WINDOW w AS (PARTITION BY l.endpoint_id, l.edge_instance_id ORDER BY l.sampled_at) \
+         ), judged AS ( \
+             SELECT o.*, COALESCE(o.p_at IS NOT NULL \
+                 AND o.sampled_at - o.p_at <= make_interval(secs => $5) AND o.b = o.p_b \
+                 AND cardinality(o.p_c) = cardinality(o.c) \
+                 AND o.c[1] >= o.p_c[1] AND o.c[cardinality(o.c)] >= o.p_c[cardinality(o.c)], false) AS ok \
+             FROM ordered o \
+         ), runs AS ( \
+             SELECT j.*, j.ok AND j.sampled_at >= $3 AS counted, COUNT(*) FILTER (WHERE NOT j.ok) OVER w AS run \
+             FROM judged j \
+             WINDOW w AS (PARTITION BY j.endpoint_id, j.edge_instance_id ORDER BY j.sampled_at) \
+         ), edges AS ( \
+             SELECT r.*, \
+                    NOT COALESCE(LAG(r.counted) OVER w AND LAG(r.bucket) OVER w = r.bucket \
+                                 AND LAG(r.run) OVER w = r.run, false) AS opens, \
+                    NOT COALESCE(LEAD(r.counted) OVER w AND LEAD(r.bucket) OVER w = r.bucket \
+                                 AND LEAD(r.run) OVER w = r.run, false) AS closes \
+             FROM runs r \
+             WINDOW w AS (PARTITION BY r.endpoint_id, r.edge_instance_id ORDER BY r.sampled_at) \
+         ), spans AS ( \
+             SELECT e.bucket, e.endpoint_id, e.b, e.opens, e.p_c AS first_c, \
+                    CASE WHEN e.closes THEN e.c ELSE LEAD(e.c) OVER w END AS last_c \
+             FROM edges e \
+             WHERE e.counted AND (e.opens OR e.closes) \
+             WINDOW w AS (PARTITION BY e.endpoint_id, e.edge_instance_id ORDER BY e.sampled_at) \
+         ) \
+         SELECT t.bucket, t.endpoint_id, d.bounds, t.counts \
+         FROM ( \
+         SELECT bucket, endpoint_id, b, array_agg(total ORDER BY i) AS counts \
+         FROM ( \
+             SELECT s.bucket, s.endpoint_id, s.b, u.i, SUM(u.l - u.f)::float8 AS total \
+             FROM spans s, unnest(s.last_c, s.first_c) WITH ORDINALITY AS u(l, f, i) \
+             WHERE s.opens AND (SELECT bool_and(s.last_c[k] >= s.first_c[k] AND (k = 1 \
+                     OR s.last_c[k] - s.first_c[k] >= s.last_c[k - 1] - s.first_c[k - 1])) \
+                 FROM generate_subscripts(s.last_c, 1) AS k) \
+             GROUP BY 1, 2, 3, 4 \
+         ) t \
+         GROUP BY 1, 2, 3 \
+         ) t \
+         JOIN engine_itl_bounds d ON d.tenant_id = $1 AND d.bounds_key = t.b \
+         WHERE cardinality(t.counts) = cardinality(d.bounds) + 1"
+    )
+}
+
+/// A window longer than this reads the engine's cumulative counters and
+/// inter-token histograms at the chart buckets' edges ([`engine_history`],
+/// [`itl_edge_sums`]); up to it, from every beat ([`itl_sums_sql`]), whose
+/// cost grows with the beats in the window — 5 s and 9 s, and spills of
+/// 300 MB and 500 MB, on a 40-replica-endpoint server's week.
+const EDGES_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(1);
+
+/// The median time between tokens per bucket, from the engines' cumulative
+/// inter-token histograms ([`itl_sums_sql`] or [`itl_edge_sums`]), written
+/// into each endpoint's series.
+async fn itl_median_history(
+    db: &mut TenantConn,
+    server_id: Uuid,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    grain: LoadGrain,
+    index: &HashMap<DateTime<Utc>, usize>,
+    series: &mut Vec<EndpointLoadSeries>,
+) -> Result<(), ApiError> {
+    let max_gap = crate::routes::upstream_endpoints::connected_within_secs();
+    let rows = if matches!(grain, LoadGrain::Period(_)) && end - start > EDGES_AFTER {
+        itl_edge_sums(db, server_id, start, end, index, max_gap).await?
+    } else {
+        let sql = itl_sums_sql(&grain.bucket_sql("l.sampled_at"));
+        sqlx::query_as::<_, ItlBucketSum>(sqlx::AssertSqlSafe(&*sql))
+            .bind(db.tenant_uuid())
+            .bind(server_id)
+            .bind(start)
+            .bind(end)
+            .bind(max_gap as f64)
+            .fetch_all(db.conn())
+            .await
+            .map_err(db_error("time between tokens history"))?
+    };
+    let len = index.len();
+    for ((endpoint_id, bucket), median_ms) in itl_medians(&rows) {
+        let Some(&i) = index.get(&bucket) else { continue };
+        let s = match series.iter_mut().position(|s| s.gauges.endpoint_id == endpoint_id) {
+            Some(at) => &mut series[at],
+            None => {
+                series.push(EndpointLoadSeries::from_gauges(EndpointGaugeSeries::empty(endpoint_id, len), len));
+                series.last_mut().expect("just pushed")
+            }
+        };
+        s.engine_itl_median_ms[i] = Some(median_ms);
+    }
+    series.sort_by_key(|s| s.gauges.endpoint_id);
+    Ok(())
+}
+
+/// One replica's inter-token histogram of one endpoint at one bucket edge:
+/// its last reading before the edge ([`ITL_EDGE_SQL`]).
+#[derive(sqlx::FromRow, Debug, Clone)]
+struct ItlEdgeReading {
+    /// Index into the edges asked: edge `k` opens bucket `k`, edge `k + 1`
+    /// closes it.
+    edge: i64,
+    endpoint_id: Uuid,
+    edge_instance_id: Uuid,
+    bounds: Vec<f64>,
+    counts: Vec<f64>,
+}
+
+/// Per edge (`$3`, ascending) and replica of each endpoint of the server
+/// (`$2`), the last histogram read before the edge and no earlier than its
+/// floor (`$4`, the edge less the connected-gateway window): a few index
+/// probes of the `(tenant_id, server_id, sampled_at)` index, each over that
+/// window's beats. The floors are bound, not computed here: under the forced
+/// row security only a plain comparison is an index condition.
+const ITL_EDGE_SQL: &str = "\
+SELECT (e.k - 1) AS edge, l.endpoint_id, l.edge_instance_id, d.bounds, l.counts \
+FROM unnest($3::timestamptz[], $4::timestamptz[]) WITH ORDINALITY AS e(at, lo, k) \
+CROSS JOIN LATERAL ( \
+    SELECT DISTINCT ON (s.endpoint_id, s.edge_instance_id) s.endpoint_id, s.edge_instance_id, \
+           s.engine_itl_bounds_key AS bounds_key, s.engine_itl_bucket_counts AS counts \
+    FROM upstream_load_samples s \
+    WHERE s.tenant_id = $1 AND s.server_id = $2 AND s.sampled_at < e.at AND s.sampled_at >= e.lo \
+      AND s.engine_itl_bounds_key IS NOT NULL AND s.engine_itl_bucket_counts IS NOT NULL \
+    ORDER BY s.endpoint_id, s.edge_instance_id, s.sampled_at DESC \
+) l \
+JOIN engine_itl_bounds d ON d.tenant_id = $1 AND d.bounds_key = l.bounds_key";
+
+/// The gaps each endpoint made per chart bucket of a long window, from each
+/// replica's histogram at the bucket's two edges only — the window's start,
+/// each later bucket start, its end — rather than from every beat: a week is
+/// a few thousand rows read instead of every beat of every replica.
+///
+/// A bucket's gaps on one replica are its reading at the closing edge less
+/// its reading at the opening one, by [`GapHistogram::rises_since`]'s rules,
+/// and are summed across the replicas as [`itl_sums_sql`] sums its spans.
+/// Coarser than that read, deliberately: a replica with no reading within the
+/// connected-gateway window before either edge adds nothing to the bucket, and
+/// a bucket in which the engine restarted (a count fell) adds nothing for the
+/// replica, where the every-beat read keeps the unbroken spans around it.
+///
+/// [`GapHistogram::rises_since`]: streamscope_core::proxy::qos_metrics::GapHistogram::rises_since
+async fn itl_edge_sums(
+    db: &mut TenantConn,
+    server_id: Uuid,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    index: &HashMap<DateTime<Utc>, usize>,
+    max_gap_secs: i64,
+) -> Result<Vec<ItlBucketSum>, ApiError> {
+    let mut axis: Vec<DateTime<Utc>> = index.keys().copied().collect();
+    axis.sort();
+    let (edges, floors) = edges_and_floors(index, start, end, max_gap_secs);
+    let readings = sqlx::query_as::<_, ItlEdgeReading>(ITL_EDGE_SQL)
+        .bind(db.tenant_uuid())
+        .bind(server_id)
+        .bind(&edges)
+        .bind(&floors)
+        .fetch_all(db.conn())
+        .await
+        .map_err(db_error("time between tokens history"))?;
+    Ok(itl_edge_rises(&axis, &readings))
+}
+
+/// The edges of the buckets `index` starts ([`bucket_edges`]) and each one's
+/// floor, `max_gap_secs` before it: the binds of an edge probe.
+fn edges_and_floors(
+    index: &HashMap<DateTime<Utc>, usize>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    max_gap_secs: i64,
+) -> (Vec<DateTime<Utc>>, Vec<DateTime<Utc>>) {
+    let mut axis: Vec<DateTime<Utc>> = index.keys().copied().collect();
+    axis.sort();
+    let edges = bucket_edges(&axis, start, end);
+    let floors = edges.iter().map(|at| *at - chrono::TimeDelta::seconds(max_gap_secs)).collect();
+    (edges, floors)
+}
+
+/// The edges of the buckets `axis` starts, clipped to `[start, end)`: the
+/// window's start (or the first bucket's, if later), each later bucket's
+/// start, then `end` — one more edge than buckets, edge `k` opening bucket
+/// `k`. Ascending, as the axis is.
+fn bucket_edges(axis: &[DateTime<Utc>], start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+    axis.iter().map(|b| (*b).max(start)).chain(std::iter::once(end)).collect()
+}
+
+/// [`itl_edge_sums`]'s gaps from its edge readings: per replica of an
+/// endpoint, each bucket whose two edges both hold a reading that differences
+/// (`rises_since`), summed per (endpoint, bucket, bounds) — the rows
+/// [`itl_medians`] reads.
+fn itl_edge_rises(axis: &[DateTime<Utc>], readings: &[ItlEdgeReading]) -> Vec<ItlBucketSum> {
+    use streamscope_core::proxy::qos_metrics::{GapHistogram, GapHistogramWire};
+    let mut at: HashMap<(Uuid, Uuid, i64), GapHistogram> = HashMap::new();
+    for r in readings {
+        let wire = GapHistogramWire { bounds: r.bounds.clone(), counts: r.counts.clone() };
+        if let Some(h) = wire.histogram() {
+            at.insert((r.endpoint_id, r.edge_instance_id, r.edge), h);
+        }
+    }
+    // Per (endpoint, bucket), the summed rises over each set of bounds seen.
+    let mut sums: HashMap<(Uuid, DateTime<Utc>), Vec<GapHistogram>> = HashMap::new();
+    for (&(endpoint_id, instance, edge), opening) in &at {
+        let Some(&bucket) = usize::try_from(edge).ok().and_then(|k| axis.get(k)) else { continue };
+        let Some(rises) = at.get(&(endpoint_id, instance, edge + 1)).and_then(|closing| closing.rises_since(opening))
+        else {
+            continue;
+        };
+        let held = sums.entry((endpoint_id, bucket)).or_default();
+        if !held.iter_mut().any(|h| h.merge(&rises)) {
+            held.push(rises);
+        }
+    }
+    sums.into_iter()
+        .flat_map(|((endpoint_id, bucket), held)| {
+            held.into_iter().map(move |h| {
+                let wire = h.to_wire();
+                ItlBucketSum { bucket, endpoint_id, bounds: wire.bounds, counts: wire.counts }
+            })
+        })
+        .collect()
+}
+
+/// The median gap in milliseconds per (endpoint, bucket), from the summed
+/// gaps [`itl_sums_sql`] returns. Gaps over different bucket bounds (the
+/// engine changed its histogram within a bucket) do not add up: the bounds
+/// that counted the most gaps give the median. A bucket that counted no gap
+/// has no median, never a 0.
+fn itl_medians(rows: &[ItlBucketSum]) -> HashMap<(Uuid, DateTime<Utc>), f64> {
+    use streamscope_core::proxy::qos_metrics::{GapHistogramWire, GapInterval};
+    /// The gaps a set of bounds counted in a bucket, with those bounds.
+    type Counted<'a> = (GapInterval, &'a [f64]);
+    // Per bucket, the bounds that counted the most gaps; on a tie, the
+    // greater bounds, so the figure does not depend on the rows' order.
+    let mut most: HashMap<(Uuid, DateTime<Utc>), Counted<'_>> = HashMap::new();
+    for r in rows {
+        let wire = GapHistogramWire { bounds: r.bounds.clone(), counts: r.counts.clone() };
+        let Some(interval) = wire.histogram().and_then(|h| h.interval()) else { continue };
+        let held = most.entry((r.endpoint_id, r.bucket)).or_insert((interval, &r.bounds));
+        let wins = interval.gaps > held.0.gaps
+            || (interval.gaps == held.0.gaps
+                && r.bounds.as_slice().partial_cmp(held.1) == Some(std::cmp::Ordering::Greater));
+        if wins {
+            *held = (interval, &r.bounds);
+        }
+    }
+    most.into_iter().filter_map(|(key, (g, _))| g.median.map(|m| (key, m * 1000.0))).collect()
 }
 
 #[derive(sqlx::FromRow)]
@@ -1637,6 +2026,8 @@ mod tests {
             engine_running: None,
             engine_kv_usage: None,
             engine_age_ms: None,
+            engine_kv_capacity_tokens: None,
+            engine_ranks: None,
             max_in_flight: Some(1),
             waiting_threshold: None,
             gated: true,
@@ -1765,6 +2156,161 @@ mod tests {
         let (_, endpoints) = summarize_live(&[read(5, 7), read(9, 2), read(1, 30)]);
         let engine = endpoints[&Uuid::from_u128(100)].engine.clone().expect("read");
         assert_eq!((engine.waiting, engine.running), (2, Some(4)));
+    }
+
+    fn summed(endpoint: u128, bucket: i64, bounds: &[f64], counts: &[f64]) -> ItlBucketSum {
+        ItlBucketSum {
+            bucket: DateTime::<Utc>::from_timestamp(1_800_000_000 + bucket, 0).expect("ts"),
+            endpoint_id: Uuid::from_u128(endpoint),
+            bounds: bounds.to_vec(),
+            counts: counts.to_vec(),
+        }
+    }
+
+    fn medians(rows: &[ItlBucketSum]) -> Vec<(u128, i64, f64)> {
+        let mut out: Vec<(u128, i64, f64)> = itl_medians(rows)
+            .into_iter()
+            .map(|((e, b), ms)| (e.as_u128(), b.timestamp() - 1_800_000_000, (ms * 1e6).round() / 1e6))
+            .collect();
+        out.sort_by_key(|(e, b, _)| (*e, *b));
+        out
+    }
+
+    const B: [f64; 3] = [0.01, 0.02, 0.05];
+
+    #[test]
+    fn the_median_is_interpolated_in_the_summed_gaps() {
+        // Two replicas' gaps as the query sums them: ten under 10 ms, thirty
+        // in 20–50 ms. The 20th of 40 is in the third bucket (10 below it, 30
+        // in it): 20 ms + 30 ms × 10/30 — where the medians' mean weighted by
+        // their gaps would read 27.5 ms.
+        assert_eq!(medians(&[summed(100, 0, &B, &[10.0, 10.0, 40.0, 40.0])]), vec![(100, 0, 30.0)]);
+        // Endpoints and buckets are kept apart.
+        let rows = [
+            summed(100, 0, &B, &[2.0, 2.0, 2.0, 2.0]),
+            summed(101, 0, &B, &[0.0, 2.0, 2.0, 2.0]),
+            summed(100, 60, &B, &[0.0, 0.0, 0.0, 4.0]),
+        ];
+        // 5 ms; 15 ms; all past 50 ms: the `+Inf` bucket reads as its last finite bound.
+        assert_eq!(medians(&rows), vec![(100, 0, 5.0), (100, 60, 50.0), (101, 0, 15.0)]);
+    }
+
+    #[test]
+    fn a_bucket_with_no_gap_or_no_readable_histogram_has_no_median() {
+        assert_eq!(medians(&[summed(100, 0, &B, &[0.0, 0.0, 0.0, 0.0])]), vec![], "never a 0");
+        assert_eq!(medians(&[summed(100, 0, &B, &[3.0, 2.0, 2.0, 2.0])]), vec![], "not a histogram");
+        assert_eq!(medians(&[summed(100, 0, &B, &[1.0, 1.0])]), vec![], "the wrong shape");
+    }
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_800_000_000 + secs, 0).expect("ts")
+    }
+
+    /// One more edge than buckets: the window's start where it falls inside
+    /// the first bucket, the first bucket's own start where the window starts
+    /// before it, each later bucket's start, then the window's end.
+    #[test]
+    fn a_bucket_opens_at_its_start_clipped_to_the_window_and_the_last_closes_at_its_end() {
+        let axis = [at(0), at(3600), at(7200)];
+        assert_eq!(bucket_edges(&axis, at(600), at(8000)), vec![at(600), at(3600), at(7200), at(8000)]);
+        assert_eq!(bucket_edges(&axis, at(-5), at(8000)), vec![at(0), at(3600), at(7200), at(8000)]);
+        assert_eq!(bucket_edges(&[], at(0), at(10)), vec![at(10)], "no bucket, no pair of edges");
+    }
+
+    fn itl_reading(edge: i64, endpoint: u128, replica: u128, bounds: &[f64], counts: &[f64]) -> ItlEdgeReading {
+        ItlEdgeReading {
+            edge,
+            endpoint_id: Uuid::from_u128(endpoint),
+            edge_instance_id: Uuid::from_u128(replica),
+            bounds: bounds.to_vec(),
+            counts: counts.to_vec(),
+        }
+    }
+
+    fn edge_sums(axis: &[DateTime<Utc>], readings: &[ItlEdgeReading]) -> Vec<(u128, i64, Vec<f64>, Vec<f64>)> {
+        let mut out: Vec<_> = itl_edge_rises(axis, readings)
+            .into_iter()
+            .map(|r| (r.endpoint_id.as_u128(), r.bucket.timestamp() - 1_800_000_000, r.bounds, r.counts))
+            .collect();
+        // By endpoint, bucket, then gaps: a bucket's sets over other bounds in a fixed order.
+        out.sort_by_key(|r| (r.0, r.1, r.3.last().map_or(0, |gaps| *gaps as i64)));
+        out
+    }
+
+    /// A bucket's gaps on a replica are its closing edge's reading less its
+    /// opening one's, summed across the replicas per endpoint; a replica with
+    /// no reading at either edge, or whose engine restarted (a count fell),
+    /// adds nothing to that bucket; a pair over other bounds does not
+    /// difference; and gaps over other bounds than another replica's are
+    /// kept apart, for `itl_medians` to keep the set with the most.
+    #[test]
+    fn a_long_windows_gaps_are_the_edge_readings_differenced_per_replica_and_summed() {
+        let axis = [at(0), at(3600)];
+        const C: [f64; 2] = [0.01, 0.05];
+        let readings = [
+            // Replica 1 of endpoint 100: both buckets.
+            itl_reading(0, 100, 1, &C, &[0.0, 0.0, 0.0]),
+            itl_reading(1, 100, 1, &C, &[10.0, 10.0, 10.0]),
+            itl_reading(2, 100, 1, &C, &[10.0, 40.0, 40.0]),
+            // Replica 2: no reading at edge 1 — nothing in either bucket.
+            itl_reading(0, 100, 2, &C, &[0.0, 0.0, 0.0]),
+            itl_reading(2, 100, 2, &C, &[99.0, 99.0, 99.0]),
+            // Replica 3: the first bucket; the engine restarted in the second.
+            itl_reading(0, 100, 3, &C, &[5.0, 5.0, 5.0]),
+            itl_reading(1, 100, 3, &C, &[6.0, 8.0, 8.0]),
+            itl_reading(2, 100, 3, &C, &[0.0, 0.0, 1.0]),
+            // Replica 4: the engine's bounds changed over the first bucket;
+            // the second is over the new bounds, apart from the others'.
+            itl_reading(0, 100, 4, &C, &[0.0, 0.0, 0.0]),
+            itl_reading(1, 100, 4, &[0.02], &[1.0, 1.0]),
+            itl_reading(2, 100, 4, &[0.02], &[3.0, 4.0]),
+            // Endpoint 101 is its own.
+            itl_reading(0, 101, 1, &C, &[0.0, 0.0, 0.0]),
+            itl_reading(1, 101, 1, &C, &[0.0, 2.0, 2.0]),
+            // An edge past the axis closes nothing.
+            itl_reading(3, 101, 1, &C, &[0.0, 9.0, 9.0]),
+        ];
+        assert_eq!(
+            edge_sums(&axis, &readings),
+            vec![
+                (100, 0, C.to_vec(), vec![11.0, 13.0, 13.0]),
+                (100, 3600, vec![0.02], vec![2.0, 3.0]),
+                (100, 3600, C.to_vec(), vec![0.0, 30.0, 30.0]),
+                (101, 0, C.to_vec(), vec![0.0, 2.0, 2.0]),
+            ]
+        );
+        // The first bucket: 13 gaps, the 6.5th of the 11 under 10 ms. The
+        // second's median is read from the set with the most gaps: 30 in
+        // 10-50 ms, the 15th at 10 + 40 x 15/30 = 30 ms.
+        let first = (10.0 * 6.5 / 11.0 * 1e6_f64).round() / 1e6;
+        assert_eq!(
+            medians(&itl_edge_rises(&axis, &readings)),
+            vec![(100, 0, first), (100, 3600, 30.0), (101, 0, 30.0)]
+        );
+    }
+
+    #[test]
+    fn gaps_over_different_bounds_in_one_bucket_give_the_median_of_the_most_counted() {
+        let rows = [summed(100, 0, &B, &[2.0, 2.0, 2.0, 2.0]), summed(100, 0, &[0.1], &[0.0, 8.0])];
+        // Eight gaps past 100 ms outweigh two under 10 ms, in either order.
+        assert_eq!(medians(&rows), vec![(100, 0, 100.0)]);
+        assert_eq!(medians(&[rows[1].clone(), rows[0].clone()]), vec![(100, 0, 100.0)]);
+    }
+
+    #[test]
+    fn the_kv_capacity_and_ranks_are_the_freshest_readings_and_unknown_when_the_freshest_has_none() {
+        let read = |secs, capacity: Option<i64>, ranks: Option<i32>| LoadRow {
+            engine_kv_capacity_tokens: capacity,
+            engine_ranks: ranks,
+            ..reading(0, 0, row(1, 100, 10 + secs as u128, secs))
+        };
+        let engine = |rows: &[LoadRow]| summarize_live(rows).1[&Uuid::from_u128(100)].engine.clone().expect("read");
+        let e = engine(&[read(5, Some(1_000), Some(1)), read(9, Some(4_096), Some(2))]);
+        assert_eq!((e.kv_capacity_tokens, e.ranks), (Some(4_096), Some(2)), "never a sum, never the older");
+        // The freshest reading carries none (its engine stopped publishing
+        // them): unknown, not an earlier reading's figure.
+        let e = engine(&[read(5, Some(1_000), Some(1)), read(9, None, None)]);
+        assert_eq!((e.kv_capacity_tokens, e.ranks), (None, None));
     }
 
     #[test]

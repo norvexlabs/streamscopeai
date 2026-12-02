@@ -259,6 +259,44 @@ offers.
 
 - **Choose** in the list, or with `--mcp <slug>` (repeatable), `--all-mcp` or `--no-mcp`. With
   `--yes` (or in CI) and none of those flags, no MCP server is wired.
+- **On or off.** A server can be written *off*: the tool lists it, and you turn it on in the tool
+  itself when you need it. After the list, `provision` asks which of the servers you picked are
+  written off; on the command line, `--mcp-disabled <slug>` (repeatable) selects a server and writes
+  it off, beside the ones `--mcp` / `--all-mcp` name. Once you turn a server on or off in the tool's
+  config file, a later `sync` or `provision` keeps your choice and names what it kept — while the
+  server itself is still in that file as `ssai` wrote it. A config file you delete, or reset to a
+  version without the server, is written again as provisioned: the server comes back off. Where each
+  tool keeps that state:
+
+  | Tool | A server written off | Where |
+  |---|---|---|
+  | Claude Code | listed in `disabledMcpjsonServers` in `.claude/settings.json` (still defined in the project's `.mcp.json`): off in every session, `claude -p` and Agent SDK runs included; take it out of the list to turn it on — Claude Code then asks you to approve it | in a project only; outside one the server is written on, with a warning |
+  | Gemini CLI | listed in `mcp.excluded` | the settings file written (`.gemini/settings.json` in a project) |
+  | Qwen Code | listed in `mcp.excluded` (added to a project's own list, never replaced by it) | `~/.qwen/settings.json`: every project |
+  | OpenCode | `"disabled": true` on the server | the config written (`.opencode/opencode.json` in a project) |
+  | Cline, Crush | `"disabled": true` on the server | their MCP settings file in your home: every project |
+  | Mistral Vibe | `disabled = true` on the server | `~/.vibe/config.toml`: every project |
+  | Codex | `enabled = false` on the server | `~/.codex/config.toml`: every project |
+  | Goose | `enabled: false` on the extension | `~/.config/goose/config.yaml`: every project |
+
+  Continue, Cursor, Claude Desktop and Open Code Review have no setting that keeps a server off: a
+  server you ask for off is written on, with a warning naming the tool and the server.
+
+  - **Claude Code**: a server in `disabledMcpjsonServers` is refused in every mode, headless runs
+    included, and the `/mcp` panel cannot turn it on: take it out of the list in
+    `.claude/settings.json`. `ssai` keeps it out on later runs while the server is still in the
+    project's `.mcp.json` as `ssai` wrote it. Once out of the list, a `claude -p` run, an Agent SDK
+    session, or a session in `bypassPermissions` mode with `skipDangerousModePermissionPrompt` set
+    loads it without asking; an interactive session asks you to approve it first.
+  - **Gemini CLI**: a project's `mcp.excluded` *replaces* the one in `~/.gemini/settings.json`, it
+    is not added to it. So a server you hold off in your home settings is on in a project that has a
+    list of its own, and the reverse; `provision` warns, naming the servers, when the other settings
+    file already holds such a list. And `gemini mcp enable` refuses a server `mcp.excluded` names:
+    turning one on means taking it out of the list in the settings file by hand.
+  - **Starting over**: while `ssai` keeps a choice you made in the tool, naming the server again
+    (`--mcp-disabled <slug>`, or `--mcp <slug>`) does not change it — the run names what it kept. To
+    have the server written as you ask again, provision the tool with `--no-mcp` (which takes its
+    servers out), then with the flags you want.
 - **A server tagged *connect first*** uses per-user OAuth: it is written into your config, and starts
   working the moment you link your account under **Portal → Sign-ins** (nothing to re-run).
 - **A server the tool's setup cannot reach** is left out, with a warning naming the tool and the
@@ -267,8 +305,8 @@ offers.
   what your client sends. The portal Quickstart shows the same warnings for the same choice.
 
 **Local MCP servers** are servers your administrator hands your workspace for your own machine to
-start. `provision` proposes them with the command line each runs (`--local-mcp <slug>` selects one),
-and before writing it prints that command line and the environment variables you must fill in
+start. `provision` proposes them with the command line each runs (`--local-mcp <slug>` selects one,
+`--local-mcp-disabled <slug>` selects one written off), and before writing it prints that command line and the environment variables you must fill in
 yourself. Claude Code gets one only in a project. Re-running and withdrawal:
 [Local MCP servers in depth](#local-mcp-servers-in-depth).
 
@@ -436,6 +474,9 @@ of yours, or standing alone:
     "profiles": { "dev": { "extends": "corp-dev", "allow": ["my-test-box.example.org"] } } } }
 ```
 
+A project can ship its own profiles for the team, which your runs apply once you approve them
+(`ssai network trust`, or `ssai run --trust-network`): [Network profiles in depth](#network-profiles-in-depth).
+
 When a run is refused a destination, its last line names it; `ssai network check <host>` says what
 decided it. Pick a profile that allows it, add it to one of yours, or ask your administrator — then
 `ssai sync`. The order a run picks in, the file's full format and the limits:
@@ -456,6 +497,12 @@ While the tool runs:
   it ends.
 - **Certificates and environment** — the gateway's certificate is made available inside the sandbox;
   add more with `--ca-file <path>`, or pass environment with `-e KEY=VALUE`.
+- **ripgrep for OpenCode** — OpenCode downloads ripgrep from GitHub the first time it searches,
+  which the run's network profile may not allow. `run` gives it ripgrep 15.1.0 instead: downloaded
+  once on your machine, checked against its published checksum, kept under `~/.cache/streamscopeai`,
+  readable and runnable by the run, and last on its `PATH`, so an `rg` of your own is found first.
+  When it cannot be downloaded, the run starts without it, says so, and tries again a day later.
+  FreeBSD has no published ripgrep build: `pkg install ripgrep` there.
 
 The sandbox is **fail-closed**: if the machine cannot enforce it, `run` refuses rather than launch
 the tool unconfined. `--sandbox off` opts out deliberately. A client your administrator disabled is
@@ -645,14 +692,14 @@ one (on `provision`, `sync`, `status`, `forget`, `logout`, `update`, `run` and `
 | Command | What it does | Options you will reach for |
 |---|---|---|
 | `ssai login [<portal URL>]` | signs this machine in through the portal ([section 3](#3-log-in-from-the-terminal)) | `--device` (a code to approve from another device), `--no-browser` (print the address instead of opening it), `--device-name` (the name the approval page and the device list show; the host name by default) |
-| `ssai provision` | writes your tools' configurations ([section 4](#4-provision-your-tools)) | `--local` / `--dir <path>` / `--global` (where), `--client <tool>` (which, repeatable), `--workspace` (which workspace's key, asked when you have several), `--provider` (which provider, for every tool or `<tool>=<provider>`), `--mode <tool>=byok` or `--byok` for all (your own provider credential through a `vk-` key; `--mode <tool>=gateway` for one back), `--template <tool>=<variant>`, `--mcp` / `--all-mcp` / `--no-mcp` / `--local-mcp` / `--no-local-mcp`, `--key-name`, `--key-ttl`, `--dry-run` (show, write nothing), `--print` (the configs to the terminal), `--yes`, `--verbose` |
+| `ssai provision` | writes your tools' configurations ([section 4](#4-provision-your-tools)) | `--local` / `--dir <path>` / `--global` (where), `--client <tool>` (which, repeatable), `--workspace` (which workspace's key, asked when you have several), `--provider` (which provider, for every tool or `<tool>=<provider>`), `--mode <tool>=byok` or `--byok` for all (your own provider credential through a `vk-` key; `--mode <tool>=gateway` for one back), `--template <tool>=<variant>`, `--mcp` / `--all-mcp` / `--mcp-disabled` / `--no-mcp` / `--local-mcp` / `--local-mcp-disabled` / `--no-local-mcp`, `--key-name`, `--key-ttl`, `--dry-run` (show, write nothing), `--print` (the configs to the terminal), `--yes`, `--verbose` |
 | `ssai sync` | brings every provisioned configuration up to date ([section 6](#6-keep-your-setup-current)) | `--watch` with `--interval` (5 minutes by default), `--client` / `--skip`, `--key-ttl` for a replacement key, `--yes` |
 | `ssai status` | what you are logged in to, what is provisioned, what was edited since | |
-| `ssai run <tool>` | starts a provisioned tool in the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--ca-file`, `-e KEY=VALUE`, `--verbose`, `--private-root` (Windows); the tool's own arguments after `--` |
-| `ssai network list\|lists\|show\|check` | the sandbox's network profiles: which a run may pick, the administrator's destination lists to reuse in your own, what one allows, the verdict on a destination ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`; `check <host[:port]> [--network <name>]` |
+| `ssai run <tool>` | starts a provisioned tool in the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--trust-network`, `--ca-file`, `-e KEY=VALUE`, `--verbose`, `--private-root` (Windows); the tool's own arguments after `--` |
+| `ssai network list\|lists\|show\|check\|trust` | the sandbox's network profiles: which a run may pick, the administrator's destination lists to reuse in your own, what one allows, the verdict on a destination, approving the project's choice ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`, `show --project`; `check <host[:port]> [--network <name>]`; `trust [<name>] [--digest <digest>]` |
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
-| `ssai sandbox prepare <tool>` · `status` · `prune` | the container sandbox's images ([The container sandbox](#the-container-sandbox-linux)) | `prune --project [<folder>]` |
+| `ssai sandbox prepare <tool>` · `status` · `prune` | the container sandbox's images; `prepare` also updates the tool to its latest release ([The container sandbox](#the-container-sandbox-linux)) | `prune --project [<folder>]`, `--home`, `--engine`, `--state`, `--client <tool>` |
 | `ssai forget <tool>` | stops managing a tool, leaving its files as they are | |
 | `ssai restore` | puts back the files a provisioning or a sync changed | `--list`, `--run <timestamp>`, `--global`, `--yes` |
 | `ssai update` | updates `ssai` from the gateway | `--yes` |
@@ -788,6 +835,10 @@ Good to know:
   POSIX shell — on Windows, Git Bash). With a gateway key they hold no key: each server reads it from
   `STREAMSCOPE_MCP_KEY`, which the settings file sets; a BYOK server's address carries its key.
 - Where a tool takes its key only from a shell variable, the wizard shows the key itself.
+- Each MCP server you tick can be set **On** or **Off**: an Off server is written so the tool lists
+  it and you turn it on there ([MCP servers](#mcp-servers) says where each tool keeps it). A tool
+  with no such setting writes it on, and the wizard says so; Claude Code keeps a server off only in
+  a project's settings, so its config here writes it on.
 
 **That page is the one time the key can be read**: the gateway keeps only a hash of it.
 
@@ -1199,15 +1250,18 @@ the global-vs-project choice only if at least one selected tool supports a proje
 ### Local MCP servers in depth
 
 **Re-provisioning keeps what a tool has.** A tool you provision again keeps its MCP servers, gateway
-and local alike, unless you say otherwise:
+and local alike, each on or off as it was, unless you say otherwise:
 
 | Flag | Gateway servers | Local servers |
 |---|---|---|
-| none | kept (each prompt opens with them ticked) | kept |
-| `--mcp` / `--all-mcp` | replaced | kept |
-| `--local-mcp` | kept | replaced |
+| none | kept, each on or off as it was (each prompt opens with them ticked) | kept, each on or off as it was |
+| `--mcp` / `--all-mcp` / `--mcp-disabled` | replaced, each on unless `--mcp-disabled` names it | kept |
+| `--local-mcp` / `--local-mcp-disabled` | kept | replaced, each on unless `--local-mcp-disabled` names it |
 | `--no-local-mcp` | kept | removed |
 | `--no-mcp` | removed | removed |
+
+A flag that names a server again writes it on or off as the flag says, but a server you turned on or
+off in the tool itself stays as you left it.
 
 A tool also stays on its variant unless `--template` names another. A tool provisioned for the first
 time with `--yes` and no MCP flag gets none.
@@ -1339,14 +1393,14 @@ private), **GitHub**, **npm**, your company's own — and entries: a destination
 allows it and nothing blocks it. A run uses, first that applies:
 
 1. `ssai run --network <name> <tool>`;
-2. for the container sandbox, `"network": "gateway"` in the project's `.streamscopeai/sandbox.json` —
-   the only name a project file takes: it narrows a run, never widens it;
+2. the project's choice, `"network"` in its `.streamscopeai/sandbox.json` — `gateway` always, any
+   other once you approved it ([The project's profiles](#the-projects-profiles), below);
 3. your own default (below);
 4. **the workspace's profile**, set by your administrator (the **Sandbox** section of the workspace's
    **Portal & clients** profile — [Admin Guide § 9c](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations)).
 
 A name is `workspace` (also `policy`), `gateway` (the gateway alone), one of your administrator's
-**presets**, or one of your own. `ssai network list` shows them, the one a run picks marked ★;
+**presets**, one of your own, or one of the project's (`project:<name>`). `ssai network list` shows them, the one a run picks marked ★;
 `ssai network show <name>` what one allows and blocks, list by list; `ssai network lists` every list
 your administrator defines — its handle, entries, and which of the workspace's profile and the presets
 allow or block it by name — whether or not a profile uses it; `ssai network check
@@ -1447,7 +1501,62 @@ A `default` naming what was withdrawn (a preset or a list your administrator rem
 gateway alone, said, and one that does not resolve otherwise — a block entry this `ssai` cannot read —
 refuses the run. A `network.json` that does not read refuses every run that would read it; `--network
 gateway` and `--network workspace` run without it, said. Your administrator can turn your own profiles
-off for a workspace: the file is then not read, and naming one of its profiles refuses the run.
+off for a workspace: the file is then not read, and naming one of its profiles refuses the run — and
+neither is the project's (below).
+
+#### The project's profiles
+
+A project can choose its network for everyone who works on it, in files it commits beside its code:
+`.streamscopeai/sandbox.json` names the profile — `{"sandboxes": {"default": {"network":
+"project:build"}}}`, read by every sandbox, native or container — and `.streamscopeai/network.json` may
+define the project's own profiles, in the same form as yours, without the gateway key:
+
+```json
+{ "profiles": {
+    "build": { "description": "the workspace's, plus our artifact store",
+               "extends": "workspace", "allow": ["artifacts.example.org"] } } }
+```
+
+A project profile is named `project:<name>`, so it never replaces a preset or one of yours. It may
+build on `workspace`, a preset or another of the project's (`"extends": "project:<name>"`); the lists
+it names are your administrator's on the gateway the run uses, and one that gateway does not define
+refuses the run.
+
+Those files are the repository's — a clone brings them, and an agent may edit them — so a choice
+wider than the gateway alone, and a project profile however it is named (`--network project:build`
+or your own default too), is applied only once **you** approve it on this machine:
+
+```bash
+ssai network show --project     # what the project names, what it allows, whether you approved it, its digest
+ssai network trust              # approve it as it is now: shows it and asks (or: ssai network trust project:build)
+ssai run --trust-network claude # approve it, showing what changed, then run
+```
+
+`ssai network trust` shows what you approve — everything it allows and blocks, or what changed since
+your last approval — and asks before recording it. Away from a terminal (a script) it does not ask:
+pass `--digest` with the digest `ssai network show` printed for what you read (a refused run prints it
+too), and the approval is recorded only if the profile still resolves to exactly that — a file
+changed after you read it is not approved unread. `ssai run --trust-network` approves the project's
+choice (or the `project:` profile `--network` or your default names) as `trust` does, after
+printing it, then runs.
+
+The approval is of what the profile **allows and blocks once resolved**, for this project folder —
+the same folder in every worktree of the repository shares it, while two folders of one repository
+(a monorepo's projects) and another clone each ask on their own — and on this gateway. A run is
+refused, showing what was added and removed, as soon as the profile **allows more** than you approved:
+a destination allowed that was not, or a block gone — the project's file edited, a list or a preset
+your administrator changed. Entries are compared exactly as `ssai network show` prints them, so one
+written differently counts as new. A profile that only became **narrower** (a destination no longer
+allowed, a block added) runs, with a line saying what narrowed, and your approval stays as it was; a
+rewording that allows the same needs nothing. `gateway` needs no approval. Approvals are kept beside
+your own profiles (`network-trust.json`), in the folder no sandboxed run can write (the container
+sandbox does not even see it), so an agent cannot approve its own choice: `ssai network trust` or
+`--trust-network` run inside a sandbox fails, or records into a folder of the sandbox's own that your
+runs never read. A `network-trust.json` that does not read refuses the runs that need an approval;
+the next approval says so and rewrites it with that approval alone. A project's `network.json` must be
+a regular file (a link to one is followed). `ssai network list` marks each project profile approved,
+narrower, wider or not approved; `ssai network show` and `check` name where the profile a run picks
+comes from.
 
 **Seeing what was refused.** `run` starts with a one-line summary naming the sandbox, what it
 confines and the network profile, with where the choice came from. Once the tool exits, `run` names
@@ -1464,10 +1573,9 @@ the guard (apt, Java, git over SSH): [The network guard in depth](#the-network-g
 ### The network guard in depth
 
 **Per project.** `"network": "gateway"` in the project's `.streamscopeai/sandbox.json` keeps every
-container-sandbox run of the project to the gateway alone — the only name a project file takes, since
-any other could be wider than what you chose; `ssai run --network` wins over the file, and a native
-run does not read it. `--sandbox learn` keeps the network to the gateway alone,
-whatever the profile.
+sandboxed run of the project, native or container, to the gateway alone; any other name applies once
+you approved it ([The project's profiles](#the-projects-profiles)). `ssai run --network` wins over
+the file. `--sandbox learn` keeps the network to the gateway alone, whatever the profile.
 
 **What goes through the guard.**
 
@@ -1596,6 +1704,24 @@ there cannot send a run elsewhere.
   it loads last — [What a tool keeps between runs](#what-a-tool-keeps-between-runs)). Under the
   Windows sandbox the run does not check them.
 - Outside such a project (a global provisioning), OpenCode reads your home-directory config as usual.
+
+**OpenCode's own server and its password.** OpenCode also keeps the settings of its background
+server, password included, in its config folder (`service.json`). So that this password never lands in
+a project:
+
+- The commands that manage that server (`service`, `serve --service`, `pair`, `machine`,
+  `debug heap-dump`, `upgrade`, `uninstall`) keep your home directory's config folder.
+- The commands a server answers (the TUI, `run`, the session, `auth`, `mcp list`, `plugin list` and
+  `debug config` commands, …) get the project's config. Under the native sandbox they attach to the
+  run's private server. Under `--sandbox off` and `--sandbox docker`, `run` starts them with
+  OpenCode's `--standalone`, a private server for that one command, so they never start the
+  background one.
+- Any other command (`acp`, `plugin add`, `mcp add`, …) gets the project's config too, so what it
+  changes is what the sessions read.
+- `provision` adds `.opencode/service*.json` to the project's `.gitignore`.
+- When the project's `.opencode` already holds such a file, `run` and `status` name it. `ssai` never
+  touches it: delete it, and if a commit ever carried it, change the password
+  (`opencode service set password`).
 
 **Scripts.** Give `opencode run` a stdin that ends (`ssai run opencode -- run "…" < /dev/null`):
 OpenCode reads a stdin that is not a terminal into its message, and waits for it to end.
@@ -1819,7 +1945,8 @@ The container is made of two layers:
 
 1. **Your project's image** — an image from a registry, one built from the project's dev container,
    or one you built on this machine. It holds your toolchain.
-2. **The tool layer** — added on top by `ssai`, on your machine. It holds the tool (Claude Code,
+2. **The tool layer** — added on top by `ssai`, on your machine, for every tool. It holds your
+   machine's certificate authorities, ripgrep (`rg`) and uv (`uv`, `uvx`); the tool (Claude Code,
    Codex, Gemini CLI, Qwen Code, OpenCode, Continue, Crush or Open Code Review, at its latest
    release) with a Node.js runtime of the sandbox's own, so your image needs none; and, with
    `"docker": true`, a Docker engine when the image has none. Goose, Aider and Vibe must already be in
@@ -1978,6 +2105,19 @@ tests, and a `kind` cluster (give its config `featureGates: { KubeletInUserNames
 
 - Every connection — the agent's, the engine's pulls, and those of the containers the engine starts —
   goes through the guard and follows the run's network profile.
+- The certificate authorities your machine trusts are trusted by the engine (pulls, `docker login`,
+  pushes) and by every container it runs — `docker run`, compose services, Testcontainers and kind
+  nodes, whose image pulls then trust them too: a registry or a mirror with a private certificate
+  needs no `certs.d` folder and no extra kind configuration. They are added to each container's own
+  store when it is created (its distribution's certificate folder, where it has one, and its bundle
+  files, the image's own certificates kept), so a container that adds a certificate of its own still
+  can. Not covered: the steps of a `docker build` with BuildKit (what they wrote would be part of
+  the image) — the older builder (`DOCKER_BUILDKIT=0`, a library that builds through the engine's
+  API without BuildKit, such as docker-py or Testcontainers' image-from-Dockerfile) runs each step
+  as a container and so does give it the certificates, which the image built then keeps; a
+  container whose root file system is read-only, a store a container mounts from elsewhere, the pods
+  kind runs (their images are yours), and a program with a store of its own, such as Java's
+  `cacerts` keystore where the image's distribution does not update it.
 - One such run per project at a time: a second stops with
   `another --sandbox docker run is live on this project`.
 
@@ -2073,6 +2213,10 @@ be the agent's doing. `run` stops and asks you to run `ssai sandbox prepare <too
 - the image's recipe changed (its Dockerfile or the `devcontainer.json` keys it is built from);
 - `"docker": true` was turned on.
 
+When your machine's certificate authorities changed since the tool layer was built (a corporate CA
+added, say), `run` says so and keeps using the layer as it is — it still trusts what it trusted —
+until `ssai sandbox prepare <tool>` adds the new ones.
+
 Read the change first (`git diff .streamscopeai .devcontainer`), then:
 
 ```sh
@@ -2080,10 +2224,25 @@ ssai sandbox prepare opencode   # with --host, as for run, when several gateways
 ```
 
 `prepare` rebuilds (or pulls again) the image — one named `localhost/…`, built on this machine, is
-used as it is — and installs the tool's latest release. It is also how the tool is updated in the
-container (an update the tool makes of itself there does not replace that install). The lifecycle
+used as it is — and installs the tool's latest release ([Update the tool](#update-the-tool)). The lifecycle
 commands, `containerEnv`, `memory`, `cpus` and `network` need no `prepare`: they apply on the next
 run.
+
+#### Update the tool
+
+The container runs the tool `prepare` installed, until the next `prepare`:
+
+```sh
+ssai sandbox prepare <tool>
+```
+
+- It installs the tool's **latest** release and rebuilds both layers. There is no version to choose.
+- It also takes your machine's current certificate authorities and the pinned ripgrep and uv
+  again. A run warns when your machine's authorities changed since the last `prepare`.
+- A run never updates the tool on its own. An update the tool makes of itself inside the container
+  does not last: the install is rebuilt.
+- Goose, Aider and Vibe come from your image: update them there, then run `prepare`.
+- Under the native sandbox the tool is the one installed on your machine: update it as you usually do.
 
 #### What a tool keeps between runs
 
@@ -2152,6 +2311,8 @@ ssai sandbox prune --project [<folder>]   # one project's (the project at or abo
 ssai sandbox prune                        # every image and volume the container sandbox made
 ssai sandbox prune [--project] --state    # … and the tools' state too
 ssai sandbox prune [--project] --state --client <tool>   # one tool's state, nothing else
+ssai sandbox prune [--project] --home     # only the agents' homes
+ssai sandbox prune [--project] --engine   # only the engine's cache (its images, containers and volumes)
 ```
 
 - `status` lists each project's image, tool layers and volumes with their sizes (a project whose
@@ -2160,6 +2321,12 @@ ssai sandbox prune [--project] --state --client <tool>   # one tool's state, not
 - `prune --project` removes that project's image when the sandbox built or pulled it and no other
   project uses it, its tool layers and its volumes — the tools' state only with `--state`. An image
   you had before, or named yourself, always stays.
+- `--home` and `--engine` (together or alone, for one project or all) keep the images, so the next
+  run neither builds nor pulls them again. `--home` gives the agent a fresh home: the next run
+  recreates it as on a first run, with the provisioned files and your git identity given again.
+  `--engine` empties Docker inside the container: the next run pulls its images again. Neither
+  removes the tools' state.
+- A prune is refused while a run of the project (or, without `--project`, any run) is still going.
 
 #### Container sandbox troubleshooting
 
@@ -2240,7 +2407,15 @@ around `/opt/ssai-agent`, where the sandbox installs the tool.
 CLI, Qwen Code, OpenCode, Continue, Crush and Open Code Review, at their latest release), with the
 Node.js runtime the tool runs on: a pinned release, downloaded once on your machine from nodejs.org
 and checked against its checksum, kept apart from the image's own `node`, which the project keeps
-using.
+using. Every tool's layer, Goose's, Aider's and Vibe's included, also holds ripgrep 15.1.0 and uv
+(`uv`, `uvx` — the runner a Python MCP server is started with), pinned releases downloaded once on
+your machine from their GitHub releases and checked against their checksums, last on the agent's
+`PATH`: an image's own `rg` or `uv` is found first, and a `PATH` the project sets keeps them last.
+OpenCode, which otherwise downloads ripgrep on its first search, uses that one. On an ARM (aarch64)
+image built on musl (Alpine), whose ripgrep release needs glibc, the layer carries uv alone. A tool
+that cannot be downloaded (GitHub out of reach) is left out of the layer, said, and tried again a
+day later; the run goes on without it. An image with no shell keeps its own certificate store: the
+run's own certificates are added when it starts, where the image lets them be.
 
 **The Docker engine.** With `"docker": true`, an image that has no Docker Engine gets one from its
 own distribution's packages (the engine, `iptables`, and compose and buildx where the distribution
@@ -2293,13 +2468,30 @@ can edit all of it, and a pull or a build reaches the network before the sandbox
 - **What else is mounted**, read-only: the CA bundles (`--ca-file` and the gateway's) and any file or
   directory an `-e KEY=/path` names. Nothing else of your machine is: not your home, your SSH keys,
   nor the host's Podman or Docker socket.
-- **Certificates.** When `run` gives Node no certificate file of its own (no gateway certificate was
-  captured — your machine already trusts it, a corporate CA for instance — and neither `--ca-file`
-  nor `-e NODE_EXTRA_CA_CERTS` names one), and the image or `devcontainer.json` names none either,
-  Node in the container also trusts your machine's system certificate store. An image's own
-  `NODE_EXTRA_CA_CERTS` is left as it is (Node reads one such file). The tool's installation into the
-  image (its `npm install`) trusts your machine's system store beside the image's own. The other
-  certificate variables are left to the image.
+- **Certificates.** The container trusts the certificate authorities your machine trusts, everywhere:
+  - **In the image's own store.** The tool layer adds those of your machine's system store that the
+    image lacks with the image's own tool (`update-ca-certificates` on Debian, Ubuntu, Alpine and
+    openSUSE, `update-ca-trust` on RHEL and Fedora), which also updates what the distribution
+    derives from it; an image without that tool gets them appended to each certificate bundle file
+    it has — lost if a certificate tool installed later rebuilds those files. `curl`, git over
+    HTTPS, Python, Go and other programs that read the system store then trust them like the image's
+    own, and a certificate added in the container later is honoured as well.
+  - **A run's own certificates** — `--ca-file`, and a gateway certificate `ssai` captured — are
+    added to the same store when the run starts. Only when that fails do `SSL_CERT_FILE`,
+    `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` name a bundle holding them (`/etc/ssai/ca-run.pem`),
+    each unless the run or the image sets it (a captured gateway certificate's bundle, and a
+    `--ca-file` run's bundle, set them, as on the native sandbox).
+  - **Node.** When `run` gives Node no certificate file of its own (no gateway certificate was
+    captured, and neither `--ca-file` nor `-e NODE_EXTRA_CA_CERTS` names one), and the image or
+    `devcontainer.json` names none either, Node also trusts your machine's system store. An image's
+    own `NODE_EXTRA_CA_CERTS` is left as it is (Node reads one such file). The tool's installation
+    into the image (its `npm install`) trusts the image's store with your machine's certificates
+    added, beside it.
+  - **With `"docker": true`**, the engine and the containers it runs trust them too
+    ([Docker inside the container](#docker-inside-the-container)).
+  - Not covered: Java without the distribution's hook that updates its keystore, Python's
+    `certifi` (an older `pip`, `requests`) unless `REQUESTS_CA_BUNDLE` names the store, and programs
+    with certificate authorities built in.
 - **Network.** The container has no network: everything leaves through the same guard and the same
   destinations as the native sandbox, and `run` names what it refused. With `"docker": true`, nothing
   needs a proxy setting: every TCP connection made in the container — the tool's, the engine's pulls,

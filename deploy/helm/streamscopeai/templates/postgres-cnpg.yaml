@@ -18,6 +18,8 @@
   plugin's ObjectStore spec, which the chart renders as given, with the
   cluster's WAL archiver and a ScheduledBackup; `postgres.cnpg.recovery`
   bootstraps the cluster from such a store instead of initdb.
+  `postgres.cnpg.monitoring.enablePodMonitor` adds a PodMonitor for the
+  metrics exporter every instance runs.
 */ -}}
 {{- if eq .Values.postgres.mode "cnpg" -}}
 {{- $cnpg := .Values.postgres.cnpg -}}
@@ -182,6 +184,29 @@ spec:
   method: plugin
   pluginConfiguration:
     name: {{ $plugin }}
+{{- end }}
+{{- if dig "monitoring" "enablePodMonitor" false $cnpg }}
+---
+{{- /* The metrics exporter every instance runs (port `metrics`), selected by
+  the cluster's own instance label. Rendered by the chart rather than through
+  the Cluster's monitoring.enablePodMonitor, which CloudNativePG deprecates
+  and which takes no labels. */}}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ $cluster }}
+  labels:
+    {{- include "streamscope.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+    {{- with $cnpg.monitoring.podMonitorLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      cnpg.io/cluster: {{ $cluster }}
+  podMetricsEndpoints:
+    - port: metrics
 {{- end }}
 {{- if $recoveryOn }}
 ---

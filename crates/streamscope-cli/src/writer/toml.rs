@@ -9,8 +9,8 @@ use anyhow::{Context, Result};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 use super::{
-    is_keyed_record, is_what_we_wrote, keyed_jobs, merge_entries, unescape_token, withdraw_from, KeyedEntry,
-    MergeOutcome,
+    anchored, developer_holds_leaf, held_ids, is_keyed_record, is_what_we_wrote, keyed_jobs, merge_entries, unescape_token,
+    withdraw_from, Held, KeyedEntry, MergeOutcome,
 };
 use crate::state::{sha256_hex, EntryRoot, OwnedLeaf};
 
@@ -20,6 +20,7 @@ pub fn merge(
     prev_owned: &[OwnedLeaf],
     keyed_arrays: &BTreeMap<String, String>,
     withdraw: &[EntryRoot],
+    held: &[Held],
 ) -> Result<MergeOutcome> {
     let mut rendered_doc: DocumentMut = rendered
         .parse()
@@ -33,6 +34,9 @@ pub fn merge(
     let (prev_owned, withdrawn) =
         withdraw_from(streamscope_client_templates::TemplateFormat::Toml, &mut doc, prev_owned, withdraw, remove_root);
     let prev_owned = prev_owned.as_slice();
+    // Which holds apply, read from the file before the render touches it.
+    let state_paths = super::state_paths(held);
+    let held = &anchored(held, prev_owned, |root| live_hash(&doc, root));
 
     // A keyed array of tables leaves the render before the leaf merge: its
     // entries are merged one by one below. Declared as a JSON pointer, it is
@@ -59,10 +63,13 @@ pub fn merge(
 
     let mut owned: Vec<OwnedLeaf> = Vec::new();
     collect_leaves("", rendered_doc.as_table(), &mut owned);
-
-    merge_table(doc.as_table_mut(), rendered_doc.as_table(), "", prev_owned, false);
+    for leaf in &mut owned {
+        leaf.state = state_paths.contains(&leaf.path);
+    }
 
     let mut kept_edited = Vec::new();
+    merge_table(doc.as_table_mut(), rendered_doc.as_table(), "", prev_owned, false, held, &mut kept_edited);
+
     for prev in prev_owned {
         if is_keyed_record(prev, &keyed_paths) || owned.iter().any(|o| o.path == prev.path) {
             continue;
@@ -71,7 +78,7 @@ pub fn merge(
         match lookup(doc.as_table(), &segments) {
             None => {}
             Some(cur) => {
-                if item_hash(cur) == prev.value_hash {
+                if prev.state || item_hash(cur) == prev.value_hash {
                     remove_path(doc.as_table_mut(), &segments);
                 } else {
                     kept_edited.push(prev.path.clone());
@@ -111,7 +118,8 @@ pub fn merge(
                 table.set_position(Some(pos));
             }
         }
-        let out = merge_entries(&path, &key, existing_entries, rendered_entries, prev_owned, whole_array)?;
+        let held = held_ids(held, &path, &key);
+        let out = merge_entries(&path, &key, existing_entries, rendered_entries, prev_owned, whole_array, &held)?;
         owned.extend(out.owned);
         kept_edited.extend(out.kept_edited);
         if !out.entries.is_empty() {
@@ -212,6 +220,20 @@ pub(super) fn holds(existing: &str, root: &EntryRoot) -> Result<bool> {
     Ok(remove_root(&mut doc, root))
 }
 
+/// [`super::json::live_hash`] for a TOML document.
+pub(super) fn live_hash(doc: &DocumentMut, root: &EntryRoot) -> Option<String> {
+    let segments: Vec<&str> = root.path.split('.').collect();
+    let live = lookup(doc.as_table(), &segments)?;
+    match &root.entry {
+        None => Some(item_hash(live)),
+        Some(e) => tables_of(live)
+            .ok()?
+            .iter()
+            .find(|x| x.identity(&e.key).as_deref() == Some(e.id.as_str()))
+            .map(KeyedEntry::entry_hash),
+    }
+}
+
 impl KeyedEntry for Table {
     fn identity(&self, key: &str) -> Option<String> {
         streamscope_client_templates::composite_identity(key, |field| match self.get(field)?.as_value()? {
@@ -248,6 +270,36 @@ impl KeyedEntry for Table {
             self.set_position(Some(position));
         }
         *self.decor_mut() = decor;
+    }
+
+    fn set_member_from(&mut self, from: Option<&Self>, member: &str) {
+        match from.and_then(|f| f.get(member)) {
+            None => {
+                self.remove(member);
+            }
+            Some(item) if self.contains_key(member) => {
+                if let Some(live) = self.get_mut(member) {
+                    *live = item.clone();
+                }
+            }
+            Some(item) => {
+                // In `from`'s order among the members both hold; each key
+                // keeps its own spelling.
+                let order: Vec<String> = from.map(|f| f.iter().map(|(k, _)| k.to_string()).collect()).unwrap_or_default();
+                let mut rest = self.clone();
+                self.clear();
+                for k in &order {
+                    if k == member {
+                        self.insert(k, item.clone());
+                    } else if let Some((key, x)) = rest.remove_entry(k) {
+                        self.insert_formatted(&key, x);
+                    }
+                }
+                for (key, x) in rest.iter() {
+                    self.insert(key, x.clone());
+                }
+            }
+        }
     }
 }
 
@@ -375,6 +427,7 @@ fn collect_leaves(prefix: &str, table: &Table, out: &mut Vec<OwnedLeaf>) {
                 path,
                 entry: None,
                 value_hash: item_hash(leaf),
+            state: false,
             }),
         }
     }
@@ -392,7 +445,18 @@ fn collect_leaves(prefix: &str, table: &Table, out: &mut Vec<OwnedLeaf>) {
 /// written under it is then a value — a rendered table goes in as an inline
 /// table — because a `[table]` inside an inline table has no spelling and is
 /// not printed.
-fn merge_table(dst: &mut dyn TableLike, src: &dyn TableLike, prefix: &str, prev_owned: &[OwnedLeaf], inline: bool) {
+///
+/// A `held` leaf the developer changed or took out since the last run wrote
+/// it is left as they left it, and named in `kept`.
+fn merge_table(
+    dst: &mut dyn TableLike,
+    src: &dyn TableLike,
+    prefix: &str,
+    prev_owned: &[OwnedLeaf],
+    inline: bool,
+    held: &[Held],
+    kept: &mut Vec<String>,
+) {
     for (key, item) in src.iter() {
         let path = if prefix.is_empty() { key.to_string() } else { format!("{prefix}.{key}") };
         let live = dst.get(key);
@@ -401,8 +465,12 @@ fn merge_table(dst: &mut dyn TableLike, src: &dyn TableLike, prefix: &str, prev_
         if leaf_by_leaf {
             let inline = inline || live.is_some_and(Item::is_inline_table);
             if let (Some(d), Some(s)) = (dst.get_mut(key).and_then(Item::as_table_like_mut), item.as_table_like()) {
-                merge_table(d, s, &path, prev_owned, inline);
+                merge_table(d, s, &path, prev_owned, inline, held, kept);
             }
+            continue;
+        }
+        if developer_holds_leaf(held, prev_owned, &path, dst.get(key).map(item_hash).as_deref()) {
+            kept.push(path);
             continue;
         }
         match dst.get_mut(key) {

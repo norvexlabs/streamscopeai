@@ -31,6 +31,7 @@
 //! what it bounds is the sum of the fetches in flight, which nothing else does.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -53,6 +54,8 @@ pub const MIN_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * FOOTPRINT_PER_BODY_BYTE;
 pub struct FetchMemory {
     units: Arc<Semaphore>,
     total: u32,
+    /// Growths refused, cumulative: busy, exceeded.
+    refused: Arc<[AtomicU64; 2]>,
 }
 
 /// A fetch's share of a [`FetchMemory`], released when dropped.
@@ -61,7 +64,11 @@ pub struct Hold {
     units: Arc<Semaphore>,
     total: u32,
     permit: OwnedSemaphorePermit,
+    refused: Arc<[AtomicU64; 2]>,
 }
+
+const BUSY: usize = 0;
+const EXCEEDED: usize = 1;
 
 /// The units `bytes` of the budget take.
 fn units_for(bytes: u64) -> u64 {
@@ -78,7 +85,22 @@ impl FetchMemory {
     pub(crate) fn exactly(budget_bytes: u64) -> Self {
         let max = u32::try_from(Semaphore::MAX_PERMITS).unwrap_or(u32::MAX);
         let total = u32::try_from(units_for(budget_bytes).max(1)).unwrap_or(u32::MAX).min(max);
-        Self { units: Arc::new(Semaphore::new(total as usize)), total }
+        Self { units: Arc::new(Semaphore::new(total as usize)), total, refused: Arc::default() }
+    }
+
+    /// The bytes of the budget the fetches in flight hold now.
+    pub fn held_bytes(&self) -> u64 {
+        u64::from(self.total).saturating_sub(self.units.available_permits() as u64) * UNIT
+    }
+
+    /// The whole budget, in bytes.
+    pub fn limit_bytes(&self) -> u64 {
+        u64::from(self.total) * UNIT
+    }
+
+    /// Growths refused since the process started: `(busy, exceeded)`.
+    pub fn refusals(&self) -> (u64, u64) {
+        (self.refused[BUSY].load(Ordering::Relaxed), self.refused[EXCEEDED].load(Ordering::Relaxed))
     }
 
     /// The process's budget, sized by `WEB_FETCH_MEMORY_MIB`.
@@ -101,7 +123,7 @@ impl FetchMemory {
             Ok(permit) => permit,
             Err(_) => unreachable!("the fetch memory semaphore is never closed"),
         };
-        Hold { units: self.units.clone(), total: self.total, permit }
+        Hold { units: self.units.clone(), total: self.total, permit, refused: self.refused.clone() }
     }
 }
 
@@ -120,6 +142,7 @@ impl Hold {
             return Ok(());
         }
         if want > u64::from(self.total) {
+            self.refused[EXCEEDED].fetch_add(1, Ordering::Relaxed);
             return Err(WebError::FetchMemoryExceeded { limit_bytes: u64::from(self.total) * UNIT / FOOTPRINT_PER_BODY_BYTE });
         }
         match self.units.clone().try_acquire_many_owned((want - held) as u32) {
@@ -127,7 +150,10 @@ impl Hold {
                 self.permit.merge(more);
                 Ok(())
             }
-            Err(_) => Err(WebError::FetchMemoryBusy),
+            Err(_) => {
+                self.refused[BUSY].fetch_add(1, Ordering::Relaxed);
+                Err(WebError::FetchMemoryBusy)
+            }
         }
     }
 
@@ -170,6 +196,12 @@ mod tests {
             Err(WebError::FetchMemoryExceeded { limit_bytes }) if limit_bytes == 100 * KIB,
             "past the whole budget: too large, whoever holds what"
         );
+        // Each refusal counted under its reason; the growths that fit are not.
+        assert_eq!(pool.refusals(), (2, 1));
+        assert_eq!(pool.limit_bytes(), 100 * KIB * FOOTPRINT_PER_BODY_BYTE);
+        assert_eq!(pool.held_bytes(), pool.limit_bytes(), "a holds the whole budget");
+        drop(a);
+        assert_eq!(pool.held_bytes(), 0, "a share given back is no longer held");
     }
 
     #[test]

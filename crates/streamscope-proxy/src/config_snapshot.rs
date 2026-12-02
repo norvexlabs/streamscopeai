@@ -110,6 +110,29 @@ pub fn save_runtime_overrides(
     Ok(())
 }
 
+/// Whether the central setting overrides last received differ from those
+/// this process loaded at start (`streamscope_proxy_config_restart_pending`):
+/// false until a set is received.
+static RESTART_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record the central override set the control plane now wants, against the
+/// set this process loaded at start — which only a restart changes. The one
+/// place restart-pending is decided: every received set passes here
+/// (`SyncV2::apply`, on the global body).
+pub fn note_desired_overrides(desired: &std::collections::HashMap<String, String>) {
+    let core = streamscope_core::settings::core_settings();
+    let proxy = crate::settings::proxy_settings();
+    let mut loaded = core.loaded_overrides.clone();
+    loaded.extend(proxy.loaded_overrides.clone());
+    RESTART_PENDING.store(loaded != *desired, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether central setting overrides wait for this process's restart
+/// ([`note_desired_overrides`]).
+pub fn restart_pending() -> bool {
+    RESTART_PENDING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Persist the pushed runtime-override set to the dedicated file
 /// `streamscope_core::settings::read_runtime_overrides` reads at startup, and
 /// log when a restart is needed to apply a change.
@@ -135,11 +158,7 @@ pub fn persist_runtime_overrides(
         );
         return;
     }
-    let core = streamscope_core::settings::core_settings();
-    let proxy = crate::settings::proxy_settings();
-    let mut loaded = core.loaded_overrides.clone();
-    loaded.extend(proxy.loaded_overrides.clone());
-    if loaded != *overrides {
+    if restart_pending() {
         tracing::info!(
             pending = overrides.len(),
             "runtime override change received — restart the edge to apply"

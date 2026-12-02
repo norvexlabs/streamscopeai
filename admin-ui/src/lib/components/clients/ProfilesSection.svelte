@@ -20,6 +20,7 @@
   type McpAuthMode = components['schemas']['McpAuthMode'];
   type KeyDelivery = components['schemas']['KeyDelivery'];
   type LocalMcpForm = components['schemas']['LocalMcpForm'];
+  type McpDisabledForm = components['schemas']['McpDisabledForm'];
   type PlaceholderRef = components['schemas']['PlaceholderRef'];
   type ClientProfilePreview = components['schemas']['ClientProfilePreview'];
 
@@ -42,6 +43,22 @@
     const picked = LOCAL_MCP.find((o) => o.value === value)?.value ?? 'none';
     if (picked === 'none') delete t.local_mcp;
     else t.local_mcp = picked;
+    form.markDirty();
+  }
+
+  const MCP_DISABLED: { value: McpDisabledForm; label: string }[] = [
+    { value: 'none', label: 'Not written (an Off server is written on)' },
+    { value: 'member', label: "A member of the server's entry" },
+    { value: 'list', label: 'A list the server is named in' },
+    { value: 'project', label: "Only in a project's own file" },
+  ];
+
+  /** Set a template's off form. "Not written" is the field's absence, as for
+   *  the local-MCP form. */
+  function setMcpDisabled(t: ClientProfileTemplate, value: string) {
+    const picked = MCP_DISABLED.find((o) => o.value === value)?.value ?? 'none';
+    if (picked === 'none') delete t.mcp_disabled;
+    else t.mcp_disabled = picked;
     form.markDirty();
   }
 
@@ -545,6 +562,23 @@
                   {#if (t.local_mcp ?? 'none') === 'none'}
                     A template with "Not written" is rendered with no local item.
                   {/if}
+                </span>
+              </label>
+              <label class="block text-xs text-(--text-secondary)">MCP servers turned off
+                <SelectInput
+                  value={t.mcp_disabled ?? 'none'}
+                  onchange={(e) => setMcpDisabled(t, e.currentTarget.value)}
+                  class="mt-1"
+                  data-testid="template-mcp-disabled">
+                  {#each MCP_DISABLED as o}
+                    <option value={o.value}>{o.label}</option>
+                  {/each}
+                </SelectInput>
+                <span class="block mt-1 opacity-70">
+                  Each <code>{'{{#each mcp_servers}}'}</code> item carries <code>enabled</code>; a
+                  template that writes a server off branches on <code>{'{{#unless enabled}}'}</code>
+                  and declares where the state goes. Saving refuses a template whose declaration and
+                  body disagree.
                 </span>
               </label>
             {/if}

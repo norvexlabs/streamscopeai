@@ -1,0 +1,31 @@
+{{- /*
+  The Grafana dashboards published with the product's monitoring documentation
+  (files/grafana/*.json, generated from the metric catalog — never edited by
+  hand), one ConfigMap each, labelled for Grafana's dashboard sidecar (the
+  kube-prometheus-stack and Grafana charts' `sidecar.dashboards`). Opt-in.
+  Each dashboard picks its Prometheus data source with a variable of its own.
+*/ -}}
+{{- if .Values.metrics.grafanaDashboards.enabled }}
+{{- $g := .Values.metrics.grafanaDashboards }}
+{{- range $path, $_ := $.Files.Glob "files/grafana/*.json" }}
+{{- $name := base $path }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "streamscope.fullname" $ }}-grafana-{{ $name | trimSuffix ".json" | trimPrefix "streamscope-" }}
+  namespace: {{ $g.namespace | default $.Release.Namespace }}
+  labels:
+    {{- include "streamscope.labels" $ | nindent 4 }}
+    {{- with $g.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $g.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{ $name }}: |-
+    {{- $.Files.Get $path | nindent 4 }}
+{{- end }}
+{{- end }}

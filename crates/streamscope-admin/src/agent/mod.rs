@@ -9,6 +9,7 @@
 
 mod analysis;
 pub mod experts;
+pub mod metrics;
 pub(crate) mod suggestion;
 
 use std::sync::Arc;
@@ -527,7 +528,7 @@ pub fn spawn_agent_task(
             // Try to acquire leader lock. Non-leaders sleep and retry.
             // Hold the connection only during the analysis work, not during inter-cycle sleep.
             {
-                let Some(leader_conn) = crate::leader::try_acquire_leader(&state.db, crate::leader::LOCK_AGENT).await else {
+                let Some(leader_conn) = crate::leader::try_acquire_leader(&state.db, crate::leader::WorkerLock::Agent).await else {
                     tokio::select! {
                         _ = token.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {}
@@ -621,11 +622,12 @@ pub fn spawn_agent_task(
                 }).await;
 
                 // Explicitly release the advisory lock before inter-cycle sleep.
-                crate::leader::release_leader(leader_conn, crate::leader::LOCK_AGENT).await;
+                crate::leader::release_leader(leader_conn).await;
             }
 
             if !any_enabled.load(Ordering::Relaxed) {
                 // No tenant has agent enabled — check for DB trigger or poll.
+                crate::leader::LEADER_METRICS.set_interval(crate::leader::WorkerLock::Agent, AGENT_DISABLED_POLL);
                 let mut waited = 0u64;
                 let mut cancelled = false;
                 while waited < AGENT_DISABLED_POLL.as_secs() {
@@ -652,6 +654,8 @@ pub fn spawn_agent_task(
             // inter-cycle boundary; the shutdown drain timeout is the backstop.
             let interval_secs =
                 resolve_interval_secs(min_interval.load(std::sync::atomic::Ordering::Relaxed));
+            crate::leader::LEADER_METRICS
+                .set_interval(crate::leader::WorkerLock::Agent, Duration::from_secs(interval_secs));
             let mut waited = 0u64;
             let mut cancelled = false;
             while waited < interval_secs {

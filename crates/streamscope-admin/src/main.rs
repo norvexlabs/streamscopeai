@@ -213,6 +213,9 @@ pub struct AdminState {
     /// which fail-closed: requests with `Origin` mismatching nothing in
     /// the set are 403'd by the CORS layer.
     pub cors_allowlist: arc_swap::ArcSwap<std::collections::HashSet<String>>,
+    /// The process's `/metrics` figures that requests feed (the main router's
+    /// responses, the edge ingest).
+    pub metrics: metrics::AdminMetrics,
 }
 
 /// The customer tenants whose origins are held: SYSTEM's own origin is the
@@ -1239,6 +1242,8 @@ async fn advance_cors_origins(
         streamscope_client_templates::McpAuthMode,
         streamscope_client_templates::CompanionTemplate,
         streamscope_client_templates::KeyDelivery,
+        streamscope_client_templates::McpDisabledForm,
+        routes::quickstart::McpLocalServerSelection,
         // Admin client-profiles types
         routes::client_profiles_admin::ClientProfileListResponse,
         routes::client_profiles_admin::PlaceholderRef,
@@ -1760,6 +1765,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run() -> anyhow::Result<()> {
+    // The start time `/metrics` reports, on a normal boot and a degraded one.
+    metrics::mark_process_start();
     // Pre-boot setup that must succeed before anything else — including the
     // degraded-mode fallback (which uses `tracing` to log its reason). If
     // these fail the process exits and Docker restarts; no fallback is
@@ -1990,6 +1997,7 @@ async fn bring_up() -> anyhow::Result<()> {
         .build()
         .expect("build admin http client"),
         cors_allowlist: arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new()),
+        metrics: crate::metrics::AdminMetrics::new(),
     });
 
     // Initial CORS allowlist build before the HTTP server starts. Picks up
@@ -2051,7 +2059,7 @@ async fn bring_up() -> anyhow::Result<()> {
                 let waiting_since = std::time::Instant::now();
                 loop {
                     if let Some(leader_conn) =
-                        leader::try_acquire_leader(&db, leader::LOCK_SEED_SYNC).await
+                        leader::try_acquire_leader(&db, leader::WorkerLock::SeedSync).await
                     {
                         tokio::select! {
                             _ = async {
@@ -2070,7 +2078,7 @@ async fn bring_up() -> anyhow::Result<()> {
                         // Released on BOTH paths — completion and shutdown — so
                         // the lock is freed at once, not when the pool resets the
                         // returned connection.
-                        leader::release_leader(leader_conn, leader::LOCK_SEED_SYNC).await;
+                        leader::release_leader(leader_conn).await;
                         return;
                     }
                     if waiting_since.elapsed() >= MAX_WAIT {
@@ -2135,7 +2143,7 @@ async fn bring_up() -> anyhow::Result<()> {
                 }
                 // Try to acquire leader lock for retention.
                 // Hold the connection for the entire purge cycle.
-                if let Some(leader_conn) = leader::try_acquire_leader(&pool, leader::LOCK_RETENTION).await {
+                if let Some(leader_conn) = leader::try_acquire_leader(&pool, leader::WorkerLock::Retention).await {
                     tracing::info!("acquired retention leader lock");
 
                     if let Err(e) = retention::ensure_future_partitions(&pool).await {
@@ -2164,9 +2172,10 @@ async fn bring_up() -> anyhow::Result<()> {
                         tracing::error!("drop old sse-event partitions: {e}");
                     }
 
-                    leader::release_leader(leader_conn, leader::LOCK_RETENTION).await;
+                    leader::release_leader(leader_conn).await;
                 }
 
+                leader::LEADER_METRICS.set_interval(leader::WorkerLock::Retention, cycle_interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("retention worker: shutdown signalled, exiting");
@@ -2202,7 +2211,7 @@ async fn bring_up() -> anyhow::Result<()> {
                     break;
                 }
                 if let Some(leader_conn) =
-                    leader::try_acquire_leader(&pool, leader::LOCK_MCP_OAUTH_CLEANUP).await
+                    leader::try_acquire_leader(&pool, leader::WorkerLock::McpOauthCleanup).await
                 {
                     let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let total_for_iter = total.clone();
@@ -2241,14 +2250,16 @@ async fn bring_up() -> anyhow::Result<()> {
                             "reaped expired OAuth rows (pending authorizations, codes, issued tokens)"
                         );
                     }
-                    leader::release_leader(leader_conn, leader::LOCK_MCP_OAUTH_CLEANUP).await;
+                    leader::release_leader(leader_conn).await;
                 }
+                let interval = std::time::Duration::from_secs(300);
+                leader::LEADER_METRICS.set_interval(leader::WorkerLock::McpOauthCleanup, interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("oauth housekeeping sweeper: shutdown signalled, exiting");
                         break;
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
+                    _ = tokio::time::sleep(interval) => {}
                 }
             }
         })));
@@ -2273,7 +2284,7 @@ async fn bring_up() -> anyhow::Result<()> {
                     break;
                 }
                 if let Some(leader_conn) =
-                    leader::try_acquire_leader(&pool, leader::LOCK_MODEL_AUTOSYNC).await
+                    leader::try_acquire_leader(&pool, leader::WorkerLock::ModelAutosync).await
                 {
                     let interval_hours =
                         crate::settings::admin_settings().model_autosync_interval_hours as i64;
@@ -2288,14 +2299,16 @@ async fn bring_up() -> anyhow::Result<()> {
                     if let Err(e) = res {
                         tracing::error!("model autosync worker iterate tenants: {e}");
                     }
-                    leader::release_leader(leader_conn, leader::LOCK_MODEL_AUTOSYNC).await;
+                    leader::release_leader(leader_conn).await;
                 }
+                let interval = std::time::Duration::from_secs(900);
+                leader::LEADER_METRICS.set_interval(leader::WorkerLock::ModelAutosync, interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("model autosync worker: shutdown signalled, exiting");
                         break;
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(900)) => {}
+                    _ = tokio::time::sleep(interval) => {}
                 }
             }
         })));
@@ -2319,18 +2332,20 @@ async fn bring_up() -> anyhow::Result<()> {
                     break;
                 }
                 if let Some(leader_conn) =
-                    leader::try_acquire_leader(&pool, leader::LOCK_USAGE_JANITOR).await
+                    leader::try_acquire_leader(&pool, leader::WorkerLock::UsageJanitor).await
                 {
                     crate::usage_rollup::gc_elapsed_windows(&pool).await;
-                    leader::release_leader(leader_conn, leader::LOCK_USAGE_JANITOR).await;
+                    leader::release_leader(leader_conn).await;
                 }
-                let interval = crate::settings::admin_settings().usage_janitor_interval_secs;
+                let interval =
+                    std::time::Duration::from_secs(crate::settings::admin_settings().usage_janitor_interval_secs);
+                leader::LEADER_METRICS.set_interval(leader::WorkerLock::UsageJanitor, interval);
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("usage janitor worker: shutdown signalled, exiting");
                         break;
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(interval)) => {}
+                    _ = tokio::time::sleep(interval) => {}
                 }
             }
         })));
@@ -2354,18 +2369,23 @@ async fn bring_up() -> anyhow::Result<()> {
                 }
                 if crate::settings::admin_settings().is_appliance()
                     && let Some(leader_conn) =
-                        leader::try_acquire_leader(&pool, leader::LOCK_APPLIANCE_UPGRADE).await
+                        leader::try_acquire_leader(&pool, leader::WorkerLock::ApplianceUpgrade).await
                 {
                     if let Err(e) = crate::routes::appliance::check_upgrade_and_notify(&pool).await {
                         tracing::warn!("appliance upgrade check failed: {e:?}");
                     }
-                    leader::release_leader(leader_conn, leader::LOCK_APPLIANCE_UPGRADE).await;
+                    leader::release_leader(leader_conn).await;
                 }
-                let interval =
-                    crate::settings::admin_settings().appliance_upgrade_check_interval_secs;
+                let interval = std::time::Duration::from_secs(
+                    crate::settings::admin_settings().appliance_upgrade_check_interval_secs,
+                );
+                // Off the appliance the worker never takes its lock: no cadence.
+                if crate::settings::admin_settings().is_appliance() {
+                    leader::LEADER_METRICS.set_interval(leader::WorkerLock::ApplianceUpgrade, interval);
+                }
                 tokio::select! {
                     _ = token.cancelled() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(interval)) => {}
+                    _ = tokio::time::sleep(interval) => {}
                 }
             }
         })));
@@ -2385,12 +2405,7 @@ async fn bring_up() -> anyhow::Result<()> {
         ));
     }
 
-    // Response-class counters for the /metrics exposition; the handler also
-    // reads pool/edge gauges straight off AdminState.
-    let admin_metrics = Arc::new(metrics::AdminMetrics::new());
-    let metrics_state = state.clone();
-
-    let app = build_app(state.clone(), admin_metrics.clone());
+    let app = build_app(state.clone());
 
     let port = crate::settings::admin_settings().port;
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -2410,14 +2425,12 @@ async fn bring_up() -> anyhow::Result<()> {
 
     // Dedicated Prometheus /metrics listener (METRICS_PORT, default off).
     // Separate port by design — the main port rides the public API vhost.
-    // Normal boot only: the degraded MIGRATION_FAILED server exposes no
-    // metrics (readiness already signals that state). Bound on the startup
-    // path so a misconfigured port fails boot loudly.
+    // Bound on the startup path so a misconfigured port fails boot loudly
+    // (into degraded mode, whose own metrics listener then logs the same
+    // bind failure and serves without it — see `run_degraded_mode`).
     let metrics_port = crate::settings::admin_settings().metrics_port;
     if metrics_port > 0 {
-        let metrics_router = Router::new()
-            .route("/metrics", get(metrics::metrics_handler))
-            .with_state((metrics_state, admin_metrics.clone()));
+        let metrics_router = metrics_router(state.clone());
         let metrics_listener =
             streamscope_core::metrics::bind_metrics_listener(metrics_port).await?;
         tracing::info!("metrics listener on 0.0.0.0:{metrics_port}");
@@ -2500,7 +2513,7 @@ async fn bring_up() -> anyhow::Result<()> {
 // Keep the binding — and keep its exact opening/closing text out of prose in this
 // file, since the gate takes the FIRST textual hit and a comment quoting it wins.
 #[allow(clippy::let_and_return)]
-fn build_app(state: Arc<AdminState>, admin_metrics: Arc<metrics::AdminMetrics>) -> Router {
+fn build_app(state: Arc<AdminState>) -> Router {
     // CORS layer — derived per-request from the per-tenant allowlist
     // (`state.cors_allowlist`). `watch_cors_allowlist` refreshes the set
     // whenever any tenant's `admin_public_url` changes; the predicate reads the
@@ -2636,9 +2649,15 @@ fn build_app(state: Arc<AdminState>, admin_metrics: Arc<metrics::AdminMetrics>) 
     // (`lint-audit-coverage.sh`) reads the `security_audit_mw` attachment
     // textually from each binding; factoring them behind a helper hides it and
     // trips the gate.
+    //
+    // `auth_attempts_mw` counts each sign-in route's attempts by method and
+    // result (`middleware::auth_attempts`): outside the limiters, so their
+    // refusals are counted; inside a service-secret layer, so a caller that is
+    // not the browser tier makes no attempt.
     let auth_routes = routes::auth_router()
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::security_audit_mw))
-        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw));
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::auth_attempts_mw));
     // The claim exchange takes an identity on a caller's word, so it exists only
     // when a deployment turns it on, and then its OUTERMOST layer (added last)
     // is the service-secret check, as on the OIDC RP routes: anonymous traffic is
@@ -2649,6 +2668,7 @@ fn build_app(state: Arc<AdminState>, admin_metrics: Arc<metrics::AdminMetrics>) 
         routes::claim_exchange_router()
             .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::security_audit_mw))
             .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw))
+            .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::auth_attempts_mw))
             .route_layer(axum::middleware::from_fn(routes::oidc_rp::internal_service_secret_mw))
     } else {
         Router::new()
@@ -2658,7 +2678,8 @@ fn build_app(state: Arc<AdminState>, admin_metrics: Arc<metrics::AdminMetrics>) 
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw));
     let portal_auth_routes = routes::portal_auth_router()
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::security_audit_mw))
-        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw));
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::auth_attempts_mw));
     // The per-request session checks carry NO per-IP cap: the browser tier makes
     // one for every console request, so a cap sized for anonymous sign-in traffic
     // throttles a single user refreshing a dashboard. `/auth/me` refuses a caller
@@ -2686,10 +2707,12 @@ fn build_app(state: Arc<AdminState>, admin_metrics: Arc<metrics::AdminMetrics>) 
     };
     let mcp_oauth_routes = routes::mcp_oauth_public_router()
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::security_audit_mw))
-        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw));
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::auth_attempts_mw));
     let cli_oauth_routes = routes::cli_oauth_public_router()
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::security_audit_mw))
-        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw));
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::auth_attempts_mw));
     // The OIDC login flow. The service-secret layer is added LAST, so it is the
     // outermost and runs first: this surface sits on the port the public vhost
     // reverse-proxies wholesale, and letting anonymous traffic reach the audit
@@ -2700,6 +2723,7 @@ fn build_app(state: Arc<AdminState>, admin_metrics: Arc<metrics::AdminMetrics>) 
     // login wave behind one NAT would present as a broken configuration.
     let oidc_rp_routes = routes::oidc_rp::router()
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::security_audit_mw))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::auth_attempts_mw))
         .route_layer(axum::middleware::from_fn(routes::oidc_rp::internal_service_secret_mw));
 
     // OpenAPI spec + interactive docs (no auth — public reference). Gated by
@@ -2778,10 +2802,7 @@ fn build_app(state: Arc<AdminState>, admin_metrics: Arc<metrics::AdminMetrics>) 
         .layer(cors)
         // Status-class counting for /metrics — wraps everything below
         // request_id so 404s and panic recoveries are counted too.
-        .layer(axum::middleware::from_fn_with_state(
-            admin_metrics.clone(),
-            metrics::count_responses_mw,
-        ))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), metrics::count_responses_mw))
         // request_id is the outermost layer — every request, including 404s,
         // panic recoveries, public endpoints (auth, invites, OAuth metadata,
         // OIDC, MCP-OAuth, edge sync), and the OpenAPI/health probes, gets a
@@ -2792,6 +2813,17 @@ fn build_app(state: Arc<AdminState>, admin_metrics: Arc<metrics::AdminMetrics>) 
         .with_state(state);
 
     app
+}
+
+/// The dedicated metrics listener's router: `/metrics` alone.
+fn metrics_router(state: Arc<AdminState>) -> Router {
+    Router::new().route("/metrics", get(metrics::metrics_handler)).with_state(state)
+}
+
+/// A degraded boot's metrics listener router: `/metrics` alone, answered
+/// without a database or an `AdminState`.
+fn degraded_metrics_router() -> Router {
+    Router::new().route("/metrics", get(metrics::degraded_metrics_handler))
 }
 
 /// Wait for SIGINT (Ctrl+C) or SIGTERM, then return so graceful shutdown begins.
@@ -2895,10 +2927,34 @@ async fn run_degraded_mode(reason: String) -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("degraded-mode bind {addr} failed: {e}"))?;
     tracing::info!("degraded-mode listener bound on {addr}");
-    axum::serve(streamscope_core::net::without_nagle(listener), app)
+    metrics::mark_degraded();
+
+    // The metrics listener (METRICS_PORT), so the degraded state is visible to
+    // a scrape: bound after the main listener, and best effort — a bind
+    // failure is logged and the degraded server serves without it (the
+    // triage surface outranks the scrape). Bound before this, the normal
+    // boot's listener may still hold the port; it then reports the gauge.
+    let metrics_port = crate::settings::admin_settings().metrics_port;
+    let metrics_shutdown = tokio_util::sync::CancellationToken::new();
+    if metrics_port > 0 {
+        match streamscope_core::metrics::bind_metrics_listener(metrics_port).await {
+            Ok(metrics_listener) => {
+                tracing::info!("degraded-mode metrics listener on 0.0.0.0:{metrics_port}");
+                tokio::spawn(streamscope_core::metrics::serve(
+                    metrics_listener,
+                    degraded_metrics_router(),
+                    metrics_shutdown.clone(),
+                ));
+            }
+            Err(e) => tracing::error!("degraded-mode metrics bind on port {metrics_port} failed: {e}"),
+        }
+    }
+
+    let served = axum::serve(streamscope_core::net::without_nagle(listener), app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| anyhow::anyhow!("degraded-mode server crashed: {e}"))?;
+        .await;
+    metrics_shutdown.cancel();
+    served.map_err(|e| anyhow::anyhow!("degraded-mode server crashed: {e}"))?;
     tracing::info!("degraded-mode server exited cleanly");
     Ok(())
 }
@@ -2990,10 +3046,21 @@ async fn admin_auth(
     //
     // The per-key ceiling is checked FIRST, so a flooding key never reaches the
     // cross-tenant scan behind `authenticate_admin_key`.
+    //
+    // Every `ak-` request the source throttle let through is counted here,
+    // once, under how its key was decided; any other credential is no `ak-`
+    // attempt.
+    let presents_key = middleware::ip_rate_limit::presented_automation_key(req.headers()).is_some();
+    let count = |result| {
+        if presents_key {
+            state.metrics.auth_attempts.record(middleware::AuthMethod::AutomationKey, result);
+        }
+    };
     if routes::admin_auth::automation_key_rate_limited(
         &state.automation_key_rate_limiter,
         req.headers(),
     ) {
+        count(middleware::AuthResult::RateLimited);
         return Err(routes::ApiError::too_many_requests("automation key rate limit exceeded"));
     }
     // A key the database could not be asked about is a 503, never a 401 —
@@ -3001,8 +3068,12 @@ async fn admin_auth(
     // revoked.
     let key_ctx = match routes::admin_auth::authenticate_admin_key(req.headers(), &state.db).await {
         Ok(ctx) => ctx,
-        Err(e) => return Ok(middleware::AutomationKeyUnverified::response(e)),
+        Err(e) => {
+            count(middleware::AuthResult::Error);
+            return Ok(middleware::AutomationKeyUnverified::response(e));
+        }
     };
+    count(if key_ctx.is_some() { middleware::AuthResult::Ok } else { middleware::AuthResult::Refused });
     if let Some(ctx) = key_ctx {
         routes::admin_auth::record_automation_key_use(
             &state.automation_key_rate_limiter,

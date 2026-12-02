@@ -40,6 +40,10 @@ pub fn edge_v2_router() -> Router<Arc<AdminState>> {
         .route("/ingest", post(ingest::ingest_handler))
         .route("/blobs/{tenant}/{blob_type}/{content_hash}", put(blobs::put_blob_handler))
         .route("/mcp-sse-replay", post(replay::replay_handler))
+        // Left out of the request-duration histogram (still counted by class):
+        // a quiet sync is held open for seconds by design, and ingest has its
+        // own histogram.
+        .route_layer(axum::middleware::map_response(crate::metrics::leave_untimed))
         // Mounted outside the app-wide panic layer (see `run_to_completion_mw`
         // in main.rs), so it carries its own.
         .layer(tower_http::catch_panic::CatchPanicLayer::custom(crate::handle_panic))

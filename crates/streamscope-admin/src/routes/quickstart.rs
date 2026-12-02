@@ -36,8 +36,8 @@ use crate::db::tenant::{Scoped, TenantConn};
 use streamscope_core::mcp::local_server::LocalLaunch;
 use streamscope_client_templates::{
     companion_files, mcp_client_header_placeholder, mcp_header_item, mcp_local_server_item, render, ClientProfile, LocalMcpForm,
-    McpAuthMode,
-    TemplateKind, Value, API_KEY_PLACEHOLDER, UPSTREAM_API_KEY_PLACEHOLDER,
+    McpAuthMode, McpDisabledForm,
+    TemplateKind, Value, API_KEY_PLACEHOLDER, MCP_ITEM_ENABLED, UPSTREAM_API_KEY_PLACEHOLDER,
 };
 
 use super::portal_auth::PortalUser;
@@ -591,11 +591,57 @@ pub struct KeySpec {
 #[derive(Deserialize, ToSchema)]
 pub struct McpServerSelection {
     pub virtual_server_id: Uuid,
+    /// `false` writes the server OFF: the client lists it, and the developer
+    /// turns it on in the client itself. A template whose client has no way
+    /// to hold a server off writes it on, and says so in `warnings`.
+    #[serde(default = "selected_on")]
+    #[schema(default = true)]
+    pub enabled: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
 pub struct McpLocalServerSelection {
     pub local_server_id: Uuid,
+    /// `false` writes the server OFF — as [`McpServerSelection::enabled`].
+    #[serde(default = "selected_on")]
+    #[schema(default = true)]
+    pub enabled: bool,
+}
+
+/// A selected MCP server is written on unless the request says otherwise.
+fn selected_on() -> bool {
+    true
+}
+
+/// Write the `mcp_servers[]` item off when the selection asks for it and the
+/// template has a way to hold a server off: on a `project` form the item
+/// travels off (the CLI's project write holds it off; the config outside a
+/// project writes it on, and says so). A template with no form gets it on,
+/// with the warning naming the client and the server.
+fn hand_off(
+    item: &mut BTreeMap<String, Value>,
+    form: McpDisabledForm,
+    client: &str,
+    slug: &str,
+    server: McpServerRef,
+    warnings: &mut Vec<McpServerWarning>,
+) {
+    match form {
+        McpDisabledForm::None => {
+            warnings.push(McpServerWarning::stays_on(server, slug, client, false));
+            return;
+        }
+        McpDisabledForm::Project => warnings.push(McpServerWarning::stays_on(server, slug, client, true)),
+        McpDisabledForm::Member | McpDisabledForm::List => {}
+    }
+    item.insert(MCP_ITEM_ENABLED.into(), Value::Bool(false));
+}
+
+/// Which selected server a warning names.
+#[derive(Clone, Copy)]
+enum McpServerRef {
+    Virtual(Uuid),
+    Local(Uuid),
 }
 
 /// The MCP servers one render was asked for: the gateway's, and the local
@@ -629,6 +675,8 @@ pub(crate) struct SelectedLocalServer {
     pub name: String,
     pub description: Option<String>,
     pub launch: LocalLaunch,
+    /// As selected: `false` asks for the server written off.
+    pub enabled: bool,
 }
 
 /// Whether a caller can be handed a local MCP server through a template of
@@ -658,6 +706,8 @@ pub(crate) async fn load_local_selection(
         return Ok(Vec::new());
     }
     let ids: Vec<Uuid> = selection.iter().map(|s| s.local_server_id).collect();
+    let enabled: std::collections::HashMap<Uuid, bool> =
+        selection.iter().map(|s| (s.local_server_id, s.enabled)).collect();
     let mut seen: HashSet<Uuid> = HashSet::new();
     if !ids.iter().all(|id| seen.insert(*id)) {
         return Err(ApiError::bad_request("the same local MCP server was selected twice")
@@ -688,12 +738,14 @@ pub(crate) async fn load_local_selection(
             return Err(ApiError::forbidden("this workspace is not granted that local MCP server")
                 .code(ApiErrorCode::PermissionDenied));
         }
-        out.push(SelectedLocalServer { id, slug, name, description, launch: launch.0 });
+        let enabled = enabled.get(&id).copied().unwrap_or(true);
+        out.push(SelectedLocalServer { id, slug, name, description, launch: launch.0, enabled });
     }
     Ok(out)
 }
 
-/// Why a selected MCP virtual server was left out of a rendered config.
+/// Why a selected MCP server is not in a rendered config as selected: left
+/// out, or written on though selected off.
 #[derive(Serialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum McpServerOmitReason {
@@ -712,6 +764,13 @@ pub enum McpServerOmitReason {
     /// project's own config file: the config rendered here (the one outside a
     /// project) leaves it out. `ssai provision` in a project writes it.
     LocalServerProjectOnly,
+    /// A server selected OFF, and a client with no way to hold a server off
+    /// in the file its template writes: it is written ON.
+    DisabledNotSupported,
+    /// A server selected OFF, and a client that holds a server off only in a
+    /// project's own settings: the config rendered here (the one outside a
+    /// project) writes it ON. `ssai provision` in a project writes it off.
+    DisabledProjectOnly,
 }
 
 /// Why a virtual server is left out — the two reasons [`mcp_server_item`]
@@ -722,8 +781,9 @@ enum VirtualOmit {
     PassThroughKeyNotAccepted,
 }
 
-/// A selected MCP server the rendered config leaves out, and why: a virtual
-/// server (`virtual_server_id`) or a local one (`local_server_id`).
+/// A selected MCP server the rendered config leaves out, or writes on though
+/// it was selected off, and why: a virtual server (`virtual_server_id`) or a
+/// local one (`local_server_id`).
 #[derive(Serialize, ToSchema, Clone, Debug, PartialEq, Eq)]
 pub struct McpServerWarning {
     pub virtual_server_id: Option<Uuid>,
@@ -779,6 +839,34 @@ impl McpServerWarning {
             )
         };
         Self { virtual_server_id: None, local_server_id: Some(local_server_id), slug: slug.to_string(), reason, message }
+    }
+
+    /// A server selected off that this config writes on: the client has no
+    /// off form at all (`project_only` false), or one only in a project's own
+    /// settings.
+    fn stays_on(server: McpServerRef, slug: &str, client: &str, project_only: bool) -> Self {
+        let (reason, message) = if project_only {
+            (
+                McpServerOmitReason::DisabledProjectOnly,
+                format!(
+                    "MCP server '{slug}' is written on in this config: {client} holds a server off only in a \
+                     project's own settings — run `ssai provision` in the project to write it off"
+                ),
+            )
+        } else {
+            (
+                McpServerOmitReason::DisabledNotSupported,
+                format!(
+                    "MCP server '{slug}' is written on: {client} has no setting that keeps a server off, so \
+                     turn it off in the client itself if you need to"
+                ),
+            )
+        };
+        let (virtual_server_id, local_server_id) = match server {
+            McpServerRef::Virtual(id) => (Some(id), None),
+            McpServerRef::Local(id) => (None, Some(id)),
+        };
+        Self { virtual_server_id, local_server_id, slug: slug.to_string(), reason, message }
     }
 }
 
@@ -1567,7 +1655,11 @@ pub(crate) async fn populate_template_placeholders(
                 forward_auth,
                 &facts,
             ) {
-                Ok(item) => {
+                Ok(mut item) => {
+                    if !mcp.enabled {
+                        let server = McpServerRef::Virtual(mcp.virtual_server_id);
+                        hand_off(&mut item, template.mcp_disabled, &template.title, &slug, server, &mut warnings);
+                    }
                     slugs.insert(slug.clone());
                     mcp_items.push(item);
                 }
@@ -1615,14 +1707,19 @@ pub(crate) async fn populate_template_placeholders(
                 ))
                 .code(ApiErrorCode::McpServerSlugClash));
             }
-            mcp_items.push(mcp_local_server_item(
+            let mut item = mcp_local_server_item(
                 &local.slug,
                 &local.name,
                 local.description.as_deref(),
                 &local.launch.command,
                 &local.launch.args,
                 &local.launch.env_pairs(),
-            ));
+            );
+            if !local.enabled {
+                let server = McpServerRef::Local(local.id);
+                hand_off(&mut item, template.mcp_disabled, &template.title, &local.slug, server, &mut warnings);
+            }
+            mcp_items.push(item);
             local_items += 1;
         }
         // A `kind = mcp` template with nothing it can write: every gateway
@@ -1687,6 +1784,7 @@ fn mcp_server_item(
         item.insert("description".into(), Value::String(d));
     }
     item.insert("transport_hint".into(), Value::String("streamable_http".into()));
+    item.insert(MCP_ITEM_ENABLED.into(), Value::Bool(true));
     item.insert(
         "oauth_authorize_url".into(),
         Value::String(format!("{public_origin}/mcp/{slug}/oauth/authorize")),
@@ -3016,6 +3114,44 @@ mod tests {
             Some(Value::String(u)) => u,
             _ => panic!("no url"),
         }
+    }
+
+    /// A server selected off is handed off only to a template that has a way
+    /// to hold it off; a template with none writes it on and says so, naming
+    /// the client and the server; a project-only form hands it off and says
+    /// the config outside a project writes it on. Every item starts on.
+    #[test]
+    fn a_server_selected_off_is_handed_off_only_where_the_client_can_hold_it() {
+        let id = Uuid::from_u128(7);
+        for server in [McpServerRef::Virtual(id), McpServerRef::Local(id)] {
+            for (form, off, reason) in [
+                (McpDisabledForm::Member, true, None),
+                (McpDisabledForm::List, true, None),
+                (McpDisabledForm::Project, true, Some(McpServerOmitReason::DisabledProjectOnly)),
+                (McpDisabledForm::None, false, Some(McpServerOmitReason::DisabledNotSupported)),
+            ] {
+                let mut item = mcp_server_item("https://gw", "jira", "Jira".into(), None, McpAuthMode::Static, false, &facts(&[]))
+                    .expect("offered");
+                assert_matches!(item.get(MCP_ITEM_ENABLED), Some(Value::Bool(true)));
+                let mut warnings = Vec::new();
+                hand_off(&mut item, form, "Continue", "jira", server, &mut warnings);
+                assert_matches!(item.get(MCP_ITEM_ENABLED), Some(Value::Bool(on)) if *on == !off, "{form:?}");
+                assert_eq!(warnings.iter().map(|w| w.reason).collect::<Vec<_>>(), reason.into_iter().collect::<Vec<_>>(), "{form:?}");
+                for w in &warnings {
+                    assert!(w.message.contains("'jira'") && w.message.contains("Continue"), "{}", w.message);
+                    match server {
+                        McpServerRef::Virtual(_) => assert_eq!((w.virtual_server_id, w.local_server_id), (Some(id), None)),
+                        McpServerRef::Local(_) => assert_eq!((w.virtual_server_id, w.local_server_id), (None, Some(id))),
+                    }
+                }
+            }
+        }
+        // A selection says nothing about its state: it is on.
+        let sel: McpServerSelection = serde_json::from_value(serde_json::json!({"virtual_server_id": id})).unwrap();
+        assert!(sel.enabled);
+        let sel: McpLocalServerSelection =
+            serde_json::from_value(serde_json::json!({"local_server_id": id, "enabled": false})).unwrap();
+        assert!(!sel.enabled);
     }
 
     /// A static template sends the gateway key as a bearer on `/mcp/<slug>`

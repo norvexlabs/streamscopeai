@@ -213,6 +213,9 @@ impl IntoResponse for AppError {
             _ => None,
         };
         let mut response = error.into_response(ApiVersion::ChatCompletions);
+        // What the request ended on, read by the surface's outcome layer
+        // (`proxy::outcome::observe`) with the status line.
+        response.extensions_mut().insert(crate::proxy::outcome::Reason::of_error(&self));
         if let Some(value) = retry_after {
             response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
         }

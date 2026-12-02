@@ -9,7 +9,9 @@
 //!   profile attaches — the default;
 //! - a **preset**: a profile the administrator writes beside it;
 //! - a **local** profile, from the developer's own file. A local profile
-//!   with a preset's name shadows the preset.
+//!   with a preset's name shadows the preset;
+//! - a **project** profile, from the project's own file, addressed as
+//!   `project:<name>` ([`PROJECT_PREFIX`]), so it shadows nothing.
 //!
 //! `gateway` names the empty profile: nothing besides the gateway.
 //!
@@ -17,7 +19,8 @@
 //! its own, a block always winning. One without is **standalone**: only what
 //! it says. A preset extends the workspace or another preset; a local profile
 //! extends either, or another local profile (one extending its own name
-//! extends the preset of that name).
+//! extends the preset of that name); a project profile extends the workspace,
+//! a preset, or another project profile, named `project:<name>`.
 //!
 //! Only the groups a resolved profile uses are parsed. Of those, an allowed
 //! entry this build cannot read is left out and reported ([`Skipped`]: it
@@ -32,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::destination::{DestinationError, DestinationSet, ListError, Mode, Policy, MAX_ENTRIES};
 
-/// The most profiles of one kind (presets, or local profiles).
+/// The most profiles of one kind (presets, local or project profiles).
 pub const MAX_PROFILES: usize = 64;
 /// The most `extends` hops from a profile to its root.
 pub const MAX_DEPTH: usize = 4;
@@ -51,6 +54,8 @@ pub const WORKSPACE_ALIAS: &str = "policy";
 pub const GATEWAY: &str = "gateway";
 /// Names no preset or local profile may take.
 pub const RESERVED: [&str; 3] = [WORKSPACE, WORKSPACE_ALIAS, GATEWAY];
+/// What a project profile's name is addressed with: `project:<name>`.
+pub const PROJECT_PREFIX: &str = "project:";
 
 /// One profile, as an administrator's preset or a developer's local profile
 /// is written.
@@ -106,6 +111,7 @@ pub enum Kind {
     Workspace,
     Preset,
     Local,
+    Project,
 }
 
 impl Kind {
@@ -115,6 +121,7 @@ impl Kind {
             Kind::Workspace => "workspace",
             Kind::Preset => "preset",
             Kind::Local => "local",
+            Kind::Project => "project",
         }
     }
 }
@@ -203,6 +210,12 @@ impl Resolved {
             set
         };
         Policy { allow: flat(&self.allow), block: flat(&self.block) }
+    }
+
+    /// The name a run selects it by: a project profile's `project:<name>`,
+    /// any other's own name.
+    pub fn address(&self) -> String {
+        if self.kind == Kind::Project { format!("{PROJECT_PREFIX}{}", self.name) } else { self.name.clone() }
     }
 
     /// True when the profile extends another — the workspace, a preset or a
@@ -320,13 +333,15 @@ pub fn check_name(name: &str) -> Result<(), ProfileError> {
 }
 
 /// Everything a profile name may resolve against: the groups, the workspace
-/// profile, the presets and the local profiles.
+/// profile, the presets, the local profiles and the project profiles (keyed
+/// by their name without [`PROJECT_PREFIX`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Catalog<'a> {
     pub groups: &'a [Group],
     pub workspace: &'a WorkspaceLists,
     pub presets: &'a BTreeMap<String, ProfileDocument>,
     pub locals: &'a BTreeMap<String, ProfileDocument>,
+    pub projects: &'a BTreeMap<String, ProfileDocument>,
 }
 
 /// One profile's own content, as the walk reads it.
@@ -344,13 +359,14 @@ impl<'a> Catalog<'a> {
         let mut out = vec![GATEWAY.to_string(), WORKSPACE.to_string()];
         out.extend(self.presets.keys().filter(|n| !self.locals.contains_key(*n)).cloned());
         out.extend(self.locals.keys().cloned());
+        out.extend(self.projects.keys().map(|n| format!("{PROJECT_PREFIX}{n}")));
         out
     }
 
-    /// Check every preset and local profile: names, counts, and that each
-    /// resolves. Returns the allowed entries left out on the way.
+    /// Check every preset, local and project profile: names, counts, and that
+    /// each resolves. Returns the allowed entries left out on the way.
     pub fn check(&self) -> Result<Vec<Skipped>, ProfileError> {
-        for (kind, profiles) in [("preset", self.presets), ("local", self.locals)] {
+        for (kind, profiles) in [("preset", self.presets), ("local", self.locals), ("project", self.projects)] {
             if profiles.len() > MAX_PROFILES {
                 return Err(ProfileError::TooMany { kind, count: profiles.len() });
             }
@@ -359,7 +375,7 @@ impl<'a> Catalog<'a> {
             }
         }
         let mut skipped = Vec::new();
-        for (kind, profiles) in [(Kind::Preset, self.presets), (Kind::Local, self.locals)] {
+        for (kind, profiles) in [(Kind::Preset, self.presets), (Kind::Local, self.locals), (Kind::Project, self.projects)] {
             for name in profiles.keys() {
                 skipped.extend(self.resolve_as(kind, name)?.skipped);
             }
@@ -368,14 +384,22 @@ impl<'a> Catalog<'a> {
     }
 
     /// Resolve the profile `name` selects: `gateway`, `workspace` (or
-    /// `policy`), a local profile, or a preset no local profile shadows.
+    /// `policy`), a project profile (`project:<name>`), a local profile, or a
+    /// preset no local profile shadows.
     pub fn resolve(&self, name: &str) -> Result<Resolved, ProfileError> {
+        let not_found = || ProfileError::NotFound { name: name.to_string(), known: self.names() };
+        if let Some(bare) = name.strip_prefix(PROJECT_PREFIX) {
+            if !self.projects.contains_key(bare) {
+                return Err(not_found());
+            }
+            return self.resolve_as(Kind::Project, bare);
+        }
         let kind = match name {
             GATEWAY => return Ok(Resolved::gateway()),
             WORKSPACE | WORKSPACE_ALIAS => Kind::Workspace,
             n if self.locals.contains_key(n) => Kind::Local,
             n if self.presets.contains_key(n) => Kind::Preset,
-            _ => return Err(ProfileError::NotFound { name: name.to_string(), known: self.names() }),
+            _ => return Err(not_found()),
         };
         let name = if kind == Kind::Workspace { WORKSPACE } else { name };
         self.resolve_as(kind, name)
@@ -386,7 +410,11 @@ impl<'a> Catalog<'a> {
             let w = self.workspace;
             return Ok(Node { allow_lists: &w.allow_lists, block_lists: &w.block_lists, allow: &[], block: &[], extends: None });
         }
-        let profiles = if kind == Kind::Preset { self.presets } else { self.locals };
+        let profiles = match kind {
+            Kind::Preset => self.presets,
+            Kind::Project => self.projects,
+            _ => self.locals,
+        };
         let doc = &profiles[name];
         check_name(name)?;
         if doc.description.as_ref().is_some_and(|d| d.chars().count() > MAX_DESCRIPTION_LEN) {
@@ -414,12 +442,16 @@ impl<'a> Catalog<'a> {
         if extends == WORKSPACE || extends == WORKSPACE_ALIAS {
             return Ok((Kind::Workspace, WORKSPACE.to_string()));
         }
+        let in_project = extends.strip_prefix(PROJECT_PREFIX);
         let found = match kind {
+            Kind::Project if in_project.is_some_and(|n| n != name && self.projects.contains_key(n)) => {
+                return Ok((Kind::Project, in_project.unwrap_or(extends).to_string()));
+            }
             Kind::Local if extends != name && self.locals.contains_key(extends) => Some(Kind::Local),
             // A local profile extending its own name means the preset of that
             // name and only that: once withdrawn, the base is unknown (which
             // a default falls back from), never the profile itself.
-            Kind::Local | Kind::Preset if self.presets.contains_key(extends) => Some(Kind::Preset),
+            Kind::Local | Kind::Preset | Kind::Project if self.presets.contains_key(extends) => Some(Kind::Preset),
             _ => None,
         };
         match found {
@@ -428,6 +460,9 @@ impl<'a> Catalog<'a> {
                 let mut known = vec![WORKSPACE.to_string()];
                 if kind == Kind::Local {
                     known.extend(self.locals.keys().filter(|n| *n != name).cloned());
+                }
+                if kind == Kind::Project {
+                    known.extend(self.projects.keys().filter(|n| *n != name).map(|n| format!("{PROJECT_PREFIX}{n}")));
                 }
                 known.extend(self.presets.keys().cloned());
                 Err(ProfileError::UnknownBase { profile: name.to_string(), extends: extends.to_string(), known })
@@ -542,6 +577,7 @@ mod tests {
         workspace: WorkspaceLists,
         presets: BTreeMap<String, ProfileDocument>,
         locals: BTreeMap<String, ProfileDocument>,
+        projects: BTreeMap<String, ProfileDocument>,
     }
 
     impl World {
@@ -551,11 +587,17 @@ mod tests {
                 workspace: WorkspaceLists { allow_lists: vec!["internet".into()], block_lists: vec!["internal-networks".into()] },
                 presets: profiles(presets),
                 locals: profiles(locals),
+                projects: BTreeMap::new(),
             }
         }
 
+        fn with_projects(mut self, projects: &[(&str, serde_json::Value)]) -> World {
+            self.projects = profiles(projects);
+            self
+        }
+
         fn catalog(&self) -> Catalog<'_> {
-            Catalog { groups: &self.groups, workspace: &self.workspace, presets: &self.presets, locals: &self.locals }
+            Catalog { groups: &self.groups, workspace: &self.workspace, presets: &self.presets, locals: &self.locals, projects: &self.projects }
         }
 
         fn permits(&self, profile: &str, name: Option<&str>, addr: &str, port: u16) -> bool {
@@ -627,6 +669,51 @@ mod tests {
         let err = unknown.catalog().resolve("me").unwrap_err();
         assert_matches!(&err, ProfileError::UnknownBase { known, .. }
             if known == &vec!["workspace".to_string(), "other".to_string(), "p".to_string()], "every base but itself");
+    }
+
+    #[test]
+    fn a_project_profile_is_addressed_by_its_prefix_and_shadows_nothing() {
+        let w = World::new(
+            &[("corp-dev", serde_json::json!({"extends": "workspace", "allow_lists": ["github"]}))],
+            &[("dev", serde_json::json!({"allow": ["my-box.example.org"]}))],
+        )
+        .with_projects(&[
+            ("dev", serde_json::json!({"extends": "corp-dev", "allow_lists": ["company-git"]})),
+            ("corp-dev", serde_json::json!({"allow": ["build.example.org"]})),
+            ("top", serde_json::json!({"extends": "project:dev", "allow": ["cache.example.org"]})),
+        ]);
+        let c = w.catalog();
+        // A bare name never reaches a project profile: the local and the
+        // preset of that name stay what they were.
+        assert_eq!(c.resolve("dev").unwrap().kind, Kind::Local);
+        assert_eq!(c.resolve("corp-dev").unwrap().kind, Kind::Preset);
+        let r = c.resolve("project:dev").unwrap();
+        assert_eq!((r.kind, r.name.as_str(), r.address()), (Kind::Project, "dev", "project:dev".to_string()));
+        assert_eq!(r.chain, vec![(Kind::Project, "dev".into()), (Kind::Preset, "corp-dev".into()), (Kind::Workspace, WORKSPACE.into())]);
+        assert!(w.permits("project:dev", Some("git.corp.example"), "93.184.215.16", 443), "its own group");
+        assert!(!w.permits("project:dev", Some("git.corp.example"), "10.1.2.3", 443), "the workspace's block still wins");
+        let top = c.resolve("project:top").unwrap();
+        assert_eq!(top.chain[..2], [(Kind::Project, "top".into()), (Kind::Project, "dev".into())], "extends another project profile by its address");
+        assert!(c.names().contains(&"project:dev".to_string()) && c.names().contains(&"dev".to_string()));
+        assert!(c.check().is_ok());
+        // A bare name in extends is a preset, never the project profile.
+        let bare = World::new(&[], &[]).with_projects(&[("a", serde_json::json!({})), ("b", serde_json::json!({"extends": "a"}))]);
+        assert_matches!(bare.catalog().resolve("project:b"), Err(ProfileError::UnknownBase { known, .. })
+            if known == vec!["workspace".to_string(), "project:a".to_string()]);
+        // Itself, a cycle, an unknown group, a profile no project holds.
+        let own = World::new(&[], &[]).with_projects(&[("a", serde_json::json!({"extends": "project:a"}))]);
+        assert_matches!(own.catalog().resolve("project:a"), Err(ProfileError::UnknownBase { .. }));
+        let cycle = World::new(&[], &[]).with_projects(&[
+            ("a", serde_json::json!({"extends": "project:b"})),
+            ("b", serde_json::json!({"extends": "project:a"})),
+        ]);
+        assert_matches!(cycle.catalog().resolve("project:a"), Err(ProfileError::Cycle { .. }));
+        let unknown = World::new(&[], &[]).with_projects(&[("a", serde_json::json!({"allow_lists": ["nope"]}))]);
+        assert_matches!(unknown.catalog().resolve("project:a"), Err(ProfileError::UnknownGroup { handle, .. }) if handle == "nope");
+        assert_matches!(c.resolve("project:nope"), Err(ProfileError::NotFound { .. }));
+        assert_matches!(c.resolve("project:"), Err(ProfileError::NotFound { .. }));
+        let reserved = World::new(&[], &[]).with_projects(&[("workspace", serde_json::json!({}))]);
+        assert_matches!(reserved.catalog().check(), Err(ProfileError::Reserved(_)));
     }
 
     #[test]
@@ -837,7 +924,8 @@ mod tests {
         let groups = groups();
         let presets = BTreeMap::new();
         let locals: BTreeMap<String, ProfileDocument> = [("me".to_string(), local.clone())].into();
-        Catalog { groups: &groups, workspace: ws, presets: &presets, locals: &locals }.resolve("me").unwrap()
+        let projects = BTreeMap::new();
+        Catalog { groups: &groups, workspace: ws, presets: &presets, locals: &locals, projects: &projects }.resolve("me").unwrap()
     }
 
     proptest! {

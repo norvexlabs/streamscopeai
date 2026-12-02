@@ -772,6 +772,7 @@ mod tests {
                 data: Some(serde_json::json!({ "uri": "note://gone" })),
             }),
             audit_error: None,
+            by: crate::mcp::jsonrpc::Producer::Upstream,
         };
         assert!(rewrite_response_uris(&mut failed, "gh"));
         let uri = failed.error.as_ref().unwrap().data.as_ref().unwrap()["uri"]

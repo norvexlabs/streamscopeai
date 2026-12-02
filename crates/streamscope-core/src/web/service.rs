@@ -18,6 +18,7 @@
 //! not fail the call.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use uuid::Uuid;
@@ -32,6 +33,7 @@ use super::types::{
 };
 use super::url_filter::{FilterChain, FilterContext, UrlFilter, UrlVerdictRecord};
 use crate::audit::badge::AuditBadge;
+use crate::metrics::catalog as c;
 
 /// The gateway surface a web call flows through. Folds the audit `surface`
 /// discriminator and the observe self-scan policy into one value so the two can
@@ -784,11 +786,38 @@ fn audit_backend(ctx: &WebContext<'_>, operation: &str) -> String {
 /// The `web_audit.backend` of a fetch served by the built-in fetcher.
 pub const FETCH_BACKEND_BUILTIN: &str = "builtin";
 
+/// Web operations this process ran, by `catalog::WEB_OPERATIONS` and
+/// `catalog::WEB_OPERATION_RESULTS` index: CUMULATIVE, counted in [`emit`].
+static OPERATIONS: [[AtomicU64; c::WEB_OPERATION_RESULTS.len()]; c::WEB_OPERATIONS.len()] =
+    [const { [const { AtomicU64::new(0) }; c::WEB_OPERATION_RESULTS.len()] }; c::WEB_OPERATIONS.len()];
+
+/// The web operations this process ran, by operation then result, in the
+/// catalog's orders (`streamscope_proxy_web_operations_total`).
+pub fn operation_counts() -> [[u64; c::WEB_OPERATION_RESULTS.len()]; c::WEB_OPERATIONS.len()] {
+    OPERATIONS.each_ref().map(|results| results.each_ref().map(|n| n.load(Ordering::Relaxed)))
+}
+
+/// Count the operation a record closes. Every search and fetch ends in
+/// exactly one record, each sent once through [`emit`]: this is the one
+/// place an operation is counted. The operation is one of the two literals
+/// this module writes and the result `ok` or a `WebError::category` — both
+/// closed sets the catalog lists (`every_web_error_category_is_a_catalog_result`).
+fn count_operation(record: &WebAuditRecord) {
+    let operation = c::WEB_OPERATIONS.iter().position(|o| *o == record.operation);
+    let result = c::WEB_OPERATION_RESULTS.iter().position(|r| *r == record.error_category.as_deref().unwrap_or("ok"));
+    debug_assert!(operation.is_some() && result.is_some(), "a web record outside the catalog: {} {:?}", record.operation, record.error_category);
+    if let (Some(operation), Some(result)) = (operation, result) {
+        OPERATIONS[operation][result].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Send a `web_audit` record as `AUDIT_FAIL_MODE` says, like
 /// [`crate::proxy::send_audit`] ([`crate::audit::AuditSender::deliver`]):
 /// `closed` waits for room, `open` drops and counts a record its full
-/// channel refuses.
+/// channel refuses. The operation it closes is counted first, whether or not
+/// the record has a channel to go to.
 async fn emit(ctx: &WebContext<'_>, record: WebAuditRecord) {
+    count_operation(&record);
     if let Some(tx) = ctx.audit_tx
         && let Err(e) = tx.deliver(record).await
     {
@@ -1803,5 +1832,89 @@ mod tests {
             );
             panic!("{msg}");
         }
+    }
+
+    /// One of every [`WebError`], the match keeping the list whole: a new
+    /// variant does not compile until it is here.
+    fn every_web_error() -> Vec<WebError> {
+        use super::super::types::{BotWall, WebProvider};
+        let all = vec![
+            WebError::NoBackend,
+            WebError::MissingCredential { backend: WebProvider::Searxng },
+            WebError::InvalidConfig(String::new()),
+            WebError::InvalidUrl(String::new()),
+            WebError::SsrfRefused(String::new()),
+            WebError::SchemeRefused(String::new()),
+            WebError::UrlFilterDenied { filter_id: String::new(), reason: String::new(), url: String::new() },
+            WebError::UpstreamError { status: None, detail: String::new() },
+            WebError::RateLimited { detail: String::new() },
+            WebError::Oversized { limit_bytes: 0 },
+            WebError::Transport(String::new()),
+            WebError::Internal(String::new()),
+            WebError::Cancelled,
+            WebError::InvalidArguments(String::new()),
+            WebError::PolicyBlocked(String::new()),
+            WebError::UnsupportedContentType { class: "", content_type: String::new() },
+            WebError::BotChallenge { status: 403, by: BotWall::Cloudflare },
+            WebError::MaxUsesExceeded,
+            WebError::FetchMemoryBusy,
+            WebError::FetchMemoryExceeded { limit_bytes: 0 },
+        ];
+        for e in &all {
+            match e {
+                WebError::NoBackend
+                | WebError::MissingCredential { .. }
+                | WebError::InvalidConfig(_)
+                | WebError::InvalidUrl(_)
+                | WebError::SsrfRefused(_)
+                | WebError::SchemeRefused(_)
+                | WebError::UrlFilterDenied { .. }
+                | WebError::UpstreamError { .. }
+                | WebError::RateLimited { .. }
+                | WebError::Oversized { .. }
+                | WebError::Transport(_)
+                | WebError::Internal(_)
+                | WebError::Cancelled
+                | WebError::InvalidArguments(_)
+                | WebError::PolicyBlocked(_)
+                | WebError::UnsupportedContentType { .. }
+                | WebError::BotChallenge { .. }
+                | WebError::MaxUsesExceeded
+                | WebError::FetchMemoryBusy
+                | WebError::FetchMemoryExceeded { .. } => {}
+            }
+        }
+        all
+    }
+
+    /// The result label is the audit's vocabulary, whole and nothing more:
+    /// every category a failure records is a catalog result, and every
+    /// catalog result but `ok` is one a failure records.
+    #[test]
+    fn every_web_error_category_is_a_catalog_result() {
+        let categories: std::collections::BTreeSet<&str> = every_web_error().iter().map(WebError::category).collect();
+        let listed: std::collections::BTreeSet<&str> = c::WEB_OPERATION_RESULTS.iter().copied().filter(|r| *r != "ok").collect();
+        assert_eq!(categories, listed);
+        assert!(!categories.contains("ok"), "ok is no failure's category");
+    }
+
+    /// A record sent through `emit` counts its operation once, under the
+    /// result it records — channel or none. `fetch` + `max_uses_exceeded` is
+    /// a pair no real path emits (a call past `max_uses` never runs), so no
+    /// concurrent test moves it.
+    #[tokio::test]
+    async fn an_emitted_record_counts_its_operation_once_under_its_result() {
+        let at = |counts: [[u64; c::WEB_OPERATION_RESULTS.len()]; 2], result: &str| {
+            let r = c::WEB_OPERATION_RESULTS.iter().position(|x| *x == result).unwrap();
+            counts[1][r]
+        };
+        let settings = WebSettings::default();
+        let client = test_search_clients();
+        let ctx = observe_ctx(&settings, WebSurface::Substitution, &client);
+        let before = operation_counts();
+        emit_error(&ctx, "fetch", "https://example.com/", &WebError::MaxUsesExceeded, None, 0).await;
+        let after = operation_counts();
+        assert_eq!(at(after, "max_uses_exceeded"), at(before, "max_uses_exceeded") + 1);
+        assert_eq!(c::WEB_OPERATIONS[1], "fetch");
     }
 }

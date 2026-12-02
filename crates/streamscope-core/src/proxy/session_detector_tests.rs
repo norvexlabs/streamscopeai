@@ -490,6 +490,17 @@ fn the_cap_evicts_a_whole_user_and_returns() {
     assert!(detector.recent_turns.get(&(first, key_id)).is_none());
     assert!(detector.recent_turns.get(&(middle, key_id)).is_none());
     assert_eq!(listed(&detector, second, key_id).len(), 1);
+    assert_eq!(detector.evicted_users(), 2, "each user dropped at the cap is counted once");
+}
+
+#[test]
+fn a_detector_under_its_cap_evicts_and_counts_nobody() {
+    let detector = SessionDetector::with_capacity(1, HOUR, 10 * weight(1));
+    for i in 0..3 {
+        detector.record(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), &baseline(), &h(&[&format!("hash_{i}")]), None);
+    }
+    assert_eq!(detector.users(), 3);
+    assert_eq!(detector.evicted_users(), 0);
 }
 
 /// A user's first turn, then two other users' turns that push it past the cap,

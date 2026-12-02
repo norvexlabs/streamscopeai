@@ -795,8 +795,8 @@ fn check_presets(groups: &[Group], workspace: &WorkspaceLists, presets: &[Preset
             return Err(ApiError::conflict(format!("the preset '{}' is named twice", p.name), ApiErrorCode::NetworkPresetNameTaken));
         }
     }
-    let locals = std::collections::BTreeMap::new();
-    let catalog = Catalog { groups, workspace, presets: &by_name, locals: &locals };
+    let none = std::collections::BTreeMap::new();
+    let catalog = Catalog { groups, workspace, presets: &by_name, locals: &none, projects: &none };
     let skipped = catalog.check().map_err(|e| invalid(e.to_string()))?;
     if let Some(s) = skipped.first() {
         return Err(invalid(format!("{}: {}", s.origin, s.error)));

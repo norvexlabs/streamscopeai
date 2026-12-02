@@ -36,6 +36,7 @@
 //! — bounded to roughly one request per cooldown until the pool's primary next
 //! fails over and recovers the target through the fail-open path.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -99,20 +100,54 @@ pub enum EdgeHealthEvent {
 /// sending there this long ago has no say.
 pub const ROUTES_TO_WINDOW: Duration = Duration::from_secs(600);
 
-/// One replica endpoint this gateway routes to — an attempt within
-/// [`ROUTES_TO_WINDOW`], answered or not — and whether its breaker holds it out
-/// of rotation. Sent in full on every heartbeat (`endpoint_states`), so admin's
-/// view is at most one beat behind whatever was dropped, reordered or edited in
-/// between — a URL change, a lost event, a reconnect.
+/// Where a target's breaker stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakerState {
+    /// In rotation.
+    Closed,
+    /// Out of rotation: cooling down, or cooled down and waiting for the next
+    /// request to claim its trial.
+    Open,
+    /// Out of rotation with one trial request claimed: its answer closes the
+    /// breaker, its failure opens it again.
+    HalfOpen,
+}
+
+impl BreakerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::HalfOpen => "half_open",
+        }
+    }
+
+    /// Whether the breaker holds its target out of rotation: open, or open
+    /// with its single trial in flight.
+    pub fn holds_out(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+}
+
+/// One target this gateway routes to — an attempt within [`ROUTES_TO_WINDOW`],
+/// answered or not — and where its breaker stands. Sent in full on every
+/// heartbeat (`endpoint_states`), so admin's view is at most one beat behind
+/// whatever was dropped, reordered or edited in between — a URL change, a lost
+/// event, a reconnect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointState {
     pub tenant_id: uuid::Uuid,
-    pub endpoint_id: uuid::Uuid,
+    /// The replica endpoint. `None` for a pass-through target: the gateway is
+    /// sent its URL alone, and admin finds the endpoint by it (a pass-through
+    /// server has exactly one).
+    pub endpoint_id: Option<uuid::Uuid>,
     /// The URL it was last reached at: admin records the state only while the
     /// endpoint still points there.
     pub url: String,
-    /// The breaker is open: this gateway has the endpoint out of rotation.
-    pub out: bool,
+    /// The target's breaker. A pass-through's is its URL host's
+    /// ([`target_key`]), shared by every pass-through to that host.
+    pub breaker: BreakerState,
 }
 
 /// The last attempt this gateway made at a replica endpoint.
@@ -121,6 +156,15 @@ struct Reached {
     tenant_id: uuid::Uuid,
     endpoint_id: uuid::Uuid,
     url: String,
+    at: Instant,
+}
+
+/// The last attempt this gateway made at a pass-through target of one tenant:
+/// its URL, under breaker `key`.
+#[derive(Clone, Debug)]
+struct PassedThrough {
+    url: String,
+    key: String,
     at: Instant,
 }
 
@@ -166,6 +210,11 @@ enum State {
 
 struct Entry {
     state: State,
+    /// When a request last tried the target (an outcome recorded, or a trial
+    /// claimed): an open breaker nothing tries any more — a server removed, a
+    /// route moved — changes state never, and [`CircuitBreaker::stats`] counts
+    /// it only within [`ROUTES_TO_WINDOW`] of this, as the stands do.
+    touched: Instant,
 }
 
 /// Where a target sits in selection preference for one request.
@@ -196,21 +245,73 @@ pub struct CircuitBreaker {
     /// [`Self::endpoint_states`] reports. Independent of `enabled`: a gateway
     /// that keeps no breaker still routes to what it reaches.
     reached: DashMap<String, Reached>,
+    /// The last attempt at each pass-through target, by tenant then URL (one
+    /// entry per URL): its breaker is keyed by the URL host alone, shared
+    /// across tenants and URLs, while what admin hangs a stand on is one
+    /// tenant's server. A tenant's few URLs are a list, so the request path
+    /// finds its entry by the borrowed URL, allocating nothing.
+    passed_through: DashMap<uuid::Uuid, Vec<PassedThrough>>,
     enabled: bool,
     failure_threshold: u32,
     cooldown: Duration,
+    /// Transitions since the process started, cumulative, in
+    /// `catalog::BREAKER_TRANSITIONS` order: opened, closed, trial_failed.
+    transitions: [AtomicU64; 3],
 }
+
+/// What the breakers hold now and every transition they made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BreakerStats {
+    /// Targets out of rotation, cooling down (a target whose cooldown has
+    /// elapsed stays here until a request claims its trial).
+    pub open: u64,
+    /// Targets with a trial request claimed.
+    pub half_open: u64,
+    /// Cumulative: opened, closed, trial_failed.
+    pub transitions: [u64; 3],
+}
+
+const OPENED: usize = 0;
+const CLOSED: usize = 1;
+const TRIAL_FAILED: usize = 2;
 
 impl CircuitBreaker {
     pub fn new(enabled: bool, failure_threshold: u32, cooldown: Duration) -> Self {
         Self {
             entries: DashMap::new(),
             reached: DashMap::new(),
+            passed_through: DashMap::new(),
             enabled,
             // A zero threshold would trip with no margin; clamp to at least one.
             failure_threshold: failure_threshold.max(1),
             cooldown,
+            transitions: Default::default(),
         }
+    }
+
+    /// The breakers' states now (one pass over the map: a scrape-rate call)
+    /// and their cumulative transitions. A breaker counts only while a request
+    /// tried its target within [`ROUTES_TO_WINDOW`], or within one cooldown
+    /// when that is longer: routing skips a cooling-down target without
+    /// touching it, and the first request after the cooldown claims its trial
+    /// (and touches it) — so a breaker still on a live route is never left
+    /// out, while one nothing tries any more drops out.
+    pub fn stats(&self) -> BreakerStats {
+        let (mut open, mut half_open) = (0, 0);
+        let now = Instant::now();
+        let window = ROUTES_TO_WINDOW.max(self.cooldown);
+        for e in self.entries.iter().filter(|e| now.duration_since(e.touched) <= window) {
+            match e.state {
+                State::Closed { .. } => {}
+                State::Open { .. } => open += 1,
+                State::HalfOpen { .. } => half_open += 1,
+            }
+        }
+        BreakerStats { open, half_open, transitions: self.transitions.each_ref().map(|t| t.load(Ordering::Relaxed)) }
+    }
+
+    fn count(&self, transition: usize) {
+        self.transitions[transition].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn enabled(&self) -> bool {
@@ -232,12 +333,14 @@ impl CircuitBreaker {
         healthy
     }
 
-    /// Whether the breaker for `key` holds its target out of rotation: open,
-    /// or open with a single half-open trial in flight.
-    fn is_out(&self, key: &str) -> bool {
-        self.entries
-            .get(key)
-            .is_some_and(|e| matches!(e.state, State::Open { .. } | State::HalfOpen { .. }))
+    /// Where the breaker for `key` stands; a target it never tripped on is
+    /// closed.
+    fn state_of(&self, key: &str) -> BreakerState {
+        self.entries.get(key).map_or(BreakerState::Closed, |e| match e.state {
+            State::Closed { .. } => BreakerState::Closed,
+            State::Open { .. } => BreakerState::Open,
+            State::HalfOpen { .. } => BreakerState::HalfOpen,
+        })
     }
 
     /// Note an attempt at replica endpoint `endpoint_id`, under breaker `key`,
@@ -258,10 +361,29 @@ impl CircuitBreaker {
         self.reached.insert(key.to_string(), Reached { tenant_id, endpoint_id, url: url.to_string(), at: now });
     }
 
-    /// Every replica endpoint this gateway routes to — reached within
-    /// `window`, stretched to twice the breaker's cooldown so an endpoint held
-    /// out is still stated while it cools — with whether the breaker ITSELF
-    /// holds it out (never the report bookkeeping, which can lag it). Endpoints
+    /// Note an attempt at pass-through target `url` of `tenant_id`, under
+    /// breaker `key`, that reached it — answered or not.
+    pub fn note_passed_through(&self, key: &str, tenant_id: uuid::Uuid, url: &str) {
+        let now = Instant::now();
+        // Updated under the shard guard `entry` holds, found by the borrowed URL.
+        let mut targets = self.passed_through.entry(tenant_id).or_default();
+        match targets.iter_mut().find(|p| p.url == url) {
+            Some(p) => {
+                p.at = now;
+                if p.key != key {
+                    p.key = key.to_string();
+                }
+            }
+            None => targets.push(PassedThrough { url: url.to_string(), key: key.to_string(), at: now }),
+        }
+    }
+
+    /// Every replica endpoint and pass-through target this gateway routes to
+    /// — reached within `window`, stretched to twice the breaker's cooldown so
+    /// a target held out is still stated while it cools — with where the
+    /// breaker ITSELF stands (never the report bookkeeping, which can lag it),
+    /// each once: an endpoint by its id, a pass-through by its tenant and URL.
+    /// Targets
     /// reached longer ago are forgotten here, an open breaker's included:
     /// nothing has tried it since its cooldown ended (not even a half-open
     /// trial, which a request to its route would claim), so this gateway no
@@ -272,15 +394,26 @@ impl CircuitBreaker {
         let now = Instant::now();
         let window = window.max(self.cooldown.saturating_mul(2));
         self.reached.retain(|_, r| now.duration_since(r.at) <= window);
-        self.reached
-            .iter()
-            .map(|r| EndpointState {
-                tenant_id: r.tenant_id,
-                endpoint_id: r.endpoint_id,
-                url: r.url.clone(),
-                out: self.is_out(r.key()),
-            })
-            .collect()
+        self.passed_through.retain(|_, targets| {
+            targets.retain(|p| now.duration_since(p.at) <= window);
+            !targets.is_empty()
+        });
+        let endpoints = self.reached.iter().map(|r| EndpointState {
+            tenant_id: r.tenant_id,
+            endpoint_id: Some(r.endpoint_id),
+            url: r.url.clone(),
+            breaker: self.state_of(r.key()),
+        });
+        let mut states: Vec<EndpointState> = endpoints.collect();
+        for targets in self.passed_through.iter() {
+            states.extend(targets.iter().map(|p| EndpointState {
+                tenant_id: *targets.key(),
+                endpoint_id: None,
+                url: p.url.clone(),
+                breaker: self.state_of(&p.key),
+            }));
+        }
+        states
     }
 
     /// Reorder target indices by health for one request, claiming at most one
@@ -358,6 +491,7 @@ impl CircuitBreaker {
             _ => return false,
         };
         e.state = State::HalfOpen { claimed_at: now, episode_epoch: episode };
+        e.touched = now;
         true
     }
 
@@ -371,7 +505,8 @@ impl CircuitBreaker {
         let mut e = self
             .entries
             .entry(key.to_string())
-            .or_insert_with(|| Entry { state: State::Closed { consecutive_failures: 0 } });
+            .or_insert_with(|| Entry { state: State::Closed { consecutive_failures: 0 }, touched: Instant::now() });
+        e.touched = Instant::now();
         match e.state {
             State::Closed { consecutive_failures } => {
                 if consecutive_failures != 0 {
@@ -381,6 +516,7 @@ impl CircuitBreaker {
             }
             State::Open { episode_epoch, .. } | State::HalfOpen { episode_epoch, .. } => {
                 e.state = State::Closed { consecutive_failures: 0 };
+                self.count(CLOSED);
                 Some(Transition::Recovered { episode_epoch })
             }
         }
@@ -398,13 +534,15 @@ impl CircuitBreaker {
         let mut e = self
             .entries
             .entry(key.to_string())
-            .or_insert_with(|| Entry { state: State::Closed { consecutive_failures: 0 } });
+            .or_insert_with(|| Entry { state: State::Closed { consecutive_failures: 0 }, touched: now });
+        e.touched = now;
         match e.state {
             State::Closed { consecutive_failures } => {
                 let n = consecutive_failures + 1;
                 if n >= self.failure_threshold {
                     let episode_epoch = unix_now();
                     e.state = State::Open { opened_at: now, episode_epoch };
+                    self.count(OPENED);
                     Some(Transition::Opened { episode_epoch })
                 } else {
                     e.state = State::Closed { consecutive_failures: n };
@@ -415,6 +553,7 @@ impl CircuitBreaker {
                 // Trial failed → reopen the SAME episode (restart cooldown), no
                 // new operator event — one `down` per outage, not per trial.
                 e.state = State::Open { opened_at: now, episode_epoch };
+                self.count(TRIAL_FAILED);
                 None
             }
             // Already open: a fail-open last-resort attempt failed. No edge.
@@ -478,7 +617,12 @@ mod tests {
         b.note_reached("reached", t, reached, "http://new");
         assert_eq!(
             b.endpoint_states(Duration::from_millis(20)),
-            vec![EndpointState { tenant_id: t, endpoint_id: reached, url: "http://new".into(), out: false }],
+            vec![EndpointState {
+                tenant_id: t,
+                endpoint_id: Some(reached),
+                url: "http://new".into(),
+                breaker: BreakerState::Closed
+            }],
             "neither the idle endpoint nor the idle open breaker is still routed to"
         );
         // Tripped while routing there: stated once, and out.
@@ -486,10 +630,97 @@ mod tests {
             b.record_failure("reached");
         }
         let states = b.endpoint_states(Duration::from_secs(60));
-        assert_eq!(states.iter().filter(|s| s.endpoint_id == reached).map(|s| s.out).collect::<Vec<_>>(), [true]);
+        assert_eq!(
+            states.iter().filter(|s| s.endpoint_id == Some(reached)).map(|s| s.breaker).collect::<Vec<_>>(),
+            [BreakerState::Open]
+        );
         // Answered again: in rotation.
         b.record_reachable("reached");
-        assert!(b.endpoint_states(Duration::from_secs(60)).iter().all(|s| s.endpoint_id != reached || !s.out));
+        assert!(
+            b.endpoint_states(Duration::from_secs(60))
+                .iter()
+                .all(|s| s.endpoint_id != Some(reached) || s.breaker == BreakerState::Closed)
+        );
+    }
+
+    /// The trial is stated as its own state, and held out like an open
+    /// breaker; its failure states the breaker open again, its answer closed.
+    #[test]
+    fn a_claimed_trial_is_stated_half_open_and_resolves_either_way() {
+        let b = breaker();
+        let t = uuid::Uuid::new_v4();
+        let e = uuid::Uuid::new_v4();
+        let key = e.to_string();
+        let stated = |b: &CircuitBreaker| {
+            b.endpoint_states(ROUTES_TO_WINDOW).iter().map(|s| s.breaker).collect::<Vec<_>>()
+        };
+        b.note_reached(&key, t, e, "http://e");
+        assert_eq!(stated(&b), [BreakerState::Closed]);
+        for _ in 0..3 {
+            b.record_failure(&key);
+        }
+        assert_eq!(stated(&b), [BreakerState::Open]);
+        b.backdate(&key, COOLDOWN);
+        assert_eq!(b.order_targets(std::slice::from_ref(&key)), [0], "the trial is claimed");
+        assert_eq!(stated(&b), [BreakerState::HalfOpen]);
+        assert!(BreakerState::HalfOpen.holds_out() && BreakerState::Open.holds_out());
+        assert!(!BreakerState::Closed.holds_out());
+        b.record_failure(&key);
+        assert_eq!(stated(&b), [BreakerState::Open], "a failed trial opens it again");
+        b.backdate(&key, COOLDOWN);
+        b.order_targets(std::slice::from_ref(&key));
+        b.record_reachable(&key);
+        assert_eq!(stated(&b), [BreakerState::Closed], "an answered trial closes it");
+    }
+
+    /// A pass-through target is stated once per tenant and URL, with no
+    /// endpoint, under the breaker of its URL host — which every pass-through
+    /// to that host shares; it is forgotten like an endpoint once idle.
+    #[test]
+    fn a_pass_through_is_stated_once_per_tenant_and_url_under_its_hosts_breaker() {
+        let b = CircuitBreaker::new(true, 1, Duration::ZERO);
+        let (t1, t2) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let url = "https://api.example.com/v1";
+        let key = target_key(None, url);
+        assert_eq!(key, target_key(None, "https://api.example.com/other"), "one host, one breaker");
+        b.note_passed_through(&key, t1, url);
+        b.note_passed_through(&key, t1, url);
+        b.note_passed_through(&key, t2, url);
+        b.record_failure(&key);
+        let mut states = b.endpoint_states(Duration::from_secs(60));
+        states.sort_by_key(|s| s.tenant_id);
+        let mut want = [t1, t2].map(|tenant_id| EndpointState {
+            tenant_id,
+            endpoint_id: None,
+            url: url.into(),
+            breaker: BreakerState::Open,
+        });
+        want.sort_by_key(|s| s.tenant_id);
+        assert_eq!(states, want);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(b.endpoint_states(Duration::from_millis(20)).is_empty(), "idle, it is no longer routed to");
+    }
+
+    /// One tenant's pass-through targets are stated one per URL, each under
+    /// the breaker it was last reached under, and each forgotten on its own
+    /// once idle.
+    #[test]
+    fn a_tenants_pass_through_urls_are_stated_and_forgotten_each_on_its_own() {
+        let b = CircuitBreaker::new(true, 1, Duration::ZERO);
+        let t = uuid::Uuid::new_v4();
+        let (a, c) = ("https://a.example.com/v1", "https://c.example.com/v1");
+        b.note_passed_through("old", t, a);
+        b.note_passed_through(&target_key(None, a), t, a);
+        b.note_passed_through(&target_key(None, c), t, c);
+        b.record_failure(&target_key(None, c));
+        let mut states = b.endpoint_states(Duration::from_secs(60));
+        states.sort_by(|x, y| x.url.cmp(&y.url));
+        let state = |url: &str, breaker| EndpointState { tenant_id: t, endpoint_id: None, url: url.into(), breaker };
+        assert_eq!(states, [state(a, BreakerState::Closed), state(c, BreakerState::Open)], "the latest key, per URL");
+        std::thread::sleep(Duration::from_millis(30));
+        b.note_passed_through(&target_key(None, a), t, a);
+        let states = b.endpoint_states(Duration::from_millis(20));
+        assert_eq!(states, [state(a, BreakerState::Closed)], "the idle one goes, the one just reached stays");
     }
 
     /// An endpoint held out is stated for as long as it cools, however long
@@ -503,7 +734,7 @@ mod tests {
         b.record_failure("e");
         std::thread::sleep(Duration::from_millis(30));
         let states = b.endpoint_states(Duration::from_millis(20));
-        assert_eq!(states.iter().map(|s| (s.endpoint_id, s.out)).collect::<Vec<_>>(), [(e, true)]);
+        assert_eq!(states.iter().map(|s| (s.endpoint_id, s.breaker)).collect::<Vec<_>>(), [(Some(e), BreakerState::Open)]);
     }
 
     #[test]
@@ -604,6 +835,66 @@ mod tests {
             b.record_reachable("a"),
             Some(Transition::Recovered { .. })
         );
+    }
+
+    /// An open breaker nothing has tried for the routing window — its server
+    /// removed, its route moved — is no longer counted open; tried again, it is.
+    #[test]
+    fn an_open_breaker_nothing_tries_any_more_is_not_counted() {
+        let b = breaker();
+        for _ in 0..3 {
+            b.record_failure("a");
+        }
+        assert_eq!(b.stats().open, 1);
+        if let Some(mut e) = b.entries.get_mut("a") {
+            e.touched = Instant::now().checked_sub(ROUTES_TO_WINDOW + Duration::from_secs(1)).unwrap_or(e.touched);
+        }
+        assert_eq!(b.stats().open, 0, "untried past the window");
+        assert_eq!(b.stats().transitions, [1, 0, 0], "its transitions stay counted");
+        b.record_failure("a");
+        assert_eq!(b.stats().open, 1, "tried again: counted again");
+    }
+
+    /// A cooldown longer than the routing window keeps a breaker counted for
+    /// the whole cooldown, though routing skips its target untouched.
+    #[test]
+    fn a_breaker_cooling_down_longer_than_the_window_stays_counted() {
+        let cooldown = ROUTES_TO_WINDOW * 2;
+        let b = CircuitBreaker::new(true, 1, cooldown);
+        b.record_failure("a");
+        let backdate = |by: Duration| {
+            if let Some(mut e) = b.entries.get_mut("a") {
+                e.touched = Instant::now().checked_sub(by).unwrap_or(e.touched);
+            }
+        };
+        backdate(ROUTES_TO_WINDOW + Duration::from_secs(1));
+        assert_eq!(b.order_targets(&["a".into(), "b".into()]), vec![1, 0], "skipped while cooling");
+        assert_eq!(b.stats().open, 1, "still within its cooldown");
+        backdate(cooldown + Duration::from_secs(1));
+        assert_eq!(b.stats().open, 0, "untried past its cooldown too");
+    }
+
+    /// The states and transitions the metrics read follow the breaker through
+    /// a whole outage: one open, a failed trial, a trial in flight, recovery.
+    #[test]
+    fn the_stats_follow_an_outage_through_every_state() {
+        let b = breaker();
+        b.record_failure("a");
+        b.record_failure("a");
+        assert_eq!(b.stats(), BreakerStats::default(), "two failures under the threshold open nothing");
+        b.record_failure("a");
+        assert_eq!(b.stats(), BreakerStats { open: 1, half_open: 0, transitions: [1, 0, 0] });
+        b.backdate("a", COOLDOWN);
+        b.order_targets(&["a".into()]);
+        assert_eq!(b.stats(), BreakerStats { open: 0, half_open: 1, transitions: [1, 0, 0] });
+        b.record_failure("a");
+        assert_eq!(b.stats(), BreakerStats { open: 1, half_open: 0, transitions: [1, 0, 1] });
+        b.backdate("a", COOLDOWN);
+        b.order_targets(&["a".into()]);
+        b.record_reachable("a");
+        assert_eq!(b.stats(), BreakerStats { open: 0, half_open: 0, transitions: [1, 1, 1] });
+        b.record_reachable("a");
+        assert_eq!(b.stats().transitions, [1, 1, 1], "a reachable closed breaker makes no transition");
     }
 
     #[test]

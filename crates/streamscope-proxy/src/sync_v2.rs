@@ -24,6 +24,16 @@ use crate::config_sync::{self, ConfigTargets, IncrementalConfigUpdate};
 
 const HELD_FILE: &str = "config_held_v2.json";
 
+/// Bodies this process refused because they did not parse: CUMULATIVE,
+/// counted where [`SyncV2::apply`] refuses one
+/// (`streamscope_proxy_config_refused_bodies_total`).
+static REFUSED_BODIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many config bodies this process has refused.
+pub fn refused_bodies() -> u64 {
+    REFUSED_BODIES.load(Ordering::Relaxed)
+}
+
 /// What this instance persists beside the snapshot.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct HeldFile {
@@ -251,6 +261,7 @@ impl SyncV2 {
                 ResourceName::Global => serde_json::from_str::<GlobalConfig>(r.body.get()).map(|g| {
                     // No level set is the default level, applied like any other.
                     update.log_level = Some(g.log_level.unwrap_or_else(|| "info".to_string()));
+                    config_snapshot::note_desired_overrides(&g.runtime_overrides);
                     update.runtime_overrides = Some(g.runtime_overrides);
                     update.egress = Some(g.egress);
                 }),
@@ -262,6 +273,7 @@ impl SyncV2 {
                 Ok(()) => applied.push((r.resource, r.digest)),
                 Err(e) => {
                     tracing::error!(resource = %r.resource, "refusing a config body that does not parse: {e}");
+                    REFUSED_BODIES.fetch_add(1, Ordering::Relaxed);
                     self.nacks.push(Nack { resource: r.resource, digest: r.digest, detail: e.to_string() });
                 }
             }
@@ -550,7 +562,11 @@ mod tests {
         let (t, dir) = (targets(), data_dir());
         let mut s = SyncV2::load(t.clone(), &dir);
         let bad = resource(ResourceName::Tenant(T), serde_json::json!({ "tenant_slug": 7 }));
+        let refused_before = refused_bodies();
+        s.apply(answer(vec![resource(ResourceName::Tenant(uuid::Uuid::from_u128(0xb)), tenant_body("ok"))], vec![])).await;
+        assert_eq!(refused_bodies(), refused_before, "control: a body that parses is not counted");
         s.apply(answer(vec![bad.clone()], vec![])).await;
+        assert_eq!(refused_bodies(), refused_before + 1, "the refusal is counted once");
         assert!(!s.held.contains_key(&ResourceName::Tenant(T)));
         assert!(t.tenant_registry.load().get(&TenantId(T)).is_none());
 
@@ -696,6 +712,22 @@ mod tests {
         later.more = true;
         s.apply(later).await;
         assert!(ready(), "once ready, a later partial answer does not take it back");
+    }
+
+    /// A received override set this process did not load at start waits for
+    /// its restart; the set it did load does not. (No test of this binary
+    /// loads overrides at start: the set loaded is empty.)
+    #[tokio::test]
+    async fn received_overrides_the_process_did_not_load_wait_for_a_restart() {
+        let _global = GLOBAL_BODY.lock().await;
+        let mut s = SyncV2::load(targets(), &data_dir());
+        let global = |overrides: serde_json::Value| {
+            resource(ResourceName::Global, serde_json::json!({ "log_level": null, "runtime_overrides": overrides, "egress": {} }))
+        };
+        s.apply(answer(vec![global(serde_json::json!({ "WEB_FETCH_MEMORY_MIB": "64" }))], vec![])).await;
+        assert!(config_snapshot::restart_pending(), "a set not loaded at start");
+        s.apply(answer(vec![global(serde_json::json!({}))], vec![])).await;
+        assert!(!config_snapshot::restart_pending(), "control: the set loaded at start");
     }
 
     #[tokio::test]

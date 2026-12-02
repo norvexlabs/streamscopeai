@@ -10,6 +10,7 @@ pub mod git_identity;
 pub mod doctor;
 pub mod guard;
 pub mod profiles;
+mod pinned;
 pub mod protect;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -88,22 +89,17 @@ pub enum Tier {
     Docker,
 }
 
-/// A project's container-sandbox file, relative to its root.
-#[cfg(target_os = "linux")]
+/// A project's sandbox file, relative to its root: the container sandbox's
+/// configuration, and for every tier the network profile a run uses
+/// (`crate::commands::project_network`).
 pub const DOCKER_SANDBOX_FILE: &str = ".streamscopeai/sandbox.json";
 
-/// The network profile the project's `sandbox.json` names for the docker
-/// sandbox, if any; none without the file.
-pub fn docker_network(root: &Path) -> Result<Option<String>> {
-    #[cfg(target_os = "linux")]
-    {
-        podman::config::network_of(root)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = root;
-        Ok(None)
-    }
+/// What a `sandbox.json` (`text`) that does not read is told when it holds a
+/// sandbox's keys at the top: the same keys in the form that holds them.
+pub fn flat_sandbox_hint(text: &str) -> Option<String> {
+    let flat = serde_json::from_str::<serde_json::Value>(text)
+        .is_ok_and(|v| v.as_object().is_some_and(|o| !o.contains_key("sandboxes") && (o.contains_key("image") || o.contains_key("devcontainer"))));
+    flat.then(|| format!(r#"{DOCKER_SANDBOX_FILE} holds named sandboxes: {{"sandboxes": {{"default": {}}}}}"#, text.trim()))
 }
 
 /// Everything needed to launch one confined client.
@@ -218,7 +214,7 @@ pub struct OpencodeLaunch {
 
 /// The trust-store variables a combined bundle answers: the three that
 /// REPLACE the store (why the bundle is complete), and Node's additive one.
-const CA_BUNDLE_VARS: [&str; 4] = ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"];
+pub(crate) const CA_BUNDLE_VARS: [&str; 4] = ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"];
 
 /// Point every [`CA_BUNDLE_VARS`] entry at the bundle written to `path`, and
 /// grant it read-only. Prepended, so a user's own `-e` for one of them still wins.
@@ -613,6 +609,26 @@ pub fn podman_init(start_file: &Path) -> Result<()> {
     }
 }
 
+/// Whether this process was started as `runc`: the docker sandbox engine's
+/// `runc`, a link to this binary inside the container.
+pub fn started_as_runc() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::args_os().next().is_some_and(|a| Path::new(&a).file_name().is_some_and(|n| n == "runc"))
+}
+
+/// The docker sandbox engine's `runc` ([`started_as_runc`]), with runc's own
+/// arguments, which are not the CLI's to parse.
+pub fn podman_runc() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        podman::trust::runc_main(&std::env::args_os().skip(1).collect::<Vec<_>>())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        bail!("runc runs only in a Linux container")
+    }
+}
+
 /// `__sandbox-state`: prepare, as the agent, the tools' state volumes the
 /// start file names.
 pub fn podman_state(start_file: &Path) -> Result<()> {
@@ -708,6 +724,21 @@ pub fn podman_prune(project: Option<&Path>, state: StatePrune) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (project, state);
+        bail!("the docker sandbox runs on Linux only")
+    }
+}
+
+/// `ssai sandbox prune [--project] --home / --engine`: the agents' homes, the
+/// engines' caches, or both — one project's or every project's — and nothing
+/// else.
+pub fn podman_prune_volumes(project: Option<&Path>, home: bool, engine: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        podman::prune_volumes(project, home, engine)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (project, home, engine);
         bail!("the docker sandbox runs on Linux only")
     }
 }
@@ -1205,6 +1236,16 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     // engine) builds a policy that grants them.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     state_dirs::prepare_state_dirs(&spec)?;
+    // A client that downloads ripgrep on first use (OpenCode) is given the
+    // pinned one, last on its `PATH` and granted read and execute: its own
+    // download needs a host the network profile may not allow. Best effort.
+    let rg_dir = match tokio::task::block_in_place(|| pinned::ensure_native_rg(&spec.command)) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("ssai: the sandbox's ripgrep is not given to {} ({e:#})", spec.command);
+            None
+        }
+    };
     // FreeBSD: a helper killed in raw mode must not leave the terminal so.
     #[cfg(target_os = "freebsd")]
     let _terminal = freebsd::TerminalGuard::save();
@@ -1218,7 +1259,8 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
             let path = windows::run::shared_ca_bundle(&pem)?;
             point_at_ca_bundle(&mut spec, &path);
         }
-        let dirs = windows::run::prepare(&mut spec)?;
+        let mut dirs = windows::run::prepare(&mut spec)?;
+        dirs.tools.extend(rg_dir.iter().cloned());
         // It may ask at the terminal and wait on another run's record lock
         // (a whole project's first grant): off the runtime's workers.
         let project = tokio::task::block_in_place(|| windows::run::grant(&spec, &ready.record.account_sid, &dirs))?;
@@ -1282,6 +1324,11 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     #[cfg(unix)]
     let mut signals = RunSignals::take()?;
     let mut env = sandbox_env(&spec, guard_port, &|k| inherited_value(&spec.cwd, k));
+    if let Some(dir) = &rg_dir {
+        let given = env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| std::ffi::OsString::from(v));
+        let path = pinned::path_with_last(given.or_else(|| std::env::var_os("PATH")).as_deref(), dir)?;
+        env.push(("PATH".to_string(), path.to_string_lossy().into_owned()));
+    }
     // (On Windows, resolved and prepared by the grant above.)
     #[cfg(not(windows))]
     let project = {
@@ -2168,7 +2215,7 @@ mod tests {
         spec.command = "claude".into();
         assert!(EnginePlan::for_launch(&spec).unwrap().is_none());
         spec.command = "opencode".into();
-        spec.args = vec!["mcp".into(), "list".into()];
+        spec.args = vec!["mcp".into(), "add".into(), "x".into()];
         assert!(EnginePlan::for_launch(&spec).unwrap().is_none());
     }
 

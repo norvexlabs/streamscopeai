@@ -79,12 +79,13 @@ operator's `--values` starting point.
 |---|---|
 | `postgres.mode` | `external` (default; the two URLs from the Secret, `DB_MANAGE_APP_ROLE=false`), `embedded` (single-pod StatefulSet + PVC, eval only; URLs built from the generated passwords), `cnpg` (a CloudNativePG `Cluster`; both URLs built from the release's two passwords, which the cluster's roles take, no superuser) |
 | `postgres.cnpg.backup`, `postgres.cnpg.recovery` | `cnpg` only: the Barman Cloud Plugin `ObjectStore` spec rendered as given, with the cluster's WAL archiver and a `ScheduledBackup` (`schedule`, `serverName`); `recovery` bootstraps the cluster from a store (`serverName` required, optional `recoveryTarget`) instead of `initdb`. The render fails without the plugin's resource, or when a restored cluster would archive into the folder it restores from |
+| `postgres.cnpg.monitoring` | `cnpg` only: `enablePodMonitor` renders a `PodMonitor` for the metrics exporter each CloudNativePG instance runs (rather than the Cluster's deprecated field of that name), with `podMonitorLabels` |
 | `postgres.manageAppRole` | override `DB_MANAGE_APP_ROLE` (default: true only for `embedded`) |
 | `hostnames.{adminUi,proxy,adminApi}` | the Ingress hosts (`adminApi` empty: co-hosted behind the UI origin) |
 | `ingress.*` | class, cert-manager issuer, `hsts`, `proxyTimeoutSeconds` (900: outlasts the gateway's longest capacity hold) |
 | `adminApi.replicas`, `proxy.replicas`, `*.autoscaling.*`, `*.workerThreads` | scale and per-pod CPU sizing |
 | `adminApi.authMode`, `headerAuth*` | proxy-authenticated mode; `headerAuthTrustedProxy` is required with `authMode: header` (render fails without it) |
-| `metrics.*` | the dedicated metrics port (9464, `0` disables), `scrapeNamespaceSelector`, `serviceMonitor` |
+| `metrics.*` | the dedicated metrics port (9464, `0` disables), `scrapeNamespaceSelector`, `serviceMonitor`; `prometheusRule.enabled` renders the product's recording rules and alerts as a `PrometheusRule` (`labels`: what your Prometheus selects rules by); `grafanaDashboards.enabled` renders the Overview, Gateway and Control plane dashboards as ConfigMaps for Grafana's dashboard sidecar (`labels`, default `grafana_dashboard: "1"`; `annotations`, e.g. a folder; `namespace`). The rules and dashboards are the chart's own copies (`files/`) of the ones published with the monitoring documentation |
 | `networkPolicy.*` | opt-in default-deny posture, `ingressNamespace`, `extraEgress` (an extension served on a port other than 80/443, e.g. an in-cluster search or classifier service, needs its port here) |
 | `imagePullSecrets` | extra pull Secrets, for a mirror |
 

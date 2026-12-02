@@ -5514,12 +5514,20 @@ pub async fn finalize_audit(
         }
     }
 
-    // /metrics outcome: final status class + total latency from forward start.
-    // One call per finalized request — the single chat-path completion point
-    // covering stream + non-stream.
-    state
-        .proxy_stats
-        .record_request_outcome(audit.status_code.unwrap_or(0), Some(audit.latency_total_ms));
+    // /metrics: what the record counts — the latency from forward start too —
+    // one call per finalized request, the single chat-path completion point
+    // covering stream + non-stream. The record's error category is what the
+    // request ended on: the request's outcome reports it, after a stream's
+    // body has ended (this runs in the stream's audit task) or before a
+    // buffered answer is returned.
+    let completion = crate::proxy::Completion {
+        forwarded: transform_state.pipeline_path != Some("analyze"),
+        ..crate::proxy::Completion::of(&audit)
+    };
+    state.proxy_stats.record_completion(&completion);
+    if let Some(outcome) = &meta.outcome {
+        outcome.report(crate::proxy::outcome::Reason::of_llm_category(audit.error_category.as_deref()));
+    }
 
     // Read off the record before it moves into the audit channel. The budget
     // must accrue exactly what the row reports — completion cost plus the

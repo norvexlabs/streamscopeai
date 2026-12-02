@@ -13,8 +13,8 @@
   import { onRefresh, usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { refreshCycle } from '#lib/refreshCycle.svelte.js';
   import { thref } from '#lib/tenant.js';
-  import { formatCount, formatDuration, formatShare, formatTokens } from '#lib/formatters.js';
-  import { ENDPOINT_STATUS, SERVER_HEALTH, endpointStatus, sentOf, serverHealthReason } from '#lib/endpoints.js';
+  import { formatCount, formatDuration, formatShare, formatTimeAgo, formatTokens } from '#lib/formatters.js';
+  import { ENDPOINT_STATUS, SERVER_HEALTH, breakerTitle, endpointStatus, isOutOfRotation, sentOf, serverHealthReason } from '#lib/endpoints.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
@@ -546,6 +546,17 @@
   const kvNow = $derived(
     liveEndpoints.map((e) => e.live?.engine?.kv_usage).filter((v): v is number => v != null).reduce<number | null>((a, b) => Math.max(a ?? 0, b), null),
   );
+  // What the KV share is a share of: each engine's cache in tokens, and its
+  // data-parallel ranks where it has more than one.
+  const kvSizeNote = $derived.by(() => {
+    const engines = liveEndpoints.flatMap((e) => (e.live?.engine ? [e.live.engine] : []));
+    const caps = engines.map((e) => e.kv_capacity_tokens).filter((v): v is number => v != null);
+    if (!caps.length) return '';
+    const [lo, hi] = [Math.min(...caps), Math.max(...caps)];
+    const size = lo === hi ? formatTokens(lo) : `${formatTokens(lo)}–${formatTokens(hi)}`;
+    const ranks = Math.max(...engines.map((e) => e.ranks ?? 1));
+    return ` of ${size} tokens${engines.length > 1 ? ' per engine' : ''}${ranks > 1 ? ` · up to ${formatCount(ranks)} ranks` : ''}`;
+  });
   // Held now, per class.
   const heldNote = $derived.by(() => {
     const now = nowLive;
@@ -604,6 +615,23 @@
       { key: `${d.key}c`, label: `${d.label} · prompt computed`, color: d.color, dashArray: '1,3' },
     ]),
   );
+  // The tokens of the requests that finished, counted when each ended: answer
+  // solid, prompt dashed. A long answer lands here whole in the bucket it
+  // ended in, where the card above spreads it over the buckets it was made in.
+  const finishedRowsOf = (side: Side) =>
+    pairRows(
+      counterRows(side, (s, i) => s.engine_finished_generation_tokens_per_s[i]),
+      counterRows(side, (s, i) => s.engine_finished_prompt_tokens_per_s[i]),
+      'b',
+    );
+  const finishedRecent = $derived(finishedRowsOf('recent'));
+  const finishedHistory = $derived(finishedRowsOf('history'));
+  const finishedSeries = $derived<ChartSeries[]>(
+    engineDefs.flatMap((d) => [
+      { key: d.key, label: `${d.label} · answer`, color: d.color },
+      { key: `${d.key}b`, label: `${d.label} · prompt`, color: d.color, dashArray: '4,3' },
+    ]),
+  );
   // Time between tokens rides the tooltip: tens of milliseconds on a card of
   // seconds would draw as a flat line on the axis.
   const insideRowsOf = (side: Side) =>
@@ -641,15 +669,24 @@
   );
   const itlNote = $derived(
     itlTarget != null
-      ? `${itlAuto ? 'automatic target' : 'target'} ${formatDuration(itlTarget)}, held against the median, which leaves out the pauses for new prompts that the mean counts`
+      ? `${itlAuto ? 'automatic target' : 'target'} ${formatDuration(itlTarget)}, held against the median drawn here; the mean, in the tooltip, counts the pauses for new prompts`
       : 'automatic target learning (needs time between tokens at low load)',
   );
-  const itlRowsOf = (side: Side) => counterRows(side, (s, i) => s.engine_itl_ms[i]);
+  // The median is drawn — what the target is held against; the mean, which
+  // the pauses for new prompts inflate, rides the tooltip under its name.
+  const itlRowsOf = (side: Side) =>
+    pairRows(
+      counterRows(side, (s, i) => s.engine_itl_median_ms[i]),
+      counterRows(side, (s, i) => s.engine_itl_ms[i]),
+      'm',
+    );
   const itlRecent = $derived(itlRowsOf('recent'));
   const itlHistory = $derived(itlRowsOf('history'));
-  const itlSeries = $derived<ChartSeries[]>(
-    engineDefs.map((d) => ({ key: d.key, label: `${d.label} · between tokens`, color: d.color })),
-  );
+  const itlSeries = $derived<ChartSeries[]>([
+    ...engineDefs.map((d) => ({ key: d.key, label: `${d.label} · median`, color: d.color })),
+    ...engineDefs.map((d) => ({ key: `${d.key}m`, label: `${d.label} · mean`, color: d.color, tooltipOnly: true })),
+  ]);
+  const itlIn = (side: Side) => paneHas(side, (s) => s.engine_itl_median_ms) || paneHas(side, (s) => s.engine_itl_ms);
   // The target as set now, marked like the in-flight limits — a rule, not a
   // series, so a far-off target does not flatten the measured lines.
   const itlReferences = $derived(
@@ -674,6 +711,7 @@
         cut: sum((s) => s.adaptive_cut_preemption, (s) => s.adaptive_cut_kv_full),
         cut_preemption: sum((s) => s.adaptive_cut_preemption),
         cut_kv_full: sum((s) => s.adaptive_cut_kv_full),
+        idle_restart: sum((s) => s.adaptive_idle_restarts),
       };
     });
   };
@@ -685,6 +723,7 @@
     { key: 'cut', label: 'Backed off', color: 'var(--error)' },
     { key: 'cut_preemption', label: 'Backed off · engine preempted', color: 'var(--error)', tooltipOnly: true },
     { key: 'cut_kv_full', label: 'Backed off · KV cache full', color: 'var(--error)', tooltipOnly: true },
+    { key: 'idle_restart', label: 'Restarted after idle', color: 'var(--text-tertiary)', dashArray: '1,3' },
   ];
   const decided = (s: LoadSeries) => s.adaptive_grew;
   const learnsLimit = $derived((server?.adaptive_concurrency ?? false) || eitherHas(decided));
@@ -706,6 +745,8 @@
   // Shown only when they say something: a card of zeros teaches nothing.
   const preemptionsSeen = $derived(eitherHas((s) => s.engine_preemptions_per_min, true));
   const prefixPublished = $derived(eitherHas((s) => s.engine_prefix_hit_rate));
+  // Not every engine publishes the finished-request counters.
+  const finishedPublished = $derived(eitherHas((s) => s.engine_finished_generation_tokens_per_s));
 
   // Any reading at all: an idle engine reads 0 and must draw a zero line, not
   // the empty state — zero is a reading, a gap is not.
@@ -915,7 +956,7 @@
             formatY={formatKv}
             yFloor={1}
             {hourly}
-            recent={{ rows: kvRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !recentReads('engine_kv_usage'), note: kvNow != null ? `now ${formatKv(kvNow)}` : undefined }}
+            recent={{ rows: kvRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !recentReads('engine_kv_usage'), note: kvNow != null ? `now ${formatKv(kvNow)}${kvSizeNote}` : undefined }}
             history={{ rows: kvHistory, label: periodLabel, empty: !periodReads('engine_kv_usage') }}
             legend
           />
@@ -962,6 +1003,17 @@
             history={{ rows: tokenHistory, label: periodLabel, empty: !paneHas('history', (s) => s.engine_generation_tokens_per_s) }}
             legend
           />
+          {#if finishedPublished}
+            <LiveHistoryChart
+              title="Tokens of finished requests per second"
+              series={finishedSeries}
+              formatY={formatCount}
+              {hourly}
+              recent={{ rows: finishedRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', (s) => s.engine_finished_generation_tokens_per_s) }}
+              history={{ rows: finishedHistory, label: periodLabel, empty: !paneHas('history', (s) => s.engine_finished_generation_tokens_per_s) }}
+              legend
+            />
+          {/if}
           <LiveHistoryChart
             title="Inside the engine (mean)"
             series={insideSeries}
@@ -973,12 +1025,12 @@
           />
           {#if learnsLimit && itlSetting != null && itlSetting.type !== 'off'}
             <LiveHistoryChart
-              title="Time between tokens (mean)"
+              title="Time between tokens (median)"
               series={itlSeries}
               formatY={formatDuration}
               {hourly}
-              recent={{ rows: itlRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', (s) => s.engine_itl_ms), note: itlNote }}
-              history={{ rows: itlHistory, label: periodLabel, empty: !paneHas('history', (s) => s.engine_itl_ms) }}
+              recent={{ rows: itlRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !itlIn('recent'), note: itlNote }}
+              history={{ rows: itlHistory, label: periodLabel, empty: !itlIn('history') }}
               references={itlReferences}
               legend
             />
@@ -1040,7 +1092,7 @@
                 {@const status = endpointStatus(e)}
                 <tr class="border-b border-(--border) last:border-0" data-endpoint-row={e.url}>
                   <td class="px-5 py-3"><Copyable value={e.url} /></td>
-                  <td class="px-3 py-3"><StatusChip {...ENDPOINT_STATUS[status]} {status} /></td>
+                  <td class="px-3 py-3"><StatusChip {...ENDPOINT_STATUS[status]} {status} title={isOutOfRotation(status) ? breakerTitle(e.health, formatTimeAgo(e.health.down_since)) : undefined} /></td>
                   <td class="px-3 py-3 text-right font-mono tabular-nums">{a && t ? formatShare(a.traffic.requests, sentOf(t)) : '--'}</td>
                   <td class="px-3 py-3 text-right font-mono tabular-nums">{a ? formatShare(a.traffic.errors, sentOf(a.traffic)) : '--'}</td>
                   <td class="px-3 py-3 text-right font-mono tabular-nums">{a?.traffic.latency_p95_ms != null ? formatDuration(a.traffic.latency_p95_ms) : '--'}</td>

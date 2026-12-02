@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::config::{DockerConfig, ImageSource, Lifecycle};
 use super::images::{self, Record};
+use crate::sandbox::pinned::Pinned;
 
 /// The label naming the base image an agent layer was built on.
 pub const BASE_LABEL: &str = "ai.streamscope.sandbox-base";
@@ -22,7 +23,7 @@ pub const BASE_LABEL: &str = "ai.streamscope.sandbox-base";
 /// What a run needs from the prepared images.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
-    /// The image the run starts (the agent layer, or the base without one).
+    /// The image the run starts: the agent layer on the base.
     pub image: String,
     pub user: AgentUser,
     /// The image's own environment (`ENV`), which the agent inherits.
@@ -61,10 +62,10 @@ pub fn prepare(root: &Path, config: &DockerConfig, command: &str, npm: Option<&s
     };
     // No user named: the image's root, by id (a name needs a passwd to read).
     let user = agent_user(&base_id, if user.is_empty() { "0" } else { &user })?;
-    // The home (a volume) or the project over the prefix a client is
-    // installed in would hide it, and every later install there. Refused
-    // before the client is installed.
-    if npm.is_some() {
+    // The home (a volume) or the project over the prefix the layer installs
+    // in (the client, the pinned tools) would hide it, and every later
+    // install there. Refused before the layer is built.
+    {
         let workspace = super::workspace(config, root);
         let fixes = [
             ("the agent's home", &user.home, "run as another image user (`remoteUser` / `containerUser`) or use another image"),
@@ -72,7 +73,7 @@ pub fn prepare(root: &Path, config: &DockerConfig, command: &str, npm: Option<&s
         ];
         for (what, path, fix) in fixes {
             if super::config::overlaps(path, AGENT_PREFIX) {
-                bail!("{what} {path} overlaps {AGENT_PREFIX}, where the sandbox installs {command} — {fix}");
+                bail!("{what} {path} overlaps {AGENT_PREFIX}, where the sandbox installs {command} and its tools — {fix}");
             }
         }
     }
@@ -86,11 +87,22 @@ pub fn prepare(root: &Path, config: &DockerConfig, command: &str, npm: Option<&s
         eprintln!("ssai: entry {i} of the image {}'s devcontainer.metadata is skipped — {e:#}", config.source_name())
     })
     .then(config.lifecycle.clone());
-    let image = if npm.is_some() || config.docker {
-        agent_layer(&base_id, npm, config.docker, config.compose.as_ref().is_some_and(|c| !c.side.is_empty()), force)?
-    } else {
-        base_id.clone()
-    };
+    // Every client runs on a layer: the host's certificate authorities and
+    // the pinned tools are in each.
+    let host_store = crate::commands::run::system_ca_pem().ok().flatten();
+    let image = agent_layer(
+        &base_id,
+        npm,
+        config.docker,
+        config.compose.as_ref().is_some_and(|c| !c.side.is_empty()),
+        host_store.as_deref(),
+        force,
+    )?;
+    let baked = inspect(&image, &format!("{{{{index .Config.Labels \"{}\"}}}}", super::trust::HOST_CA_LABEL))?;
+    let now = super::trust::host_store_digest(host_store.as_deref());
+    if let Some(note) = super::trust::host_store_note(&baked, &now, command) {
+        eprintln!("{note}");
+    }
     let env = image_env(&inspect(&image, "{{json .Config.Env}}")?);
     let container_root = super::sweep::Root::for_agent(user.uid, user.gid);
     Ok(Prepared { image, user, env, container_root, base: base_id, lifecycle })
@@ -420,38 +432,98 @@ fn build_hash(root: &Path, config: &DockerConfig) -> Result<String> {
 }
 
 /// The agent layer on the base: Docker Engine when `engine` and the image
-/// has none, and the client `npm` (with the Node runtime it runs on); tagged
-/// by the base's id and the recipe, built when absent (or `force`).
-fn agent_layer(base_id: &str, npm: Option<&str>, engine: bool, compose: bool, force: bool) -> Result<String> {
+/// has none, the host's certificate authorities (`host_store`, this
+/// machine's system store), the pinned tools, and the client `npm` (with the
+/// Node runtime it runs on); tagged by the base's id and the recipe, built
+/// when absent (or `force`). The CAs are a context file the recipe names by a
+/// fixed name, never part of the tag: a changed store is said at each run
+/// ([`super::trust::host_store_note`]), and baked by `ssai sandbox prepare`.
+fn agent_layer(base_id: &str, npm: Option<&str>, engine: bool, compose: bool, host_store: Option<&[u8]>, force: bool) -> Result<String> {
+    // An image with no shell (distroless) takes no `RUN`: only a client with
+    // no package, engine or compose runs on one, and its layer holds the
+    // pinned tools alone — the image keeps its own store. Nothing is read
+    // from it: it cannot say its C library (read as musl, so a glibc-only
+    // pin is left out) nor show its store.
+    let shell = npm.is_some() || engine || compose || has_shell(base_id);
+    let musl = if shell { image_is_musl(base_id)? } else { true };
     let node = match npm {
-        Some(_) => Some(NodeDist::for_image(base_id)?),
+        Some(_) => Some(NodeDist::new(std::env::consts::ARCH, musl)?),
         None => None,
     };
     let compose = if compose { Some(ComposeDist::new(std::env::consts::ARCH)?) } else { None };
-    // The host's store for the client's `npm install` (a TLS-inspecting
-    // proxy's root is in it). Best effort: none readable, none passed — nor
-    // one whose path podman's comma-separated `--secret` could not carry.
-    let build_dir = crate::state::cache_dir()?.join("sandbox-build");
-    let host_ca = match node {
-        Some(_) if super::plan::mountable(&build_dir.to_string_lossy()) => {
-            crate::commands::run::system_ca_pem().ok().flatten().filter(|pem| !pem.is_empty())
-        }
-        _ => None,
+    let recipe_for = |tools: &[&crate::sandbox::pinned::Pinned]| {
+        let recipe = layer_dockerfile(base_id, npm.zip(node.as_ref()), engine, compose.as_ref(), tools);
+        if shell { recipe } else { recipe.replace(&super::trust::ca_step(), "") }
     };
-    let recipe = layer_dockerfile(base_id, npm.zip(node.as_ref()), engine, compose.as_ref(), host_ca.is_some());
-    let tag = layer_tag(npm, engine, base_id, &recipe);
-    if !force && exists(&tag)? {
-        return Ok(tag);
+    let all_tools = crate::sandbox::pinned::container_tools(std::env::consts::ARCH, musl);
+    // A run takes the layer there is — every pinned tool, else one built
+    // when some could not be fetched (which `ssai sandbox prepare` rebuilds
+    // whole): an ordinary run never rebuilds, or it would reinstall the
+    // client at its latest release.
+    if !force {
+        let n = all_tools.len();
+        let mut masks: Vec<u32> = (0..1u32 << n).collect();
+        masks.sort_by_key(|m| std::cmp::Reverse(m.count_ones()));
+        for mask in masks {
+            let some: Vec<&crate::sandbox::pinned::Pinned> =
+                all_tools.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, t)| *t).collect();
+            let tag = layer_tag(npm, engine, base_id, &recipe_for(&some));
+            if exists(&tag)? {
+                if some.len() < n {
+                    eprintln!("ssai: the docker sandbox's image lacks some pinned tools — `ssai sandbox prepare` adds them");
+                }
+                return Ok(tag);
+            }
+        }
     }
-    let what: Vec<&str> =
-        [engine.then_some("Docker Engine (when the image has none)"), compose.as_ref().map(|_| "compose"), npm].into_iter().flatten().collect();
+    // The pinned tools are best effort, as on the native tiers: one that
+    // cannot be fetched (github.com out of reach) is left out of the layer,
+    // said — the run never fails for it.
+    let tools: Vec<&crate::sandbox::pinned::Pinned> = all_tools
+        .into_iter()
+        .filter(|t| match t.fetch() {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("ssai: {} is not added to the docker sandbox's image ({e:#})", t.tool);
+                false
+            }
+        })
+        .collect();
+    let recipe = recipe_for(&tools);
+    let tag = layer_tag(npm, engine, base_id, &recipe);
+    let tool_names: Vec<&str> = tools.iter().map(|t| t.tool).collect();
+    let tool_names = tool_names.join(", ");
+    let what: Vec<&str> = [
+        engine.then_some("Docker Engine (when the image has none)"),
+        compose.as_ref().map(|_| "compose"),
+        shell.then_some("your machine's certificate authorities"),
+        (!tools.is_empty()).then_some(tool_names.as_str()),
+        npm,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     eprintln!("ssai: installing {} into the docker sandbox's image", what.join(" and "));
+    if !shell {
+        eprintln!("ssai: the image has no shell (/bin/sh): your machine's certificate authorities are not added to it");
+    }
+    // The CAs the image lacks: the base's own store, read before the build.
+    let host_text = host_store.map(String::from_utf8_lossy).unwrap_or_default();
+    let image_store = if !shell {
+        String::new()
+    } else {
+        super::trust::BUNDLE_PATHS
+            .iter()
+            .map(|p| image_file(base_id, p))
+            .find(|r| !r.as_ref().is_ok_and(|t| t.is_empty()))
+            .transpose()?
+            .unwrap_or_default()
+    };
+    let missing = super::trust::certs_missing(&host_text, &image_store);
     // An empty, private context (the Dockerfile comes on stdin): created
-    // new, never one that already exists. It holds only the Node archive and
-    // the compose CLI.
+    // new, never one that already exists. It holds only the Node archive,
+    // the compose CLI, the pinned tools and the CAs to add.
     let context = private_build_dir("layer")?;
-    // The secret's source sits beside the context, never in it.
-    let secret = context.with_extension("host-ca.pem");
     let built = (|| {
         if let Some(node) = &node {
             let archive = node.fetch()?;
@@ -461,15 +533,18 @@ fn agent_layer(base_id: &str, npm: Option<&str>, engine: bool, compose: bool, fo
             let binary = compose.fetch()?;
             std::fs::copy(&binary, context.join(compose.file())).context("put the compose CLI in the build context")?;
         }
-        if let Some(pem) = &host_ca {
-            std::fs::write(&secret, pem).context("write the host's CA store for the build")?;
+        let tools_dir = context.join(TOOLS_CONTEXT);
+        std::fs::create_dir_all(&tools_dir).context("create the tools' build context")?;
+        for tool in &tools {
+            tool.extract_into(&tools_dir).with_context(|| format!("put {} in the build context", tool.tool))?;
         }
+        super::trust::write_ca_context(&context, &missing, &super::trust::certs_missing(&host_text, ""))?;
         // A forced rebuild skips the layer cache, or the cached `npm install`
         // step would keep the release it installed last time.
         let mut child = Command::new("podman")
             .args(["build", "-t", &tag, "--label", &format!("{BASE_LABEL}={base_id}"), "-f", "-"])
+            .args(["--label", &format!("{}={}", super::trust::HOST_CA_LABEL, if shell { super::trust::host_store_digest(host_store) } else { super::trust::UNBAKED.to_string() })])
             .args(force.then_some("--no-cache"))
-            .args(host_ca.as_ref().map(|_| format!("--secret=id={HOST_CA_SECRET},src={}", secret.display())))
             .arg(&context)
             .stdin(Stdio::piped())
             .spawn()
@@ -488,12 +563,12 @@ fn agent_layer(base_id: &str, npm: Option<&str>, engine: bool, compose: bool, fo
         written
     })();
     let _ = std::fs::remove_dir_all(&context);
-    let _ = std::fs::remove_file(&secret);
     built.map(|()| tag)
 }
 
 /// `localhost/ssai-agent-<name>:<base id, 12 hex>-<recipe, 8 hex>`: named
-/// by the package (`engine` without one; `<package>-with-engine` with both),
+/// by the package (`engine` without one, `base` with neither;
+/// `<package>-with-engine` with both),
 /// which `run` and `sandbox prepare` resolve alike whatever name the client
 /// is launched by; the recipe is in the tag, so a layer an earlier `ssai`
 /// built another way is never taken for this one. A layer with an engine and
@@ -501,7 +576,7 @@ fn agent_layer(base_id: &str, npm: Option<&str>, engine: bool, compose: bool, fo
 /// engine, keep a layer each.
 fn layer_tag(package: Option<&str>, engine: bool, base_id: &str, recipe: &str) -> String {
     let name: String = package
-        .unwrap_or("engine")
+        .unwrap_or(if engine { "engine" } else { "base" })
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
         .collect();
@@ -555,10 +630,6 @@ impl NodeDist {
         Ok(Self { arch, libc, sha256 })
     }
 
-    fn for_image(base_id: &str) -> Result<Self> {
-        Self::new(std::env::consts::ARCH, image_is_musl(base_id)?)
-    }
-
     /// `node-v…-linux-x64[-musl]`: the archive's top directory.
     fn dir(&self) -> String {
         format!("node-{NODE_VERSION}-linux-{}{}", self.arch, self.libc)
@@ -576,50 +647,8 @@ impl NodeDist {
     /// The archive, from this machine's cache or downloaded into it; its
     /// checksum verified either way.
     fn fetch(&self) -> Result<PathBuf> {
-        fetch_pinned("sandbox-node", &self.file(), &self.url(), self.sha256, NODE_ARCHIVE_CAP, &format!("Node {NODE_VERSION}"))
+        crate::sandbox::pinned::fetch_pinned("sandbox-node", &self.file(), &self.url(), self.sha256, NODE_ARCHIVE_CAP, &format!("Node {NODE_VERSION}"))
     }
-}
-
-/// `file`, from this machine's cache dir `cache` or downloaded from `url`
-/// into it (at most `cap` bytes); its SHA-256 checked against `sha256`
-/// either way, a mismatch never used.
-fn fetch_pinned(cache: &str, file: &str, url: &str, sha256: &str, cap: usize, what: &str) -> Result<PathBuf> {
-    let dir = crate::state::cache_dir()?.join(cache);
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = dir.join(file);
-    if let Ok(bytes) = std::fs::read(&path)
-        && hex::encode(Sha256::digest(&bytes)) == sha256
-    {
-        return Ok(path);
-    }
-    eprintln!("ssai: downloading {what} for the docker sandbox ({url})");
-    let owned = url.to_string();
-    let bytes = std::thread::spawn(move || -> Result<Vec<u8>> {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        rt.block_on(async {
-            let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?;
-            let mut resp = client.get(&owned).send().await?.error_for_status()?;
-            let mut body = Vec::new();
-            while let Some(chunk) = resp.chunk().await? {
-                if body.len() + chunk.len() > cap {
-                    bail!("{owned} is larger than the file it should be");
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(body)
-        })
-    })
-    .join()
-    .map_err(|_| anyhow::anyhow!("the download of {what} stopped"))?
-    .with_context(|| format!("download {url}"))?;
-    let got = hex::encode(Sha256::digest(&bytes));
-    if got != sha256 {
-        bail!("{url} does not match its pinned checksum (got {got}) — not used");
-    }
-    let part = dir.join(format!("{file}.part-{}", std::process::id()));
-    std::fs::write(&part, &bytes).with_context(|| format!("write {}", part.display()))?;
-    std::fs::rename(&part, &path).with_context(|| format!("write {}", path.display()))?;
-    Ok(path)
 }
 
 /// Where the agent layer installs the compose CLI a compose-based
@@ -663,7 +692,7 @@ impl ComposeDist {
     }
 
     fn fetch(&self) -> Result<PathBuf> {
-        fetch_pinned("sandbox-compose", &format!("{}-{COMPOSE_VERSION}", self.file()), &self.url(), self.sha256, COMPOSE_CAP, &format!("compose {COMPOSE_VERSION}"))
+        crate::sandbox::pinned::fetch_pinned("sandbox-compose", &format!("{}-{COMPOSE_VERSION}", self.file()), &self.url(), self.sha256, COMPOSE_CAP, &format!("compose {COMPOSE_VERSION}"))
     }
 }
 
@@ -733,27 +762,35 @@ const ENGINE_INSTALL: &str = "if ! command -v dockerd >/dev/null 2>&1; then \
     fi; \
   fi";
 
-/// The build secret the host's system store is handed to the layer's build as.
-const HOST_CA_SECRET: &str = "ssai-host-ca";
+/// Where the layer puts the pinned tools (ripgrep, uv): LAST on the agent's
+/// `PATH`, so an image's own copy of each wins.
+pub const TOOLS_BIN: &str = "/opt/ssai-agent/tools/bin";
+/// The build context's folder holding them.
+const TOOLS_CONTEXT: &str = "ssai-tools";
+/// `PATH` in an image that sets none.
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// The layer's recipe: the engine when asked for, then the client with its
-/// Node, the client package's own install scripts approved by name (npm 12
-/// skips an unapproved one, and a client such as OpenCode then cannot start);
-/// the base, `engine` and `client` alone, so every name the client is
-/// launched by builds (and finds) the same layer. The client's commands are
-/// put first on `PATH` as wrappers running it on the layer's Node; that Node
-/// is last on `PATH`, so the project's own `node` wins and an image without
-/// one still has `node`, `npm` and `npx` (an `npx` MCP server, say).
+/// The layer's recipe: the engine when asked for, the host's certificate
+/// authorities ([`super::trust::ca_step`]), the compose CLI, the pinned
+/// `tools`, then the client with its Node, the client package's own install
+/// scripts approved by name (npm 12 skips an unapproved one, and a client
+/// such as OpenCode then cannot start); the base, `engine` and `client`
+/// alone, so every name the client is launched by builds (and finds) the
+/// same layer. The client's commands are put first on `PATH` as wrappers
+/// running it on the layer's Node; that Node is last on `PATH`, so the
+/// project's own `node` wins and an image without one still has `node`,
+/// `npm` and `npx` (an `npx` MCP server, say); the tools after it, so an
+/// image's own `rg` or `uv` wins.
 ///
-/// With `host_trust`, the client's `npm install` also trusts the host's
-/// system store, handed in as the [`HOST_CA_SECRET`] build secret — never a
-/// layer of the image — beside the image's own `NODE_EXTRA_CA_CERTS`, which
-/// Node would otherwise drop (it reads one such file).
-fn layer_dockerfile(base_id: &str, client: Option<(&str, &NodeDist)>, engine: bool, compose: Option<&ComposeDist>, host_trust: bool) -> String {
+/// The client's `npm install` trusts the baked bundle beside the image's own
+/// `NODE_EXTRA_CA_CERTS`, which Node would otherwise drop (it reads one such
+/// file).
+fn layer_dockerfile(base_id: &str, client: Option<(&str, &NodeDist)>, engine: bool, compose: Option<&ComposeDist>, tools: &[&Pinned]) -> String {
     let mut df = format!("FROM {base_id}\nUSER root\n");
     if engine {
         df.push_str(&format!("RUN set -e; {ENGINE_INSTALL}\n"));
     }
+    df.push_str(&super::trust::ca_step());
     if let Some(c) = compose {
         df.push_str(&format!(
             "# compose {sha}\nCOPY {file} {COMPOSE_BIN}\n\
@@ -763,40 +800,58 @@ fn layer_dockerfile(base_id: &str, client: Option<(&str, &NodeDist)>, engine: bo
             plugins = Path::new(COMPOSE_PLUGIN).parent().map(|p| p.display().to_string()).unwrap_or_default(),
         ));
     }
-    if let Some((package, node)) = client {
-        let musl = if node.libc.is_empty() { "" } else { "command -v apk >/dev/null 2>&1 && apk add --no-cache libstdc++ libgcc; " };
-        let (mount, trust, untrust) = if host_trust {
-            (
-                format!("--mount=type=secret,id={HOST_CA_SECRET} "),
-                format!(
-                    "ca=/run/secrets/{HOST_CA_SECRET}; \
-                     if [ -n \"${{NODE_EXTRA_CA_CERTS:-}}\" ] && [ -r \"$NODE_EXTRA_CA_CERTS\" ]; then \
-                       {{ cat \"$NODE_EXTRA_CA_CERTS\"; echo; cat \"$ca\"; }} > /tmp/ssai-node-ca.pem; ca=/tmp/ssai-node-ca.pem; \
-                     fi; "
-                ),
-                "rm -f /tmp/ssai-node-ca.pem; ",
-            )
-        } else {
-            (String::new(), String::new(), "")
-        };
-        let node_ca = if host_trust { "NODE_EXTRA_CA_CERTS=$ca " } else { "" };
-        df.push_str(&format!(
-            "# node {sha}\nADD {file} {AGENT_PREFIX}/\n\
-             RUN {mount}set -e; {trust}{musl}mv {AGENT_PREFIX}/{dir} {AGENT_PREFIX}/node; \
-             {node_ca}PATH={AGENT_PREFIX}/node/bin:$PATH npm install -g --no-update-notifier --allow-scripts={package} --prefix {AGENT_PREFIX}/client {package}@latest; \
-             {untrust}mkdir -p {AGENT_PREFIX}/bin; \
-             for f in {AGENT_PREFIX}/client/bin/*; do n=${{f##*/}}; \
-               if head -n 1 \"$f\" | grep -q node; then \
-                 printf '#!/bin/sh\\nexec {AGENT_PREFIX}/node/bin/node \"%s\" \"$@\"\\n' \"$f\" > {AGENT_PREFIX}/bin/$n; chmod 755 {AGENT_PREFIX}/bin/$n; \
-               else ln -s \"$f\" {AGENT_PREFIX}/bin/$n; fi; \
-             done\n\
-             ENV PATH={AGENT_PREFIX}/bin:${{PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}:{AGENT_PREFIX}/node/bin\n",
-            sha = node.sha256,
-            file = node.file(),
-            dir = node.dir(),
-        ));
+    if !tools.is_empty() {
+        // The pins are in the recipe: a new pin is a new layer.
+        for t in tools {
+            df.push_str(&format!("# {} {} {} {}\n", t.tool, t.version, t.stem, t.sha256));
+        }
+        df.push_str(&format!("COPY {TOOLS_CONTEXT}/ {TOOLS_BIN}/\n"));
     }
+    let tools_path = if tools.is_empty() { String::new() } else { format!(":{TOOLS_BIN}") };
+    let Some((package, node)) = client else {
+        if !tools.is_empty() {
+            df.push_str(&format!("ENV PATH=${{PATH:-{DEFAULT_PATH}}}{tools_path}\n"));
+        }
+        return df;
+    };
+    let musl = if node.libc.is_empty() { "" } else { "command -v apk >/dev/null 2>&1 && apk add --no-cache libstdc++ libgcc; " };
+    df.push_str(&format!(
+        "# node {sha}\nADD {file} {AGENT_PREFIX}/\n\
+         RUN set -e; ca={baked}; \
+         if [ -n \"${{NODE_EXTRA_CA_CERTS:-}}\" ] && [ -r \"$NODE_EXTRA_CA_CERTS\" ]; then \
+           {{ cat \"$NODE_EXTRA_CA_CERTS\"; echo; cat \"$ca\"; }} > /tmp/ssai-node-ca.pem; ca=/tmp/ssai-node-ca.pem; \
+         fi; \
+         {musl}mv {AGENT_PREFIX}/{dir} {AGENT_PREFIX}/node; \
+         NODE_EXTRA_CA_CERTS=$ca PATH={AGENT_PREFIX}/node/bin:$PATH npm install -g --no-update-notifier --allow-scripts={package} --prefix {AGENT_PREFIX}/client {package}@latest; \
+         rm -f /tmp/ssai-node-ca.pem; mkdir -p {AGENT_PREFIX}/bin; \
+         for f in {AGENT_PREFIX}/client/bin/*; do n=${{f##*/}}; \
+           if head -n 1 \"$f\" | grep -q node; then \
+             printf '#!/bin/sh\\nexec {AGENT_PREFIX}/node/bin/node \"%s\" \"$@\"\\n' \"$f\" > {AGENT_PREFIX}/bin/$n; chmod 755 {AGENT_PREFIX}/bin/$n; \
+           else ln -s \"$f\" {AGENT_PREFIX}/bin/$n; fi; \
+         done\n\
+         ENV PATH={AGENT_PREFIX}/bin:${{PATH:-{DEFAULT_PATH}}}:{AGENT_PREFIX}/node/bin{tools_path}\n",
+        sha = node.sha256,
+        file = node.file(),
+        dir = node.dir(),
+        baked = super::trust::BAKED_CA,
+    ));
     df
+}
+
+/// `path` (a `PATH` the project's variables set) keeping the layer's folders
+/// where the layer puts them: the client's (`client`, when installed) first,
+/// the pinned tools (`tools`, when there) last. A folder already on it stays
+/// where it is.
+pub fn layer_path(path: &str, client: Option<&str>, tools: Option<&str>) -> String {
+    let on = |dir: &str| path.split(':').any(|d| d == dir);
+    let mut out = path.to_string();
+    if let Some(dir) = client.filter(|d| !on(d)) {
+        out = format!("{dir}:{out}");
+    }
+    if let Some(dir) = tools.filter(|d| !on(d)) {
+        out = format!("{out}:{dir}");
+    }
+    out
 }
 
 /// The agent user's ids, from the image's `/etc/passwd`, cached per (base id,
@@ -833,6 +888,38 @@ fn ids_cache(base_id: &str, user: &str) -> Option<PathBuf> {
 
 /// `user` (a name, a uid, or `uid:gid`) against a passwd file's text.
 /// A file of the image (empty when it cannot be read).
+/// True when `base_id` runs `/bin/sh`; asked once per image (an image id
+/// names its content), the answer kept beside the C library's.
+fn has_shell(base_id: &str) -> bool {
+    let id = hex::encode(&Sha256::digest(base_id.as_bytes())[..12]);
+    let cache = crate::state::cache_dir().ok().map(|d| d.join("sandbox-shell").join(id));
+    if let Some(text) = cache.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+        match text.trim() {
+            "yes" => return true,
+            "no" => return false,
+            _ => {}
+        }
+    }
+    let shell = Command::new("podman")
+        .args(["run", "--rm", "--pull=never", "--network=none", "--entrypoint=/bin/sh", base_id, "-c", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // Only podman's "not found" / "not executable" (127, 126) says the image
+    // has none; any other failure says nothing about it: a shell, not kept.
+    let answer = match shell.ok().map(|s| (s.success(), s.code())) {
+        Some((true, _)) => true,
+        Some((false, Some(126 | 127))) => false,
+        _ => return true,
+    };
+    if let Some(path) = &cache {
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+        let _ = std::fs::write(path, if answer { "yes" } else { "no" });
+    }
+    answer
+}
+
 fn image_file(base_id: &str, path: &str) -> Result<String> {
     let out = Command::new("podman")
         .args(["run", "--rm", "--pull=never", "--network=none", "--entrypoint=cat", base_id, path])
@@ -1081,28 +1168,66 @@ mod tests {
         assert!(rebuild_needs_prepare(Some(&before), "claude", true).is_ok());
     }
 
-    /// The host's store reaches the client's `npm install` as a build secret,
-    /// beside the image's own Node extra-CA file; without it, no secret is
-    /// mounted (a build given no secret would fail on one it mounts).
+    /// The client's `npm install` trusts the baked bundle beside the image's
+    /// own Node extra-CA file; the CA step comes after the engine (which may
+    /// bring the CA tool) and before the install.
     #[test]
-    fn the_layers_npm_install_trusts_the_hosts_store_beside_the_images_own() {
+    fn the_layers_npm_install_trusts_the_baked_store_beside_the_images_own() {
         let node = NodeDist::new("x86_64", false).unwrap();
-        let df = layer_dockerfile("sha256:aa", Some(("x", &node)), false, None, true);
-        assert!(df.contains("RUN --mount=type=secret,id=ssai-host-ca set -e; "), "{df}");
+        let df = layer_dockerfile("sha256:aa", Some(("x", &node)), true, None, &[]);
+        assert!(df.contains("RUN set -e; ca=/etc/ssai/ca.pem; "), "{df}");
         // A newline between the two: a file ending without one would hide the next certificate.
         assert!(df.contains(r#"{ cat "$NODE_EXTRA_CA_CERTS"; echo; cat "$ca"; } > /tmp/ssai-node-ca.pem"#), "{df}");
         assert!(df.contains("NODE_EXTRA_CA_CERTS=$ca PATH=/opt/ssai-agent/node/bin:$PATH npm install"), "{df}");
         assert!(df.contains("rm -f /tmp/ssai-node-ca.pem"), "{df}");
-        let without = layer_dockerfile("sha256:aa", Some(("x", &node)), false, None, false);
-        assert!(!without.contains("secret") && !without.contains("NODE_EXTRA_CA_CERTS"), "{without}");
-        // Trust changes the recipe, so the two are distinct layers.
-        assert_ne!(layer_tag(Some("x"), false, "sha256:aa", &df), layer_tag(Some("x"), false, "sha256:aa", &without));
+        assert!(!df.contains("secret"), "no build secret: {df}");
+        let (engine, ca, npm) = (df.find("command -v dockerd").unwrap(), df.find("COPY ssai-ca/").unwrap(), df.find("npm install").unwrap());
+        assert!(engine < ca && ca < npm, "{df}");
+    }
+
+    #[test]
+    fn every_client_gets_a_layer_with_the_hosts_cas_and_the_pinned_tools_last_on_path() {
+        let tools = crate::sandbox::pinned::container_tools("x86_64", false);
+        // A client with no npm package and no engine (Goose, Aider, Vibe).
+        let bare = layer_dockerfile("sha256:aa", None, false, None, &tools);
+        assert!(bare.contains(&super::super::trust::ca_step()), "{bare}");
+        for t in &tools {
+            assert!(bare.contains(&format!("# {} {} {} {}\n", t.tool, t.version, t.stem, t.sha256)), "the pin is in the recipe: {bare}");
+        }
+        assert!(bare.contains("COPY ssai-tools/ /opt/ssai-agent/tools/bin/\n"), "{bare}");
+        assert!(bare.ends_with("\nENV PATH=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}:/opt/ssai-agent/tools/bin\n"), "{bare}");
+        assert!(layer_tag(None, false, "abc", &bare).starts_with("localhost/ssai-agent-base:abc-"));
+        // With the client: its commands first, the layer's Node, then the tools.
+        let node = NodeDist::new("x86_64", false).unwrap();
+        let df = layer_dockerfile("sha256:aa", Some(("x", &node)), false, None, &tools);
+        assert!(
+            df.ends_with(":/opt/ssai-agent/node/bin:/opt/ssai-agent/tools/bin\n") && df.contains("ENV PATH=/opt/ssai-agent/bin:"),
+            "{df}"
+        );
+        // A new pin is a new layer.
+        let other = layer_dockerfile("sha256:aa", None, false, None, &tools[..1]);
+        assert_ne!(layer_tag(None, false, "abc", &bare), layer_tag(None, false, "abc", &other));
+        // No tool for this machine: nothing put on PATH.
+        assert!(!layer_dockerfile("sha256:aa", None, false, None, &[]).contains("ENV PATH"));
+    }
+
+    #[test]
+    fn a_projects_path_keeps_the_client_first_and_the_tools_last() {
+        let (client, tools) = (Some("/opt/ssai-agent/bin"), Some(TOOLS_BIN));
+        assert_eq!(layer_path("/usr/bin:/bin", client, tools), "/opt/ssai-agent/bin:/usr/bin:/bin:/opt/ssai-agent/tools/bin");
+        // The image's own `rg` (in /usr/bin) is found before the layer's.
+        let kept = layer_path("/usr/bin", None, tools);
+        assert!(kept.find("/usr/bin").unwrap() < kept.find(TOOLS_BIN).unwrap(), "{kept}");
+        // A PATH that already has them is left as it is.
+        let full = "/opt/ssai-agent/bin:/usr/bin:/opt/ssai-agent/tools/bin";
+        assert_eq!(layer_path(full, client, tools), full);
+        assert_eq!(layer_path("/usr/bin", None, None), "/usr/bin", "a layer without them adds nothing");
     }
 
     #[test]
     fn the_agent_layer_is_tagged_by_its_base_and_installs_the_latest_package() {
         let node = NodeDist::new("x86_64", false).unwrap();
-        let recipe = layer_dockerfile("sha256:0123456789abcdef0123", Some(("@anthropic-ai/claude-code", &node)), false, None, false);
+        let recipe = layer_dockerfile("sha256:0123456789abcdef0123", Some(("@anthropic-ai/claude-code", &node)), false, None, &[]);
         let tag = layer_tag(Some("@anthropic-ai/claude-code"), false, "sha256:0123456789abcdef0123", &recipe);
         let named = "localhost/ssai-agent-anthropic-ai-claude-code:0123456789ab-";
         assert!(tag.starts_with(named) && tag.len() == named.len() + 8, "{tag}");
@@ -1111,6 +1236,7 @@ mod tests {
         // With an engine, another repository; the engine alone, its own.
         assert!(layer_tag(Some("x"), true, "abc", "r").starts_with("localhost/ssai-agent-x-with-engine:abc-"));
         assert!(layer_tag(None, true, "abc", "r").starts_with("localhost/ssai-agent-engine:abc-"));
+        assert!(layer_tag(None, false, "abc", "r").starts_with("localhost/ssai-agent-base:abc-"));
         // Another recipe on the same base is another layer.
         assert_ne!(layer_tag(Some("@anthropic-ai/claude-code"), false, "sha256:0123456789abcdef0123", "FROM x\n"), tag);
         let df = recipe;
@@ -1127,18 +1253,18 @@ mod tests {
         assert!(df.ends_with("\nENV PATH=/opt/ssai-agent/bin:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}:/opt/ssai-agent/node/bin\n"), "{df}");
         assert!(!df.contains("dockerd"), "no engine unless asked: {df}");
         // The engine alone, and with the client: each its own recipe.
-        let engine = layer_dockerfile("sha256:aa", None, true, None, false);
+        let engine = layer_dockerfile("sha256:aa", None, true, None, &[]);
         assert!(engine.contains("command -v dockerd") && engine.contains("docker.io iptables") && !engine.contains("npm"), "{engine}");
-        let both = layer_dockerfile("sha256:aa", Some(("@anthropic-ai/claude-code", &node)), true, None, false);
+        let both = layer_dockerfile("sha256:aa", Some(("@anthropic-ai/claude-code", &node)), true, None, &[]);
         assert!(both.contains("command -v dockerd") && both.contains("npm install"), "{both}");
         // A musl image gets the musl build, and the C++ runtime it needs.
         let musl = NodeDist::new("x86_64", true).unwrap();
-        let df = layer_dockerfile("sha256:aa", Some(("x", &musl)), false, None, false);
+        let df = layer_dockerfile("sha256:aa", Some(("x", &musl)), false, None, &[]);
         assert!(df.contains("-linux-x64-musl.tar.gz") && df.contains("apk add --no-cache libstdc++"), "{df}");
         assert!(musl.url().starts_with("https://unofficial-builds.nodejs.org/"));
         assert!(node.url().starts_with("https://nodejs.org/dist/"));
         // The pin is in the recipe: a new pin is a new layer.
-        assert!(layer_dockerfile("sha256:aa", Some(("x", &node)), false, None, false).contains(node.sha256));
+        assert!(layer_dockerfile("sha256:aa", Some(("x", &node)), false, None, &[]).contains(node.sha256));
         assert!(NodeDist::new("riscv64", false).is_err());
         assert_eq!(NodeDist::new("aarch64", false).unwrap().arch, "arm64");
     }
@@ -1146,11 +1272,11 @@ mod tests {
     #[test]
     fn a_compose_project_layer_installs_the_pinned_compose_cli_as_the_plugin_too() {
         let c = ComposeDist::new("x86_64").unwrap();
-        let df = layer_dockerfile("sha256:aa", None, true, Some(&c), false);
+        let df = layer_dockerfile("sha256:aa", None, true, Some(&c), &[]);
         assert!(df.contains(c.sha256), "the pin is in the recipe, so a new pin is a new layer");
         assert!(df.contains(&format!("COPY docker-compose-linux-x86_64 {COMPOSE_BIN}")), "{df}");
         assert!(df.contains(&format!("ln -sf {COMPOSE_BIN} {COMPOSE_PLUGIN}")), "{df}");
-        assert!(!layer_dockerfile("sha256:aa", None, true, None, false).contains(COMPOSE_BIN));
+        assert!(!layer_dockerfile("sha256:aa", None, true, None, &[]).contains(COMPOSE_BIN));
         assert_eq!(ComposeDist::new("aarch64").unwrap().file(), "docker-compose-linux-aarch64");
         assert!(ComposeDist::new("riscv64").is_err());
         assert!(c.url().ends_with(&format!("/{COMPOSE_VERSION}/docker-compose-linux-x86_64")));

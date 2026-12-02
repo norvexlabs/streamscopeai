@@ -14,6 +14,11 @@
 //!   * a paste-here placeholder (`<paste-your-…-here>`) never overwrites a
 //!     value we did not write: it replaces the live value only when that
 //!     value is exactly what the last run wrote there;
+//!   * a place the caller names as HELD (one that carries an MCP server's
+//!     on/off state) is the developer's once they change it: while the file
+//!     still holds the server's own definition as we wrote it, and no longer
+//!     holds what the last run wrote at that place — another value, or
+//!     nothing — the render does not put ours back ([`merge_holding`]);
 //!   * nothing the user wrote is removed by a re-render. The one removal that
 //!     takes their text is asked for by name ([`merge_withdrawing`]): an
 //!     entry the caller recorded as created by us, withdrawn whole;
@@ -73,13 +78,75 @@ pub fn merge_withdrawing(
     keyed_arrays: &BTreeMap<String, String>,
     withdraw: &[EntryRoot],
 ) -> Result<MergeOutcome> {
+    merge_holding(format, existing, rendered, prev_owned, keyed_arrays, withdraw, &[])
+}
+
+/// A place in a file that carries an MCP server's on/off state, and what
+/// says the server is still the one we wrote there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// A leaf (`entry: None`, a leaf at exactly `path`), or a keyed-array
+    /// entry: a whole entry (a name in a list of servers held off), or — with
+    /// `member` — the entry that defines the server, whose one member carries
+    /// the state.
+    pub state: EntryRoot,
+    /// The top-level member of the `state` entry that carries the state
+    /// (Mistral Vibe's `disabled`): the entry follows the render, and only
+    /// that member is the developer's.
+    pub member: Option<String>,
+    /// The leaves and entries of the server's own definition in the same file
+    /// (its URL, its command…), none of which carries its state. A leaf or
+    /// whole-entry hold applies only while one of them is in the file as the
+    /// last run wrote it: a file deleted, reset, or with the server's
+    /// definition gone is written as the render says. Unused with `member`:
+    /// the entry is the definition, and the hold needs it present.
+    pub anchors: Vec<EntryRoot>,
+    /// The server is defined in ANOTHER file the same render writes (Claude
+    /// Code's `.mcp.json` beside the settings that hold it off), and the
+    /// caller found that definition there as the last run wrote it
+    /// ([`as_written`]): the hold applies as if anchored here — while this
+    /// file still holds something of the last run's as it was written.
+    pub anchored_elsewhere: bool,
+}
+
+/// Whether `existing` (a file of `format`, `None` when absent) holds at `root`
+/// what `prev_owned` records the last run wrote there.
+pub fn as_written(format: TemplateFormat, existing: Option<&str>, prev_owned: &[OwnedLeaf], root: &EntryRoot) -> bool {
+    let Some(text) = existing.filter(|s| !s.trim().is_empty()) else { return false };
+    let Some(recorded) = prev_owned.iter().find(|p| p.path == root.path && p.entry == root.entry) else { return false };
+    let live = match format {
+        TemplateFormat::Json => json::parse_jsonc(text).ok().and_then(|doc| json::live_hash(&doc, root)),
+        TemplateFormat::Yaml => yaml_serde::from_str(text).ok().and_then(|doc| yaml::live_hash(&doc, root)),
+        TemplateFormat::Toml => text.parse::<::toml_edit::DocumentMut>().ok().and_then(|doc| toml::live_hash(&doc, root)),
+        TemplateFormat::Shell | TemplateFormat::Text => None,
+    };
+    live.as_deref() == Some(recorded.value_hash.as_str())
+}
+
+/// [`merge_withdrawing`], with `held` naming the places that carry the on/off
+/// state of an MCP server the render writes ([`Held`]). Where the last run
+/// recorded writing one, the file still holds the server's definition as we
+/// wrote it, and the file no longer holds the value we wrote at that place —
+/// the developer turned the server on or off in the client, by changing the
+/// value or by taking it out — the render's value is not written: the
+/// developer's choice stands, and is named in [`MergeOutcome::kept_edited`].
+/// Anywhere else the render's value is written as usual.
+pub fn merge_holding(
+    format: TemplateFormat,
+    existing: Option<&str>,
+    rendered: &str,
+    prev_owned: &[OwnedLeaf],
+    keyed_arrays: &BTreeMap<String, String>,
+    withdraw: &[EntryRoot],
+    held: &[Held],
+) -> Result<MergeOutcome> {
     match format {
-        TemplateFormat::Json => json::merge(existing, rendered, prev_owned, keyed_arrays, withdraw),
-        TemplateFormat::Toml => toml::merge(existing, rendered, prev_owned, keyed_arrays, withdraw),
+        TemplateFormat::Json => json::merge(existing, rendered, prev_owned, keyed_arrays, withdraw, held),
+        TemplateFormat::Toml => toml::merge(existing, rendered, prev_owned, keyed_arrays, withdraw, held),
         // Value-level YAML round-trip: the user's comments/formatting are NOT
         // preserved (yaml_serde has no in-place editor the way toml_edit
         // is for TOML) — the merge semantics are otherwise identical.
-        TemplateFormat::Yaml => yaml::merge(existing, rendered, prev_owned, keyed_arrays, withdraw),
+        TemplateFormat::Yaml => yaml::merge(existing, rendered, prev_owned, keyed_arrays, withdraw, held),
         // Env-style KEY=VALUE files are produced by tool quirks (Gemini's
         // ~/.gemini/.env), not by template formats — but the writer speaks
         // the format so quirks reuse the same pipeline. They have no arrays
@@ -238,6 +305,62 @@ fn exclusive_subtrees<'a>(own: &[&Vec<&'a str>], depth: usize, base: &[Vec<&str>
     }
 }
 
+/// The leaf paths `held` names as carrying a server's state: the leaves a
+/// render writes there are recorded as such ([`OwnedLeaf::state`]).
+pub(crate) fn state_paths(held: &[Held]) -> Vec<String> {
+    held.iter().filter(|h| h.member.is_none() && h.state.entry.is_none()).map(|h| h.state.path.clone()).collect()
+}
+
+/// The holds of `held` that apply to the file as it stands: a member hold
+/// always (its entry is checked where it is merged), a leaf or whole-entry
+/// hold only while one of its anchors is in the file as the last run wrote
+/// it. `live_hash` reads the hash of what the file holds at a place, the
+/// writer's own hash of a leaf or a keyed entry; it is read BEFORE the
+/// render is merged in.
+pub(crate) fn anchored(
+    held: &[Held],
+    prev_owned: &[OwnedLeaf],
+    live_hash: impl Fn(&EntryRoot) -> Option<String>,
+) -> Vec<Held> {
+    let as_written = |anchor: &EntryRoot| {
+        prev_owned
+            .iter()
+            .find(|p| p.path == anchor.path && p.entry == anchor.entry)
+            .is_some_and(|p| live_hash(anchor).as_deref() == Some(p.value_hash.as_str()))
+    };
+    // A hold anchored in another file still needs THIS file to be the one
+    // the last run wrote: deleted or reset, it holds nothing of ours as we
+    // wrote it, and the render stands.
+    let file_is_ours = || {
+        prev_owned.iter().any(|p| as_written(&EntryRoot { path: p.path.clone(), entry: p.entry.clone() }))
+    };
+    held.iter()
+        .filter(|h| h.member.is_some() || (h.anchored_elsewhere && file_is_ours()) || h.anchors.iter().any(as_written))
+        .cloned()
+        .collect()
+}
+
+/// Whether the developer holds the leaf at `path` against the render: it is
+/// one of `held` (already [`anchored`]), the last run recorded writing it, and
+/// the file no longer holds what it wrote there (`live_hash` is the hash of
+/// the value it holds now, `None` when it holds none).
+pub(crate) fn developer_holds_leaf(held: &[Held], prev_owned: &[OwnedLeaf], path: &str, live_hash: Option<&str>) -> bool {
+    held.iter().any(|h| h.member.is_none() && h.state.entry.is_none() && h.state.path == path)
+        && prev_owned
+            .iter()
+            .any(|p| p.entry.is_none() && p.path == path && Some(p.value_hash.as_str()) != live_hash)
+}
+
+/// The holds `held` names in the keyed array at `path` identified by `key`:
+/// each entry's identity, with the member that carries its state (`None`:
+/// the whole entry).
+pub(crate) fn held_ids(held: &[Held], path: &str, key: &str) -> Vec<(String, Option<String>)> {
+    held.iter()
+        .filter(|h| h.state.path == path)
+        .filter_map(|h| h.state.entry.as_ref().filter(|e| e.key == key).map(|e| (e.id.clone(), h.member.clone())))
+        .collect()
+}
+
 /// Whether `live_hash` is the hash of the value the last run wrote at the
 /// leaf `path` — the one live value a paste-here placeholder may replace.
 pub(crate) fn is_what_we_wrote(prev_owned: &[OwnedLeaf], path: &str, live_hash: &str) -> bool {
@@ -257,6 +380,11 @@ pub(crate) trait KeyedEntry: Clone {
     /// under `keep_filled`, is a paste sentinel the user filled in, which
     /// keeps their value — the rule every leaf follows.
     fn replace_with(&mut self, rendered: &Self, keep_filled: bool);
+    /// Give this entry `from`'s top-level `member`: its value where `from`
+    /// holds one — in place when this entry has the member, else at the
+    /// place it has in `from` among the members both share — and none where
+    /// `from` holds none (or there is no `from`).
+    fn set_member_from(&mut self, from: Option<&Self>, member: &str);
 }
 
 /// A keyed array after the merge.
@@ -302,6 +430,7 @@ pub(crate) fn merge_entries<E: KeyedEntry>(
     rendered: Vec<E>,
     prev_owned: &[OwnedLeaf],
     whole_array: Option<bool>,
+    held: &[(String, Option<String>)],
 ) -> Result<KeyedOutcome<E>> {
     let mut ids: Vec<String> = Vec::with_capacity(rendered.len());
     for entry in &rendered {
@@ -337,17 +466,49 @@ pub(crate) fn merge_entries<E: KeyedEntry>(
     // reads the array in order (the last matching OpenCode policy wins).
     let mut entries = existing;
     for (n, (entry, id)) in rendered.iter().zip(&ids).enumerate() {
+        // A held entry the developer changed or took out since the last run
+        // wrote it stays as they left it.
+        let recorded = prev_owned.iter().find(|p| {
+            p.path == path && p.entry.as_ref().is_some_and(|e| e.key == key && e.id == *id)
+        });
+        let whole_held = held.iter().any(|(h, member)| h == id && member.is_none());
+        if whole_held
+            && let Some(recorded) = recorded
+            && position(&entries, id).is_none_or(|i| entries[i].entry_hash() != recorded.value_hash)
+        {
+            kept_edited.push(format!("{path}[{}]", entry_label(key, id)));
+            continue;
+        }
         match position(&entries, id) {
             Some(i) => {
                 // An entry still exactly as the last run wrote it holds
                 // nothing of the user's: a placeholder the render now puts in
                 // it stands, as it does at a leaf we wrote.
-                let as_written = prev_owned.iter().any(|p| {
-                    p.path == path
-                        && p.entry.as_ref().is_some_and(|e| e.key == key && e.id == *id)
-                        && p.value_hash == entries[i].entry_hash()
-                });
+                let as_written = recorded.is_some_and(|p| p.value_hash == entries[i].entry_hash());
+                // A member that carries the server's state is the
+                // developer's when it alone explains how the entry differs
+                // from what the last run wrote: the entry with that member as
+                // we may have written it — absent, or as the render has it —
+                // hashes back to the record. Anything else follows the render.
+                let live = entries[i].clone();
+                let kept: Vec<&str> = held
+                    .iter()
+                    .filter(|(h, _)| h == id)
+                    .filter_map(|(_, member)| member.as_deref())
+                    .filter(|member| {
+                        let Some(recorded) = recorded.filter(|_| !as_written) else { return false };
+                        [None, Some(entry)].into_iter().any(|written| {
+                            let mut candidate = live.clone();
+                            candidate.set_member_from(written, member);
+                            candidate.entry_hash() == recorded.value_hash
+                        })
+                    })
+                    .collect();
                 entries[i].replace_with(entry, !as_written);
+                for member in kept {
+                    entries[i].set_member_from(Some(&live), member);
+                    kept_edited.push(format!("{path}[{}].{member}", entry_label(key, id)));
+                }
             }
             None => {
                 let before = ids[n + 1..].iter().find_map(|later| position(&entries, later));
@@ -384,6 +545,7 @@ pub(crate) fn merge_entries<E: KeyedEntry>(
             path: path.to_string(),
             entry: Some(OwnedEntry { key: key.to_string(), id }),
             value_hash: entry.entry_hash(),
+            state: false,
         })
         .collect();
     Ok(KeyedOutcome { entries, owned, kept_edited, removed })
@@ -541,7 +703,7 @@ mod tests {
         let keyed: BTreeMap<String, String> = [("/servers".to_string(), "name".to_string())].into();
         let m = merge(TemplateFormat::Json, None, r#"{"a": 1, "servers": [{"name": "gw"}]}"#, &[], &keyed).unwrap();
         assert_eq!(project(TemplateFormat::Json, r#"{"b": 2, "servers": [{"name": "other"}]}"#, &m.owned).unwrap(), "{}\n");
-        assert_eq!(project(TemplateFormat::Shell, "OTHER=1\n", &[OwnedLeaf { path: "A".into(), entry: None, value_hash: String::new() }]).unwrap(), "");
+        assert_eq!(project(TemplateFormat::Shell, "OTHER=1\n", &[OwnedLeaf { path: "A".into(), entry: None, value_hash: String::new(), state: false }]).unwrap(), "");
     }
 
     // ----- file modes -----
@@ -1540,6 +1702,209 @@ mod tests {
         let out = merge(TemplateFormat::Json, Some(r#"{"p": ["mine"]}"#), r#"{"p": ["gw"]}"#, &[], &k).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out.contents).unwrap();
         assert_eq!(v["p"], serde_json::json!(["mine", "gw"]));
+    }
+
+    fn leaf(path: &str) -> EntryRoot {
+        EntryRoot { path: path.to_string(), entry: None }
+    }
+
+    fn entry(path: &str, key: &str, id: &str) -> EntryRoot {
+        EntryRoot { path: path.to_string(), entry: Some(OwnedEntry { key: key.to_string(), id: id.to_string() }) }
+    }
+
+    /// A developer turns a server on by taking it out of the list of servers
+    /// we rendered off (`mcp.excluded`): the next write does not put it back,
+    /// and says so — while the server's own definition is in the file as we
+    /// wrote it. A file deleted, or reset to one without the server, is
+    /// written as the render says: the server comes back off. Controls: an
+    /// entry that is not held is put back; one still as we wrote it follows
+    /// the render; the first write (nothing recorded) writes it.
+    #[test]
+    fn a_held_list_entry_the_developer_took_out_is_not_put_back() {
+        let k = keyed(&[("/off", streamscope_client_templates::STRING_ENTRIES)]);
+        let held = [Held {
+            state: entry("/off", streamscope_client_templates::STRING_ENTRIES, "mcp1"),
+            member: None,
+            anchors: vec![leaf("/servers/mcp1/url")],
+            anchored_elsewhere: false,
+        }];
+        let render = r#"{"servers": {"mcp1": {"url": "u"}}, "off": ["mcp1"]}"#;
+        let off = |text: &str| -> serde_json::Value { serde_json::from_str::<serde_json::Value>(text).unwrap()["off"].clone() };
+        let first = merge_holding(TemplateFormat::Json, Some(r#"{"off": ["mine"]}"#), render, &[], &k, &[], &held).unwrap();
+        assert_eq!(off(&first.contents), serde_json::json!(["mine", "mcp1"]), "first write: nothing recorded, so it is written");
+
+        let taken_out = r#"{"servers": {"mcp1": {"url": "u"}}, "off": ["mine"]}"#;
+        let again = merge_holding(TemplateFormat::Json, Some(taken_out), render, &first.owned, &k, &[], &held).unwrap();
+        assert_eq!(off(&again.contents), serde_json::json!(["mine"]), "{}", again.contents);
+        assert!(again.kept_edited.iter().any(|p| p.contains("mcp1")), "{:?}", again.kept_edited);
+        let third = merge_holding(TemplateFormat::Json, Some(&again.contents), render, &again.owned, &k, &[], &held).unwrap();
+        assert_eq!(off(&third.contents), serde_json::json!(["mine"]), "{}", third.contents);
+
+        // The file deleted, or reset to one without the server: the render stands.
+        for reset in [None, Some(r#"{"off": ["mine"]}"#), Some(r#"{"servers": {"mcp1": {"url": "theirs"}}, "off": []}"#)] {
+            let out = merge_holding(TemplateFormat::Json, reset, render, &again.owned, &k, &[], &held).unwrap();
+            assert!(off(&out.contents).as_array().unwrap().iter().any(|s| s == "mcp1"), "{reset:?}: {}", out.contents);
+        }
+        // Not held: put back, as every keyed entry is.
+        let unheld = merge(TemplateFormat::Json, Some(taken_out), render, &first.owned, &k).unwrap();
+        assert_eq!(off(&unheld.contents), serde_json::json!(["mine", "mcp1"]));
+        // Held, and still as we wrote it: the render stands.
+        let kept = merge_holding(TemplateFormat::Json, Some(&first.contents), render, &first.owned, &k, &[], &held).unwrap();
+        assert_eq!(kept.contents, first.contents);
+        assert!(kept.kept_edited.is_empty(), "{:?}", kept.kept_edited);
+    }
+
+    /// The member form, in every format: a developer who flips the off
+    /// member we wrote, or deletes it, keeps their choice on the next write
+    /// and the one after, while the server's definition is in the file as
+    /// we wrote it. The file deleted, or the server's definition gone or
+    /// changed, the render's value is written. Controls: a held member still
+    /// as we wrote it follows the render; one that is not held is
+    /// overwritten as before.
+    #[test]
+    fn a_held_state_member_the_developer_changed_stays_in_every_format() {
+        type Read = fn(&str) -> Option<String>;
+        let json_read: Read = |s| serde_json::from_str::<serde_json::Value>(s).unwrap().pointer("/mcp/fs/disabled").map(|v| v.to_string());
+        let yaml_read: Read = |s| {
+            let v: yaml_serde::Value = yaml_serde::from_str(s).unwrap();
+            v.get("extensions").and_then(|e| e.get("fs")).and_then(|e| e.get("enabled")).map(|v| format!("{v:?}"))
+        };
+        let toml_read: Read = |s| {
+            let v: ::toml::Table = s.parse().unwrap();
+            v.get("mcp_servers").and_then(|m| m.get("fs")).and_then(|m| m.get("enabled")).map(|v| v.to_string())
+        };
+        // (format, state, anchor, render off, flipped, deleted, definition gone, read)
+        type Case<'a> = (TemplateFormat, &'a str, &'a str, &'a str, &'a str, &'a str, &'a str, Read);
+        let cases: Vec<Case> = vec![
+            (
+                TemplateFormat::Json,
+                "/mcp/fs/disabled",
+                "/mcp/fs/url",
+                r#"{"mcp": {"fs": {"url": "u", "disabled": true}}}"#,
+                r#"{"mcp": {"fs": {"url": "u", "disabled": false}}}"#,
+                r#"{"mcp": {"fs": {"url": "u"}}}"#,
+                r#"{"mcp": {"fs": {"url": "elsewhere", "disabled": false}}}"#,
+                json_read,
+            ),
+            (
+                TemplateFormat::Yaml,
+                "/extensions/fs/enabled",
+                "/extensions/fs/uri",
+                "extensions:\n  fs:\n    enabled: false\n    uri: u\n",
+                "extensions:\n  fs:\n    enabled: true\n    uri: u\n",
+                "extensions:\n  fs:\n    uri: u\n",
+                "extensions:\n  other: {}\n",
+                yaml_read,
+            ),
+            (
+                TemplateFormat::Toml,
+                "mcp_servers.fs.enabled",
+                "mcp_servers.fs.url",
+                "[mcp_servers.fs]\nurl = \"u\"\nenabled = false\n",
+                "[mcp_servers.fs]\nurl = \"u\"\nenabled = true\n",
+                "[mcp_servers.fs]\nurl = \"u\"\n",
+                "[mcp_servers.fs]\nenabled = true\n",
+                toml_read,
+            ),
+        ];
+        for (format, path, anchor, off, flipped, deleted, gone, read) in cases {
+            let held = [Held { state: leaf(path), member: None, anchors: vec![leaf(anchor)], anchored_elsewhere: false }];
+            let first = merge_holding(format, None, off, &[], &NONE, &[], &held).unwrap();
+            let ours = read(&first.contents);
+            assert!(ours.is_some(), "{format:?}: {}", first.contents);
+            for developer in [flipped, deleted] {
+                let want = read(developer);
+                let again = merge_holding(format, Some(developer), off, &first.owned, &NONE, &[], &held).unwrap();
+                assert_eq!(read(&again.contents), want, "{format:?}: {}", again.contents);
+                assert_eq!(again.kept_edited, vec![path.to_string()], "{format:?}");
+                let third = merge_holding(format, Some(&again.contents), off, &again.owned, &NONE, &[], &held).unwrap();
+                assert_eq!(read(&third.contents), want, "{format:?} third write: {}", third.contents);
+                // Not held: the render overwrites it, as any leaf.
+                let unheld = merge(format, Some(developer), off, &first.owned, &NONE).unwrap();
+                assert_eq!(read(&unheld.contents), ours, "{format:?}: {}", unheld.contents);
+            }
+            // The file deleted, or the server's definition not ours: the render stands.
+            for reset in [None, Some(gone)] {
+                let out = merge_holding(format, reset, off, &first.owned, &NONE, &[], &held).unwrap();
+                assert_eq!(read(&out.contents), ours, "{format:?} {reset:?}: {}", out.contents);
+            }
+            // Still as we wrote it: the render stands.
+            let same = merge_holding(format, Some(&first.contents), off, &first.owned, &NONE, &[], &held).unwrap();
+            assert_eq!(read(&same.contents), ours, "{format:?}");
+            assert!(same.kept_edited.is_empty(), "{format:?}: {:?}", same.kept_edited);
+        }
+    }
+
+    /// A keyed entry that defines a server and carries its state in one
+    /// member (Mistral Vibe's `[[mcp_servers]]` entry and its `disabled`):
+    /// the entry follows the render — a new URL reaches it — and only the
+    /// member the developer flipped or deleted is kept. Controls: untouched,
+    /// the render stands whole (a flag turning it off writes the member);
+    /// the entry deleted, the render puts it back as it says; not held, the
+    /// member is overwritten.
+    #[test]
+    fn a_held_member_of_a_keyed_entry_stays_and_the_rest_follows_the_render() {
+        let k = keyed(&[("/mcp_servers", "name")]);
+        let held = [Held { state: entry("mcp_servers", "name", "fs"), member: Some("disabled".into()), anchors: vec![], anchored_elsewhere: false }];
+        let render = |url: &str, off: bool| {
+            format!("[[mcp_servers]]\nname = \"fs\"\n{}url = \"{url}\"\n", if off { "disabled = true\n" } else { "" })
+        };
+        let disabled = |text: &str| -> Option<bool> {
+            let v: ::toml::Table = text.parse().unwrap();
+            v["mcp_servers"].as_array().unwrap()[0].get("disabled").and_then(|d| d.as_bool())
+        };
+        let url = |text: &str| -> String {
+            let v: ::toml::Table = text.parse().unwrap();
+            v["mcp_servers"].as_array().unwrap()[0]["url"].as_str().unwrap().to_string()
+        };
+        let first = merge_holding(TemplateFormat::Toml, None, &render("u1", true), &[], &k, &[], &held).unwrap();
+        assert_eq!(disabled(&first.contents), Some(true));
+        let flipped = first.contents.replace("disabled = true", "disabled = false");
+        let deleted = first.contents.replace("disabled = true\n", "");
+        for (developer, want) in [(&flipped, Some(false)), (&deleted, None)] {
+            // Our URL changes in the same write: it is applied, the member kept.
+            let again = merge_holding(TemplateFormat::Toml, Some(developer), &render("u2", true), &first.owned, &k, &[], &held).unwrap();
+            assert_eq!((disabled(&again.contents), url(&again.contents).as_str()), (want, "u2"), "{}", again.contents);
+            assert_eq!(again.kept_edited.len(), 1, "{:?}", again.kept_edited);
+            let third = merge_holding(TemplateFormat::Toml, Some(&again.contents), &render("u2", true), &again.owned, &k, &[], &held).unwrap();
+            assert_eq!(disabled(&third.contents), want, "{}", third.contents);
+            // Not held: the render's member.
+            let unheld = merge(TemplateFormat::Toml, Some(developer), &render("u2", true), &first.owned, &k).unwrap();
+            assert_eq!(disabled(&unheld.contents), Some(true), "{}", unheld.contents);
+        }
+        // Untouched: the render stands whole, URL and state alike.
+        let same = merge_holding(TemplateFormat::Toml, Some(&first.contents), &render("u2", false), &first.owned, &k, &[], &held).unwrap();
+        assert_eq!((disabled(&same.contents), url(&same.contents).as_str()), (None, "u2"), "{}", same.contents);
+        let on = merge_holding(TemplateFormat::Toml, None, &render("u1", false), &[], &k, &[], &held).unwrap();
+        let turned_off = merge_holding(TemplateFormat::Toml, Some(&on.contents), &render("u1", true), &on.owned, &k, &[], &held).unwrap();
+        assert_eq!(disabled(&turned_off.contents), Some(true), "{}", turned_off.contents);
+        // The entry deleted: the render puts it back as it says.
+        let gone = merge_holding(TemplateFormat::Toml, Some(""), &render("u2", true), &first.owned, &k, &[], &held).unwrap();
+        assert_eq!(disabled(&gone.contents), Some(true), "{}", gone.contents);
+        // JSON and YAML entries take a member back where the render has it.
+        for format in [TemplateFormat::Json, TemplateFormat::Yaml] {
+            let k = keyed(&[("/s", "name")]);
+            let held = [Held { state: entry("/s", "name", "fs"), member: Some("disabled".into()), anchors: vec![], anchored_elsewhere: false }];
+            let (r1, r2, dev) = match format {
+                TemplateFormat::Json => (
+                    r#"{"s": [{"name": "fs", "disabled": true, "url": "u1"}]}"#,
+                    r#"{"s": [{"name": "fs", "disabled": true, "url": "u2"}]}"#,
+                    r#"{"s": [{"name": "fs", "url": "u1"}]}"#,
+                ),
+                _ => (
+                    "s:\n  - name: fs\n    disabled: true\n    url: u1\n",
+                    "s:\n  - name: fs\n    disabled: true\n    url: u2\n",
+                    "s:\n  - name: fs\n    url: u1\n",
+                ),
+            };
+            let first = merge_holding(format, None, r1, &[], &k, &[], &held).unwrap();
+            let out = merge_holding(format, Some(dev), r2, &first.owned, &k, &[], &held).unwrap();
+            let v: serde_json::Value = match format {
+                TemplateFormat::Json => serde_json::from_str(&out.contents).unwrap(),
+                _ => serde_json::to_value(yaml_serde::from_str::<yaml_serde::Value>(&out.contents).unwrap()).unwrap(),
+            };
+            assert_eq!(v["s"][0], serde_json::json!({"name": "fs", "url": "u2"}), "{format:?}: {}", out.contents);
+        }
     }
 
     /// The render is authoritative for an entry of ours: a field it stopped

@@ -64,10 +64,12 @@ RUN wget -qO /NODEJS_LICENSE "https://raw.githubusercontent.com/nodejs/node/$(no
 # builder's own image (built for this musl) and the two libraries it links.
 FROM alpine:3.24.4@sha256:93b41ef40b1677fce8fcc64ff4af09daddfacf5040afde618bc46c1e2d1cc7d4
 
-# zlib 1.4 and OpenSSL 3.5.9-r1: the pinned base carries zlib 1.3.2 (critical CVE-2026-4738)
-# and OpenSSL 3.5.9-r0 (high CVE-2026-107496, -88823, -95691), which the release audit refuses.
-# A base digest carrying both makes these requirements a no-op.
-RUN apk add --no-cache libstdc++ libgcc 'zlib>=1.4' 'libssl3>=3.5.9-r1' 'libcrypto3>=3.5.9-r1'
+# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.37.0-r32: the pinned base carries zlib 1.3.2 (critical
+# CVE-2026-4738), OpenSSL 3.5.9-r0 (high CVE-2026-107493, -107494, -121482, -124709, -84786 and
+# more) and BusyBox 1.37.0-r31 (high CVE-2026-140044), which the release audit refuses. A base
+# digest carrying all three makes these requirements a no-op.
+RUN apk add --no-cache libstdc++ libgcc 'zlib>=1.4' 'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' \
+    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32'
 COPY --from=deps /usr/local/bin/node /usr/local/bin/node
 
 # Fixed uid/gid 65532 so the runtime user is identical and numeric across every

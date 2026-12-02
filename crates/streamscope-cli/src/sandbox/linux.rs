@@ -685,8 +685,10 @@ mod learn_tests {
         }
     }
 
-    /// The CLI's config — login tokens, `network.json` — is reached by no
-    /// run, whichever client it launches: no write grant holds it. Every
+    /// The CLI's config — login tokens, `network.json`, the approvals of
+    /// project network choices (`network-trust.json`, so `ssai network
+    /// trust` fails inside a run) — is reached by no run, whichever client
+    /// it launches: no write grant holds it. Every
     /// directory a grant can name is created first (a grant is made only for
     /// one that exists). `/tmp`, which every run may write, is left out of the
     /// check: this test's home is there, and no developer's home is.
@@ -700,7 +702,10 @@ mod learn_tests {
         for entry in named {
             std::fs::create_dir_all(home.join(entry.trim_start_matches("~/"))).unwrap();
         }
-        let config = home.join(".config/streamscopeai/network.json");
+        let config = [
+            home.join(".config/streamscopeai").join(crate::commands::network::FILE),
+            home.join(".config/streamscopeai").join(crate::commands::project_network::TRUST_FILE),
+        ];
         let scratch = home.join(".cache/streamscopeai/tmp/42-ab");
         let mut granted_any = false;
         for agent in profiles::AGENTS {
@@ -727,7 +732,9 @@ mod learn_tests {
                 let policy = build_policy_in(&home, &spec, &scratch).unwrap();
                 for granted in policy.fs_rw.iter().filter(|g| g.as_path() != Path::new("/tmp")) {
                     granted_any |= granted.starts_with(&home) && granted != &home.join("proj") && granted != &scratch;
-                    assert!(!config.starts_with(granted), "{command}: {} grants the CLI's config", granted.display());
+                    for file in &config {
+                        assert!(!file.starts_with(granted), "{command}: {} grants {}", granted.display(), file.display());
+                    }
                 }
             }
         }

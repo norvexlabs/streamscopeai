@@ -26,8 +26,12 @@
           "body": "{{#unless forward_auth}}GEMINI_API_KEY={{api_key}}\n{{/unless}}GOOGLE_GEMINI_BASE_URL={{base_url}}\n"
         }
       ],
+      "keyed_arrays": {
+        "/mcp/excluded": "="
+      },
       "local_mcp": "config",
-      "body": "{\n  \"privacy\": { \"usageStatisticsEnabled\": false },\n  \"general\": { \"enableAutoUpdate\": false, \"enableAutoUpdateNotification\": false },\n  \"security\": { \"auth\": { \"selectedType\": \"gemini-api-key\" } }{{#unless forward_auth}},\n  \"model\": { \"name\": \"{{model_alias}}\" },\n  \"agents\": { \"overrides\": {\n    \"codebase_investigator\": { \"modelConfig\": { \"model\": \"{{model_alias}}\" } },\n    \"cli_help\": { \"modelConfig\": { \"model\": \"{{model_alias}}\" } },\n    \"browser_agent\": { \"modelConfig\": { \"model\": \"{{model_alias}}\" } }\n  } }{{/unless}}{{#if mcp_servers}},\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{else}}{\n      \"httpUrl\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }{{/if}}\n}\n"
+      "mcp_disabled": "list",
+      "body": "{\n  \"privacy\": { \"usageStatisticsEnabled\": false },\n  \"general\": { \"enableAutoUpdate\": false, \"enableAutoUpdateNotification\": false },\n  \"security\": { \"auth\": { \"selectedType\": \"gemini-api-key\" } }{{#unless forward_auth}},\n  \"model\": { \"name\": \"{{model_alias}}\" },\n  \"agents\": { \"overrides\": {\n    \"codebase_investigator\": { \"modelConfig\": { \"model\": \"{{model_alias}}\" } },\n    \"cli_help\": { \"modelConfig\": { \"model\": \"{{model_alias}}\" } },\n    \"browser_agent\": { \"modelConfig\": { \"model\": \"{{model_alias}}\" } }\n  } }{{/unless}}{{#if mcp_servers}},\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{else}}{\n      \"httpUrl\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  },\n  \"mcp\": { \"excluded\": {{mcp_off_slugs mcp_servers}} }{{/if}}\n}\n"
     },
     {
       "kind": "mcp",
@@ -37,7 +41,11 @@
       "title": "Gemini CLI · MCP only (static key)",
       "instructions": "Merge into ~/.gemini/settings.json alongside any existing `security.auth` / `mcpServers` blocks. No LLM key is minted in this flow — Gemini CLI keeps whatever GEMINI_API_KEY / GOOGLE_GEMINI_BASE_URL is already configured. Usage statistics to Google and the update check are off (`privacy.usageStatisticsEnabled`, `general.enableAutoUpdate`, `general.enableAutoUpdateNotification`); an admin who wants them back can edit this template.",
       "local_mcp": "config",
-      "body": "{\n  \"privacy\": { \"usageStatisticsEnabled\": false },\n  \"general\": { \"enableAutoUpdate\": false, \"enableAutoUpdateNotification\": false },\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{else}}{\n      \"httpUrl\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }\n}\n"
+      "mcp_disabled": "list",
+      "keyed_arrays": {
+        "/mcp/excluded": "="
+      },
+      "body": "{\n  \"privacy\": { \"usageStatisticsEnabled\": false },\n  \"general\": { \"enableAutoUpdate\": false, \"enableAutoUpdateNotification\": false },\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{else}}{\n      \"httpUrl\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  },\n  \"mcp\": { \"excluded\": {{mcp_off_slugs mcp_servers}} }\n}\n"
     }
   ]
 }

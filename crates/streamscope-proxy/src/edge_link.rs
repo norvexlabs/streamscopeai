@@ -1115,6 +1115,7 @@ impl IngestLoop {
         let mut stats = self.proxy_stats.snapshot();
         stats.cache = self.response_cache.stats();
         stats.pending_audit_count = pending_audit;
+        stats.outbox_evicted_total = self.outbox.evicted_total();
         let stats = Some(reported_stats(stats));
         let core = streamscope_core::settings::core_settings();
         let proxy = proxy_settings();
@@ -1279,7 +1280,11 @@ fn reported_stats(s: crate::stats::StatsSnapshot) -> EdgeProxyStats {
         overhead_sum_us,
         overhead_count,
         pending_audit_count,
+        audit_held_total,
+        audit_dropped_total,
+        outbox_evicted_total,
         cache,
+        cache_lookups: [hits_total, observe_hits_total, misses_total, bypasses_total],
     } = s;
     let streamscope_core::proxy::response_cache::CacheStats {
         entries,
@@ -1309,6 +1314,9 @@ fn reported_stats(s: crate::stats::StatsSnapshot) -> EdgeProxyStats {
         overhead_sum_us,
         overhead_count,
         pending_audit_count,
+        audit_held_total,
+        audit_dropped_total,
+        outbox_evicted_total,
         cache: streamscope_edge_api::ingest::EdgeCacheStats {
             entries,
             bytes,
@@ -1318,6 +1326,10 @@ fn reported_stats(s: crate::stats::StatsSnapshot) -> EdgeProxyStats {
             stores_total,
             evictions_total,
             expired_total,
+            hits_total,
+            observe_hits_total,
+            misses_total,
+            bypasses_total,
         },
     }
 }
@@ -1325,6 +1337,21 @@ fn reported_stats(s: crate::stats::StatsSnapshot) -> EdgeProxyStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every audit-loss counter and cache outcome reaches the wire field
+    /// named for it — a swap would show a loss as a hold, or misses as hits.
+    #[test]
+    fn the_report_names_each_loss_counter_and_cache_outcome_by_its_own_field() {
+        let mut s = crate::stats::ProxyStats::new().snapshot();
+        s.audit_held_total = 11;
+        s.audit_dropped_total = 12;
+        s.outbox_evicted_total = 13;
+        s.cache_lookups = [1, 2, 3, 4];
+        let r = reported_stats(s);
+        assert_eq!((r.audit_held_total, r.audit_dropped_total, r.outbox_evicted_total), (11, 12, 13));
+        let c = r.cache;
+        assert_eq!((c.hits_total, c.observe_hits_total, c.misses_total, c.bypasses_total), (1, 2, 3, 4));
+    }
 
     /// One tenant whose write the outbox refuses loses its own records only:
     /// every other tenant's in the same batch land, and the loss is counted

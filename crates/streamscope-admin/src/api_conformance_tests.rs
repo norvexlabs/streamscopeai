@@ -23,7 +23,7 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 use crate::db::Db;
-use crate::{build_app, metrics, published_api_doc, AdminState, PRE_AUTH_IP_LIMIT_CLEANUP_THRESHOLD};
+use crate::{build_app, published_api_doc, AdminState, PRE_AUTH_IP_LIMIT_CLEANUP_THRESHOLD};
 use streamscope_core::middleware::ip_rate_limit::RateLimiter;
 
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
@@ -405,6 +405,7 @@ fn dead_pool_state() -> Arc<AdminState> {
         ),
         http_client: reqwest::Client::new(),
         cors_allowlist: arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new()),
+        metrics: crate::metrics::AdminMetrics::new(),
     })
 }
 
@@ -428,7 +429,7 @@ fn concrete(path: &str) -> String {
 /// answers an empty status, or a secured route the spec calls public, fails.
 #[tokio::test]
 async fn a_request_without_a_credential_is_refused_in_the_envelope_exactly_where_the_spec_says() {
-    let app = build_app(dead_pool_state(), Arc::new(metrics::AdminMetrics::new()));
+    let app = build_app(dead_pool_state());
     let mut violations = Vec::new();
     let mut secured = 0;
     for o in operations() {

@@ -17,6 +17,7 @@
   const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { formatBytes, formatCount } from '#lib/formatters.js';
+  import { auditLossByEdge, cacheHitRatio } from '#lib/edgeHealth.js';
 
   type ApplianceDisk = components['schemas']['ApplianceDisk'];
   type ApplianceDiskPressure = components['schemas']['ApplianceDiskPressure'];
@@ -75,6 +76,14 @@
   );
   const pendingTotal = $derived(pendingByEdge.reduce((sum, e) => sum + e.pending, 0));
 
+  // Audit records lost (dropped on a full channel, evicted from a full outbox)
+  // and requests held for audit room, per edge over the period.
+  const auditLoss = $derived(auditLossByEdge(series));
+  const lostEdges = $derived(auditLoss.filter((e) => e.lost > 0));
+  const lostTotal = $derived(lostEdges.reduce((sum, e) => sum + e.lost, 0));
+  const heldEdges = $derived(auditLoss.filter((e) => e.held > 0));
+  const heldTotal = $derived(heldEdges.reduce((sum, e) => sum + e.held, 0));
+
   // Response-cache occupancy per edge, from each edge's latest heartbeat. This
   // is process state — what the store is holding and what it gave up to hold it
   // — which no audit row can answer: a request's row records what happened to
@@ -97,6 +106,7 @@
         const stores = c?.stores_total ?? 0;
         return {
           name: e.name,
+          hitRatio: c ? cacheHitRatio(c) : null,
           entries,
           bytes,
           stores,
@@ -428,6 +438,49 @@
     />
   </MetricGrid>
 
+  {#if lostTotal > 0}
+    <div class="mb-6" data-testid="audit-loss">
+      <Callout
+        severity="error"
+        title={`${formatCount(lostTotal)} audit record${lostTotal === 1 ? '' : 's'} lost on ${lostEdges.length} edge${lostEdges.length === 1 ? '' : 's'} this period`}
+      >
+        <p>
+          These requests are missing from the audit trail. Dropped records found their audit channel full
+          (a request's record when the audit fail mode is open; an MCP server's event in either mode);
+          evicted records were pushed out of a full outbox before admin-api took them.
+        </p>
+        <ul class="mt-2 flex flex-wrap gap-2">
+          {#each lostEdges as edge (edge.name)}
+            <li class="font-mono tabular-nums bg-(--error-bg) border border-(--error-border) rounded-md px-2 py-0.5">
+              {edge.name} · {formatCount(edge.dropped)} dropped · {formatCount(edge.evicted)} evicted
+            </li>
+          {/each}
+        </ul>
+      </Callout>
+    </div>
+  {/if}
+
+  {#if heldTotal > 0}
+    <div class="mb-6" data-testid="audit-held">
+      <Callout
+        severity="warning"
+        title={`${formatCount(heldTotal)} request${heldTotal === 1 ? '' : 's'} waited for audit room on ${heldEdges.length} edge${heldEdges.length === 1 ? '' : 's'} this period`}
+      >
+        <p>
+          Nothing was lost: with the audit fail mode closed, a full audit channel slows requests until it
+          drains.
+        </p>
+        <ul class="mt-2 flex flex-wrap gap-2">
+          {#each heldEdges as edge (edge.name)}
+            <li class="font-mono tabular-nums bg-(--warning-bg) border border-(--warning-border) rounded-md px-2 py-0.5">
+              {edge.name} · {formatCount(edge.held)}
+            </li>
+          {/each}
+        </ul>
+      </Callout>
+    </div>
+  {/if}
+
   {#if pendingTotal > 0}
     <div class="mb-6">
       <Callout
@@ -569,6 +622,9 @@
               >Used</th
             >
             <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
+              >Hit ratio</th
+            >
+            <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
               >Evicted since start</th
             >
           </tr>
@@ -595,6 +651,14 @@
                   >
                     · {e.pct.toFixed(0)}%</span
                   >{/if}
+              </td>
+              <td
+                class="px-5 py-2.5 text-right font-mono tabular-nums text-(--text-secondary)"
+                title={e.hitRatio
+                  ? `Since this replica started: ${formatCount(e.hitRatio.served)} served from the cache, ${formatCount(e.hitRatio.observed)} matched under observe (not served), ${formatCount(e.hitRatio.missed)} missed. ${formatCount(e.hitRatio.bypassed)} bypassed by the client are left out.`
+                  : 'No request under a cache policy since this replica started.'}
+              >
+                {e.hitRatio ? `${(e.hitRatio.ratio * 100).toFixed(0)}%` : '—'}
               </td>
               <td
                 class="px-5 py-2.5 text-right font-mono tabular-nums text-(--text-secondary)"

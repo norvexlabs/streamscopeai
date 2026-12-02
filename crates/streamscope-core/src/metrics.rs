@@ -17,6 +17,10 @@
 use std::fmt::Write as _;
 
 use axum::response::IntoResponse;
+
+pub mod catalog;
+
+use catalog::Family;
 use tokio_util::sync::CancellationToken;
 
 /// Content type mandated by the Prometheus text exposition format v0.0.4.
@@ -36,6 +40,64 @@ pub const OVERHEAD_BOUNDS_US: [u64; 11] =
 /// Number of overhead buckets on the wire / in `edge_stats_samples`
 /// (`OVERHEAD_BOUNDS_US` + the `+Inf` overflow slot).
 pub const OVERHEAD_BUCKET_COUNT: usize = OVERHEAD_BOUNDS_US.len() + 1;
+
+/// Upper bounds, in microseconds, of the admin API's duration histograms
+/// (`streamscope_admin_http_request_duration_seconds`,
+/// `streamscope_admin_edge_ingest_duration_seconds`): the OpenTelemetry HTTP
+/// semantic conventions' advice for `http.server.request.duration` (5 ms …
+/// 10 s). A change is a change of every series' `le` values.
+pub const ADMIN_DURATION_BOUNDS_US: [u64; 14] = [
+    5_000, 10_000, 25_000, 50_000, 75_000, 100_000, 250_000, 500_000, 750_000, 1_000_000, 2_500_000,
+    5_000_000, 7_500_000, 10_000_000,
+];
+
+/// Upper bounds, in microseconds, of `streamscope_admin_db_pool_acquire_seconds`
+/// (0.5 ms … 10 s): an idle connection is handed over in well under a
+/// millisecond, so the low buckets are where a healthy pool sits and the high
+/// ones where it queues.
+pub const ADMIN_POOL_ACQUIRE_BOUNDS_US: [u64; 14] = [
+    500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000,
+    5_000_000, 10_000_000,
+];
+
+/// Upper bounds, in milliseconds, of `streamscope_proxy_upstream_duration_seconds`
+/// (latency measured from when the gateway starts forwarding, any wait for
+/// capacity included, so LLM generation time dominates: 50 ms … 5 min).
+pub const UPSTREAM_DURATION_BOUNDS_MS: [u64; 12] =
+    [50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000, 120000, 300000];
+
+/// Upper bounds, in microseconds, of a request's or an MCP operation's whole
+/// duration (`streamscope_proxy_request_duration_seconds`,
+/// `streamscope_proxy_mcp_operation_duration_seconds`): the OTel MCP advice for
+/// `mcp.server.operation.duration` (10 ms … 300 s), which is the GenAI request
+/// advice (… 60 s) extended to 120 s and 300 s — an agent turn runs for
+/// minutes. One list for both, so the two families' `le` values agree.
+pub const REQUEST_DURATION_BOUNDS_US: [u64; 14] = [
+    10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000,
+    30_000_000, 60_000_000, 120_000_000, 300_000_000,
+];
+
+/// Upper bounds, in microseconds, of `streamscope_proxy_time_to_first_token_seconds`:
+/// the OTel GenAI advice for `gen_ai.server.time_to_first_token` (1 ms … 10 s),
+/// extended to 30 s and 60 s for reasoning models, which think before their
+/// first token.
+pub const TTFT_BOUNDS_US: [u64; 15] = [
+    1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+    10_000_000, 30_000_000, 60_000_000,
+];
+
+/// Upper bounds, in microseconds, of `streamscope_proxy_dispatch_wait_seconds`
+/// (1 ms … 600 s): a request the gate dispatched at once waits no time and
+/// sits in the first bucket; a held one waits up to the hold limit (540 s at
+/// most), so the top bounds reach past it.
+pub const DISPATCH_WAIT_BOUNDS_US: [u64; 17] = [
+    1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000,
+    10_000_000, 30_000_000, 60_000_000, 120_000_000, 300_000_000, 600_000_000,
+];
+
+/// Number of dispatch-wait buckets ([`DISPATCH_WAIT_BOUNDS_US`] + the `+Inf`
+/// overflow slot).
+pub const DISPATCH_WAIT_BUCKET_COUNT: usize = DISPATCH_WAIT_BOUNDS_US.len() + 1;
 
 /// Estimate quantile `q` (0.0..=1.0) from NON-cumulative per-bucket counts
 /// (`counts.len() == bounds.len() + 1`, last slot = overflow) with linear
@@ -95,20 +157,21 @@ impl PromBuf {
         Self::default()
     }
 
-    /// Write the `# HELP` / `# TYPE` header for a metric family.
-    /// `kind` is one of `counter` | `gauge` | `histogram`.
-    pub fn family(&mut self, name: &str, kind: &str, help: &str) {
+    /// Write the `# HELP` / `# TYPE` header of a catalog family. The text
+    /// and the type come from its [`catalog`] entry, never from the caller.
+    pub fn family(&mut self, family: &Family) {
         // HELP text escaping: backslash and newline only (no quotes here).
-        let mut escaped = String::with_capacity(help.len());
-        for c in help.chars() {
+        let mut escaped = String::with_capacity(family.help.len());
+        for c in family.help.chars() {
             match c {
                 '\\' => escaped.push_str("\\\\"),
                 '\n' => escaped.push_str("\\n"),
                 _ => escaped.push(c),
             }
         }
+        let name = family.name;
         let _ = writeln!(self.buf, "# HELP {name} {escaped}");
-        let _ = writeln!(self.buf, "# TYPE {name} {kind}");
+        let _ = writeln!(self.buf, "# TYPE {name} {}", family.kind.as_str());
     }
 
     fn write_name_and_labels(&mut self, name: &str, labels: &[(&str, &str)]) {
@@ -147,31 +210,54 @@ impl PromBuf {
         let _ = writeln!(self.buf, " {value}");
     }
 
-    /// Write a full histogram family: `_bucket` lines (cumulative counts per
-    /// `le` upper bound, in seconds), the mandatory `+Inf` bucket, `_sum`
-    /// (seconds) and `_count`.
+    /// Write a full histogram family with one unlabelled series: the header,
+    /// then [`Self::histogram_series`].
+    pub fn histogram(
+        &mut self,
+        family: &Family,
+        upper_bounds_secs: &[f64],
+        cumulative_counts: &[u64],
+        sum_secs: f64,
+        count: u64,
+    ) {
+        self.family(family);
+        self.histogram_series(family, &[], upper_bounds_secs, cumulative_counts, sum_secs, count);
+    }
+
+    /// Write one series of a histogram family whose header is already
+    /// written ([`Self::family`]): `_bucket` lines (cumulative counts per `le`
+    /// upper bound, in seconds, `le` after the series' own `labels`), the
+    /// mandatory `+Inf` bucket, `_sum` (seconds) and `_count`. Several series
+    /// of one family follow one header.
     ///
     /// `upper_bounds_secs` and `cumulative_counts` are parallel; `count` is the
     /// all-time total (the `+Inf` bucket value) and MUST be >= the last
     /// cumulative count.
-    pub fn histogram(
+    pub fn histogram_series(
         &mut self,
-        name: &str,
-        help: &str,
+        family: &Family,
+        labels: &[(&str, &str)],
         upper_bounds_secs: &[f64],
         cumulative_counts: &[u64],
         sum_secs: f64,
         count: u64,
     ) {
         debug_assert_eq!(upper_bounds_secs.len(), cumulative_counts.len());
-        self.family(name, "histogram", help);
+        debug_assert_eq!(family.kind, catalog::Kind::Histogram);
+        let name = family.name;
         let bucket = format!("{name}_bucket");
+        let with_le = |le: &str, buf: &mut Self, value: u64| {
+            let mut all: Vec<(&str, &str)> = Vec::with_capacity(labels.len() + 1);
+            all.extend_from_slice(labels);
+            all.push(("le", le));
+            buf.sample_u64(&bucket, &all, value);
+        };
         for (le, cum) in upper_bounds_secs.iter().zip(cumulative_counts) {
-            self.sample_u64(&bucket, &[("le", &format!("{le}"))], *cum);
+            with_le(&format!("{le}"), self, *cum);
         }
-        self.sample_u64(&bucket, &[("le", "+Inf")], count);
-        self.sample_f64(&format!("{name}_sum"), &[], sum_secs);
-        self.sample_u64(&format!("{name}_count"), &[], count);
+        with_le("+Inf", self, count);
+        self.sample_f64(&format!("{name}_sum"), labels, sum_secs);
+        self.sample_u64(&format!("{name}_count"), labels, count);
     }
 
     pub fn finish(self) -> String {
@@ -211,17 +297,20 @@ mod tests {
 
     #[test]
     fn counter_and_gauge_render_exact() {
+        // The header is the entry's own help and type, escaped.
+        let counter = Family { help: "Total requests.", ..catalog::PROXY_REQUESTS_TOTAL };
+        let gauge = Family { help: "Active streams.\nTwo lines \\ escaped.", ..catalog::PROXY_ACTIVE_STREAMS };
         let mut buf = PromBuf::new();
-        buf.family("streamscope_proxy_requests_total", "counter", "Total requests.");
-        buf.sample_u64("streamscope_proxy_requests_total", &[], 42);
-        buf.family("streamscope_proxy_active_streams", "gauge", "Active streams.");
-        buf.sample_i64("streamscope_proxy_active_streams", &[], -1);
+        buf.family(&counter);
+        buf.sample_u64(counter.name, &[], 42);
+        buf.family(&gauge);
+        buf.sample_i64(gauge.name, &[], -1);
         assert_eq!(
             buf.finish(),
             "# HELP streamscope_proxy_requests_total Total requests.\n\
              # TYPE streamscope_proxy_requests_total counter\n\
              streamscope_proxy_requests_total 42\n\
-             # HELP streamscope_proxy_active_streams Active streams.\n\
+             # HELP streamscope_proxy_active_streams Active streams.\\nTwo lines \\\\ escaped.\n\
              # TYPE streamscope_proxy_active_streams gauge\n\
              streamscope_proxy_active_streams -1\n"
         );
@@ -242,8 +331,7 @@ mod tests {
     fn histogram_renders_cumulative_with_inf() {
         let mut buf = PromBuf::new();
         buf.histogram(
-            "streamscope_proxy_overhead_seconds",
-            "Gateway overhead.",
+            &Family { help: "Gateway overhead.", ..catalog::PROXY_OVERHEAD_SECONDS },
             &[0.000256, 0.000512, 0.262144],
             &[1, 3, 9],
             0.005,
@@ -259,6 +347,30 @@ mod tests {
              streamscope_proxy_overhead_seconds_bucket{le=\"+Inf\"} 10\n\
              streamscope_proxy_overhead_seconds_sum 0.005\n\
              streamscope_proxy_overhead_seconds_count 10\n"
+        );
+    }
+
+    #[test]
+    fn labelled_series_share_one_header_with_le_last() {
+        let family = Family { help: "Duration.", ..catalog::PROXY_REQUEST_DURATION_SECONDS };
+        let mut buf = PromBuf::new();
+        buf.family(&family);
+        buf.histogram_series(&family, &[("surface", "llm")], &[0.1, 1.0], &[1, 2], 0.6, 3);
+        buf.histogram_series(&family, &[("surface", "mcp")], &[0.1, 1.0], &[0, 4], 2.0, 4);
+        assert_eq!(
+            buf.finish(),
+            "# HELP streamscope_proxy_request_duration_seconds Duration.\n\
+             # TYPE streamscope_proxy_request_duration_seconds histogram\n\
+             streamscope_proxy_request_duration_seconds_bucket{surface=\"llm\",le=\"0.1\"} 1\n\
+             streamscope_proxy_request_duration_seconds_bucket{surface=\"llm\",le=\"1\"} 2\n\
+             streamscope_proxy_request_duration_seconds_bucket{surface=\"llm\",le=\"+Inf\"} 3\n\
+             streamscope_proxy_request_duration_seconds_sum{surface=\"llm\"} 0.6\n\
+             streamscope_proxy_request_duration_seconds_count{surface=\"llm\"} 3\n\
+             streamscope_proxy_request_duration_seconds_bucket{surface=\"mcp\",le=\"0.1\"} 0\n\
+             streamscope_proxy_request_duration_seconds_bucket{surface=\"mcp\",le=\"1\"} 4\n\
+             streamscope_proxy_request_duration_seconds_bucket{surface=\"mcp\",le=\"+Inf\"} 4\n\
+             streamscope_proxy_request_duration_seconds_sum{surface=\"mcp\"} 2\n\
+             streamscope_proxy_request_duration_seconds_count{surface=\"mcp\"} 4\n"
         );
     }
 

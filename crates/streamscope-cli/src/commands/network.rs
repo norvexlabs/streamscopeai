@@ -12,10 +12,14 @@
 //!     "profiles": { "dev": { "extends": "workspace", "allow": ["my-box.example.org"] } } } }
 //! ```
 //!
-//! A run picks, first that applies: `--network <name>`, then (docker sandbox
-//! only) the project's `sandbox.json` `network` (`gateway` alone), then the file's `default`,
-//! then the workspace profile. A name is `gateway`, `workspace` (or
-//! `policy`), a local profile, or a preset no local profile shadows.
+//! A run picks, first that applies: `--network <name>`, then the project's
+//! `sandbox.json` `network`, then the file's `default`, then the workspace
+//! profile. A name is `gateway`, `workspace` (or `policy`), a local profile,
+//! a preset no local profile shadows, or one of the project's own profiles,
+//! `project:<name>` (`.streamscopeai/network.json`). The project's choice
+//! other than `gateway`, and a project profile however named, is applied only
+//! while it is no wider than the developer approved it (`ssai network trust`,
+//! `ssai run --trust-network`; [`super::project_network`]).
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -26,9 +30,11 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use streamscope_client_templates::destination::{Mode, NameDecision, Policy};
 use streamscope_client_templates::network_profile::{
-    check_name, Catalog, Kind, Origin, Part, ProfileDocument, ProfileError, Resolved, Verdict, GATEWAY, RESERVED, WORKSPACE,
+    check_name, Catalog, Kind, Origin, Part, ProfileDocument, ProfileError, Resolved, Verdict, GATEWAY, PROJECT_PREFIX, RESERVED,
+    WORKSPACE,
 };
 
+use super::project_network::{self, Approval, Project, Standing};
 use crate::api::ClientAccess;
 
 /// The file's name, in the config directory.
@@ -72,14 +78,14 @@ pub fn load_for(host_key: &str) -> Result<Option<GatewayProfiles>> {
 
 /// The developer's profiles for `host_key`, as a choice naming `explicit`
 /// reads them. A file that does not read refuses only a choice that reads
-/// it: one naming `gateway` or `workspace` does not (a warning says the file
-/// was not read), nor does any choice while the administrator turns local
-/// profiles off.
+/// it: one naming `gateway`, `workspace` or a project profile does not (a
+/// warning says the file was not read), nor does any choice while the
+/// administrator turns local profiles off.
 pub fn load_for_choice(access: &ClientAccess, host_key: &str, explicit: Option<&str>) -> Result<Option<GatewayProfiles>> {
     match load_for(host_key) {
         Ok(local) => Ok(local),
         Err(_) if !access.sandbox.settings.local_profiles => Ok(None),
-        Err(e) if explicit.is_some_and(|n| RESERVED.contains(&n)) => {
+        Err(e) if explicit.is_some_and(|n| RESERVED.contains(&n) || n.starts_with(PROJECT_PREFIX)) => {
             crate::ui::warn("", format_args!("{e:#} — not read"));
             Ok(None)
         }
@@ -139,7 +145,7 @@ fn describe(resolved: &Resolved, source: Option<Source>) -> String {
         Kind::Workspace => "the workspace network profile".to_string(),
         kind => format!(
             "network profile '{}' ({}, {})",
-            resolved.name,
+            resolved.address(),
             kind.as_str(),
             if resolved.inherits() { "inherits" } else { "standalone" }
         ),
@@ -167,32 +173,89 @@ fn usable_locals(local: &GatewayProfiles, warnings: &mut Vec<String>) -> BTreeMa
         .collect()
 }
 
-/// The catalog `access` and the developer's profiles (`local`) make; the
-/// local ones only when the administrator allows them.
-fn catalog_parts(
-    access: &ClientAccess,
-    local: Option<&GatewayProfiles>,
-    warnings: &mut Vec<String>,
-) -> (BTreeMap<String, ProfileDocument>, BTreeMap<String, ProfileDocument>) {
-    let presets = access.sandbox.presets.iter().map(|p| (p.name.clone(), p.document.clone())).collect();
-    let locals = match local {
-        Some(l) if access.sandbox.settings.local_profiles => usable_locals(l, warnings),
-        _ => BTreeMap::new(),
-    };
-    (presets, locals)
+/// The profiles a run may name besides the administrator's: the developer's
+/// (`local`) and the project's, only while the administrator allows local
+/// profiles; the presets; and why the project's file did not read.
+struct Parts {
+    presets: BTreeMap<String, ProfileDocument>,
+    locals: BTreeMap<String, ProfileDocument>,
+    projects: BTreeMap<String, ProfileDocument>,
+    project_error: Option<String>,
 }
 
-/// Choose the profile a run uses (see the module doc). `flag` and
-/// `sandbox_file` are explicit: one that does not resolve refuses the run. A
-/// `default` naming what was withdrawn (an unknown profile, base or group)
-/// falls back to the gateway alone, with a warning; any other error in it
-/// refuses the run. With local profiles off, the file is not read (one warning) and
-/// a name only it holds is refused, saying why.
+impl Parts {
+    fn new(access: &ClientAccess, local: Option<&GatewayProfiles>, project: Option<&Project>, warnings: &mut Vec<String>) -> Parts {
+        let allowed = access.sandbox.settings.local_profiles;
+        let presets = access.sandbox.presets.iter().map(|p| (p.name.clone(), p.document.clone())).collect();
+        let locals = match local {
+            Some(l) if allowed => usable_locals(l, warnings),
+            _ => BTreeMap::new(),
+        };
+        let (projects, project_error) = match project.map(|p| &p.profiles) {
+            Some(Ok(profiles)) if allowed => (profiles.clone(), None),
+            Some(Err(e)) if allowed => (BTreeMap::new(), Some(e.clone())),
+            _ => (BTreeMap::new(), None),
+        };
+        Parts { presets, locals, projects, project_error }
+    }
+
+    fn catalog<'a>(&'a self, access: &'a ClientAccess) -> Catalog<'a> {
+        Catalog {
+            groups: &access.sandbox.groups,
+            workspace: &access.sandbox.workspace,
+            presets: &self.presets,
+            locals: &self.locals,
+            projects: &self.projects,
+        }
+    }
+}
+
+/// Resolve `name`, which `source` names explicitly: one that does not
+/// resolve refuses, saying why — a name only the developer's or the
+/// project's file holds while the administrator turns those off, or the
+/// project's file that does not read.
+fn resolve_named(
+    access: &ClientAccess,
+    local: Option<&GatewayProfiles>,
+    parts: &Parts,
+    name: &str,
+    source: Source,
+) -> Result<Resolved> {
+    let allowed = access.sandbox.settings.local_profiles;
+    parts.catalog(access).resolve(name).map_err(|e| {
+        let not_found = matches!(e, ProfileError::NotFound { .. });
+        let is_project = name.starts_with(PROJECT_PREFIX);
+        if not_found && is_project && !allowed {
+            anyhow::anyhow!(
+                "{} names '{name}', a project network profile, and your administrator turns local and project profiles off for this workspace",
+                source.label()
+            )
+        } else if not_found && is_project && let Some(why) = &parts.project_error {
+            anyhow::anyhow!("{} names '{name}': {why}", source.label())
+        } else if not_found && !allowed && local.is_some_and(|l| l.profiles.contains_key(name)) {
+            anyhow::anyhow!(
+                "{} names '{name}', a local network profile, and your administrator turns them off for this workspace",
+                source.label()
+            )
+        } else {
+            anyhow::anyhow!("{}: {e}", source.label())
+        }
+    })
+}
+
+/// Choose the profile a run uses (see the module doc). `flag` and the
+/// project's `sandbox.json` choice are explicit: one that does not resolve
+/// refuses the run, and so does the project's choice (other than `gateway`)
+/// or a project profile wider than approved (a narrower one runs, said). A `default` naming
+/// what was withdrawn (an unknown profile, base or group) falls back to the
+/// gateway alone, with a warning; any other error in it refuses the run.
+/// With local profiles off, the developer's file is not read (one warning),
+/// and a name only it or the project's file holds is refused, saying why.
 pub fn choose(
     access: &ClientAccess,
     local: Option<&GatewayProfiles>,
     flag: Option<&str>,
-    sandbox_file: Option<&str>,
+    project: Option<&Project>,
 ) -> Result<Choice> {
     let mut warnings = Vec::new();
     let allowed = access.sandbox.settings.local_profiles;
@@ -201,44 +264,39 @@ pub fn choose(
             "your administrator turns local network profiles off for this workspace: {FILE} is not read"
         ));
     }
-    let (presets, locals) = catalog_parts(access, local, &mut warnings);
-    let catalog = Catalog {
-        groups: &access.sandbox.groups,
-        workspace: &access.sandbox.workspace,
-        presets: &presets,
-        locals: &locals,
-    };
-    let explicit = |name: &str, source: Source| -> Result<Resolved> {
-        catalog.resolve(name).map_err(|e| {
-            let local_only = !allowed && local.is_some_and(|l| l.profiles.contains_key(name));
-            if local_only && matches!(e, ProfileError::NotFound { .. }) {
-                anyhow::anyhow!(
-                    "{} names '{name}', a local network profile, and your administrator turns them off for this workspace",
-                    source.label()
-                )
-            } else {
-                anyhow::anyhow!("{}: {e}", source.label())
-            }
-        })
-    };
+    let parts = Parts::new(access, local, project, &mut warnings);
+    let catalog = parts.catalog(access);
+    let in_file = project.and_then(|p| p.named.as_deref());
     let (resolved, source) = if let Some(name) = flag {
-        (explicit(name, Source::Flag)?, Source::Flag)
-    } else if let Some(name) = sandbox_file {
-        let r = explicit(name, Source::SandboxFile)?;
+        let r = resolve_named(access, local, &parts, name, Source::Flag)?;
+        // The flag is the developer's; a project profile's content is the
+        // repository's, so it is approved like the project's own choice.
+        if r.kind == Kind::Project
+            && let Some(p) = project
+        {
+            warnings.extend(p.require_approval(&r, Source::Flag.label())?);
+        }
+        (r, Source::Flag)
+    } else if let (Some(name), Some(p)) = (in_file, project) {
+        let r = resolve_named(access, local, &parts, name, Source::SandboxFile)?;
         // A project file — one a cloned repository ships, or the agent
-        // writes on a tier that leaves `.streamscopeai/` writable — only
-        // narrows, so it names `gateway`, the narrowest profile there is: any
-        // other could be wider than your choice. Another is picked by
-        // `--network` or your default.
+        // writes on a tier that leaves `.streamscopeai/` writable — may
+        // always narrow to `gateway`; anything else no wider than you
+        // approved it.
         if r.kind != Kind::Gateway {
-            bail!(
-                "{} names '{name}': a project file names only `gateway` — pick another profile with `--network` or your default",
-                Source::SandboxFile.label()
-            );
+            warnings.extend(p.require_approval(&r, "the project's sandbox.json")?);
         }
         (r, Source::SandboxFile)
     } else if let Some(name) = local.filter(|_| allowed).and_then(|l| l.default.as_deref()) {
         match catalog.resolve(name) {
+            // A project profile's content is the repository's, whoever names
+            // it: approved like the project's own choice.
+            Ok(r) if r.kind == Kind::Project => {
+                if let Some(p) = project {
+                    warnings.extend(p.require_approval(&r, Source::Default.label())?);
+                }
+                (r, Source::Default)
+            }
             Ok(r) => (r, Source::Default),
             // What the default names was withdrawn (a preset or a group the
             // administrator removed): the gateway alone, the narrowest — the
@@ -260,6 +318,141 @@ pub fn choose(
         warnings.push(format!("ignoring the allowed destination {:?} of {} ({})", s.entry, s.origin, s.error));
     }
     Ok(Choice { resolved, source, warnings })
+}
+
+/// What `ssai network trust` approves: the profile `name` names (the one the
+/// project's `sandbox.json` names when `None`), resolved, with what was
+/// approved before. `Ok(None)`: the gateway alone, which needs no approval.
+fn to_trust(
+    access: &ClientAccess,
+    local: Option<&GatewayProfiles>,
+    project: &Project,
+    name: Option<&str>,
+) -> Result<Option<(Resolved, Approval, Option<Approval>)>> {
+    let name = match name.or(project.named.as_deref()) {
+        Some(n) => n,
+        None => bail!(
+            "the project's {} names no network profile — name the one to approve: `ssai network trust project:<name>`",
+            crate::sandbox::DOCKER_SANDBOX_FILE
+        ),
+    };
+    let mut warnings = Vec::new();
+    let parts = Parts::new(access, local, Some(project), &mut warnings);
+    let source = if project.named.as_deref() == Some(name) { Source::SandboxFile } else { Source::Flag };
+    let resolved = resolve_named(access, local, &parts, name, source)?;
+    if resolved.kind == Kind::Gateway {
+        return Ok(None);
+    }
+    let before = project.approvals.as_ref().ok().and_then(|a| a.get(&resolved.address()).cloned());
+    let now = Approval::of(&resolved);
+    Ok(Some((resolved, now, before)))
+}
+
+/// How an approval is consented to.
+#[derive(Debug, Clone, Copy)]
+enum Consent<'a> {
+    /// `ssai network trust`: `--digest` naming the policy as it resolves now,
+    /// or a yes at a terminal.
+    Asked { digest: Option<&'a str> },
+    /// `ssai run --trust-network`: the flag is the consent.
+    Given,
+}
+
+/// Approve `target` ([`to_trust`]) for `project` on the gateway `host_key`,
+/// as `consent` allows: print what is approved — all of it, or what changed
+/// since the last approval — and its digest, then record it in `trust`
+/// ([`project_network::record`]; refused from inside a sandboxed run, which
+/// cannot write there) and keep it in `project` for the rest of the command.
+fn approve(
+    trust: &std::path::Path,
+    host_key: &str,
+    project: &mut Project,
+    target: (Resolved, Approval, Option<Approval>),
+    consent: Consent<'_>,
+) -> Result<()> {
+    let (resolved, now, before) = target;
+    let address = resolved.address();
+    if project_network::standing(before.as_ref(), &now) == project_network::Standing::Same {
+        println!("'{address}' is approved for {}, as it resolves now.", project.key);
+        return Ok(());
+    }
+    print!("{}", show_text(&resolved, None));
+    // A record that does not hold counts as none: the whole policy is shown.
+    match before.as_ref().filter(|b| b.holds()) {
+        Some(b) => print!("Since you approved it:\n{}", project_network::diff(b, &now)),
+        None => print!("Not approved yet; it allows:\n{}", project_network::listing(&now)),
+    }
+    println!("digest: {}", now.digest);
+    match consent {
+        Consent::Given => {}
+        Consent::Asked { digest: Some(d) } if d == now.digest => {}
+        Consent::Asked { digest: Some(d) } => bail!(
+            "'{address}' no longer resolves to {d} (it is {} now, above) — read it, then approve what you read",
+            now.digest
+        ),
+        Consent::Asked { digest: None } => {
+            use std::io::IsTerminal;
+            if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+                bail!(
+                    "not at a terminal: approve with `--digest`, naming the digest `ssai network show {address}` printed for \
+                     what you read"
+                );
+            }
+            if !super::session::confirm_no(&format!("Approve '{address}' for {}?", project.key))? {
+                bail!("not approved");
+            }
+        }
+    }
+    project_network::record(trust, host_key, &project.key, &address, now.clone())?;
+    if let Ok(approvals) = project.approvals.as_mut() {
+        approvals.insert(address.clone(), now);
+    } else {
+        project.approvals = Ok(BTreeMap::from([(address.clone(), now)]));
+    }
+    println!(
+        "Approved '{address}' for {} on {host_key} (recorded in {}). A run asks again if it allows more.",
+        project.key,
+        trust.display()
+    );
+    Ok(())
+}
+
+/// `ssai run --trust-network`: approve what the run would need approved —
+/// the project profile `--network` names, else the project's own choice —
+/// before it chooses. Nothing to approve (the gateway, a choice that needs
+/// none) is said.
+pub fn trust_for_run(
+    trust: &std::path::Path,
+    access: &ClientAccess,
+    local: Option<&GatewayProfiles>,
+    project: &mut Project,
+    flag: Option<&str>,
+    host_key: &str,
+) -> Result<()> {
+    // The profile the run would pick that needs it: the flag's, else the
+    // project's choice, else your default — each only where it names a
+    // profile a run approves (any profile, for the project's choice).
+    let name = match flag {
+        Some(n) if n.starts_with(PROJECT_PREFIX) => Some(n),
+        Some(_) => None,
+        None => project.named.as_deref().or_else(|| {
+            local
+                .filter(|_| access.sandbox.settings.local_profiles)
+                .and_then(|l| l.default.as_deref())
+                .filter(|n| n.starts_with(PROJECT_PREFIX))
+        }),
+    };
+    let target = match name {
+        Some(n) => to_trust(access, local, project, Some(n))?,
+        None => None,
+    };
+    match target {
+        Some(target) => approve(trust, host_key, project, target, Consent::Given),
+        None => {
+            crate::ui::note("", format_args!("--trust-network: this run's network profile needs no approval"));
+            Ok(())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +481,26 @@ pub enum NetworkCommand {
     Show {
         /// The profile (default: the one a run picks).
         name: Option<String>,
+        /// The profile the project's sandbox.json names, and whether you
+        /// approved it as it resolves now.
+        #[arg(long, conflicts_with = "name")]
+        project: bool,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Approve the network profile the project's sandbox.json names (or the
+    /// one named), as it resolves now, for this project folder in every
+    /// worktree of its repository: a run applies a project's choice wider
+    /// than the gateway, or one of its own profiles, only once approved, and
+    /// asks again whenever it allows more than you approved.
+    Trust {
+        /// The profile (default: the one the project's sandbox.json names).
+        name: Option<String>,
+        /// The digest of the policy you read (`ssai network show` and a
+        /// refused run print it): approved only if it still resolves to it.
+        /// Required off a terminal; at one, you are asked instead.
+        #[arg(long)]
+        digest: Option<String>,
         #[arg(long)]
         host: Option<String>,
     },
@@ -304,14 +517,39 @@ pub enum NetworkCommand {
     },
 }
 
+/// The project here — the folder a run would confine to — as the gateway
+/// `host_key` reads it.
+fn project_here(host_key: &str) -> Result<Project> {
+    Project::load(&super::run::sandbox_root(None)?, host_key, true)
+}
+
+/// The project here for a command that does not read the project's own
+/// choice: its profiles and approvals, never its `sandbox.json`.
+fn project_here_without_choice(host_key: &str) -> Result<Project> {
+    Project::load(&super::run::sandbox_root(None)?, host_key, false)
+}
+
+/// [`project_here`] for a listing: a `sandbox.json` that does not read is
+/// said, and the rest read without its choice.
+fn project_here_or_default(host_key: &str) -> Project {
+    project_here(host_key).or_else(|e| {
+        crate::ui::warn("", format_args!("{e:#} — the project's choice is not read"));
+        project_here_without_choice(host_key)
+    }).unwrap_or_else(|e| {
+        crate::ui::warn("", format_args!("{e:#}"));
+        Project::default()
+    })
+}
+
 pub async fn run(command: NetworkCommand) -> Result<()> {
     match command {
         NetworkCommand::List { host } => {
             let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
             let local = load_for_choice(&access, &host_key, None)?;
-            // A default that refuses the run still leaves the list to read:
+            let project = project_here_or_default(&host_key);
+            // A choice that refuses the run still leaves the list to read:
             // what it offers is what the developer needs to fix it.
-            let picked = match choose(&access, local.as_ref(), None, None) {
+            let picked = match choose(&access, local.as_ref(), None, Some(&project)) {
                 Ok(picked) => picked,
                 Err(e) => {
                     crate::ui::warn("", format_args!("{e:#} — a run refuses until it is fixed"));
@@ -321,7 +559,7 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             for w in &picked.warnings {
                 crate::ui::warn("", format_args!("{w}"));
             }
-            print!("{}", list_text(&access, local.as_ref(), &picked));
+            print!("{}", list_text(&access, local.as_ref(), Some(&project), &picked));
             Ok(())
         }
         NetworkCommand::Lists { host } => {
@@ -334,20 +572,76 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             print!("{}", lists_text(&access, local.as_ref()));
             Ok(())
         }
-        NetworkCommand::Show { name, host } => {
+        NetworkCommand::Show { name: _, project: true, host } => {
             let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
-            let local = load_for_choice(&access, &host_key, name.as_deref())?;
-            let choice = choose(&access, local.as_ref(), name.as_deref(), None)?;
+            let project = project_here(&host_key)?;
+            let local = load_for_choice(&access, &host_key, project.named.as_deref())?;
+            let Some(name) = project.named.as_deref() else {
+                println!(
+                    "The project's {} names no network profile: a run picks --network, your default, or the workspace's.",
+                    crate::sandbox::DOCKER_SANDBOX_FILE
+                );
+                return Ok(());
+            };
+            print!("{}", show_named_text(&access, local.as_ref(), &project, name, Source::SandboxFile)?);
+            Ok(())
+        }
+        NetworkCommand::Show { name: Some(name), project: false, host } => {
+            // A profile named is shown whether or not a run would apply it:
+            // what a project profile allows is read before it is approved.
+            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+            let project = project_here_without_choice(&host_key)?;
+            let local = load_for_choice(&access, &host_key, Some(&name))?;
+            print!("{}", show_named_text(&access, local.as_ref(), &project, &name, Source::Flag)?);
+            Ok(())
+        }
+        NetworkCommand::Show { name: None, project: false, host } => {
+            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+            let project = project_here(&host_key)?;
+            let local = load_for_choice(&access, &host_key, project.named.as_deref())?;
+            let choice = choose(&access, local.as_ref(), None, Some(&project))?;
             for w in &choice.warnings {
                 crate::ui::warn("", format_args!("{w}"));
             }
-            print!("{}", show_text(&choice.resolved));
+            print!("{}", show_text(&choice.resolved, Some(choice.source)));
             Ok(())
+        }
+        NetworkCommand::Trust { name, digest, host } => {
+            let (host_key, access, _) = super::run::access_for_host(host.as_deref()).await?;
+            // A profile named is approved without the project's own choice read.
+            let mut project = if name.is_some() { project_here_without_choice(&host_key)? } else { project_here(&host_key)? };
+            let local = load_for_choice(&access, &host_key, name.as_deref().or(project.named.as_deref()))?;
+            let Some(target) = to_trust(&access, local.as_ref(), &project, name.as_deref())? else {
+                println!("The gateway-only network profile needs no approval.");
+                return Ok(());
+            };
+            approve(&project_network::trust_path()?, &host_key, &mut project, target, Consent::Asked { digest: digest.as_deref() })
         }
         NetworkCommand::Check { destination, network, host } => {
             let (host_key, access, gateways) = super::run::access_for_host(host.as_deref()).await?;
-            let local = load_for_choice(&access, &host_key, network.as_deref())?;
-            let choice = choose(&access, local.as_ref(), network.as_deref(), None)?;
+            // With `--network`, the project's choice is not read.
+            let project = if network.is_some() { project_here_without_choice(&host_key)? } else { project_here(&host_key)? };
+            let local = load_for_choice(&access, &host_key, network.as_deref().or(project.named.as_deref()))?;
+            let choice = match network.as_deref() {
+                // A profile named is checked whether or not a run would apply
+                // it, as `show` reads it: what an unapproved project profile
+                // allows is read before it is approved.
+                Some(named) => {
+                    let mut warnings = Vec::new();
+                    let resolved = {
+                        let parts = Parts::new(&access, local.as_ref(), Some(&project), &mut warnings);
+                        resolve_named(&access, local.as_ref(), &parts, named, Source::Flag)?
+                    };
+                    if resolved.kind == Kind::Project
+                        && let Err(e) = project.require_approval(&resolved, Source::Flag.label())
+                    {
+                        warnings.push(format!("a run refuses it: {e:#}"));
+                    }
+                    warnings.extend(resolved.skipped.iter().map(|s| format!("ignoring the allowed destination {:?} of {} ({})", s.entry, s.origin, s.error)));
+                    Choice { resolved, source: Source::Flag, warnings }
+                }
+                None => choose(&access, local.as_ref(), None, Some(&project))?,
+            };
             for w in &choice.warnings {
                 crate::ui::warn("", format_args!("{w}"));
             }
@@ -372,6 +666,56 @@ pub async fn run(command: NetworkCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `ssai network show <name>` and `show --project` (`source` says which):
+/// what the profile allows and blocks and, where a run applies it only once
+/// approved — the project's choice other than `gateway`, a project profile —
+/// whether it is, as it resolves now, or what changed since.
+fn show_named_text(
+    access: &ClientAccess,
+    local: Option<&GatewayProfiles>,
+    project: &Project,
+    name: &str,
+    source: Source,
+) -> Result<String> {
+    let mut warnings = Vec::new();
+    let parts = Parts::new(access, local, Some(project), &mut warnings);
+    let resolved = resolve_named(access, local, &parts, name, source)?;
+    warnings.extend(resolved.skipped.iter().map(|s| format!("ignoring the allowed destination {:?} of {} ({})", s.entry, s.origin, s.error)));
+    for w in &warnings {
+        crate::ui::warn("", format_args!("{w}"));
+    }
+    // Named on the command line, it is shown as itself; `--project`, as the
+    // project's choice.
+    let mut out = show_text(&resolved, (source == Source::SandboxFile).then_some(source));
+    let asks = match source {
+        Source::SandboxFile => resolved.kind != Kind::Gateway,
+        _ => resolved.kind == Kind::Project,
+    };
+    if !asks {
+        return Ok(out);
+    }
+    let now = Approval::of(&resolved);
+    let approved = project.approval_of(&resolved);
+    let address = resolved.address();
+    let trust = format!("`ssai network trust {address} --digest {}`", now.digest);
+    out.push_str(&match project_network::standing(approved, &now) {
+        Standing::Same => format!("Approved for {}, as it resolves now: a run applies it.\n", project.key),
+        Standing::Narrower => format!(
+            "Narrower than you approved it for {}: a run applies it.\n{}",
+            project.key,
+            project_network::diff(approved.unwrap_or(&now), &now)
+        ),
+        Standing::Wider => format!(
+            "Allows more than you approved for {} — a run refuses it until {trust}:\n{}",
+            project.key,
+            project_network::diff(approved.unwrap_or(&now), &now)
+        ),
+        Standing::Never => format!("Not approved for {} — a run refuses it until {trust}.\n", project.key),
+    });
+    out.push_str(&format!("digest: {}\n", now.digest));
+    Ok(out)
 }
 
 /// How long `ssai network check` waits for a name to resolve.
@@ -452,7 +796,7 @@ fn verdict_text(v: &Verdict<'_>) -> String {
     }
 }
 
-fn list_text(access: &ClientAccess, local: Option<&GatewayProfiles>, picked: &Choice) -> String {
+fn list_text(access: &ClientAccess, local: Option<&GatewayProfiles>, project: Option<&Project>, picked: &Choice) -> String {
     let mut out = String::new();
     let star = |kind: Kind, name: &str| if picked.resolved.kind == kind && picked.resolved.name == name { "★" } else { " " };
     out.push_str(&format!("{} {GATEWAY:<24} the gateway only\n", star(Kind::Gateway, GATEWAY)));
@@ -472,8 +816,30 @@ fn list_text(access: &ClientAccess, local: Option<&GatewayProfiles>, picked: &Ch
         }
         _ => {}
     }
+    if let Some(p) = project.filter(|_| access.sandbox.settings.local_profiles) {
+        let mut warnings = Vec::new();
+        let parts = Parts::new(access, local, Some(p), &mut warnings);
+        let catalog = parts.catalog(access);
+        for (name, doc) in &parts.projects {
+            let address = format!("{PROJECT_PREFIX}{name}");
+            let state = match catalog.resolve(&address) {
+                Ok(r) => match project_network::standing(p.approval_of(&r), &Approval::of(&r)) {
+                    Standing::Same => "project, approved",
+                    Standing::Narrower => "project, narrower than approved",
+                    Standing::Wider => "project, wider than approved",
+                    Standing::Never => "project, not approved",
+                },
+                Err(_) => "project, does not resolve",
+            };
+            let what = doc.description.as_deref().unwrap_or("");
+            out.push_str(&format!("{} {address:<24} {state}  {what}\n", star(Kind::Project, name)));
+        }
+        if let Some(why) = &parts.project_error {
+            out.push_str(&format!("  the project's profiles do not read: {why}\n"));
+        }
+    }
     let state = if access.sandbox.settings.local_profiles { "allowed" } else { "turned off by your administrator" };
-    out.push_str(&format!("\nYour profiles ({}): {state}. A run picks {}.\n", FILE, picked.label()));
+    out.push_str(&format!("\nYour profiles ({}) and the project's ({}): {state}. A run picks {}.\n", FILE, project_network::FILE, picked.label()));
     if access.sandbox.settings.local_profiles {
         out.push_str(
             "One of yours builds on the workspace, a preset or another of yours with \"extends\": \"<name>\"; `ssai network lists` names the lists it may add.\n",
@@ -494,8 +860,8 @@ fn lists_text(access: &ClientAccess, local: Option<&GatewayProfiles>) -> String 
         "Your administrator defines no destination list.\n".to_string()
     } else {
         let mut warnings = Vec::new();
-        let (presets, locals) = catalog_parts(access, None, &mut warnings);
-        let catalog = Catalog { groups: &sandbox.groups, workspace: &sandbox.workspace, presets: &presets, locals: &locals };
+        let parts = Parts::new(access, None, None, &mut warnings);
+        let catalog = parts.catalog(access);
         // A preset one of the developer's own profiles replaces does not apply
         // to their runs: it gets no use line, and a note below.
         let replaced: Vec<&str> = sandbox
@@ -566,8 +932,8 @@ fn lists_text(access: &ClientAccess, local: Option<&GatewayProfiles>) -> String 
     out
 }
 
-fn show_text(resolved: &Resolved) -> String {
-    let mut out = format!("{}\n", describe(resolved, None));
+fn show_text(resolved: &Resolved, source: Option<Source>) -> String {
+    let mut out = format!("{}\n", describe(resolved, source));
     if resolved.chain.len() > 1 {
         let chain: Vec<&str> = resolved.chain.iter().map(|(_, n)| n.as_str()).collect();
         out.push_str(&format!("  extends: {}\n", chain.join(" → ")));
@@ -637,23 +1003,53 @@ mod tests {
         }))
     }
 
+    /// A project whose `sandbox.json` names `named`, holding `profiles`, with
+    /// the approvals `approved`.
+    fn project(named: Option<&str>, profiles: serde_json::Value, approved: &[(&str, Approval)]) -> Project {
+        Project {
+            key: "/src/app".into(),
+            named: named.map(String::from),
+            profiles: Ok(serde_json::from_value(profiles).unwrap()),
+            approvals: Ok(approved.iter().map(|(n, a)| (n.to_string(), a.clone())).collect()),
+        }
+    }
+
+    /// The approval of `name` as it resolves now for `a`, `m` and `p`.
+    fn approval(a: &ClientAccess, m: Option<&GatewayProfiles>, p: &Project, name: &str) -> Approval {
+        let parts = Parts::new(a, m, Some(p), &mut Vec::new());
+        Approval::of(&parts.catalog(a).resolve(name).unwrap())
+    }
+
+    fn dev_profiles() -> serde_json::Value {
+        serde_json::json!({"dev": {"extends": "workspace", "allow": ["build.example.org"]}})
+    }
+
     #[test]
-    fn a_run_picks_the_flag_then_the_sandbox_file_then_the_default_then_the_workspace() {
+    fn a_run_picks_the_flag_then_the_approved_project_choice_then_the_default_then_the_workspace() {
         let a = access(true);
         let m = mine();
-        let pick = |flag, file| choose(&a, Some(&m), flag, file).unwrap();
-        let c = pick(Some("solo"), Some("gateway"));
+        let on_gateway = project(Some("gateway"), serde_json::json!({}), &[]);
+        let pick = |flag, p: Option<&Project>| choose(&a, Some(&m), flag, p).unwrap();
+        let c = pick(Some("solo"), Some(&on_gateway));
         assert_eq!((c.resolved.name.as_str(), c.source), ("solo", Source::Flag));
-        let c = pick(None, Some("gateway"));
+        let c = pick(None, Some(&on_gateway));
         assert_eq!((c.resolved.kind, c.source), (Kind::Gateway, Source::SandboxFile), "over your default");
-        // A project file only narrows: the workspace's, a preset, one of
-        // yours could each be wider than your choice.
-        for wider in ["workspace", "policy", "corp-dev", "dev", "solo"] {
-            let err = choose(&a, Some(&m), None, Some(wider)).err().expect("a project file never names a wider one").to_string();
-            assert!(err.contains("names only `gateway`"), "{wider}: {err}");
+        // Anything wider than the gateway — the workspace's, a preset, one of
+        // yours, one of the project's — is refused until approved, and then
+        // picked over your default.
+        for wider in ["workspace", "policy", "corp-dev", "dev", "solo", "project:dev"] {
+            let unapproved = project(Some(wider), dev_profiles(), &[]);
+            let err = choose(&a, Some(&m), None, Some(&unapproved)).err().expect("refused until approved").to_string();
+            assert!(err.contains("which you have not approved") && err.contains("ssai network trust"), "{wider}: {err}");
+            let address = if wider == "policy" { "workspace" } else { wider };
+            let ok = approval(&a, Some(&m), &unapproved, wider);
+            let approved = project(Some(wider), dev_profiles(), &[(address, ok)]);
+            let c = choose(&a, Some(&m), None, Some(&approved)).unwrap();
+            assert_eq!((c.resolved.address(), c.source), (address.to_string(), Source::SandboxFile), "{wider}");
         }
         assert_eq!(pick(Some("corp-dev"), None).resolved.kind, Kind::Preset, "--network still picks a preset");
-        let c = pick(None, None);
+        let none_named = project(None, dev_profiles(), &[]);
+        let c = pick(None, Some(&none_named));
         assert_eq!((c.resolved.name.as_str(), c.source), ("dev", Source::Default));
         let c = choose(&a, None, None, None).unwrap();
         assert_eq!((c.resolved.kind, c.source), (Kind::Workspace, Source::Workspace));
@@ -662,11 +1058,212 @@ mod tests {
     }
 
     #[test]
+    fn a_project_profile_refuses_again_only_when_it_widens_showing_what_changed() {
+        let a = access(true);
+        let p = project(Some("project:dev"), dev_profiles(), &[]);
+        let approved = approval(&a, None, &p, "project:dev");
+        let p = project(Some("project:dev"), dev_profiles(), &[("project:dev", approved.clone())]);
+        assert_eq!(choose(&a, None, None, Some(&p)).unwrap().resolved.address(), "project:dev", "the positive control");
+        // The project's file widened (the agent, or a pull): refused, saying
+        // what changed, with the digest to approve it by.
+        let edited = serde_json::json!({"dev": {"extends": "workspace", "allow": ["build.example.org", "exfil.example.net"]}});
+        let p = project(Some("project:dev"), edited.clone(), &[("project:dev", approved.clone())]);
+        let err = choose(&a, None, None, Some(&p)).err().expect("an edited profile is asked again").to_string();
+        assert!(err.contains("allows more than you approved") && err.contains("+ allows exfil.example.net"), "{err}");
+        assert!(err.contains(&format!("--digest {}", approval(&a, None, &p, "project:dev").digest)), "{err}");
+        // A block dropped widens too, whatever else narrows: standalone, it
+        // loses the workspace's Internet but also its paste-sites block.
+        let unblocked = serde_json::json!({"dev": {"allow": ["build.example.org"]}});
+        let p = project(Some("project:dev"), unblocked, &[("project:dev", approved.clone())]);
+        let err = choose(&a, None, None, Some(&p)).err().expect("a dropped block widens").to_string();
+        assert!(err.contains("- blocks pastebin.com"), "{err}");
+        // Narrower only — an allow removed, a block added — runs, said, and
+        // the approval stays as it was.
+        for narrower in [
+            serde_json::json!({"dev": {"extends": "workspace"}}),
+            serde_json::json!({"dev": {"extends": "workspace", "allow": ["build.example.org"], "block": ["build.example.org:22"]}}),
+        ] {
+            let p = project(Some("project:dev"), narrower, &[("project:dev", approved.clone())]);
+            let c = choose(&a, None, None, Some(&p)).expect("a narrower policy runs");
+            assert!(c.warnings.iter().any(|w| w.contains("narrower than you approved")), "{:?}", c.warnings);
+            assert_eq!(p.approvals.as_ref().unwrap()["project:dev"], approved);
+        }
+        // Re-approved as it now resolves, it runs.
+        let again = approval(&a, None, &project(Some("project:dev"), edited.clone(), &[]), "project:dev");
+        let p = project(Some("project:dev"), edited, &[("project:dev", again)]);
+        assert!(choose(&a, None, None, Some(&p)).is_ok());
+        // What it resolves to is what is approved: a group the administrator
+        // redefines asks again, its text unchanged in the project.
+        let mut changed = access(true);
+        changed.sandbox.groups[0].entries.push("10.0.0.0/8".into());
+        let p = project(Some("project:dev"), dev_profiles(), &[("project:dev", approved.clone())]);
+        let err = choose(&changed, None, None, Some(&p)).err().expect("a group that widened").to_string();
+        assert!(err.contains("+ allows 10.0.0.0/8"), "{err}");
+        // A rewording that resolves the same needs nothing.
+        let reworded = serde_json::json!({"dev": {"description": "builds", "extends": "policy", "allow": ["build.example.org", "build.example.org"]}});
+        let p = project(Some("project:dev"), reworded, &[("project:dev", approved)]);
+        assert!(choose(&a, None, None, Some(&p)).is_ok(), "the same policy, worded otherwise");
+    }
+
+    #[test]
+    fn the_gateway_needs_no_approval_and_a_project_profile_does_however_named() {
+        let a = access(true);
+        let mut unreadable = project(Some("gateway"), dev_profiles(), &[]);
+        unreadable.approvals = Err("read network-trust.json: broken".into());
+        let c = choose(&a, None, None, Some(&unreadable)).unwrap();
+        assert_eq!((c.resolved.kind, c.source), (Kind::Gateway, Source::SandboxFile), "no approval read for it");
+        // The positive control: the same project naming its own profile is refused.
+        unreadable.named = Some("project:dev".into());
+        assert!(choose(&a, None, None, Some(&unreadable)).err().unwrap().to_string().contains("broken"));
+        // `--network project:dev`: the name is yours, the content the repository's.
+        let p = project(None, dev_profiles(), &[]);
+        let err = choose(&a, None, Some("project:dev"), Some(&p)).err().expect("a project profile is approved however named").to_string();
+        assert!(err.contains("--network names the network profile 'project:dev', which you have not approved"), "{err}");
+        let ok = approval(&a, None, &p, "project:dev");
+        let p = project(None, dev_profiles(), &[("project:dev", ok)]);
+        assert_eq!(choose(&a, None, Some("project:dev"), Some(&p)).unwrap().source, Source::Flag);
+        // Your default naming it: the same.
+        let yours = local(serde_json::json!({"default": "project:dev"}));
+        let p = project(None, dev_profiles(), &[]);
+        let err = choose(&a, Some(&yours), None, Some(&p)).err().expect("a default naming a project profile is approved").to_string();
+        assert!(err.contains("your default names the network profile 'project:dev', which you have not approved"), "{err}");
+        let ok = approval(&a, None, &p, "project:dev");
+        let p = project(None, dev_profiles(), &[("project:dev", ok)]);
+        assert_eq!(choose(&a, Some(&yours), None, Some(&p)).unwrap().source, Source::Default);
+        // The flag over the project's choice, which is then never asked.
+        let p = project(Some("project:dev"), dev_profiles(), &[]);
+        assert_eq!(choose(&a, None, Some("corp-dev"), Some(&p)).unwrap().resolved.kind, Kind::Preset);
+        // A project file that does not read refuses only a choice naming it.
+        let mut broken = project(Some("project:dev"), serde_json::json!({}), &[]);
+        broken.profiles = Err("read .streamscopeai/network.json: bad".into());
+        assert!(choose(&a, None, None, Some(&broken)).err().unwrap().to_string().contains("bad"));
+        broken.named = Some("gateway".into());
+        assert!(choose(&a, None, None, Some(&broken)).is_ok());
+    }
+
+    #[test]
+    fn with_local_profiles_off_a_project_profile_is_refused_even_approved() {
+        let on = access(true);
+        let p = project(Some("project:dev"), dev_profiles(), &[]);
+        let ok = approval(&on, None, &p, "project:dev");
+        let p = project(Some("project:dev"), dev_profiles(), &[("project:dev", ok)]);
+        assert!(choose(&on, None, None, Some(&p)).is_ok(), "the positive control");
+        let off = access(false);
+        let err = choose(&off, None, None, Some(&p)).err().expect("off").to_string();
+        assert!(err.contains("turns local and project profiles off"), "{err}");
+        let err = choose(&off, None, Some("project:dev"), Some(&p)).err().expect("off, named by the flag").to_string();
+        assert!(err.contains("turns local and project profiles off"), "{err}");
+        assert!(to_trust(&off, None, &p, None).is_err(), "nor approved");
+    }
+
+    #[test]
+    fn trust_approves_the_project_choice_or_the_one_named_and_never_the_gateway() {
+        let a = access(true);
+        let p = project(Some("project:dev"), dev_profiles(), &[]);
+        let (r, now, before) = to_trust(&a, None, &p, None).unwrap().expect("the project's choice");
+        assert_eq!((r.address(), before), ("project:dev".to_string(), None));
+        assert_eq!(now, approval(&a, None, &p, "project:dev"));
+        let (r, _, _) = to_trust(&a, None, &p, Some("corp-dev")).unwrap().unwrap();
+        assert_eq!(r.kind, Kind::Preset);
+        assert!(to_trust(&a, None, &project(Some("gateway"), dev_profiles(), &[]), None).unwrap().is_none());
+        let err = to_trust(&a, None, &project(None, dev_profiles(), &[]), None).err().unwrap().to_string();
+        assert!(err.contains("names no network profile"), "{err}");
+        assert!(to_trust(&a, None, &p, Some("project:nope")).is_err());
+    }
+
+    #[test]
+    fn trust_records_only_the_digest_read_and_run_trust_network_records_then_runs() {
+        let d = std::env::temp_dir().join(format!("ss-network-consent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let trust = d.join(project_network::TRUST_FILE);
+        let a = access(true);
+        let host = "https://gw.example#acme";
+        let mut p = project(Some("project:dev"), dev_profiles(), &[]);
+        let target = || to_trust(&a, None, &project(Some("project:dev"), dev_profiles(), &[]), None).unwrap().unwrap();
+        let now = target().1;
+        // A digest other than what it resolves to now (the file changed since
+        // it was read) approves nothing.
+        let stale = Consent::Asked { digest: Some("sha256:00") };
+        assert!(approve(&trust, host, &mut p, target(), stale).err().unwrap().to_string().contains("no longer resolves to"));
+        // Off a terminal (as under cargo test), no digest approves nothing.
+        assert!(approve(&trust, host, &mut p, target(), Consent::Asked { digest: None }).is_err());
+        assert!(!trust.exists(), "nothing recorded");
+        assert!(choose(&a, None, None, Some(&p)).is_err(), "still refused");
+        // The digest read: recorded, and the run applies it.
+        approve(&trust, host, &mut p, target(), Consent::Asked { digest: Some(&now.digest) }).unwrap();
+        assert!(choose(&a, None, None, Some(&p)).is_ok());
+        // `run --trust-network`: the flag is the consent; recorded, then the
+        // choice runs.
+        let _ = std::fs::remove_file(&trust);
+        let mut p = project(Some("project:dev"), dev_profiles(), &[]);
+        trust_for_run(&trust, &a, None, &mut p, None, host).unwrap();
+        assert!(choose(&a, None, None, Some(&p)).is_ok(), "approved in this run");
+        let recorded: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&trust).unwrap()).unwrap();
+        assert_eq!(recorded[host][&p.key]["project:dev"]["digest"], now.digest.as_str());
+        // Your default naming one: approved the same way.
+        let _ = std::fs::remove_file(&trust);
+        let yours = local(serde_json::json!({"default": "project:dev"}));
+        let mut r = project(None, dev_profiles(), &[]);
+        assert!(choose(&a, Some(&yours), None, Some(&r)).is_err(), "refused before");
+        trust_for_run(&trust, &a, Some(&yours), &mut r, None, host).unwrap();
+        assert!(choose(&a, Some(&yours), None, Some(&r)).is_ok(), "approved in this run");
+        // A flag naming no project profile approves nothing.
+        let mut q = project(Some("project:dev"), dev_profiles(), &[]);
+        let _ = std::fs::remove_file(&trust);
+        trust_for_run(&trust, &a, None, &mut q, Some("corp-dev"), host).unwrap();
+        assert!(!trust.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn linked_worktrees_share_an_approval_and_another_clone_asks_again() {
+        if std::process::Command::new("git").arg("--version").output().is_err() {
+            eprintln!("no git: skipped");
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("ss-network-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let main = d.join("app");
+        std::fs::create_dir_all(main.join(".streamscopeai")).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::write(main.join(".streamscopeai/sandbox.json"), r#"{"sandboxes": {"default": {"network": "project:dev"}}}"#).unwrap();
+        std::fs::write(main.join(project_network::FILE), serde_json::json!({"profiles": dev_profiles()}).to_string()).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "a"]);
+        git(&main, &["worktree", "add", "-q", "../app-wt"]);
+        git(&d, &["clone", "-q", "app", "app-clone"]);
+        let trust = d.join(project_network::TRUST_FILE);
+        let a = access(true);
+        let host = "https://gw.example#acme";
+        let load = |dir: &str| Project::load_with(&d.join(dir), host, &trust, true).unwrap();
+        let (_, now, _) = to_trust(&a, None, &load("app"), None).unwrap().unwrap();
+        // Refused everywhere before the approval (the negative), run after it in both worktrees.
+        assert!(choose(&a, None, None, Some(&load("app-wt"))).is_err());
+        project_network::record(&trust, host, &load("app-wt").key, "project:dev", now).unwrap();
+        assert!(choose(&a, None, None, Some(&load("app"))).is_ok(), "approved from the linked worktree");
+        assert!(choose(&a, None, None, Some(&load("app-wt"))).is_ok());
+        assert!(choose(&a, None, None, Some(&load("app-clone"))).is_err(), "another clone asks again");
+        let other_gateway = Project::load_with(&main, "https://elsewhere#x", &trust, true).unwrap();
+        assert!(choose(&a, None, None, Some(&other_gateway)).is_err(), "another gateway asks again");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn an_explicit_name_that_does_not_resolve_refuses_and_a_default_falls_back() {
         let a = access(true);
         let m = mine();
         assert!(choose(&a, Some(&m), Some("nope"), None).is_err());
-        assert!(choose(&a, Some(&m), None, Some("nope")).is_err());
+        assert!(choose(&a, Some(&m), None, Some(&project(Some("nope"), serde_json::json!({}), &[]))).is_err());
         assert!(choose(&a, Some(&m), Some("gone"), None).is_err(), "a profile whose base is withdrawn");
         let broken = local(serde_json::json!({"default": "gone", "profiles": {"gone": {"extends": "withdrawn"}}}));
         let c = choose(&a, Some(&broken), None, None).unwrap();
@@ -699,7 +1296,7 @@ mod tests {
         assert_eq!(c.resolved.kind, Kind::Workspace, "the administrator's workspace profile");
         assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
         assert!(c.warnings.iter().any(|w| w.contains("'workspace' is a reserved name")), "{:?}", c.warnings);
-        let listed = list_text(&a, Some(&m), &c);
+        let listed = list_text(&a, Some(&m), None, &c);
         assert!(listed.contains(" ok ") && !listed.contains("Bad") && !listed.contains("workspace                yours"), "{listed}");
     }
 

@@ -85,6 +85,7 @@ impl ExtractPool {
                     Err(_) => return,
                 };
                 let Ok(job) = job else { return };
+                EXTRACTIONS_QUEUED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 // A job that panics loses its answer (its sender is dropped), not the thread.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             });
@@ -107,9 +108,25 @@ impl ExtractPool {
             }
             let _ = tx.send(f());
         });
-        self.jobs.as_ref()?.send(job).ok()?;
+        let jobs = self.jobs.as_ref()?;
+        // Counted before it is sent, so a thread taking it at once never
+        // takes the count below zero.
+        EXTRACTIONS_QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if jobs.send(job).is_err() {
+            EXTRACTIONS_QUEUED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
         rx.await.ok()
     }
+}
+
+/// Extractions sent to the pool and not yet taken by a thread. A static of
+/// its own, so reading it does not start the pool.
+static EXTRACTIONS_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fetched pages waiting for an extraction thread now.
+pub fn extractions_queued() -> u64 {
+    EXTRACTIONS_QUEUED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static EXTRACT_POOL: std::sync::LazyLock<ExtractPool> =

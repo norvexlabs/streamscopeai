@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{bail, Context, Result};
 use clap::Args;
 
-use crate::api::{BundleRequest, BundleSelection, KeySpec, McpSelection};
+use crate::api::{BundleRequest, BundleSelection, KeySpec};
 use super::provision::KeyChoice;
 use crate::state::{
     expand_tilde, resolve_scope, sha256_hex, ManagedClient, Manifest, Paths,
@@ -214,6 +214,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             provider_id: c.provider_id,
             mcp_server_ids: c.mcp_server_ids.clone(),
             mcp_local_server_ids: kept_local.get(&c.client_id).cloned().unwrap_or_default(),
+            mcp_off_ids: c.mcp_off_server_ids.clone(),
         })
         .collect();
 
@@ -507,16 +508,8 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
                     .collect(),
                 key: key_spec,
                 llm_provider_id: group.provider_id,
-                mcp_servers: group
-                    .mcp_server_ids
-                    .iter()
-                    .map(|id| McpSelection { virtual_server_id: *id })
-                    .collect(),
-                mcp_local_servers: group
-                    .mcp_local_server_ids
-                    .iter()
-                    .map(|id| crate::api::McpLocalSelection { local_server_id: *id })
-                    .collect(),
+                mcp_servers: group.mcp_selections(),
+                mcp_local_servers: group.mcp_local_selections(),
             })
             .await;
         // One group's bundle is one gateway call, and a refusal is about that
@@ -608,6 +601,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
                     m.provider_id = group.provider_id;
                     m.key_id = key_id;
                     m.mcp_server_ids = group.mcp_server_ids.clone();
+                    m.mcp_off_server_ids = group.mcp_off_ids.clone();
                     m.mcp_local_servers = super::provision::managed_local(
                         &group.mcp_local_server_ids,
                         &local_slugs,
@@ -764,6 +758,7 @@ mod key_choice_tests {
             provider_id: None,
             mcp_server_ids: vec![],
             mcp_local_server_ids: vec![],
+            mcp_off_ids: Vec::new(),
             indices: vec![0],
         }
     }

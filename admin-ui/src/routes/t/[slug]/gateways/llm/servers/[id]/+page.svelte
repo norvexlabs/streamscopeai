@@ -8,7 +8,7 @@
   import { useTabState } from '#lib/hooks.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import { formatDuration, formatTimeAgo } from '#lib/formatters.js';
-  import { ENDPOINT_STATUS, endpointStatus, moveEndpoint, removalSummary } from '#lib/endpoints.js';
+  import { ENDPOINT_STATUS, breakerTitle, endpointStatus, isOutOfRotation, moveEndpoint, removalSummary } from '#lib/endpoints.js';
   import { API_FORMATS, UPSTREAM_TRANSPORTS } from '#lib/constants.js';
   import { PROVIDER_DEFAULTS } from '#lib/generated/providers.js';
   import { providerSeeds } from '#lib/provider-seeds.js';
@@ -105,7 +105,7 @@
   });
 
   const healthyCount = $derived(endpoints.filter((e) => endpointStatus(e) === 'healthy').length);
-  const downCount = $derived(endpoints.filter((e) => endpointStatus(e) === 'breaker_open').length);
+  const downCount = $derived(endpoints.filter((e) => isOutOfRotation(endpointStatus(e))).length);
   const assumedEndpoints = $derived(endpoints.filter((e) => e.membership === 'assumed' && e.enabled));
   const mismatchedModels = $derived(
     membership?.models.filter((m) => m.window_mismatch || m.identity_mismatch) ?? [],
@@ -900,8 +900,8 @@
                       <StatusChip
                         {...ENDPOINT_STATUS[status]}
                         {status}
-                        title={status === 'breaker_open'
-                          ? `Out of rotation on ${e.health.down_gateways} gateway(s) since ${formatTimeAgo(e.health.down_since)}${e.health.reason ? ` — ${e.health.reason}` : ''}`
+                        title={isOutOfRotation(status)
+                          ? breakerTitle(e.health, formatTimeAgo(e.health.down_since))
                           : status === 'discovery_failed'
                             ? (e.last_discovery?.reason ?? undefined)
                             : undefined}

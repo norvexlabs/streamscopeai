@@ -82,6 +82,10 @@ struct SandboxFile {
     devcontainer: Option<String>,
     #[serde(default)]
     docker: bool,
+    /// Read for every tier by the run's network choice
+    /// (`crate::commands::project_network::sandbox_network`); a key of the
+    /// file all the same.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by the run's network choice, not here"))]
     network: Option<String>,
     memory: Option<String>,
     cpus: Option<f64>,
@@ -275,10 +279,10 @@ pub fn fill_container_env(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -
 fn default_sandbox(text: &str) -> Result<SandboxFile> {
     let file: SandboxesFile = serde_json::from_str(text).map_err(|e| {
         let e = anyhow::Error::new(e).context(format!("read {SANDBOX_FILE}"));
-        // A sandbox's keys at the top: show the same keys in the form that holds them.
-        let flat = serde_json::from_str::<Value>(text)
-            .is_ok_and(|v| v.as_object().is_some_and(|o| !o.contains_key("sandboxes") && (o.contains_key("image") || o.contains_key("devcontainer"))));
-        if flat { e.context(format!("{SANDBOX_FILE} holds named sandboxes: {}", example(text.trim()))) } else { e }
+        match crate::sandbox::flat_sandbox_hint(text) {
+            Some(hint) => e.context(hint),
+            None => e,
+        }
     })?;
     Ok(file.sandboxes.default)
 }
@@ -295,17 +299,6 @@ pub fn resolve(root: &Path, text: &str, read: &dyn Fn(&Path) -> Result<String>) 
 #[cfg(test)]
 pub fn resolve_image(root: &Path, text: &str, read: &dyn Fn(&Path) -> Result<String>) -> Result<DockerConfig> {
     resolve(root, text, read)?.context("names no image")
-}
-
-/// The network profile the project's `sandbox.json` names, if any; none
-/// without the file.
-pub fn network_of(root: &Path) -> Result<Option<String>> {
-    let path = root.join(SANDBOX_FILE);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(default_sandbox(&text)?.network),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-    }
 }
 
 /// The configuration of a project without a `sandbox.json`, from its

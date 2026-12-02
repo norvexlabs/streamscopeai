@@ -780,7 +780,9 @@ fn validate_templates(profile: &ClientProfile) -> Result<(), ApiError> {
             | ProfileInvalid::KeyedArrayInvalid { .. }
             | ProfileInvalid::LocalMcpUnwritten { .. }
             | ProfileInvalid::LocalMcpValueRetyped { .. }
-            | ProfileInvalid::LocalMcpOutsideProject { .. } => ApiErrorCode::ClientProfileTemplateInvalid,
+            | ProfileInvalid::LocalMcpOutsideProject { .. }
+            | ProfileInvalid::McpDisabledUnwritten { .. }
+            | ProfileInvalid::McpDisabledUndeclared { .. } => ApiErrorCode::ClientProfileTemplateInvalid,
             ProfileInvalid::KeyUnreachable { .. }
             | ProfileInvalid::CompanionOutOfScope { .. }
             | ProfileInvalid::CompanionPathInvalid { .. } => {

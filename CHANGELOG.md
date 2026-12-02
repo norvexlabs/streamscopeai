@@ -5,6 +5,163 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.5]
+
+### Added
+
+- Zabbix templates for the gateway and the admin API (Zabbix 7.0 or later), published beside the
+  Grafana and Kibana dashboards: one host per replica reads its metrics address, with the same
+  Overview and per-subsystem pages as a template dashboard, percentiles calculated from the
+  histograms, and triggers for every Streamscope alert of the Prometheus rules, each tagged with the
+  alert's name and linking its runbook in the Operator Guide.
+
+### Security
+
+- The gateway, admin API, console and provisioning images carry BusyBox 1.37.0-r32 (CVE-2026-140044)
+  and OpenSSL 3.5.10 (CVE-2026-107493, CVE-2026-107494, CVE-2026-121482, CVE-2026-124709 and
+  CVE-2026-84786).
+
+## [2026.12.3]
+
+### Added
+
+- MCP servers can be written **off**: `ssai provision --mcp-disabled <slug>` and
+  `--local-mcp-disabled <slug>` (and an On/Off switch per server in the Web Quickstart) list a
+  server in the client turned off, for the developer to turn on there. Each client template
+  declares how its client holds a server off; a client that cannot is given the server on, and the
+  CLI and the Quickstart say so. A server the developer turns on or off in the client stays as they
+  left it through later runs, and `ssai provision` with no MCP flag keeps each server's state.
+- Project network profiles: a repository may define profiles in `.streamscopeai/network.json`
+  (named `project:<name>`), and its `sandbox.json` may name one. Because a clone brings those files,
+  a profile wider than the gateway alone is applied only once the developer approves it on their
+  machine (`ssai network trust`, or `ssai run --trust-network`); a run is refused, showing what was
+  added, as soon as the profile allows more than was approved.
+- The container sandbox trusts the certificate authorities your machine trusts everywhere: in the
+  image's own store (added with its distribution's tool), for the engine inside, and in every
+  container that engine starts (`docker run`, compose, Testcontainers, kind nodes); `--ca-file` and
+  a captured gateway certificate are added to the same places when the run starts.
+- ripgrep 15.1.0 and uv (pinned, checked against their checksums) in every container sandbox image,
+  last on the tool's `PATH`; OpenCode on the native sandbox gets the pinned ripgrep too, instead of
+  downloading its own. A tool that cannot be downloaded is left out, said, and tried again a day later.
+- `ssai sandbox prune --home` and `--engine` free the container sandbox's per-project home and
+  engine volumes.
+
+### Changed
+
+- OpenCode in a project with its own config folder: the commands that manage its background
+  server keep your home directory's config, so that server's password never lands in the project,
+  and the others get the project's config — under `--sandbox off` and `--sandbox docker` started
+  with their own private server (`--standalone`). `ssai provision` keeps that folder's server
+  settings file out of git, and `ssai run` and `ssai status` name one already there.
+
+## [2026.12.2]
+
+### Added
+
+- Kibana dashboards for the gateway's and the admin API's Prometheus metrics, published with the
+  documentation beside a catalog of every series (its type, unit, labels and meaning): an Overview,
+  a Gateway and a Control plane dashboard, one section per subsystem. Import them from Stack
+  Management → Saved Objects; they read the Elastic Agent Prometheus integration (or Metricbeat's
+  `prometheus` module) with typed metrics and counter rates.
+- Prometheus recording rules and alerts, published with the monitoring documentation with unit
+  tests: multi-window, multi-burn-rate alerts on two objectives (the gateway's own server errors,
+  and its overhead), and alerts on lost audit records, an audit buffer near its ceiling or not
+  draining, stale gateway configuration, a degraded admin API, a stalled background worker, open
+  breakers, capacity refusals, database connection waits, memory near the limit, restarts and more
+  — each with a runbook in the Operator Guide.
+- Kibana alerting rules for the Overview's critical tiles (audit records lost, a degraded admin
+  API, stale gateway configuration, the gateway's own server errors), created and kept up to date
+  through Kibana's alerting API by a script published beside them.
+- Grafana dashboards (Overview, Gateway, Control plane) for a Prometheus data source, charting what
+  the Kibana dashboards chart.
+- Kubernetes: `metrics.prometheusRule.enabled` renders the alert rules as a `PrometheusRule`, and
+  `metrics.grafanaDashboards.enabled` the Grafana dashboards as ConfigMaps for Grafana's dashboard
+  sidecar.
+- Kubernetes with CloudNativePG: `postgres.cnpg.monitoring.enablePodMonitor` scrapes the database's
+  own metrics through a `PodMonitor`; the alert rules carry PostgreSQL alerts for it (and for
+  `postgres_exporter` in front of a managed database).
+- New gateway metrics: time to the first token of streamed answers, the tokens the providers
+  counted (input, output, cache read and write, reasoning), response-cache hits and misses, the
+  inference-engine reads (answered, not an engine, failed) and the endpoints whose engine has gone
+  quiet, the learned in-flight limits by state and the decisions they took, upstream breakers open
+  or on trial and their transitions (a failed trial included), users the session tracker evicted at
+  its limit, the audit buffer's size against its ceiling and the records evicted at it, and the
+  built-in web fetches' memory, refusals and extraction queue.
+- New admin API metrics: request latency, the database pools' ceiling, the audit shares gateways
+  sent and what became of them, gateway replicas live and holding the current configuration, which
+  replica runs each background worker and when it last finished, and container CPU and memory.
+- Every request the gateway serves — model, media, MCP and A2A — is counted once when it ends (a
+  stream at its last byte), in `streamscope_proxy_request_outcomes_total{surface, class, origin,
+  reason}`: the status class the client got, whose doing the end was (served, the gateway, the
+  upstream, the client) and why — refusals before anything is sent (authentication, rate limits,
+  budgets, dispatch refusals, policy blocks), upstream errors, timeouts and unreachable upstreams,
+  a tool's own reported failure, and clients that went away. An MCP or A2A JSON-RPC error answered
+  with HTTP 200 is counted with its own reason, and an error an MCP server answered is the server's
+  whatever its JSON-RPC code. `streamscope_proxy_requests_total` now counts every
+  surface's arrivals by `surface`, so arrivals minus outcomes is what is in flight. Beside them,
+  `streamscope_proxy_request_duration_seconds{surface}` times each request from its arrival to its
+  last byte, and `streamscope_proxy_mcp_operation_duration_seconds{mcp_method, error_type}` times
+  each MCP request to its final answer; an MCP notification channel held open is counted but not
+  timed.
+- The upstream latency, the time to the first token and the token counts carry the provider the
+  request went to (`provider`: the provider kinds the gateway knows, `other` for the rest). The
+  latency and the first token leave out answers served from the response cache and exchanges an
+  inline gateway forwarded and had analyzed; the tokens of an analyzed exchange still count.
+- The admin API's metrics answer on a degraded boot too, with `streamscope_admin_degraded` at 1 —
+  alert on it — and new metrics for how long a request waits for a database connection and the
+  waits that timed out, per connection pool.
+- Admin API metrics for sign-in attempts, `streamscope_admin_auth_attempts_total{method, result}`:
+  console and portal passwords, identity-provider sign-ins, the claim exchange, automation keys and
+  the CLI's and MCP clients' token requests, each counted once as accepted, refused, rate limited or
+  not checkable — with no label naming who tried, from where, or for which organisation.
+- Gateway metrics for how long each request to a capacity-limited endpoint waited at the dispatch
+  gate, `streamscope_proxy_dispatch_wait_seconds{outcome}` (dispatched or refused; zero for one sent
+  at once).
+- Gateway metrics for configuration sync: the configuration bodies a gateway refused,
+  `streamscope_proxy_config_refused_bodies_total`, and `streamscope_proxy_config_restart_pending`,
+  1 while central settings it received wait for its restart.
+- Gateway metrics for the notification streams it holds open to MCP servers:
+  `streamscope_proxy_mcp_listener_reconnects_total{result}`, each connection that ended (cleanly,
+  failed, refused by the egress list — each retried — or a server offering no stream).
+- Gateway metrics for the built-in web tools: `streamscope_proxy_web_operations_total{operation,
+  result}`, each search and fetch by how it ended (ok, or its audit category: a bot wall, an
+  address not allowed, a page too large, the fetch memory busy, …).
+- Admin API metrics for the analysis agent and notifications: how many sessions the agent has yet to
+  read in the organisations it runs now and the age of the oldest, its calls to the judge model by result, and the notifications
+  dispatched, delivered or failed. Which replica runs a background worker is checked against the
+  database, so a lock lost with its database session no longer reads as held, and each worker's
+  configured cadence is a metric, so a stall alert follows the intervals you set.
+- The Platform Overview says, per edge and for the period shown, when audit records were lost —
+  dropped on a full audit queue, or evicted from a full audit buffer — and when requests waited for
+  audit room.
+- The Platform Overview's Response Cache panel shows each edge's hit ratio since it started.
+- A server's endpoints show *Trial request* when every gateway that took one out of rotation is
+  sending it the one request whose answer puts it back, and a bring-your-own-key pass-through
+  server's endpoint now shows its breaker too: a pass-through host no gateway can reach reads the
+  server as down instead of healthy.
+- A server's dashboard charts the prompt and answer tokens of the requests that finished, per
+  second, for an engine that publishes them.
+
+### Changed
+
+- **BREAKING** (metric names): the dispatch gate's four refusal counters are one,
+  `streamscope_proxy_dispatch_refused_total{reason}` (`shed`, `queue_timeout`, `gateway_saturated`,
+  `shutting_down`, `superseded`), and a refusal during shutdown is now counted;
+  `streamscope_proxy_uptime_seconds` and `streamscope_admin_uptime_seconds` are removed — read the
+  standard `process_start_time_seconds`, which both services now export;
+  `streamscope_proxy_content_bytes_shipped_total` is now
+  `streamscope_proxy_content_shipped_bytes_total`; `streamscope_proxy_responses_total` and
+  `streamscope_proxy_errors_total` are removed — read `streamscope_proxy_request_outcomes_total`,
+  which also counts the requests refused before they were forwarded; the latency measured from the
+  forward, `streamscope_proxy_request_duration_seconds`, is now
+  `streamscope_proxy_upstream_duration_seconds{provider}`, and the old name now times a request from
+  its arrival.
+- A server's **Time between tokens** card now draws each engine's median time between tokens — the
+  figure a learned limit and its token-latency target act on — with the target beside it; the
+  average, which the pauses for new prompts inflate, moves to the tooltip. The KV cache's value now
+  names the cache's size in tokens (and the engine's data-parallel ranks), and **Learned limit: what
+  it did** counts the restarts after idle.
+
 ## [2026.12.1]
 
 ### Added

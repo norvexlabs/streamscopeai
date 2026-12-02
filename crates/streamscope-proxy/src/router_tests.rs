@@ -22,7 +22,7 @@ use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
 use streamscope_core::api::sse::ApiVersion;
-use streamscope_core::proxy::{AppState, NoopStats};
+use streamscope_core::proxy::AppState;
 
 use crate::{a2a, build_app, mcp};
 
@@ -31,6 +31,8 @@ use crate::{a2a, build_app, mcp};
 struct TestRig {
     app: axum::Router,
     state: Arc<AppState>,
+    /// The stats the router's handlers and outcome layers record into.
+    stats: Arc<crate::stats::ProxyStats>,
     mcp: Arc<mcp::McpAppState>,
     _keepalive: Keepalive,
 }
@@ -61,6 +63,7 @@ fn rig_with_metadata_cap(metadata_cap: u32) -> TestRig {
     let (a2a_audit_tx, a2a_audit_rx) = streamscope_core::audit::a2a::create_a2a_audit_channel();
     let (web_audit_tx, web_audit_rx) = streamscope_core::web::create_web_audit_channel();
     let (mcp_sse_event_tx, mcp_sse_event_rx) = streamscope_core::audit::counted_channel(16);
+    let stats = Arc::new(crate::stats::ProxyStats::new());
 
     let state = Arc::new(AppState {
         usage: Arc::new(streamscope_core::usage::UsageTracker::new()),
@@ -82,7 +85,7 @@ fn rig_with_metadata_cap(metadata_cap: u32) -> TestRig {
             Duration::from_secs(30),
         )),
         health_event_tx: None,
-        proxy_stats: Arc::new(NoopStats),
+        proxy_stats: stats.clone(),
         web_search_clients: Arc::new(
             streamscope_core::extension_http::ExtensionClients::build(
                 "search",
@@ -132,6 +135,7 @@ fn rig_with_metadata_cap(metadata_cap: u32) -> TestRig {
             )),
         ),
         state,
+        stats,
         mcp,
         _keepalive: Keepalive { audit_rx, mcp_audit_rx, a2a_audit_rx, web_audit_rx, mcp_sse_event_rx },
     }
@@ -855,11 +859,11 @@ async fn metrics_are_not_exposed_on_the_main_port() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
-/// The `METRICS_PORT` router serves every series an operator or the bench
-/// reads, the per-user state gauges included — each named here, so a series
-/// dropped from the exposition fails this test.
+/// The `METRICS_PORT` router serves exactly the gateway's catalog: every family
+/// it lists (a dropped one fails here), with the catalog's type, help, labels
+/// and label values, and nothing it does not list.
 #[tokio::test]
-async fn the_metrics_listener_serves_every_series() {
+async fn the_exposition_matches_the_catalog() {
     let rig = rig();
     let dir = std::env::temp_dir().join(format!("streamscope_metrics_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -883,41 +887,320 @@ async fn the_metrics_listener_serves_every_series() {
     .expect("utf-8 exposition");
     let _ = std::fs::remove_dir_all(&dir);
 
-    for series in [
-        "streamscope_proxy_requests_total ",
-        "streamscope_proxy_pending_audit_records ",
-        "streamscope_proxy_cache_entries ",
-        "streamscope_proxy_dispatch_in_flight ",
-        "streamscope_proxy_outbox_shipped_records_total ",
-        "streamscope_proxy_session_detector_held_bytes ",
-        "streamscope_proxy_session_detector_turns ",
-        "streamscope_proxy_session_detector_users ",
-        "streamscope_proxy_usage_counters{map=\"cumulative\"} ",
-        "streamscope_proxy_usage_counters{map=\"reported\"} ",
-        "streamscope_proxy_usage_counters{map=\"authoritative\"} ",
-        "streamscope_proxy_mcp_sessions ",
-        "streamscope_proxy_mcp_upstream_sessions ",
-        "streamscope_proxy_mcp_upstream_handshakes ",
-        "streamscope_proxy_mcp_upstream_eras ",
-        "streamscope_proxy_mcp_upstream_listeners ",
-        "streamscope_proxy_mcp_session_cap_drops_total{map=\"sessions\"} ",
-        "streamscope_proxy_mcp_session_cap_drops_total{map=\"log_levels\"} ",
-        "streamscope_proxy_mcp_session_cap_drops_total{map=\"upstream_eras\"} ",
-        "streamscope_proxy_mcp_session_cap_drops_total{map=\"upstream_handshakes\"} ",
-        "streamscope_proxy_known_bodies ",
-        "streamscope_proxy_known_body_lookups_total{result=\"hit\"} ",
-        "streamscope_proxy_known_body_lookups_total{result=\"miss\"} ",
-        "streamscope_proxy_known_bodies_removed_total ",
-        "streamscope_proxy_audit_held_requests_total ",
-        "streamscope_proxy_audit_dropped_records_total ",
-    ] {
-        assert!(text.lines().any(|l| l.starts_with(series)), "{series}missing from:\n{text}");
+    // Every family, help text, type, label and label value is the catalog's.
+    let features: &[&str] = if cfg!(feature = "alloc-stats") { &["alloc-stats"] } else { &[] };
+    let problems = streamscope_core::metrics::catalog::exposition_problems(
+        streamscope_core::metrics::catalog::Service::Proxy,
+        &text,
+        features,
+    );
+    assert!(problems.is_empty(), "the exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
+}
+
+/// The outcome series of a rendered exposition, with their values.
+fn outcomes(stats: &crate::stats::ProxyStats) -> Vec<String> {
+    let mut buf = streamscope_core::metrics::PromBuf::new();
+    stats.render_prometheus(&mut buf);
+    buf.finish()
+        .lines()
+        .filter(|l| l.starts_with("streamscope_proxy_request_outcomes_total{"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A refusal before any forward is counted once, when its answer has been
+/// sent, under the surface whose route served it — on every surface, the
+/// MCP and A2A mounts included — with the reason the refusal carried, and the
+/// request's duration under the same surface. The probes are not requests a
+/// surface served.
+#[tokio::test]
+async fn a_refusal_on_each_surface_is_counted_once_at_its_end() {
+    let rig = rig();
+    let mcp = Request::builder()
+        .method("POST")
+        .uri("/mcp/web")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string()))
+        .expect("well-formed request");
+    let a2a = Request::builder()
+        .method("POST")
+        .uri("/a2a/echo")
+        .header("content-type", "application/json")
+        .header("a2a-version", "1.0")
+        .body(Body::from(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "SendMessage"}).to_string()))
+        .expect("well-formed request");
+    let health = Request::builder().uri("/health").body(Body::empty()).expect("well-formed request");
+    for (sent, request) in [
+        json_post("/v1/chat/completions", None),
+        json_post("/v1/embeddings", None),
+        mcp,
+        a2a,
+        health,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = rig.app.clone().oneshot(request).await.expect("router responds");
+        assert_eq!(outcomes(&rig.stats).len(), sent, "counted before its body was sent");
+        let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
     }
-    #[cfg(feature = "alloc-stats")]
-    for series in [
-        "streamscope_proxy_process_rss_bytes ",
-        "streamscope_proxy_process_peak_rss_bytes ",
-    ] {
-        assert!(text.lines().any(|l| l.starts_with(series)), "{series}missing from:\n{text}");
+    let mut counted = outcomes(&rig.stats);
+    counted.sort();
+    let line = |surface: &str| {
+        format!(
+            "streamscope_proxy_request_outcomes_total{{surface=\"{surface}\",class=\"4xx\",origin=\"gateway\",reason=\"auth\"}} 1"
+        )
+    };
+    let mut expected = vec![line("a2a"), line("llm"), line("mcp"), line("media")];
+    expected.sort();
+    assert_eq!(counted, expected);
+
+    let mut buf = streamscope_core::metrics::PromBuf::new();
+    rig.stats.render_prometheus(&mut buf);
+    let text = buf.finish();
+    for surface in ["llm", "media", "mcp", "a2a"] {
+        let count = format!("streamscope_proxy_request_duration_seconds_count{{surface=\"{surface}\"}} 1");
+        assert!(text.lines().any(|l| l == count), "{count} missing:\n{text}");
+        // Counted on arrival by the same layer: arrivals minus ends is what
+        // is in flight.
+        let arrived = format!("streamscope_proxy_requests_total{{surface=\"{surface}\"}} 1");
+        assert!(text.lines().any(|l| l == arrived), "{arrived} missing:\n{text}");
     }
+    // The console's request rate counts the model and media requests.
+    assert_eq!(rig.stats.snapshot().requests_total, 2);
+    // The MCP refusal is an operation too.
+    assert!(
+        text.lines().any(|l| l == "streamscope_proxy_mcp_operation_duration_seconds_count{mcp_method=\"other\",error_type=\"refused\"} 1"),
+        "{text}"
+    );
+}
+
+/// A 2025-06-18 client closes its session with DELETE, and the gateway gives
+/// the answer the specification gives a server that does not let clients
+/// terminate sessions (405); a modern client's GET is answered the 405 its
+/// revision prescribes. Both are served as specified — never a refusal, nor a
+/// gap (`unclassified`) — while a request refused for its credential on the
+/// same mount stays a refusal (the positive control).
+#[tokio::test]
+async fn an_mcp_405_the_specification_prescribes_is_counted_as_served() {
+    let rig = rig();
+    let delete = Request::builder()
+        .method("DELETE")
+        .uri("/mcp/web")
+        .header("mcp-session-id", "s-1")
+        .body(Body::empty())
+        .expect("well-formed request");
+    let modern_get = Request::builder()
+        .method("GET")
+        .uri("/mcp/web")
+        .header("accept", "text/event-stream")
+        .header("mcp-protocol-version", crate::mcp::modern::MODERN_PROTOCOL_VERSION)
+        .body(Body::empty())
+        .expect("well-formed request");
+    let legacy_get = Request::builder()
+        .method("GET")
+        .uri("/mcp/web")
+        .header("accept", "text/event-stream")
+        .body(Body::empty())
+        .expect("well-formed request");
+    for request in [delete, modern_get, legacy_get] {
+        let resp = rig.app.clone().oneshot(request).await.expect("router responds");
+        let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+    }
+    let mut counted = outcomes(&rig.stats);
+    counted.sort();
+    assert_eq!(
+        counted,
+        vec![
+            "streamscope_proxy_request_outcomes_total{surface=\"mcp\",class=\"4xx\",origin=\"gateway\",reason=\"auth\"} 1"
+                .to_string(),
+            "streamscope_proxy_request_outcomes_total{surface=\"mcp\",class=\"4xx\",origin=\"none\",reason=\"ok\"} 2"
+                .to_string(),
+        ]
+    );
+}
+
+/// One tenant the MCP and A2A tests below can authenticate to: a proxy key
+/// (`sk-route`) and a pass-through key (`vk-pass`) whose workspace may reach
+/// `srv` (one route, prefix `gh`, to an upstream on a loopback address the
+/// egress guard refuses) and `empty` (no enabled route). No A2A agent, no
+/// public URL.
+fn publish_mcp_tenant(rig: &TestRig) {
+    use streamscope_core::config::{Registry, TenantConfig, TenantId};
+    let tenant = uuid::Uuid::new_v4();
+    let (srv, empty, upstream) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let user = |forward_auth: bool| -> streamscope_core::auth::UserContext {
+        serde_json::from_value(serde_json::json!({
+            "user_id": uuid::Uuid::new_v4(),
+            "tenant_id": tenant,
+            "workspace_id": uuid::Uuid::new_v4(),
+            "model_map": { "mappings": {} },
+            "rate_limit": streamscope_core::auth::RateLimitConfig::unlimited(),
+            "tenant_budget": null,
+            "forward_auth": forward_auth,
+            "allowed_virtual_server_ids": [srv, empty],
+        }))
+        .expect("a key's context")
+    };
+    let mcp = streamscope_core::config::mcp::McpConfig::from_rows_with_credentials(
+        vec![serde_json::from_value(serde_json::json!({
+            "id": upstream, "tenant_id": tenant, "name": "gh", "upstream_url": "http://127.0.0.1:9/mcp",
+        }))
+        .expect("an upstream")],
+        vec![
+            serde_json::from_value(serde_json::json!({ "id": srv, "tenant_id": tenant, "slug": "srv", "name": "srv" }))
+                .expect("a virtual server"),
+            serde_json::from_value(serde_json::json!({ "id": empty, "tenant_id": tenant, "slug": "empty", "name": "empty" }))
+                .expect("a virtual server"),
+        ],
+        vec![serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "tenant_id": tenant, "virtual_server_id": srv,
+            "upstream_server_id": upstream, "prefix": "gh",
+        }))
+        .expect("a route")],
+        Vec::new(),
+    );
+    let mut cfg = TenantConfig { tenant_slug: "acme".into(), mcp, ..TenantConfig::default() };
+    for (key, forward_auth) in [("sk-route", false), ("vk-pass", true)] {
+        cfg.keys.insert(streamscope_core::auth::virtual_key::key_digest(key), Arc::new(user(forward_auth)));
+    }
+    let registry = Registry::new(std::collections::HashMap::from([(TenantId(tenant), Arc::new(cfg))]));
+    streamscope_core::config::publish(&rig.state.tenant_registry, registry);
+}
+
+/// A JSON POST to `uri`, with `key` as its bearer when given.
+fn mcp_post(uri: &str, key: Option<&str>) -> axum::http::request::Builder {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some(key) = key {
+        builder = builder.header("authorization", format!("Bearer {key}"));
+    }
+    builder
+}
+
+/// Every way a request on the MCP and A2A surfaces ends in an error is
+/// counted under a reason the code that refused it reported — never as a gap
+/// (`unclassified`) — and each request once. Each request below drives one
+/// refusal path: before authentication (a version the gateway does not speak,
+/// an Origin no tenant serves), at the mount (a pass-through key on a server
+/// that is not pass-through-only, on the POST and on the notification
+/// channel), at the virtual server (no enabled route), in the body (one that
+/// does not parse, a client response with no session), and in a method (a
+/// call naming no tool, an unknown tool, an unknown resource, an upstream on
+/// an address egress refuses) — and the served controls (a notification, a
+/// DELETE) count as served.
+#[tokio::test]
+async fn no_mcp_or_a2a_error_path_counts_unclassified() {
+    let rig = rig();
+    publish_mcp_tenant(&rig);
+    let rpc = |method: &str, params: serde_json::Value| {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string()
+    };
+    let key = Some("sk-route");
+    let requests: Vec<(&str, Request<Body>)> = vec![
+        (
+            "unsupported version",
+            mcp_post("/mcp/srv", key).header("mcp-protocol-version", "1999-01-01").body(Body::from(rpc("tools/list", serde_json::json!({})))).unwrap(),
+        ),
+        (
+            "origin no tenant serves",
+            mcp_post("/mcp/srv", key).header("origin", "https://elsewhere.example").body(Body::from(rpc("tools/list", serde_json::json!({})))).unwrap(),
+        ),
+        ("no key", mcp_post("/mcp/srv", None).body(Body::from(rpc("tools/list", serde_json::json!({})))).unwrap()),
+        (
+            "pass-through key on a server that is not pass-through-only",
+            mcp_post("/fwd/vk-pass/mcp/srv", None).body(Body::from(rpc("tools/list", serde_json::json!({})))).unwrap(),
+        ),
+        (
+            "the same key on the notification channel",
+            Request::builder().method("GET").uri("/fwd/vk-pass/mcp/srv").header("accept", "text/event-stream").body(Body::empty()).unwrap(),
+        ),
+        ("no enabled route", mcp_post("/mcp/empty", key).body(Body::from(rpc("tools/list", serde_json::json!({})))).unwrap()),
+        ("unparseable body", mcp_post("/mcp/srv", key).body(Body::from("not json")).unwrap()),
+        (
+            "a client response with no session",
+            mcp_post("/mcp/srv", key).body(Body::from(serde_json::json!({ "jsonrpc": "2.0", "id": 7, "result": {} }).to_string())).unwrap(),
+        ),
+        ("a call naming no tool", mcp_post("/mcp/srv", key).body(Body::from(rpc("tools/call", serde_json::json!({})))).unwrap()),
+        ("an unknown tool", mcp_post("/mcp/srv", key).body(Body::from(rpc("tools/call", serde_json::json!({ "name": "nope" })))).unwrap()),
+        (
+            "an unknown resource",
+            mcp_post("/mcp/srv", key).body(Body::from(rpc("resources/read", serde_json::json!({ "uri": "stsmcp://bogus" })))).unwrap(),
+        ),
+        (
+            "an upstream on an address egress refuses",
+            mcp_post("/mcp/srv", key).body(Body::from(rpc("tools/call", serde_json::json!({ "name": "gh__x" })))).unwrap(),
+        ),
+        (
+            "a notification (served)",
+            mcp_post("/mcp/srv", key).body(Body::from(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string())).unwrap(),
+        ),
+        ("a DELETE (served)", Request::builder().method("DELETE").uri("/mcp/srv").body(Body::empty()).unwrap()),
+        (
+            "an A2A agent the key's workspace has not",
+            mcp_post("/a2a/nobody", key).header("a2a-version", "1.0").body(Body::from(rpc("SendMessage", serde_json::json!({})))).unwrap(),
+        ),
+        (
+            "an A2A request with no key",
+            mcp_post("/a2a/nobody", None).header("a2a-version", "1.0").body(Body::from(rpc("SendMessage", serde_json::json!({})))).unwrap(),
+        ),
+    ];
+    let sent = requests.len();
+    let mut statuses = Vec::new();
+    for (what, request) in requests {
+        let resp = tokio::time::timeout(Duration::from_secs(30), rig.app.clone().oneshot(request))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: no answer"))
+            .expect("router responds");
+        statuses.push((what, resp.status()));
+        let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+    }
+    let counted = outcomes(&rig.stats);
+    let total: u64 = counted.iter().map(|l| l.rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)).sum();
+    assert_eq!(total as usize, sent, "each request counted once:\n{}\n{statuses:?}", counted.join("\n"));
+    let gaps: Vec<&str> = counted.iter().map(String::as_str).filter(|l| l.contains("reason=\"unclassified\"")).collect();
+    assert!(gaps.is_empty(), "error paths that reported no reason:\n{}\n\nall:\n{}\n{statuses:?}", gaps.join("\n"), counted.join("\n"));
+    // Each path under the reason its code decided.
+    let line = |surface: &str, class: &str, origin: &str, reason: &str, n: u32| {
+        format!("streamscope_proxy_request_outcomes_total{{surface=\"{surface}\",class=\"{class}\",origin=\"{origin}\",reason=\"{reason}\"}} {n}")
+    };
+    let mut expected = vec![
+        line("mcp", "2xx", "none", "ok", 1),
+        line("mcp", "2xx", "gateway", "no_route", 1),
+        line("mcp", "2xx", "gateway", "egress_refused", 1),
+        line("mcp", "2xx", "client", "bad_request", 3),
+        line("mcp", "4xx", "none", "ok", 1),
+        line("mcp", "4xx", "gateway", "auth", 3),
+        line("mcp", "4xx", "gateway", "no_route", 1),
+        line("mcp", "4xx", "client", "bad_request", 2),
+        line("mcp", "5xx", "gateway", "internal", 1),
+        line("a2a", "4xx", "gateway", "auth", 2),
+    ];
+    expected.sort();
+    let mut counted = counted;
+    counted.sort();
+    assert_eq!(counted, expected, "{statuses:?}");
+}
+
+/// The heartbeat's request figure counts the model and media requests a
+/// handler takes up — what its error figure counts the failures of — and not
+/// every arrival on their routes: a model list arrives on the model routes
+/// and moves only the arrival counter, a chat moves both.
+#[tokio::test]
+async fn a_model_list_does_not_move_the_heartbeat_request_figure() {
+    let rig = rig();
+    let list = Request::builder().uri("/v1/models").body(Body::empty()).expect("well-formed request");
+    let resp = rig.app.clone().oneshot(list).await.expect("router responds");
+    let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+    assert_eq!(rig.stats.snapshot().requests_total, 0, "a model list is no model request");
+    let mut buf = streamscope_core::metrics::PromBuf::new();
+    rig.stats.render_prometheus(&mut buf);
+    assert!(buf.finish().lines().any(|l| l == "streamscope_proxy_requests_total{surface=\"llm\"} 1"), "but it arrived");
+
+    let resp = rig.app.clone().oneshot(json_post("/v1/chat/completions", None)).await.expect("router responds");
+    let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+    assert_eq!(rig.stats.snapshot().requests_total, 1, "a chat is one");
 }

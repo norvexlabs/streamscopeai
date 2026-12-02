@@ -340,7 +340,7 @@ pub(crate) const GIT_REPOSITORY_VARS: &[&str] = &[
 /// it), so it may answer for a repository another user owns; and the
 /// repository the walk above found — across a mount, never one this process
 /// was handed.
-fn git_in(dir: &Path) -> std::process::Command {
+pub(crate) fn git_in(dir: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
     cmd.args(["-c", "core.fsmonitor=false", "-c", "safe.directory=*"])
         .current_dir(dir)
@@ -1023,6 +1023,12 @@ pub struct OwnedLeaf {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<OwnedEntry>,
     pub value_hash: String,
+    /// The leaf carries an MCP server's on/off state (a place
+    /// `writer::Held` names): once it leaves the render it is removed
+    /// whatever it holds — the developer's choice was about a server no
+    /// longer written, and alone it would leave a stub entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state: bool,
 }
 
 /// The entry of a keyed array a record owns. The identity FIELD is kept
@@ -1108,6 +1114,12 @@ pub struct ManagedClient {
     /// administrator changed is printed when it is applied. Empty for a client
     /// whose config carries none.
     pub mcp_local_commands: BTreeMap<String, String>,
+    /// The MCP servers of this client — gateway and local, by id — written
+    /// OFF, as a set: the client lists them, and the developer turns them on
+    /// in the client itself. `sync` asks for them off again, and a run with
+    /// no MCP flag keeps them so; a server not in it is written on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_off_server_ids: Vec<uuid::Uuid>,
     pub files: Vec<ManagedFile>,
     pub last_provisioned: chrono::DateTime<chrono::Utc>,
     /// The command that launches this client (e.g. `claude`) — persisted so

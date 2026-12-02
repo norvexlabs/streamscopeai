@@ -402,6 +402,47 @@ pub fn widen(
     }
 }
 
+/// How one connection of a listener ended, and so what the listener does
+/// next. Index order is `catalog::MCP_LISTENER_RESULTS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptEnd {
+    /// The stream closed cleanly: reconnect.
+    Ended,
+    /// No stream, or a broken one: reconnect after a longer backoff.
+    Failed,
+    /// The egress list refuses the upstream's address now: try again later.
+    EgressRefused,
+    /// The upstream offers no stream: the listener ends for good.
+    SettledUnsupported,
+}
+
+impl AttemptEnd {
+    /// What a connection's outcome is ([`listen_once`]'s answer); the
+    /// listener acts on the same outcome right after.
+    fn of(outcome: &Result<Unsupported, String>) -> Self {
+        match outcome {
+            Ok(Unsupported::Yes) => Self::SettledUnsupported,
+            Ok(Unsupported::No) => Self::Ended,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+/// Connection ends of every listener of this process, by [`AttemptEnd`]:
+/// CUMULATIVE (`streamscope_proxy_mcp_listener_reconnects_total`).
+static ATTEMPT_ENDS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The connection ends counted so far, in `catalog::MCP_LISTENER_RESULTS` order.
+pub fn attempt_ends() -> [u64; 4] {
+    ATTEMPT_ENDS.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
+/// Count one connection's end: called once per pass of [`run_listener`]'s
+/// loop, where it decides between reconnecting and stopping.
+fn count_attempt_end(end: AttemptEnd) {
+    ATTEMPT_ENDS[end as usize].fetch_add(1, Ordering::Relaxed);
+}
+
 async fn run_listener(
     shared: Arc<ListenerShared>,
     upstream_id: Uuid,
@@ -447,6 +488,7 @@ async fn run_listener(
         // Refused now is not refused for good — the lists change at runtime —
         // so it waits like a failed connection, never settles.
         if refused(&upstream_url) {
+            count_attempt_end(AttemptEnd::EgressRefused);
             backoff = next_backoff(backoff);
             tokio::time::sleep(backoff).await;
             continue;
@@ -470,6 +512,7 @@ async fn run_listener(
             sink.as_ref(),
         )
         .await;
+        count_attempt_end(AttemptEnd::of(&outcome));
         match outcome {
             Ok(Unsupported::Yes) => {
                 // The endpoint is optional in the legacy era, and a server
@@ -822,6 +865,38 @@ mod tests {
         assert!(f.tools_list_changed, "{f:?}");
         assert!(f.resource_subscriptions.contains(&"a".to_string()), "{f:?}");
         assert!(f.resource_subscriptions.contains(&"b".to_string()), "{f:?}");
+    }
+
+    /// Each connection's end is counted under what the listener makes of
+    /// it, in the catalog's spelling: a refused address on a live listener
+    /// (the loopback this module's requests name), and the outcome of a
+    /// connection that was attempted.
+    #[tokio::test]
+    async fn each_connection_end_is_counted_under_what_the_listener_does_next() {
+        use streamscope_core::metrics::catalog::MCP_LISTENER_RESULTS;
+        for (end, label) in [
+            (AttemptEnd::Ended, "ended"),
+            (AttemptEnd::Failed, "failed"),
+            (AttemptEnd::EgressRefused, "egress_refused"),
+            (AttemptEnd::SettledUnsupported, "settled_unsupported"),
+        ] {
+            assert_eq!(MCP_LISTENER_RESULTS[end as usize], label);
+        }
+        assert_eq!(AttemptEnd::of(&Ok(Unsupported::Yes)), AttemptEnd::SettledUnsupported);
+        assert_eq!(AttemptEnd::of(&Ok(Unsupported::No)), AttemptEnd::Ended);
+        assert_eq!(AttemptEnd::of(&Err("stream refused: HTTP 500".into())), AttemptEnd::Failed);
+
+        let refused = || attempt_ends()[AttemptEnd::EgressRefused as usize];
+        let before = refused();
+        let map = UpstreamListenerMap::new(4);
+        let sink: Arc<dyn UpstreamEventSink> = Arc::new(Collect(std::sync::Mutex::new(Vec::new())));
+        assert!(map.ensure(request(filter(true, &[])), sink));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while refused() == before && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        map.cancel_all();
+        assert!(refused() > before, "the refused connection is counted");
     }
 
     #[tokio::test]

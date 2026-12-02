@@ -93,6 +93,15 @@ pub(crate) async fn ingest_handler(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     request: axum::extract::Request,
 ) -> Response {
+    // Timed whole — the token check and the body read included, every answer
+    // (a refusal too) — for the ingest duration histogram.
+    let start = std::time::Instant::now();
+    let resp = ingest(&state, remote, request).await;
+    state.metrics.record_ingest_duration(start.elapsed());
+    resp
+}
+
+async fn ingest(state: &Arc<AdminState>, remote: SocketAddr, request: axum::extract::Request) -> Response {
     // The token is checked from the headers before the body is read.
     let (node_id, body) = match super::auth::authenticated_body(
         request,
@@ -132,17 +141,22 @@ pub(crate) async fn ingest_handler(
         Err(e) => return internal("epoch", e),
     };
 
-    let shares = write_shares(&state, node_id, req.instance, req.shares).await;
+    let shares = write_shares(state, node_id, req.instance, req.shares).await;
+    // The one place a share's outcome is final: `write_shares` answers each
+    // share exactly once, whether the request's transaction committed, was
+    // retried or fell back to one transaction per share, and nothing below
+    // changes an outcome or ends the answer early.
+    state.metrics.record_ingest_outcomes(&shares);
 
     let mut usage = None;
     let mut one_shots_settled = false;
     match verdict {
         EpochVerdict::Current { epoch_started_at } => {
             if let Some(st) = &req.instance_state {
-                one_shots_settled = apply_instance_state(&state, node_id, instance, epoch, epoch_started_at, st).await;
+                one_shots_settled = apply_instance_state(state, node_id, instance, epoch, epoch_started_at, st).await;
             }
             if let Some(report) = req.usage {
-                let merge = merge_usage_reports(&state, instance, report.counters, epoch).await;
+                let merge = merge_usage_reports(state, instance, report.counters, epoch).await;
                 // After every chunk's transaction, and only when each counter
                 // merged or settled: a stamp names a merge that is already visible.
                 if merge.complete

@@ -9,14 +9,18 @@ type Endpoint = components['schemas']['EndpointResponse'];
 type Cell = components['schemas']['MembershipCell'];
 type Removal = components['schemas']['EndpointRemovalResponse'];
 
-export type EndpointStatus = 'disabled' | 'breaker_open' | 'discovery_failed' | 'healthy';
+export type EndpointStatus = 'disabled' | 'breaker_open' | 'breaker_trial' | 'discovery_failed' | 'healthy';
 
 /** One status per endpoint, the one an operator must act on first: taken out
- *  by an operator, then taken out by a gateway's breaker, then a failed
- *  discovery (traffic still flows — its models are kept), then healthy. */
+ *  by an operator, then taken out by a gateway's breaker — still cooling on
+ *  some gateway, or on every one that holds it out already trying a request
+ *  whose answer puts it back — then a failed discovery (traffic still flows —
+ *  its models are kept), then healthy. */
 export function endpointStatus(e: Pick<Endpoint, 'enabled' | 'health' | 'last_discovery'>): EndpointStatus {
   if (!e.enabled) return 'disabled';
-  if (e.health.status === 'breaker_open') return 'breaker_open';
+  if (e.health.status === 'breaker_open') {
+    return e.health.trial_gateways >= e.health.down_gateways ? 'breaker_trial' : 'breaker_open';
+  }
   if (e.last_discovery && !e.last_discovery.ok) return 'discovery_failed';
   return 'healthy';
 }
@@ -25,6 +29,7 @@ export function endpointStatus(e: Pick<Endpoint, 'enabled' | 'health' | 'last_di
 export const ENDPOINT_STATUS: Record<EndpointStatus, { label: string; icon: IconName; tone: Tone }> = {
   healthy: { label: 'Healthy', icon: 'checkCircle', tone: 'success' },
   breaker_open: { label: 'Breaker open', icon: 'errorCircle', tone: 'error' },
+  breaker_trial: { label: 'Trial request', icon: 'triangleAlert', tone: 'warning' },
   discovery_failed: { label: 'Discovery failed', icon: 'triangleAlert', tone: 'warning' },
   disabled: { label: 'Disabled', icon: 'blocked', tone: 'neutral' },
 };
@@ -71,6 +76,21 @@ export function serverHealthReason(s: { health: ServerHealth; endpoints_down: nu
     case 'healthy':
       return null;
   }
+}
+
+/** Whether a status is a breaker holding the endpoint out of rotation, a
+ *  trial in flight included: the endpoint takes no traffic but that trial. */
+export function isOutOfRotation(s: EndpointStatus): boolean {
+  return s === 'breaker_open' || s === 'breaker_trial';
+}
+
+/** The tooltip of an endpoint a breaker holds out. */
+export function breakerTitle(h: Pick<Endpoint['health'], 'down_gateways' | 'trial_gateways' | 'reason'>, since: string): string {
+  const trial =
+    h.trial_gateways > 0
+      ? `; ${h.trial_gateways === h.down_gateways ? 'every one' : h.trial_gateways} trying one request whose answer puts it back`
+      : '';
+  return `Out of rotation on ${h.down_gateways} gateway(s) since ${since}${trial}${h.reason ? ` — ${h.reason}` : ''}`;
 }
 
 /** What a server — or one of its endpoints — was actually sent: its attempts

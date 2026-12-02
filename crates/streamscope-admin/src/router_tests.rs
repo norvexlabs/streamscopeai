@@ -27,7 +27,7 @@ use tower::ServiceExt;
 
 use crate::db::Db;
 use streamscope_core::middleware::ip_rate_limit::RateLimiter;
-use crate::{build_app, metrics, AdminState,
+use crate::{build_app, AdminState,
             PRE_AUTH_IP_LIMIT_CLEANUP_THRESHOLD};
 
 /// An `AdminState` over a dead pool. `pre_auth_ip_cap` is the per-source-IP
@@ -67,11 +67,12 @@ fn test_state_with_caps(
         ),
         http_client: reqwest::Client::new(),
         cors_allowlist: arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new()),
+        metrics: crate::metrics::AdminMetrics::new(),
     })
 }
 
 fn router(state: Arc<AdminState>) -> axum::Router {
-    build_app(state, Arc::new(metrics::AdminMetrics::new()))
+    build_app(state)
 }
 
 /// A request carrying `ConnectInfo` — axum's `into_make_service_with_connect_info`
@@ -268,6 +269,80 @@ async fn metrics_are_not_exposed_on_the_main_port() {
         .await
         .expect("router responds");
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// The metrics listener's `/metrics` answer declares exactly the catalog's admin
+/// families — each with the catalog's type and help, every one the catalog says
+/// is always rendered, and only declared label values — read from the router
+/// `bring_up` serves on `METRICS_PORT`, after a request through the main router
+/// has fed its figures. The pool is dead: the edge-instance family must still
+/// be declared, without a sample.
+#[tokio::test]
+async fn the_exposition_matches_the_catalog() {
+    use streamscope_core::metrics::catalog::{self, Service};
+    let state = test_state(0);
+    let resp = router(state.clone()).oneshot(request("GET", "/health")).await.expect("router responds");
+    assert_eq!(resp.status(), StatusCode::OK);
+    state.metrics.record_ingest_outcomes(&[streamscope_edge_api::ingest::ShareOutcome::Committed]);
+
+    let resp = crate::metrics_router(state).oneshot(request("GET", "/metrics")).await.expect("router responds");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some(streamscope_core::metrics::PROM_CONTENT_TYPE)
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf-8 exposition");
+    let problems = catalog::exposition_problems(Service::Admin, &text, &[]);
+    assert!(problems.is_empty(), "the exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
+    // The figures the request fed are there, so the families are not empty shells.
+    let has = |line: &str| text.lines().any(|l| l == line);
+    assert!(has("streamscope_admin_http_responses_total{class=\"2xx\"} 1"), "{text}");
+    assert!(has("streamscope_admin_http_request_duration_seconds_count 1"), "{text}");
+    assert!(has("streamscope_admin_edge_ingest_shares_total{outcome=\"committed\"} 1"), "{text}");
+    assert!(has("streamscope_admin_degraded 0"), "{text}");
+    assert!(
+        !text.lines().any(|l| l.starts_with("streamscope_admin_edge_instances{")),
+        "an edge count the dead pool could not read is left out, never 0:\n{text}"
+    );
+}
+
+/// The gateways' protocol is counted by class but left out of the duration
+/// histogram, decided by the matched route; any other route is timed.
+#[tokio::test]
+async fn an_edge_route_is_counted_but_not_timed() {
+    let state = test_state(0);
+    let resp = router(state.clone()).oneshot(request("POST", "/api/v2/edge/sync")).await.expect("router responds");
+    let edge_class = resp.status().as_u16() / 100;
+    let resp = router(state.clone()).oneshot(request("GET", "/health")).await.expect("router responds");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = crate::metrics_router(state).oneshot(request("GET", "/metrics")).await.expect("router responds");
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf-8 exposition");
+    let has = |line: &str| text.lines().any(|l| l == line);
+    let edge_count = if edge_class == 2 { 2 } else { 1 };
+    let edge_line = format!("streamscope_admin_http_responses_total{{class=\"{edge_class}xx\"}} {edge_count}");
+    assert!(has(&edge_line), "the edge response is not counted:\n{text}");
+    assert!(has("streamscope_admin_http_request_duration_seconds_count 1"), "only /health is timed:\n{text}");
+}
+
+/// A degraded boot's metrics listener answers without a database: the
+/// gauge at 1, the build and the process, and none of the families a normal
+/// boot alone renders.
+#[tokio::test]
+async fn the_degraded_exposition_matches_the_catalog() {
+    use streamscope_core::metrics::catalog::{self, Boot, Service};
+    let resp = crate::degraded_metrics_router().oneshot(request("GET", "/metrics")).await.expect("router responds");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf-8 exposition");
+    let problems = catalog::exposition_problems_on(Service::Admin, &text, &[], Boot::Degraded);
+    assert!(problems.is_empty(), "the degraded exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
+    let has = |line: &str| text.lines().any(|l| l == line);
+    assert!(has("streamscope_admin_degraded 1"), "{text}");
+    assert!(has(&format!("streamscope_admin_build_info{{version=\"{}\"}} 1", streamscope_core::VERSION)), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("process_start_time_seconds ")), "{text}");
 }
 
 /// A known path with an unsupported method maps to 405, not 404 — i.e. the route
@@ -569,6 +644,11 @@ fn header_me_is_mounted_in_either_role_and_only_then() {
 /// never have resolved anyway.
 #[tokio::test]
 async fn automation_keys_are_capped_per_key_on_both_planes() {
+    // SAFETY: every writer in this test binary stores this same value and all
+    // env access here goes through Rust std (no FFI readers).
+    unsafe {
+        std::env::set_var("AUTH_SECRET", "test-router-auth-secret-long-enough-for-hs256");
+    }
     let state = test_state_with_caps(0, 2, 0);
     // Only a key that AUTHENTICATED is charged to the budget — junk tokens must
     // not be able to fill the limiter's map with attacker-chosen entries — and
@@ -1117,4 +1197,155 @@ async fn an_outage_never_reads_as_a_refused_session() {
         let resp = app.clone().oneshot(with_bearer(method, path, &forged)).await.expect("router responds");
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {path} with a forged signature");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Authentication attempts (`streamscope_admin_auth_attempts_total`)
+// ---------------------------------------------------------------------------
+
+/// `method`'s attempts on `state`, `[ok, refused, rate_limited, error]`.
+fn attempts(state: &AdminState, method: crate::middleware::AuthMethod) -> [u64; 4] {
+    state.metrics.auth_attempts.counts(method)
+}
+
+/// A request from its own source address, so each case has its own pre-auth
+/// budget.
+fn from(mut req: Request<Body>, last_octet: u8) -> Request<Body> {
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 9, last_octet], 4242))));
+    req
+}
+
+fn post_form(uri: &str, form: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form.to_string()))
+        .expect("well-formed request")
+}
+
+/// Every sign-in route is counted once per request, through the real router,
+/// under its own method: what its handler answered (the dead pool cannot
+/// check a credential, a malformed body is refused) and, past the per-address
+/// cap the counting layer sits outside of, as rate limited. A sibling route of
+/// the same router that signs nobody in is not counted.
+#[tokio::test]
+async fn every_sign_in_route_is_counted_by_its_method() {
+    use crate::middleware::{AuthMethod, AuthResult};
+    let state = test_state(2);
+    let app = router(state.clone());
+    let login = serde_json::json!({"email": "a@example.test", "password": "pw", "tenant_slug": "acme"});
+    let token_form = "grant_type=refresh_token&client_id=c&refresh_token=r";
+    type MakeRequest = fn(&serde_json::Value, &str) -> Request<Body>;
+    let cases: [(AuthMethod, MakeRequest); 4] = [
+        (AuthMethod::ConsolePassword, |b, _| post_json("/api/v1/auth/login", b.clone(), None)),
+        (AuthMethod::PortalPassword, |b, _| post_json("/api/v1/portal/auth/login", b.clone(), None)),
+        (AuthMethod::CliToken, |_, f| post_form("/api/v1/cli/oauth/acme/token", f)),
+        (AuthMethod::McpToken, |_, f| post_form("/api/v1/mcp/oauth/acme/token", f)),
+    ];
+    for (octet, (method, make)) in (1u8..).zip(cases) {
+        for i in 0..2 {
+            let resp = app.clone().oneshot(from(make(&login, token_form), octet)).await.expect("router responds");
+            let result = AuthResult::of_status(resp.status());
+            assert_ne!(result, AuthResult::RateLimited, "{method:?} attempt {i} is within the cap");
+            let counted = attempts(&state, method);
+            assert_eq!(counted.iter().sum::<u64>(), i + 1, "{method:?} attempt {i}: {counted:?}");
+            assert!(counted[result as usize] >= 1, "{method:?} answered {} but counted {counted:?}", resp.status());
+        }
+        let resp = app.clone().oneshot(from(make(&login, token_form), octet)).await.expect("router responds");
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(attempts(&state, method)[AuthResult::RateLimited as usize], 1, "{method:?} past the cap");
+    }
+
+    // A route of a sign-in router that signs nobody in.
+    let before: Vec<[u64; 4]> = AuthMethod::ALL.iter().map(|m| attempts(&state, *m)).collect();
+    let resp = app
+        .clone()
+        .oneshot(from(post_json("/api/v1/auth/logout", serde_json::json!({}), None), 40))
+        .await
+        .expect("router responds");
+    assert_ne!(resp.status(), StatusCode::NOT_FOUND, "the sibling route exists");
+    let after: Vec<[u64; 4]> = AuthMethod::ALL.iter().map(|m| attempts(&state, *m)).collect();
+    assert_eq!(before, after, "a sign-out was counted as an attempt");
+
+    // The exposition carries them.
+    let resp = crate::metrics_router(state).oneshot(request("GET", "/metrics")).await.expect("router responds");
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf-8 exposition");
+    let line = "streamscope_admin_auth_attempts_total{method=\"console_password\",result=\"rate_limited\"} 1";
+    assert!(text.lines().any(|l| l == line), "missing {line:?} in\n{text}");
+}
+
+/// The OpenID Connect callback is counted inside its service-secret layer: a
+/// caller without the secret makes no attempt, the browser tier's call does.
+#[tokio::test]
+async fn the_oidc_callback_is_counted_only_past_its_service_secret() {
+    use crate::middleware::AuthMethod;
+    // The value `oidc_login_endpoints_require_the_service_secret` sets: the
+    // two tests may run in either order.
+    const SECRET: &str = "test-internal-service-secret";
+    // SAFETY: see `oidc_login_endpoints_require_the_service_secret`; the value
+    // is the same.
+    unsafe {
+        std::env::set_var("INTERNAL_SERVICE_SECRET", SECRET);
+    }
+    let state = test_state(1000);
+    let app = router(state.clone());
+    let body = serde_json::json!({"flow_token": "x", "code": "y", "state": "z"});
+    let refused = app
+        .clone()
+        .oneshot(post_json("/api/v1/internal/oidc/callback", body.clone(), Some("not-the-secret")))
+        .await
+        .expect("router responds");
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(attempts(&state, AuthMethod::Oidc), [0; 4], "an anonymous caller made an attempt");
+    let admitted = app
+        .clone()
+        .oneshot(post_json("/api/v1/internal/oidc/callback", body, Some(SECRET)))
+        .await
+        .expect("router responds");
+    assert_ne!(admitted.status(), StatusCode::UNAUTHORIZED, "the secret did not admit the call");
+    let counted = attempts(&state, AuthMethod::Oidc);
+    assert_eq!(counted.iter().sum::<u64>(), 1, "{counted:?}");
+}
+
+/// An `ak-` key is counted once per request on both planes: by the auth layer
+/// when it decides (the dead pool cannot check it: an error), by the source
+/// throttle when it refuses first. A session bearer is no `ak-` attempt.
+#[tokio::test]
+async fn an_automation_key_is_counted_once_where_it_is_decided() {
+    use crate::middleware::{AuthMethod, AuthResult};
+    // SAFETY: every writer in this test binary stores this same value and all
+    // env access here goes through Rust std (no FFI readers). Set so a session
+    // bearer is checked (and refused), not answered "sign-in not configured".
+    unsafe {
+        std::env::set_var("AUTH_SECRET", "test-router-auth-secret-long-enough-for-hs256");
+    }
+    // One distinct failed key per source, so the second is throttled.
+    let state = test_state_with_caps(0, 0, 1);
+    let app = router(state.clone());
+    let with_key = |path: &str, key: &str, octet: u8| {
+        let mut req = from(request("GET", path), octet);
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {key}").parse().expect("header value"));
+        req
+    };
+    let mut expected = [0u64; 4];
+    for (octet, path) in [(1u8, "/api/v1/admin/users"), (2, "/api/v1/portal/sessions")] {
+        let checked = app.clone().oneshot(with_key(path, "ak-first", octet)).await.expect("router responds");
+        assert_eq!(checked.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        expected[AuthResult::Error as usize] += 1;
+        assert_eq!(attempts(&state, AuthMethod::AutomationKey), expected, "{path}: the checked key");
+        let throttled = app.clone().oneshot(with_key(path, "ak-second", octet)).await.expect("router responds");
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        expected[AuthResult::RateLimited as usize] += 1;
+        assert_eq!(attempts(&state, AuthMethod::AutomationKey), expected, "{path}: the throttled key");
+    }
+    let session = app
+        .clone()
+        .oneshot(with_key("/api/v1/admin/users", "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJ4In0.c2ln", 3))
+        .await
+        .expect("router responds");
+    assert_eq!(session.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(attempts(&state, AuthMethod::AutomationKey), expected, "a session was counted as a key");
 }

@@ -243,39 +243,110 @@ pub(crate) struct NodeSync {
     pub synced: bool,
 }
 
-/// [`NodeSync`] per edge node, by the same liveness and digest comparison as
-/// [`edge_sync_status`]. A node with no instance is absent. The held sets are
-/// read for live instances only — a fleet keeps every replaced pod's row until
-/// retention reaps it.
-pub(crate) async fn node_sync(db: &crate::db::Db) -> Result<std::collections::HashMap<uuid::Uuid, NodeSync>, sqlx::Error> {
-    type Row = (uuid::Uuid, chrono::DateTime<chrono::Utc>, bool, Option<serde_json::Value>, Option<serde_json::Value>);
+/// One edge instance that has synced, as every fleet figure reads it.
+pub(crate) struct InstanceSync {
+    pub node: uuid::Uuid,
+    pub last_sync_at: chrono::DateTime<chrono::Utc>,
+    /// Its last sync is within [`LIVE_SECS`].
+    pub live: bool,
+    /// Live, and its settled held set ([`settled_held`]) carries every current
+    /// digest of this replica's cache ([`holds_current`]); false while the cache
+    /// is not built.
+    pub synced: bool,
+}
+
+/// Every instance that has synced, by the same liveness and digest comparison
+/// as [`edge_sync_status`], and whether this replica's config cache is built
+/// (until it is, no instance is synced).
+///
+/// Read on every metrics scrape, so its cost may not grow with the
+/// organisations: an instance's sets hold one entry per organisation (70 MB of
+/// JSON across 50 instances of 5 000). The database decides the steady state
+/// without sending either set — the stored digest of the set the instance was
+/// last answered to hold (`held_digest`) is the current set's, and what its
+/// request stated (`confirmed`) is that same set, so every current digest is
+/// held and settled. Only a live instance outside that state (an answer in
+/// flight, a set larger than the current one) has its sets read and compared
+/// ([`settled_held`], [`holds_current`]), one instance at a time. The held
+/// sets are never read for an instance that is not live — a fleet keeps every
+/// replaced pod's row until retention reaps it.
+pub(crate) async fn instance_sync(db: &crate::db::Db) -> Result<(Vec<InstanceSync>, bool), sqlx::Error> {
+    type Row = (uuid::Uuid, uuid::Uuid, chrono::DateTime<chrono::Utc>, bool, bool);
+    let current = super::sync::current_digests().await;
+    let current_digest = current.as_ref().map(|c| super::sync::digest_of_held(c).to_hex());
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT edge_node_id, last_sync_at, last_sync_at > now() - make_interval(secs => $1), \
-                CASE WHEN last_sync_at > now() - make_interval(secs => $1) THEN confirmed END, CASE WHEN last_sync_at > now() - make_interval(secs => $1) THEN held END \
+        "SELECT id, edge_node_id, last_sync_at, last_sync_at > now() - make_interval(secs => $1), \
+                COALESCE(last_sync_at > now() - make_interval(secs => $1) \
+                         AND held_digest = $2 AND confirmed = held, false) \
            FROM edge_instances WHERE last_sync_at IS NOT NULL",
     )
     .bind(LIVE_SECS)
+    .bind(current_digest)
     .fetch_all(db.global(Global::Infra))
     .await?;
-    let current = super::sync::current_digests().await;
+    let mut instances = Vec::with_capacity(rows.len());
+    for (id, node, last_sync_at, live, settled_current) in rows {
+        let synced = match &current {
+            Some(current) if live && !settled_current => compare_sets(db, id, current).await?,
+            Some(_) => settled_current,
+            None => false,
+        };
+        instances.push(InstanceSync { node, last_sync_at, live, synced });
+    }
+    Ok((instances, current.is_some()))
+}
+
+/// Whether instance `id`'s settled held set carries every `current` digest,
+/// read from its stored sets. False for an instance whose row is gone.
+async fn compare_sets(
+    db: &crate::db::Db,
+    id: uuid::Uuid,
+    current: &BTreeMap<ResourceName, Digest>,
+) -> Result<bool, sqlx::Error> {
+    let sets: Option<(Option<serde_json::Value>, Option<serde_json::Value>)> =
+        sqlx::query_as("SELECT confirmed, held FROM edge_instances WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db.global(Global::Infra))
+            .await?;
+    Ok(sets.is_some_and(|(confirmed, predicted)| holds_current(&settled_held(confirmed, predicted), current)))
+}
+
+/// [`NodeSync`] per edge node, from [`instance_sync`]. A node with no instance
+/// is absent.
+pub(crate) async fn node_sync(db: &crate::db::Db) -> Result<std::collections::HashMap<uuid::Uuid, NodeSync>, sqlx::Error> {
+    let (instances, _) = instance_sync(db).await?;
     let mut nodes: std::collections::HashMap<uuid::Uuid, NodeSync> = std::collections::HashMap::new();
     let mut stale: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
-    for (node, last_sync_at, live, confirmed, predicted) in rows {
-        let n = nodes.entry(node).or_default();
-        n.last_sync_at = n.last_sync_at.max(Some(last_sync_at));
-        if !live {
+    for i in instances {
+        let n = nodes.entry(i.node).or_default();
+        n.last_sync_at = n.last_sync_at.max(Some(i.last_sync_at));
+        if !i.live {
             continue;
         }
         n.live_instances += 1;
-        let held = settled_held(confirmed, predicted);
-        if !current.as_ref().is_some_and(|c| holds_current(&held, c)) {
-            stale.insert(node);
+        if !i.synced {
+            stale.insert(i.node);
         }
     }
     for (id, n) in &mut nodes {
         n.synced = n.live_instances > 0 && !stale.contains(id);
     }
     Ok(nodes)
+}
+
+/// The fleet's instance counts for `/metrics`: (live, synced), from
+/// [`instance_sync`]; `None` while this replica's config cache is not built,
+/// when no instance could be counted synced.
+pub(crate) async fn fleet_counts(db: &crate::db::Db) -> Result<Option<(u64, u64)>, sqlx::Error> {
+    let (instances, ready) = instance_sync(db).await?;
+    Ok(ready.then(|| count_fleet(&instances)))
+}
+
+/// (live, synced) instances.
+fn count_fleet(instances: &[InstanceSync]) -> (u64, u64) {
+    let live = instances.iter().filter(|i| i.live).count() as u64;
+    let synced = instances.iter().filter(|i| i.synced).count() as u64;
+    (live, synced)
 }
 
 #[cfg(test)]

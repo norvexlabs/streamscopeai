@@ -155,6 +155,18 @@ maintainers write the changelog entry and set the version when they release.
   rules: in Observe it runs the same decision, sends the original on, and records the outcome as not
   applied.
 
+**Metrics**
+- Every Prometheus family is declared once in the metric catalog — type, unit, help, a closed set of
+  label values and the metric of a well-known product it is modelled on — and rendered from that
+  entry. No label names a tenant, user, key, model or server. Counters and histograms are cumulative
+  from the process start.
+- A new or changed family regenerates `docs/monitoring/metrics.json`, then the Kibana dashboards
+  and alerting rules, the Prometheus rules, the Grafana dashboards and the Zabbix templates (each
+  folder of `docs/monitoring/` has its `generate.py`), and appears on the Kibana, Grafana and
+  Zabbix dashboards or says why not; the workspace tests fail otherwise. A state that needs a person gets
+  an alert, with a `promtool` test that fires and one that stays silent (`prometheus/tests.yaml`),
+  and a runbook section in the Operator Guide.
+
 **Rust**
 - Edition 2024. No `unwrap()`/`expect()` unless provably infallible; typed errors.
 - A runtime setting is read through the crate's settings module and listed in the settings

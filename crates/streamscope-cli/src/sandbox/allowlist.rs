@@ -102,6 +102,9 @@ pub fn build_in(home: &Path, spec: &LaunchSpec, scratch: &Path) -> AllowList {
         }
     }
     ro.extend(spec.ca_files.iter().cloned());
+    // The pinned ripgrep a client that downloads its own is given
+    // ([`super::pinned`]), read + execute.
+    ro.extend(super::pinned::native_rg_dir(&spec.command));
     // This binary, read + execute: `ssai __connect` is the ProxyCommand that
     // takes `ssh` through the guard (`GIT_SSH_COMMAND`).
     if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {

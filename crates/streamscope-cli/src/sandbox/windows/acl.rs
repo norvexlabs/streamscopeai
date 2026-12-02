@@ -1549,6 +1549,7 @@ mod tests {
             mcp_server_ids: Vec::new(),
             mcp_local_servers: Vec::new(),
             mcp_local_commands: Default::default(),
+            mcp_off_server_ids: Vec::new(),
             files: vec![crate::state::ManagedFile {
                 path: key_file.to_string_lossy().into_owned(),
                 format: "json".into(),

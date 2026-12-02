@@ -68,6 +68,15 @@ pub fn mcp_header_item(name: &str, value: String) -> BTreeMap<String, Value> {
     m
 }
 
+/// The `mcp_servers[]` item member that says whether the server is written
+/// ON (`true`) or written but OFF (`false`) — the client lists it, and the
+/// developer turns it on in the client itself. Every item carries it, gateway
+/// and local alike. A template whose client has a way to hold a server off
+/// declares it ([`crate::types::McpDisabledForm`]) and writes that form for an
+/// item with `{{#unless enabled}}`; the server never hands `false` to a
+/// template that declares none (it writes the server on, and says so).
+pub const MCP_ITEM_ENABLED: &str = "enabled";
+
 /// A local MCP server's whole launch as a person reads it, and as a shell
 /// would read it back: each environment variable the administrator set as
 /// `NAME=value`, then the command and its arguments. A variable with no value
@@ -113,7 +122,8 @@ pub fn local_command_line(command: &str, args: &[String], env: &[(String, Option
 /// later write keeps the pasted value over. `headers` is an empty list and
 /// there is no `url`, so a part of a template that skips local items reads
 /// nothing from one. `command_line` is the whole launch as
-/// [`local_command_line`] renders it — what the CLI prints and records.
+/// [`local_command_line`] renders it — what the CLI prints and records. The
+/// item is on ([`MCP_ITEM_ENABLED`]); a caller writing it off sets that member.
 pub fn mcp_local_server_item(
     slug: &str,
     name: &str,
@@ -129,6 +139,7 @@ pub fn mcp_local_server_item(
         m.insert("description".into(), Value::String(d.to_string()));
     }
     m.insert("local".into(), Value::Bool(true));
+    m.insert(MCP_ITEM_ENABLED.into(), Value::Bool(true));
     m.insert("command".into(), Value::String(command.to_string()));
     m.insert(
         "args".into(),
@@ -289,10 +300,57 @@ impl handlebars::HelperDef for QuotedHelper {
     }
 }
 
+/// `{{mcp_on_slugs mcp_servers}}` / `{{mcp_off_slugs mcp_servers}}` — the
+/// slugs of the `mcp_servers[]` items handed on / off ([`MCP_ITEM_ENABLED`];
+/// an item without the member is on), written as ONE JSON array of strings in
+/// list order: `["fs", "web"]`, `[]` when there is none. A template writes a
+/// client's list of servers to enable or to hold off with it (Claude Code's
+/// `enabledMcpjsonServers` / `disabledMcpjsonServers`, Gemini CLI's
+/// `mcp.excluded`), which `{{#each}}` cannot: a separator between the items
+/// one state keeps has no `@first` / `@last` to read. The array is also a
+/// valid YAML flow sequence and TOML array. Written as it is: never put it
+/// inside quotes.
+struct McpSlugsHelper {
+    on: bool,
+}
+
+pub const MCP_ON_SLUGS_HELPER: &str = "mcp_on_slugs";
+pub const MCP_OFF_SLUGS_HELPER: &str = "mcp_off_slugs";
+
+impl handlebars::HelperDef for McpSlugsHelper {
+    fn call<'reg: 'rc, 'rc>(
+        &self,
+        h: &handlebars::Helper<'rc>,
+        _: &'reg Handlebars<'reg>,
+        _: &'rc handlebars::Context,
+        _: &mut handlebars::RenderContext<'reg, 'rc>,
+        out: &mut dyn handlebars::Output,
+    ) -> handlebars::HelperResult {
+        let name = if self.on { MCP_ON_SLUGS_HELPER } else { MCP_OFF_SLUGS_HELPER };
+        let items = h
+            .param(0)
+            .ok_or_else(|| handlebars::RenderErrorReason::ParamNotFoundForIndex(name, 0))?
+            .value();
+        let slugs: Vec<&str> = items
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| item.get(MCP_ITEM_ENABLED).and_then(JsonValue::as_bool).unwrap_or(true) == self.on)
+            .filter_map(|item| item.get("slug").and_then(JsonValue::as_str))
+            .collect();
+        let list = serde_json::to_string(&slugs).map_err(|e| handlebars::RenderErrorReason::Other(e.to_string()))?;
+        out.write(&list)?;
+        Ok(())
+    }
+}
+
 fn make_engine(escape: fn(&str) -> String) -> Handlebars<'static> {
     let mut h = Handlebars::new();
     h.register_escape_fn(escape);
     h.register_helper("concat", Box::new(concat));
+    h.register_helper(MCP_ON_SLUGS_HELPER, Box::new(McpSlugsHelper { on: true }));
+    h.register_helper(MCP_OFF_SLUGS_HELPER, Box::new(McpSlugsHelper { on: false }));
     h
 }
 
@@ -1008,4 +1066,36 @@ mod tests {
         assert_eq!(local_command_line("/opt/my tool/run", &[], &env(&[("K", Some("$(id)"))])), "K='$(id)' '/opt/my tool/run'");
     }
 
+
+    /// The two slug lists split `mcp_servers` by its `enabled` member — an
+    /// item without it is on — in list order, as one JSON array a JSON, YAML
+    /// and TOML document each reads back as the same list of strings.
+    #[test]
+    fn the_slug_lists_split_the_servers_by_their_state() {
+        let item = |slug: &str, enabled: Option<bool>| {
+            let mut m = BTreeMap::from([("slug".to_string(), Value::String(slug.to_string()))]);
+            if let Some(on) = enabled {
+                m.insert(MCP_ITEM_ENABLED.to_string(), Value::Bool(on));
+            }
+            m
+        };
+        let phs = BTreeMap::from([(
+            "mcp_servers".to_string(),
+            Value::List(vec![item("a", Some(true)), item("b\"q", Some(false)), item("c", None), item("d", Some(false))]),
+        )]);
+        let json = render("{\"on\": {{mcp_on_slugs mcp_servers}}, \"off\": {{mcp_off_slugs mcp_servers}}}", TemplateFormat::Json, &phs).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["on"], serde_json::json!(["a", "c"]));
+        assert_eq!(v["off"], serde_json::json!(["b\"q", "d"]));
+        let yaml = render("off: {{mcp_off_slugs mcp_servers}}\n", TemplateFormat::Yaml, &phs).unwrap();
+        let v: serde_json::Value = serde_json::to_value(yaml_serde::from_str::<yaml_serde::Value>(&yaml).unwrap()).unwrap();
+        assert_eq!(v["off"], serde_json::json!(["b\"q", "d"]));
+        let toml = render("off = {{mcp_off_slugs mcp_servers}}\n", TemplateFormat::Toml, &phs).unwrap();
+        let v: serde_json::Value = serde_json::to_value(toml.parse::<toml::Table>().unwrap()).unwrap();
+        assert_eq!(v["off"], serde_json::json!(["b\"q", "d"]));
+        // None of a state, or no list at all: an empty array.
+        let none = BTreeMap::from([("mcp_servers".to_string(), Value::List(vec![item("a", None)]))]);
+        assert_eq!(render("{\"off\": {{mcp_off_slugs mcp_servers}}}", TemplateFormat::Json, &none).unwrap(), "{\"off\": []}");
+        assert_eq!(render("{\"off\": {{mcp_off_slugs nothing}}}", TemplateFormat::Json, &BTreeMap::new()).unwrap(), "{\"off\": []}");
+    }
 }

@@ -1,0 +1,25 @@
+{{- /*
+  Prometheus Operator PrometheusRule: the recording rules and alerts published
+  with the product's monitoring documentation (files/prometheus-rules.yaml,
+  generated from the metric catalog — never edited by hand). Opt-in: requires
+  the PrometheusRule CRD. Label it the way your Prometheus selects rules
+  (metrics.prometheusRule.labels, e.g. release: prometheus).
+*/ -}}
+{{- if and .Values.metrics.port .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "streamscope.fullname" . }}
+  labels:
+    {{- include "streamscope.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- $rules := .Files.Get "files/prometheus-rules.yaml" | fromYaml }}
+  {{- if not $rules.groups }}
+  {{- fail "files/prometheus-rules.yaml holds no rule groups" }}
+  {{- end }}
+  groups:
+    {{- toYaml $rules.groups | nindent 4 }}
+{{- end }}

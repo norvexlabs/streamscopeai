@@ -361,6 +361,9 @@ pub struct SessionDetector {
     max_bytes: usize,
     /// A [`Self::shrink_to_low_water`] pass is running.
     shrinking: AtomicBool,
+    /// User-and-key lists dropped whole at the cap, cumulative: each such
+    /// user's next turn starts a new session.
+    evicted_users: AtomicU64,
     /// The bytes every live turn holds (each [`Turn::charge`]), exact.
     held: Arc<AtomicUsize>,
     entry_ttl: Duration,
@@ -396,6 +399,7 @@ impl SessionDetector {
             max_entries_per_user,
             max_bytes,
             shrinking: AtomicBool::new(false),
+            evicted_users: AtomicU64::new(0),
             held: Arc::default(),
             entry_ttl,
             dirty: AtomicBool::new(false),
@@ -420,6 +424,11 @@ impl SessionDetector {
     /// The user-and-key pairs holding a list now.
     pub fn users(&self) -> usize {
         self.recent_turns.len()
+    }
+
+    /// User-and-key lists dropped at the cap since the process started.
+    pub fn evicted_users(&self) -> u64 {
+        self.evicted_users.load(Ordering::Relaxed)
     }
 
     /// [`Self::detect`], for a request this process then serves until the
@@ -565,7 +574,10 @@ impl SessionDetector {
         if let Some(key) = keep {
             let heavy = self.recent_turns.get(&key).is_some_and(|turns| list_weight(&turns) > self.max_bytes / 2);
             if heavy {
-                drop(self.recent_turns.remove(&key));
+                if let Some(list) = self.recent_turns.remove(&key) {
+                    self.evicted_users.fetch_add(1, Ordering::Relaxed);
+                    drop(list);
+                }
                 keep = None;
                 if self.held_bytes() <= low_water {
                     return;
@@ -589,7 +601,12 @@ impl SessionDetector {
             for (newest, key) in chosen.iter() {
                 // A user who recorded since the pass looked keeps its list. The
                 // list is dropped once the map's lock is released.
-                drop(self.recent_turns.remove_if(key, |_, turns| self::newest(turns).is_none_or(|stamp| stamp <= *newest)));
+                if let Some(list) =
+                    self.recent_turns.remove_if(key, |_, turns| self::newest(turns).is_none_or(|stamp| stamp <= *newest))
+                {
+                    self.evicted_users.fetch_add(1, Ordering::Relaxed);
+                    drop(list);
+                }
             }
             if self.held_bytes() <= low_water {
                 break;

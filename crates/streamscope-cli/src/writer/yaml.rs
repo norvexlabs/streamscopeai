@@ -17,8 +17,8 @@ use yaml_serde::{Mapping, Value};
 use streamscope_client_templates::{composite_identity, scalar_identity, string_entry_identity, STRING_ENTRIES};
 
 use super::{
-    escape_token, is_keyed_record, is_what_we_wrote, keyed_jobs, merge_entries, unescape_token, withdraw_from,
-    KeyedEntry, MergeOutcome,
+    anchored, developer_holds_leaf, escape_token, held_ids, is_keyed_record, is_what_we_wrote, keyed_jobs, merge_entries,
+    unescape_token, withdraw_from, Held, KeyedEntry, MergeOutcome,
 };
 use crate::state::{sha256_hex, EntryRoot, OwnedLeaf};
 
@@ -28,6 +28,7 @@ pub fn merge(
     prev_owned: &[OwnedLeaf],
     keyed_arrays: &BTreeMap<String, String>,
     withdraw: &[EntryRoot],
+    held: &[Held],
 ) -> Result<MergeOutcome> {
     let mut rendered_v: Value =
         yaml_serde::from_str(rendered).context("rendered config is not valid YAML")?;
@@ -46,6 +47,9 @@ pub fn merge(
     let (prev_owned, withdrawn) =
         withdraw_from(streamscope_client_templates::TemplateFormat::Yaml, &mut doc, prev_owned, withdraw, remove_root);
     let prev_owned = prev_owned.as_slice();
+    // Which holds apply, read from the file before the render touches it.
+    let state_paths = super::state_paths(held);
+    let held = &anchored(held, prev_owned, |root| live_hash(&doc, root));
 
     // A keyed sequence leaves the render before the leaf merge, exactly as in
     // the JSON writer.
@@ -68,10 +72,13 @@ pub fn merge(
 
     let mut owned: Vec<OwnedLeaf> = Vec::new();
     collect_leaves("", &rendered_v, &mut owned);
-
-    merge_value(&mut doc, &rendered_v, "", prev_owned);
+    for leaf in &mut owned {
+        leaf.state = state_paths.contains(&leaf.path);
+    }
 
     let mut kept_edited = Vec::new();
+    merge_value(&mut doc, &rendered_v, "", prev_owned, held, &mut kept_edited);
+
     for prev in prev_owned {
         if is_keyed_record(prev, &keyed_paths) || owned.iter().any(|o| o.path == prev.path) {
             continue;
@@ -79,7 +86,7 @@ pub fn merge(
         match lookup(&doc, &prev.path) {
             None => {}
             Some(cur) => {
-                if value_hash(cur) == prev.value_hash {
+                if prev.state || value_hash(cur) == prev.value_hash {
                     remove_pointer(&mut doc, &prev.path);
                 } else {
                     kept_edited.push(prev.path.clone());
@@ -107,7 +114,8 @@ pub fn merge(
             _ => Vec::new(),
         };
         let was_sequence = matches!(live, Some(Value::Sequence(_)));
-        let out = merge_entries(&pointer, &key, existing_entries, rendered_entries, prev_owned, whole_array)?;
+        let held = held_ids(held, &pointer, &key);
+        let out = merge_entries(&pointer, &key, existing_entries, rendered_entries, prev_owned, whole_array, &held)?;
         owned.extend(out.owned);
         kept_edited.extend(out.kept_edited);
         if !out.entries.is_empty() {
@@ -194,6 +202,15 @@ pub(super) fn holds(existing: &str, root: &EntryRoot) -> Result<bool> {
     Ok(remove_root(&mut doc, root))
 }
 
+/// [`super::json::live_hash`] for a YAML document.
+pub(super) fn live_hash(doc: &Value, root: &EntryRoot) -> Option<String> {
+    let live = lookup(doc, &root.path)?;
+    match &root.entry {
+        None => Some(value_hash(live)),
+        Some(e) => live.as_sequence()?.iter().find(|x| x.identity(&e.key).as_deref() == Some(e.id.as_str())).map(KeyedEntry::entry_hash),
+    }
+}
+
 impl KeyedEntry for Value {
     fn identity(&self, key: &str) -> Option<String> {
         // Only the identity field is read: the rest of a user's entry may hold
@@ -213,6 +230,34 @@ impl KeyedEntry for Value {
         let live = std::mem::replace(self, rendered.clone());
         if keep_filled {
             keep_filled_sentinels(self, &live);
+        }
+    }
+
+    fn set_member_from(&mut self, from: Option<&Self>, member: &str) {
+        let Value::Mapping(map) = self else { return };
+        let key = Value::String(member.to_string());
+        match from.and_then(|f| f.get(member)) {
+            None => {
+                map.shift_remove(&key);
+            }
+            Some(v) if map.contains_key(&key) => {
+                map.insert(key, v.clone());
+            }
+            Some(v) => {
+                // In `from`'s order among the members both hold.
+                let order: Vec<Value> = from.and_then(Value::as_mapping).map(|f| f.keys().cloned().collect()).unwrap_or_default();
+                let mut rest = std::mem::take(map);
+                for k in order {
+                    if k == key {
+                        map.insert(k, v.clone());
+                    } else if let Some(x) = rest.shift_remove(&k) {
+                        map.insert(k, x);
+                    }
+                }
+                for (k, x) in rest {
+                    map.insert(k, x);
+                }
+            }
         }
     }
 }
@@ -263,6 +308,7 @@ fn collect_leaves(prefix: &str, v: &Value, out: &mut Vec<OwnedLeaf>) {
             path: prefix.to_string(),
             entry: None,
             value_hash: value_hash(leaf),
+            state: false,
         }),
     }
 }
@@ -271,14 +317,20 @@ fn collect_leaves(prefix: &str, v: &Value, out: &mut Vec<OwnedLeaf>) {
 /// sequences, null, exotic mappings) replaces the existing value wholesale —
 /// EXCEPT a paste-me sentinel, which never overwrites a value the user
 /// already filled in: it replaces only the value `prev_owned` records the
-/// last run wrote at that path (`prefix` is the pointer of `dst`).
-fn merge_value(dst: &mut Value, src: &Value, prefix: &str, prev_owned: &[OwnedLeaf]) {
+/// last run wrote at that path (`prefix` is the pointer of `dst`). A `held`
+/// leaf the developer changed or took out since the last run wrote it is left
+/// as they left it, and named in `kept`.
+fn merge_value(dst: &mut Value, src: &Value, prefix: &str, prev_owned: &[OwnedLeaf], held: &[Held], kept: &mut Vec<String>) {
     match (dst, src) {
         (Value::Mapping(d), Value::Mapping(s)) if string_keyed(s) => {
             for (k, sv) in s {
                 let path = format!("{prefix}/{}", escape_token(k.as_str().unwrap_or_default()));
+                if !mergeable(sv) && developer_holds_leaf(held, prev_owned, &path, d.get(k).map(value_hash).as_deref()) {
+                    kept.push(path);
+                    continue;
+                }
                 match d.get_mut(k) {
-                    Some(dv) if mergeable(dv) && mergeable(sv) => merge_value(dv, sv, &path, prev_owned),
+                    Some(dv) if mergeable(dv) && mergeable(sv) => merge_value(dv, sv, &path, prev_owned, held, kept),
                     Some(dv)
                         if matches!(sv, Value::String(s) if super::is_paste_sentinel(s))
                             && dv != sv
@@ -405,7 +457,7 @@ mod tests {
         fn a_yaml_projection_holds_the_renders_keyed_entries_and_none_of_the_developers(theirs in keyed(), ours in keyed()) {
             let keyed_arrays = [("/k".to_string(), "name".to_string())].into();
             let text = |v: &serde_json::Value| yaml_serde::to_string(&json!({"k": v})).unwrap();
-            let merged = merge(Some(&text(&theirs)), &text(&ours), &[], &keyed_arrays, &[]).unwrap();
+            let merged = merge(Some(&text(&theirs)), &text(&ours), &[], &keyed_arrays, &[], &[]).unwrap();
             let projected: serde_json::Value = yaml_serde::from_str(&project(&merged.contents, &merged.owned).unwrap()).unwrap();
             let names = |v: &serde_json::Value| -> Vec<String> {
                 v.as_array().into_iter().flatten().filter_map(|e| e["name"].as_str().map(str::to_string)).collect()
@@ -432,7 +484,7 @@ mod tests {
         #[test]
         fn a_yaml_projection_holds_exactly_the_recorded_leaves_with_their_values(theirs in object(), ours in object()) {
             let text = |v: &serde_json::Value| yaml_serde::to_string(v).unwrap();
-            let merged = merge(Some(&text(&theirs)), &text(&ours), &[], &Default::default(), &[]).unwrap();
+            let merged = merge(Some(&text(&theirs)), &text(&ours), &[], &Default::default(), &[], &[]).unwrap();
             let projected: Value = yaml_serde::from_str(&project(&merged.contents, &merged.owned).unwrap()).unwrap();
             let mut leaves = Vec::new();
             collect_leaves("", &projected, &mut leaves);

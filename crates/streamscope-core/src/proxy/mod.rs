@@ -26,6 +26,7 @@ pub mod qos_dialect;
 pub mod qos_metrics;
 pub mod media;
 pub mod minted_token;
+pub mod outcome;
 pub mod response_cache;
 pub mod routing;
 pub mod session_detector;
@@ -120,7 +121,6 @@ pub async fn send_audit(
 
 /// Trait for proxy stats — allows the proxy binary to provide its own stats implementation.
 pub trait ProxyStatsTrait: Send + Sync + 'static {
-    fn inc_requests(&self);
     fn inc_errors(&self);
     fn inc_active_streams(&self);
     fn dec_active_streams(&self);
@@ -128,18 +128,86 @@ pub trait ProxyStatsTrait: Send + Sync + 'static {
     fn inc_http11(&self);
     /// Record proxy processing overhead in microseconds (auth + transforms + routing).
     fn record_overhead_us(&self, _us: u64) {}
-    /// Record a completed request's outcome for the `/metrics` surface: final
-    /// HTTP status class + total latency (measured from when the gateway
-    /// started forwarding, any hold for capacity included — see
-    /// `RequestMeta.request_started_at`). Called once per finalized request
-    /// (chat + media).
-    fn record_request_outcome(&self, _status_code: u16, _total_ms: Option<u64>) {}
+    /// Record a finalized model or media request's latency from when the
+    /// gateway started forwarding, any hold for capacity included (see
+    /// `RequestMeta.request_started_at`), by the provider it went to. Called
+    /// once per finalized request (chat + media), from its audit record.
+    fn record_upstream_duration(&self, _provider: outcome::ProviderLabel, _total_ms: u64) {}
+    /// Count a request that arrived on `surface` ([`outcome::observe`]):
+    /// once per request on every surface.
+    fn record_arrival(&self, _surface: outcome::Surface) {}
+    /// Count a model or media request a handler took up — a chat
+    /// completion, a media call, a catch-all forward — the requests
+    /// `inc_errors` counts the failures of (the heartbeat's request figure).
+    /// The model lists, token counts and analyze calls on the same routes are
+    /// none of them.
+    fn count_model_request(&self) {}
+    /// Count a request that ended ([`outcome::observe`]): exactly once per
+    /// request on every surface — and, for one that answered an MCP method,
+    /// the MCP operation it was.
+    fn record_request_end(&self, _end: &outcome::RequestEnd) {}
+    /// Record what a finalized LLM request's audit record says beyond its
+    /// status: the first token, the tokens counted and the cache's verdict.
+    /// Called once per finalized chat request, from the record itself, so the
+    /// figures are the audit row's.
+    fn record_completion(&self, _completion: &Completion) {}
+}
+
+/// The figures of one finalized LLM request the `/metrics` surface counts,
+/// read off its audit record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Completion {
+    pub status_code: u16,
+    pub stream: bool,
+    /// From when the gateway started forwarding to the first token (the
+    /// record's `latency_ttft_ms`).
+    pub ttft_ms: u64,
+    /// The provider's counts, in `catalog::PROXY_TOKENS_TOTAL`'s `token_type`
+    /// order: input, output, cache_read, cache_write, reasoning.
+    pub tokens: [u64; 5],
+    pub cache_outcome: Option<response_cache::CacheOutcome>,
+    /// The provider the request went to (the record's `provider`).
+    pub provider: outcome::ProviderLabel,
+    /// The record's latency from forward start (`latency_total_ms`).
+    pub upstream_ms: u64,
+    /// The gateway forwarded the request itself. An out-of-band analysis
+    /// (`/v1/analyze`) records an exchange another gateway forwarded: its
+    /// tokens are still the provider's counts, its timings are not the
+    /// gateway's to report.
+    pub forwarded: bool,
+}
+
+impl Completion {
+    /// The figures of a finalized record.
+    pub fn of(audit: &crate::audit::AuditRecord) -> Self {
+        Self {
+            status_code: audit.status_code.unwrap_or(0),
+            stream: audit.stream,
+            ttft_ms: audit.latency_ttft_ms,
+            tokens: [
+                u64::from(audit.prompt_tokens),
+                u64::from(audit.completion_tokens),
+                u64::from(audit.cache_read_tokens.unwrap_or(0)),
+                u64::from(audit.cache_creation_tokens.unwrap_or(0)),
+                u64::from(audit.reasoning_tokens.unwrap_or(0)),
+            ],
+            cache_outcome: audit.cache_outcome,
+            provider: outcome::ProviderLabel::of(&audit.provider),
+            upstream_ms: audit.latency_total_ms,
+            forwarded: true,
+        }
+    }
+
+    /// Served from the response cache: no provider was asked, so neither its
+    /// tokens nor its first token are the provider's.
+    pub fn served_from_cache(&self) -> bool {
+        self.cache_outcome == Some(response_cache::CacheOutcome::Hit)
+    }
 }
 
 /// No-op stats implementation (used when stats are not wired up).
 pub struct NoopStats;
 impl ProxyStatsTrait for NoopStats {
-    fn inc_requests(&self) {}
     fn inc_errors(&self) {}
     fn inc_active_streams(&self) {}
     fn dec_active_streams(&self) {}
@@ -390,6 +458,10 @@ pub struct RequestMeta {
     /// path). The audit task keeps the meta past a stream's last byte, which is
     /// why the body releases it first.
     pub serving: Option<Arc<session_detector::ServingGuard>>,
+    /// The request's end ([`outcome::OutcomeCell`]): `finalize_audit` reports
+    /// what the record says the request ended on. A copy held past the
+    /// request delays its count, so the meta is never kept beyond it.
+    pub outcome: Option<outcome::OutcomeCell>,
     /// Tool-definition rewrites produced by `Substitute` / `InterceptOnly`
     /// rules at request phase. Empty when no such rules fired. Carried into
     /// the response pipeline so the `BlockAccumulator` (and the substitution
@@ -736,10 +808,12 @@ pub(crate) fn note_forward_outcome(
     let signal = ReplicaSignal::of(outcome);
     // Reached — answered or not — so this gateway routes there: the heartbeat
     // states it (`CircuitBreaker::endpoint_states`).
-    if signal != ReplicaSignal::NotReached
-        && let Some(endpoint_id) = target.endpoint_id
-    {
-        state.circuit_breaker.note_reached(&breaker_key, tenant_id, endpoint_id, &target.url);
+    if signal != ReplicaSignal::NotReached {
+        match target.endpoint_id {
+            Some(endpoint_id) => state.circuit_breaker.note_reached(&breaker_key, tenant_id, endpoint_id, &target.url),
+            None if target.passthrough => state.circuit_breaker.note_passed_through(&breaker_key, tenant_id, &target.url),
+            None => {}
+        }
     }
     let transition = match signal {
         ReplicaSignal::Answered => state.circuit_breaker.record_reachable(&breaker_key),
@@ -1033,9 +1107,10 @@ async fn proxy_handler_inner(
     // Generate request ID early so all error paths can use it.
     let request_id = crate::ids::mint_request_id();
 
-    // Track request stats (atomic, zero overhead).
+    // Track request stats (atomic, zero overhead). Arrivals are counted by
+    // the surface's outcome layer; this is a model request.
     let proxy_start = std::time::Instant::now();
-    state.proxy_stats.inc_requests();
+    state.proxy_stats.count_model_request();
     if http_version == axum::http::Version::HTTP_2 {
         state.proxy_stats.inc_http2();
     } else {
@@ -2268,6 +2343,7 @@ async fn proxy_handler_inner(
         qos_class_id: qos_class.as_ref().map(|c| c.id),
         gate_permit: gate_permit.take().map(Arc::new),
         serving: serving.clone(),
+        outcome: outcome::OutcomeCell::current(),
         intercept_bindings,
         withheld_tools,
     };
@@ -3410,7 +3486,6 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicI64, Ordering};
         struct Gauge(AtomicI64);
         impl ProxyStatsTrait for Gauge {
-            fn inc_requests(&self) {}
             fn inc_errors(&self) {}
             fn inc_active_streams(&self) { self.0.fetch_add(1, Ordering::SeqCst); }
             fn dec_active_streams(&self) { self.0.fetch_sub(1, Ordering::SeqCst); }
@@ -3445,7 +3520,6 @@ pub(crate) mod tests {
         // request sent straight back is asked again, not a re-send.
         struct Quiet;
         impl ProxyStatsTrait for Quiet {
-            fn inc_requests(&self) {}
             fn inc_errors(&self) {}
             fn inc_active_streams(&self) {}
             fn dec_active_streams(&self) {}
@@ -3524,6 +3598,7 @@ pub(crate) mod tests {
             qos_class_id: None,
             gate_permit: None,
             serving: None,
+            outcome: None,
             estimated_input_tokens: 0,
             upstream_server_id: None,
             endpoint_id: None,

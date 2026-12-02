@@ -2403,6 +2403,16 @@ pub struct EdgeStatsBucket {
     pub memory_limit_mb: Option<f64>,
     /// Mean concurrent streams across samples in the bucket.
     pub avg_active_streams: f64,
+    /// Requests that waited for room in a full audit channel in this bucket.
+    /// Nothing was lost: the gateway slowed its callers to keep the trail
+    /// whole.
+    pub audit_held: i64,
+    /// Audit records dropped on a full audit channel in this bucket — requests
+    /// the audit trail will never show.
+    pub audit_dropped: i64,
+    /// Audit records the gateway's outbox evicted at its size cap in this
+    /// bucket — records that never reached admin-api.
+    pub outbox_evicted: i64,
 }
 
 /// Per-edge operational time-series.
@@ -2432,6 +2442,9 @@ struct EdgeStatsRow {
     avg_mem_bytes: Option<f64>,
     max_mem_limit_bytes: Option<f64>,
     avg_streams: Option<f64>,
+    audit_held: Option<i64>,
+    audit_dropped: Option<i64>,
+    outbox_evicted: Option<i64>,
     /// Per-bucket overhead-sample counts summed over the time bucket's
     /// per-sample deltas — a windowed delta histogram positioned against
     /// `streamscope_core::metrics::OVERHEAD_BOUNDS_US`. Percentiles are
@@ -2454,6 +2467,27 @@ fn overhead_percentiles_ms(hist: &Option<Vec<i64>>) -> (f64, f64, f64) {
         histogram_quantile(&OVERHEAD_BOUNDS_US, &counts, 0.95) / 1000.0,
         histogram_quantile(&OVERHEAD_BOUNDS_US, &counts, 0.99) / 1000.0,
     )
+}
+
+/// One sample's rise of a cumulative audit-loss counter `$cur` over its
+/// predecessor `$prev` in the `lagged` CTE of [`global_edge_stats`]: the value
+/// itself for a sample of a new process (another epoch, or a fall) — and for
+/// one with no predecessor whose process is the instance's current one and
+/// was first seen by admin-api inside the reach (everything it counted is
+/// new; only the current process's start is recorded, so the first sample of
+/// a process since replaced counts nothing); nothing for any other sample with no
+/// predecessor, no value, or a predecessor of the same process without the
+/// counter (what it rose by is unknown); else the difference.
+macro_rules! loss_delta_sql {
+    ($cur:literal, $prev:literal) => {
+        concat!(
+            "CASE WHEN ", $cur, " IS NULL THEN NULL ",
+            "WHEN prev_instance IS NULL THEN CASE WHEN started_in_reach THEN ", $cur, " END ",
+            "WHEN process_epoch IS DISTINCT FROM prev_epoch THEN ", $cur, " ",
+            "WHEN ", $prev, " IS NULL THEN NULL ",
+            "WHEN ", $cur, " < ", $prev, " THEN ", $cur, " ELSE ", $cur, " - ", $prev, " END"
+        )
+    };
 }
 
 /// `GET /api/v1/admin/global/edge-stats?days=N`
@@ -2503,6 +2537,14 @@ pub async fn global_edge_stats(
     // (restart detected on the whole histogram via `overhead_count`), and the
     // time bucket's windowed histogram is the element-wise SUM of those
     // deltas. Percentiles are interpolated from it in Rust — never averaged.
+    //
+    // The audit-loss counters are differenced the same way, with the process
+    // epoch as the restart test beside a fall: a sample of a new process
+    // counts its own value (everything since that process started). A sample
+    // with no predecessor in the reach counts its value when its process
+    // started inside the reach (admin-api first saw that epoch there), and
+    // nothing otherwise — whether its value is new since the window began
+    // cannot be told.
     let sql = format!(
         "WITH lagged AS ( \
             SELECT i.edge_node_id AS edge_node_id, \
@@ -2511,7 +2553,14 @@ pub async fn global_edge_stats(
                 s.errors_total,   LAG(s.errors_total)   OVER w AS prev_err, \
                 s.cpu_percent, s.memory_rss_bytes, s.memory_limit_bytes, s.active_streams, \
                 s.overhead_buckets, LAG(s.overhead_buckets) OVER w AS prev_buckets, \
-                s.overhead_count,   LAG(s.overhead_count)   OVER w AS prev_count \
+                s.overhead_count,   LAG(s.overhead_count)   OVER w AS prev_count, \
+                s.process_epoch, LAG(s.process_epoch) OVER w AS prev_epoch, \
+                LAG(s.edge_instance_id) OVER w AS prev_instance, \
+                COALESCE(s.process_epoch = i.process_epoch \
+                         AND i.epoch_started_at >= $1 - INTERVAL '10 minutes', false) AS started_in_reach, \
+                s.audit_held_total,     LAG(s.audit_held_total)     OVER w AS prev_held, \
+                s.audit_dropped_total,  LAG(s.audit_dropped_total)  OVER w AS prev_dropped, \
+                s.outbox_evicted_total, LAG(s.outbox_evicted_total) OVER w AS prev_evicted \
             FROM edge_stats_samples s \
             JOIN edge_instances i ON i.id = s.edge_instance_id \
             WHERE s.sampled_at >= $1 - INTERVAL '10 minutes' AND s.sampled_at < $2 \
@@ -2526,7 +2575,8 @@ pub async fn global_edge_stats(
                     WHEN overhead_count < prev_count THEN overhead_buckets \
                     ELSE (SELECT array_agg(GREATEST(cur - COALESCE(prev, 0), 0) ORDER BY ord) \
                           FROM unnest(overhead_buckets, prev_buckets) WITH ORDINALITY AS u(cur, prev, ord)) \
-                END AS d_buckets \
+                END AS d_buckets, \
+                {d_held} AS d_held, {d_dropped} AS d_dropped, {d_evicted} AS d_evicted \
             FROM lagged \
          ), agg AS ( \
             SELECT edge_node_id, bucket, \
@@ -2535,7 +2585,10 @@ pub async fn global_edge_stats(
                 AVG(cpu_percent)::double precision      AS avg_cpu, \
                 AVG(memory_rss_bytes)::double precision AS avg_mem_bytes, \
                 MAX(memory_limit_bytes)::double precision AS max_mem_limit_bytes, \
-                AVG(active_streams)::double precision   AS avg_streams \
+                AVG(active_streams)::double precision   AS avg_streams, \
+                COALESCE(SUM(d_held), 0)::bigint    AS audit_held, \
+                COALESCE(SUM(d_dropped), 0)::bigint AS audit_dropped, \
+                COALESCE(SUM(d_evicted), 0)::bigint AS outbox_evicted \
             FROM deltas \
             WHERE bucket >= date_trunc('{interval}', $1) \
             GROUP BY edge_node_id, bucket \
@@ -2551,10 +2604,14 @@ pub async fn global_edge_stats(
          ) \
          SELECT a.edge_node_id, a.bucket, a.requests, a.errors, \
             a.avg_cpu, a.avg_mem_bytes, a.max_mem_limit_bytes, a.avg_streams, \
+            a.audit_held, a.audit_dropped, a.outbox_evicted, \
             h.hist_buckets \
          FROM agg a \
          LEFT JOIN hist h ON h.edge_node_id = a.edge_node_id AND h.bucket = a.bucket \
-         ORDER BY a.edge_node_id, a.bucket"
+         ORDER BY a.edge_node_id, a.bucket",
+        d_held = loss_delta_sql!("audit_held_total", "prev_held"),
+        d_dropped = loss_delta_sql!("audit_dropped_total", "prev_dropped"),
+        d_evicted = loss_delta_sql!("outbox_evicted_total", "prev_evicted"),
     );
     let rows = sqlx::query_as::<_, EdgeStatsRow>(sqlx::AssertSqlSafe(&*sql))
         .bind(start_ts)
@@ -2585,6 +2642,9 @@ pub async fn global_edge_stats(
                 avg_memory_mb: r.avg_mem_bytes.unwrap_or(0.0) / 1_048_576.0,
                 memory_limit_mb: r.max_mem_limit_bytes.map(|b| b / 1_048_576.0),
                 avg_active_streams: r.avg_streams.unwrap_or(0.0),
+                audit_held: r.audit_held.unwrap_or(0),
+                audit_dropped: r.audit_dropped.unwrap_or(0),
+                outbox_evicted: r.outbox_evicted.unwrap_or(0),
             },
         );
     }
@@ -2608,6 +2668,9 @@ pub async fn global_edge_stats(
                         avg_memory_mb: 0.0,
                         memory_limit_mb: None,
                         avg_active_streams: 0.0,
+                        audit_held: 0,
+                        audit_dropped: 0,
+                        outbox_evicted: 0,
                     })
                 })
                 .collect();

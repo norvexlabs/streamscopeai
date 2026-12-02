@@ -421,6 +421,9 @@ pub struct OutboxV2 {
     /// Every read, on read-only connections.
     reads: sqlx::SqlitePool,
     page_size: u64,
+    /// Records evicted at the size cap since the process opened the store,
+    /// cumulative ([`Self::enforce_cap`]).
+    evicted: std::sync::atomic::AtomicU64,
     /// Held for the life of the store: one process per data directory.
     _lock: std::fs::File,
 }
@@ -515,7 +518,13 @@ impl OutboxV2 {
         let (page_size,): (i64,) = sqlx::query_as("PRAGMA page_size").fetch_one(&writer).await?;
         // After the writer: it creates the file and puts it in WAL mode.
         let reads = connect_readers(&path).await?;
-        Ok(Self { writer, reads, page_size: page_size.max(0) as u64, _lock: lock })
+        Ok(Self {
+            writer,
+            reads,
+            page_size: page_size.max(0) as u64,
+            evicted: std::sync::atomic::AtomicU64::new(0),
+            _lock: lock,
+        })
     }
 
     /// Close the readers, then the writer: the last connection to close
@@ -1285,6 +1294,7 @@ impl OutboxV2 {
                     break;
                 }
                 evicted += gone;
+                self.evicted.fetch_add(gone, std::sync::atomic::Ordering::Relaxed);
             }
             Ok(())
         }
@@ -1344,6 +1354,17 @@ impl OutboxV2 {
             }
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Records evicted at the size cap since the store was opened.
+    pub fn evicted_total(&self) -> u64 {
+        self.evicted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The bytes the store's live pages hold: what [`Self::enforce_cap`]
+    /// measures against its cap.
+    pub async fn size_bytes(&self) -> Result<u64, anyhow::Error> {
+        self.logical_size().await
     }
 
     async fn logical_size(&self) -> Result<u64, anyhow::Error> {
@@ -3006,9 +3027,12 @@ mod tests {
                 .unwrap();
         }
         let full = o.logical_size().await.unwrap();
+        assert_eq!(o.size_bytes().await.unwrap(), full, "the size the metrics read is the one the cap measures");
         assert_eq!(o.enforce_cap(full).await.unwrap(), 0, "at the cap nothing is evicted");
+        assert_eq!(o.evicted_total(), 0);
         let evicted = o.enforce_cap(full / 2).await.unwrap();
         assert!(evicted > 0);
+        assert_eq!(o.evicted_total(), evicted, "every evicted record is counted");
         let left = o.pending().await.unwrap();
         assert_eq!(left + evicted, 200);
         // Every remaining record still has its content, and no orphan is kept.

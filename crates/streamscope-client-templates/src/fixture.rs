@@ -9,10 +9,10 @@
 use std::collections::BTreeMap;
 
 use crate::render::{
-    mcp_client_header_placeholder, mcp_header_item, mcp_local_server_item, Value, API_KEY_PLACEHOLDER,
+    mcp_client_header_placeholder, mcp_header_item, mcp_local_server_item, Value, API_KEY_PLACEHOLDER, MCP_ITEM_ENABLED,
 };
 use crate::types::{
-    companion_project_path, ClientProfile, KeyDelivery, LocalMcpForm, TemplateFormat, TemplateKind,
+    companion_project_path, ClientProfile, KeyDelivery, LocalMcpForm, McpDisabledForm, TemplateFormat, TemplateKind,
 };
 use crate::RenderError;
 
@@ -113,6 +113,7 @@ pub fn mcp_server_item(slug: &str, gateway_key: bool) -> BTreeMap<String, Value>
     m.insert("slug".into(), Value::String(slug.into()));
     m.insert("name".into(), Value::String(format!("{slug} server")));
     m.insert("description".into(), Value::String(format!("{slug} mcp")));
+    m.insert(MCP_ITEM_ENABLED.into(), Value::Bool(true));
     m.insert(
         "url".into(),
         Value::String(format!("https://gw.example.com/mcp/{slug}")),
@@ -206,6 +207,32 @@ fn append_local(phs: &mut BTreeMap<String, Value>, form: LocalMcpForm) {
     {
         servers.push(mcp_local_item("localfs"));
     }
+}
+
+/// `phs` with the `mcp_servers[]` item `slug` handed OFF.
+pub fn with_server_off(phs: &BTreeMap<String, Value>, slug: &str) -> BTreeMap<String, Value> {
+    let mut off = phs.clone();
+    if let Some(Value::List(servers)) = off.get_mut("mcp_servers") {
+        for item in servers.iter_mut() {
+            if matches!(item.get("slug"), Some(Value::String(s)) if s == slug) {
+                item.insert(MCP_ITEM_ENABLED.into(), Value::Bool(false));
+            }
+        }
+    }
+    off
+}
+
+/// What a render of `tmpl` writes: its body and every companion with a path,
+/// in order — never a printed step.
+fn written_files(tmpl: &crate::types::ClientProfileTemplate, phs: &BTreeMap<String, Value>) -> Result<Vec<String>, RenderError> {
+    let mut out = vec![crate::render::render(&tmpl.body, tmpl.format, phs)?];
+    out.extend(
+        crate::companions::companion_files(tmpl, phs)?
+            .into_iter()
+            .filter(|c| c.path.is_some() || c.project_path.is_some())
+            .map(|c| c.body),
+    );
+    Ok(out)
 }
 
 /// The fixture's number-looking arguments and boolean-looking environment
@@ -312,6 +339,23 @@ pub enum ProfileInvalid {
          project scope — declare \"config\", or skip local items there with {{{{#unless local}}}}"
     )]
     LocalMcpOutsideProject { title: String },
+    /// A template declares a way to write an MCP server off, and a render
+    /// handed a server off writes it as it writes one handed on — in a scope
+    /// the form names: the developer would be told it is off and find it on.
+    #[error(
+        "template '{title}' declares mcp_disabled = \"{form}\" but writes an MCP server handed off \
+         ({server}) exactly as one handed on — write the client's off form under {{{{#unless enabled}}}}, \
+         or remove the declaration"
+    )]
+    McpDisabledUnwritten { title: String, form: &'static str, server: &'static str },
+    /// A template writes an MCP server handed off differently from one handed
+    /// on, where it declares no way to: the server would never hand it one
+    /// off there, so the form is dead, or the declaration is missing.
+    #[error(
+        "template '{title}' writes an MCP server handed off differently {scope}, but declares no off form \
+         there — declare mcp_disabled, or write nothing that reads `enabled`"
+    )]
+    McpDisabledUndeclared { title: String, scope: &'static str },
 }
 
 /// What one template hands the user, observed on a real render rather than by
@@ -569,6 +613,43 @@ pub fn validate_profile(profile: &ClientProfile) -> Result<(), ProfileInvalid> {
                 }
             }
 
+            // The declared off form is a claim about the render: a server
+            // handed off is written differently from one handed on wherever
+            // the form names (a gateway server, and a local one where the
+            // template writes it), and alike everywhere else.
+            if !minimal {
+                let on = written_files(tmpl, phs).map_err(fail)?;
+                let off = |slug| written_files(tmpl, &with_server_off(phs, slug)).map_err(fail);
+                let expects = tmpl.mcp_disabled.writes_off(project_scope);
+                let form = match tmpl.mcp_disabled {
+                    McpDisabledForm::None => "none",
+                    McpDisabledForm::Member => "member",
+                    McpDisabledForm::List => "list",
+                    McpDisabledForm::Project => "project",
+                };
+                let local_here = match tmpl.local_mcp {
+                    LocalMcpForm::None => false,
+                    LocalMcpForm::Config => true,
+                    LocalMcpForm::Project => project_scope,
+                };
+                let mut probes = vec![("fs", "a gateway server")];
+                if local_here {
+                    probes.push(("localfs", "a local server"));
+                }
+                for (slug, server) in probes {
+                    let differs = off(slug)? != on;
+                    if expects && !differs {
+                        return Err(ProfileInvalid::McpDisabledUnwritten { title: tmpl.title.clone(), form, server });
+                    }
+                    if !expects && differs {
+                        return Err(ProfileInvalid::McpDisabledUndeclared {
+                            title: tmpl.title.clone(),
+                            scope: if project_scope { "in a project" } else { "outside a project" },
+                        });
+                    }
+                }
+            }
+
             if observing {
                 let seen = Delivered {
                     body: body.contains(API_KEY_PLACEHOLDER),
@@ -593,6 +674,17 @@ pub fn validate_profile(profile: &ClientProfile) -> Result<(), ProfileInvalid> {
                         pointer: pointer.clone(),
                         reason,
                     });
+                }
+            }
+            for c in &companions {
+                for (pointer, key) in &c.keyed_arrays {
+                    if let Some(reason) = keyed_array_error(c.format, &c.body, pointer, key) {
+                        return Err(ProfileInvalid::KeyedArrayInvalid {
+                            title: format!("{} · {}", tmpl.title, c.title),
+                            pointer: pointer.clone(),
+                            reason,
+                        });
+                    }
                 }
             }
 
@@ -780,6 +872,7 @@ mod tests {
             companions: Vec::new(),
             keyed_arrays: BTreeMap::new(),
             local_mcp: Default::default(),
+            mcp_disabled: Default::default(),
             usable_as_tool: false,
             body: body.into(),
         }
@@ -805,6 +898,7 @@ mod tests {
             format: TemplateFormat::Shell,
             title: "c".into(),
             instructions: String::new(),
+            keyed_arrays: Default::default(),
             body: body.into(),
         }
     }
@@ -2121,7 +2215,7 @@ mod tests {
                 let mut doc: serde_json::Value = serde_json::from_str(&settings[0].body).expect("json");
                 // The MCP servers and the vendor-traffic switches it also
                 // carries are asserted on their own.
-                for k in ["mcpServers", "privacy", "general"] {
+                for k in ["mcpServers", "mcp", "privacy", "general"] {
                     doc.as_object_mut().unwrap().remove(k);
                 }
                 let mut expected = serde_json::json!({"security": {"auth": {"selectedType": "openai"}}});
@@ -2663,6 +2757,12 @@ mod tests {
         let mut phs = validation_placeholders_for(t);
         phs.insert("forward_auth".into(), Value::Bool(false));
         phs.insert(crate::render::PROJECT_SCOPE.into(), Value::Bool(project_scope));
+        written_docs(t, &phs)
+    }
+
+    /// The rendered body and every companion with a path, parsed and merged
+    /// into one document.
+    fn written_docs(t: &ClientProfileTemplate, phs: &BTreeMap<String, Value>) -> serde_json::Value {
         let parse = |format: TemplateFormat, s: &str| -> serde_json::Value {
             match format {
                 TemplateFormat::Json => serde_json::from_str(s).expect("json"),
@@ -2673,9 +2773,9 @@ mod tests {
                 _ => serde_json::json!({}),
             }
         };
-        let body = crate::render::render(&t.body, t.format, &phs).expect("renders");
+        let body = crate::render::render(&t.body, t.format, phs).expect("renders");
         let mut merged = parse(t.format, &body);
-        for c in crate::companions::companion_files(t, &phs).expect("companions render") {
+        for c in crate::companions::companion_files(t, phs).expect("companions render") {
             if c.path.is_some() || c.project_path.is_some() {
                 let v = parse(c.format, &c.body);
                 merged.as_object_mut().unwrap().extend(v.as_object().cloned().unwrap_or_default());
@@ -2899,5 +2999,155 @@ mod tests {
             validate_profile(&make(with_form, LocalMcpForm::Project)),
             Err(ProfileInvalid::LocalMcpOutsideProject { .. })
         ));
+    }
+
+    /// Each client is written a server handed off in its own off form —
+    /// fetched from its source or docs, not from ours — and the server beside
+    /// it, handed on, without it: a member of the server's entry, or the list
+    /// of servers it holds off. A local server is written off the same way
+    /// where the template writes one. One row per template that declares a
+    /// form; the table is the whole set.
+    #[test]
+    fn every_off_form_writes_the_state_its_client_reads() {
+        use serde_json::{json, Value as J};
+        enum Off {
+            /// `pointer` to the servers (a map by slug, or an array by `name`);
+            /// the member, its value when off, and its value when on (`None`: absent).
+            Member(&'static str, &'static str, J, Option<J>),
+            /// `pointer` to the list of the slugs held off.
+            List(&'static str),
+            /// Claude Code: `pointer` to the list of the slugs held off; one
+            /// held off is also left out of the approved list, and still
+            /// defined in `.mcp.json`.
+            Rejected(&'static str),
+        }
+        let rows: Vec<(&str, usize, bool, Off)> = vec![
+            ("codex", 0, false, Off::Member("/mcp_servers", "enabled", json!(false), None)),
+            ("opencode", 0, false, Off::Member("/mcp/servers", "disabled", json!(true), None)),
+            ("opencode", 1, false, Off::Member("/mcp/servers", "disabled", json!(true), None)),
+            ("opencode", 2, false, Off::Member("/mcp/servers", "disabled", json!(true), None)),
+            ("opencode", 0, true, Off::Member("/mcp/servers", "disabled", json!(true), None)),
+            ("opencode", 1, true, Off::Member("/mcp/servers", "disabled", json!(true), None)),
+            ("goose", 0, false, Off::Member("/extensions", "enabled", json!(false), Some(json!(true)))),
+            ("cline", 2, false, Off::Member("/mcpServers", "disabled", json!(true), None)),
+            ("crush", 0, false, Off::Member("/mcp", "disabled", json!(true), None)),
+            ("crush", 1, false, Off::Member("/mcp", "disabled", json!(true), None)),
+            ("crush", 2, false, Off::Member("/mcp", "disabled", json!(true), None)),
+            ("vibe", 0, false, Off::Member("/mcp_servers", "disabled", json!(true), None)),
+            ("gemini-cli", 0, false, Off::List("/mcp/excluded")),
+            ("gemini-cli", 0, true, Off::List("/mcp/excluded")),
+            ("gemini-cli", 1, false, Off::List("/mcp/excluded")),
+            ("qwen-code", 0, false, Off::List("/mcp/excluded")),
+            ("claude-code", 0, true, Off::Rejected("/disabledMcpjsonServers")),
+            ("claude-code", 1, true, Off::Rejected("/disabledMcpjsonServers")),
+        ];
+        let entry = |servers: &J, slug: &str| -> Option<J> {
+            match servers {
+                J::Array(items) => items.iter().find(|s| s["name"] == slug).cloned(),
+                other => other.get(slug).cloned(),
+            }
+        };
+        for (id, index, project_scope, off) in &rows {
+            let profile = seed(id);
+            let t = &profile.templates[*index];
+            assert!(t.mcp_disabled.writes_off(*project_scope), "{id}[{index}] declares no off form here");
+            let mut phs = validation_placeholders_for(t);
+            phs.insert("forward_auth".into(), Value::Bool(false));
+            phs.insert(crate::render::PROJECT_SCOPE.into(), Value::Bool(*project_scope));
+            let local = match t.local_mcp {
+                LocalMcpForm::None => false,
+                LocalMcpForm::Config => true,
+                LocalMcpForm::Project => *project_scope,
+            };
+            let mut off_slugs = vec!["web"];
+            phs = with_server_off(&phs, "web");
+            if local {
+                phs = with_server_off(&phs, "localfs");
+                off_slugs.push("localfs");
+            }
+            let doc = written_docs(t, &phs);
+            match off {
+                Off::Member(pointer, member, when_off, when_on) => {
+                    let servers = doc.pointer(pointer).unwrap_or_else(|| panic!("{id}[{index}] has no {pointer}: {doc}"));
+                    for slug in &off_slugs {
+                        let e = entry(servers, slug).unwrap_or_else(|| panic!("{id}[{index}] lost {slug}: {servers}"));
+                        assert_eq!(e.get(*member), Some(when_off), "{id}[{index}] {slug}: {e}");
+                    }
+                    let fs = entry(servers, "fs").unwrap_or_else(|| panic!("{id}[{index}] lost fs"));
+                    assert_eq!(fs.get(*member), when_on.as_ref(), "{id}[{index}] fs: {fs}");
+                }
+                Off::List(pointer) => {
+                    let want: Vec<J> = off_slugs.iter().map(|s| json!(s)).collect();
+                    assert_eq!(doc.pointer(pointer), Some(&J::Array(want)), "{id}[{index}]: {doc}");
+                    // The list is merged entry by entry beside the developer's own.
+                    let keyed = t.keyed_arrays.contains_key(*pointer)
+                        || t.companions.iter().any(|c| c.keyed_arrays.contains_key(*pointer));
+                    assert!(keyed, "{id}[{index}]: {pointer} is not a keyed array");
+                }
+                Off::Rejected(pointer) => {
+                    let want: Vec<J> = off_slugs.iter().map(|s| json!(s)).collect();
+                    assert_eq!(doc.pointer(pointer), Some(&J::Array(want)), "{id}[{index}]: {doc}");
+                    assert!(t.keyed_arrays.contains_key(*pointer), "{id}[{index}]: {pointer} is not a keyed array");
+                    assert_eq!(doc.pointer("/enabledMcpjsonServers"), Some(&json!(["fs"])), "{id}[{index}]: only the server on is approved: {doc}");
+                    for slug in &off_slugs {
+                        assert!(doc.pointer(&format!("/mcpServers/{slug}")).is_some(), "{id}[{index}] lost {slug}: {doc}");
+                    }
+                }
+            }
+            // Every server is still written, whatever its state.
+            let written = serde_json::to_string(&doc).unwrap();
+            for slug in ["fs", "web"] {
+                assert!(written.contains(slug), "{id}[{index}] lost {slug}");
+            }
+        }
+        // The table is the whole set.
+        for (path, profile) in seed_profiles() {
+            for (i, t) in profile.templates.iter().enumerate() {
+                for project_scope in [false, true] {
+                    let in_table = rows.iter().any(|(id, index, p, _)| *id == profile.id && *index == i && *p == project_scope);
+                    let writes_project = project_scope && t.project_filename.is_some();
+                    let applies = if project_scope { writes_project } else { true };
+                    if applies && t.mcp_disabled.writes_off(project_scope) {
+                        assert!(in_table, "{}[{i}] project {project_scope}: declares an off form the table does not check", path.display());
+                    }
+                }
+            }
+        }
+    }
+
+    /// A declared off form is a checked claim: a template that declares one
+    /// and writes a server handed off as it writes one handed on is refused,
+    /// and so is one that reads `enabled` without declaring a form; the same
+    /// body under the right declaration is accepted.
+    #[test]
+    fn an_off_form_declaration_must_match_what_the_template_writes() {
+        let with_form = "{\"s\": { {{#each mcp_servers}}\"{{slug}}\": {\"url\": \"{{url}}\"{{#unless enabled}}, \"disabled\": true{{/unless}}}{{#unless @last}}, {{/unless}}{{/each}} } }";
+        let without = "{\"s\": { {{#each mcp_servers}}\"{{slug}}\": {\"url\": \"{{url}}\"}{{#unless @last}}, {{/unless}}{{/each}} } }";
+        let project_only = "{\"s\": { {{#each mcp_servers}}\"{{slug}}\": {\"url\": \"{{url}}\"}{{#unless @last}}, {{/unless}}{{/each}} }{{#if project_scope}}, \"off\": {{mcp_off_slugs mcp_servers}}{{/if}} }";
+        let make = |body: &str, form: McpDisabledForm| {
+            let mut t = template(TemplateKind::Mcp, body);
+            t.format = TemplateFormat::Json;
+            t.mcp_disabled = form;
+            profile(vec![t])
+        };
+        validate_profile(&make(with_form, McpDisabledForm::Member)).expect("writes what it declares");
+        validate_profile(&make(without, McpDisabledForm::None)).expect("declares nothing, writes nothing");
+        std::assert_matches!(
+            validate_profile(&make(without, McpDisabledForm::Member)),
+            Err(ProfileInvalid::McpDisabledUnwritten { form: "member", .. })
+        );
+        std::assert_matches!(
+            validate_profile(&make(with_form, McpDisabledForm::None)),
+            Err(ProfileInvalid::McpDisabledUndeclared { .. })
+        );
+        // A project-only form: accepted as `project`, refused as `list`
+        // (nothing off outside a project) and as `none` (off in a project).
+        let mut t = template(TemplateKind::Mcp, project_only);
+        t.format = TemplateFormat::Json;
+        t.project_filename = Some(".x/settings.json".into());
+        for (form, ok) in [(McpDisabledForm::Project, true), (McpDisabledForm::List, false), (McpDisabledForm::None, false)] {
+            t.mcp_disabled = form;
+            assert_eq!(validate_profile(&profile(vec![t.clone()])).is_ok(), ok, "{form:?}");
+        }
     }
 }

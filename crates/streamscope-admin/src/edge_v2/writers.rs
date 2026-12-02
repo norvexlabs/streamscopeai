@@ -1125,10 +1125,17 @@ pub(crate) async fn insert_load_samples(
     let mut kv_usage = Vec::with_capacity(rows.len());
     let mut age_ms = Vec::with_capacity(rows.len());
     // The engine's cumulative counters, one array per column in this order.
-    let mut counters: [Vec<Option<f64>>; 11] = Default::default();
+    let mut counters: [Vec<Option<f64>>; 13] = Default::default();
     // The learned limit's cumulative decisions, one array per column in this
     // order; NULL where the limit is not learned.
-    let mut decisions: [Vec<Option<i64>>; 4] = Default::default();
+    let mut decisions: [Vec<Option<i64>>; 5] = Default::default();
+    // The engine's cumulative inter-token histogram (its finite bounds, its
+    // counts with the `+Inf` one last — as JSON arrays: a column of arrays
+    // does not unnest row by row), its KV capacity and its data-parallel ranks.
+    let mut itl_bounds: Vec<Option<serde_json::Value>> = Vec::with_capacity(rows.len());
+    let mut itl_counts: Vec<Option<serde_json::Value>> = Vec::with_capacity(rows.len());
+    let mut kv_capacity_tokens: Vec<Option<i64>> = Vec::with_capacity(rows.len());
+    let mut ranks: Vec<Option<i32>> = Vec::with_capacity(rows.len());
     let mut held_by_class: Vec<serde_json::Value> = Vec::with_capacity(rows.len());
     let mut gated = Vec::with_capacity(rows.len());
     let mut adaptive_limit: Vec<Option<i32>> = Vec::with_capacity(rows.len());
@@ -1170,6 +1177,8 @@ pub(crate) async fn insert_load_samples(
             c.ttft_count,
             c.itl_sum,
             c.itl_count,
+            c.finished_prompt_tokens,
+            c.finished_generation_tokens,
         ]) {
             column.push(value);
         }
@@ -1180,17 +1189,65 @@ pub(crate) async fn insert_load_samples(
             d.map(|d| d.stepped_down),
             d.map(|d| d.cut_preemption),
             d.map(|d| d.cut_kv_full),
+            d.map(|d| d.idle_restarts),
         ]) {
             column.push(value.map(i64c));
         }
+        let itl = r.engine.and_then(|g| g.counters.itl_gaps).map(|h| h.to_wire());
+        itl_bounds.push(itl.as_ref().map(|w| serde_json::json!(w.bounds)));
+        itl_counts.push(itl.map(|w| serde_json::json!(w.counts)));
+        kv_capacity_tokens.push(r.engine.and_then(|g| g.kv_capacity_tokens).map(i64c));
+        ranks.push(r.engine.and_then(|g| g.ranks).map(i32c));
         held_by_class.push(serde_json::json!(r.server_held_by_class));
         gated.push(r.gated);
         adaptive_limit.push(r.adaptive.and_then(|a| a.limit).map(i32c));
         adaptive_state.push(r.adaptive.map(|a| a.state.as_str()));
         low_load_itl_us.push(r.adaptive.and_then(|a| a.low_load_itl_us).map(i32c));
     }
+    // The bounds go to `engine_itl_bounds`, once per organisation and array,
+    // and are restamped at most once a day; a sample keeps only their key. A
+    // beat that finds its arrays stored and stamped locks none of them (an
+    // insert that conflicts does nothing, and the restamp touches only a
+    // stale row), so the replicas' beats do not queue on them; new arrays
+    // are inserted in key order.
     sqlx::query(
-        "INSERT INTO upstream_load_samples \
+        "WITH u AS ( \
+             SELECT u.*, \
+                    (SELECT array_agg(b::float8 ORDER BY i) FROM jsonb_array_elements_text(u.itl_bounds) \
+                         WITH ORDINALITY AS e(b, i)) AS bounds, \
+                    (SELECT array_agg(c::float8 ORDER BY i) FROM jsonb_array_elements_text(u.itl_counts) \
+                         WITH ORDINALITY AS e(c, i)) AS counts \
+             FROM unnest($3::uuid[], $4::uuid[], $5::int[], $6::int[], $7::bool[], \
+                         $8::int[], $9::int[], $10::float8[], $11::int[], \
+                         $13::float8[], $14::float8[], $15::float8[], $16::float8[], $17::float8[], \
+                         $18::float8[], $19::float8[], $20::float8[], $21::float8[], $22::jsonb[], \
+                         $23::bool[], $24::int[], $25::text[], $26::int[], \
+                         $27::int[], $28::int[], $29::int[], $30::int[], $31::float8[], $32::int[], \
+                         $33::float8[], $34::float8[], $35::int8[], $36::int8[], $37::int8[], $38::int8[], \
+                         $39::float8[], $40::float8[], $41::int8[], $42::jsonb[], $43::jsonb[], $44::int8[], $45::int[]) \
+               AS u(server_id, endpoint_id, in_flight, server_held, engine_read, \
+                    waiting, running, kv_usage, age_ms, \
+                    preemptions, prompt_tokens, generation_tokens, prefix_queries, prefix_hits, \
+                    queue_time_sum, queue_time_count, ttft_sum, ttft_count, held_by_class, gated, \
+                    adaptive_limit, adaptive_state, low_load_itl_us, \
+                    in_flight_peak, server_held_peak, waiting_peak, running_peak, kv_usage_peak, \
+                    running_queued_peak, itl_sum, itl_count, \
+                    grew, stepped_down, cut_preemption, cut_kv_full, \
+                    finished_prompt_tokens, finished_generation_tokens, idle_restarts, \
+                    itl_bounds, itl_counts, kv_capacity_tokens, ranks) \
+         ), k AS ( \
+             SELECT u.*, hashtextextended(u.bounds::text, 0) AS bounds_key FROM u \
+         ), stored AS ( \
+             INSERT INTO engine_itl_bounds (tenant_id, bounds_key, bounds) \
+             SELECT DISTINCT $1::uuid, k.bounds_key, k.bounds FROM k WHERE k.bounds IS NOT NULL \
+             ORDER BY 2 \
+             ON CONFLICT (tenant_id, bounds_key) DO NOTHING \
+         ), restamped AS ( \
+             UPDATE engine_itl_bounds d SET last_referenced_at = now() \
+             WHERE d.tenant_id = $1 AND d.last_referenced_at < now() - INTERVAL '1 day' \
+               AND d.bounds_key IN (SELECT k.bounds_key FROM k WHERE k.bounds IS NOT NULL) \
+         ) \
+         INSERT INTO upstream_load_samples \
          (tenant_id, edge_instance_id, beat_id, sampled_at, server_id, endpoint_id, in_flight, server_held, \
           engine_read, engine_waiting, engine_running, engine_kv_usage, engine_age_ms, \
           engine_preemptions, engine_prompt_tokens, engine_generation_tokens, \
@@ -1200,7 +1257,9 @@ pub(crate) async fn insert_load_samples(
           in_flight_peak, server_held_peak, engine_waiting_peak, engine_running_peak, \
           engine_kv_usage_peak, engine_running_queued_peak, \
           engine_itl_sum, engine_itl_count, \
-          adaptive_grew, adaptive_stepped_down, adaptive_cut_preemption, adaptive_cut_kv_full) \
+          adaptive_grew, adaptive_stepped_down, adaptive_cut_preemption, adaptive_cut_kv_full, \
+          engine_finished_prompt_tokens, engine_finished_generation_tokens, adaptive_idle_restarts, \
+          engine_itl_bounds_key, engine_itl_bucket_counts, engine_kv_capacity_tokens, engine_ranks) \
          SELECT $1, $2, $12, now(), u.server_id, u.endpoint_id, u.in_flight, u.server_held, \
                 u.engine_read, u.waiting, u.running, u.kv_usage, u.age_ms, \
                 u.preemptions, u.prompt_tokens, u.generation_tokens, u.prefix_queries, \
@@ -1208,22 +1267,11 @@ pub(crate) async fn insert_load_samples(
                 u.held_by_class, u.gated, u.adaptive_limit, u.adaptive_state, u.low_load_itl_us, \
                 u.in_flight_peak, u.server_held_peak, u.waiting_peak, u.running_peak, u.kv_usage_peak, \
                 u.running_queued_peak, u.itl_sum, u.itl_count, \
-                u.grew, u.stepped_down, u.cut_preemption, u.cut_kv_full \
-         FROM unnest($3::uuid[], $4::uuid[], $5::int[], $6::int[], $7::bool[], \
-                     $8::int[], $9::int[], $10::float8[], $11::int[], \
-                     $13::float8[], $14::float8[], $15::float8[], $16::float8[], $17::float8[], \
-                     $18::float8[], $19::float8[], $20::float8[], $21::float8[], $22::jsonb[], \
-                     $23::bool[], $24::int[], $25::text[], $26::int[], \
-                     $27::int[], $28::int[], $29::int[], $30::int[], $31::float8[], $32::int[], \
-                     $33::float8[], $34::float8[], $35::int8[], $36::int8[], $37::int8[], $38::int8[]) \
-           AS u(server_id, endpoint_id, in_flight, server_held, engine_read, \
-                waiting, running, kv_usage, age_ms, \
-                preemptions, prompt_tokens, generation_tokens, prefix_queries, prefix_hits, \
-                queue_time_sum, queue_time_count, ttft_sum, ttft_count, held_by_class, gated, \
-                adaptive_limit, adaptive_state, low_load_itl_us, \
-                in_flight_peak, server_held_peak, waiting_peak, running_peak, kv_usage_peak, \
-                running_queued_peak, itl_sum, itl_count, \
-                grew, stepped_down, cut_preemption, cut_kv_full)",
+                u.grew, u.stepped_down, u.cut_preemption, u.cut_kv_full, \
+                u.finished_prompt_tokens, u.finished_generation_tokens, u.idle_restarts, \
+                CASE WHEN u.bounds IS NOT NULL THEN u.bounds_key END, u.counts, \
+                u.kv_capacity_tokens, u.ranks \
+         FROM k u",
     )
     .bind(tenant_id)
     .bind(instance_id)
@@ -1263,6 +1311,13 @@ pub(crate) async fn insert_load_samples(
     .bind(&decisions[1])
     .bind(&decisions[2])
     .bind(&decisions[3])
+    .bind(&counters[11])
+    .bind(&counters[12])
+    .bind(&decisions[4])
+    .bind(&itl_bounds)
+    .bind(&itl_counts)
+    .bind(&kv_capacity_tokens)
+    .bind(&ranks)
     .execute(conn)
     .await
     .map(|_| ())
@@ -1279,7 +1334,11 @@ pub(crate) async fn insert_load_samples(
 /// never moves backwards.
 /// Only an endpoint of this tenant still at the URL the gateway reached is
 /// recorded (the join is the check), and a stand the report names at a URL the
-/// endpoint no longer has is retired like one it does not name. Runs on a
+/// endpoint no longer has is retired like one it does not name. A pass-through
+/// target names no endpoint: its stand lands on the one endpoint of this
+/// tenant's pass-through server at that URL ([`STATED_ENDPOINTS`]). When two
+/// states land on one endpoint (its own breaker and a pass-through's host
+/// breaker), the one holding it out wins, open before half-open. Runs on a
 /// connection scoped to `tenant_id`.
 pub(crate) async fn record_endpoint_stands(
     conn: &mut Scoped,
@@ -1288,48 +1347,63 @@ pub(crate) async fn record_endpoint_stands(
     epoch_started_at: chrono::DateTime<chrono::Utc>,
     states: &[streamscope_core::proxy::health::EndpointState],
 ) -> Result<(), sqlx::Error> {
-    let endpoint_ids: Vec<uuid::Uuid> = states.iter().map(|s| s.endpoint_id).collect();
+    let endpoint_ids: Vec<Option<uuid::Uuid>> = states.iter().map(|s| s.endpoint_id).collect();
     let urls: Vec<&str> = states.iter().map(|s| s.url.as_str()).collect();
-    let out: Vec<bool> = states.iter().map(|s| s.out).collect();
+    let breakers: Vec<&str> = states.iter().map(|s| s.breaker.as_str()).collect();
     // Both statements run even when the first fails: outside a transaction the
     // retirement still applies on its own.
-    let stated = sqlx::query(
+    let stated = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO upstream_endpoint_stands \
-             (tenant_id, endpoint_id, edge_instance_id, out_of_rotation, session_started_at, stated_at) \
-         SELECT DISTINCT ON (e.id) $1, e.id, $2, s.out, $3, now() \
-           FROM unnest($4::uuid[], $5::text[], $6::bool[]) AS s(endpoint_id, url, out) \
-           JOIN upstream_server_endpoints e ON e.id = s.endpoint_id AND e.tenant_id = $1 AND e.url = s.url \
-          ORDER BY e.id, s.out DESC \
+             (tenant_id, endpoint_id, edge_instance_id, out_of_rotation, breaker, session_started_at, stated_at) \
+         SELECT $1, r.endpoint_id, $5, r.breaker <> 'closed', r.breaker, $6, now() FROM ({STATED_ENDPOINTS}) r \
          ON CONFLICT (tenant_id, endpoint_id, edge_instance_id) DO UPDATE SET \
-             out_of_rotation = EXCLUDED.out_of_rotation, session_started_at = EXCLUDED.session_started_at, \
-             stated_at = EXCLUDED.stated_at \
-          WHERE upstream_endpoint_stands.out_of_rotation IS DISTINCT FROM EXCLUDED.out_of_rotation \
+             out_of_rotation = EXCLUDED.out_of_rotation, breaker = EXCLUDED.breaker, \
+             session_started_at = EXCLUDED.session_started_at, stated_at = EXCLUDED.stated_at \
+          WHERE upstream_endpoint_stands.breaker IS DISTINCT FROM EXCLUDED.breaker \
              OR upstream_endpoint_stands.session_started_at IS DISTINCT FROM EXCLUDED.session_started_at \
-             OR upstream_endpoint_stands.stated_at < EXCLUDED.stated_at - make_interval(secs => $7)",
-    )
+             OR upstream_endpoint_stands.stated_at < EXCLUDED.stated_at - make_interval(secs => $7)"
+    )))
     .bind(tenant_id)
-    .bind(instance_id)
-    .bind(epoch_started_at)
     .bind(&endpoint_ids)
     .bind(&urls)
-    .bind(&out)
+    .bind(&breakers)
+    .bind(instance_id)
+    .bind(epoch_started_at)
     .bind(crate::settings::admin_settings().edge_connected_window().num_milliseconds() as f64 / 5000.0)
     .execute(&mut *conn)
     .await;
-    let retired = sqlx::query(
+    let retired = sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM upstream_endpoint_stands st \
-          WHERE st.edge_instance_id = $1 \
-            AND NOT EXISTS (SELECT 1 FROM unnest($2::uuid[], $3::text[]) AS s(endpoint_id, url) \
-                              JOIN upstream_server_endpoints e ON e.id = s.endpoint_id AND e.url = s.url \
-                             WHERE s.endpoint_id = st.endpoint_id)",
-    )
-    .bind(instance_id)
+          WHERE st.tenant_id = $1 AND st.edge_instance_id = $5 \
+            AND st.endpoint_id NOT IN (SELECT r.endpoint_id FROM ({STATED_ENDPOINTS}) r)"
+    )))
+    .bind(tenant_id)
     .bind(&endpoint_ids)
     .bind(&urls)
+    .bind(&breakers)
+    .bind(instance_id)
     .execute(&mut *conn)
     .await;
     stated.and(retired).map(|_| ())
 }
+
+/// The endpoints a report's stated targets resolve to, one row each:
+/// `endpoint_id` and the `breaker` stated for it. Parameters: `$1` the tenant,
+/// `$2` / `$3` / `$4` the targets' endpoint ids (NULL for a pass-through), URLs
+/// and breaker states. An endpoint target resolves to its endpoint while it is
+/// still at the stated URL; a pass-through target to the endpoint at its URL
+/// of a pass-through server of the tenant — the only endpoint such a server
+/// has, and the URL the gateway was sent (its primary's). Where several states
+/// resolve to one endpoint, the one holding it out wins, open before
+/// half-open, so a stand never reads healthier than some breaker of the
+/// gateway has it.
+const STATED_ENDPOINTS: &str = "SELECT DISTINCT ON (e.id) e.id AS endpoint_id, s.breaker \
+     FROM unnest($2::uuid[], $3::text[], $4::text[]) AS s(endpoint_id, url, breaker) \
+     JOIN upstream_server_endpoints e ON e.tenant_id = $1 AND e.url = s.url \
+      AND (e.id = s.endpoint_id \
+           OR (s.endpoint_id IS NULL AND EXISTS (SELECT 1 FROM downstream_providers dp \
+                WHERE dp.tenant_id = $1 AND dp.byok AND dp.upstream_server_id = e.server_id))) \
+     ORDER BY e.id, (s.breaker = 'open') DESC, (s.breaker = 'half_open') DESC";
 
 /// The operator-facing name of the server a breaker event names, for the
 /// notification title.
@@ -1460,8 +1534,9 @@ pub(crate) async fn insert_stats_sample(
          (edge_instance_id, requests_total, errors_total, active_streams, \
           cpu_percent, memory_rss_bytes, memory_limit_bytes, uptime_secs, \
           overhead_buckets, overhead_sum_us, overhead_count, \
-          pending_audit_count, process_epoch, state_seq) \
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14 \
+          pending_audit_count, process_epoch, state_seq, \
+          audit_held_total, audit_dropped_total, outbox_evicted_total) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17 \
           WHERE EXISTS (SELECT 1 FROM edge_instances WHERE id = $1 AND process_epoch = $13) \
          ON CONFLICT (edge_instance_id, process_epoch, state_seq) DO NOTHING",
     )
@@ -1479,6 +1554,9 @@ pub(crate) async fn insert_stats_sample(
     .bind(i64c(s.pending_audit_count))
     .bind(epoch)
     .bind(seq)
+    .bind(i64c(s.audit_held_total))
+    .bind(i64c(s.audit_dropped_total))
+    .bind(i64c(s.outbox_evicted_total))
     .execute(db.global(Global::Infra))
     .await
     .map(|_| ())

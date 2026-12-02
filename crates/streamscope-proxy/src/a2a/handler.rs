@@ -32,6 +32,7 @@ use streamscope_core::audit::a2a::A2aAuditRecord;
 use streamscope_core::config::a2a::A2aUpstreamAgent;
 use streamscope_core::error::{AppError, AuthError};
 use streamscope_core::proxy::AppState;
+use streamscope_core::proxy::outcome::{self, OutcomeCell, Reason};
 
 use super::{guardrail, policy, upstream};
 use crate::mcp::handler::extract_bearer;
@@ -308,7 +309,7 @@ pub async fn a2a_handler(
         };
         let envelope = jsonrpc_error(&Value::Null, A2aErrorCode::VersionNotSupported, &detail);
         return audit
-            .reply(None, StatusCode::BAD_REQUEST, envelope, None, 0)
+            .reply(Reason::BadRequest, None, StatusCode::BAD_REQUEST, envelope, None, 0)
             .await;
     }
 
@@ -330,7 +331,7 @@ pub async fn a2a_handler(
             &format!("unsupported Content-Type {media_type}; send application/json"),
         );
         return audit
-            .reply(None, StatusCode::BAD_REQUEST, envelope, None, 0)
+            .reply(Reason::BadRequest, None, StatusCode::BAD_REQUEST, envelope, None, 0)
             .await;
     }
 
@@ -344,7 +345,7 @@ pub async fn a2a_handler(
                 &format!("request body is not valid JSON: {e}"),
             );
             return audit
-                .reply(None, StatusCode::BAD_REQUEST, envelope, None, 0)
+                .reply(Reason::BadRequest, None, StatusCode::BAD_REQUEST, envelope, None, 0)
                 .await;
         }
     };
@@ -355,7 +356,7 @@ pub async fn a2a_handler(
             "expected a single JSON-RPC 2.0 request object",
         );
         return audit
-            .reply(None, StatusCode::BAD_REQUEST, envelope, None, 0)
+            .reply(Reason::BadRequest, None, StatusCode::BAD_REQUEST, envelope, None, 0)
             .await;
     }
     let rpc_id = parsed.get("id").cloned().unwrap_or(Value::Null);
@@ -366,7 +367,7 @@ pub async fn a2a_handler(
             "request has no method",
         );
         return audit
-            .reply(None, StatusCode::BAD_REQUEST, envelope, None, 0)
+            .reply(Reason::BadRequest, None, StatusCode::BAD_REQUEST, envelope, None, 0)
             .await;
     };
     let request = A2aRequest {
@@ -383,7 +384,7 @@ pub async fn a2a_handler(
             "push notifications are not supported through this gateway",
         );
         return audit
-            .reply(Some(&request), StatusCode::OK, envelope, None, 0)
+            .reply(Reason::BadRequest, Some(&request), StatusCode::OK, envelope, None, 0)
             .await;
     }
     if matches!(request.method, A2aMethod::Unknown(_)) {
@@ -393,7 +394,7 @@ pub async fn a2a_handler(
             &format!("method not found: {method_str}"),
         );
         return audit
-            .reply(Some(&request), StatusCode::OK, envelope, None, 0)
+            .reply(Reason::BadRequest, Some(&request), StatusCode::OK, envelope, None, 0)
             .await;
     }
 
@@ -410,7 +411,7 @@ pub async fn a2a_handler(
             RequestScreen::Blocked { message } => {
                 let envelope = jsonrpc_error(&rpc_id, A2aErrorCode::BlockedByPolicy, &message);
                 return audit
-                    .reply(Some(&request), StatusCode::OK, envelope, None, 0)
+                    .reply(Reason::PolicyBlock, Some(&request), StatusCode::OK, envelope, None, 0)
                     .await;
             }
             RequestScreen::Rewritten => {
@@ -430,6 +431,7 @@ pub async fn a2a_handler(
                         );
                         return audit
                             .reply(
+                                Reason::Internal,
                                 Some(&request),
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 envelope,
@@ -458,7 +460,7 @@ pub async fn a2a_handler(
             // never the raw transport detail.
             let envelope = jsonrpc_error(&rpc_id, A2aErrorCode::InternalError, &e.to_string());
             return audit
-                .reply(Some(&request), StatusCode::BAD_GATEWAY, envelope, None, 0)
+                .reply(Reason::of_error(&e), Some(&request), StatusCode::BAD_GATEWAY, envelope, None, 0)
                 .await;
         }
     };
@@ -475,7 +477,7 @@ pub async fn a2a_handler(
                 "upstream agent returned a non-JSON response",
             );
             return audit
-                .reply(Some(&request), StatusCode::BAD_GATEWAY, envelope, None, upstream_ms)
+                .reply(Reason::UpstreamError, Some(&request), StatusCode::BAD_GATEWAY, envelope, None, upstream_ms)
                 .await;
         }
     };
@@ -509,6 +511,7 @@ pub async fn a2a_handler(
             );
             return audit
                 .reply(
+                    Reason::Internal,
                     Some(&request),
                     StatusCode::SERVICE_UNAVAILABLE,
                     envelope,
@@ -552,6 +555,7 @@ pub async fn a2a_handler(
         StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     audit
         .reply(
+            agent_reply_reason(status, &response_json),
             Some(&request),
             status,
             response_json,
@@ -1095,6 +1099,7 @@ async fn stream_response(
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 return audit
                     .reply(
+                        agent_reply_reason(status, &envelope),
                         Some(&request),
                         status,
                         envelope,
@@ -1107,7 +1112,7 @@ async fn stream_response(
                 let envelope =
                     jsonrpc_error(&request.rpc_id, A2aErrorCode::InternalError, &e.to_string());
                 return audit
-                    .reply(Some(&request), StatusCode::BAD_GATEWAY, envelope, None, 0)
+                    .reply(Reason::of_error(&e), Some(&request), StatusCode::BAD_GATEWAY, envelope, None, 0)
                     .await;
             }
         };
@@ -1148,6 +1153,9 @@ async fn stream_response(
 
     // Tracked, not a bare spawn: graceful shutdown waits on the tracker before
     // draining the audit writers, so a stream in flight still lands its row.
+    // The request ends when the pump has reported how: it holds the outcome
+    // until its audit row is written.
+    let request_end = OutcomeCell::current();
     state.app.audit_task_tracker.clone().spawn(async move {
         let mut byte_stream = upstream_resp.bytes_stream();
         let mut decoder = SseDecoder::new();
@@ -1279,6 +1287,13 @@ async fn stream_response(
             .await;
         }
 
+        if let Some(cell) = &request_end {
+            cell.report(match &failure {
+                None => Reason::Ok,
+                Some((category, _)) if *category == CANCELLED => Reason::ClientCancelled,
+                Some(_) => Reason::UpstreamError,
+            });
+        }
         let mut record = record_base;
         record.method = method;
         record.params = Some(params);
@@ -1398,8 +1413,10 @@ impl AuditDraft<'_> {
     /// the audit row stores **what the agent actually said**: an investigator
     /// needs the real prose, not the placeholder that replaced it. The wire
     /// carries the screened `envelope`. `None` when nothing was rewritten.
+    /// `reason` is what the request ended on, decided by the caller.
     async fn reply(
         &self,
+        reason: Reason,
         request: Option<&A2aRequest>,
         status: StatusCode,
         envelope: Value,
@@ -1476,6 +1493,7 @@ impl AuditDraft<'_> {
         record.upstream_latency_ms = upstream_ms;
         record.response_bytes = Some(body.len() as i32);
         self.emit(record).await;
+        outcome::report(reason);
 
         Response::builder()
             .status(status)
@@ -1484,6 +1502,12 @@ impl AuditDraft<'_> {
             .body(Body::from(body))
             .unwrap_or_else(|_| Response::new(Body::empty()))
     }
+}
+
+/// What a request the agent answered ended on: an error in its envelope, or
+/// an error status, is the agent's; anything else is served.
+fn agent_reply_reason(status: StatusCode, envelope: &Value) -> Reason {
+    if envelope.get("error").is_some() || status.as_u16() >= 400 { Reason::UpstreamError } else { Reason::Ok }
 }
 
 /// HTTP-level error (auth / body read / rate limit / budget) — pre-envelope, so the

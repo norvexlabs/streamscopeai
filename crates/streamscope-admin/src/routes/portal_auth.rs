@@ -171,20 +171,34 @@ pub async fn portal_auth(
     // `ak-` portal automation key → resolve to the owning service account
     // (fail-closed). Tried before the JWT path; an `ak-` is never a valid JWT.
     if token.starts_with("ak-") {
+        use crate::middleware::{AuthMethod, AuthResult};
+        // Every `ak-` request the source throttle let through is counted here,
+        // once, under how its key was decided.
+        let count = |result| state.metrics.auth_attempts.record(AuthMethod::AutomationKey, result);
         // Per-key ceiling first — a flooding key must not reach the cross-tenant
         // scan behind `authenticate_portal_key`.
         if super::admin_auth::automation_key_rate_limited(
             &state.automation_key_rate_limiter,
             req.headers(),
         ) {
+            count(AuthResult::RateLimited);
             return Err(ApiError::too_many_requests("automation key rate limit exceeded"));
         }
         // A database that does not answer is a 503, never a 401: automation
         // reading a 401 treats a live key as revoked.
         let portal_user = match authenticate_portal_key(req.headers(), &state.db).await {
-            Ok(Some(user)) => user,
-            Ok(None) => return Err(rejected_credential()),
-            Err(e) => return Ok(crate::middleware::AutomationKeyUnverified::response(e)),
+            Ok(Some(user)) => {
+                count(AuthResult::Ok);
+                user
+            }
+            Ok(None) => {
+                count(AuthResult::Refused);
+                return Err(rejected_credential());
+            }
+            Err(e) => {
+                count(AuthResult::Error);
+                return Ok(crate::middleware::AutomationKeyUnverified::response(e));
+            }
         };
         super::admin_auth::record_automation_key_use(
             &state.automation_key_rate_limiter,
@@ -800,6 +814,33 @@ pub async fn portal_logout(
 pub async fn portal_header_me(
     State(state): State<Arc<AdminState>>,
     headers: axum::http::HeaderMap,
+) -> Response {
+    use axum::response::IntoResponse;
+    use crate::middleware::{AuthMethod, AuthResult};
+    let counted = is_claim_exchange_attempt(
+        matches!(super::admin_auth::auth_mode(), super::admin_auth::AuthMode::Header),
+        crate::settings::admin_settings().allow_oidc_claim_exchange,
+        super::oidc_rp::require_internal_service_secret(&headers).is_ok(),
+    );
+    let resp = header_me_session(&state, &headers).await.into_response();
+    if counted {
+        state.metrics.auth_attempts.record(AuthMethod::ClaimExchange, AuthResult::of_status(resp.status()));
+    }
+    resp
+}
+
+/// Whether a `header-me` call is a claim-exchange sign-in attempt: only once
+/// the caller proved it may name a user — the exchange on, the service secret
+/// presented. Under header auth the route is the per-request session check, no
+/// sign-in; an untrusted caller is answered 404 and makes no attempt.
+fn is_claim_exchange_attempt(header_auth: bool, claim_exchange_on: bool, secret_presented: bool) -> bool {
+    !header_auth && claim_exchange_on && secret_presented
+}
+
+/// [`portal_header_me`]'s answer, uncounted.
+async fn header_me_session(
+    state: &Arc<AdminState>,
+    headers: &axum::http::HeaderMap,
 ) -> Result<Json<PortalLoginResponse>, ApiError> {
     // Security gate: header auth mode, OR — only where an operator has opted in
     // — an INTERNAL_SERVICE_SECRET bearer.
@@ -827,7 +868,7 @@ pub async fn portal_header_me(
         super::admin_auth::auth_mode(),
         super::admin_auth::AuthMode::Header
     ) || (crate::settings::admin_settings().allow_oidc_claim_exchange
-        && super::oidc_rp::require_internal_service_secret(&headers).is_ok());
+        && super::oidc_rp::require_internal_service_secret(headers).is_ok());
 
     if !is_trusted {
         return Err(ApiError::route_not_found());
@@ -858,7 +899,7 @@ pub async fn portal_header_me(
         })
         .unwrap_or_default();
 
-    let tenant_slug = crate::routes::admin_auth::header_auth_tenant_slug(&headers);
+    let tenant_slug = crate::routes::admin_auth::header_auth_tenant_slug(headers);
 
     let tenant_id: uuid::Uuid = sqlx::query_scalar(
         "SELECT id FROM tenants WHERE slug = $1 AND is_active = true",
@@ -1052,5 +1093,22 @@ mod provision_fence_tests {
             "/api/v1/portal/keys/a/b/actions/revoke"
         ));
         assert!(!provision_scope_allows(&Method::POST, "/api/v1/portal/keys//actions/revoke"));
+    }
+}
+
+#[cfg(test)]
+mod claim_exchange_count_tests {
+    use super::is_claim_exchange_attempt;
+
+    /// Only a trusted exchange outside header auth counts: a scanner without
+    /// the secret, the exchange switched off, or header auth's per-request
+    /// check never does.
+    #[test]
+    fn only_a_secret_bearing_claim_exchange_is_an_attempt() {
+        assert!(is_claim_exchange_attempt(false, true, true));
+        assert!(!is_claim_exchange_attempt(false, true, false), "no secret: a scanner");
+        assert!(!is_claim_exchange_attempt(false, false, true), "the exchange is off");
+        assert!(!is_claim_exchange_attempt(true, true, true), "header auth's session check");
+        assert!(!is_claim_exchange_attempt(true, false, false));
     }
 }

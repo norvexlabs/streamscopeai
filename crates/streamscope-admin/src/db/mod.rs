@@ -25,6 +25,10 @@
 //!   one held outside a transaction: partition DDL and its `VACUUM`, a leader's session
 //!   advisory lock. Takes a [`Maintenance`] reason.
 //!
+//! Every door draws its connection through one acquire, [`TimedPool::acquire`]
+//! (the global door's queries through the same, as its executor), which times
+//! the wait for `/metrics` (`streamscope_admin_db_pool_acquire_seconds`).
+//!
 //! Both tenant doors hand out a [`tenant::Scoped`] connection, which only this
 //! module can make: a repository function taking `&mut Scoped` cannot be given an
 //! unscoped connection.
@@ -58,10 +62,131 @@ pub mod tenant;
 #[cfg(test)]
 mod conflict_targets;
 
-use sqlx::pool::PoolConnection;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use std::sync::Arc;
+use std::time::Instant;
 
+use futures::TryStreamExt;
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::{PgQueryResult, PgRow, PgStatement, PgTypeInfo};
+use sqlx::{Either, Execute, Executor, PgConnection, PgPool, Postgres, Transaction};
+
+use crate::metrics::PoolWaits;
 use tenant::{IngestTx, TenantConn, TenantId, TenantTx};
+
+/// A runtime pool, as the acquire figures name it (`DB_POOLS` in the metric
+/// catalog, in this order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolName {
+    /// The runtime-role pool: [`Db::tenant`], the tenant and ingest
+    /// transactions, [`Db::maintenance`].
+    Tenant,
+    /// The `streamscope_global` pool: [`Db::global`], [`Db::begin_global`].
+    Global,
+}
+
+impl PoolName {
+    pub const ALL: [PoolName; 2] = [Self::Tenant, Self::Global];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tenant => "tenant",
+            Self::Global => "global",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A runtime pool and the figures its acquires feed. [`TimedPool::acquire`]
+/// is the one place a connection leaves either pool
+/// (`every_door_times_its_acquire_once`).
+#[derive(Clone)]
+pub struct TimedPool {
+    pool: PgPool,
+    name: PoolName,
+    waits: Arc<PoolWaits>,
+    /// Whether this handle's acquires feed `waits` — false only on the
+    /// handle [`Db::unmetered`] gives the metrics scrape.
+    metered: bool,
+}
+
+impl std::fmt::Debug for TimedPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimedPool").field("name", &self.name).finish_non_exhaustive()
+    }
+}
+
+impl TimedPool {
+    /// Take a connection, timing the wait: two clock reads and a relaxed
+    /// increment or two per acquire.
+    async fn acquire(&self) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+        let start = Instant::now();
+        let result = self.pool.acquire().await;
+        if self.metered {
+            self.waits.record(self.name, start.elapsed(), &result);
+        }
+        result
+    }
+
+    /// Take a connection and begin a transaction on it — what `Pool::begin`
+    /// does, with the acquire timed.
+    async fn begin(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        let conn = self.acquire().await?;
+        Transaction::begin(conn, None).await
+    }
+}
+
+/// A query run on the pool itself takes its connection through
+/// [`TimedPool::acquire`], as `&PgPool`'s executor does through `Pool::acquire`.
+impl<'p> Executor<'p> for &'_ TimedPool {
+    type Database = Postgres;
+
+    fn fetch_many<'e, 'q: 'e, E>(self, query: E) -> BoxStream<'e, Result<Either<PgQueryResult, PgRow>, sqlx::Error>>
+    where
+        E: 'q + Execute<'q, Postgres>,
+    {
+        let pool = self.clone();
+        Box::pin(async_stream::try_stream! {
+            let mut conn = pool.acquire().await?;
+            let mut rows = (&mut *conn).fetch_many(query);
+            while let Some(row) = rows.try_next().await? {
+                yield row;
+            }
+        })
+    }
+
+    fn fetch_optional<'e, 'q: 'e, E>(self, query: E) -> BoxFuture<'e, Result<Option<PgRow>, sqlx::Error>>
+    where
+        E: 'q + Execute<'q, Postgres>,
+    {
+        let pool = self.clone();
+        Box::pin(async move { (&mut *pool.acquire().await?).fetch_optional(query).await })
+    }
+
+    fn prepare_with<'e>(
+        self,
+        sql: sqlx::SqlStr,
+        parameters: &'e [PgTypeInfo],
+    ) -> BoxFuture<'e, Result<PgStatement, sqlx::Error>>
+    where
+        'p: 'e,
+    {
+        let pool = self.clone();
+        Box::pin(async move { (&mut *pool.acquire().await?).prepare_with(sql, parameters).await })
+    }
+
+    fn describe<'e>(self, sql: sqlx::SqlStr) -> BoxFuture<'e, Result<sqlx::Describe<Postgres>, sqlx::Error>>
+    where
+        'p: 'e,
+    {
+        let pool = self.clone();
+        Box::pin(async move { (&mut *pool.acquire().await?).describe(sql).await })
+    }
+}
 
 /// The application database handle.
 ///
@@ -69,9 +194,9 @@ use tenant::{IngestTx, TenantConn, TenantId, TenantTx};
 /// reviewer discipline. See the module docs for the access doors.
 #[derive(Clone)]
 pub struct Db {
-    pool: PgPool,
+    pool: TimedPool,
     /// Connections that run as `streamscope_global` for their whole life.
-    global: PgPool,
+    global: TimedPool,
     /// The setting `pool`'s URL was read from, as a refusal names it.
     url_setting: &'static str,
 }
@@ -126,7 +251,18 @@ impl Db {
                 .connect_lazy("postgres://absent:absent@127.0.0.1:1/absent")
                 .expect("lazy pool from a well-formed URL")
         };
-        Self { pool: lazy(), global: lazy(), url_setting: "DATABASE_URL" }
+        Self::new(lazy(), lazy(), "DATABASE_URL")
+    }
+
+    /// The handle over the tenant-door pool and the global pool, their
+    /// acquires feeding one set of figures.
+    fn new(pool: PgPool, global: PgPool, url_setting: &'static str) -> Self {
+        let waits = Arc::new(PoolWaits::default());
+        Self {
+            pool: TimedPool { pool, name: PoolName::Tenant, waits: waits.clone(), metered: true },
+            global: TimedPool { pool: global, name: PoolName::Global, waits, metered: true },
+            url_setting,
+        }
     }
 
     /// Acquire a connection scoped to `tenant_id`, activating RLS for its lifetime.
@@ -153,7 +289,7 @@ impl Db {
     /// `why` documents the exception at the call site. Its connections run as
     /// `streamscope_global`, which may read and write only the global tables:
     /// a tenant table here is `permission denied` — you want [`Db::tenant`].
-    pub fn global(&self, why: Global) -> &PgPool {
+    pub fn global(&self, why: Global) -> &TimedPool {
         let _ = why;
         &self.global
     }
@@ -177,14 +313,35 @@ impl Db {
         Ok(MaintenanceConn { conn: self.pool.acquire().await? })
     }
 
+    /// The same pools, whose acquires feed no figure: for the `/metrics`
+    /// scrape's own reads, so a scrape on a starved or unreachable pool does
+    /// not report itself as a request that waited or timed out.
+    pub fn unmetered(&self) -> Db {
+        let mut db = self.clone();
+        db.pool.metered = false;
+        db.global.metered = false;
+        db
+    }
+
+    /// The acquire figures of both pools, for `/metrics`.
+    pub fn pool_waits(&self) -> &PoolWaits {
+        &self.pool.waits
+    }
+
     /// Open connections, for the `/metrics` gauge. A pool statistic, not a query.
     pub fn open_connections(&self) -> u32 {
-        self.pool.size() + self.global.size()
+        self.pool.pool.size() + self.global.pool.size()
     }
 
     /// Idle connections, for the `/metrics` gauge. A pool statistic, not a query.
     pub fn idle_connections(&self) -> usize {
-        self.pool.num_idle() + self.global.num_idle()
+        self.pool.pool.num_idle() + self.global.pool.num_idle()
+    }
+
+    /// The most connections both pools may open together, for the `/metrics`
+    /// gauge beside [`Db::open_connections`]. A pool setting, not a query.
+    pub fn max_connections(&self) -> u32 {
+        self.pool.pool.options().get_max_connections() + self.global.pool.options().get_max_connections()
     }
 
     /// A connectivity probe on both pools (`SELECT 1`, which touches no table):
@@ -205,7 +362,7 @@ impl Db {
     /// locale check as the migration pool's (`migrations::check_server`): the
     /// two URLs are separate settings and may name different databases.
     pub async fn check_roles(&self) -> anyhow::Result<()> {
-        migrations::check_server(&self.pool, self.url_setting).await?;
+        migrations::check_server(&self.pool.pool, self.url_setting).await?;
         let (login, unconfined): (String, bool) = sqlx::query_as(
             "SELECT session_user::text, rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = session_user",
         )
@@ -248,7 +405,7 @@ impl Db {
     /// children), so that `db::tenant` can acquire the connection it is about to
     /// scope. Everything outside this module goes through the doors — that is the
     /// whole point of the newtype.
-    fn pool(&self) -> &PgPool {
+    fn pool(&self) -> &TimedPool {
         &self.pool
     }
 }
@@ -417,7 +574,7 @@ pub async fn create_pool() -> Result<Db, sqlx::Error> {
         // name it.
         .connect_lazy(&url)?;
 
-    Ok(Db { pool, global, url_setting })
+    Ok(Db::new(pool, global, url_setting))
 }
 
 /// A dedicated `LISTEN` connection as the runtime role, outside the pool: held for
@@ -513,5 +670,52 @@ mod tests {
             2,
             "both `TenantTx` and `IngestTx` probe unless a savepoint"
         );
+    }
+
+    /// Every door takes its connection through the one timed acquire, once:
+    /// on a database that never answers, each door's acquire times out and is
+    /// counted under its own pool — four tenant-pool doors, the global door's
+    /// query and its transaction.
+    #[tokio::test]
+    async fn every_door_times_its_acquire_once() {
+        use super::{Db, Global, Maintenance, PoolName, tenant::TenantId};
+        let db = Db::unreachable_for_test();
+        let tenant = TenantId::SYSTEM;
+        let (conn, tx, ingest, maintenance, query, global_tx) = tokio::join!(
+            db.tenant(tenant),
+            db.begin_tenant(tenant),
+            db.begin_ingest(),
+            db.maintenance(Maintenance::LeaderLock),
+            sqlx::query("SELECT 1").execute(db.global(Global::Infra)),
+            db.begin_global(Global::Infra),
+        );
+        assert_matches!(conn.err(), Some(sqlx::Error::PoolTimedOut));
+        assert_matches!(tx.err(), Some(sqlx::Error::PoolTimedOut));
+        assert_matches!(ingest.err(), Some(sqlx::Error::PoolTimedOut));
+        assert_matches!(maintenance.err(), Some(sqlx::Error::PoolTimedOut));
+        assert_matches!(query.err(), Some(sqlx::Error::PoolTimedOut));
+        assert_matches!(global_tx.err(), Some(sqlx::Error::PoolTimedOut));
+        let timeouts = PoolName::ALL.map(|p| db.pool_waits().timeouts(p));
+        assert_eq!(timeouts, [4, 2], "tenant, global");
+
+        // The scrape's handle reaches the same pools and feeds nothing.
+        let unmetered = db.unmetered();
+        let (conn, query) = tokio::join!(
+            unmetered.tenant(tenant),
+            sqlx::query("SELECT 1").execute(unmetered.global(Global::Infra)),
+        );
+        assert_matches!(conn.err(), Some(sqlx::Error::PoolTimedOut));
+        assert_matches!(query.err(), Some(sqlx::Error::PoolTimedOut));
+        assert_eq!(PoolName::ALL.map(|p| db.pool_waits().timeouts(p)), [4, 2], "an unmetered acquire counted");
+    }
+
+    /// The pools' names are the catalog's label values, in its order.
+    #[test]
+    fn the_pool_names_are_the_catalogs() {
+        use super::PoolName;
+        assert_eq!(PoolName::ALL.map(PoolName::as_str), streamscope_core::metrics::catalog::DB_POOLS);
+        for (i, p) in PoolName::ALL.into_iter().enumerate() {
+            assert_eq!(p.index(), i);
+        }
     }
 }

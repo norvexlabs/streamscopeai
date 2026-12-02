@@ -191,6 +191,9 @@ impl OauthError {
 
 impl IntoResponse for OauthError {
     fn into_response(self) -> Response {
+        // A device still waiting for its user's decision has made no
+        // authentication attempt (`streamscope_admin_auth_attempts_total`).
+        let waiting = matches!(self.code, OauthErrorCode::AuthorizationPending | OauthErrorCode::SlowDown);
         let body = OauthErrorResponse {
             error: self.code,
             error_description: description_if_useful(self.description),
@@ -198,7 +201,7 @@ impl IntoResponse for OauthError {
         // RFC 6749 §5.1: a token response must never be cached, and that
         // applies to the error too — a cached `authorization_pending` would
         // stall a device poll indefinitely.
-        (
+        let mut resp = (
             self.status.unwrap_or_else(|| self.code.status()),
             [
                 (header::CACHE_CONTROL, "no-store"),
@@ -206,7 +209,11 @@ impl IntoResponse for OauthError {
             ],
             Json(body),
         )
-            .into_response()
+            .into_response();
+        if waiting {
+            resp.extensions_mut().insert(crate::middleware::auth_attempts::NotAnAttempt);
+        }
+        resp
     }
 }
 

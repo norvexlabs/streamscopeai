@@ -397,6 +397,15 @@ pub async fn run_purge_tenant_with_override(
     )
     .await?;
 
+    // The inter-token bounds arrays the load samples name. The writer restamps
+    // one at most once a day, so a stamp is never more than a day older than
+    // the newest sample naming it: past the samples' own horizon plus two days,
+    // no retained sample names it. A handful of rows per organisation.
+    sqlx::query("DELETE FROM engine_itl_bounds WHERE last_referenced_at < $1")
+        .bind(chrono::Utc::now() - chrono::Duration::days(LOAD_SAMPLE_RETENTION_DAYS + 2))
+        .execute(&mut *conn)
+        .await?;
+
     // Note: security_audit is global (non-RLS) and purged once on the raw pool
     // in run_purge_with_override — not here, where the connection is
     // tenant-scoped.

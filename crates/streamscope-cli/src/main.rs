@@ -256,6 +256,11 @@ fn main() {
     // First, before parsing: `--version` and `--help` exit inside the parser.
     #[cfg(windows)]
     commands::update::remove_replaced_exe();
+    // The docker sandbox engine's `runc` (a link to this binary): runc's
+    // arguments are not the CLI's to parse.
+    if sandbox::started_as_runc() {
+        finish(sandbox::podman_runc());
+    }
     let cli = Cli::parse();
 
     // The confined re-exec trampoline forks a seccomp supervisor (the connect()

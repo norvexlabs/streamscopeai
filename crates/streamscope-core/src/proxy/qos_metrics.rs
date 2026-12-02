@@ -75,9 +75,17 @@ pub struct EngineCounters {
     /// Seconds between two output tokens of one request, and how many gaps.
     pub itl_sum: Option<f64>,
     pub itl_count: Option<f64>,
-    /// The same gaps by length ([`GapHistogram`]): what this replica's
-    /// adaptive window is held against. Read here only, never sent on.
-    #[serde(skip)]
+    /// The same gaps by length ([`GapHistogram`]), cumulative as the engine
+    /// publishes them: what this replica's adaptive window is held against,
+    /// and what a reader differences into an interval's median gap. On the
+    /// wire as [`GapHistogramWire`]; one that does not read as a histogram
+    /// is dropped there, never failing the report.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "GapHistogramWire::serialize_opt",
+        deserialize_with = "GapHistogramWire::deserialize_opt"
+    )]
     pub itl_gaps: Option<GapHistogram>,
 }
 
@@ -163,31 +171,104 @@ impl GapHistogram {
     /// `None` where the two do not difference: other bounds, or a count that
     /// fell (a restart) or rose more below a bound than at the next.
     pub fn since(&self, before: &Self) -> Option<GapInterval> {
-        if self.bounds[..self.len] != before.bounds[..before.len] {
+        self.rises_since(before)?.interval()
+    }
+
+    /// The gaps made since `before`, as a histogram over the same bounds
+    /// (cumulative by bound, like the engine's). `None` where the two do not
+    /// difference ([`Self::since`]).
+    pub fn rises_since(&self, before: &Self) -> Option<Self> {
+        if self.len == 0 || self.bounds[..self.len] != before.bounds[..before.len] {
             return None;
         }
-        let mut rises = [0.0; GAP_BUCKETS_MAX];
+        let mut rises = Self { len: self.len, bounds: self.bounds, counts: [0.0; GAP_BUCKETS_MAX] };
         for i in 0..self.len {
             let rise = self.counts[i] - before.counts[i];
-            if !(rise >= 0.0 && (i == 0 || rise >= rises[i - 1])) {
+            if !(rise >= 0.0 && (i == 0 || rise >= rises.counts[i - 1])) {
                 return None;
             }
-            rises[i] = rise;
+            rises.counts[i] = rise;
         }
+        Some(rises)
+    }
+
+    /// Add `other`'s counts, bound by bound. `false`, and nothing added, where
+    /// the bounds differ: histograms over other bounds do not add up.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        if self.bounds[..self.len] != other.bounds[..other.len] {
+            return false;
+        }
+        for i in 0..self.len {
+            self.counts[i] += other.counts[i];
+        }
+        true
+    }
+
+    /// The gaps the histogram counts and their median, linearly interpolated
+    /// within its bucket (a median in the `+Inf` bucket reads as the last
+    /// finite bound). `None` for an empty histogram.
+    pub fn interval(&self) -> Option<GapInterval> {
         let last = self.len.checked_sub(1)?;
-        let gaps = rises[last];
+        let gaps = self.counts[last];
         if gaps <= 0.0 {
             return Some(GapInterval { gaps: 0.0, median: None });
         }
         let half = gaps / 2.0;
-        let i = rises[..self.len].iter().position(|r| *r >= half)?;
-        let (lower, below) = if i == 0 { (0.0, 0.0) } else { (self.bounds[i - 1], rises[i - 1]) };
+        let i = self.counts[..self.len].iter().position(|r| *r >= half)?;
+        let (lower, below) = if i == 0 { (0.0, 0.0) } else { (self.bounds[i - 1], self.counts[i - 1]) };
         let median = if self.bounds[i].is_finite() {
-            lower + (self.bounds[i] - lower) * (half - below) / (rises[i] - below)
+            lower + (self.bounds[i] - lower) * (half - below) / (self.counts[i] - below)
         } else {
             lower
         };
         Some(GapInterval { gaps, median: Some(median) })
+    }
+
+    /// Its finite bounds, and its counts with the `+Inf` one last ([`GapHistogramWire`]).
+    pub fn to_wire(&self) -> GapHistogramWire {
+        let finite = self.len.saturating_sub(1);
+        GapHistogramWire { bounds: self.bounds[..finite].to_vec(), counts: self.counts[..self.len].to_vec() }
+    }
+}
+
+/// A [`GapHistogram`] as it travels and is stored: the finite bucket bounds
+/// in seconds, ascending, and the cumulative count at each — then the count
+/// at `+Inf`, so `counts` holds one more than `bounds` (JSON has no infinity).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GapHistogramWire {
+    pub bounds: Vec<f64>,
+    pub counts: Vec<f64>,
+}
+
+impl GapHistogramWire {
+    /// The histogram, when this reads as one — the shape, at most
+    /// [`GAP_BUCKETS_MAX`] buckets, bounds finite, non-negative and
+    /// ascending, counts finite and never falling — else `None`.
+    pub fn histogram(&self) -> Option<GapHistogram> {
+        if self.counts.len() != self.bounds.len() + 1
+            || self.counts.len() > GAP_BUCKETS_MAX
+            || !self.bounds.iter().all(|b| b.is_finite() && *b >= 0.0)
+            || !self.bounds.windows(2).all(|w| w[0] < w[1])
+            || !self.counts.iter().all(|c| *c >= 0.0)
+        {
+            return None;
+        }
+        let mut h = GapHistogram::default();
+        for (bound, count) in self.bounds.iter().copied().chain([f64::INFINITY]).zip(self.counts.iter().copied()) {
+            h.add(bound, count);
+        }
+        Some(h).filter(GapHistogram::is_whole)
+    }
+
+    fn serialize_opt<S: serde::Serializer>(h: &Option<GapHistogram>, s: S) -> Result<S::Ok, S::Error> {
+        h.map(|h| h.to_wire()).serialize(s)
+    }
+
+    /// Lenient: a histogram that does not read is `None`, never an error —
+    /// one malformed field must not fail the report that carries it.
+    fn deserialize_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<GapHistogram>, D::Error> {
+        let raw = Option::<serde_json::Value>::deserialize(d)?;
+        Ok(raw.and_then(|v| serde_json::from_value::<GapHistogramWire>(v).ok()).and_then(|w| w.histogram()))
     }
 }
 
@@ -683,6 +764,13 @@ pub struct EngineGauges {
     pub age_ms: u64,
     /// The engine's cumulative counters.
     pub counters: EngineCounters,
+    /// Tokens the engine's KV cache holds, when it publishes its cache
+    /// configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_capacity_tokens: Option<u64>,
+    /// Data-parallel ranks the engine reported `running` for (≥ 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ranks: Option<u32>,
 }
 
 /// One server's held requests per class: every class held now or at any
@@ -780,6 +868,8 @@ pub fn load_report(gate: &DispatchGate, registry: &Registry) -> Vec<EndpointLoad
                         running_queued_peak: snapshot.peaks.engine.get(&e.id).and_then(|p| p.running_queued),
                         age_ms: u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
                         counters: load.counters,
+                        kv_capacity_tokens: load.kv_capacity_tokens,
+                        ranks: Some(load.ranks),
                     }),
                     // Before the poller has given the endpoint its window, the
                     // gate holds it to its ceiling, which is what is reported.
@@ -796,6 +886,45 @@ pub fn load_report(gate: &DispatchGate, registry: &Registry) -> Vec<EndpointLoad
         }
     }
     out
+}
+
+/// Engine reads since the process started, cumulative, in
+/// `catalog::ENGINE_READ_RESULTS` order: answered, not_engine, failed. Only
+/// reads of where the configuration still places an endpoint are counted.
+static ENGINE_READS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`ENGINE_READS`] now.
+pub fn engine_reads() -> [u64; 3] {
+    ENGINE_READS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// One pass's reads by result: answered, not_engine (a document with none of
+/// the gauges), failed (refused, unreachable or unreadable).
+fn read_results(
+    answered: &std::collections::HashSet<Uuid>,
+    failures: &std::collections::HashMap<Uuid, ReadFailure>,
+) -> [u64; 3] {
+    let not_engine = failures.values().filter(|f| f.kind == FailureKind::NoGauges).count() as u64;
+    [answered.len() as u64, not_engine, failures.len() as u64 - not_engine]
+}
+
+/// Endpoints this replica reads whose engine has no reading fresh enough to
+/// act on — never read yet, or gone quiet: a waiting bound there is not
+/// applied. One per endpoint, across every tenant. `fresh` is the gate's
+/// applied readings (`GateSnapshot::engine`). Read at scrape time: one pass
+/// over the configured endpoints that copies nothing but a quiet one's id.
+pub fn quiet_endpoints<V>(fresh: &std::collections::HashMap<Uuid, V>, registry: &Registry) -> u64 {
+    let mut quiet = std::collections::HashSet::new();
+    for cfg in registry.values() {
+        for endpoints in cfg.endpoints.servers.values() {
+            for e in endpoints {
+                if e.engine_read() && !fresh.contains_key(&e.id) {
+                    quiet.insert(e.id);
+                }
+            }
+        }
+    }
+    quiet.len() as u64
 }
 
 /// Read every gated endpoint once, and report what answered.
@@ -856,6 +985,10 @@ pub async fn poll_once(
                 dropped.insert(target.id);
             }
         }
+    }
+    let counted = read_results(&answered, &failures);
+    for (total, n) in ENGINE_READS.iter().zip(counted) {
+        total.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
     PollOutcome {
         asked: targets
@@ -995,6 +1128,7 @@ async fn read_one(
         mark,
         counters: reading.counters,
         ranks: reading.ranks,
+        kv_capacity_tokens: reading.info.kv_capacity_tokens(),
     })
 }
 
@@ -1163,6 +1297,33 @@ pub fn spawn_poller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An endpoint whose engine is read is quiet until a reading of it is
+    /// applied, once whatever lists it; one not read is never quiet.
+    #[test]
+    fn an_endpoint_read_with_no_applied_reading_is_quiet_once() {
+        let endpoint = |id: Uuid, engine_metrics: bool| crate::config::endpoints::EndpointConfig {
+            id,
+            url: format!("http://engine-{id}"),
+            weight: 1,
+            max_in_flight: None,
+            waiting_threshold: None,
+            engine_metrics,
+            adaptive_concurrency: false,
+            adaptive_itl_target: Default::default(),
+        };
+        let (fresh, quiet, unread) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut cfg = crate::config::TenantConfig::default();
+        cfg.endpoints.servers.insert(Uuid::new_v4(), vec![endpoint(fresh, true), endpoint(quiet, true), endpoint(unread, false)]);
+        cfg.endpoints.servers.insert(Uuid::new_v4(), vec![endpoint(quiet, true)]);
+        let registry = Registry::new(std::collections::HashMap::from([(
+            crate::config::TenantId(Uuid::new_v4()),
+            Arc::new(cfg),
+        )]));
+        let applied = std::collections::HashMap::from([(fresh, ())]);
+        assert_eq!(quiet_endpoints(&applied, &registry), 1);
+        assert_eq!(quiet_endpoints(&std::collections::HashMap::<Uuid, ()>::new(), &registry), 2, "both read ones");
+    }
 
     #[test]
     fn the_three_gauges_are_read_from_an_exposition() {
@@ -2078,7 +2239,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
         tokio::time::sleep(Duration::from_millis(20)).await;
         gate.record_load(
             read,
-            EndpointLoad { ranks: 1, waiting: 4, running: Some(2), kv_usage: Some(0.5), read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 2, kv_capacity_tokens: Some(32_768), waiting: 4, running: Some(2), kv_usage: Some(0.5), read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
 
         let report = load_report(&gate, &registry);
@@ -2101,6 +2262,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
         let engine = r.engine.expect("a fresh reading");
         assert_eq!((engine.waiting, engine.running, engine.kv_usage), (4, Some(2), Some(0.5)));
         assert_eq!((engine.waiting_peak, engine.running_peak, engine.kv_usage_peak), (Some(4), Some(2), Some(0.5)));
+        assert_eq!((engine.kv_capacity_tokens, engine.ranks), (Some(32_768), Some(2)));
         assert_eq!((b.in_flight_peak, b.server_held_peak), (1, 1));
 
         // The held request runs and finishes between two beats, then the
@@ -2112,7 +2274,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
         for kv in [0.8, 0.0] {
             gate.record_load(
                 read,
-                EndpointLoad { ranks: 1, waiting: 0, running: Some(0), kv_usage: Some(kv), read_at: Instant::now(), mark: 0, counters: Default::default() },
+                EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 0, running: Some(0), kv_usage: Some(kv), read_at: Instant::now(), mark: 0, counters: Default::default() },
             );
         }
         let report = load_report(&gate, &registry);
@@ -2221,7 +2383,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
         let counters = EngineCounters { generation_tokens: Some(42.0), ..Default::default() };
         gate.record_load(
             watched,
-            EndpointLoad { ranks: 1, waiting: 0, running: Some(3), kv_usage: Some(0.2), read_at: Instant::now(), mark: 0, counters },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 0, running: Some(3), kv_usage: Some(0.2), read_at: Instant::now(), mark: 0, counters },
         );
         let report = load_report(&gate, &registry);
         assert_eq!(report.len(), 1, "an endpoint neither gated nor read is not reported: {report:?}");
@@ -2232,6 +2394,17 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
         assert_eq!((engine.running, engine.counters.generation_tokens), (Some(3), Some(42.0)));
         // And reading it bounds nothing: no request is ever held for it.
         assert!(!endpoint_bounds(&registry).values().any(|b| b.gated));
+
+        // The inter-token histogram rides the report as the engine's
+        // cumulative counts, for a reader to difference.
+        let mut h = GapHistogram::default();
+        for (b, c) in [0.02, 0.04, f64::INFINITY].into_iter().zip([2.0, 8.0, 8.0]) {
+            assert!(h.add(b, c));
+        }
+        let counters = EngineCounters { itl_gaps: Some(h), ..Default::default() };
+        gate.record_load(watched, EndpointLoad { counters, read_at: Instant::now(), ..gate.snapshot().engine[&watched].0 });
+        let engine = load_report(&gate, &registry)[0].engine.expect("a fresh reading");
+        assert_eq!(engine.counters.itl_gaps, Some(h));
     }
 
     #[test]
@@ -2266,5 +2439,105 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
             }
             assert_eq!(server_credential(&cfg, &server), None, "{transport:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn histogram(bounds: &[f64], counts: &[f64]) -> GapHistogram {
+        let mut h = GapHistogram::default();
+        for (b, c) in bounds.iter().zip(counts) {
+            assert!(h.add(*b, *c));
+        }
+        h
+    }
+
+    #[test]
+    fn an_engine_report_without_the_histogram_capacity_or_ranks_reads_them_as_unknown() {
+        // An engine that publishes neither its histogram nor its cache
+        // configuration: the figures are unknown, never zero.
+        let old = r#"{"waiting":1,"running":2,"kv_usage":0.5,"age_ms":10,"counters":{"itl_sum":1.0,"itl_count":10.0}}"#;
+        let g: EngineGauges = serde_json::from_str(old).expect("readable");
+        assert_eq!((g.counters.itl_gaps, g.kv_capacity_tokens, g.ranks), (None, None, None));
+        assert_eq!(g.counters.finished_prompt_tokens, None);
+        // Unknown is left off the wire, and what is known travels.
+        assert!(!serde_json::to_string(&g).expect("writable").contains("itl_gaps"));
+        let known = EngineGauges {
+            kv_capacity_tokens: Some(1 << 20),
+            ranks: Some(2),
+            counters: EngineCounters {
+                finished_prompt_tokens: Some(7.0),
+                finished_generation_tokens: Some(3.0),
+                itl_gaps: Some(histogram(&[0.01, 0.02, f64::INFINITY], &[1.0, 4.0, 5.0])),
+                ..g.counters
+            },
+            ..g
+        };
+        let json = serde_json::to_string(&known).expect("writable");
+        // JSON has no infinity: the `+Inf` bucket's count is the last one.
+        assert!(json.contains(r#""itl_gaps":{"bounds":[0.01,0.02],"counts":[1.0,4.0,5.0]}"#), "{json}");
+        let back: EngineGauges = serde_json::from_str(&json).expect("readable");
+        assert_eq!(back, known);
+    }
+
+    #[test]
+    fn a_histogram_that_does_not_read_is_dropped_and_the_report_still_reads() {
+        for broken in [
+            r#"{"bounds":[0.01],"counts":[1.0]}"#,                  // no `+Inf` count
+            r#"{"bounds":[0.02,0.01],"counts":[1.0,2.0,3.0]}"#,     // bounds out of order
+            r#"{"bounds":[0.01,0.01],"counts":[1.0,2.0,3.0]}"#,     // a bound twice
+            r#"{"bounds":[0.01],"counts":[3.0,2.0]}"#,              // a count that falls
+            r#"{"bounds":[-0.01],"counts":[1.0,2.0]}"#,             // a negative bound
+            r#"{"bounds":[0.01],"counts":[-1.0,2.0]}"#,             // a negative count
+            r#"{"bounds":"x"}"#,
+        ] {
+            let json = format!(r#"{{"itl_sum":1.0,"itl_gaps":{broken}}}"#);
+            let c: EngineCounters = serde_json::from_str(&json).expect("the report still reads");
+            assert_eq!((c.itl_gaps, c.itl_sum), (None, Some(1.0)), "{broken}");
+        }
+        // The positive control: the same shape, well formed.
+        let c: EngineCounters =
+            serde_json::from_str(r#"{"itl_gaps":{"bounds":[0.01],"counts":[1.0,2.0]}}"#).expect("readable");
+        assert_eq!(c.itl_gaps, Some(histogram(&[0.01, f64::INFINITY], &[1.0, 2.0])));
+        let too_many = GapHistogramWire { bounds: (1..=64).map(f64::from).collect(), counts: vec![0.0; 65] };
+        assert_eq!(too_many.histogram(), None, "more buckets than are ever read");
+    }
+
+    #[test]
+    fn histograms_over_the_same_bounds_add_up_and_others_do_not() {
+        const B: [f64; 3] = [0.01, 0.02, f64::INFINITY];
+        let mut sum = histogram(&B, &[1.0, 2.0, 2.0]);
+        assert!(sum.merge(&histogram(&B, &[0.0, 4.0, 6.0])));
+        assert_eq!(sum, histogram(&B, &[1.0, 6.0, 8.0]));
+        assert!(!sum.merge(&histogram(&[0.05, f64::INFINITY], &[9.0, 9.0])), "other bounds");
+        assert_eq!(sum, histogram(&B, &[1.0, 6.0, 8.0]), "nothing added");
+        // `since` is the rises' interval.
+        let before = histogram(&B, &[1.0, 1.0, 1.0]);
+        assert_eq!(sum.since(&before), sum.rises_since(&before).and_then(|r| r.interval()));
+    }
+}
+
+#[cfg(test)]
+mod read_result_tests {
+    use super::*;
+
+    fn failure(kind: FailureKind) -> ReadFailure {
+        ReadFailure { kind, credential: CredentialState::None }
+    }
+
+    #[test]
+    fn each_read_is_counted_once_under_the_result_an_operator_fixes() {
+        let answered: std::collections::HashSet<Uuid> = [Uuid::new_v4(), Uuid::new_v4()].into();
+        let failures: std::collections::HashMap<Uuid, ReadFailure> = [
+            (Uuid::new_v4(), failure(FailureKind::NoGauges)),
+            (Uuid::new_v4(), failure(FailureKind::Refused(401))),
+            (Uuid::new_v4(), failure(FailureKind::Unreachable)),
+            (Uuid::new_v4(), failure(FailureKind::Unreadable)),
+        ]
+        .into();
+        assert_eq!(read_results(&answered, &failures), [2, 1, 3]);
+        assert_eq!(read_results(&Default::default(), &Default::default()), [0, 0, 0], "a pass that asked nothing counts nothing");
     }
 }

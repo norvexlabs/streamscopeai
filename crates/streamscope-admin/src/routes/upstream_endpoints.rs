@@ -61,7 +61,8 @@ pub(crate) async fn connected_gateway_replicas(db: &crate::db::Db) -> Result<i64
 
 /// Every connected gateway's current stand on each enabled endpoint, one row
 /// per (endpoint, gateway), with columns `endpoint_id`, `server_id`,
-/// `edge_instance_id`, `out_of_rotation`, `session_started_at` (when the
+/// `edge_instance_id`, `out_of_rotation`, `breaker` (`closed` / `open` /
+/// `half_open`, detailing `out_of_rotation`), `session_started_at` (when the
 /// gateway's current process epoch began). A gateway has a stand on an endpoint
 /// while it routes there — it has sent there within `health::ROUTES_TO_WINDOW`
 /// — and it is out of rotation while that gateway's breaker holds it out. A
@@ -82,7 +83,7 @@ pub(crate) async fn connected_gateway_replicas(db: &crate::db::Db) -> Result<i64
 fn endpoint_stands_sql() -> String {
     let live = connected_within_secs();
     format!(
-        "SELECT st.endpoint_id, e.server_id, st.edge_instance_id, st.out_of_rotation, \
+        "SELECT st.endpoint_id, e.server_id, st.edge_instance_id, st.out_of_rotation, st.breaker, \
                 i.epoch_started_at AS session_started_at \
          FROM upstream_endpoint_stands st \
          JOIN upstream_server_endpoints e ON e.id = st.endpoint_id \
@@ -96,8 +97,8 @@ fn endpoint_stands_sql() -> String {
 
 /// The endpoints a connected gateway has out of rotation right now — its
 /// breaker for the endpoint is open — one row per (endpoint, gateway), with
-/// columns `endpoint_id`, `server_id`, `edge_instance_id`, `changed_at`,
-/// `reason`. The last two come from that gateway's breaker event of its
+/// columns `endpoint_id`, `server_id`, `edge_instance_id`, `breaker`,
+/// `changed_at`, `reason`. The last two come from that gateway's breaker event of its
 /// current connection — when the outage began, and why — and are NULL when
 /// that event was lost: the stand decides, the event only describes, and an
 /// event from before the connection describes an earlier outage.
@@ -109,7 +110,7 @@ fn endpoint_stands_sql() -> String {
 /// or the views disagree about whether a server is down.
 pub(crate) fn endpoints_out_of_rotation_sql() -> String {
     format!(
-        "SELECT r.endpoint_id, r.server_id, r.edge_instance_id, h.changed_at, h.reason \
+        "SELECT r.endpoint_id, r.server_id, r.edge_instance_id, r.breaker, h.changed_at, h.reason \
          FROM ({}) r \
          LEFT JOIN upstream_endpoint_health h \
            ON h.endpoint_id = r.endpoint_id AND h.edge_instance_id = r.edge_instance_id AND h.status = 'down' \
@@ -553,8 +554,11 @@ pub enum EndpointHealthStatus {
 #[derive(Serialize, ToSchema, Clone, Debug)]
 pub struct EndpointHealth {
     pub status: EndpointHealthStatus,
-    /// Connected gateways whose breaker for this endpoint is open.
+    /// Connected gateways whose breaker holds this endpoint out of rotation.
     pub down_gateways: i64,
+    /// Of those, the gateways whose breaker is half-open: one trial request
+    /// is on its way, and its answer puts the endpoint back in rotation.
+    pub trial_gateways: i64,
     /// When the earliest of those breakers opened.
     pub down_since: Option<chrono::DateTime<chrono::Utc>>,
     /// The most recent reason a breaker opened.
@@ -624,6 +628,7 @@ pub(crate) async fn endpoint_responses(
             let health = health.get(&e.id).cloned().unwrap_or(EndpointHealth {
                 status: EndpointHealthStatus::Healthy,
                 down_gateways: 0,
+                trial_gateways: 0,
                 down_since: None,
                 reason: None,
             });
@@ -662,9 +667,9 @@ async fn load_health(
     conn: &mut Scoped,
     server_id: Uuid,
 ) -> Result<HashMap<Uuid, EndpointHealth>, sqlx::Error> {
-    type DownRow = (Uuid, i64, Option<chrono::DateTime<chrono::Utc>>, Option<String>);
+    type DownRow = (Uuid, i64, i64, Option<chrono::DateTime<chrono::Utc>>, Option<String>);
     let rows: Vec<DownRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT d.endpoint_id, COUNT(*), MIN(d.changed_at), \
+        "SELECT d.endpoint_id, COUNT(*), COUNT(*) FILTER (WHERE d.breaker = 'half_open'), MIN(d.changed_at), \
                 (array_agg(d.reason ORDER BY d.changed_at DESC) FILTER (WHERE d.reason IS NOT NULL))[1] \
          FROM ({}) d WHERE d.server_id = $1 GROUP BY d.endpoint_id",
         endpoints_out_of_rotation_sql()
@@ -674,8 +679,17 @@ async fn load_health(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, down, since, reason)| {
-            (id, EndpointHealth { status: EndpointHealthStatus::BreakerOpen, down_gateways: down, down_since: since, reason })
+        .map(|(id, down, trial, since, reason)| {
+            (
+                id,
+                EndpointHealth {
+                    status: EndpointHealthStatus::BreakerOpen,
+                    down_gateways: down,
+                    trial_gateways: trial,
+                    down_since: since,
+                    reason,
+                },
+            )
         })
         .collect())
 }

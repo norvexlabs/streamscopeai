@@ -80,6 +80,10 @@ pub struct Start {
     /// The developer's git identity (`user.name`, `user.email`), added to the
     /// image's system git configuration as root.
     pub git_identity: Vec<(String, String)>,
+    /// The run's CAs the layer did not bake (in the run dir): installed by
+    /// init into the container's store, which the engine and the containers
+    /// it creates then trust ([`super::trust::install_run_extras`]).
+    pub ca_extra: Option<String>,
 }
 
 /// What init starts in the engine for a compose-based devcontainer.
@@ -134,9 +138,20 @@ pub fn main(path: &Path) -> Result<()> {
     if std::process::id() != 1 {
         bail!("__sandbox-init runs only as a container's init");
     }
-    let start: Start = serde_json::from_str(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
+    let mut start: Start = serde_json::from_str(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
         .context("read the start file")?;
     let signals = SignalSet::take(start.tty)?;
+    // The run's extra CAs, in the container's own store; only when no bundle
+    // file of it holds them do the store-replacing variables name the run's
+    // bundle, for the agent and the engine alike.
+    let mut ca_fallback = false;
+    if let Some(extra) = &start.ca_extra
+        && super::trust::install_run_extras(Path::new(extra))
+    {
+        ca_fallback = true;
+        let vars = super::trust::replacing_ca_vars(&start.env, &|k| std::env::var(k).ok(), super::trust::RUN_CA);
+        start.env.extend(vars);
+    }
     relay(std::net::Ipv4Addr::LOCALHOST, start.relay_port, start.guard_socket.clone())?;
     if start.engine {
         let services = start
@@ -152,7 +167,7 @@ pub fn main(path: &Path) -> Result<()> {
         // containers reach this address, never the container's loopback.
         relay(super::routing::STUB, start.relay_port, start.guard_socket.clone())?;
     }
-    let mut engine = if start.engine { Some(start_engine(&start)?) } else { None };
+    let mut engine = if start.engine { Some(start_engine(&start, ca_fallback)?) } else { None };
     // An engine that started is stopped on every way out: its cache is a
     // volume the next run starts from.
     let agent = match prepare_home(&start)
@@ -382,10 +397,12 @@ fn reap(agent: libc::pid_t, engine: &mut Option<libc::pid_t>) -> Option<i32> {
 /// the agent group's; wait until it answers. No ip6tables: the sandbox has no
 /// IPv6 route, and an image's legacy ip6tables may lack the filter table a
 /// dual-stack network (kind's) would be refused for.
-fn start_engine(start: &Start) -> Result<libc::pid_t> {
+fn start_engine(start: &Start, ca_fallback: bool) -> Result<libc::pid_t> {
     delegate_cgroups();
     let log = std::fs::File::create(ENGINE_LOG).context("create the engine log")?;
-    let child = std::process::Command::new("dockerd")
+    let mut cmd = std::process::Command::new("dockerd");
+    trust_for_engine(&mut cmd, ca_fallback);
+    let child = cmd
         .process_group(0)
         .arg(format!("--group={}", start.gid))
         .arg("--ip6tables=false")
@@ -415,6 +432,35 @@ fn start_engine(start: &Start) -> Result<libc::pid_t> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     Ok(pid)
+}
+
+/// The engine trusts the container's store, the run's extra CAs installed
+/// in it (with [`super::trust::RUN_CA`] as its `SSL_CERT_FILE` only when they
+/// could not be: `ca_fallback`); and every container it creates — a `docker
+/// run`, a compose service, a Testcontainers container, a kind node — gets
+/// the CAs the sandbox added written into its root by the `runc` it finds
+/// first on its `PATH`: a link to this binary ([`super::trust::runc_main`]),
+/// which then runs the real one. A build's steps are not given them. Best
+/// effort: a link that cannot be made leaves the engine as it is, said.
+fn trust_for_engine(cmd: &mut std::process::Command, ca_fallback: bool) {
+    use super::trust;
+    if ca_fallback {
+        cmd.env("SSL_CERT_FILE", trust::RUN_CA);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let link = Path::new(trust::RUNC_DIR).join("runc");
+    let linked = std::fs::create_dir_all(trust::RUNC_DIR)
+        .and_then(|()| match std::fs::remove_file(&link) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        })
+        .and_then(|()| std::os::unix::fs::symlink(super::plan::INIT_BINARY, &link));
+    match linked.ok().and_then(|()| std::env::join_paths(std::iter::once(PathBuf::from(trust::RUNC_DIR)).chain(std::env::split_paths(&path))).ok()) {
+        Some(p) => {
+            cmd.env("PATH", p);
+        }
+        None => eprintln!("ssai: the containers the engine creates trust only their own images' CAs (its runc could not be wrapped)"),
+    }
 }
 
 /// Move init into a child cgroup and enable every controller for the tree
@@ -953,6 +999,7 @@ mod tests {
             }],
             layers: vec![super::super::state::LayerCopy { from: "/run/ssai/layers/claude/0-settings.json".into(), to: "/etc/claude-code/managed-settings.d/ssai.json".into() }],
             git_identity: vec![("user.name".into(), "Dev".into())],
+            ca_extra: Some("/run/ssai/ca-extra.pem".into()),
         };
         let back: Start = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
@@ -1017,6 +1064,7 @@ mod tests {
             state: vec![],
             layers: vec![],
             git_identity: vec![],
+            ca_extra: None,
         };
         let (dir, marker) = create_marker(&h, "k");
         // `~/.ssai` a symlink the agent left: refused, its target untouched.

@@ -246,6 +246,12 @@ pub struct McpServerWarning {
 /// does not repeat it.
 pub const LOCAL_SERVER_PROJECT_ONLY: &str = "local_server_project_only";
 
+/// The reason for an MCP server selected off on a template that holds a
+/// server off only in a project's own settings. The gateway renders the config
+/// outside a project, so it says this for every such template; a project run
+/// writes the server off and does not repeat it.
+pub const DISABLED_PROJECT_ONLY: &str = "disabled_project_only";
+
 #[derive(Debug, serde::Serialize)]
 pub struct BundleRequest {
     pub workspace_id: uuid::Uuid,
@@ -325,11 +331,15 @@ impl KeySpec {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct McpSelection {
     pub virtual_server_id: uuid::Uuid,
+    /// `false`: written OFF — listed, turned on in the client itself.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct McpLocalSelection {
     pub local_server_id: uuid::Uuid,
+    /// `false`: written OFF — listed, turned on in the client itself.
+    pub enabled: bool,
 }
 
 /// A refusal the gateway answered with its error envelope.

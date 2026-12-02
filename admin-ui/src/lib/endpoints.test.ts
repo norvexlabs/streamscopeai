@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { cellGlyph, endpointStatus, fleetOrder, isOffPassthrough, moveEndpoint, removalSummary, sentOf, serverHealthReason, upstreamAttention } from './endpoints';
+import { breakerTitle, cellGlyph, endpointStatus, fleetOrder, isOutOfRotation, isOffPassthrough, moveEndpoint, removalSummary, sentOf, serverHealthReason, upstreamAttention } from './endpoints';
 
-const healthy = { status: 'healthy' as const, down_gateways: 0, down_since: null, reason: null };
-const down = { status: 'breaker_open' as const, down_gateways: 1, down_since: '2026-09-19T10:00:00Z', reason: 'connect refused' };
+const healthy = { status: 'healthy' as const, down_gateways: 0, trial_gateways: 0, down_since: null, reason: null };
+const down = { status: 'breaker_open' as const, down_gateways: 1, trial_gateways: 0, down_since: '2026-09-19T10:00:00Z', reason: 'connect refused' };
 
 describe('endpointStatus', () => {
   it('is healthy when enabled, unbroken and discovered', () => {
@@ -15,6 +15,27 @@ describe('endpointStatus', () => {
     expect(endpointStatus({ enabled: false, health: down, last_discovery: failed })).toBe('disabled');
     expect(endpointStatus({ enabled: true, health: down, last_discovery: failed })).toBe('breaker_open');
     expect(endpointStatus({ enabled: true, health: healthy, last_discovery: failed })).toBe('discovery_failed');
+  });
+
+  it('reads a trial only when every gateway holding it out is trying one', () => {
+    const ok = { ok: true };
+    const two = { ...down, down_gateways: 2 };
+    expect(endpointStatus({ enabled: true, health: { ...two, trial_gateways: 2 }, last_discovery: ok })).toBe('breaker_trial');
+    expect(endpointStatus({ enabled: true, health: { ...two, trial_gateways: 1 }, last_discovery: ok })).toBe('breaker_open');
+    expect(endpointStatus({ enabled: true, health: two, last_discovery: ok })).toBe('breaker_open');
+    expect(endpointStatus({ enabled: false, health: { ...two, trial_gateways: 2 }, last_discovery: ok })).toBe('disabled');
+  });
+
+  it('holds both breaker statuses out of rotation, and nothing else', () => {
+    expect(isOutOfRotation('breaker_open')).toBe(true);
+    expect(isOutOfRotation('breaker_trial')).toBe(true);
+    for (const s of ['healthy', 'disabled', 'discovery_failed'] as const) expect(isOutOfRotation(s)).toBe(false);
+  });
+
+  it('names the trial in the breaker tooltip only when there is one', () => {
+    expect(breakerTitle(down, '5m ago')).toBe('Out of rotation on 1 gateway(s) since 5m ago — connect refused');
+    expect(breakerTitle({ ...down, down_gateways: 3, trial_gateways: 1 }, 'x')).toContain('; 1 trying one request');
+    expect(breakerTitle({ ...down, trial_gateways: 1 }, 'x')).toContain('; every one trying one request');
   });
 });
 

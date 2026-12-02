@@ -166,6 +166,9 @@ pub struct EndpointLoad {
     pub mark: u64,
     /// Data-parallel ranks the engine reported (≥ 1), for the batch-cap advice.
     pub ranks: u32,
+    /// Tokens the engine's KV cache holds (`EngineInfo::kv_capacity_tokens`),
+    /// when it publishes its cache configuration. Reported, never acted on.
+    pub kv_capacity_tokens: Option<u64>,
 }
 
 /// Cumulative counters and live gauges, in the shape every other subsystem here
@@ -177,8 +180,55 @@ pub struct GateStats {
     pub timeout_total: u64,
     pub overloaded_total: u64,
     pub superseded_total: u64,
+    /// Requests refused because the process was shutting down: never let in,
+    /// or still waiting when the queues were cleared.
+    pub shutting_down_total: u64,
     pub queue_depth: u64,
     pub in_flight: u64,
+    /// The time each decided request spent at the gate, by
+    /// [`WaitOutcome`] (in `catalog::DISPATCH_WAIT_OUTCOMES` order).
+    pub wait: [WaitHistogram; 2],
+}
+
+/// How a request the gate decided on left it. Index order is
+/// `catalog::DISPATCH_WAIT_OUTCOMES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Dispatched,
+    Refused,
+}
+
+/// One series of the dispatch-wait histogram: CUMULATIVE per-bucket counts
+/// against `metrics::DISPATCH_WAIT_BOUNDS_US` (last slot: overflow) and the
+/// sum of the waits, in µs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WaitHistogram {
+    pub buckets: [u64; crate::metrics::DISPATCH_WAIT_BUCKET_COUNT],
+    pub sum_us: u64,
+}
+
+/// The live form of [`WaitHistogram`]: two relaxed increments per decision.
+#[derive(Debug, Default)]
+struct WaitSeries {
+    buckets: [AtomicU64; crate::metrics::DISPATCH_WAIT_BUCKET_COUNT],
+    sum_us: AtomicU64,
+}
+
+impl WaitSeries {
+    fn record(&self, waited: Duration) {
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        let bounds = &crate::metrics::DISPATCH_WAIT_BOUNDS_US;
+        let at = bounds.iter().position(|b| us <= *b).unwrap_or(bounds.len());
+        self.buckets[at].fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> WaitHistogram {
+        WaitHistogram {
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
+            sum_us: self.sum_us.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// What the gate holds right now, for the live load report. Gauges, read as
@@ -242,6 +292,23 @@ impl EnginePeak {
             self.running_queued = max_opt(self.running_queued, load.running);
         }
     }
+}
+
+/// Keep the windows `keep` names; the decisions of each one dropped join
+/// `retired`, so the process's total never loses them. Every path that
+/// removes a window goes through here.
+fn retain_windows(
+    windows: &mut HashMap<Uuid, AdaptiveWindow>,
+    retired: &mut AdaptiveDecisions,
+    keep: impl Fn(&Uuid) -> bool,
+) {
+    windows.retain(|id, window| {
+        let kept = keep(id);
+        if !kept {
+            retired.add(&window.decisions());
+        }
+        kept
+    });
 }
 
 /// A time between tokens in whole microseconds: what the heartbeat carries.
@@ -624,6 +691,11 @@ struct Inner {
     /// gauge rises — a dispatch, an enqueue, a reading — and restarted from the
     /// instant values by [`DispatchGate::report_snapshot`].
     peaks: GatePeaks,
+    /// The decisions of every window removed or replaced since the process
+    /// started: with the live windows', the process's cumulative total
+    /// ([`DispatchGate::adaptive_decisions_total`]), which never falls as
+    /// windows come and go.
+    retired_decisions: AdaptiveDecisions,
     /// The earliest grace a waiter waiting for its own engine started or
     /// renewed in the current pump ([`Inner::next_release`]): when the queue
     /// must be looked at again, though no slot frees and no reading lands.
@@ -643,6 +715,10 @@ pub struct DispatchGate {
     timeout_total: AtomicU64,
     overloaded_total: AtomicU64,
     superseded_total: AtomicU64,
+    shutting_down_total: AtomicU64,
+    /// The time at the gate of every request it decided on, by
+    /// [`WaitOutcome`]: observed once, in [`DispatchGate::acquire`].
+    wait: [WaitSeries; 2],
 }
 
 impl std::fmt::Debug for Inner {
@@ -668,6 +744,8 @@ impl DispatchGate {
             timeout_total: AtomicU64::new(0),
             overloaded_total: AtomicU64::new(0),
             superseded_total: AtomicU64::new(0),
+            shutting_down_total: AtomicU64::new(0),
+            wait: Default::default(),
         }
     }
 
@@ -779,8 +857,8 @@ impl DispatchGate {
         };
         inner.limits.retain(|id, _| declared(id));
         inner.thresholds.retain(|id, _| declared(id));
-        inner.windows.retain(|id, _| declared(id));
-        let Inner { windows, window_urls, .. } = &mut *inner;
+        let Inner { windows, window_urls, retired_decisions, .. } = &mut *inner;
+        retain_windows(windows, retired_decisions, |id| declared(id));
         window_urls.retain(|id, _| windows.contains_key(id));
     }
 
@@ -831,8 +909,8 @@ impl DispatchGate {
         }
         inner.adopted = true;
         inner.configured = bounds.iter().map(|(id, b)| (*id, (b.url.clone(), b.engine_read))).collect();
-        let window_urls = &inner.window_urls;
-        inner.windows.retain(|id, _| {
+        let Inner { windows, window_urls, retired_decisions, .. } = &mut *inner;
+        retain_windows(windows, retired_decisions, |id| {
             bounds.get(id).is_none_or(|b| b.adaptive && window_urls.get(id) == Some(&b.url))
         });
         for (id, b) in bounds {
@@ -882,9 +960,23 @@ impl DispatchGate {
             timeout_total: self.timeout_total.load(Ordering::Relaxed),
             overloaded_total: self.overloaded_total.load(Ordering::Relaxed),
             superseded_total: self.superseded_total.load(Ordering::Relaxed),
+            shutting_down_total: self.shutting_down_total.load(Ordering::Relaxed),
             queue_depth: inner.held as u64,
             in_flight: inner.in_flight.values().map(|v| u64::from(*v)).sum(),
+            wait: self.wait.each_ref().map(WaitSeries::read),
         }
+    }
+
+    /// What the learned windows have decided since the process started,
+    /// summed: the live windows' counts and those of every window removed or
+    /// replaced. Cumulative — it never falls, whatever the configuration does.
+    pub fn adaptive_decisions_total(&self) -> AdaptiveDecisions {
+        let inner = self.lock();
+        let mut total = inner.retired_decisions;
+        for window in inner.windows.values() {
+            total.add(&window.decisions());
+        }
+        total
     }
 
     /// What this process holds right now. Leaves the reporting interval alone:
@@ -929,7 +1021,29 @@ impl DispatchGate {
     }
 
     /// Ask for a slot, holding the request if every endpoint is busy.
+    ///
+    /// The one place a decision's wait is observed: a dispatch with the time
+    /// it was held (zero for one a slot took on arrival, as a queue-time
+    /// histogram observes every request it scheduled), a refusal with the
+    /// time to it, whatever refused. A pool the gate does not manage decided
+    /// nothing and is not observed; a request whose caller is dropped while
+    /// held never comes back here, so its wait is not observed either.
     pub async fn acquire(
+        self: &Arc<Self>,
+        req: GateRequest,
+    ) -> Result<GatePermit, GateRefusal> {
+        let started = Instant::now();
+        let decided = self.decide(req).await;
+        match &decided {
+            Ok(permit) if permit.gate.is_none() => {}
+            Ok(permit) => self.wait[WaitOutcome::Dispatched as usize].record(permit.waited),
+            Err(_) => self.wait[WaitOutcome::Refused as usize].record(started.elapsed()),
+        }
+        decided
+    }
+
+    /// [`Self::acquire`]'s decision.
+    async fn decide(
         self: &Arc<Self>,
         req: GateRequest,
     ) -> Result<GatePermit, GateRefusal> {
@@ -1156,7 +1270,7 @@ impl DispatchGate {
                     // A more important request took its place.
                     Ok(Err(refusal)) => Err(refusal),
                     // The sender went away without sending: the gate is shutting down.
-                    Err(_) => Err(GateRefusal::ShuttingDown),
+                    Err(_) => Err(self.shutting_down()),
                 }
             },
             _ = tokio::time::sleep(ttl) => {
@@ -1170,7 +1284,7 @@ impl DispatchGate {
                         Ok(self.permit(grant.claim(), &req, GateOutcome::Held, started.elapsed()))
                     }
                     Ok(Err(refusal)) => Err(refusal),
-                    Err(_) => Err(GateRefusal::ShuttingDown),
+                    Err(_) => Err(self.shutting_down()),
                 }
             }
         }
@@ -1180,10 +1294,16 @@ impl DispatchGate {
     /// down, or its class is shed rather than held (counted).
     fn unwaited_refusal(&self, shutting_down: bool) -> GateRefusal {
         if shutting_down {
-            return GateRefusal::ShuttingDown;
+            return self.shutting_down();
         }
         self.shed_total.fetch_add(1, Ordering::Relaxed);
         GateRefusal::Shed
+    }
+
+    /// A refusal for want of a running process, counted.
+    fn shutting_down(&self) -> GateRefusal {
+        self.shutting_down_total.fetch_add(1, Ordering::Relaxed);
+        GateRefusal::ShuttingDown
     }
 
     fn permit(
@@ -1924,6 +2044,44 @@ mod tests {
         assert_eq!(gate.stats().held_total, 1);
     }
 
+    /// Every decision is observed once, under its outcome and with its wait:
+    /// a slot free on arrival waits nothing, a held request waits until a slot
+    /// frees, a refusal is observed whatever refused it, and a pool the gate
+    /// does not manage decided nothing.
+    #[tokio::test]
+    async fn each_decision_observes_its_wait_once_under_its_outcome() {
+        let gate = gate();
+        let count = |h: &WaitHistogram| h.buckets.iter().sum::<u64>();
+        let ungated = GateEndpoint { id: Uuid::new_v4(), max_in_flight: None, waiting_threshold: None, adaptive: false };
+        drop(gate.acquire(request(&[ungated], user(), 0)).await.expect("not gated"));
+        assert_eq!(gate.stats().wait, [WaitHistogram::default(), WaitHistogram::default()], "nothing decided");
+
+        let ep = endpoint(1);
+        let first = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched at once");
+        let wait = gate.stats().wait;
+        assert_eq!((count(&wait[0]), wait[0].buckets[0], wait[0].sum_us), (1, 1, 0), "no wait: {wait:?}");
+
+        let held = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.acquire(GateRequest { ttl: Duration::from_secs(5), ..request(&[ep], user(), 0) }).await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(first);
+        let permit = held.await.expect("task").expect("dispatched after a hold");
+        let wait = gate.stats().wait;
+        assert_eq!(count(&wait[0]), 2);
+        assert!(wait[0].sum_us >= 30_000 && wait[0].buckets[0] == 1, "the hold's wait is observed: {wait:?}");
+        assert_eq!(count(&wait[1]), 0, "nothing refused yet");
+
+        // Held to its deadline with the slot still taken: refused.
+        let refused = gate.acquire(GateRequest { ttl: Duration::from_millis(40), ..request(&[ep], user(), 0) }).await;
+        assert_eq!(refused.map(drop), Err(GateRefusal::Timeout));
+        let wait = gate.stats().wait;
+        assert_eq!((count(&wait[0]), count(&wait[1])), (2, 1));
+        assert!(wait[1].sum_us >= 40_000, "the refusal's wait is observed: {wait:?}");
+        drop(permit);
+    }
+
     fn resend(endpoints: &[GateEndpoint], scope: (Uuid, Uuid), key: u8, ttl: Duration) -> GateRequest {
         GateRequest { resend_key: Some([key; 32]), ttl, ..request(endpoints, scope, 0) }
     }
@@ -2147,7 +2305,7 @@ mod tests {
         let gate = gate();
         let id = Uuid::new_v4();
         let reading = |waiting: u32, running: u32| EndpointLoad {
-            ranks: 1, waiting, running: Some(running), kv_usage: Some(0.5), read_at: Instant::now(), mark: 0,
+            ranks: 1, kv_capacity_tokens: None, waiting, running: Some(running), kv_usage: Some(0.5), read_at: Instant::now(), mark: 0,
             counters: Default::default(),
         };
         gate.record_load(id, reading(1, 3));
@@ -2171,6 +2329,7 @@ mod tests {
         let id = Uuid::new_v4();
         let reading = |kv: f64, running: u32, waiting: u32| EndpointLoad {
             ranks: 1,
+            kv_capacity_tokens: None,
             waiting,
             running: Some(running),
             kv_usage: Some(kv),
@@ -2237,7 +2396,7 @@ mod tests {
         let fresh = Uuid::new_v4();
         gate.record_load(
             fresh,
-            EndpointLoad { ranks: 1, waiting: 3, running: Some(2), kv_usage: Some(0.25), read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 3, running: Some(2), kv_usage: Some(0.25), read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
         let (load, age) = gate.snapshot().engine[&fresh];
         assert_eq!((load.waiting, load.running, load.kv_usage), (3, Some(2), Some(0.25)));
@@ -2349,7 +2508,7 @@ mod tests {
         };
         gate.record_load(
             ep.id,
-            EndpointLoad { ranks: 1, waiting: 5, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 5, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(30);
@@ -2358,7 +2517,7 @@ mod tests {
         // The queue drains: the next request goes out with no wait.
         gate.record_load(
             ep.id,
-            EndpointLoad { ranks: 1, waiting: 0, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 0, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
         let permit = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
         assert_eq!(permit.outcome, GateOutcome::Immediate);
@@ -2377,7 +2536,7 @@ mod tests {
         let ep = GateEndpoint { id: Uuid::new_v4(), max_in_flight: None, waiting_threshold: Some(2), adaptive: false };
         gate.record_load(
             ep.id,
-            EndpointLoad { ranks: 1, waiting: 9, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 9, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(20);
@@ -3192,7 +3351,7 @@ mod tests {
         let ep = GateEndpoint { id: Uuid::new_v4(), max_in_flight: None, waiting_threshold: Some(0), adaptive: false };
         gate.record_load(
             ep.id,
-            EndpointLoad { ranks: 1, waiting: 0, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 0, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
 
         // The engine's queue is empty, so one goes out.
@@ -3208,7 +3367,7 @@ mod tests {
         // so what went out before it is the engine's business, not ours.
         gate.record_load(
             ep.id,
-            EndpointLoad { ranks: 1,
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None,
                 waiting: 0,
                 running: None,
                 kv_usage: None,
@@ -3301,7 +3460,7 @@ mod tests {
         };
         gate.record_load(
             ep.id,
-            EndpointLoad { ranks: 1, waiting: 0, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 0, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
 
         let first = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
@@ -3320,7 +3479,7 @@ mod tests {
         let ep = GateEndpoint { id: Uuid::new_v4(), max_in_flight: None, waiting_threshold: Some(0), adaptive: false };
         gate.record_load(
             ep.id,
-            EndpointLoad { ranks: 1, waiting: 5, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 5, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
         let waiting = tokio::spawn({
             let gate = gate.clone();
@@ -3525,7 +3684,7 @@ mod tests {
         let running = gate.acquire(request(&[gone], user(), 0)).await.expect("dispatched");
         gate.record_load(
             kept.id,
-            EndpointLoad { ranks: 1, waiting: 1, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 1, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
         let _ = gate.acquire(request(&[kept], user(), 0)).await.expect("dispatched");
 
@@ -3556,7 +3715,7 @@ mod tests {
         let ep = GateEndpoint { id: Uuid::new_v4(), max_in_flight: None, waiting_threshold: Some(1), adaptive: false };
         gate.record_load(
             ep.id,
-            EndpointLoad { ranks: 1, waiting: 9, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
+            EndpointLoad { ranks: 1, kv_capacity_tokens: None, waiting: 9, running: None, kv_usage: None, read_at: Instant::now(), mark: 0, counters: Default::default() },
         );
         let waiting = tokio::spawn({
             let gate = gate.clone();
@@ -3738,6 +3897,10 @@ mod tests {
             gate.acquire(request(&[ep], user(), 0)).await.unwrap_err(),
             GateRefusal::ShuttingDown
         );
+        // Both refusals are counted: the one cleared from the queue and the
+        // one never let in.
+        assert_eq!(gate.stats().shutting_down_total, 2);
+        assert_eq!(gate.stats().shed_total, 0, "a shutdown is not a shed");
     }
 
     #[tokio::test]
@@ -3905,7 +4068,7 @@ mod tests {
     }
 
     fn reading(kv: f64, preemptions: f64) -> EndpointLoad {
-        EndpointLoad { ranks: 1,
+        EndpointLoad { ranks: 1, kv_capacity_tokens: None,
             waiting: 0,
             running: Some(0),
             kv_usage: Some(kv),
@@ -3923,6 +4086,46 @@ mod tests {
             permits.push(permit);
         }
         permits
+    }
+
+    #[tokio::test]
+    async fn the_decision_total_never_falls_as_windows_come_and_go() {
+        let gate = gate();
+        let (a, b) = (adaptive(None), adaptive(None));
+        let both = |a_adaptive: bool| {
+            HashMap::from([(a.id, bounds(a.max_in_flight, a_adaptive)), (b.id, bounds(b.max_in_flight, true))])
+        };
+        // What the poller does with each configuration: adopt its bounds,
+        // then forget what it no longer has.
+        let configure = |bounds: HashMap<Uuid, EndpointBounds>| {
+            let live: std::collections::HashSet<Uuid> = bounds.keys().copied().collect();
+            let gated = bounds.iter().filter(|(_, b)| b.gated).map(|(id, _)| *id).collect();
+            gate.adopt_configuration(&bounds);
+            gate.retain_endpoints(&live, &gated);
+        };
+        configure(both(true));
+        // A preemption on each engine under load: one back-off per window.
+        let mut permits = Vec::new();
+        for ep in [a, b] {
+            gate.record_load(ep.id, reading(0.1, 0.0));
+            permits.push(fill(&gate, ep, 4).await);
+            gate.record_load(ep.id, reading(0.6, 1.0));
+        }
+        assert_eq!(gate.adaptive_decisions_total().cut_preemption, 2);
+        // `b` dropped by the configuration once idle: its window goes, its
+        // count stays.
+        drop(permits.pop());
+        configure([(a.id, bounds(a.max_in_flight, true))].into());
+        assert!(!gate.snapshot().adaptive.contains_key(&b.id), "the window is gone");
+        assert_eq!(gate.adaptive_decisions_total().cut_preemption, 2);
+        // Back with a new window, which counts from zero; then `a` stops
+        // learning its limit — the total still holds both.
+        configure(both(true));
+        configure(both(false));
+        assert!(!gate.snapshot().adaptive.contains_key(&a.id), "the window is gone");
+        assert!(gate.snapshot().adaptive.contains_key(&b.id));
+        assert_eq!(gate.adaptive_decisions_total().cut_preemption, 2);
+        drop(permits);
     }
 
     #[tokio::test]

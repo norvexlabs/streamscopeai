@@ -126,6 +126,12 @@ pub async fn run(selector: Option<&str>) -> Result<()> {
                     for warning in &warnings {
                         crate::ui::warn_out("    ", &warning.text);
                     }
+                    if let (Some(root), Some(main)) = (paths.project_root(), client.files.first())
+                        && let Some(note) =
+                            crate::sandbox::profiles::config_dir_secrets_note(&client.client_id, &expand_tilde(&main.path)?, root)
+                    {
+                        crate::ui::warn_out("    ", &note);
+                    }
                 }
             }
         }

@@ -1,0 +1,128 @@
+{
+  "rules": [
+    {
+      "id": "streamscope-audit-records-lost",
+      "rule": {
+        "actions": [],
+        "consumer": "stackAlerts",
+        "name": "Streamscope AI: audit records lost",
+        "params": {
+          "esqlQuery": {
+            "esql": "FROM metrics-prometheus.collector-*,metricbeat-*\n| WHERE prometheus.streamscope_proxy_outbox_evicted_records_total.rate IS NOT NULL OR prometheus.streamscope_proxy_audit_dropped_records_total.rate IS NOT NULL\n| STATS lost = COALESCE(SUM(prometheus.streamscope_proxy_outbox_evicted_records_total.rate), 0) + COALESCE(SUM(prometheus.streamscope_proxy_audit_dropped_records_total.rate), 0) BY prometheus.labels.instance\n| WHERE lost > 0"
+          },
+          "groupBy": "all",
+          "searchType": "esqlQuery",
+          "size": 100,
+          "threshold": [
+            0
+          ],
+          "thresholdComparator": ">",
+          "timeField": "@timestamp",
+          "timeWindowSize": 10,
+          "timeWindowUnit": "m"
+        },
+        "rule_type_id": ".es-query",
+        "schedule": {
+          "interval": "1m"
+        },
+        "tags": [
+          "streamscope"
+        ]
+      },
+      "runbook_url": "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeauditrecordslost"
+    },
+    {
+      "id": "streamscope-admin-degraded",
+      "rule": {
+        "actions": [],
+        "consumer": "stackAlerts",
+        "name": "Streamscope AI: admin API booted degraded",
+        "params": {
+          "esqlQuery": {
+            "esql": "FROM metrics-prometheus.collector-*,metricbeat-*\n| WHERE prometheus.streamscope_admin_degraded.value IS NOT NULL\n| STATS degraded = MIN(prometheus.streamscope_admin_degraded.value) BY prometheus.labels.instance\n| WHERE degraded >= 1"
+          },
+          "groupBy": "all",
+          "searchType": "esqlQuery",
+          "size": 100,
+          "threshold": [
+            0
+          ],
+          "thresholdComparator": ">",
+          "timeField": "@timestamp",
+          "timeWindowSize": 2,
+          "timeWindowUnit": "m"
+        },
+        "rule_type_id": ".es-query",
+        "schedule": {
+          "interval": "1m"
+        },
+        "tags": [
+          "streamscope"
+        ]
+      },
+      "runbook_url": "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeadmindegraded"
+    },
+    {
+      "id": "streamscope-config-sync-stale",
+      "rule": {
+        "actions": [],
+        "consumer": "stackAlerts",
+        "name": "Streamscope AI: gateway configuration stale",
+        "params": {
+          "esqlQuery": {
+            "esql": "FROM metrics-prometheus.collector-*,metricbeat-*\n| WHERE prometheus.streamscope_proxy_config_synced_timestamp_seconds.value IS NOT NULL\n| EVAL age = TO_DOUBLE(TO_LONG(@timestamp)) / 1000 - prometheus.streamscope_proxy_config_synced_timestamp_seconds.value\n| STATS age = MIN(age) BY prometheus.labels.instance\n| WHERE age > 300"
+          },
+          "groupBy": "all",
+          "searchType": "esqlQuery",
+          "size": 100,
+          "threshold": [
+            0
+          ],
+          "thresholdComparator": ">",
+          "timeField": "@timestamp",
+          "timeWindowSize": 5,
+          "timeWindowUnit": "m"
+        },
+        "rule_type_id": ".es-query",
+        "schedule": {
+          "interval": "1m"
+        },
+        "tags": [
+          "streamscope"
+        ]
+      },
+      "runbook_url": "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeconfigsyncstale"
+    },
+    {
+      "id": "streamscope-gateway-server-errors",
+      "rule": {
+        "actions": [],
+        "consumer": "stackAlerts",
+        "name": "Streamscope AI: gateway server errors above 1 %",
+        "params": {
+          "esqlQuery": {
+            "esql": "FROM metrics-prometheus.collector-*,metricbeat-*\n| WHERE prometheus.streamscope_proxy_request_outcomes_total.rate IS NOT NULL\n| EVAL own = CASE(prometheus.labels.origin == \"gateway\" AND prometheus.labels.class == \"5xx\", prometheus.streamscope_proxy_request_outcomes_total.rate, 0.0)\n| STATS own = SUM(own), total = SUM(prometheus.streamscope_proxy_request_outcomes_total.rate) BY prometheus.labels.job\n| EVAL share = own / total\n| WHERE total > 0 AND share > 0.01"
+          },
+          "groupBy": "all",
+          "searchType": "esqlQuery",
+          "size": 100,
+          "threshold": [
+            0
+          ],
+          "thresholdComparator": ">",
+          "timeField": "@timestamp",
+          "timeWindowSize": 15,
+          "timeWindowUnit": "m"
+        },
+        "rule_type_id": ".es-query",
+        "schedule": {
+          "interval": "1m"
+        },
+        "tags": [
+          "streamscope"
+        ]
+      },
+      "runbook_url": "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopegatewayavailabilityburn"
+    }
+  ]
+}

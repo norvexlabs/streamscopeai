@@ -514,6 +514,11 @@ fn passthrough_meta_base(
         qos_class_id: None,
         gate_permit: None,
         serving: None,
+        // The analyzed exchange's status is the inline gateway's to report;
+        // this request to the gateway ends on its own verdict's answer. Never
+        // set here: the meta is stashed between the two calls of an exchange,
+        // and a copy of the outcome held there would hold its count back.
+        outcome: None,
     }
 }
 

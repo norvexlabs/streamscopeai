@@ -20,6 +20,7 @@ pub mod preflight;
 mod routing;
 pub mod state;
 pub mod sweep;
+pub mod trust;
 
 use std::path::{Path, PathBuf};
 
@@ -40,6 +41,8 @@ const COMPOSE_OVERLAY: &str = "compose-overlay.json";
 
 /// The host's system store, in the run dir.
 const HOST_CA_FILE: &str = "host-ca.pem";
+/// The run's CAs the host store lacks, in the run dir.
+const CA_EXTRA_FILE: &str = "ca-extra.pem";
 
 /// Launch `spec` in a container; the client's exit code.
 pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
@@ -497,16 +500,20 @@ async fn run_container(
     let lookup = |over: &[(String, String)], key: &str| {
         over.iter().rev().chain(prepared.env.iter().rev()).find(|(k, _)| k == key).map(|(_, v)| v.clone())
     };
-    // A `PATH` of the project's that drops the prefix the tool is installed
-    // in keeps it first, or the tool would not be found.
+    // A `PATH` of the project's that drops a folder the layer installs in
+    // keeps it where the layer puts it: the client first, or it would not be
+    // found; the pinned tools last, so the project's own win.
     let agent_bin = format!("{}/bin", prepare::AGENT_PREFIX);
-    let on_path = |path: &str| path.split(':').any(|d| d == agent_bin);
-    let installed = lookup(&[], "PATH").is_some_and(|p| on_path(&p));
+    let image_path = lookup(&[], "PATH");
+    let carried = |dir: &str| image_path.as_deref().is_some_and(|p| p.split(':').any(|d| d == dir));
+    let (client_dir, tools_dir) =
+        (carried(&agent_bin).then_some(agent_bin.as_str()), carried(prepare::TOOLS_BIN).then_some(prepare::TOOLS_BIN));
     let keep_tool = |env: &mut Vec<(String, String)>| {
-        if installed
-            && let Some(path) = lookup(env, "PATH").filter(|p| !on_path(p))
-        {
-            env.push(("PATH".into(), format!("{agent_bin}:{path}")));
+        if let Some(path) = lookup(env, "PATH") {
+            let kept = prepare::layer_path(&path, client_dir, tools_dir);
+            if kept != path {
+                env.push(("PATH".into(), kept));
+            }
         }
     };
     let mut container: Vec<(String, String)> = Vec::new();
@@ -590,12 +597,38 @@ async fn run_container(
         let config = layer.or_else(|| host_to_container(&rebased, &mounted, root, &workspace, &shown)).unwrap_or(shown);
         init::OpencodeCheck { provider: launch.provider.clone(), config, global: launch.global, inline }
     });
-    // A `--ca-file` bundle: in the run dir, every trust-store variable on
-    // it — first, so a user's own `-e` for one of them still wins.
+    // The layer baked this machine's store into the image's own. What the
+    // run's CAs (`--ca-file`, a captured gateway CA) add to it — their
+    // certificates the image's store lacks — init installs there too, for the
+    // agent, the engine and the containers it creates.
+    let host_store = crate::commands::run::system_ca_pem().ok().flatten();
+    // Only the CA sources — the `--ca-file` bundle, the gateway's bundle and
+    // its CA — never a path a `-e` names (a client certificate is no CA).
+    let mut run_cas: Vec<u8> = spec.ca_bundle.clone().unwrap_or_default();
+    for file in [crate::state::gateway_bundle_file(), crate::state::gateway_ca_file()].into_iter().flatten() {
+        if let Some(pem) = trust::read_pem_capped(&file) {
+            run_cas.push(b'\n');
+            run_cas.extend_from_slice(&pem);
+        }
+    }
+    // Every run CA, each once: init keeps those the image's own store lacks
+    // (what the layer baked is read there, never guessed from this machine).
+    let extras = trust::run_extras(&run_cas, None);
+    let ca_extra = if extras.is_empty() {
+        None
+    } else {
+        std::fs::write(run.run.join(CA_EXTRA_FILE), &extras).context("write the run's CAs")?;
+        Some(format!("{}/{CA_EXTRA_FILE}", plan::RUN_MOUNT))
+    };
+    // A `--ca-file` bundle (complete: the gateway's or the host's store and
+    // each file): in the run dir, every trust-store variable on it, as the
+    // gateway's bundle is without the flag — a client reading its own roots
+    // (Python's certifi) trusts it only so — first, so a user's own `-e`
+    // still wins.
     if let Some(pem) = &spec.ca_bundle {
         std::fs::write(run.run.join("ca.pem"), pem).context("write the combined CA bundle")?;
         let at = format!("{}/ca.pem", plan::RUN_MOUNT);
-        env.splice(0..0, super::CA_BUNDLE_VARS.iter().map(|k| (k.to_string(), at.clone())));
+        env.splice(0..0, crate::sandbox::CA_BUNDLE_VARS.iter().map(|k| (k.to_string(), at.clone())));
     }
     // Node's one extra-CA file, when neither the run (no gateway bundle was
     // captured, no `--ca-file`, no `-e`) nor the image or the project names
@@ -606,8 +639,7 @@ async fn run_container(
     // Best effort: a host with no readable store runs without it.
     if !env.iter().any(|(k, _)| k == NODE_CA_VAR)
         && lookup(&user_env, NODE_CA_VAR).is_none_or(|v| v.is_empty())
-        && let Ok(Some(pem)) = crate::commands::run::system_ca_pem()
-        && !pem.is_empty()
+        && let Some(pem) = host_store.as_ref().filter(|p| !p.is_empty())
     {
         match std::fs::write(run.run.join(HOST_CA_FILE), pem) {
             Ok(()) => env.insert(0, (NODE_CA_VAR.to_string(), format!("{}/{HOST_CA_FILE}", plan::RUN_MOUNT))),
@@ -719,6 +751,7 @@ async fn run_container(
         layers: planned.layers.clone(),
         // The agent's commits carry the developer's identity, as natively.
         git_identity,
+        ca_extra,
     };
     let start_file = run.run.join(plan::START_FILE);
     {
@@ -1115,19 +1148,78 @@ pub fn status() -> Result<()> {
 /// `ssai sandbox prune --project`: remove one project's images and volumes —
 /// the tools' state as `state` says; refused while a run is live on it.
 pub fn prune_project(root: &Path, state: &super::StatePrune) -> Result<()> {
-    if records_root().is_ok_and(|r| live_run_on(&r, &boot_id(), root)) {
-        bail!("a `--sandbox docker` run is still running on {} — end it first, then prune", root.display());
-    }
+    refuse_live_project(root)?;
     if matches!(state, super::StatePrune::Client(_)) {
         return prune_state(Some(&project_key(root)), state);
     }
     images::prune_project(root, state)
 }
 
+/// Refuse a prune of the project at `root` while a run is live on it.
+fn refuse_live_project(root: &Path) -> Result<()> {
+    if records_root().is_ok_and(|r| live_run_on(&r, &boot_id(), root)) {
+        bail!("a `--sandbox docker` run is still running on {} — end it first, then prune", root.display());
+    }
+    Ok(())
+}
+
+/// Refuse a prune of every project while any `--sandbox docker` run is live.
+fn refuse_any_live_run() -> Result<()> {
+    let label = format!("label={}", plan::RUN_LABEL);
+    let format = format!("{{{{index .Labels \"{}\"}}}}", plan::RUN_LABEL);
+    let owners = std::process::Command::new("podman")
+        .args(["ps", "-a", "--filter", &label, "--format", &format])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("list podman containers")?;
+    // Nothing listed because podman failed is not "nothing running".
+    if !owners.status.success() {
+        bail!("could not list the sandbox's containers — {}", String::from_utf8_lossy(&owners.stderr).trim());
+    }
+    let boot = boot_id();
+    if String::from_utf8_lossy(&owners.stdout).lines().any(|o| owner_alive(o, &boot)) {
+        bail!("a `--sandbox docker` run is still running — end it first, then prune");
+    }
+    Ok(())
+}
+
+/// `ssai sandbox prune [--project] --home / --engine`: the agents' homes, the
+/// engines' caches, or both — the project's at `project`, else every
+/// project's — and nothing else: no image, no tool state. Refused while a run
+/// is live (on that project, or on any); a volume in use stays, as podman
+/// refuses to remove it.
+pub fn prune_volumes(project: Option<&Path>, home: bool, engine: bool) -> Result<()> {
+    match project {
+        Some(root) => refuse_live_project(root)?,
+        None => refuse_any_live_run()?,
+    }
+    let key = project.map(project_key);
+    remove_volumes(|n| volume_selected(n, key.as_deref(), home, engine), "sandbox")
+}
+
+/// Whether `prune --home` (`home`) / `--engine` (`engine`) removes the volume
+/// `name`: an agent's home or an engine's cache of the project keyed
+/// `project`, or of any project with `None`. Never a tool's state volume nor
+/// a volume the sandbox did not make.
+fn volume_selected(name: &str, project: Option<&str>, home: bool, engine: bool) -> bool {
+    match project {
+        Some(key) => {
+            (home && name.starts_with(&format!("{}-", home_volume_prefix(key)))) || (engine && name == engine_volume(key))
+        }
+        None => (home && name.starts_with("ssai-home-")) || (engine && name.starts_with("ssai-engine-")),
+    }
+}
+
 /// `prune [--project] --state --client <tool>`: that tool's state volumes
 /// (the project's, or every project's), nothing else. A volume a run uses
 /// stays: podman refuses to remove it.
 fn prune_state(project: Option<&str>, state: &super::StatePrune) -> Result<()> {
+    remove_volumes(|n| state::pruned(n, project, state), "tool state")
+}
+
+/// Remove, without force, every podman volume `selected` names; `what` names
+/// them in the count.
+fn remove_volumes(selected: impl Fn(&str) -> bool, what: &str) -> Result<()> {
     let out = std::process::Command::new("podman")
         .args(["volume", "ls", "--format", "{{.Name}}"])
         .stdin(std::process::Stdio::null())
@@ -1137,7 +1229,7 @@ fn prune_state(project: Option<&str>, state: &super::StatePrune) -> Result<()> {
         bail!("could not list the sandbox's volumes — {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     let names: Vec<String> =
-        String::from_utf8_lossy(&out.stdout).lines().filter(|n| state::pruned(n, project, state)).map(str::to_string).collect();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|n| selected(n)).map(str::to_string).collect();
     let mut failed = Vec::new();
     for name in &names {
         let out = std::process::Command::new("podman").args(["volume", "rm", name.as_str()]).stdin(std::process::Stdio::null()).output();
@@ -1147,7 +1239,7 @@ fn prune_state(project: Option<&str>, state: &super::StatePrune) -> Result<()> {
             Err(e) => failed.push(format!("{name} ({e})")),
         }
     }
-    eprintln!("ssai: removed {} tool state volume(s)", names.len() - failed.len());
+    eprintln!("ssai: removed {} {what} volume(s)", names.len() - failed.len());
     if !failed.is_empty() {
         bail!("could not remove: {}", failed.join("; "));
     }
@@ -1160,17 +1252,7 @@ fn prune_state(project: Option<&str>, state: &super::StatePrune) -> Result<()> {
 pub fn prune(state: &super::StatePrune) -> Result<()> {
     let run = |args: &[&str]| std::process::Command::new("podman").args(args).stdin(std::process::Stdio::null()).output();
     // A forced volume removal would take a live run's container with it.
-    let label = format!("label={}", plan::RUN_LABEL);
-    let format = format!("{{{{index .Labels \"{}\"}}}}", plan::RUN_LABEL);
-    let owners = run(&["ps", "-a", "--filter", &label, "--format", &format]).context("list podman containers")?;
-    // Nothing listed because podman failed is not "nothing running".
-    if !owners.status.success() {
-        bail!("could not list the sandbox's containers — {}", String::from_utf8_lossy(&owners.stderr).trim());
-    }
-    let boot = boot_id();
-    if String::from_utf8_lossy(&owners.stdout).lines().any(|o| owner_alive(o, &boot)) {
-        bail!("a `--sandbox docker` run is still running — end it first, then prune");
-    }
+    refuse_any_live_run()?;
     if matches!(state, super::StatePrune::Client(_)) {
         return prune_state(None, state);
     }
@@ -1213,6 +1295,33 @@ pub fn prune(state: &super::StatePrune) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn prune_home_and_engine_select_only_their_volumes() {
+        let key = "0123456789abcdef";
+        let other = "fedcba9876543210";
+        let home = home_volume(key, "claude");
+        let engine = engine_volume(key);
+        let names = [
+            home.clone(),
+            engine.clone(),
+            home_volume(other, "claude"),
+            engine_volume(other),
+            state::volume_name(key, "claude"),
+            "ssai-homemade".to_string(),
+            "my-volume".to_string(),
+        ];
+        let picked = |project, h, e| names.iter().filter(|n| volume_selected(n, project, h, e)).cloned().collect::<Vec<_>>();
+        assert_eq!(picked(Some(key), true, false), std::slice::from_ref(&home));
+        assert_eq!(picked(Some(key), false, true), std::slice::from_ref(&engine));
+        assert_eq!(picked(Some(key), true, true), [home.clone(), engine.clone()]);
+        assert_eq!(picked(None, true, false), [home.clone(), home_volume(other, "claude")]);
+        assert_eq!(picked(None, false, true), [engine, engine_volume(other)]);
+        assert!(picked(None, false, false).is_empty());
+        // A project key that is a prefix of another's never takes the other's home.
+        assert!(!volume_selected(&home_volume(&format!("{key}0"), "x"), Some(key), true, false));
+    }
 
     #[test]
     fn a_compose_service_is_exempt_from_every_proxy_the_run_names() {
@@ -1331,7 +1440,7 @@ mod tests {
         let c = read_config(&root, Some(&default)).unwrap();
         assert_eq!(c.source, config::ImageSource::Image("ghcr.io/team/dev:1".into()));
         assert!(c.notes.iter().any(|n| n.contains("no image in")), "{:?}", c.notes);
-        assert_eq!(config::network_of(&root).unwrap().as_deref(), Some("corp-dev"));
+        assert_eq!(crate::commands::project_network::sandbox_network(&root).unwrap().as_deref(), Some("corp-dev"));
         let err = read_config(&root, None).unwrap_err();
         assert!(format!("{err:#}").contains("sandbox.json naming the image"), "without a default it is refused: {err:#}");
         // The project's own file wins whole.

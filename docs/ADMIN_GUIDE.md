@@ -650,7 +650,10 @@ as they are).
      endpoint cannot be disabled or removed — disable the server instead. **Remove** first shows
      which models only that endpoint serves, and would therefore be retired.
    - The **Endpoints** tab shows each replica's state: *Healthy*, *Breaker open* (on how many
-     gateways, since when, and why), *Discovery failed*, or *Disabled*; the server list shows
+     gateways, since when, and why), *Trial request* (every gateway that took it out is sending it
+     one request, whose answer puts it back in rotation), *Discovery failed*, or *Disabled*. A
+     bring-your-own-key pass-through server's one endpoint reads the same way, from the requests
+     passed through to it. The server list shows
      "+N endpoints" and whether the server is *Degraded* (some replicas out of rotation) or *Down*
      (all of them). An audit entry records which endpoint answered the request (administrators only).
    - **View dashboard** on the server's page opens its load, latency and scheduling
@@ -1034,11 +1037,25 @@ limit under Settings → Response cache or check the embedding provider.
 
 **What each edge is holding** (super-admins). The Platform Overview carries a *Response Cache* panel
 with one row per edge: how many answers it holds, how much memory they occupy **against that edge's
-ceiling**, and how many entries it has had to discard to make room since it started. Read the memory
+ceiling**, its **hit ratio** — the requests under a cache policy it could answer from the cache
+(answers served, and matches under *observe* that were deliberately not served) out of those it
+looked up, requests whose client opted out of the cache left out; the tooltip gives each count —
+and how many entries it has had to discard to make room since it started. The hit ratio and the
+discard count both run since the edge started. Read the memory
 figure first — an edge sitting at its ceiling is discarding answers before anyone can hit them,
 which in the savings figures above is indistinguishable from nobody repeating a prompt. Raising that
 edge's cache size is the fix. The discard total is the lifetime count behind it, so it keeps rising
 until the edge restarts and is history rather than current state.
+
+**Whether every request reached the audit trail** (super-admins). When an edge cannot record audit as
+fast as it serves, the Platform Overview says so above its charts, per edge, for the period shown:
+- **Audit records lost** (red): records **dropped** because the edge's audit queue was full — a
+  request's record while the audit fail mode is *open*, an MCP server's event in either mode — and records **evicted** from the edge's audit buffer because it
+  reached its size ceiling before the console took them. These requests are missing from Requests,
+  Sessions and every dashboard. Find why the edge could not keep up — the console unreachable or
+  slow, the edge's disk or CPU — then give it more room or add a replica.
+- **Requests waited for audit room** (amber): with the audit fail mode *closed*, the edge slowed
+  these requests until its audit queue had room. Nothing was lost, but callers waited.
 
 ### 2b. Media endpoints (embeddings, audio, images, video)
 
@@ -2056,7 +2073,10 @@ configuration.
   setups, register servers with a command of their own rather than a file, and are not given
   local ones. For those the server is left out and the Quickstart and the CLI say so; nothing is
   dropped silently. A client template you edit yourself declares whether it writes local servers
-  (**Local MCP servers** on the template).
+  (**Local MCP servers** on the template), and where it writes a server a member turned off
+  (**MCP servers turned off**: a member of the server's entry, a list of names beside the servers,
+  or only in a project's own file); a template declaring none writes such a server on, and the
+  Quickstart and the CLI say so. Saving refuses a template whose declaration and body disagree.
 
 **What the gateway does not see.** A local server talks to the client directly, on the
 developer's machine. Its calls never reach the gateway: they are not in the MCP audit, the MCP
@@ -2754,7 +2774,8 @@ admin-console only (read-only accounts see them too).
   hour, on an hourly view) or *Engine not heard* (a gateway has stopped reading an engine, so its
   queue bound is not applied). It then shows requests and latency over the period, and where
   requests are: held at the gateway per class, in flight at each endpoint, and running and waiting
-  inside each engine, with its KV cache. Each of those is one card with two plots on one scale: the
+  inside each engine, with its KV cache (its current value names the cache's size in tokens,
+  and the engine's data-parallel ranks when it has more than one). Each of those is one card with two plots on one scale: the
   last 15 minutes, one step per two gateway heartbeats, refreshed as they arrive whatever period is
   selected, with the value now in the card's title; and the selected period, in hours up to 8 days
   and in days beyond. Both plot each step's **peak** — the gateways report the highest value they
@@ -2769,13 +2790,19 @@ admin-console only (read-only accounts see them too).
   Where the in-flight limit is learned, **Learned limit: what it did** counts,
   per step, how often the gateways raised it, stepped it down for a token latency above the target,
   and backed off (the cause — a preemption or a full KV cache — in the
-  tooltip); its header names the token latency target, if
-  one is set, and a **Time between tokens** card then charts each engine's average against it (the
-  target is held against the median, which leaves out the pauses for new prompts that the average
-  counts, so an average above the target is not by itself a miss). The engine's throughput follows — tokens
+  tooltip), and how often a limit nobody used for 30 seconds went back to its starting size (a
+  restart after idle, not a back-off); its header names the token latency target, if
+  one is set, and a **Time between tokens (median)** card then charts each engine's median time
+  between tokens — the figure the target is held against — with the target beside it, and the
+  average in the tooltip (the average counts the pauses for new prompts, so an average above the
+  target is not by itself a miss). The median is that of every gap the engine made in the step,
+  from each gateway's readings together; it needs an engine that publishes its time-between-tokens
+  histogram, as vLLM does, and a step with no such reading shows only the average. The engine's throughput follows — tokens
   generated, prompt tokens served and prompt tokens actually computed per second (served but found
   neither in the prefix cache nor in CPU KV offload: a history being recomputed shows as computed
-  rising toward served) —
+  rising toward served) — and, where the engine publishes them, the prompt and answer tokens of the
+  requests that finished, per second, each request counted when it ended (a long answer lands whole
+  in the step it ended in) —
   then its own queue time and time to first token (the time between tokens in the tooltip), with
   preemptions and the prefix-cache hit rate when there is something to show. These cards too show the last 15 minutes beside the period. A period with nothing held, or no
   preemption, says so in one line instead of a card of zeros. Then requests and waits per class over time, each replica's health,
@@ -3013,7 +3040,7 @@ Open a profile to edit it:
     internal service, attach a list naming its host beside it — the name's private address is then
     reached — unless a blocked list (**Internal networks**) names that range: a block always wins.
   - **Network presets** — named profiles a developer picks for a run (`ssai run --network corp-dev`,
-    or as their own default; a project's `sandbox.json` names only `gateway`), each written
+    or as their own default, or a project's `sandbox.json` once the developer approved it), each written
     as a small JSON document: the lists it allows and blocks by handle (`allow_lists`,
     `block_lists`), its own entries (`allow`, `block`), a `description`, and `extends`. With
     `"extends": "workspace"` (or another preset's name) it **inherits** — its base's allows and blocks
@@ -3046,9 +3073,11 @@ Open a profile to edit it:
     ([Portal Guide § Network profiles in depth](PORTAL_GUIDE.md#network-profiles-in-depth)).
   - **Let developers add their own network profiles** (on by default) — a developer may keep profiles
     of their own on their machine, in the same JSON form, each inheriting the workspace's or a preset,
-    or standalone; they choose one per run or as their default. On, every developer's `ssai` receives
-    every destination list (with its entries), so their profiles can name any. Off, their file is not
-    read, naming one of its profiles refuses the run, and `ssai` receives only the lists the
+    or standalone; they choose one per run or as their default. A project may ship profiles too
+    (`.streamscopeai/network.json`, named `project:<name>`), which a developer's runs apply only once
+    that developer has approved them. On, every developer's `ssai` receives every destination list
+    (with its entries), so their profiles can name any. Off, neither their own file nor a project's is
+    read, naming one of their profiles refuses the run, and `ssai` receives only the lists the
     workspace's profile and the presets name.
 
   `ssai network list` shows a developer what they may pick, `ssai network show` what a profile

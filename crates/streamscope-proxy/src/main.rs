@@ -36,7 +36,7 @@ use streamscope_core::config;
 use streamscope_core::error::envelope;
 use streamscope_core::middleware::body_deadline;
 use streamscope_core::proxy::client::UpstreamClient;
-use streamscope_core::proxy::{self, AppState};
+use streamscope_core::proxy::{self, outcome, AppState};
 
 mod log_level;
 
@@ -780,6 +780,11 @@ async fn metrics_handler(
     m.stats.render_prometheus(&mut buf);
     stats::render_cache_prometheus(&mut buf, &m.app.response_cache.stats());
     stats::render_gate_prometheus(&mut buf, &m.app.dispatch_gate.stats());
+    stats::render_upstream_prometheus(
+        &mut buf,
+        &stats::UpstreamGauges::read(&m.app.dispatch_gate, &m.app.tenant_registry.load(), &m.app.circuit_breaker),
+    );
+    stats::render_web_prometheus(&mut buf);
     let detector = &m.app.session_detector;
     let (cumulative, reported, authoritative) = m.app.usage.counter_counts();
     let mcp = m.mcp.session_map.counts();
@@ -789,6 +794,7 @@ async fn metrics_handler(
             detector_held_bytes: detector.held_bytes() as u64,
             detector_turns: detector.entries() as u64,
             detector_users: detector.users() as u64,
+            detector_evicted_users: detector.evicted_users(),
             usage_counters: (cumulative as u64, reported as u64, authoritative as u64),
             mcp_sessions: mcp.sessions as u64,
             mcp_upstream_sessions: mcp.upstream_sessions as u64,
@@ -800,17 +806,7 @@ async fn metrics_handler(
     );
     #[cfg(feature = "alloc-stats")]
     render_alloc_prometheus(&mut buf);
-    let outbox = &m.outbox;
-    buf.family(
-        "streamscope_proxy_pending_audit_records",
-        "gauge",
-        "Audit records buffered locally, not yet flushed to the control plane.",
-    );
-    buf.sample_u64(
-        "streamscope_proxy_pending_audit_records",
-        &[],
-        outbox.pending().await.unwrap_or(0),
-    );
+    render_outbox_prometheus(&mut buf, &m.outbox).await;
     axum::response::IntoResponse::into_response(streamscope_core::metrics::metrics_response(
         buf.finish(),
     ))
@@ -838,14 +834,30 @@ fn alloc_info() -> (u64, u64) {
 /// moves is allocator retention.
 #[cfg(feature = "alloc-stats")]
 fn render_alloc_prometheus(buf: &mut streamscope_core::metrics::PromBuf) {
+    use streamscope_core::metrics::catalog as c;
     let (rss, peak_rss) = alloc_info();
-    for (name, help, value) in [
-        ("streamscope_proxy_process_rss_bytes", "The process's resident set now.", rss),
-        ("streamscope_proxy_process_peak_rss_bytes", "The largest resident set the process has had.", peak_rss),
-    ] {
-        buf.family(name, "gauge", help);
-        buf.sample_u64(name, &[], value);
+    stats::gauge(buf, &c::PROXY_PROCESS_RSS_BYTES, rss);
+    stats::gauge(buf, &c::PROXY_PROCESS_PEAK_RSS_BYTES, peak_rss);
+}
+
+/// The audit outbox's series: what it holds against its cap and what the cap
+/// evicted. A figure the store cannot read is left out, never rendered as a 0
+/// it did not read.
+async fn render_outbox_prometheus(buf: &mut streamscope_core::metrics::PromBuf, outbox: &outbox_v2::OutboxV2) {
+    use streamscope_core::metrics::catalog as c;
+    buf.family(&c::PROXY_PENDING_AUDIT_RECORDS);
+    match outbox.pending().await {
+        Ok(n) => buf.sample_u64(c::PROXY_PENDING_AUDIT_RECORDS.name, &[], n),
+        Err(e) => tracing::debug!("metrics: outbox count failed: {e}"),
     }
+    buf.family(&c::PROXY_OUTBOX_BYTES);
+    match outbox.size_bytes().await {
+        Ok(n) => buf.sample_u64(c::PROXY_OUTBOX_BYTES.name, &[], n),
+        Err(e) => tracing::debug!("metrics: outbox size failed: {e}"),
+    }
+    stats::gauge(buf, &c::PROXY_OUTBOX_MAX_BYTES, proxy_settings().edge_outbox_max_mb.saturating_mul(1024 * 1024));
+    buf.family(&c::PROXY_OUTBOX_EVICTED_RECORDS_TOTAL);
+    buf.sample_u64(c::PROXY_OUTBOX_EVICTED_RECORDS_TOTAL.name, &[], outbox.evicted_total());
 }
 
 /// Allocator endpoint: GET /debug/alloc → the resident set (now and peak);
@@ -1112,6 +1124,13 @@ fn build_app(
         web: mcp_state.mcp.web_audit_tx.clone(),
     };
     let hold = || axum::middleware::from_fn_with_state(audit_room.clone(), audit_room::hold_for_audit_room);
+    // Every request on a surface's routes is counted once, when it ends
+    // (`outcome::observe`). It is each group's OUTERMOST route layer, so a
+    // request's duration runs from its arrival, its wait for audit room
+    // included; the probes and the metadata documents carry none.
+    let observe = |surface: outcome::Surface| {
+        axum::middleware::from_fn_with_state((surface, state.proxy_stats.clone()), outcome::observe)
+    };
 
     let anthropic_routes = Router::new()
         .route("/v1/messages", post(proxy::proxy_handler))
@@ -1188,7 +1207,9 @@ fn build_app(
         // Catch-all: forward unmatched /v1/* paths as-is
         .route("/v1/{*path}", any(proxy::media::catchall_handler))
         .route("/fwd/{key}/v1/{*path}", any(proxy::media::fwd_catchall_handler))
-        .route_layer(deadline(core.media_request_body_deadline));
+        .route_layer(deadline(core.media_request_body_deadline))
+        .route_layer(hold())
+        .route_layer(observe(outcome::Surface::Media));
 
     let app = Router::new()
         .route("/v1/chat/completions", post(proxy::proxy_handler))
@@ -1205,8 +1226,9 @@ fn build_app(
         .merge(gemini_routes)
         .merge(model_list_routes)
         .route_layer(deadline(core.request_body_deadline))
-        .merge(media_routes)
         .route_layer(hold())
+        .route_layer(observe(outcome::Surface::Llm))
+        .merge(media_routes)
         .route("/health", get(proxy::health_check))
         .route("/ready", get(proxy::readiness_check))
         .with_state(state.clone());
@@ -1234,6 +1256,7 @@ fn build_app(
         )
         .route_layer(deadline(core.request_body_deadline))
         .route_layer(hold())
+        .route_layer(observe(outcome::Surface::Mcp))
         .with_state(mcp_state);
 
     let a2a_router = Router::new()
@@ -1241,6 +1264,7 @@ fn build_app(
         .route("/a2a/{slug}", post(a2a::a2a_handler))
         .route_layer(deadline(core.request_body_deadline))
         .route_layer(hold())
+        .route_layer(observe(outcome::Surface::A2a))
         .with_state(a2a_state.clone());
 
     // The unauthenticated discovery documents, mounted apart from the routers

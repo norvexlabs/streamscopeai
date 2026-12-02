@@ -278,7 +278,9 @@ pub struct EngineSpec {
     pub attach: &'static [&'static str],
     /// Flags that ask the client for a private engine of its own, which the
     /// sandbox's engine already is — removed from the argv so they do not
-    /// clash with `attach`.
+    /// clash with `attach`. A session command no sandbox engine serves is
+    /// given them instead when it takes the project's config dir
+    /// (`commands::run`), so it starts no shared background server there.
     pub private_flags: &'static [&'static str],
     /// Subcommand paths whose invocation talks to an engine; `&[]` is the bare
     /// invocation (no subcommand, or a first argument that is none of
@@ -288,6 +290,12 @@ pub struct EngineSpec {
     /// Every top-level subcommand the client knows, to tell a subcommand from
     /// the bare invocation's positional argument.
     pub subcommands: &'static [&'static str],
+    /// Subcommand paths that read or write the client's machine-wide server
+    /// state in its user config dir (OpenCode's service config, holding its
+    /// background server's password): they keep the account's own config dir,
+    /// never a project's. A last element that is a flag (`--service`) matches
+    /// that flag anywhere after the path before it.
+    pub machine_paths: &'static [&'static [&'static str]],
     /// Flags that may precede the subcommand and take a value as the next
     /// argument, so the value is not read as a subcommand.
     pub value_flags: &'static [&'static str],
@@ -313,7 +321,7 @@ impl EngineSpec {
     /// invocation runs without an engine — a subcommand outside
     /// `attach_paths`, or an argv that already names its own server.
     pub fn attach_at(&self, args: &[String]) -> Option<usize> {
-        let args = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
+        let args = before_dash(args);
         let names_its_own_server = |a: &String| {
             let flag = a.split('=').next().unwrap_or(a);
             self.attach.first().is_some_and(|ours| flag == *ours)
@@ -321,12 +329,7 @@ impl EngineSpec {
         if args.iter().any(names_its_own_server) {
             return None;
         }
-        // Global flags may precede the subcommand; one that takes a value
-        // consumes the next argument too.
-        let mut first = 0;
-        while let Some(a) = args.get(first).filter(|a| a.starts_with('-')) {
-            first += if !a.contains('=') && self.value_flags.contains(&a.as_str()) { 2 } else { 1 };
-        }
+        let first = self.subcommand_at(args);
         let rest = args.get(first..).unwrap_or_default();
         let bare = rest.first().is_none_or(|a| !self.subcommands.contains(&a.as_str()));
         if bare {
@@ -338,6 +341,36 @@ impl EngineSpec {
             .map(|p| first + p.len())
             .max()
     }
+
+    /// Whether `args` is on one of `machine_paths`.
+    pub fn touches_machine_state(&self, args: &[String]) -> bool {
+        let args = before_dash(args);
+        let rest = args.get(self.subcommand_at(args)..).unwrap_or_default();
+        self.machine_paths.iter().any(|p| {
+            let (path, flag) = match p.split_last() {
+                Some((last, path)) if last.starts_with('-') => (path, Some(*last)),
+                _ => (*p, None),
+            };
+            path.len() <= rest.len()
+                && path.iter().zip(rest).all(|(w, a)| w == a)
+                && flag.is_none_or(|f| rest[path.len()..].iter().any(|a| a.split('=').next() == Some(f)))
+        })
+    }
+
+    /// Where the subcommand starts in `args`: past the global flags, one that
+    /// takes a value consuming the next argument too.
+    fn subcommand_at(&self, args: &[String]) -> usize {
+        let mut first = 0;
+        while let Some(a) = args.get(first).filter(|a| a.starts_with('-')) {
+            first += if !a.contains('=') && self.value_flags.contains(&a.as_str()) { 2 } else { 1 };
+        }
+        first
+    }
+}
+
+/// The client's own arguments: those before a `--`.
+fn before_dash(args: &[String]) -> &[String] {
+    &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())]
 }
 
 /// OpenCode 2 (`@opencode/cli`): the TUI, `run` and the other session
@@ -364,10 +397,28 @@ pub const OPENCODE_ENGINE: EngineSpec = EngineSpec {
         &["auth", "export"],
         &["auth", "import"],
         &["auth", "switch"],
+        &["login"],
+        &["mcp", "list"],
+        &["mcp", "auth"],
+        &["mcp", "logout"],
+        &["plugin", "list"],
+        &["plugin", "inventory"],
+        &["debug", "config"],
+        &["debug", "agents"],
     ],
     subcommands: &[
         "upgrade", "update", "uninstall", "acp", "api", "debug", "auth", "mcp", "plugin", "models",
-        "stats", "mini", "run", "session", "service", "reload", "pair", "serve", "help",
+        "stats", "mini", "run", "session", "service", "reload", "machine", "pair", "serve", "login", "help",
+    ],
+    machine_paths: &[
+        &["service"],
+        &["serve", "--service"],
+        &["pair"],
+        &["machine"],
+        &["debug", "heap-dump"],
+        &["uninstall"],
+        &["upgrade"],
+        &["update"],
     ],
     value_flags: &["--log-level", "--completions", "--session", "-s", "--prompt"],
     secret_env: "OPENCODE_PASSWORD",
@@ -1087,6 +1138,61 @@ pub fn project_config_dir(config: &std::path::Path, project_root: &std::path::Pa
     (dir != project_root && dir.starts_with(project_root)).then_some(dir)
 }
 
+/// The files a client keeps in its user config dir that hold a secret of its
+/// own, as a git-ignore pattern relative to that dir — OpenCode's service
+/// config, `service.json` (`service-<channel>.json` on another channel): its
+/// background server's password and remote-access route. Read for a client
+/// with a `config_dir_env`, whose project config dir can end up holding them.
+pub const CONFIG_DIR_SECRETS: &str = "service*.json";
+
+/// The project config dir `client_id` is handed as its user config dir
+/// ([`project_config_dir`] of its main config `config`), when the client takes
+/// one (`config_dir_env`): where [`CONFIG_DIR_SECRETS`] can be written.
+pub fn secrets_config_dir(client_id: &str, config: &std::path::Path, project_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    agent_for(client_id)?.config_dir_env?;
+    project_config_dir(config, &dunce::canonicalize(project_root).ok()?)
+}
+
+/// The warning for the [`CONFIG_DIR_SECRETS`] files in `client_id`'s project
+/// config dir ([`secrets_config_dir`]), `None` when there is none.
+pub fn config_dir_secrets_note(client_id: &str, config: &std::path::Path, project_root: &std::path::Path) -> Option<String> {
+    config_dir_secrets_warning(&config_dir_secret_files(&secrets_config_dir(client_id, config, project_root)?))
+}
+
+/// The files in `dir` matching [`CONFIG_DIR_SECRETS`], sorted. A dir that
+/// cannot be read has none.
+pub fn config_dir_secret_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("service") && name.ends_with(".json") && e.file_type().is_ok_and(|t| t.is_file())
+        })
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// What to tell the developer about `files` ([`config_dir_secret_files`] of a
+/// project's config dir): they hold the client's server password, and one a
+/// commit carried must be rotated. `None` when there is none.
+pub fn config_dir_secrets_warning(files: &[std::path::PathBuf]) -> Option<String> {
+    let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "{} holds OpenCode's background-server password, which does not belong in a project. ssai never \
+             touches it: delete it, and if a commit ever carried it, rotate the password \
+             (`opencode service set password`)",
+            names.join(", ")
+        )
+    })
+}
+
 /// Toolchain profile for a runtime command name.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn toolchain_for(name: &str) -> Option<&'static ToolchainProfile> {
@@ -1253,6 +1359,7 @@ mod tests {
         assert_eq!(e.attach_at(&argv(&["run", "hello", "--model", "p/m"])), Some(1));
         assert_eq!(e.attach_at(&argv(&["session", "list"])), Some(2));
         assert_eq!(e.attach_at(&argv(&["auth", "login", "x"])), Some(2));
+        assert_eq!(e.attach_at(&argv(&["login", "x"])), Some(1));
         // Global flags before the subcommand, with and without a value.
         assert_eq!(e.attach_at(&argv(&["--print-logs", "run", "hi"])), Some(2));
         assert_eq!(e.attach_at(&argv(&["--log-level", "debug", "run", "hi"])), Some(3));
@@ -1267,15 +1374,18 @@ mod tests {
     fn opencode_runs_without_an_engine_where_none_is_used() {
         let e = &OPENCODE_ENGINE;
         for args in [
-            &["mcp", "list"][..],
+            &["mcp", "add", "x"][..],
             &["upgrade"],
             &["serve", "--port", "1"],
             &["session"],
             &["auth"],
             &["run", "--server", "http://elsewhere"],
             &["run", "--server=http://elsewhere"],
-            &["--print-logs", "mcp", "list"],
+            &["--print-logs", "plugin", "add", "x"],
             &["--log-level", "debug", "upgrade"],
+            &["machine", "list"],
+            &["service", "status"],
+            &["pair"],
         ] {
             assert_eq!(e.attach_at(&argv(args)), None, "{args:?}");
         }
@@ -1315,5 +1425,26 @@ mod tests {
     fn a_seatbelt_only_entry_stays_out_of_the_shared_list() {
         assert!(SECRET_DENY.iter().all(|s| !s.starts_with("~/.volta")));
         assert!(SEATBELT_ONLY_DENY.iter().any(|s| s.starts_with("~/.volta")));
+    }
+    #[test]
+    fn opencodes_service_config_in_a_project_config_dir_is_named_never_touched() {
+        let tmp = std::env::temp_dir().join(format!("ss-oc-secrets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root = dunce::canonicalize(&tmp).unwrap();
+        let dir = root.join(".opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("opencode.json");
+        std::fs::write(&config, "{}").unwrap();
+        assert_eq!(config_dir_secrets_note("opencode", &config, &root), None, "nothing to name");
+        std::fs::write(dir.join("service.json"), "{}").unwrap();
+        std::fs::write(dir.join("service-beta.json"), "{}").unwrap();
+        std::fs::create_dir(dir.join("service-dir.json")).unwrap();
+        assert_eq!(config_dir_secret_files(&dir), vec![dir.join("service-beta.json"), dir.join("service.json")]);
+        let note = config_dir_secrets_note("opencode", &config, &root).expect("named");
+        assert!(note.contains("service.json") && note.contains("opencode service set password"), "{note}");
+        assert!(dir.join("service.json").exists(), "never removed");
+        assert_eq!(config_dir_secrets_note("claude", &config, &root), None, "a client with no config dir override");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -14,20 +14,31 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use streamscope_core::metrics::{PromBuf, OVERHEAD_BOUNDS_US, OVERHEAD_BUCKET_COUNT};
+use streamscope_core::metrics::catalog as c;
+use streamscope_core::metrics::{
+    PromBuf, DISPATCH_WAIT_BOUNDS_US, OVERHEAD_BOUNDS_US, OVERHEAD_BUCKET_COUNT, REQUEST_DURATION_BOUNDS_US, TTFT_BOUNDS_US,
+    UPSTREAM_DURATION_BOUNDS_MS,
+};
 use streamscope_core::proxy::response_cache::CacheStats;
-use streamscope_core::proxy::ProxyStatsTrait;
+use streamscope_core::proxy::outcome::{
+    McpErrorType, McpMethod, ProviderLabel, Reason, RequestEnd, Surface,
+};
+use streamscope_core::proxy::{Completion, ProxyStatsTrait};
 
-/// Request-duration histogram upper bounds in milliseconds (total latency —
-/// measured from when the gateway starts forwarding, any wait for capacity
-/// included, so LLM generation time dominates). Proxy-local: only the
-/// `/metrics` exposition consumes it.
-const DURATION_BOUNDS_MS: [u64; 12] =
-    [50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000, 120000, 300000];
-const DURATION_BUCKET_COUNT: usize = DURATION_BOUNDS_MS.len() + 1;
+const UPSTREAM_BUCKET_COUNT: usize = UPSTREAM_DURATION_BOUNDS_MS.len() + 1;
+const REQUEST_BUCKET_COUNT: usize = REQUEST_DURATION_BOUNDS_US.len() + 1;
+const TTFT_BUCKET_COUNT: usize = TTFT_BOUNDS_US.len() + 1;
 
-/// HTTP status classes tracked by `responses_total`: 1xx..5xx + other.
-const STATUS_CLASSES: [&str; 6] = ["1xx", "2xx", "3xx", "4xx", "5xx", "other"];
+/// Every `(surface, class, reason)` of the outcome counter; the origin is the
+/// reason's own (`Reason::origin`).
+const OUTCOME_SLOTS: usize = Surface::ALL.len() * c::STATUS_CLASSES.len() * Reason::ALL.len();
+
+fn outcome_slot(surface: Surface, class: usize, reason: Reason) -> usize {
+    (surface.index() * c::STATUS_CLASSES.len() + class) * Reason::ALL.len() + reason.index()
+}
+
+const MCP_SERIES: usize = McpMethod::ALL.len() * McpErrorType::ALL.len();
+
 
 /// Index of the bucket `v` falls in: first bound >= v, else the overflow slot.
 #[inline]
@@ -39,6 +50,52 @@ fn load_buckets<const N: usize>(hist: &[AtomicU64; N]) -> [u64; N] {
     std::array::from_fn(|i| hist[i].load(Ordering::Relaxed))
 }
 
+/// `S` series of one histogram, each with `B` cumulative bucket counts (the
+/// bounds plus the overflow slot) and the sum of what it recorded, in the
+/// bounds' unit. Fixed arrays of atomics: recording is two relaxed increments,
+/// no lock and no allocation.
+struct SeriesHistograms<const S: usize, const B: usize> {
+    buckets: [[AtomicU64; B]; S],
+    sums: [AtomicU64; S],
+}
+
+impl<const S: usize, const B: usize> SeriesHistograms<S, B> {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            sums: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn record(&self, series: usize, bounds: &[u64], value: u64) {
+        self.buckets[series][bucket_index(bounds, value)].fetch_add(1, Ordering::Relaxed);
+        self.sums[series].fetch_add(value, Ordering::Relaxed);
+    }
+
+    /// The family's header, then each series that recorded anything, labelled
+    /// by `labels(series)`.
+    fn render<'a>(
+        &self,
+        buf: &mut PromBuf,
+        family: &c::Family,
+        bounds: &[u64],
+        units_per_sec: f64,
+        labels: impl Fn(usize) -> Vec<(&'a str, &'a str)>,
+    ) {
+        buf.family(family);
+        for series in 0..S {
+            let counts = load_buckets(&self.buckets[series]);
+            if counts.iter().all(|n| *n == 0) {
+                continue;
+            }
+            let (bounds_secs, cumulative, total) = scaled(bounds, &counts, units_per_sec);
+            let sum = self.sums[series].load(Ordering::Relaxed) as f64 / units_per_sec;
+            buf.histogram_series(family, &labels(series), &bounds_secs, &cumulative, sum, total);
+        }
+    }
+}
+
 /// Live proxy stats reported to admin-api via heartbeat and exposed on the
 /// `/metrics` scrape endpoint.
 ///
@@ -46,7 +103,11 @@ fn load_buckets<const N: usize>(hist: &[AtomicU64; N]) -> [u64; N] {
 /// best-effort metrics read only at snapshot/scrape cadence. One or two atomic
 /// increments per event on the request hot path.
 pub struct ProxyStats {
-    requests_total: AtomicU64,
+    /// Requests that arrived, per `Surface`.
+    arrivals: [AtomicU64; Surface::ALL.len()],
+    /// Model and media requests a handler took up (`count_model_request`):
+    /// what `errors_total` counts the failures of.
+    model_requests: AtomicU64,
     errors_total: AtomicU64,
     active_streams: AtomicI64,
     http2_requests: AtomicU64,
@@ -65,14 +126,16 @@ pub struct ProxyStats {
     overhead_hist: [AtomicU64; OVERHEAD_BUCKET_COUNT],
     /// Cumulative sum of recorded overhead, in µs (the histogram `_sum`).
     overhead_sum_us: AtomicU64,
-    /// Completed requests by final HTTP status class (`STATUS_CLASSES` order).
-    responses_by_class: [AtomicU64; 6],
-    /// Total request latency histogram (from when the gateway starts
-    /// forwarding, any wait for capacity included), cumulative per-bucket
-    /// counts against `DURATION_BOUNDS_MS` + overflow slot.
-    duration_hist: [AtomicU64; DURATION_BUCKET_COUNT],
-    /// Cumulative sum of recorded durations, in ms.
-    duration_sum_ms: AtomicU64,
+    /// Requests that ended, by `outcome_slot(surface, class, reason)`.
+    outcomes: [AtomicU64; OUTCOME_SLOTS],
+    /// Arrival to last byte, per `Surface`, in µs against `REQUEST_DURATION_BOUNDS_US`.
+    request_duration: SeriesHistograms<{ Surface::ALL.len() }, REQUEST_BUCKET_COUNT>,
+    /// MCP operations, per `(McpMethod, McpErrorType)`, in µs against
+    /// `REQUEST_DURATION_BOUNDS_US`.
+    mcp_operations: SeriesHistograms<MCP_SERIES, REQUEST_BUCKET_COUNT>,
+    /// Latency from forward start, per `ProviderLabel`, in ms against
+    /// `UPSTREAM_DURATION_BOUNDS_MS`.
+    upstream_duration: SeriesHistograms<{ ProviderLabel::COUNT }, UPSTREAM_BUCKET_COUNT>,
     /// Content bodies sent to admin-api, and their bytes as they travel
     /// (`PendingShare::content_weight`, or a blob's decoded bytes sent up by
     /// itself): every attempt counts, a resend included.
@@ -84,6 +147,18 @@ pub struct ProxyStats {
     /// Unix seconds of the last config sync answer that left this process
     /// nothing more to receive; 0 until the first.
     config_synced_at: AtomicU64,
+    /// Wall-clock Unix seconds the process started.
+    started_unix: f64,
+    /// Time to the first token of successful streamed answers a provider
+    /// gave, cumulative per-bucket counts against `TTFT_BOUNDS_US` + overflow.
+    /// Per `ProviderLabel`.
+    ttft: SeriesHistograms<{ ProviderLabel::COUNT }, TTFT_BUCKET_COUNT>,
+    /// Provider-counted tokens per `ProviderLabel`, in `catalog::TOKEN_TYPES`
+    /// order.
+    tokens: [[AtomicU64; 5]; ProviderLabel::COUNT],
+    /// Requests under a cache policy, by outcome, in `catalog::CACHE_OUTCOMES`
+    /// order.
+    cache_outcomes: [AtomicU64; 4],
 }
 
 impl Default for ProxyStats {
@@ -111,7 +186,8 @@ impl ProxyStats {
         let cpu_sampler = streamscope_core::cgroup::cpu_usage_usec().map(|u| (u, Instant::now()));
 
         Self {
-            requests_total: AtomicU64::new(0),
+            arrivals: std::array::from_fn(|_| AtomicU64::new(0)),
+            model_requests: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             active_streams: AtomicI64::new(0),
             http2_requests: AtomicU64::new(0),
@@ -122,13 +198,20 @@ impl ProxyStats {
             cpu_sampler: Mutex::new(cpu_sampler),
             overhead_hist: std::array::from_fn(|_| AtomicU64::new(0)),
             overhead_sum_us: AtomicU64::new(0),
-            responses_by_class: std::array::from_fn(|_| AtomicU64::new(0)),
-            duration_hist: std::array::from_fn(|_| AtomicU64::new(0)),
-            duration_sum_ms: AtomicU64::new(0),
+            outcomes: std::array::from_fn(|_| AtomicU64::new(0)),
+            request_duration: SeriesHistograms::new(),
+            mcp_operations: SeriesHistograms::new(),
+            upstream_duration: SeriesHistograms::new(),
             content_bodies_shipped: AtomicU64::new(0),
             content_bytes_shipped: AtomicU64::new(0),
             outbox_records_shipped: AtomicU64::new(0),
             config_synced_at: AtomicU64::new(0),
+            started_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64()),
+            ttft: SeriesHistograms::new(),
+            tokens: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            cache_outcomes: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -253,7 +336,9 @@ impl ProxyStats {
         let overhead_buckets = load_buckets(&self.overhead_hist);
 
         StatsSnapshot {
-            requests_total: self.requests_total.load(Ordering::Relaxed),
+            // The console's request rate: the model and media requests a
+            // handler took up, the ones `errors_total` counts the failures of.
+            requests_total: self.model_requests.load(Ordering::Relaxed),
             errors_total: self.errors_total.load(Ordering::Relaxed),
             active_streams: self.active_streams.load(Ordering::Relaxed),
             cpu_percent,
@@ -267,177 +352,177 @@ impl ProxyStats {
             overhead_buckets,
             overhead_sum_us: self.overhead_sum_us.load(Ordering::Relaxed),
             pending_audit_count: 0,
+            audit_held_total: crate::audit_room::held_total(),
+            audit_dropped_total: streamscope_core::audit::dropped_records(),
+            outbox_evicted_total: 0,
             cache: CacheStats::default(),
+            cache_lookups: self.cache_outcomes.each_ref().map(|n| n.load(Ordering::Relaxed)),
         }
     }
 
-    /// Render the proxy's Prometheus exposition into `buf`. The async-only
-    /// series (pending audit records) is appended by the HTTP handler.
+    /// Render the gateway's own series into `buf`: the request lifecycle,
+    /// what it shipped to admin-api, config sync and the process. The other
+    /// subsystems render their own (the `render_*` functions below).
     pub fn render_prometheus(&self, buf: &mut PromBuf) {
-        buf.family("streamscope_proxy_build_info", "gauge", "Build information (constant 1).");
-        buf.sample_u64(
-            "streamscope_proxy_build_info",
-            &[("version", streamscope_core::VERSION)],
-            1,
-        );
+        buf.family(&c::PROXY_BUILD_INFO);
+        buf.sample_u64(c::PROXY_BUILD_INFO.name, &[("version", streamscope_core::VERSION)], 1);
 
-        buf.family(
-            "streamscope_proxy_requests_total",
-            "counter",
-            "LLM and media requests received.",
-        );
-        buf.sample_u64(
-            "streamscope_proxy_requests_total",
-            &[],
-            self.requests_total.load(Ordering::Relaxed),
-        );
+        labelled(buf, &c::PROXY_REQUESTS_TOTAL, "surface", &c::SURFACES, &self.arrivals);
+        self.render_outcomes(buf);
 
-        buf.family(
-            "streamscope_proxy_errors_total",
-            "counter",
-            "Requests that failed in the gateway or upstream.",
-        );
-        buf.sample_u64(
-            "streamscope_proxy_errors_total",
-            &[],
-            self.errors_total.load(Ordering::Relaxed),
-        );
-
-        buf.family(
-            "streamscope_proxy_content_bodies_shipped_total",
-            "counter",
-            "Content bodies (messages, tool sets, system prompts, media) sent to admin-api, every attempt counted.",
-        );
-        buf.sample_u64(
-            "streamscope_proxy_content_bodies_shipped_total",
-            &[],
-            self.content_bodies_shipped.load(Ordering::Relaxed),
-        );
-        buf.family(
-            "streamscope_proxy_content_bytes_shipped_total",
-            "counter",
-            "Bytes of the content bodies sent to admin-api as they travel (inside an ingest request, or a media file sent up by itself), every attempt counted.",
-        );
-        buf.sample_u64(
-            "streamscope_proxy_content_bytes_shipped_total",
-            &[],
-            self.content_bytes_shipped.load(Ordering::Relaxed),
-        );
-
-        buf.family(
-            "streamscope_proxy_outbox_shipped_records_total",
-            "counter",
-            "Audit records admin-api answered for (stored, or refused for their data) and removed from the outbox.",
-        );
-        buf.sample_u64(
-            "streamscope_proxy_outbox_shipped_records_total",
-            &[],
-            self.outbox_records_shipped.load(Ordering::Relaxed),
-        );
-
-        buf.family(
-            "streamscope_proxy_config_synced_timestamp_seconds",
-            "gauge",
-            "Unix time of the last config sync answer that left this gateway nothing more to receive; 0 from its start until the first.",
-        );
-        buf.sample_u64(
-            "streamscope_proxy_config_synced_timestamp_seconds",
-            &[],
-            self.config_synced_at.load(Ordering::Relaxed),
-        );
-
-        buf.family(
-            "streamscope_proxy_http_requests_total",
-            "counter",
-            "Requests by client HTTP protocol.",
-        );
-        buf.sample_u64(
-            "streamscope_proxy_http_requests_total",
-            &[("proto", "h2")],
-            self.http2_requests.load(Ordering::Relaxed),
-        );
-        buf.sample_u64(
-            "streamscope_proxy_http_requests_total",
-            &[("proto", "http/1.1")],
-            self.http11_requests.load(Ordering::Relaxed),
-        );
-
-        buf.family(
-            "streamscope_proxy_responses_total",
-            "counter",
-            "Finalized requests by HTTP status class. Requests rejected before the upstream forward (auth, rate limit, routing) count in requests/errors totals only, so the sum here is <= requests_total.",
-        );
-        for (i, class) in STATUS_CLASSES.iter().enumerate() {
-            buf.sample_u64(
-                "streamscope_proxy_responses_total",
-                &[("class", class)],
-                self.responses_by_class[i].load(Ordering::Relaxed),
-            );
+        buf.family(&c::PROXY_HTTP_REQUESTS_TOTAL);
+        for (proto, n) in [("h2", &self.http2_requests), ("http/1.1", &self.http11_requests)] {
+            buf.sample_u64(c::PROXY_HTTP_REQUESTS_TOTAL.name, &[("proto", proto)], n.load(Ordering::Relaxed));
         }
 
-        buf.family(
-            "streamscope_proxy_active_streams",
-            "gauge",
-            "Streaming responses currently in flight.",
-        );
-        buf.sample_i64(
-            "streamscope_proxy_active_streams",
-            &[],
-            self.active_streams.load(Ordering::Relaxed),
-        );
+        buf.family(&c::PROXY_ACTIVE_STREAMS);
+        buf.sample_i64(c::PROXY_ACTIVE_STREAMS.name, &[], self.active_streams.load(Ordering::Relaxed));
 
-        write_histogram_us(
+        write_histogram_scaled(
             buf,
-            "streamscope_proxy_overhead_seconds",
-            "Gateway processing overhead (auth + transforms + routing), excluding the upstream call.",
+            &c::PROXY_OVERHEAD_SECONDS,
             &OVERHEAD_BOUNDS_US,
             &load_buckets(&self.overhead_hist),
             self.overhead_sum_us.load(Ordering::Relaxed),
+            1e6,
         );
+        self.request_duration.render(buf, &c::PROXY_REQUEST_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {
+            vec![("surface", c::SURFACES[s])]
+        });
+        self.upstream_duration.render(buf, &c::PROXY_UPSTREAM_DURATION_SECONDS, &UPSTREAM_DURATION_BOUNDS_MS, 1e3, |p| {
+            vec![("provider", c::PROVIDERS[p])]
+        });
+        self.ttft.render(buf, &c::PROXY_TIME_TO_FIRST_TOKEN_SECONDS, &TTFT_BOUNDS_US, 1e6, |p| {
+            vec![("provider", c::PROVIDERS[p])]
+        });
 
-        write_histogram_ms(
-            buf,
-            "streamscope_proxy_request_duration_seconds",
-            "Total request latency measured from when the gateway starts forwarding, including any wait for upstream capacity.",
-            &DURATION_BOUNDS_MS,
-            &load_buckets(&self.duration_hist),
-            self.duration_sum_ms.load(Ordering::Relaxed),
-        );
+        buf.family(&c::PROXY_TOKENS_TOTAL);
+        for (provider, counts) in c::PROVIDERS.iter().zip(&self.tokens) {
+            for (token_type, n) in c::TOKEN_TYPES.iter().zip(counts) {
+                let n = n.load(Ordering::Relaxed);
+                if n > 0 {
+                    buf.sample_u64(
+                        c::PROXY_TOKENS_TOTAL.name,
+                        &[("provider", provider), ("token_type", token_type)],
+                        n,
+                    );
+                }
+            }
+        }
+        labelled(buf, &c::PROXY_CACHE_LOOKUPS_TOTAL, "outcome", &c::CACHE_OUTCOMES, &self.cache_outcomes);
+
+        counter(buf, &c::PROXY_CONTENT_BODIES_SHIPPED_TOTAL, self.content_bodies_shipped.load(Ordering::Relaxed));
+        counter(buf, &c::PROXY_CONTENT_SHIPPED_BYTES_TOTAL, self.content_bytes_shipped.load(Ordering::Relaxed));
+        counter(buf, &c::PROXY_OUTBOX_SHIPPED_RECORDS_TOTAL, self.outbox_records_shipped.load(Ordering::Relaxed));
+        gauge(buf, &c::PROXY_CONFIG_SYNCED_TIMESTAMP_SECONDS, self.config_synced_at.load(Ordering::Relaxed));
+        // Decided where the sync applies an answer, read where it is kept.
+        counter(buf, &c::PROXY_CONFIG_REFUSED_BODIES_TOTAL, crate::sync_v2::refused_bodies());
+        gauge(buf, &c::PROXY_CONFIG_RESTART_PENDING, u64::from(crate::config_snapshot::restart_pending()));
+
+        self.mcp_operations.render(buf, &c::PROXY_MCP_OPERATION_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {
+            let (method, error_type) = (s / McpErrorType::ALL.len(), s % McpErrorType::ALL.len());
+            vec![("mcp_method", c::MCP_METHODS[method]), ("error_type", c::MCP_ERROR_TYPES[error_type])]
+        });
+
+        buf.family(&c::PROXY_PROCESS_START_TIME_SECONDS);
+        buf.sample_f64(c::PROXY_PROCESS_START_TIME_SECONDS.name, &[], self.started_unix);
 
         // Process resources: per-cgroup form only (the per-process signal a
         // scraper expects) — never the appliance's host-wide memory mode, which
         // stays a heartbeat/dashboard concern. Lines are omitted off-cgroup.
         if let Some(usec) = streamscope_core::cgroup::cpu_usage_usec() {
-            buf.family(
-                "streamscope_proxy_cpu_seconds_total",
-                "counter",
-                "Cumulative cgroup CPU time.",
-            );
-            buf.sample_f64("streamscope_proxy_cpu_seconds_total", &[], usec as f64 / 1e6);
+            buf.family(&c::PROXY_CPU_SECONDS_TOTAL);
+            buf.sample_f64(c::PROXY_CPU_SECONDS_TOTAL.name, &[], usec as f64 / 1e6);
         }
         if let Some(bytes) = streamscope_core::cgroup::memory_working_set_bytes() {
-            buf.family(
-                "streamscope_proxy_memory_working_set_bytes",
-                "gauge",
-                "Cgroup memory working set.",
-            );
-            buf.sample_u64("streamscope_proxy_memory_working_set_bytes", &[], bytes);
+            gauge(buf, &c::PROXY_MEMORY_WORKING_SET_BYTES, bytes);
         }
         if let Some(bytes) = streamscope_core::cgroup::memory_limit_bytes() {
-            buf.family(
-                "streamscope_proxy_memory_limit_bytes",
-                "gauge",
-                "Cgroup memory limit (memory.max).",
-            );
-            buf.sample_u64("streamscope_proxy_memory_limit_bytes", &[], bytes);
+            gauge(buf, &c::PROXY_MEMORY_LIMIT_BYTES, bytes);
         }
+    }
 
-        buf.family("streamscope_proxy_uptime_seconds", "gauge", "Seconds since process start.");
-        buf.sample_u64(
-            "streamscope_proxy_uptime_seconds",
-            &[],
-            self.startup_time.elapsed().as_secs(),
-        );
+    /// The outcome counter: every `(surface, class, origin, reason)` that
+    /// counted anything — a series appears on its first request.
+    fn render_outcomes(&self, buf: &mut PromBuf) {
+        buf.family(&c::PROXY_REQUEST_OUTCOMES_TOTAL);
+        for surface in Surface::ALL {
+            for (class, class_label) in c::STATUS_CLASSES.iter().enumerate() {
+                for reason in Reason::ALL {
+                    let n = self.outcomes[outcome_slot(surface, class, reason)].load(Ordering::Relaxed);
+                    if n > 0 {
+                        buf.sample_u64(
+                            c::PROXY_REQUEST_OUTCOMES_TOTAL.name,
+                            &[
+                                ("surface", surface.as_str()),
+                                ("class", class_label),
+                                ("origin", reason.origin().as_str()),
+                                ("reason", reason.as_str()),
+                            ],
+                            n,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Count what a finalized LLM request's record says ([`Completion`]).
+    fn count_completion(&self, completion: &Completion) {
+        if let Some(outcome) = completion.cache_outcome
+            && let Some(i) = c::CACHE_OUTCOMES.iter().position(|o| *o == outcome.as_str())
+        {
+            self.cache_outcomes[i].fetch_add(1, Ordering::Relaxed);
+        }
+        // An answer served from the cache asked no provider: its tokens, its
+        // latency and its first token are not a provider's.
+        if completion.served_from_cache() {
+            return;
+        }
+        let provider = completion.provider.index();
+        for (total, n) in self.tokens[provider].iter().zip(completion.tokens) {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        // An exchange another gateway forwarded (`/v1/analyze`) reports the
+        // provider's counts, never timings this gateway did not take.
+        if !completion.forwarded {
+            return;
+        }
+        self.upstream_duration.record(provider, &UPSTREAM_DURATION_BOUNDS_MS, completion.upstream_ms);
+        if completion.stream && (200..300).contains(&completion.status_code) && completion.ttft_ms > 0 {
+            self.ttft.record(provider, &TTFT_BOUNDS_US, completion.ttft_ms.saturating_mul(1000));
+        }
+    }
+}
+
+/// One unlabelled counter family with its value.
+fn counter(buf: &mut PromBuf, family: &c::Family, value: u64) {
+    buf.family(family);
+    buf.sample_u64(family.name, &[], value);
+}
+
+/// One unlabelled gauge family with its value.
+pub(crate) fn gauge(buf: &mut PromBuf, family: &c::Family, value: u64) {
+    buf.family(family);
+    buf.sample_u64(family.name, &[], value);
+}
+
+/// One family with one label, a sample per value, read from `counts` in the
+/// same order as `values`.
+fn labelled(buf: &mut PromBuf, family: &c::Family, label: &str, values: &[&str], counts: &[AtomicU64]) {
+    buf.family(family);
+    for (value, n) in values.iter().zip(counts) {
+        buf.sample_u64(family.name, &[(label, value)], n.load(Ordering::Relaxed));
+    }
+}
+
+/// One family with one label, a sample per value from plain numbers.
+fn labelled_values(buf: &mut PromBuf, family: &c::Family, label: &str, values: &[&str], counts: &[u64]) {
+    buf.family(family);
+    for (value, n) in values.iter().zip(counts) {
+        buf.sample_u64(family.name, &[(label, value)], *n);
     }
 }
 
@@ -450,54 +535,104 @@ pub fn render_gate_prometheus(
     buf: &mut PromBuf,
     gate: &streamscope_core::proxy::dispatch_gate::GateStats,
 ) {
-    buf.family(
-        "streamscope_proxy_dispatch_held_total",
-        "counter",
-        "Requests held for upstream capacity since this replica started.",
-    );
-    buf.sample_u64("streamscope_proxy_dispatch_held_total", &[], gate.held_total);
+    counter(buf, &c::PROXY_DISPATCH_HELD_TOTAL, gate.held_total);
+    // In `catalog::DISPATCH_REFUSAL_REASONS` order.
+    let refused = [gate.shed_total, gate.timeout_total, gate.overloaded_total, gate.shutting_down_total, gate.superseded_total];
+    labelled_values(buf, &c::PROXY_DISPATCH_REFUSED_TOTAL, "reason", &c::DISPATCH_REFUSAL_REASONS, &refused);
+    gauge(buf, &c::PROXY_DISPATCH_QUEUE_DEPTH, gate.queue_depth);
+    gauge(buf, &c::PROXY_DISPATCH_IN_FLIGHT, gate.in_flight);
+    // Both outcomes on every scrape, an empty one at zero.
+    buf.family(&c::PROXY_DISPATCH_WAIT_SECONDS);
+    for (outcome, wait) in c::DISPATCH_WAIT_OUTCOMES.iter().zip(&gate.wait) {
+        let (bounds_secs, cumulative, total) = scaled(&DISPATCH_WAIT_BOUNDS_US, &wait.buckets, 1e6);
+        buf.histogram_series(
+            &c::PROXY_DISPATCH_WAIT_SECONDS,
+            &[("outcome", outcome)],
+            &bounds_secs,
+            &cumulative,
+            wait.sum_us as f64 / 1e6,
+            total,
+        );
+    }
+}
 
-    buf.family(
-        "streamscope_proxy_dispatch_shed_total",
-        "counter",
-        "Requests refused at once because their priority class is not queued.",
-    );
-    buf.sample_u64("streamscope_proxy_dispatch_shed_total", &[], gate.shed_total);
+/// What the gateway knows about the engines and targets behind it, read at
+/// scrape time.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UpstreamGauges {
+    /// Cumulative, in `catalog::ENGINE_READ_RESULTS` order.
+    pub engine_reads: [u64; 3],
+    pub engine_quiet_endpoints: u64,
+    /// Learned windows per state, in `catalog::ADAPTIVE_STATES` order.
+    pub adaptive_windows: [u64; 9],
+    /// Every window's since the process started, removed ones included, in
+    /// `catalog::ADAPTIVE_DECISIONS` order.
+    pub adaptive_decisions: [u64; 5],
+    pub breakers: streamscope_core::proxy::health::BreakerStats,
+}
 
-    buf.family(
-        "streamscope_proxy_dispatch_timeout_total",
-        "counter",
-        "Requests refused after waiting for capacity without getting any.",
-    );
-    buf.sample_u64("streamscope_proxy_dispatch_timeout_total", &[], gate.timeout_total);
+impl UpstreamGauges {
+    /// Read the gate, the engine poll and the breakers now. The gate's
+    /// `snapshot` leaves the heartbeat's peaks alone.
+    pub fn read(
+        gate: &streamscope_core::proxy::dispatch_gate::DispatchGate,
+        registry: &streamscope_core::config::Registry,
+        breaker: &streamscope_core::proxy::health::CircuitBreaker,
+    ) -> Self {
+        // One snapshot for both readings: each clones the gate's maps under
+        // the lock the dispatch path takes.
+        let snapshot = gate.snapshot();
+        let mut out = Self {
+            engine_reads: streamscope_core::proxy::qos_metrics::engine_reads(),
+            engine_quiet_endpoints: streamscope_core::proxy::qos_metrics::quiet_endpoints(&snapshot.engine, registry),
+            breakers: breaker.stats(),
+            ..Self::default()
+        };
+        for status in snapshot.adaptive.values() {
+            if let Some(i) = c::ADAPTIVE_STATES.iter().position(|s| *s == status.state.as_str()) {
+                out.adaptive_windows[i] += 1;
+            }
+        }
+        // The process's total, removed windows included: a sum over the live
+        // windows alone would fall when one goes.
+        let d = gate.adaptive_decisions_total();
+        // In `catalog::ADAPTIVE_DECISIONS` order.
+        out.adaptive_decisions = [d.grew, d.stepped_down, d.cut_preemption, d.cut_kv_full, d.idle_restarts];
+        out
+    }
+}
 
-    buf.family(
-        "streamscope_proxy_dispatch_overloaded_total",
-        "counter",
-        "Requests refused because this replica was already holding as many as it may.",
+/// Append the engine-reading, learned-limit and breaker series.
+pub fn render_upstream_prometheus(buf: &mut PromBuf, g: &UpstreamGauges) {
+    labelled_values(buf, &c::PROXY_ENGINE_READS_TOTAL, "result", &c::ENGINE_READ_RESULTS, &g.engine_reads);
+    gauge(buf, &c::PROXY_ENGINE_QUIET_ENDPOINTS, g.engine_quiet_endpoints);
+    labelled_values(buf, &c::PROXY_ADAPTIVE_WINDOWS, "state", &c::ADAPTIVE_STATES, &g.adaptive_windows);
+    labelled_values(buf, &c::PROXY_ADAPTIVE_DECISIONS_TOTAL, "decision", &c::ADAPTIVE_DECISIONS, &g.adaptive_decisions);
+    labelled_values(buf, &c::PROXY_UPSTREAM_BREAKERS, "state", &["open", "half_open"], &[g.breakers.open, g.breakers.half_open]);
+    labelled_values(
+        buf,
+        &c::PROXY_UPSTREAM_BREAKER_TRANSITIONS_TOTAL,
+        "transition",
+        &c::BREAKER_TRANSITIONS,
+        &g.breakers.transitions,
     );
-    buf.sample_u64("streamscope_proxy_dispatch_overloaded_total", &[], gate.overloaded_total);
+}
 
-    buf.family(
-        "streamscope_proxy_dispatch_superseded_total",
-        "counter",
-        "Waiting requests replaced by the same request sent again by its client.",
-    );
-    buf.sample_u64("streamscope_proxy_dispatch_superseded_total", &[], gate.superseded_total);
-
-    buf.family(
-        "streamscope_proxy_dispatch_queue_depth",
-        "gauge",
-        "Requests waiting for capacity right now.",
-    );
-    buf.sample_u64("streamscope_proxy_dispatch_queue_depth", &[], gate.queue_depth);
-
-    buf.family(
-        "streamscope_proxy_dispatch_in_flight",
-        "gauge",
-        "Requests this replica currently has in flight at capacity-limited endpoints.",
-    );
-    buf.sample_u64("streamscope_proxy_dispatch_in_flight", &[], gate.in_flight);
+/// Append the built-in web tools' series: the fetch memory budget and the
+/// extraction queue.
+pub fn render_web_prometheus(buf: &mut PromBuf) {
+    let memory = streamscope_core::web::fetch_memory::FetchMemory::global();
+    gauge(buf, &c::PROXY_WEB_FETCH_MEMORY_HELD_BYTES, memory.held_bytes());
+    gauge(buf, &c::PROXY_WEB_FETCH_MEMORY_LIMIT_BYTES, memory.limit_bytes());
+    let (busy, exceeded) = memory.refusals();
+    labelled_values(buf, &c::PROXY_WEB_FETCH_MEMORY_REFUSALS_TOTAL, "reason", &["busy", "exceeded"], &[busy, exceeded]);
+    gauge(buf, &c::PROXY_WEB_EXTRACTIONS_QUEUED, streamscope_core::web::fetch::extractions_queued());
+    buf.family(&c::PROXY_WEB_OPERATIONS_TOTAL);
+    for (operation, results) in c::WEB_OPERATIONS.iter().zip(streamscope_core::web::service::operation_counts()) {
+        for (result, n) in c::WEB_OPERATION_RESULTS.iter().zip(results) {
+            buf.sample_u64(c::PROXY_WEB_OPERATIONS_TOTAL.name, &[("operation", operation), ("result", result)], n);
+        }
+    }
 }
 
 /// What the gateway holds per user and per session, read at scrape time.
@@ -505,6 +640,8 @@ pub struct StateGauges {
     pub detector_held_bytes: u64,
     pub detector_turns: u64,
     pub detector_users: u64,
+    /// CUMULATIVE users evicted at the detector's cap.
+    pub detector_evicted_users: u64,
     /// The fleet usage counters held: `(cumulative, reported, authoritative)`.
     pub usage_counters: (u64, u64, u64),
     pub mcp_sessions: u64,
@@ -517,235 +654,107 @@ pub struct StateGauges {
 }
 
 /// Append the per-user state series: gauges of what each bounded map holds
-/// now, and the MCP session maps' cumulative cap refusals.
+/// now, and the cumulative refusals and evictions at their caps.
 pub fn render_state_prometheus(buf: &mut PromBuf, g: &StateGauges) {
-    let gauges: [(&str, &str, u64); 8] = [
-        (
-            "streamscope_proxy_session_detector_held_bytes",
-            "Bytes the session detector's recorded turns hold (capped by SESSION_DETECTOR_MAX_MB, or a share of the memory limit).",
-            g.detector_held_bytes,
-        ),
-        (
-            "streamscope_proxy_session_detector_turns",
-            "Turns the session detector holds, across every user.",
-            g.detector_turns,
-        ),
-        (
-            "streamscope_proxy_session_detector_users",
-            "User-and-key pairs the session detector holds turns for.",
-            g.detector_users,
-        ),
-        (
-            "streamscope_proxy_mcp_sessions",
-            "MCP client sessions this gateway holds.",
-            g.mcp_sessions,
-        ),
-        (
-            "streamscope_proxy_mcp_upstream_sessions",
-            "Upstream MCP session ids held for client sessions, one per upstream a session reached.",
-            g.mcp_upstream_sessions,
-        ),
-        (
-            "streamscope_proxy_mcp_upstream_handshakes",
-            "Upstream MCP connections the gateway opened on its own behalf, one per user, upstream and protocol era.",
-            g.mcp_upstream_handshakes,
-        ),
-        (
-            "streamscope_proxy_mcp_upstream_eras",
-            "MCP upstreams whose protocol era is known, per tenant.",
-            g.mcp_upstream_eras,
-        ),
-        (
-            "streamscope_proxy_mcp_upstream_listeners",
-            "Long-lived upstream MCP notification streams this gateway holds open.",
-            g.mcp_upstream_listeners,
-        ),
-    ];
-    for (name, help, value) in gauges {
-        buf.family(name, "gauge", help);
-        buf.sample_u64(name, &[], value);
+    for (family, value) in [
+        (&c::PROXY_SESSION_DETECTOR_HELD_BYTES, g.detector_held_bytes),
+        (&c::PROXY_SESSION_DETECTOR_TURNS, g.detector_turns),
+        (&c::PROXY_SESSION_DETECTOR_USERS, g.detector_users),
+        (&c::PROXY_MCP_SESSIONS, g.mcp_sessions),
+        (&c::PROXY_MCP_UPSTREAM_SESSIONS, g.mcp_upstream_sessions),
+        (&c::PROXY_MCP_UPSTREAM_HANDSHAKES, g.mcp_upstream_handshakes),
+        (&c::PROXY_MCP_UPSTREAM_ERAS, g.mcp_upstream_eras),
+        (&c::PROXY_MCP_UPSTREAM_LISTENERS, g.mcp_upstream_listeners),
+    ] {
+        gauge(buf, family, value);
     }
+    counter(buf, &c::PROXY_SESSION_DETECTOR_EVICTED_USERS_TOTAL, g.detector_evicted_users);
 
-    buf.family(
-        "streamscope_proxy_usage_counters",
-        "gauge",
-        "Fleet usage counters this gateway holds, by map: its own cumulatives, what admin-api last answered for them, and the fleet totals it received.",
-    );
     let (cumulative, reported, authoritative) = g.usage_counters;
-    for (map, value) in [("cumulative", cumulative), ("reported", reported), ("authoritative", authoritative)] {
-        buf.sample_u64("streamscope_proxy_usage_counters", &[("map", map)], value);
-    }
-
-    buf.family(
-        "streamscope_proxy_mcp_session_cap_drops_total",
-        "counter",
-        "New entries an MCP session map refused at its cap (MCP_SESSION_MAX_ENTRIES), by map.",
+    labelled_values(
+        buf,
+        &c::PROXY_USAGE_COUNTERS,
+        "map",
+        &["cumulative", "reported", "authoritative"],
+        &[cumulative, reported, authoritative],
     );
+
+    buf.family(&c::PROXY_MCP_SESSION_CAP_DROPS_TOTAL);
     for &(map, value) in &g.mcp_cap_drops {
-        buf.sample_u64("streamscope_proxy_mcp_session_cap_drops_total", &[("map", map)], value);
+        buf.sample_u64(c::PROXY_MCP_SESSION_CAP_DROPS_TOTAL.name, &[("map", map)], value);
     }
 
     // The process-wide record of what the content store holds is read where
     // it lives, not carried through the gauges.
     let known = streamscope_core::proxy::known_bodies::stats();
-    buf.family(
-        "streamscope_proxy_known_bodies",
-        "gauge",
-        "Conversation messages and tool sets this gateway knows the content store holds: named by key in an audit record, not carried again.",
-    );
-    buf.sample_u64("streamscope_proxy_known_bodies", &[], known.entries);
-    buf.family(
-        "streamscope_proxy_known_body_lookups_total",
-        "counter",
-        "Captured history messages and tool sets looked up among the known bodies, by result.",
-    );
-    buf.sample_u64("streamscope_proxy_known_body_lookups_total", &[("result", "hit")], known.hits);
-    buf.sample_u64("streamscope_proxy_known_body_lookups_total", &[("result", "miss")], known.misses);
-    buf.family(
-        "streamscope_proxy_known_bodies_removed_total",
-        "counter",
-        "Known bodies removed because the outbox or admin-api no longer holds them.",
-    );
-    buf.sample_u64("streamscope_proxy_known_bodies_removed_total", &[], known.removed);
+    gauge(buf, &c::PROXY_KNOWN_BODIES, known.entries);
+    labelled_values(buf, &c::PROXY_KNOWN_BODY_LOOKUPS_TOTAL, "result", &["hit", "miss"], &[known.hits, known.misses]);
+    counter(buf, &c::PROXY_KNOWN_BODIES_REMOVED_TOTAL, known.removed);
 
-    buf.family(
-        "streamscope_proxy_audit_held_requests_total",
-        "counter",
-        "Requests held before admission until the audit pipeline had room for their record (AUDIT_FAIL_MODE=closed).",
+    labelled_values(
+        buf,
+        &c::PROXY_MCP_LISTENER_RECONNECTS_TOTAL,
+        "result",
+        &c::MCP_LISTENER_RESULTS,
+        &crate::mcp::upstream_listen::attempt_ends(),
     );
-    buf.sample_u64("streamscope_proxy_audit_held_requests_total", &[], crate::audit_room::held_total());
-    buf.family(
-        "streamscope_proxy_audit_dropped_records_total",
-        "counter",
-        "Audit records dropped because their channel was full: a request's under AUDIT_FAIL_MODE=open, an upstream MCP event's in either mode.",
-    );
-    buf.sample_u64("streamscope_proxy_audit_dropped_records_total", &[], streamscope_core::audit::dropped_records());
+
+    counter(buf, &c::PROXY_AUDIT_HELD_REQUESTS_TOTAL, crate::audit_room::held_total());
+    counter(buf, &c::PROXY_AUDIT_DROPPED_RECORDS_TOTAL, streamscope_core::audit::dropped_records());
 }
 
 /// Append the response-cache series. Separate from
 /// [`ProxyStats::render_prometheus`] because the cache owns this state, not
 /// `ProxyStats` — same reason the heartbeat fills `StatsSnapshot::cache` in.
 pub fn render_cache_prometheus(buf: &mut PromBuf, cache: &CacheStats) {
-    buf.family(
-        "streamscope_proxy_cache_entries",
-        "gauge",
-        "Responses currently held in the in-memory response cache.",
-    );
-    buf.sample_u64("streamscope_proxy_cache_entries", &[], cache.entries);
-
-    buf.family(
-        "streamscope_proxy_cache_bytes",
-        "gauge",
-        "Bytes those cached responses account for.",
-    );
-    buf.sample_u64("streamscope_proxy_cache_bytes", &[], cache.bytes);
-
-    buf.family(
-        "streamscope_proxy_cache_max_bytes",
-        "gauge",
-        "Global byte ceiling the cache enforces: RESPONSE_CACHE_MAX_MB, or by default a share of the replica's memory limit.",
-    );
-    buf.sample_u64("streamscope_proxy_cache_max_bytes", &[], cache.max_bytes);
-
-    buf.family(
-        "streamscope_proxy_cache_semantic_vectors",
-        "gauge",
-        "Prompt vectors indexed for semantic matching. Exceeding cache_entries \
-         proves vectors are outliving their entries; a smaller leak hides \
-         inside the exact-mode entries, which carry no vector.",
-    );
-    buf.sample_u64(
-        "streamscope_proxy_cache_semantic_vectors",
-        &[],
-        cache.semantic_vectors,
-    );
-
-    buf.family(
-        "streamscope_proxy_cache_semantic_buckets",
-        "gauge",
-        "Distinct prefix buckets holding those vectors.",
-    );
-    buf.sample_u64(
-        "streamscope_proxy_cache_semantic_buckets",
-        &[],
-        cache.semantic_buckets,
-    );
-
-    buf.family(
-        "streamscope_proxy_cache_stores_total",
-        "counter",
-        "Responses admitted to the cache.",
-    );
-    buf.sample_u64("streamscope_proxy_cache_stores_total", &[], cache.stores_total);
-
-    buf.family(
-        "streamscope_proxy_cache_evictions_total",
-        "counter",
-        "Entries dropped to make room for a new one — the cache is undersized \
-         for its traffic when this rises against flat cache_entries.",
-    );
-    buf.sample_u64(
-        "streamscope_proxy_cache_evictions_total",
-        &[],
-        cache.evictions_total,
-    );
-
-    buf.family(
-        "streamscope_proxy_cache_expired_total",
-        "counter",
-        "Entries dropped for reaching their TTL.",
-    );
-    buf.sample_u64("streamscope_proxy_cache_expired_total", &[], cache.expired_total);
+    for (family, value) in [
+        (&c::PROXY_CACHE_ENTRIES, cache.entries),
+        (&c::PROXY_CACHE_BYTES, cache.bytes),
+        (&c::PROXY_CACHE_MAX_BYTES, cache.max_bytes),
+        (&c::PROXY_CACHE_SEMANTIC_VECTORS, cache.semantic_vectors),
+        (&c::PROXY_CACHE_SEMANTIC_BUCKETS, cache.semantic_buckets),
+    ] {
+        gauge(buf, family, value);
+    }
+    counter(buf, &c::PROXY_CACHE_STORES_TOTAL, cache.stores_total);
+    counter(buf, &c::PROXY_CACHE_EVICTIONS_TOTAL, cache.evictions_total);
+    counter(buf, &c::PROXY_CACHE_EXPIRED_TOTAL, cache.expired_total);
 }
 
-/// Write one histogram family from per-bucket counts (`counts.len() ==
-/// bounds.len() + 1`, last slot = overflow) with bounds in µs.
-fn write_histogram_us(
-    buf: &mut PromBuf,
-    name: &str,
-    help: &str,
-    bounds: &[u64],
-    counts: &[u64],
-    sum_raw: u64,
-) {
-    write_histogram_scaled(buf, name, help, bounds, counts, sum_raw, 1e-6);
-}
-
-/// Same as [`write_histogram_us`] with bounds/sum in ms.
-fn write_histogram_ms(
-    buf: &mut PromBuf,
-    name: &str,
-    help: &str,
-    bounds: &[u64],
-    counts: &[u64],
-    sum_raw: u64,
-) {
-    write_histogram_scaled(buf, name, help, bounds, counts, sum_raw, 1e-3);
-}
-
-fn write_histogram_scaled(
-    buf: &mut PromBuf,
-    name: &str,
-    help: &str,
-    bounds: &[u64],
-    counts: &[u64],
-    sum_raw: u64,
-    unit_to_secs: f64,
-) {
-    let bounds_secs: Vec<f64> = bounds.iter().map(|b| *b as f64 * unit_to_secs).collect();
+/// Per-bucket counts (`counts.len() == bounds.len() + 1`, last slot =
+/// overflow) as the exposition writes them: the bounds in seconds, the
+/// cumulative count at each, and the total.
+fn scaled(bounds: &[u64], counts: &[u64], units_per_sec: f64) -> (Vec<f64>, Vec<u64>, u64) {
+    let bounds_secs: Vec<f64> = bounds.iter().map(|b| *b as f64 / units_per_sec).collect();
     let mut cumulative = Vec::with_capacity(bounds.len());
     let mut acc = 0u64;
-    for &c in &counts[..bounds.len()] {
-        acc += c;
+    for &count in &counts[..bounds.len()] {
+        acc += count;
         cumulative.push(acc);
     }
-    let total = acc + counts[bounds.len()];
-    buf.histogram(name, help, &bounds_secs, &cumulative, sum_raw as f64 * unit_to_secs, total);
+    (bounds_secs, cumulative, acc + counts[bounds.len()])
+}
+
+/// Write one unlabelled histogram family from per-bucket counts, bounds and
+/// sum in a unit `units_per_sec` of which make a second (division keeps a
+/// decimal bound such as 0.025 exact in the text).
+fn write_histogram_scaled(
+    buf: &mut PromBuf,
+    family: &c::Family,
+    bounds: &[u64],
+    counts: &[u64],
+    sum_raw: u64,
+    units_per_sec: f64,
+) {
+    let (bounds_secs, cumulative, total) = scaled(bounds, counts, units_per_sec);
+    buf.histogram(family, &bounds_secs, &cumulative, sum_raw as f64 / units_per_sec, total);
 }
 
 impl ProxyStatsTrait for ProxyStats {
     #[inline]
-    fn inc_requests(&self) { self.requests_total.fetch_add(1, Ordering::Relaxed); }
+    fn record_arrival(&self, surface: Surface) { self.arrivals[surface.index()].fetch_add(1, Ordering::Relaxed); }
+    #[inline]
+    fn count_model_request(&self) { self.model_requests.fetch_add(1, Ordering::Relaxed); }
     #[inline]
     fn inc_errors(&self) { self.errors_total.fetch_add(1, Ordering::Relaxed); }
     #[inline]
@@ -759,16 +768,27 @@ impl ProxyStatsTrait for ProxyStats {
     #[inline]
     fn record_overhead_us(&self, us: u64) { self.record_overhead_us(us); }
     #[inline]
-    fn record_request_outcome(&self, status_code: u16, total_ms: Option<u64>) {
-        let class_idx = match status_code / 100 {
-            c @ 1..=5 => (c - 1) as usize,
-            _ => 5,
-        };
-        self.responses_by_class[class_idx].fetch_add(1, Ordering::Relaxed);
-        if let Some(ms) = total_ms {
-            let idx = bucket_index(&DURATION_BOUNDS_MS, ms);
-            self.duration_hist[idx].fetch_add(1, Ordering::Relaxed);
-            self.duration_sum_ms.fetch_add(ms, Ordering::Relaxed);
+    fn record_completion(&self, completion: &Completion) {
+        self.count_completion(completion);
+    }
+    #[inline]
+    fn record_upstream_duration(&self, provider: ProviderLabel, total_ms: u64) {
+        self.upstream_duration.record(provider.index(), &UPSTREAM_DURATION_BOUNDS_MS, total_ms);
+    }
+    #[inline]
+    fn record_request_end(&self, end: &RequestEnd) {
+        self.outcomes[outcome_slot(end.surface, end.class.min(c::STATUS_CLASSES.len() - 1), end.reason)]
+            .fetch_add(1, Ordering::Relaxed);
+        // A notification channel lasts as long as its client listens: it is
+        // a request that ended, not a time anyone waited.
+        if !end.timed {
+            return;
+        }
+        let us = u64::try_from(end.duration.as_micros()).unwrap_or(u64::MAX);
+        self.request_duration.record(end.surface.index(), &REQUEST_DURATION_BOUNDS_US, us);
+        if let Some(method) = end.mcp_method {
+            let series = method.index() * McpErrorType::ALL.len() + McpErrorType::of(end.reason).index();
+            self.mcp_operations.record(series, &REQUEST_DURATION_BOUNDS_US, us);
         }
     }
 }
@@ -806,16 +826,30 @@ pub struct StatsSnapshot {
     /// report after snapshot() returns. 0 in any non-heartbeat context.
     #[serde(default)]
     pub pending_audit_count: u64,
+    /// Requests that waited for audit room (`audit_room::held_total`),
+    /// cumulative.
+    pub audit_held_total: u64,
+    /// Audit records dropped on a full channel (`audit::dropped_records`),
+    /// cumulative.
+    pub audit_dropped_total: u64,
+    /// Audit records the outbox evicted at its cap, cumulative. The outbox is
+    /// the edge link's, so — like `pending_audit_count` — the state report
+    /// sets it after `snapshot()` returns; 0 in any other context.
+    pub outbox_evicted_total: u64,
     /// Response-cache occupancy and lifetime counters. Owned by the cache
     /// itself, so — like `pending_audit_count` — the heartbeat fills it in
     /// after `snapshot()` returns; all-zero in any other context.
     #[serde(default)]
     pub cache: CacheStats,
+    /// Requests under a cache policy by outcome, cumulative, in
+    /// `catalog::CACHE_OUTCOMES` order: hit, observe_hit, miss, bypass.
+    pub cache_lookups: [u64; 4],
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use streamscope_core::proxy::response_cache::CacheOutcome;
 
     #[test]
     fn bucket_index_at_boundaries() {
@@ -825,8 +859,8 @@ mod tests {
         assert_eq!(bucket_index(&OVERHEAD_BOUNDS_US, 257), 1);
         assert_eq!(bucket_index(&OVERHEAD_BOUNDS_US, 262144), 10);
         assert_eq!(bucket_index(&OVERHEAD_BOUNDS_US, 262145), 11);
-        assert_eq!(bucket_index(&DURATION_BOUNDS_MS, 300000), 11);
-        assert_eq!(bucket_index(&DURATION_BOUNDS_MS, 300001), 12);
+        assert_eq!(bucket_index(&UPSTREAM_DURATION_BOUNDS_MS, 300000), 11);
+        assert_eq!(bucket_index(&UPSTREAM_DURATION_BOUNDS_MS, 300001), 12);
     }
 
     #[test]
@@ -850,9 +884,7 @@ mod tests {
     fn render_emits_cumulative_buckets_and_classes() {
         let stats = ProxyStats::new();
         stats.record_overhead_us(300); // bucket 1 (256, 512]
-        stats.record_request_outcome(200, Some(75));
-        stats.record_request_outcome(502, None);
-        stats.record_request_outcome(0, None); // unknown → other
+        stats.record_upstream_duration(ProviderLabel::of("openai"), 75);
         let mut buf = PromBuf::new();
         stats.render_prometheus(&mut buf);
         let out = buf.finish();
@@ -861,12 +893,12 @@ mod tests {
         assert!(out.contains("streamscope_proxy_overhead_seconds_bucket{le=\"0.000512\"} 1\n"));
         assert!(out.contains("streamscope_proxy_overhead_seconds_bucket{le=\"+Inf\"} 1\n"));
         assert!(out.contains("streamscope_proxy_overhead_seconds_count 1\n"));
-        assert!(out.contains("streamscope_proxy_responses_total{class=\"2xx\"} 1\n"));
-        assert!(out.contains("streamscope_proxy_responses_total{class=\"5xx\"} 1\n"));
-        assert!(out.contains("streamscope_proxy_responses_total{class=\"other\"} 1\n"));
-        assert!(out.contains("streamscope_proxy_request_duration_seconds_bucket{le=\"0.05\"} 0\n"));
-        assert!(out.contains("streamscope_proxy_request_duration_seconds_bucket{le=\"0.1\"} 1\n"));
-        assert!(out.contains("streamscope_proxy_request_duration_seconds_count 1\n"));
+        let upstream = "streamscope_proxy_upstream_duration_seconds";
+        assert!(out.contains(&format!("{upstream}_bucket{{provider=\"open_ai\",le=\"0.05\"}} 0\n")), "{out}");
+        assert!(out.contains(&format!("{upstream}_bucket{{provider=\"open_ai\",le=\"0.1\"}} 1\n")), "{out}");
+        assert!(out.contains(&format!("{upstream}_count{{provider=\"open_ai\"}} 1\n")), "{out}");
+        // A provider that recorded nothing has no series.
+        assert!(!out.contains("provider=\"anthropic\""), "{out}");
         assert!(out
             .contains(&format!("streamscope_proxy_build_info{{version=\"{}\"}} 1\n", streamscope_core::VERSION)));
     }
@@ -881,7 +913,89 @@ mod tests {
         let text = buf.finish();
         assert!(text.contains("# TYPE streamscope_proxy_content_bodies_shipped_total counter"), "{text}");
         assert!(text.lines().any(|l| l == "streamscope_proxy_content_bodies_shipped_total 3"), "{text}");
-        assert!(text.lines().any(|l| l == "streamscope_proxy_content_bytes_shipped_total 350"), "{text}");
+        assert!(text.lines().any(|l| l == "streamscope_proxy_content_shipped_bytes_total 350"), "{text}");
+    }
+
+    fn completion(stream: bool, status_code: u16, ttft_ms: u64, outcome: Option<CacheOutcome>) -> Completion {
+        Completion {
+            status_code,
+            stream,
+            ttft_ms,
+            tokens: [100, 20, 30, 0, 5],
+            cache_outcome: outcome,
+            provider: ProviderLabel::of("anthropic"),
+            upstream_ms: 75,
+            forwarded: true,
+        }
+    }
+
+    fn rendered(stats: &ProxyStats) -> String {
+        let mut buf = PromBuf::new();
+        stats.render_prometheus(&mut buf);
+        buf.finish()
+    }
+
+    #[test]
+    fn a_completion_counts_its_tokens_its_first_token_and_its_cache_outcome() {
+        let stats = ProxyStats::new();
+        stats.count_completion(&completion(true, 200, 300, Some(CacheOutcome::Miss)));
+        let text = rendered(&stats);
+        for line in [
+            "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"input\"} 100",
+            "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"output\"} 20",
+            "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"cache_read\"} 30",
+            "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"reasoning\"} 5",
+            "streamscope_proxy_cache_lookups_total{outcome=\"miss\"} 1",
+            "streamscope_proxy_time_to_first_token_seconds_bucket{provider=\"anthropic\",le=\"0.25\"} 0",
+            "streamscope_proxy_time_to_first_token_seconds_bucket{provider=\"anthropic\",le=\"0.5\"} 1",
+            "streamscope_proxy_time_to_first_token_seconds_count{provider=\"anthropic\"} 1",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
+        }
+        // A token type the provider did not count has no series.
+        assert!(!text.contains("token_type=\"cache_write\""), "{text}");
+    }
+
+    #[test]
+    fn a_first_token_is_timed_only_for_a_successful_stream_a_provider_answered() {
+        let stats = ProxyStats::new();
+        stats.count_completion(&completion(false, 200, 300, None)); // not streamed
+        stats.count_completion(&completion(true, 502, 300, None)); // failed
+        stats.count_completion(&completion(true, 200, 0, None)); // no first token
+        stats.count_completion(&completion(true, 200, 300, Some(CacheOutcome::Hit))); // from the cache
+        let text = rendered(&stats);
+        assert!(!text.contains("streamscope_proxy_time_to_first_token_seconds_count"), "{text}");
+        // The three a provider answered count their tokens; the cache hit does not.
+        assert!(
+            text.lines().any(|l| l == "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"input\"} 300"),
+            "{text}"
+        );
+        assert!(text.lines().any(|l| l == "streamscope_proxy_cache_lookups_total{outcome=\"hit\"} 1"), "{text}");
+        // A first token past the last bound lands in the overflow bucket.
+        stats.count_completion(&completion(true, 200, 61_000, None));
+        let text = rendered(&stats);
+        let ttft = "streamscope_proxy_time_to_first_token_seconds";
+        assert!(text.lines().any(|l| l == format!("{ttft}_bucket{{provider=\"anthropic\",le=\"60\"}} 0")), "{text}");
+        assert!(text.lines().any(|l| l == format!("{ttft}_count{{provider=\"anthropic\"}} 1")), "{text}");
+    }
+
+    #[test]
+    fn the_heartbeat_carries_each_cache_outcome_in_its_own_slot_and_never_drains() {
+        let stats = ProxyStats::new();
+        for (outcome, n) in [
+            (CacheOutcome::Hit, 1),
+            (CacheOutcome::ObserveHit, 2),
+            (CacheOutcome::Miss, 3),
+            (CacheOutcome::Bypass, 4),
+        ] {
+            for _ in 0..n {
+                stats.count_completion(&completion(false, 200, 0, Some(outcome)));
+            }
+        }
+        // A request under no cache policy is no lookup.
+        stats.count_completion(&completion(false, 200, 0, None));
+        assert_eq!(stats.snapshot().cache_lookups, [1, 2, 3, 4]);
+        assert_eq!(stats.snapshot().cache_lookups, [1, 2, 3, 4], "a second read sees the same totals");
     }
 
     #[test]
@@ -917,5 +1031,127 @@ mod tests {
             .unwrap_or(0);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         assert!(at > 0 && at <= now && now - at < 60, "{text}");
+    }
+
+    fn end(surface: Surface, status: Option<u16>, reason: Reason, ms: u64) -> RequestEnd {
+        RequestEnd {
+            surface,
+            class: streamscope_core::proxy::outcome::status_class_index(status),
+            reason,
+            duration: std::time::Duration::from_millis(ms),
+            timed: true,
+            mcp_method: None,
+        }
+    }
+
+    /// Each end counts once under its own surface, class, origin and reason,
+    /// and its arrival-to-last-byte time under its surface; a combination no
+    /// request ended on has no series.
+    #[test]
+    fn a_request_end_counts_once_under_its_labels_and_times_its_surface() {
+        let stats = ProxyStats::new();
+        stats.record_request_end(&end(Surface::Llm, Some(200), Reason::Ok, 40));
+        stats.record_request_end(&end(Surface::Llm, Some(200), Reason::Ok, 400));
+        stats.record_request_end(&end(Surface::Mcp, Some(200), Reason::ToolError, 5));
+        stats.record_request_end(&end(Surface::Media, None, Reason::ClientCancelled, 130_000));
+        let text = rendered(&stats);
+        let outcomes = "streamscope_proxy_request_outcomes_total";
+        for line in [
+            format!("{outcomes}{{surface=\"llm\",class=\"2xx\",origin=\"none\",reason=\"ok\"}} 2"),
+            format!("{outcomes}{{surface=\"mcp\",class=\"2xx\",origin=\"upstream\",reason=\"tool_error\"}} 1"),
+            format!("{outcomes}{{surface=\"media\",class=\"other\",origin=\"client\",reason=\"client_cancelled\"}} 1"),
+            "streamscope_proxy_request_duration_seconds_bucket{surface=\"llm\",le=\"0.025\"} 0".to_string(),
+            "streamscope_proxy_request_duration_seconds_bucket{surface=\"llm\",le=\"0.05\"} 1".to_string(),
+            "streamscope_proxy_request_duration_seconds_bucket{surface=\"llm\",le=\"0.5\"} 2".to_string(),
+            "streamscope_proxy_request_duration_seconds_count{surface=\"llm\"} 2".to_string(),
+            "streamscope_proxy_request_duration_seconds_bucket{surface=\"media\",le=\"120\"} 0".to_string(),
+            "streamscope_proxy_request_duration_seconds_bucket{surface=\"media\",le=\"300\"} 1".to_string(),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
+        }
+        assert_eq!(text.lines().filter(|l| l.starts_with(outcomes)).count(), 3, "{text}");
+        assert!(!text.lines().any(|l| l.starts_with(outcomes) && l.contains("surface=\"a2a\"")), "{text}");
+    }
+
+    /// An MCP request is one operation, timed under its method and the error
+    /// type its outcome's reason reads as; a notification channel is counted
+    /// as an outcome and timed nowhere.
+    #[test]
+    fn an_mcp_operation_is_timed_by_method_and_error_type() {
+        let stats = ProxyStats::new();
+        let mcp = |method, reason, ms, timed| RequestEnd {
+            mcp_method: Some(method),
+            timed,
+            ..end(Surface::Mcp, Some(200), reason, ms)
+        };
+        stats.record_request_end(&mcp(McpMethod::ToolsCall, Reason::ToolError, 30, true));
+        stats.record_request_end(&mcp(McpMethod::ToolsList, Reason::Ok, 5, true));
+        stats.record_request_end(&mcp(McpMethod::Other, Reason::Ok, 3_600_000, false));
+        let text = rendered(&stats);
+        assert!(
+            text.lines().any(|l| l == "streamscope_proxy_request_outcomes_total{surface=\"mcp\",class=\"2xx\",origin=\"none\",reason=\"ok\"} 2"),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l == "streamscope_proxy_request_duration_seconds_count{surface=\"mcp\"} 2"),
+            "the channel is timed:\n{text}"
+        );
+        let family = "streamscope_proxy_mcp_operation_duration_seconds";
+        for line in [
+            format!("{family}_bucket{{mcp_method=\"tools/call\",error_type=\"tool_error\",le=\"0.025\"}} 0"),
+            format!("{family}_bucket{{mcp_method=\"tools/call\",error_type=\"tool_error\",le=\"0.05\"}} 1"),
+            format!("{family}_count{{mcp_method=\"tools/list\",error_type=\"none\"}} 1"),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
+        }
+        assert_eq!(text.lines().filter(|l| l.starts_with(&format!("{family}_count"))).count(), 2, "{text}");
+    }
+
+    /// The arrival counter, per surface; the heartbeat's request total counts
+    /// only the model and media requests a handler took up.
+    #[test]
+    fn arrivals_count_per_surface_and_the_heartbeat_counts_model_requests() {
+        let stats = ProxyStats::new();
+        for surface in [Surface::Llm, Surface::Llm, Surface::Media, Surface::Mcp, Surface::A2a] {
+            stats.record_arrival(surface);
+        }
+        assert_eq!(stats.snapshot().requests_total, 0, "an arrival is no model request");
+        stats.count_model_request();
+        assert_eq!(stats.snapshot().requests_total, 1);
+        let text = rendered(&stats);
+        for line in [
+            "streamscope_proxy_requests_total{surface=\"llm\"} 2",
+            "streamscope_proxy_requests_total{surface=\"mcp\"} 1",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
+        }
+    }
+
+    /// A cache hit asked no provider and an analyzed exchange was forwarded by
+    /// another gateway: neither is timed as this gateway's upstream call, and
+    /// the analyzed one's tokens are still the provider's.
+    #[test]
+    fn only_a_forwarded_uncached_answer_is_timed_as_the_upstreams() {
+        let stats = ProxyStats::new();
+        stats.count_completion(&completion(true, 200, 300, Some(CacheOutcome::Hit)));
+        stats.count_completion(&Completion { forwarded: false, ..completion(true, 200, 300, None) });
+        let text = rendered(&stats);
+        assert!(!text.contains("streamscope_proxy_upstream_duration_seconds_count"), "{text}");
+        assert!(!text.contains("streamscope_proxy_time_to_first_token_seconds_count"), "{text}");
+        assert!(
+            text.lines().any(|l| l == "streamscope_proxy_tokens_total{provider=\"anthropic\",token_type=\"input\"} 100"),
+            "{text}"
+        );
+        // The positive control: a forwarded answer a provider gave is timed.
+        stats.count_completion(&completion(true, 200, 300, None));
+        let text = rendered(&stats);
+        assert!(
+            text.lines().any(|l| l == "streamscope_proxy_upstream_duration_seconds_count{provider=\"anthropic\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|l| l == "streamscope_proxy_time_to_first_token_seconds_count{provider=\"anthropic\"} 1"),
+            "{text}"
+        );
     }
 }

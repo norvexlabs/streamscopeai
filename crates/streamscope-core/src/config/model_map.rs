@@ -316,15 +316,54 @@ pub enum Provider {
 impl Provider {
     /// Parse a provider string, handling both snake_case enum variants
     /// (e.g. "open_ai") and common shorthand forms (e.g. "openai").
+    ///
+    /// On the request path (every finalized request's metrics label), so it
+    /// allocates nothing for an ASCII name.
     pub fn from_str_relaxed(s: &str) -> Provider {
-        // Try exact serde deserialization first (handles snake_case like "open_ai")
-        if let Ok(p) =
-            serde_json::from_value::<Provider>(serde_json::Value::String(s.to_string()))
-        {
+        // The serde names first, exactly (snake_case like "open_ai"); keep in
+        // sync with the enum (`every_serde_name_reads_as_its_variant`).
+        if let Some(p) = Self::of_serde_name(s) {
             return p;
         }
-        // Fallback: common shorthand mappings
-        match s.to_lowercase().as_str() {
+        // Then the common shorthands, case-insensitively: an ASCII name
+        // lowercased on the stack, any other by `to_lowercase`.
+        if !s.is_ascii() {
+            return Self::of_shorthand(&s.to_lowercase());
+        }
+        // No shorthand is longer than the buffer.
+        let mut buf = [0u8; 32];
+        let Some(lower) = buf.get_mut(..s.len()) else { return Provider::Custom };
+        lower.copy_from_slice(s.as_bytes());
+        lower.make_ascii_lowercase();
+        Self::of_shorthand(std::str::from_utf8(lower).unwrap_or_default())
+    }
+
+    /// The variant `s` is the serde name of.
+    fn of_serde_name(s: &str) -> Option<Provider> {
+        Some(match s {
+            "open_ai" => Provider::OpenAi,
+            "anthropic" => Provider::Anthropic,
+            "groq" => Provider::Groq,
+            "together" => Provider::Together,
+            "fireworks" => Provider::Fireworks,
+            "deep_seek" => Provider::DeepSeek,
+            "mistral" => Provider::Mistral,
+            "open_router" => Provider::OpenRouter,
+            "nvidia" => Provider::Nvidia,
+            "ollama" => Provider::Ollama,
+            "vllm" => Provider::Vllm,
+            "azure_open_ai" => Provider::AzureOpenAi,
+            "aws_bedrock" => Provider::AwsBedrock,
+            "google_vertex" => Provider::GoogleVertex,
+            "google_gemini" => Provider::GoogleGemini,
+            "custom" => Provider::Custom,
+            _ => return None,
+        })
+    }
+
+    /// The variant a lowercased shorthand names, `Custom` for any other.
+    fn of_shorthand(lower: &str) -> Provider {
+        match lower {
             "openai" => Provider::OpenAi,
             "anthropic" => Provider::Anthropic,
             "groq" => Provider::Groq,
@@ -397,6 +436,48 @@ pub fn test_upstream_model(provider: Provider, model: &str) -> UpstreamModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every variant, by a match with no wildcard: a new variant does not
+    /// compile until it is listed here.
+    fn every_provider() -> Vec<Provider> {
+        let all = vec![
+            Provider::OpenAi, Provider::Anthropic, Provider::Groq, Provider::Together, Provider::Fireworks,
+            Provider::DeepSeek, Provider::Mistral, Provider::OpenRouter, Provider::Nvidia, Provider::Ollama,
+            Provider::Vllm, Provider::AzureOpenAi, Provider::AwsBedrock, Provider::GoogleVertex,
+            Provider::GoogleGemini, Provider::Custom,
+        ];
+        for p in &all {
+            match p {
+                Provider::OpenAi | Provider::Anthropic | Provider::Groq | Provider::Together | Provider::Fireworks
+                | Provider::DeepSeek | Provider::Mistral | Provider::OpenRouter | Provider::Nvidia
+                | Provider::Ollama | Provider::Vllm | Provider::AzureOpenAi | Provider::AwsBedrock
+                | Provider::GoogleVertex | Provider::GoogleGemini | Provider::Custom => {}
+            }
+        }
+        all
+    }
+
+    /// The serde name of each variant reads as that variant, exactly; the
+    /// same name in another case is no serde name (a shorthand may still
+    /// catch it); a name longer than any shorthand, or not ASCII, is `Custom`
+    /// unless it lowercases to one.
+    #[test]
+    fn every_serde_name_reads_as_its_variant() {
+        for p in every_provider() {
+            let name = serde_json::to_value(&p).expect("serializes");
+            let name = name.as_str().expect("a string");
+            assert_eq!(Provider::from_str_relaxed(name), p, "{name}");
+            assert_eq!(Provider::of_serde_name(name), Some(p.clone()), "{name}");
+            assert_eq!(Provider::of_serde_name(&name.to_uppercase()), None, "{name}");
+        }
+        assert_eq!(Provider::from_str_relaxed("AWS_BEDROCK"), Provider::AwsBedrock, "by its shorthand");
+        assert_eq!(Provider::from_str_relaxed("OPEN_AI"), Provider::Custom, "no shorthand spells it so");
+        assert_eq!(Provider::from_str_relaxed(&"x".repeat(33)), Provider::Custom);
+        assert_eq!(Provider::from_str_relaxed("GÉMINI"), Provider::Custom);
+        // U+212A KELVIN SIGN lowercases to an ASCII `k`.
+        assert_eq!(Provider::from_str_relaxed("BEDROC\u{212A}"), Provider::AwsBedrock);
+        assert_eq!(Provider::from_str_relaxed(""), Provider::Custom);
+    }
 
     #[test]
     fn resolve_existing_alias() {

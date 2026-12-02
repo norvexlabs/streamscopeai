@@ -50,6 +50,10 @@ pub struct CompanionFile {
     pub title: String,
     /// Why this file exists, rendered above the snippet.
     pub instructions: String,
+    /// The companion's keyed arrays, as declared
+    /// ([`crate::types::CompanionTemplate::keyed_arrays`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyed_arrays: BTreeMap<String, String>,
     /// Contents with the api-key sentinel intact.
     pub body: String,
 }
@@ -96,6 +100,7 @@ pub fn companion_files(
             // Instructions are prose, rendered unescaped and unvalidated —
             // the same treatment a template's own instructions get.
             instructions: render(&c.instructions, TemplateFormat::Text, placeholders)?,
+            keyed_arrays: c.keyed_arrays.clone(),
             body,
         });
     }
@@ -115,6 +120,7 @@ mod tests {
             format,
             title: "t".into(),
             instructions: String::new(),
+            keyed_arrays: Default::default(),
             body: body.into(),
         }
     }
@@ -134,6 +140,7 @@ mod tests {
             companions,
             keyed_arrays: Default::default(),
             local_mcp: Default::default(),
+            mcp_disabled: Default::default(),
             usable_as_tool: false,
             body: String::new(),
         }

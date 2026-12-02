@@ -47,10 +47,11 @@ use streamscope_core::config::mcp::McpVirtualServer;
 use streamscope_core::error::{AppError, AuthError};
 use streamscope_core::mcp::sse_events::McpSseEventRecord;
 use streamscope_core::proxy::AppState;
+use streamscope_core::proxy::outcome::{McpMethod, OutcomeCell, Reason};
 use uuid::Uuid;
 
 use super::jsonrpc::{
-    AUTH_REQUIRED, InboundMessage, JsonRpcRequest, JsonRpcResponse, McpScope, RATE_LIMITED, RpcId,
+    AnsweredCode, AUTH_REQUIRED, InboundMessage, JsonRpcRequest, JsonRpcResponse, McpScope, RATE_LIMITED, RpcId,
     classify_method, INSUFFICIENT_SCOPE, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST,
     MCP_BLOCKED_BY_POLICY,
     MCP_OAUTH_CLIENT_NOT_CONFIGURED, MCP_UPSTREAM_SSRF_REFUSED, MCP_USER_CREDENTIAL_EXPIRED,
@@ -399,10 +400,34 @@ pub(crate) fn portal_sign_ins_url(cfg: &streamscope_core::config::TenantConfig) 
         .then(|| format!("{base}/portal/t/{}/mcp/connections", cfg.tenant_slug))
 }
 
+/// [`upstream_error_to_jsonrpc`] for an error that IS the request's answer:
+/// the JSON-RPC code says only "upstream error", so the request's outcome is
+/// told whether the upstream timed out or could not be reached (a later plain
+/// `upstream_error` report never coarsens it). Call it only where the error is
+/// sent as the answer; a failure the request moves past stays out of its
+/// outcome.
+fn answer_upstream_error(err: &UpstreamError, sign_ins_url: Option<&str>) -> (AnsweredCode, String) {
+    if let Some(reason) = transport_reason(err) {
+        streamscope_core::proxy::outcome::report(reason);
+    }
+    upstream_error_to_jsonrpc(err, sign_ins_url)
+}
+
+/// The finer upstream reason a transport failure carries, if any.
+fn transport_reason(err: &UpstreamError) -> Option<Reason> {
+    match err {
+        UpstreamError::Transport(e) if e.is_timeout() => Some(Reason::UpstreamTimeout),
+        UpstreamError::Transport(e) if e.is_connect() => Some(Reason::UpstreamUnreachable),
+        _ => None,
+    }
+}
+
 /// Map an `UpstreamError` to its `(code, message)` JSON-RPC pair. Pulled out
 /// of the inline match so the audit emitter and the response builder use
-/// exactly the same code for the same error.
-pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Option<&str>) -> (i32, String) {
+/// exactly the same code for the same error. The code is the gateway's own,
+/// naming the failure, except where an arm relays the upstream's own code
+/// ([`AnsweredCode::upstream`]).
+pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Option<&str>) -> (AnsweredCode, String) {
     // Where the user acts on a missing value or sign-in: the exact portal
     // page when the console URL is known, else the portal by name.
     let where_to = |verb: &str| match sign_ins_url {
@@ -411,7 +436,7 @@ pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Optio
     };
     match err {
         UpstreamError::TransportUnsupported(t) => (
-            super::jsonrpc::MCP_UPSTREAM_CONFIG_UNSUPPORTED,
+            AnsweredCode::gateway(super::jsonrpc::MCP_UPSTREAM_CONFIG_UNSUPPORTED),
             format!("upstream transport not supported: {t}"),
         ),
         // A modern upstream states a protocol refusal as a JSON-RPC code
@@ -427,7 +452,7 @@ pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Optio
             jsonrpc_code: Some(code),
             ..
         } if modern::identifies_modern_server(*code) => (
-            *code,
+            AnsweredCode::upstream(*code),
             format!("upstream refused the request ({code}, HTTP {status})"),
         ),
         // An upstream answering `-32601` is stating the method does not
@@ -452,68 +477,68 @@ pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Optio
             jsonrpc_code: Some(code),
             ..
         } if *code == METHOD_NOT_FOUND => (
-            METHOD_NOT_FOUND,
+            AnsweredCode::upstream(METHOD_NOT_FOUND),
             "upstream does not implement this method".to_string(),
         ),
-        UpstreamError::Http { status, .. } => (UPSTREAM_ERROR, format!("upstream HTTP {status}")),
-        UpstreamError::Transport(_) => (UPSTREAM_ERROR, "upstream transport error".into()),
-        UpstreamError::Decode(_) => (UPSTREAM_ERROR, MALFORMED_UPSTREAM_JSON.into()),
-        UpstreamError::EmptyBody => (UPSTREAM_ERROR, "upstream returned empty body".into()),
+        UpstreamError::Http { status, .. } => (AnsweredCode::gateway(UPSTREAM_ERROR), format!("upstream HTTP {status}")),
+        UpstreamError::Transport(_) => (AnsweredCode::gateway(UPSTREAM_ERROR), "upstream transport error".into()),
+        UpstreamError::Decode(_) => (AnsweredCode::gateway(UPSTREAM_ERROR), MALFORMED_UPSTREAM_JSON.into()),
+        UpstreamError::EmptyBody => (AnsweredCode::gateway(UPSTREAM_ERROR), "upstream returned empty body".into()),
         UpstreamError::ResponseTooLarge { limit } => (
-            UPSTREAM_ERROR,
+            AnsweredCode::gateway(UPSTREAM_ERROR),
             format!("upstream response exceeded the {limit}-byte limit"),
         ),
-        UpstreamError::BadSse => (UPSTREAM_ERROR, "upstream returned malformed SSE".into()),
+        UpstreamError::BadSse => (AnsweredCode::gateway(UPSTREAM_ERROR), "upstream returned malformed SSE".into()),
         UpstreamError::ServerInitiatedRequest(v) => (
-            super::jsonrpc::MCP_UPSTREAM_INPUT_UNSUPPORTED,
+            AnsweredCode::gateway(super::jsonrpc::MCP_UPSTREAM_INPUT_UNSUPPORTED),
             format!(
                 "the upstream requires interactive input ({}) on a method the gateway reads in one shot",
                 v.get("method").and_then(|m| m.as_str()).unwrap_or("unknown")
             ),
         ),
         UpstreamError::CredentialUnavailable => (
-            UPSTREAM_CREDENTIAL_UNAVAILABLE,
+            AnsweredCode::gateway(UPSTREAM_CREDENTIAL_UNAVAILABLE),
             "upstream credential is not configured".to_string(),
         ),
         UpstreamError::UserInputsMissing => (
-            MCP_USER_CREDENTIAL_MISSING,
+            AnsweredCode::gateway(MCP_USER_CREDENTIAL_MISSING),
             format!(
                 "this MCP server needs values only you can enter — {}",
                 where_to("enter them")
             ),
         ),
         UpstreamError::ClientHeaderMissing(headers) => (
-            AUTH_REQUIRED,
+            AnsweredCode::gateway(AUTH_REQUIRED),
             format!(
                 "this upstream needs a valid {headers} header from the client: it was not sent, or \
                  its value is not one the server accepts"
             ),
         ),
         UpstreamError::UserCredentialMissing => (
-            MCP_USER_CREDENTIAL_MISSING,
+            AnsweredCode::gateway(MCP_USER_CREDENTIAL_MISSING),
             format!("this MCP server needs you to sign in first — {}", where_to("sign in")),
         ),
         UpstreamError::UserCredentialExpired => (
-            MCP_USER_CREDENTIAL_EXPIRED,
+            AnsweredCode::gateway(MCP_USER_CREDENTIAL_EXPIRED),
             format!(
                 "your sign-in to this MCP server expired and could not be renewed — {}",
                 where_to("sign in again")
             ),
         ),
         UpstreamError::UserOauthRefreshFailed(detail) => (
-            MCP_USER_OAUTH_REFRESH_FAILED,
+            AnsweredCode::gateway(MCP_USER_OAUTH_REFRESH_FAILED),
             format!("oauth refresh failed: {detail}"),
         ),
         UpstreamError::OauthClientNotConfigured(field) => (
-            MCP_OAUTH_CLIENT_NOT_CONFIGURED,
+            AnsweredCode::gateway(MCP_OAUTH_CLIENT_NOT_CONFIGURED),
             format!("oauth client not fully configured: {field} is missing"),
         ),
         UpstreamError::SsrfRefused(detail) => (
-            MCP_UPSTREAM_SSRF_REFUSED,
+            AnsweredCode::gateway(MCP_UPSTREAM_SSRF_REFUSED),
             format!("upstream URL refused by SSRF guard: {detail}"),
         ),
         UpstreamError::SessionLost(detail) => (
-            super::jsonrpc::MCP_UPSTREAM_SESSION_LOST,
+            AnsweredCode::gateway(super::jsonrpc::MCP_UPSTREAM_SESSION_LOST),
             format!("legacy SSE upstream session lost: {detail}"),
         ),
     }
@@ -708,6 +733,8 @@ fn validate_origin_header(
             origin = %raw,
             "MCP: rejecting request — no tenant for slug has proxy_public_url configured"
         );
+        // The deployment's own configuration is missing.
+        streamscope_core::proxy::outcome::report(Reason::Internal);
         return Some(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             RpcId::Null,
@@ -726,6 +753,8 @@ fn validate_origin_header(
         allowed = ?candidates,
         "MCP: rejecting request — Origin does not match any tenant's proxy_public_url for this slug"
     );
+    // An origin the client sent that no tenant serves.
+    streamscope_core::proxy::outcome::report(Reason::BadRequest);
     Some(error_response(
         StatusCode::FORBIDDEN,
         RpcId::Null,
@@ -876,12 +905,15 @@ fn validate_era_body(
 /// status code, and a JSON-RPC error body carrying the typed `data` payload
 /// the client branches on.
 fn modern_error_response(id: RpcId, err: &ModernError) -> Response<Body> {
+    // A version or shape the client sent that this revision refuses.
+    streamscope_core::proxy::outcome::report(Reason::BadRequest);
     let body = JsonRpcResponse {
         jsonrpc: "2.0".into(),
         id,
         result: None,
         error: Some(err.clone().into()),
         audit_error: None,
+        by: super::jsonrpc::Producer::Gateway,
     };
     let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
@@ -938,6 +970,10 @@ pub async fn mcp_delete_handler(
     if let Err(e) = resolve_protocol_era(headers) {
         return modern_error_response(RpcId::Null, &e);
     }
+    // The answer the specification gives a server that does not let clients
+    // terminate sessions (Streamable HTTP § Session Management): a client
+    // closing its session is served, not refused.
+    streamscope_core::proxy::outcome::report(Reason::Ok);
     error_response(
         StatusCode::METHOD_NOT_ALLOWED,
         RpcId::Null,
@@ -1027,6 +1063,10 @@ async fn serve_get_channel(
     // that reaches here has made a protocol error, and answering it with a
     // 401 would send it round the OAuth flow to arrive at the same 405.
     if era.is_modern() {
+        // The answer the revision prescribes for this method: served as
+        // specified, like the 405 a server without a GET stream gives in
+        // the earlier revisions (Streamable HTTP § Listening for Messages).
+        streamscope_core::proxy::outcome::report(Reason::Ok);
         return error_response(
             StatusCode::METHOD_NOT_ALLOWED,
             RpcId::Null,
@@ -1066,6 +1106,7 @@ async fn serve_get_channel(
                 mcp_session_id.clone(),
                 Some(audit_detail),
                 status,
+                Reason::of_error(&e),
             )
             .await;
             return resp;
@@ -1080,6 +1121,7 @@ async fn serve_get_channel(
     let routes = match identity.config.mcp.lookup_by_slug(&slug) {
         Some((vs, routes)) if vs.id == identity.virtual_server_id => routes,
         Some(_) | None => {
+            streamscope_core::proxy::outcome::report(Reason::Auth);
             return error_response(
                 StatusCode::UNAUTHORIZED,
                 RpcId::Null,
@@ -1103,12 +1145,16 @@ async fn serve_get_channel(
         None
     };
     if let Some(message) = refusal {
+        // The credential cannot open this channel on this mount, as the POST
+        // path's same refusal reads.
+        streamscope_core::proxy::outcome::report(Reason::Auth);
         return error_response(StatusCode::BAD_REQUEST, RpcId::Null, AUTH_REQUIRED, message);
     }
 
     // The push channel is not method-scoped, so a narrow token must not open
     // it — see `channel_scope_check`.
     if let Err(required_scope) = super::spec_oauth::channel_scope_check(&identity.user) {
+        streamscope_core::proxy::outcome::report(Reason::Auth);
         let mut resp = error_response(
             StatusCode::FORBIDDEN,
             RpcId::Null,
@@ -1337,6 +1383,11 @@ async fn serve_get_channel(
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let body = Body::from_stream(stream);
+    // The channel is served once it is open: it ends when its client closes
+    // it, which is its normal end, not a cancelled request — and lasts as long
+    // as its client listens, so it is counted, never timed.
+    streamscope_core::proxy::outcome::report(Reason::Ok);
+    streamscope_core::proxy::outcome::untimed();
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/event-stream")
@@ -1413,6 +1464,7 @@ pub async fn mcp_handler(
                 mcp_session_id.clone(),
                 Some(audit_detail),
                 status,
+                Reason::of_error(&e),
             )
             .await;
             return resp;
@@ -1500,6 +1552,7 @@ pub async fn mcp_fwd_handler(
                 mcp_session_id.clone(),
                 Some(audit_detail),
                 status,
+                Reason::of_error(&e),
             )
             .await;
             return resp;
@@ -1574,7 +1627,7 @@ async fn handle_authenticated_request(
                 None,
                 None,
                 None,
-                Some(INVALID_REQUEST),
+                Some(AnsweredCode::gateway(INVALID_REQUEST)),
                 Some(message),
                 started,
                 Instant::now(),
@@ -1618,7 +1671,7 @@ async fn handle_authenticated_request(
                 None,
                 None,
                 None,
-                Some(PARSE_ERROR),
+                Some(AnsweredCode::gateway(PARSE_ERROR)),
                 Some(format!("parse error: {e}")),
                 started,
                 Instant::now(),
@@ -1671,7 +1724,7 @@ async fn handle_authenticated_request(
                 None,
                 None,
                 None,
-                Some(e.code),
+                Some(AnsweredCode::gateway(e.code)),
                 Some(e.message.clone()),
                 started,
                 Instant::now(),
@@ -1721,6 +1774,7 @@ async fn handle_authenticated_request(
     let (virtual_server, routes) = match lookup {
         Some((vs, rs)) if !rs.is_empty() => (vs.clone(), rs.to_vec()),
         Some(_) => {
+            streamscope_core::proxy::outcome::report(Reason::NoRoute);
             return era_error_response(
                 StatusCode::NOT_FOUND,
                 request.id.clone().unwrap_or(RpcId::Null),
@@ -1730,6 +1784,7 @@ async fn handle_authenticated_request(
             );
         }
         None => {
+            streamscope_core::proxy::outcome::report(Reason::NoRoute);
             return era_error_response(
                 StatusCode::NOT_FOUND,
                 request.id.clone().unwrap_or(RpcId::Null),
@@ -1759,7 +1814,7 @@ async fn handle_authenticated_request(
             None,
             None,
             None,
-            Some(AUTH_REQUIRED),
+            Some(AnsweredCode::gateway(AUTH_REQUIRED)),
             Some("virtual_server_id mismatch".to_string()),
             started,
             Instant::now(),
@@ -1845,7 +1900,7 @@ async fn handle_authenticated_request(
             None,
             None,
             None,
-            Some(AUTH_REQUIRED),
+            Some(AnsweredCode::gateway(AUTH_REQUIRED)),
             Some(message),
             started,
             Instant::now(),
@@ -1977,7 +2032,7 @@ async fn handle_authenticated_request(
             None,
             None,
             None,
-            Some(INSUFFICIENT_SCOPE),
+            Some(AnsweredCode::gateway(INSUFFICIENT_SCOPE)),
             Some(message),
             started,
             Instant::now(),
@@ -2024,7 +2079,7 @@ async fn handle_authenticated_request(
             None,
             None,
             None,
-            Some(e.code),
+            Some(AnsweredCode::gateway(e.code)),
             Some(e.message.clone()),
             started,
             Instant::now(),
@@ -2166,7 +2221,7 @@ async fn handle_authenticated_request(
                         completion_resource_uri
                     }
                 },
-                Some(MCP_BLOCKED_BY_POLICY),
+                Some(AnsweredCode::gateway(MCP_BLOCKED_BY_POLICY)),
                 Some(message),
                 started,
                 Instant::now(),
@@ -2326,6 +2381,7 @@ async fn handle_authenticated_request(
     let body_bytes = match serde_json::to_vec(&resp_value) {
         Ok(b) => b,
         Err(e) => {
+            streamscope_core::proxy::outcome::report(Reason::Internal);
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 request.id.clone().unwrap_or(RpcId::Null),
@@ -2505,7 +2561,7 @@ async fn handle_method_streaming(
                 &state, &identity, request_id, &slug,
                 Some(virtual_server_id), None, method.clone(),
                 None, None, None,
-                Some(INVALID_PARAMS), Some("missing params.name".into()),
+                Some(AnsweredCode::gateway(INVALID_PARAMS)), Some("missing params.name".into()),
                 started, Instant::now(), request_bytes, 0,
                 user_agent, mcp_session_id, StatusCode::OK,
                 policy_classification, policy_app_id,
@@ -2536,7 +2592,7 @@ async fn handle_method_streaming(
                 &state, &identity, request_id, &slug,
                 Some(virtual_server_id), None, method.clone(),
                 tid, pid, rid,
-                Some(INVALID_PARAMS), Some(msg),
+                Some(AnsweredCode::gateway(INVALID_PARAMS)), Some(msg),
                 started, Instant::now(), request_bytes, 0,
                 user_agent, mcp_session_id, resp.status(),
                 policy_classification, policy_app_id,
@@ -2558,7 +2614,7 @@ async fn handle_method_streaming(
                 &state, &identity, request_id, &slug,
                 Some(virtual_server_id), None, method.clone(),
                 tid, pid, rid,
-                Some(INTERNAL_ERROR), Some("route upstream missing".into()),
+                Some(AnsweredCode::gateway(INTERNAL_ERROR)), Some("route upstream missing".into()),
                 started, Instant::now(), request_bytes, 0,
                 user_agent, mcp_session_id, StatusCode::OK,
                 policy_classification, policy_app_id,
@@ -2593,7 +2649,7 @@ async fn handle_method_streaming(
             &state, &identity, request_id, &slug,
             Some(virtual_server_id), Some(upstream.id), method.clone(),
             tid, pid, rid,
-            Some(INVALID_PARAMS), Some(format!("name '{suffix}' is denied by route filter")),
+            Some(AnsweredCode::gateway(INVALID_PARAMS)), Some(format!("name '{suffix}' is denied by route filter")),
             started, Instant::now(), request_bytes, 0,
             user_agent, mcp_session_id, resp.status(),
             policy_classification, policy_app_id,
@@ -2616,8 +2672,8 @@ async fn handle_method_streaming(
     let upstream_auth = match resolve_upstream_auth(auth, &upstream).await {
         Ok(a) => a,
         Err(e) => {
-            let (code, msg) = upstream_error_to_jsonrpc(&e, auth.sign_ins_url.as_deref());
-            let resp = error_response(StatusCode::OK, rpc_id, code, msg.clone());
+            let (code, msg) = answer_upstream_error(&e, auth.sign_ins_url.as_deref());
+            let resp = error_response(StatusCode::OK, rpc_id, code.code, msg.clone());
             let (tid, pid, rid) = make_audit_ids(&name);
             emit_audit_with_policy(
                 &state, &identity, request_id, &slug,
@@ -3152,25 +3208,26 @@ fn upstream_reply_outcome(
     resp: &JsonRpcResponse,
     scope: McpScope,
     upstream_auth: &UpstreamAuth,
-) -> Option<(i32, String)> {
-    let error = resp.audited_error().map(|e| (e.code, e.message.as_str()));
-    reply_outcome(error, resp.result.as_ref(), scope, upstream_auth)
+) -> Option<(AnsweredCode, String)> {
+    reply_outcome(resp.audited_code(), resp.by, resp.result.as_ref(), scope, upstream_auth)
 }
 
 /// What a reply a [`dispatch`] arm forwarded records: its error
 /// ([`JsonRpcResponse::audited_error`]) by [`recorded_upstream_error`]; `None`
 /// for a success. None of those arms is a `tools/call`, so a result's own
-/// failure is not read. Nothing here reaches the client.
-fn dispatched_reply_outcome(resp: &JsonRpcResponse) -> Option<(i32, String)> {
-    let error = resp.audited_error()?;
-    Some(recorded_upstream_error(error.code, &error.message))
+/// failure is not read. The error is the reply's producer's
+/// ([`JsonRpcResponse::by`]): an upstream's, or the gateway's own server's or
+/// refusal. Nothing here reaches the client.
+fn dispatched_reply_outcome(resp: &JsonRpcResponse) -> Option<(AnsweredCode, String)> {
+    let (code, message) = resp.audited_code()?;
+    Some(recorded_upstream_error(code, message))
 }
 
 /// An upstream error a [`dispatch`] arm records, its text through
 /// [`upstream::redact_upstream_text`]: bounded and stripped of any `Bearer`
 /// token — the generic patterns only. No upstream credential is stripped:
 /// the arm holds none, and none is resolved to do it.
-fn recorded_upstream_error(code: i32, message: &str) -> (i32, String) {
+fn recorded_upstream_error(code: AnsweredCode, message: &str) -> (AnsweredCode, String) {
     (code, upstream::redact_upstream_text(message))
 }
 
@@ -3180,20 +3237,23 @@ fn recorded_upstream_error(code: i32, message: &str) -> (i32, String) {
 /// [`upstream::redact_upstream_body`], which bounds it and strips the
 /// upstream's own credentials (the auth this `tools/call` / `prompts/get`
 /// used) plus any `Bearer` token. A [`dispatch`] arm's reply strips no
-/// upstream credential ([`recorded_upstream_error`]). `None`: a success.
+/// upstream credential ([`recorded_upstream_error`]). `None`: a success. A
+/// result's failure is `by` the answer's producer, like its error.
 ///
 /// [`MCP_TOOL_EXECUTION_ERROR`]: super::jsonrpc::MCP_TOOL_EXECUTION_ERROR
 fn reply_outcome(
-    error: Option<(i32, &str)>,
+    error: Option<(AnsweredCode, &str)>,
+    by: super::jsonrpc::Producer,
     result: Option<&serde_json::Value>,
     scope: McpScope,
     upstream_auth: &UpstreamAuth,
-) -> Option<(i32, String)> {
+) -> Option<(AnsweredCode, String)> {
     if let Some((code, message)) = error {
         return Some((code, upstream::redact_upstream_body(message, upstream_auth)));
     }
     let failure = result.filter(|_| scope == McpScope::ToolCall).and_then(super::jsonrpc::tool_failure_text)?;
-    Some((super::jsonrpc::MCP_TOOL_EXECUTION_ERROR, upstream::redact_upstream_body(&failure, upstream_auth)))
+    let code = AnsweredCode { code: super::jsonrpc::MCP_TOOL_EXECUTION_ERROR, by };
+    Some((code, upstream::redact_upstream_body(&failure, upstream_auth)))
 }
 
 /// The outcome a streamed event records when it is the final response to the
@@ -3203,20 +3263,22 @@ fn reply_outcome(
 /// event, `Some(None)` for a final response that is a success. Its `error`
 /// reads through [`streamed_error_outcome`]. The one place a streamed event
 /// is judged final for the audit; it reads the value the pump parsed for the
-/// outcome, the modern stamp and the classification alike.
+/// outcome, the modern stamp and the classification alike. A streamed event
+/// is the upstream's own answer.
 fn streamed_reply_outcome(
     value: &serde_json::Value,
     scope: McpScope,
     upstream_auth: &UpstreamAuth,
-) -> Option<Option<(i32, String)>> {
+) -> Option<Option<(AnsweredCode, String)>> {
+    use super::jsonrpc::Producer;
     if !is_final_response(value) {
         return None;
     }
     let obj = value.as_object()?;
     if let Some(err) = obj.get("error") {
-        return Some(Some(streamed_error_outcome(err, upstream_auth)));
+        return Some(Some(streamed_error_outcome(err, Producer::Upstream, upstream_auth)));
     }
-    Some(reply_outcome(None, obj.get("result"), scope, upstream_auth))
+    Some(reply_outcome(None, Producer::Upstream, obj.get("result"), scope, upstream_auth))
 }
 
 /// Whether a streamed event is the final response to the gateway's request:
@@ -3228,17 +3290,21 @@ fn is_final_response(value: &serde_json::Value) -> bool {
 }
 
 /// What a JSON-RPC `error` object carried on a stream records — a streamed
-/// final response's, or the MRTR terminate message the gateway writes in its
-/// place: its code and its message, as [`reply_outcome`] records an error.
-/// One without an `i32` `code` is the error a one-shot reply of that shape
-/// records — it does not decode, so [`UPSTREAM_ERROR`] with
-/// [`MALFORMED_UPSTREAM_JSON`].
-fn streamed_error_outcome(err: &serde_json::Value, upstream_auth: &UpstreamAuth) -> (i32, String) {
+/// final response's (`by` the upstream), or the MRTR terminate message the
+/// gateway writes in its place (`by` the gateway): its code and its message,
+/// as [`reply_outcome`] records an error. One without an `i32` `code` is the
+/// error a one-shot reply of that shape records — it does not decode, so the
+/// gateway's [`UPSTREAM_ERROR`] with [`MALFORMED_UPSTREAM_JSON`].
+fn streamed_error_outcome(
+    err: &serde_json::Value,
+    by: super::jsonrpc::Producer,
+    upstream_auth: &UpstreamAuth,
+) -> (AnsweredCode, String) {
     let code = err.get("code").and_then(serde_json::Value::as_i64).and_then(|c| i32::try_from(c).ok());
     let message = err.get("message").and_then(serde_json::Value::as_str).unwrap_or_default();
     match code {
-        Some(code) => (code, upstream::redact_upstream_body(message, upstream_auth)),
-        None => (UPSTREAM_ERROR, MALFORMED_UPSTREAM_JSON.to_string()),
+        Some(code) => (AnsweredCode { code, by }, upstream::redact_upstream_body(message, upstream_auth)),
+        None => (AnsweredCode::gateway(UPSTREAM_ERROR), MALFORMED_UPSTREAM_JSON.to_string()),
     }
 }
 
@@ -3271,7 +3337,7 @@ enum PumpOutcome {
     /// message. `Some` carries the error to record; `None` means the ending
     /// was a *successful* result (an `input_required` leg) and the row must
     /// carry no error at all.
-    Terminated(Option<(i32, String)>),
+    Terminated(Option<(AnsweredCode, String)>),
 }
 
 /// What the client is told when an upstream asks an input request this
@@ -3602,6 +3668,9 @@ fn stream_method_response(
     // its presence IS the era here. Captured before the pump task takes
     // ownership, because the response builder below runs after the spawn.
     let downstream_is_modern = mrtr.is_some();
+    // The request ends when this pump has reported how: it holds the outcome
+    // until its audit row is written.
+    let request_end = OutcomeCell::current();
 
     audit_tracker.spawn(async move {
         let mut mrtr = mrtr;
@@ -3613,10 +3682,10 @@ fn stream_method_response(
         let elicitation_count: u32 = 0;
         let log_count: u32 = 0;
         let mut response_bytes_out: i32 = 0;
-        let mut had_error: Option<(i32, String)> = None;
+        let mut had_error: Option<(AnsweredCode, String)> = None;
         // What the final response to the request reported, as the audit
         // records it (`streamed_reply_outcome`): the first one read wins.
-        let mut final_outcome: Option<Option<(i32, String)>> = None;
+        let mut final_outcome: Option<Option<(AnsweredCode, String)>> = None;
 
         // Inner closure to process one decoded event. Returns false if the
         // downstream channel is closed (client disconnect) so the outer loop
@@ -3636,7 +3705,7 @@ fn stream_method_response(
             mrtr: Option<&mut ModernStreamCtx>,
             modern_relay: Option<&ModernUpstreamRelay>,
             scope: McpScope,
-            final_outcome: &mut Option<Option<(i32, String)>>,
+            final_outcome: &mut Option<Option<(AnsweredCode, String)>>,
         ) -> PumpOutcome {
             // ── Sampling intercept fork ──
             //
@@ -3710,7 +3779,9 @@ fn stream_method_response(
                         // free of any error; only a genuine error terminate
                         // carries one.
                         let audit_outcome =
-                            message.get("error").map(|e| streamed_error_outcome(e, upstream_auth));
+                            message.get("error").map(|e| {
+                                streamed_error_outcome(e, super::jsonrpc::Producer::Gateway, upstream_auth)
+                            });
                         let wire = format!(
                             "event: message\ndata: {}\n\n",
                             serde_json::to_string(&message).unwrap_or_else(|_| "{}".into())
@@ -4029,14 +4100,14 @@ fn stream_method_response(
             let bytes = match chunk {
                 Ok(b) => b,
                 Err(e) => {
-                    had_error = Some((UPSTREAM_ERROR, format!("upstream stream error: {e}")));
+                    had_error = Some((AnsweredCode::gateway(UPSTREAM_ERROR), format!("upstream stream error: {e}")));
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                     break 'pump;
                 }
             };
             total_bytes += bytes.len();
             if total_bytes > stream_byte_cap {
-                had_error = Some((UPSTREAM_ERROR, "upstream stream exceeded byte cap".into()));
+                had_error = Some((AnsweredCode::gateway(UPSTREAM_ERROR), "upstream stream exceeded byte cap".into()));
                 let _ = tx
                     .send(Err(std::io::Error::other("byte cap exceeded")))
                     .await;
@@ -4100,7 +4171,7 @@ fn stream_method_response(
                     Ok(None) => break,
                     Err(e) => {
                         let msg = format!("malformed upstream SSE: {e}");
-                        had_error = Some((UPSTREAM_ERROR, msg.clone()));
+                        had_error = Some((AnsweredCode::gateway(UPSTREAM_ERROR), msg.clone()));
                         let _ = tx.send(Err(std::io::Error::other(msg))).await;
                         break 'pump;
                     }
@@ -4150,8 +4221,9 @@ fn stream_method_response(
             list_changed_count,
             elicitation_complete_count,
         ) = counters;
-        if !client_connected && !gateway_terminated && had_error.is_none() {
-            had_error = Some((UPSTREAM_ERROR, "client disconnected mid-stream".into()));
+        let client_left = !client_connected && !gateway_terminated && had_error.is_none();
+        if client_left {
+            had_error = Some((AnsweredCode::gateway(UPSTREAM_ERROR), "client disconnected mid-stream".into()));
         }
         // A stream that ran to its end records what its final response
         // reported. A stream the gateway ended keeps what it told the client
@@ -4202,10 +4274,11 @@ fn stream_method_response(
                     .protocol_version(identity.tenant_id, sid)
             })
             .or_else(|| identity.declared_protocol_version.clone());
-        let (rpc_err_code, rpc_err_msg) = match had_error {
+        let (rpc_err, rpc_err_msg) = match had_error {
             Some((c, m)) => (Some(c), Some(m)),
             None => (None, None),
         };
+        let rpc_err_code = rpc_err.map(|c| c.code);
         let now = chrono::Utc::now();
         let record = McpAuditRecord {
             request_id,
@@ -4258,6 +4331,10 @@ fn stream_method_response(
             badges: build_mcp_audit_badges(policy_classification.as_ref(), rpc_err_code),
             transform_diff,
         };
+        // The row records a client that left as an upstream error; the
+        // request's outcome says what it was.
+        let reason = if client_left { Reason::ClientCancelled } else { answer_reason(rpc_err) };
+        observe_answer(request_end.as_ref(), &record.method, reason);
         if let Err(e) = state_for_task.mcp.mcp_audit_tx.deliver(record).await {
             tracing::error!("mcp audit channel send failed (stream): {e}");
         }
@@ -4834,7 +4911,7 @@ async fn handle_client_response(
             None,
             None,
             None,
-            Some(INVALID_REQUEST),
+            Some(AnsweredCode::gateway(INVALID_REQUEST)),
             Some("missing Mcp-Session-Id".into()),
             started,
             Instant::now(),
@@ -4879,7 +4956,7 @@ async fn handle_client_response(
                 None,
                 None,
                 None,
-                Some(AUTH_REQUIRED),
+                Some(AnsweredCode::gateway(AUTH_REQUIRED)),
                 Some("invalid request id token".into()),
                 started,
                 Instant::now(),
@@ -4918,7 +4995,7 @@ async fn handle_client_response(
             None,
             None,
             None,
-            Some(AUTH_REQUIRED),
+            Some(AnsweredCode::gateway(AUTH_REQUIRED)),
             Some("ssrid identity mismatch".into()),
             started,
             Instant::now(),
@@ -4965,7 +5042,7 @@ async fn handle_client_response(
             None,
             None,
             None,
-            Some(AUTH_REQUIRED),
+            Some(AnsweredCode::gateway(AUTH_REQUIRED)),
             Some("session VS mismatch".into()),
             started,
             Instant::now(),
@@ -5001,7 +5078,7 @@ async fn handle_client_response(
                 None,
                 None,
                 None,
-                Some(ROUTE_NOT_FOUND),
+                Some(AnsweredCode::gateway(ROUTE_NOT_FOUND)),
                 Some("upstream gone".into()),
                 started,
                 Instant::now(),
@@ -5050,7 +5127,7 @@ async fn handle_client_response(
     let (status, error_code, error_message) = match result {
         Ok(_status) => (StatusCode::ACCEPTED, None, None),
         Err(e) => {
-            let (code, msg) = upstream_error_to_jsonrpc(&e, auth.sign_ins_url.as_deref());
+            let (code, msg) = answer_upstream_error(&e, auth.sign_ins_url.as_deref());
             (StatusCode::OK, Some(code), Some(msg))
         }
     };
@@ -5067,7 +5144,7 @@ async fn handle_client_response(
         error_response(
             status,
             response.id.clone(),
-            error_code.unwrap_or(INTERNAL_ERROR),
+            error_code.map_or(INTERNAL_ERROR, |c| c.code),
             error_message.clone().unwrap_or_else(|| "forward failed".into()),
         )
     };
@@ -5289,7 +5366,7 @@ async fn dispatch(
     request: &JsonRpcRequest,
     mcp_session_id: Option<&str>,
 ) -> Result<
-    (JsonRpcResponse, Option<String>, Option<Uuid>, Option<(i32, String)>),
+    (JsonRpcResponse, Option<String>, Option<Uuid>, Option<(AnsweredCode, String)>),
     UpstreamError,
 > {
     let scope = classify_method(&request.method);
@@ -5586,7 +5663,7 @@ async fn dispatch(
                     JsonRpcResponse::err(request_id, INVALID_REQUEST, "missing uri"),
                     None,
                     None,
-                    Some((INVALID_REQUEST, "missing uri".into())),
+                    Some((AnsweredCode::gateway(INVALID_REQUEST), "missing uri".into())),
                 ));
             };
             let (prefix, original_uri) = match streamscope_core::mcp::tokens::decode_resource_uri(read_uri) {
@@ -5596,7 +5673,7 @@ async fn dispatch(
                         resource_not_found(request_id, read_uri),
                         None,
                         None,
-                        Some((ROUTE_NOT_FOUND, "unknown resource uri".into())),
+                        Some((AnsweredCode::gateway(ROUTE_NOT_FOUND), "unknown resource uri".into())),
                     ));
                 }
             };
@@ -5607,7 +5684,7 @@ async fn dispatch(
                         resource_not_found(request_id, read_uri),
                         None,
                         None,
-                        Some((ROUTE_NOT_FOUND, "no route for resource".into())),
+                        Some((AnsweredCode::gateway(ROUTE_NOT_FOUND), "no route for resource".into())),
                     ));
                 }
             };
@@ -5618,7 +5695,7 @@ async fn dispatch(
                         JsonRpcResponse::err(request_id, INTERNAL_ERROR, "route upstream missing"),
                         None,
                         None,
-                        Some((INTERNAL_ERROR, "route upstream missing".into())),
+                        Some((AnsweredCode::gateway(INTERNAL_ERROR), "route upstream missing".into())),
                     ));
                 }
             };
@@ -5665,7 +5742,7 @@ async fn dispatch(
                     JsonRpcResponse::err(request_id, INVALID_REQUEST, "missing uri"),
                     None,
                     None,
-                    Some((INVALID_REQUEST, "missing uri".into())),
+                    Some((AnsweredCode::gateway(INVALID_REQUEST), "missing uri".into())),
                 ));
             };
             let (prefix, original_uri) = match streamscope_core::mcp::tokens::decode_resource_uri(sub_uri) {
@@ -5675,7 +5752,7 @@ async fn dispatch(
                         JsonRpcResponse::err(request_id, ROUTE_NOT_FOUND, "unknown resource uri"),
                         None,
                         None,
-                        Some((ROUTE_NOT_FOUND, "unknown resource uri".into())),
+                        Some((AnsweredCode::gateway(ROUTE_NOT_FOUND), "unknown resource uri".into())),
                     ));
                 }
             };
@@ -5686,7 +5763,7 @@ async fn dispatch(
                         JsonRpcResponse::err(request_id, ROUTE_NOT_FOUND, "no route for resource"),
                         None,
                         None,
-                        Some((ROUTE_NOT_FOUND, "no route for resource".into())),
+                        Some((AnsweredCode::gateway(ROUTE_NOT_FOUND), "no route for resource".into())),
                     ));
                 }
             };
@@ -5697,7 +5774,7 @@ async fn dispatch(
                         JsonRpcResponse::err(request_id, INTERNAL_ERROR, "route upstream missing"),
                         None,
                         None,
-                        Some((INTERNAL_ERROR, "route upstream missing".into())),
+                        Some((AnsweredCode::gateway(INTERNAL_ERROR), "route upstream missing".into())),
                     ));
                 }
             };
@@ -5733,7 +5810,7 @@ async fn dispatch(
                     JsonRpcResponse::err(request_id, INVALID_REQUEST, "missing ref"),
                     None,
                     None,
-                    Some((INVALID_REQUEST, "missing ref".into())),
+                    Some((AnsweredCode::gateway(INVALID_REQUEST), "missing ref".into())),
                 ));
             };
             let ref_type = ref_obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -5763,7 +5840,7 @@ async fn dispatch(
                                 unknown_completion_ref(request_id, ref_type, ref_obj),
                                 None,
                                 None,
-                                Some((INVALID_PARAMS, "unknown resource uri in completion ref".into())),
+                                Some((AnsweredCode::gateway(INVALID_PARAMS), "unknown resource uri in completion ref".into())),
                             ));
                         }
                     }
@@ -5777,7 +5854,7 @@ async fn dispatch(
                         ),
                         None,
                         None,
-                        Some((INVALID_REQUEST, format!("unsupported completion ref type: {other}"))),
+                        Some((AnsweredCode::gateway(INVALID_REQUEST), format!("unsupported completion ref type: {other}"))),
                     ));
                 }
             };
@@ -5789,7 +5866,7 @@ async fn dispatch(
                         unknown_completion_ref(request_id, ref_type, ref_obj),
                         None,
                         None,
-                        Some((INVALID_PARAMS, "no route for completion ref".into())),
+                        Some((AnsweredCode::gateway(INVALID_PARAMS), "no route for completion ref".into())),
                     ));
                 }
             };
@@ -5822,7 +5899,7 @@ async fn dispatch(
                         unknown_completion_ref(request_id, ref_type, ref_obj),
                         None,
                         None,
-                        Some((INVALID_PARAMS, format!("prompt '{unprefixed_name}' is denied by route filter"))),
+                        Some((AnsweredCode::gateway(INVALID_PARAMS), format!("prompt '{unprefixed_name}' is denied by route filter"))),
                     ));
                 }
             }
@@ -5833,7 +5910,7 @@ async fn dispatch(
                         JsonRpcResponse::err(request_id, INTERNAL_ERROR, "route upstream missing"),
                         None,
                         None,
-                        Some((INTERNAL_ERROR, "route upstream missing".into())),
+                        Some((AnsweredCode::gateway(INTERNAL_ERROR), "route upstream missing".into())),
                     ));
                 }
             };
@@ -5913,7 +5990,7 @@ async fn dispatch(
             // MCP spec 2025-11-25 § Server / Utilities / Logging.
             let mut accepted_any = false;
             let mut response_session_id: Option<String> = None;
-            let mut last_err_tuple: Option<(i32, String)> = None;
+            let mut last_err_tuple: Option<(AnsweredCode, String)> = None;
 
             for route in routes {
                 let upstream = match upstreams.iter().find(|u| u.id == route.upstream_server_id) {
@@ -5935,7 +6012,7 @@ async fn dispatch(
                                 msg = %err.message,
                                 "logging/setLevel: upstream returned error"
                             );
-                            last_err_tuple = Some((err.code, err.message.clone()));
+                            last_err_tuple = Some((AnsweredCode { code: err.code, by: resp.by }, err.message.clone()));
                         } else {
                             accepted_any = true;
                         }
@@ -5945,7 +6022,7 @@ async fn dispatch(
                         // Capture transport error so the client gets the
                         // underlying reason if EVERY route failed at the
                         // transport layer (no JSON-RPC error to bubble up).
-                        last_err_tuple = Some((UPSTREAM_ERROR, format!("logging/setLevel: upstream call failed: {e}")));
+                        last_err_tuple = Some((AnsweredCode::gateway(UPSTREAM_ERROR), format!("logging/setLevel: upstream call failed: {e}")));
                     }
                 }
             }
@@ -5973,11 +6050,11 @@ async fn dispatch(
                 ))
             } else {
                 let (code, msg) = last_err_tuple.unwrap_or((
-                    UPSTREAM_ERROR,
+                    AnsweredCode::gateway(UPSTREAM_ERROR),
                     "logging/setLevel: no upstream accepted".into(),
                 ));
                 let recorded = recorded_upstream_error(code, &msg);
-                Ok((JsonRpcResponse::err(request_id, code, msg), response_session_id, None, Some(recorded)))
+                Ok((JsonRpcResponse::err(request_id, code.code, msg), response_session_id, None, Some(recorded)))
             }
         }
 
@@ -6012,7 +6089,7 @@ async fn dispatch(
                         JsonRpcResponse::err(request_id, METHOD_NOT_FOUND, "no routes"),
                         None,
                         None,
-                        Some((METHOD_NOT_FOUND, "no routes".into())),
+                        Some((AnsweredCode::gateway(METHOD_NOT_FOUND), "no routes".into())),
                     ));
                 }
             };
@@ -6023,7 +6100,7 @@ async fn dispatch(
                         JsonRpcResponse::err(request_id, INTERNAL_ERROR, "route upstream missing"),
                         None,
                         None,
-                        Some((INTERNAL_ERROR, "route upstream missing".into())),
+                        Some((AnsweredCode::gateway(INTERNAL_ERROR), "route upstream missing".into())),
                     ));
                 }
             };
@@ -6139,15 +6216,16 @@ fn upstream_error_relay(
     err: &UpstreamError,
     era: &ProtocolEra,
     sign_ins_url: Option<&str>,
-) -> (Response<Body>, i32, String) {
-    let (code, message) = upstream_error_to_jsonrpc(err, sign_ins_url);
+) -> (Response<Body>, AnsweredCode, String) {
+    let (answered, message) = answer_upstream_error(err, sign_ins_url);
+    let code = answered.code;
     let resp = match relayed_error_data(err, code, era) {
         Some(data) => {
             era_error_response_with_data(StatusCode::OK, id, code, message.clone(), data, era)
         }
         None => era_error_response(StatusCode::OK, id, code, message.clone(), era),
     };
-    (resp, code, message)
+    (resp, answered, message)
 }
 
 /// The one part of an upstream's error `data` the gateway relays.
@@ -6533,8 +6611,8 @@ async fn handle_modern_discover(
     {
         Ok(v) => v,
         Err(e) => {
-            let (code, message) = upstream_error_to_jsonrpc(&e, auth.sign_ins_url.as_deref());
-            let resp = error_response(StatusCode::OK, rpc_id, code, message.clone());
+            let (code, message) = answer_upstream_error(&e, auth.sign_ins_url.as_deref());
+            let resp = error_response(StatusCode::OK, rpc_id, code.code, message.clone());
             emit_audit(
                 state,
                 identity,
@@ -6749,8 +6827,10 @@ async fn handle_modern_subscriptions_listen(
     {
         Ok(v) => v,
         Err(e) => {
-            let (code, message) = upstream_error_to_jsonrpc(&e, auth.sign_ins_url.as_deref());
-            return error_response(StatusCode::OK, rpc_id, code, message);
+            let (code, message) = answer_upstream_error(&e, auth.sign_ins_url.as_deref());
+            // Answered, not audited: the request's outcome is still told.
+            observe_answer(OutcomeCell::current().as_ref(), &request.method, answer_reason(Some(code)));
+            return error_response(StatusCode::OK, rpc_id, code.code, message);
         }
     };
     // Open the gateway's own notification stream to every route FIRST — every
@@ -6985,6 +7065,9 @@ async fn handle_modern_subscriptions_listen(
         }
     });
 
+    // A notification stream lasts as long as its client listens: counted
+    // when it ends, never timed.
+    streamscope_core::proxy::outcome::untimed();
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     Response::builder()
         .status(StatusCode::OK)
@@ -7892,6 +7975,7 @@ impl ModernUpstreamRelay {
             Err(error) => {
                 resp.result = None;
                 resp.error = Some(error);
+                resp.by = super::jsonrpc::Producer::Gateway;
                 true
             }
         }
@@ -9039,9 +9123,55 @@ fn auth_error_for_response(e: &AppError) -> (StatusCode, &'static str, String) {
     (status, wire_message, audit_detail.to_string())
 }
 
+/// What an MCP request whose final answer carries the recorded error (its
+/// audit row's `error_code`, with who produced it) ended on. An error an
+/// upstream produced is the upstream's whatever its code — its `-32602` is a
+/// failure of the server the gateway relays, not a malformed request to the
+/// gateway — and a tool's own reported failure is a tool error. A code the
+/// gateway sent is read by what the gateway means by it.
+fn answer_reason(error: Option<AnsweredCode>) -> Reason {
+    use super::jsonrpc::*;
+    let Some(AnsweredCode { code, by }) = error else { return Reason::Ok };
+    if code == MCP_TOOL_EXECUTION_ERROR {
+        return Reason::ToolError;
+    }
+    if by == Producer::Upstream {
+        return Reason::UpstreamError;
+    }
+    match code {
+        AUTH_REQUIRED | INSUFFICIENT_SCOPE | MCP_USER_CREDENTIAL_MISSING | MCP_USER_CREDENTIAL_EXPIRED => Reason::Auth,
+        RATE_LIMITED => Reason::RateLimit,
+        MCP_BLOCKED_BY_POLICY => Reason::PolicyBlock,
+        MCP_UPSTREAM_SSRF_REFUSED => Reason::EgressRefused,
+        ROUTE_NOT_FOUND => Reason::NoRoute,
+        UPSTREAM_CREDENTIAL_UNAVAILABLE | MCP_OAUTH_CLIENT_NOT_CONFIGURED | MCP_UPSTREAM_CONFIG_UNSUPPORTED
+        | INTERNAL_ERROR => Reason::Internal,
+        PARSE_ERROR | INVALID_REQUEST | METHOD_NOT_FOUND | INVALID_PARAMS => Reason::BadRequest,
+        // The protocol refusals of a modern revision the gateway answers
+        // (an unsupported version, a missing capability): what the client
+        // sent.
+        c if modern::identifies_modern_server(c) => Reason::BadRequest,
+        // The gateway's own codes naming an upstream's failure
+        // (`UPSTREAM_ERROR`, a lost upstream session, an input the upstream
+        // asked that cannot be carried, …).
+        _ => Reason::UpstreamError,
+    }
+}
+
+/// An MCP request's final answer: report what it ended on to the request's
+/// outcome, and mark the request as an operation of `method` — observed,
+/// with how it ended, once at the request's end (`outcome::RequestEnd`).
+fn observe_answer(request_end: Option<&OutcomeCell>, method: &str, reason: Reason) {
+    if let Some(cell) = request_end {
+        cell.report(reason);
+        cell.answered_mcp(McpMethod::of(method));
+    }
+}
+
 /// Emit an audit row for a request that was rejected at auth — no identity
 /// resolved, so we record the SYSTEM tenant + nil user_id. The slug is
 /// intentionally dropped since the key never proved tenant ownership.
+#[allow(clippy::too_many_arguments)]
 async fn emit_unauthenticated_audit(
     state: &McpRouterState,
     request_id: Uuid,
@@ -9050,6 +9180,7 @@ async fn emit_unauthenticated_audit(
     mcp_session_id: Option<String>,
     error_message: Option<String>,
     status: StatusCode,
+    reason: Reason,
 ) {
     let now = chrono::Utc::now();
     let total_ms = started.elapsed().as_millis() as u64;
@@ -9091,6 +9222,7 @@ async fn emit_unauthenticated_audit(
         badges: build_mcp_audit_badges(None, Some(AUTH_REQUIRED)),
         transform_diff: serde_json::Value::Object(Default::default()),
     };
+    observe_answer(OutcomeCell::current().as_ref(), &record.method, reason);
     if let Err(e) = state.mcp.mcp_audit_tx.deliver(record).await {
         tracing::error!("mcp audit channel send failed (auth path): {e}");
     }
@@ -9151,7 +9283,7 @@ async fn rate_limited_response(
         None,
         None,
         None,
-        Some(rpc_code),
+        Some(AnsweredCode::gateway(rpc_code)),
         Some(msg),
         started,
         Instant::now(),
@@ -9168,6 +9300,10 @@ async fn rate_limited_response(
         bucket,
     )
     .await;
+    // One JSON-RPC code answers both limits; the request ended on the one
+    // that refused it.
+    let mut resp = resp;
+    resp.extensions_mut().insert(Reason::of_error(&err));
     resp
 }
 
@@ -9208,7 +9344,7 @@ async fn emit_audit(
     tool_id: Option<String>,
     prompt_id: Option<String>,
     resource_uri: Option<String>,
-    error_code: Option<i32>,
+    error_code: Option<AnsweredCode>,
     error_message: Option<String>,
     started: Instant,
     dispatch_started: Instant,
@@ -9371,7 +9507,7 @@ async fn emit_audit_with_policy(
     tool_id: Option<String>,
     prompt_id: Option<String>,
     resource_uri: Option<String>,
-    error_code: Option<i32>,
+    error: Option<AnsweredCode>,
     error_message: Option<String>,
     started: Instant,
     dispatch_started: Instant,
@@ -9398,6 +9534,7 @@ async fn emit_audit_with_policy(
     // refusal — lands on `gateway_audit.limit_bucket` like the LLM path's.
     limit_bucket: Option<streamscope_core::middleware::rate_limit::LimitBucket>,
 ) {
+    let error_code = error.map(|e| e.code);
     let vs_id = virtual_server_id.unwrap_or(Uuid::nil());
     let now = chrono::Utc::now();
     let total_ms = started.elapsed().as_millis() as u64;
@@ -9475,6 +9612,7 @@ async fn emit_audit_with_policy(
         limit_bucket: limit_bucket.map(|b| b.as_str().to_string()),
     };
 
+    observe_answer(OutcomeCell::current().as_ref(), &record.method, answer_reason(error));
     if let Err(e) = state.mcp.mcp_audit_tx.deliver(record).await {
         tracing::error!("mcp audit channel send failed: {e}");
     }
@@ -9932,34 +10070,41 @@ mod tests {
         let auth = UpstreamAuth::none();
         let failed = serde_json::json!({"content": [{"type": "text", "text": "no such file"}], "isError": true});
         let ok = serde_json::json!({"content": [{"type": "text", "text": "done"}], "isError": false});
-        let reply = |result: &serde_json::Value| JsonRpcResponse::ok(RpcId::Number(1.into()), result.clone());
+        // Answers read from an upstream's bytes: the upstream's.
+        let relayed = |mut r: JsonRpcResponse| {
+            r.by = super::super::jsonrpc::Producer::Upstream;
+            r
+        };
+        let reply = |result: &serde_json::Value| relayed(JsonRpcResponse::ok(RpcId::Number(1.into()), result.clone()));
+        let tool_error = AnsweredCode::upstream(super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR);
         assert_eq!(
             upstream_reply_outcome(&reply(&failed), McpScope::ToolCall, &auth),
-            Some((super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR, "no such file".to_string()))
+            Some((tool_error, "no such file".to_string()))
         );
         assert_eq!(upstream_reply_outcome(&reply(&ok), McpScope::ToolCall, &auth), None);
         assert_eq!(upstream_reply_outcome(&reply(&failed), McpScope::PromptGet, &auth), None);
         let long = "x".repeat(5_000);
-        let err = JsonRpcResponse::err(RpcId::Number(1.into()), -32000, format!("Bearer abc.def {long}"));
+        let err = relayed(JsonRpcResponse::err(RpcId::Number(1.into()), -32000, format!("Bearer abc.def {long}")));
         let (code, text) = upstream_reply_outcome(&err, McpScope::ToolCall, &auth).unwrap();
-        assert_eq!(code, -32000);
+        assert_eq!(code, AnsweredCode::upstream(-32000));
         assert!(text.len() < 400 && !text.contains("abc.def"), "{text}");
         // The MRTR terminate message the gateway writes in an upstream's
         // place reads through the streamed decoder: its era-renumbered code,
         // its text bounded and stripped; a code no `i32` holds does not decode.
         let terminate = mrtr_error(&RpcId::Number(1.into()), -32000, &format!("Bearer abc.def {long}"), &ProtocolEra::Legacy("2025-11-25".into()));
-        let (code, text) = streamed_error_outcome(&terminate["error"], &auth);
-        assert_eq!(code, -32000);
+        let gateway = super::super::jsonrpc::Producer::Gateway;
+        let (code, text) = streamed_error_outcome(&terminate["error"], gateway, &auth);
+        assert_eq!(code, AnsweredCode::gateway(-32000));
         assert!(text.len() < 400 && !text.contains("abc.def"), "{text}");
         assert_eq!(
-            streamed_error_outcome(&serde_json::json!({"code": 1_i64 << 40, "message": "x"}), &auth),
-            (UPSTREAM_ERROR, MALFORMED_UPSTREAM_JSON.to_string())
+            streamed_error_outcome(&serde_json::json!({"code": 1_i64 << 40, "message": "x"}), gateway, &auth),
+            (AnsweredCode::gateway(UPSTREAM_ERROR), MALFORMED_UPSTREAM_JSON.to_string())
         );
 
         let event = |v: serde_json::Value| v;
         assert_eq!(
             streamed_reply_outcome(&event(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": failed})), McpScope::ToolCall, &auth),
-            Some(Some((super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR, "no such file".to_string())))
+            Some(Some((tool_error, "no such file".to_string())))
         );
         assert_eq!(
             streamed_reply_outcome(
@@ -9967,7 +10112,7 @@ mod tests {
                 McpScope::ToolCall,
                 &auth
             ),
-            Some(Some((-32603, "boom".to_string())))
+            Some(Some((AnsweredCode::upstream(-32603), "boom".to_string())))
         );
         // A final response that is a success: final, nothing recorded.
         let success = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": ok});
@@ -9982,13 +10127,13 @@ mod tests {
             assert!(serde_json::from_value::<JsonRpcResponse>(unreadable.clone()).is_err(), "{unreadable}");
             assert_eq!(
                 streamed_reply_outcome(&event(unreadable.clone()), McpScope::ToolCall, &auth),
-                Some(Some((UPSTREAM_ERROR, MALFORMED_UPSTREAM_JSON.to_string()))),
+                Some(Some((AnsweredCode::gateway(UPSTREAM_ERROR), MALFORMED_UPSTREAM_JSON.to_string()))),
                 "{unreadable}"
             );
         }
         assert_eq!(
             upstream_error_to_jsonrpc(&UpstreamError::Decode(serde_json::from_str::<u8>("x").unwrap_err()), None),
-            (UPSTREAM_ERROR, MALFORMED_UPSTREAM_JSON.to_string())
+            (AnsweredCode::gateway(UPSTREAM_ERROR), MALFORMED_UPSTREAM_JSON.to_string())
         );
         // Not the final response: a notification, a server request, not an
         // object.
@@ -10009,18 +10154,24 @@ mod tests {
     /// A success records nothing; a short plain message is kept as sent.
     #[test]
     fn a_dispatched_upstream_error_is_recorded_bounded_and_stripped_without_auth() {
-        let _: fn(&JsonRpcResponse) -> Option<(i32, String)> = dispatched_reply_outcome;
-        let _: fn(i32, &str) -> (i32, String) = recorded_upstream_error;
+        let _: fn(&JsonRpcResponse) -> Option<(AnsweredCode, String)> = dispatched_reply_outcome;
+        let _: fn(AnsweredCode, &str) -> (AnsweredCode, String) = recorded_upstream_error;
         let message = format!("Bearer abc.def.ghi {}", "x".repeat(20_000));
-        let read = JsonRpcResponse::err(RpcId::Number(1.into()), -32002, message.clone());
+        let mut read = JsonRpcResponse::err(RpcId::Number(1.into()), -32002, message.clone());
+        read.by = super::super::jsonrpc::Producer::Upstream;
         let (code, text) = dispatched_reply_outcome(&read).unwrap();
-        assert_eq!(code, -32002);
+        assert_eq!(code, AnsweredCode::upstream(-32002), "read from the upstream: its own");
         assert!(text.len() < 400 && text.ends_with("…[truncated]"), "{text}");
         assert!(!text.contains("abc.def.ghi") && text.starts_with("Bearer <REDACTED>"), "{text}");
-        let (code, text) = recorded_upstream_error(-32602, &message);
-        assert_eq!(code, -32602);
+        let own = JsonRpcResponse::err(RpcId::Number(1.into()), -32002, "built here");
+        assert_eq!(dispatched_reply_outcome(&own).map(|(c, _)| c), Some(AnsweredCode::gateway(-32002)), "built by the gateway");
+        let (code, text) = recorded_upstream_error(AnsweredCode::upstream(-32602), &message);
+        assert_eq!(code, AnsweredCode::upstream(-32602));
         assert!(text.len() < 400 && !text.contains("abc.def.ghi") && text.starts_with("Bearer <REDACTED>"), "{text}");
-        assert_eq!(recorded_upstream_error(-32602, "bad level"), (-32602, "bad level".to_string()));
+        assert_eq!(
+            recorded_upstream_error(AnsweredCode::upstream(-32602), "bad level"),
+            (AnsweredCode::upstream(-32602), "bad level".to_string())
+        );
         let ok = JsonRpcResponse::ok(RpcId::Number(1.into()), serde_json::json!({"contents": []}));
         assert_eq!(dispatched_reply_outcome(&ok), None);
     }
@@ -10264,7 +10415,7 @@ mod tests {
         );
         for scope in [McpScope::ToolCall, McpScope::PromptGet] {
             let (code, text) = upstream_reply_outcome(&reply, scope, &auth).unwrap();
-            assert_eq!(code, super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR, "{scope:?}");
+            assert_eq!(code, AnsweredCode::gateway(super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR), "{scope:?}");
             assert!(text.len() < 400 && !text.contains("abc.def"), "{scope:?}: {text}");
         }
         let ok = JsonRpcResponse::ok(RpcId::Number(1.into()), serde_json::json!({"content": []}));
@@ -10514,6 +10665,50 @@ mod tests {
         }
     }
 
+    /// Whose doing a request's end was follows who produced its error, never
+    /// the code alone: an upstream's own error is the upstream's whatever its
+    /// code (its `-32602` is no malformed request to the gateway), the same
+    /// code the gateway sends is read by what the gateway means by it, and a
+    /// tool's own reported failure is a tool error either way. The producer
+    /// is set where the answer is made: read from an upstream's bytes, built
+    /// by the gateway, or relayed from an upstream's refusal.
+    #[test]
+    fn a_relayed_upstream_error_is_the_upstreams_whatever_its_code() {
+        use super::super::jsonrpc::MCP_TOOL_EXECUTION_ERROR;
+        for code in [INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR, METHOD_NOT_FOUND, AUTH_REQUIRED, INTERNAL_ERROR, -32000] {
+            assert_eq!(answer_reason(Some(AnsweredCode::upstream(code))), Reason::UpstreamError, "{code}");
+        }
+        assert_eq!(answer_reason(Some(AnsweredCode::upstream(modern::MISSING_REQUIRED_CLIENT_CAPABILITY))), Reason::UpstreamError);
+        // The control: the gateway's own codes keep their meaning.
+        assert_eq!(answer_reason(Some(AnsweredCode::gateway(INVALID_PARAMS))), Reason::BadRequest);
+        assert_eq!(answer_reason(Some(AnsweredCode::gateway(modern::MISSING_REQUIRED_CLIENT_CAPABILITY))), Reason::BadRequest);
+        assert_eq!(answer_reason(Some(AnsweredCode::gateway(AUTH_REQUIRED))), Reason::Auth);
+        assert_eq!(answer_reason(Some(AnsweredCode::gateway(UPSTREAM_ERROR))), Reason::UpstreamError);
+        assert_eq!(answer_reason(Some(AnsweredCode::upstream(MCP_TOOL_EXECUTION_ERROR))), Reason::ToolError);
+        assert_eq!(answer_reason(Some(AnsweredCode::gateway(MCP_TOOL_EXECUTION_ERROR))), Reason::ToolError);
+        assert_eq!(answer_reason(None), Reason::Ok);
+
+        // An answer read from an upstream's bytes is the upstream's; one the
+        // gateway builds, its own.
+        let read: JsonRpcResponse = serde_json::from_value(
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": INVALID_PARAMS, "message": "bad"}}),
+        )
+        .expect("an upstream's answer");
+        assert_eq!(answer_reason(dispatched_reply_outcome(&read).map(|(c, _)| c)), Reason::UpstreamError);
+        let built = JsonRpcResponse::err(RpcId::Number(1.into()), INVALID_PARAMS, "bad");
+        assert_eq!(answer_reason(dispatched_reply_outcome(&built).map(|(c, _)| c)), Reason::BadRequest);
+        // A streamed final response is the upstream's.
+        let streamed = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": INVALID_PARAMS, "message": "bad"}});
+        let outcome = streamed_reply_outcome(&streamed, McpScope::ToolCall, &UpstreamAuth::none()).flatten();
+        assert_eq!(answer_reason(outcome.map(|(c, _)| c)), Reason::UpstreamError);
+        // A refusal relaying the upstream's own code is the upstream's; one
+        // the gateway words, its own code naming the failure.
+        let (code, _) = upstream_error_to_jsonrpc(&http_error(404, Some(METHOD_NOT_FOUND), None), None);
+        assert_eq!(code, AnsweredCode::upstream(METHOD_NOT_FOUND));
+        let (code, _) = upstream_error_to_jsonrpc(&http_error(500, Some(INVALID_PARAMS), None), None);
+        assert_eq!(code, AnsweredCode::gateway(UPSTREAM_ERROR));
+    }
+
     /// § Backward Compatibility has a dual-era client read a `400` carrying a
     /// recognized modern error as proof the server is modern, and § Protocol
     /// Version Header makes an unimplemented RPC a `404`. Answering `200`
@@ -10580,7 +10775,7 @@ mod tests {
             None,
         );
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(code, modern::MISSING_REQUIRED_CLIENT_CAPABILITY);
+        assert_eq!(code, AnsweredCode::upstream(modern::MISSING_REQUIRED_CLIENT_CAPABILITY), "the upstream's own code, relayed");
         assert!(
             !message.contains("we do not forward"),
             "the upstream's own prose must not reach the client: {message}"
@@ -10672,13 +10867,16 @@ mod tests {
 
     #[test]
     fn each_input_failure_maps_to_who_can_fix_it() {
-        assert_eq!(upstream_error_to_jsonrpc(&UpstreamError::UserInputsMissing, None).0, MCP_USER_CREDENTIAL_MISSING);
+        assert_eq!(
+            upstream_error_to_jsonrpc(&UpstreamError::UserInputsMissing, None).0,
+            AnsweredCode::gateway(MCP_USER_CREDENTIAL_MISSING)
+        );
         let (code, msg) = upstream_error_to_jsonrpc(&UpstreamError::ClientHeaderMissing("X-Token".into()), None);
-        assert_eq!(code, AUTH_REQUIRED);
+        assert_eq!(code, AnsweredCode::gateway(AUTH_REQUIRED));
         assert!(msg.contains("X-Token"), "{msg}");
         assert_eq!(
             upstream_error_to_jsonrpc(&UpstreamError::CredentialUnavailable, None).0,
-            UPSTREAM_CREDENTIAL_UNAVAILABLE
+            AnsweredCode::gateway(UPSTREAM_CREDENTIAL_UNAVAILABLE)
         );
     }
 

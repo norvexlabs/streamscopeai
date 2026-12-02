@@ -9363,6 +9363,11 @@ export interface components {
              */
             mcp_auth_mode?: components["schemas"]["McpAuthMode"];
             /**
+             * @description Whether, and how, this template writes an MCP server off — see
+             *     [`McpDisabledForm`]. Omitted from the wire when it has none.
+             */
+            mcp_disabled?: components["schemas"]["McpDisabledForm"];
+            /**
              * @description Project-local destination, RELATIVE to the project root, used when
              *     provisioned with `--local`/`--dir` (e.g. `.claude/settings.json`).
              *     `None` ⇒ the client has no project-local form; in a project run it is
@@ -9430,6 +9435,14 @@ export interface components {
             format: components["schemas"]["TemplateFormat"];
             /** @description Why this file exists, rendered above the snippet. */
             instructions?: string;
+            /**
+             * @description Arrays of the companion the CLI merges entry by entry — the same
+             *     declaration, and the same save-time check, as a template's
+             *     [`ClientProfileTemplate::keyed_arrays`]. Omitted from the wire when empty.
+             */
+            keyed_arrays?: {
+                [key: string]: string;
+            };
             /**
              * @description Destination path, `~/`-anchored. The CLI writes here; the quickstart
              *     shows it as the snippet's filename. `None` ⇒ no file outside a
@@ -11326,6 +11339,12 @@ export interface components {
          *     differencing successive reports — never from the raw value.
          */
         EdgeCacheStats: {
+            /**
+             * Format: int64
+             * @description Requests whose client opted out (`Cache-Control: no-cache` /
+             *     `no-store`): the cache was not asked, so they belong in no hit ratio.
+             */
+            bypasses_total: number;
             /** Format: int64 */
             bytes: number;
             /** Format: int64 */
@@ -11346,9 +11365,26 @@ export interface components {
             expired_total: number;
             /**
              * Format: int64
+             * @description Finalized requests under a cache policy served from the cache.
+             *     Like the three below, CUMULATIVE since the process started.
+             */
+            hits_total: number;
+            /**
+             * Format: int64
              * @description The replica's global byte ceiling — the denominator for `bytes`.
              */
             max_bytes: number;
+            /**
+             * Format: int64
+             * @description Requests no entry matched.
+             */
+            misses_total: number;
+            /**
+             * Format: int64
+             * @description Requests that matched an entry under `observe` and were deliberately
+             *     not served from it.
+             */
+            observe_hits_total: number;
             /** Format: int64 */
             semantic_buckets: number;
             /**
@@ -11439,6 +11475,21 @@ export interface components {
             /** Format: int64 */
             active_streams: number;
             /**
+             * Format: int64
+             * @description Audit records dropped because their channel was full
+             *     (`AUDIT_FAIL_MODE=open`). CUMULATIVE since the process started. Each one
+             *     is a request the audit trail will never show.
+             */
+            audit_dropped_total: number;
+            /**
+             * Format: int64
+             * @description Requests that waited for room in a full audit channel before they were
+             *     let through (`AUDIT_FAIL_MODE=closed`). CUMULATIVE since the process
+             *     started, like `requests_total`: nothing was lost, but the gateway slowed
+             *     its callers to keep the trail whole.
+             */
+            audit_held_total: number;
+            /**
              * @description Response-cache occupancy and lifetime counters for the replica that sent
              *     this heartbeat.
              */
@@ -11471,6 +11522,13 @@ export interface components {
             memory_limit_bytes?: number | null;
             /** Format: int64 */
             memory_rss_bytes: number;
+            /**
+             * Format: int64
+             * @description Audit records the on-disk outbox evicted at its size cap
+             *     (`EDGE_OUTBOX_MAX_MB`) before admin-api answered for them. CUMULATIVE
+             *     since the process opened the outbox. Each one never reaches admin-api.
+             */
+            outbox_evicted_total: number;
             /**
              * @description Proxy-overhead histogram — the platform's own auth + transform +
              *     routing time, excluding upstream. CUMULATIVE per-bucket counts since
@@ -11543,6 +11601,19 @@ export interface components {
          */
         EdgeStatsBucket: {
             /**
+             * Format: int64
+             * @description Audit records dropped on a full audit channel in this bucket — requests
+             *     the audit trail will never show.
+             */
+            audit_dropped: number;
+            /**
+             * Format: int64
+             * @description Requests that waited for room in a full audit channel in this bucket.
+             *     Nothing was lost: the gateway slowed its callers to keep the trail
+             *     whole.
+             */
+            audit_held: number;
+            /**
              * Format: double
              * @description Mean concurrent streams across samples in the bucket.
              */
@@ -11572,6 +11643,12 @@ export interface components {
              *     constant per replica, so the bucket reports the max observed.
              */
             memory_limit_mb?: number | null;
+            /**
+             * Format: int64
+             * @description Audit records the gateway's outbox evicted at its size cap in this
+             *     bucket — records that never reached admin-api.
+             */
+            outbox_evicted: number;
             /**
              * Format: double
              * @description Platform-induced latency percentiles in milliseconds — the proxy's own
@@ -11792,7 +11869,7 @@ export interface components {
         EndpointHealth: {
             /**
              * Format: int64
-             * @description Connected gateways whose breaker for this endpoint is open.
+             * @description Connected gateways whose breaker holds this endpoint out of rotation.
              */
             down_gateways: number;
             /**
@@ -11803,6 +11880,12 @@ export interface components {
             /** @description The most recent reason a breaker opened. */
             reason?: string | null;
             status: components["schemas"]["EndpointHealthStatus"];
+            /**
+             * Format: int64
+             * @description Of those, the gateways whose breaker is half-open: one trial request
+             *     is on its way, and its answer puts the endpoint back in rotation.
+             */
+            trial_gateways: number;
         };
         /**
          * @description Runtime health of an endpoint as the connected gateways report it.
@@ -11853,10 +11936,12 @@ export interface components {
             /**
              * @description What the learned limits did in the bucket, summed over the replicas
              *     (each runs its own): windows raised, stepped down for a round of token
-             *     latency above the target, and back-offs by cause. `null` where the
+             *     latency above the target, back-offs by cause, and restarts to the
+             *     starting size after a spell unused (no back-off). `null` where the
              *     limit is not learned.
              */
             adaptive_grew: (number | null)[];
+            adaptive_idle_restarts: (number | null)[];
             adaptive_stepped_down: (number | null)[];
             /**
              * @description Prompt tokens the engine computed — looked up in its prefix cache and
@@ -11864,10 +11949,29 @@ export interface components {
              *     history shows here, not in the prompt tokens served.
              */
             engine_computed_prompt_tokens_per_s: (number | null)[];
+            engine_finished_generation_tokens_per_s: (number | null)[];
+            /**
+             * @description The prompt and answer tokens of the requests that FINISHED, per second,
+             *     each request's counted once it ended — read like the two above. A long
+             *     answer lands whole in the bucket it ended in, where
+             *     `engine_generation_tokens_per_s` spreads it over the buckets it was
+             *     made in. `null` where the engine does not publish them.
+             */
+            engine_finished_prompt_tokens_per_s: (number | null)[];
             engine_generation_tokens_per_s: (number | null)[];
             /**
-             * @description Mean time between two output tokens of one request, in milliseconds —
-             *     what a learned limit's token-latency target is held against.
+             * @description MEDIAN time between two output tokens of one request, in milliseconds
+             *     — the figure a learned limit's token-latency target is held against:
+             *     the median of every gap the engine made in the bucket, read off its
+             *     cumulative inter-token histogram as the gateway replicas reported it.
+             *     `null` where the engine publishes no histogram, or made no token.
+             */
+            engine_itl_median_ms: (number | null)[];
+            /**
+             * @description MEAN time between two output tokens of one request, in milliseconds:
+             *     the histogram's sum over its count. A few prefill stalls dominate it on
+             *     an engine whose prompts outweigh its decode; a learned limit is held
+             *     against the median (`engine_itl_median_ms`), never this.
              */
             engine_itl_ms: (number | null)[];
             /**
@@ -11999,10 +12103,23 @@ export interface components {
         /** @description An engine's own gauges. */
         EngineLive: {
             /**
+             * Format: int64
+             * @description Tokens the KV cache holds — what `kv_usage` is a fraction of. `null`
+             *     when the engine does not publish its cache configuration, or the
+             *     gateway does not report it.
+             */
+            kv_capacity_tokens?: number | null;
+            /**
              * Format: double
              * @description KV-cache use, a fraction in `[0, 1]`; `null` when not published.
              */
             kv_usage?: number | null;
+            /**
+             * Format: int64
+             * @description Data-parallel ranks running requests (≥ 1); `null` from a gateway
+             *     that does not report it.
+             */
+            ranks?: number | null;
             /**
              * Format: int64
              * @description `null` when the engine does not publish the gauge — never a zero.
@@ -13591,6 +13708,21 @@ export interface components {
             /** Format: int64 */
             tool_calls: number;
         };
+        /**
+         * @description Whether, and how, a template writes an MCP server OFF: written, so the
+         *     developer finds it in the client, but not connected until they turn it on
+         *     there. A declaration, never inferred from the body, and a checked claim: a
+         *     template that declares a form writes a server handed with `enabled = false`
+         *     differently from one handed on, in every scope the form names, and one
+         *     that declares none writes the two alike. The server hands `enabled =
+         *     false` only to a template that declares a form; for any other it writes
+         *     the server on and says so.
+         *
+         *     A template writes the form inside its `{{#each mcp_servers}}` loop from
+         *     the item's `enabled` member ([`crate::render::MCP_ITEM_ENABLED`]).
+         * @enum {string}
+         */
+        McpDisabledForm: "none" | "member" | "list" | "project";
         McpElicitationComplete: {
             elicitation_id?: string | null;
         };
@@ -13699,6 +13831,11 @@ export interface components {
             workspaces: components["schemas"]["McpLocalServerWorkspace"][];
         };
         McpLocalServerSelection: {
+            /**
+             * @description `false` writes the server OFF — as [`McpServerSelection::enabled`].
+             * @default true
+             */
+            enabled: boolean;
             /** Format: uuid */
             local_server_id: string;
         };
@@ -13789,17 +13926,26 @@ export interface components {
             rpc_id: Record<string, never>;
         };
         /**
-         * @description Why a selected MCP virtual server was left out of a rendered config.
+         * @description Why a selected MCP server is not in a rendered config as selected: left
+         *     out, or written on though selected off.
          * @enum {string}
          */
-        McpServerOmitReason: "sign_in_cannot_reach_fwd" | "pass_through_key_not_accepted" | "local_server_not_supported" | "local_server_project_only";
+        McpServerOmitReason: "sign_in_cannot_reach_fwd" | "pass_through_key_not_accepted" | "local_server_not_supported" | "local_server_project_only" | "disabled_not_supported" | "disabled_project_only";
         McpServerSelection: {
+            /**
+             * @description `false` writes the server OFF: the client lists it, and the developer
+             *     turns it on in the client itself. A template whose client has no way
+             *     to hold a server off writes it on, and says so in `warnings`.
+             * @default true
+             */
+            enabled: boolean;
             /** Format: uuid */
             virtual_server_id: string;
         };
         /**
-         * @description A selected MCP server the rendered config leaves out, and why: a virtual
-         *     server (`virtual_server_id`) or a local one (`local_server_id`).
+         * @description A selected MCP server the rendered config leaves out, or writes on though
+         *     it was selected off, and why: a virtual server (`virtual_server_id`) or a
+         *     local one (`local_server_id`).
          */
         McpServerWarning: {
             /** Format: uuid */

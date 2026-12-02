@@ -11,7 +11,7 @@ use clap::Args;
 use streamscope_client_templates::{
     companion_files, companion_project_path, default_llm_template_index, render,
     ClientProfileTemplate, McpAuthMode, TemplateFormat, TemplateKind, Value, API_KEY_PLACEHOLDER,
-    PROJECT_SCOPE,
+    MCP_ITEM_ENABLED, PROJECT_SCOPE,
 };
 
 use crate::api::{
@@ -20,7 +20,7 @@ use crate::api::{
 };
 use crate::state::{
     ensure_gitignored, expand_tilde, gateway_bundle_file, gateway_ca_file, resolve_scope,
-    LocalMcpEntry, ManagedClient, ManagedFile, ManagedLocalMcp, Manifest, ManifestKey, ManifestScope, Paths,
+    EntryRoot, LocalMcpEntry, ManagedClient, ManagedFile, ManagedLocalMcp, Manifest, ManifestKey, ManifestScope, Paths,
     ToolKeys, WorkspaceManifest,
 };
 use crate::writer;
@@ -60,6 +60,12 @@ pub struct ProvisionArgs {
     /// equivalent of selecting all in the prompt).
     #[arg(long = "all-mcp", conflicts_with = "no_mcp")]
     pub all_mcp: bool,
+    /// MCP virtual server slug(s) to wire in OFF: the client lists the server,
+    /// and you turn it on in the client itself. Repeatable; selects the server
+    /// like `--mcp`, beside the ones `--mcp` / `--all-mcp` name. A client with
+    /// no way to hold a server off gets it on, with a warning.
+    #[arg(long = "mcp-disabled", conflicts_with = "no_mcp")]
+    pub mcp_disabled: Vec<String>,
     /// Wire no MCP servers, gateway or local — skip the proposals entirely.
     #[arg(long = "no-mcp")]
     pub no_mcp: bool,
@@ -71,6 +77,10 @@ pub struct ProvisionArgs {
     /// client provisioned for the first time with `--yes` gets none.
     #[arg(long = "local-mcp", conflicts_with_all = ["no_mcp", "no_local_mcp"])]
     pub local_mcp: Vec<String>,
+    /// Local MCP server slug(s) to add OFF, as `--mcp-disabled` does for a
+    /// gateway server. Repeatable; selects the server like `--local-mcp`.
+    #[arg(long = "local-mcp-disabled", conflicts_with_all = ["no_mcp", "no_local_mcp"])]
+    pub local_mcp_disabled: Vec<String>,
     /// Add no local MCP server, and take out the ones a client was
     /// provisioned with. Its gateway MCP servers are kept.
     #[arg(long = "no-local-mcp")]
@@ -267,6 +277,9 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
     let any_client_supports_mcp = profiles
         .values()
         .any(|p| p.templates.iter().any(|t| matches!(t.kind, TemplateKind::Mcp | TemplateKind::Combined)));
+    // Whether a selected client has a template that can write a server off:
+    // only then is the on/off question asked.
+    let any_client_writes_off = profiles.values().any(|p| p.templates.iter().any(|t| !t.mcp_disabled.is_none()));
 
     // What each chosen client was last provisioned with, read from the
     // manifests this run can land in before its scope is settled (the scope's
@@ -296,8 +309,11 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
     // per-user-OAuth "connect first" state — keep them in sync.
     let recorded_gateway: BTreeSet<uuid::Uuid> =
         recorded_before.values().flat_map(|c| c.mcp_server_ids.iter().copied()).collect();
+    // The servers a selected client holds off now: what a prompt ticks off.
+    let recorded_off: BTreeSet<uuid::Uuid> =
+        recorded_before.values().flat_map(|c| c.mcp_off_server_ids.iter().copied()).collect();
     let mcp_choice =
-        resolve_mcp_servers(api, workspace.id, &args, any_client_supports_mcp, &recorded_gateway).await?;
+        resolve_mcp_servers(api, workspace.id, &args, (any_client_supports_mcp, any_client_writes_off), &recorded_gateway, &recorded_off).await?;
 
     // Whether this run names gateway MCP servers — gates the MCP-only template
     // choice of a client with no record. A local server never moves a client
@@ -305,7 +321,8 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
     // for a client with no LLM template at all, toward the MCP template that
     // has a form for one.
     let has_mcp = mcp_choice.chosen.as_ref().is_some_and(|ids| !ids.is_empty());
-    let wants_local = !args.no_mcp && !args.no_local_mcp && !args.local_mcp.is_empty();
+    let wants_local =
+        !args.no_mcp && !args.no_local_mcp && !(args.local_mcp.is_empty() && args.local_mcp_disabled.is_empty());
 
     // ----- Templates -----
     let overrides = parse_template_overrides(&args.template_overrides)?;
@@ -394,6 +411,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 // Both settled below, once the scope's manifest is read.
                 mcp_server_ids: Vec::new(),
                 mcp_local_server_ids: Vec::new(),
+                mcp_off_ids: Vec::new(),
             });
             continue;
         }
@@ -435,6 +453,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             provider_id: Some(provider_id),
             mcp_server_ids: Vec::new(),
             mcp_local_server_ids: Vec::new(),
+            mcp_off_ids: Vec::new(),
         });
     }
 
@@ -565,7 +584,8 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
         })
         .map(|p| p.client_id.clone())
         .collect();
-    let local_choice = resolve_local_mcp_servers(api, &args, workspace.id, &local_targets, &recorded_ids).await?;
+    let local_choice =
+        resolve_local_mcp_servers(api, &args, workspace.id, &local_targets, &recorded_ids, (&recorded_off, any_client_writes_off)).await?;
     let mut local_slugs: BTreeMap<uuid::Uuid, String> =
         local_choice.offered.iter().map(|s| (s.id, s.slug.clone())).collect();
     let offered_local: Option<BTreeSet<uuid::Uuid>> =
@@ -585,6 +605,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             }
             plan.mcp_server_ids = gateway;
             plan.mcp_local_server_ids = local_choice.for_client(&plan.client_id, recorded_local);
+            let recorded_off = recorded.as_ref().map(|c| c.mcp_off_server_ids.as_slice()).unwrap_or(&[]);
             // A local server goes only to a client whose template — the one
             // it ends up with — has a form for one. A client asked for one it
             // cannot be given is told so; one that HAD it has it withdrawn
@@ -604,6 +625,13 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 job.withdrawing.push((plan.client_id.clone(), gone));
             }
             local_slugs.extend(recorded_local.iter().map(|s| (s.id, s.slug.clone())));
+            plan.mcp_off_ids = off_ids(
+                mcp_choice.off.as_deref(),
+                local_choice.off_for(&plan.client_id).as_deref(),
+                &plan.mcp_server_ids,
+                &plan.mcp_local_server_ids,
+                recorded_off,
+            );
         }
     }
 
@@ -831,16 +859,8 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                         .collect(),
                     key: key_spec,
                     llm_provider_id: group.provider_id,
-                    mcp_servers: group
-                        .mcp_server_ids
-                        .iter()
-                        .map(|id| McpSelection { virtual_server_id: *id })
-                        .collect(),
-                    mcp_local_servers: group
-                        .mcp_local_server_ids
-                        .iter()
-                        .map(|id| crate::api::McpLocalSelection { local_server_id: *id })
-                        .collect(),
+                    mcp_servers: group.mcp_selections(),
+                    mcp_local_servers: group.mcp_local_selections(),
                 })
                 .await;
             // One group's bundle is one gateway call, and a refusal is about
@@ -890,6 +910,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                         m.provider_id = group.provider_id;
                         m.key_id = key_id;
                         m.mcp_server_ids = group.mcp_server_ids.clone();
+                        m.mcp_off_server_ids = group.mcp_off_ids.clone();
                         m.mcp_local_servers = managed_local(
                             &group.mcp_local_server_ids,
                             &local_slugs,
@@ -1134,6 +1155,21 @@ pub(crate) fn provision_one(
     let prev_local: &[ManagedLocalMcp] = prev_client.map(|c| c.mcp_local_servers.as_slice()).unwrap_or(&[]);
     let written_local = local_commands_written(cb, paths.project_root().is_some());
 
+    // What carries each MCP server's on/off state, per file: once the
+    // developer changes it in the client, it is theirs.
+    let defined_as_written = |file: &str, format: TemplateFormat, root: &EntryRoot| -> bool {
+        let Ok(path) = expand_tilde(file) else { return false };
+        let existing = std::fs::read_to_string(&path).ok();
+        let prev_owned = prev_files
+            .iter()
+            .find(|f| is_recorded_file(&f.path, file, &path))
+            .map(|f| crate::state::owned_alone(&f.owned, &path, others))
+            .unwrap_or_default();
+        writer::as_written(format, existing.as_deref(), &prev_owned, root)
+    };
+    let held = state_records(cb, &placeholders, plaintext, paths, &filename, defined_as_written)?;
+    let held_in = |file: &str| held.get(file).map(Vec::as_slice).unwrap_or(&[]);
+
     // Every file is merged before any is written, so a merge the writer
     // refuses (a user config that is not valid JSON, say) leaves all of the
     // tool's files as they were. A failed WRITE part-way still leaves the
@@ -1145,6 +1181,7 @@ pub(crate) fn provision_one(
         &cb.template.keyed_arrays,
         prev_files,
         others,
+        held_in(&filename),
     )?];
 
     // A companion with no path is a step for the user to run, shown once the
@@ -1156,11 +1193,20 @@ pub(crate) fn provision_one(
                 path,
                 extra.format,
                 &extra.contents,
-                &BTreeMap::new(),
+                &extra.keyed_arrays,
                 prev_files,
                 others,
+                held_in(path),
             )?),
             None => steps.push(extra),
+        }
+    }
+
+    // A client whose list of servers held off in one settings scope replaces
+    // the other scope's says what that costs, before anything is written.
+    if let Some(first) = pending.first() {
+        for line in off_list_scope_lines(cb, paths.project_root().is_some(), &first.outcome.contents) {
+            eprintln!("{line}");
         }
     }
 
@@ -1212,7 +1258,9 @@ pub(crate) fn provision_one(
     // git-ignored as it is written — by `provision` and `sync` alike.
     // Best effort: the files are written and must be recorded either way.
     if let Some(root) = paths.project_root() {
-        match ensure_gitignored(root, &project_relative(root, files.iter().map(|f| f.path.as_str()))) {
+        let mut ignored = project_relative(root, files.iter().map(|f| f.path.as_str()));
+        ignored.extend(config_dir_secrets_ignored(&cb.client_id, &files, root));
+        match ensure_gitignored(root, &ignored) {
             Ok(added) if !added.is_empty() => {
                 println!("Added to .gitignore (these hold your key): {}", added.join(", "));
             }
@@ -1305,11 +1353,277 @@ pub(crate) fn provision_one(
         // stamps the ids ([`managed_local`]).
         mcp_local_servers: local_entries,
         mcp_local_commands: BTreeMap::new(),
+        mcp_off_server_ids: Vec::new(),
         files,
         last_provisioned: chrono::Utc::now(),
         launch_command: cb.launch_command.clone(),
         usable_as_tool: cb.template.usable_as_tool,
     }))
+}
+
+/// `placeholders` with the `mcp_servers[]` item `slug` handed on (`on`) or off.
+fn with_server_state(placeholders: &BTreeMap<String, Value>, slug: &str, on: bool) -> BTreeMap<String, Value> {
+    let mut out = placeholders.clone();
+    if let Some(Value::List(servers)) = out.get_mut("mcp_servers") {
+        for item in servers.iter_mut() {
+            if matches!(item.get("slug"), Some(Value::String(s)) if s == slug) {
+                item.insert(MCP_ITEM_ENABLED.to_string(), Value::Bool(on));
+            }
+        }
+    }
+    out
+}
+
+/// Clients whose list of MCP servers held off is read from ONE settings
+/// scope: a project's list REPLACES the user's, it is not added to it
+/// (Gemini CLI's `mcp.excluded` has no merge strategy). `(client, pointer,
+/// user file, project file)`. Qwen Code's same list is concatenated across
+/// scopes, so it is not here.
+const REPLACING_OFF_LISTS: &[(&str, &str, &str, &str)] =
+    &[("gemini-cli", "/mcp/excluded", "~/.gemini/settings.json", ".gemini/settings.json")];
+
+/// The names in the list at `pointer` of a settings text; `None` when it holds
+/// no list there (or does not parse).
+fn listed_names(text: &str, pointer: &str) -> Option<Vec<String>> {
+    let doc = writer::json::parse_jsonc(text).ok()?;
+    Some(doc.pointer(pointer)?.as_array()?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+}
+
+/// What one scope's list of servers held off costs where it replaces the
+/// other's. A project write whose file now holds a list: the names the user
+/// file holds off that it does not are ON in this project. A user write while
+/// standing in a project whose file holds its own list: the names this run
+/// holds off that the project's list does not are ON there. `ours` is the
+/// file as merged; `theirs` the other scope's file, `None` when absent.
+fn off_list_replaced(project_write: bool, ours: &str, theirs: Option<&str>, pointer: &str) -> Vec<String> {
+    let (Some(ours), Some(theirs)) = (listed_names(ours, pointer), theirs.and_then(|t| listed_names(t, pointer))) else {
+        return Vec::new();
+    };
+    let (from, into) = if project_write { (theirs, ours) } else { (ours, theirs) };
+    from.into_iter().filter(|name| !into.contains(name)).collect()
+}
+
+/// The warning lines [`off_list_replaced`] gives for `cb`, reading the other
+/// scope's file from disk.
+fn off_list_scope_lines(cb: &ClientBundle, in_project: bool, ours: &str) -> Vec<String> {
+    let Some((_, pointer, user, project)) = REPLACING_OFF_LISTS.iter().find(|(id, ..)| *id == cb.client_id) else {
+        return Vec::new();
+    };
+    let project_write = is_project_write(cb, in_project);
+    let other = if project_write {
+        expand_tilde(user).ok()
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(project))
+    };
+    let Some(other) = other else { return Vec::new() };
+    if !project_write && expand_tilde(user).is_ok_and(|u| crate::state::same_file(&u, &other)) {
+        return Vec::new();
+    }
+    let theirs = std::fs::read_to_string(&other).ok();
+    let names = off_list_replaced(project_write, ours, theirs.as_deref(), pointer);
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let list = pointer.trim_start_matches('/').replace('/', ".");
+    let line = if project_write {
+        format!(
+            "warning: {}: this project's {list} replaces the one in {user}, so {} {} not held off in this project — add them to {project} to keep them off",
+            cb.client_id,
+            names.join(", "),
+            if names.len() == 1 { "is" } else { "are" }
+        )
+    } else {
+        format!(
+            "warning: {}: {} has its own {list}, which replaces this one there, so {} {} on in that project",
+            cb.client_id,
+            other.display(),
+            names.join(", "),
+            if names.len() == 1 { "is" } else { "are" }
+        )
+    };
+    vec![line]
+}
+
+/// `placeholders` with the `mcp_servers[]` item `slug` renamed to
+/// [`ENTRY_PROBE_SLUG`]: the same render with that server's definition
+/// elsewhere, every container it sits in still held by the probe.
+fn with_server_renamed(placeholders: &BTreeMap<String, Value>, slug: &str) -> BTreeMap<String, Value> {
+    let mut out = placeholders.clone();
+    if let Some(Value::List(servers)) = out.get_mut("mcp_servers") {
+        for item in servers.iter_mut() {
+            if matches!(item.get("slug"), Some(Value::String(s)) if s == slug) {
+                for field in ["slug", "name"] {
+                    item.insert(field.to_string(), Value::String(ENTRY_PROBE_SLUG.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A rendered file parsed to JSON values, whatever its format.
+fn as_json(format: TemplateFormat, contents: &str) -> Option<serde_json::Value> {
+    match format {
+        TemplateFormat::Json => serde_json::from_str(contents).ok(),
+        TemplateFormat::Yaml => serde_json::to_value(yaml_serde::from_str::<yaml_serde::Value>(contents).ok()?).ok(),
+        TemplateFormat::Toml => serde_json::to_value(contents.parse::<toml::Table>().ok()?).ok(),
+        TemplateFormat::Shell | TemplateFormat::Text => None,
+    }
+}
+
+/// The top-level members that differ between the keyed entry at `root` in
+/// two renders of one file: what carries the server's state in it.
+fn differing_members(format: TemplateFormat, on: &str, off: &str, root: &EntryRoot) -> Vec<String> {
+    let Some(entry) = &root.entry else { return Vec::new() };
+    let pointer: String = match format {
+        TemplateFormat::Toml => root.path.split('.').map(|s| format!("/{}", s.replace('~', "~0").replace('/', "~1"))).collect(),
+        _ => root.path.clone(),
+    };
+    let find = |contents: &str| -> Option<serde_json::Map<String, serde_json::Value>> {
+        let doc = as_json(format, contents)?;
+        doc.pointer(&pointer)?
+            .as_array()?
+            .iter()
+            .find(|e| streamscope_client_templates::keyed_entry_identity(e, &entry.key).as_deref() == Some(entry.id.as_str()))?
+            .as_object()
+            .cloned()
+    };
+    let (Some(a), Some(b)) = (find(on), find(off)) else { return Vec::new() };
+    let mut members: Vec<String> = a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).cloned().collect();
+    members.sort();
+    members.dedup();
+    members
+}
+
+/// The places of each file `cb` writes (by the name it is written under:
+/// `body_file` for the body, a companion's path) that carry an MCP server's
+/// on/off state — what differs between the render with that server on and
+/// the same render with it off — each with what anchors it: the server's own
+/// definition in the same file (what the render holds of it that the same
+/// render with the server renamed does not), less its state. A keyed entry
+/// whose members differ is held by those members alone. These are the
+/// [`writer::Held`] that [`writer::merge_holding`] leaves to the developer
+/// once they change them. Read from the renders, never from the file:
+/// nothing for a template with no way to hold a server off.
+fn state_records(
+    cb: &ClientBundle,
+    placeholders: &BTreeMap<String, Value>,
+    plaintext: Option<&str>,
+    paths: &Paths,
+    body_file: &str,
+    defined_as_written: impl Fn(&str, TemplateFormat, &EntryRoot) -> bool,
+) -> Result<BTreeMap<String, Vec<writer::Held>>> {
+    let mut held: BTreeMap<String, Vec<writer::Held>> = BTreeMap::new();
+    if cb.template.mcp_disabled.is_none() {
+        return Ok(held);
+    }
+    let Some(Value::List(servers)) = placeholders.get("mcp_servers") else { return Ok(held) };
+    let structured = |format: TemplateFormat| matches!(format, TemplateFormat::Json | TemplateFormat::Toml | TemplateFormat::Yaml);
+    // Each file of one render: its name, format, keyed arrays and contents.
+    type RenderedFile = (String, TemplateFormat, BTreeMap<String, String>, String);
+    let files = |phs: &BTreeMap<String, Value>| -> Result<Vec<RenderedFile>> {
+        let body = render(&cb.template.body, cb.template.format, phs).context("local render failed")?;
+        let mut out = vec![(body_file.to_string(), cb.template.format, cb.template.keyed_arrays.clone(), splice_key(&body, plaintext))];
+        for extra in spliced_companions(cb, phs, plaintext, paths)? {
+            if let Some(path) = extra.path {
+                out.push((path, extra.format, extra.keyed_arrays, extra.contents));
+            }
+        }
+        Ok(out.into_iter().filter(|(_, format, _, _)| structured(*format)).collect())
+    };
+    let records = |format, keyed: &BTreeMap<String, String>, contents: &str| -> Result<Vec<crate::state::OwnedLeaf>> {
+        Ok(writer::merge(format, None, contents, &[], keyed)?.owned)
+    };
+    // The renders are paired by file name, never by position: a companion
+    // whose body renders empty is left out of one render and not another.
+    // A file one render lacks holds nothing there.
+    let named = |files: &[RenderedFile], name: &str| files.iter().find(|f| f.0 == name).map(|f| f.3.clone());
+    let records_of = |format, keyed: &BTreeMap<String, String>, contents: Option<&str>| -> Result<Vec<crate::state::OwnedLeaf>> {
+        match contents {
+            Some(c) => records(format, keyed, c),
+            None => Ok(Vec::new()),
+        }
+    };
+    let root = |r: &crate::state::OwnedLeaf| EntryRoot { path: r.path.clone(), entry: r.entry.clone() };
+    for slug in servers.iter().filter_map(|item| match item.get("slug") {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    }) {
+        let on = files(&with_server_state(placeholders, &slug, true))?;
+        let off = files(&with_server_state(placeholders, &slug, false))?;
+        let probe = files(&with_server_renamed(&with_server_state(placeholders, &slug, true), &slug))?;
+        // The server's definition in each file: what the render holds that
+        // the same render with the server renamed does not.
+        let mut defined: Vec<(String, TemplateFormat, Vec<EntryRoot>)> = Vec::new();
+        for (file, format, keyed, on_contents) in &on {
+            let context = || format!("read the definition of '{slug}' in {file}");
+            let a = records(*format, keyed, on_contents).with_context(context)?;
+            let base = records_of(*format, keyed, named(&probe, file).as_deref()).with_context(context)?;
+            let roots = a.iter().filter(|r| !base.iter().any(|y| y.path == r.path && y.entry == r.entry)).map(root).collect();
+            defined.push((file.clone(), *format, roots));
+        }
+        // Every file either render writes, once, in the order they come.
+        let mut names: Vec<(String, TemplateFormat, BTreeMap<String, String>)> = Vec::new();
+        for (file, format, keyed, _) in on.iter().chain(&off) {
+            if !names.iter().any(|(n, ..)| n == file) {
+                names.push((file.clone(), *format, keyed.clone()));
+            }
+        }
+        for (file, format, keyed) in &names {
+            let (on_contents, off_contents) = (named(&on, file), named(&off, file));
+            if on_contents == off_contents {
+                continue;
+            }
+            let context = || format!("read the state of '{slug}' in {file}");
+            let a = records_of(*format, keyed, on_contents.as_deref()).with_context(context)?;
+            let b = records_of(*format, keyed, off_contents.as_deref()).with_context(context)?;
+            let base = records_of(*format, keyed, named(&probe, file).as_deref()).with_context(context)?;
+            let (on_contents, off_contents) = (on_contents.as_deref().unwrap_or(""), off_contents.as_deref().unwrap_or(""));
+            let same = |x: &crate::state::OwnedLeaf, ys: &[crate::state::OwnedLeaf]| {
+                ys.iter().any(|y| y.path == x.path && y.entry == x.entry && y.value_hash == x.value_hash)
+            };
+            let mut states: Vec<EntryRoot> = Vec::new();
+            for r in a.iter().filter(|r| !same(r, &b)).chain(b.iter().filter(|r| !same(r, &a))) {
+                if !states.contains(&root(r)) {
+                    states.push(root(r));
+                }
+            }
+            let anchors: Vec<EntryRoot> = a
+                .iter()
+                .filter(|r| !base.iter().any(|y| y.path == r.path && y.entry == r.entry))
+                .map(root)
+                .filter(|r| !states.contains(r))
+                .collect();
+            // With no definition of the server in this file, the one in
+            // another file of the render anchors the hold, read here.
+            let anchored_elsewhere = anchors.is_empty()
+                && defined.iter().filter(|(other, ..)| other != file).any(|(other, format, roots)| {
+                    roots.iter().any(|r| defined_as_written(other, *format, r))
+                });
+            let into = held.entry(file.clone()).or_default();
+            for state in states {
+                let members = match &state.entry {
+                    Some(e) if e.key != streamscope_client_templates::STRING_ENTRIES => {
+                        differing_members(*format, on_contents, off_contents, &state)
+                    }
+                    _ => Vec::new(),
+                };
+                if members.is_empty() {
+                    into.push(writer::Held { state, member: None, anchors: anchors.clone(), anchored_elsewhere });
+                } else {
+                    for member in members {
+                        into.push(writer::Held {
+                            state: state.clone(),
+                            member: Some(member),
+                            anchors: Vec::new(),
+                            anchored_elsewhere: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(held)
 }
 
 /// A slug no local MCP server is stored under (a slug holds no uppercase
@@ -1405,7 +1719,10 @@ pub(crate) fn mcp_warning_lines(
 ) -> Vec<String> {
     warnings
         .iter()
-        .filter(|w| !(project_write && w.reason == crate::api::LOCAL_SERVER_PROJECT_ONLY))
+        .filter(|w| {
+            !(project_write
+                && (w.reason == crate::api::LOCAL_SERVER_PROJECT_ONLY || w.reason == crate::api::DISABLED_PROJECT_ONLY))
+        })
         .map(|w| format!("warning: {client_id}: {}", w.message))
         .collect()
 }
@@ -1905,6 +2222,7 @@ fn plan_managed(
     keyed_arrays: &BTreeMap<String, String>,
     prev_files: &[ManagedFile],
     others: &[ManagedFile],
+    held: &[writer::Held],
 ) -> Result<PendingWrite> {
     let path: PathBuf = expand_tilde(filename)?;
     let existing = match std::fs::read_to_string(&path) {
@@ -1920,7 +2238,7 @@ fn plan_managed(
         .map(|f| crate::state::owned_alone(&f.owned, &path, others))
         .unwrap_or_default();
 
-    let outcome = writer::merge(format, existing.as_deref(), contents, &prev_owned, keyed_arrays)
+    let outcome = writer::merge_holding(format, existing.as_deref(), contents, &prev_owned, keyed_arrays, &[], held)
         .with_context(|| format!("merge into {}", path.display()))?;
     // The YAML merge is value-level — make the one thing it can't preserve
     // visible at the point of impact instead of letting the user discover it
@@ -1943,6 +2261,16 @@ fn plan_managed(
         outcome,
         notes,
     })
+}
+
+/// The git-ignore entry for the secrets a client keeps in the project config
+/// dir `ssai run` hands it as its user config dir
+/// ([`crate::sandbox::profiles::CONFIG_DIR_SECRETS`]): OpenCode's service
+/// config, which an OpenCode run outside `ssai run` can still write there.
+fn config_dir_secrets_ignored(client_id: &str, files: &[ManagedFile], root: &Path) -> Option<String> {
+    let dir = crate::sandbox::profiles::secrets_config_dir(client_id, Path::new(&files.first()?.path), root)?;
+    let root = dunce::canonicalize(root).ok()?;
+    Some(format!("{}/{}", slash_separated(dir.strip_prefix(&root).ok()?), crate::sandbox::profiles::CONFIG_DIR_SECRETS))
 }
 
 /// `paths` relative to `root`, for those under it.
@@ -2073,6 +2401,7 @@ struct QuirkFile {
     title: String,
     format: TemplateFormat,
     instructions: String,
+    keyed_arrays: BTreeMap<String, String>,
     contents: String,
 }
 
@@ -2135,7 +2464,7 @@ fn quirk_files(
                 (Some(root), Some(rel)) => Some(crate::state::join_relative(root, rel).to_string_lossy().into_owned()),
                 _ => c.path.clone(),
             };
-            QuirkFile { path, title: c.title, format: c.format, instructions: c.instructions, contents }
+            QuirkFile { path, title: c.title, format: c.format, instructions: c.instructions, keyed_arrays: c.keyed_arrays, contents }
         })
         .collect())
 }
@@ -2216,6 +2545,9 @@ pub(crate) struct ClientPlan {
     /// The local MCP servers selected for this client, SORTED, for the same
     /// reason.
     pub(crate) mcp_local_server_ids: Vec<uuid::Uuid>,
+    /// The servers of the two lists above written OFF, SORTED, for the same
+    /// reason.
+    pub(crate) mcp_off_ids: Vec<uuid::Uuid>,
 }
 
 /// One bundle call: ONE client, with its mode, provider and MCP servers. Every
@@ -2229,10 +2561,28 @@ pub(crate) struct Group {
     pub(crate) provider_id: Option<uuid::Uuid>,
     pub(crate) mcp_server_ids: Vec<uuid::Uuid>,
     pub(crate) mcp_local_server_ids: Vec<uuid::Uuid>,
+    /// The servers of the group written OFF.
+    pub(crate) mcp_off_ids: Vec<uuid::Uuid>,
     pub(crate) indices: Vec<usize>,
 }
 
 impl Group {
+    /// The gateway MCP servers the bundle asks for, each on or off.
+    pub(crate) fn mcp_selections(&self) -> Vec<McpSelection> {
+        self.mcp_server_ids
+            .iter()
+            .map(|id| McpSelection { virtual_server_id: *id, enabled: !self.mcp_off_ids.contains(id) })
+            .collect()
+    }
+
+    /// The local MCP servers the bundle asks for, each on or off.
+    pub(crate) fn mcp_local_selections(&self) -> Vec<crate::api::McpLocalSelection> {
+        self.mcp_local_server_ids
+            .iter()
+            .map(|id| crate::api::McpLocalSelection { local_server_id: *id, enabled: !self.mcp_off_ids.contains(id) })
+            .collect()
+    }
+
     /// Stable per-group identity for the manifest's no-op etag map.
     pub(crate) fn signature(&self) -> String {
         let mode = match self.mode {
@@ -2240,8 +2590,11 @@ impl Group {
             Mode::Byok => "byok",
         };
         let ids = |ids: &[uuid::Uuid]| ids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+        // Named only when some server is off: a group with every server on
+        // keeps the signature an ETag already stored was made from.
+        let off = if self.mcp_off_ids.is_empty() { String::new() } else { format!(":off={}", ids(&self.mcp_off_ids)) };
         format!(
-            "{mode}:{}:mcp={}:local={}:client={}",
+            "{mode}:{}:mcp={}:local={}{off}:client={}",
             self.provider_id.map(|u| u.to_string()).unwrap_or_default(),
             ids(&self.mcp_server_ids),
             ids(&self.mcp_local_server_ids),
@@ -2288,6 +2641,7 @@ pub(crate) fn prune_unused_etags(ws: &mut crate::state::WorkspaceManifest) {
             provider_id: c.provider_id,
             mcp_server_ids: c.mcp_server_ids.clone(),
             mcp_local_server_ids: c.mcp_local_servers.iter().map(|s| s.id).collect(),
+            mcp_off_ids: c.mcp_off_server_ids.clone(),
         })
         .collect();
     let live: std::collections::HashSet<String> =
@@ -2299,8 +2653,8 @@ pub(crate) fn prune_unused_etags(ws: &mut crate::state::WorkspaceManifest) {
 /// [`Group`]). Gateway groups come first.
 pub(crate) fn group_plans(plans: &[ClientPlan]) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
-    // (client, byok, provider, MCP servers, local MCP servers)
-    type GroupKey = (String, bool, String, Vec<uuid::Uuid>, Vec<uuid::Uuid>);
+    // (client, byok, provider, MCP servers, local MCP servers, those off)
+    type GroupKey = (String, bool, String, Vec<uuid::Uuid>, Vec<uuid::Uuid>, Vec<uuid::Uuid>);
     let mut index: BTreeMap<GroupKey, usize> = BTreeMap::new();
     for (i, p) in plans.iter().enumerate() {
         // Sorted here too: a plan read back from a stored manifest carries
@@ -2311,12 +2665,22 @@ pub(crate) fn group_plans(plans: &[ClientPlan]) -> Vec<Group> {
         let mut local_servers = p.mcp_local_server_ids.clone();
         local_servers.sort();
         local_servers.dedup();
+        // Only a selected server can be off.
+        let mut off: Vec<uuid::Uuid> = p
+            .mcp_off_ids
+            .iter()
+            .copied()
+            .filter(|id| servers.contains(id) || local_servers.contains(id))
+            .collect();
+        off.sort();
+        off.dedup();
         let gk = (
             p.client_id.clone(),
             p.mode == Mode::Byok,
             p.provider_id.map(|u| u.to_string()).unwrap_or_default(),
             servers.clone(),
             local_servers.clone(),
+            off.clone(),
         );
         match index.get(&gk) {
             Some(&gi) => groups[gi].indices.push(i),
@@ -2328,6 +2692,7 @@ pub(crate) fn group_plans(plans: &[ClientPlan]) -> Vec<Group> {
                     provider_id: p.provider_id,
                     mcp_server_ids: servers,
                     mcp_local_server_ids: local_servers,
+                    mcp_off_ids: off,
                     indices: vec![i],
                 });
             }
@@ -2786,9 +3151,77 @@ pub(crate) struct McpChoice {
     /// What the workspace offers — `None` when the run did not need to read it.
     pub(crate) offered: Option<BTreeSet<uuid::Uuid>>,
     /// `Some`: this set for every client (named with `--mcp`, `--all-mcp`,
-    /// ticked in the prompt, or none with `--no-mcp`). `None`: each client
-    /// keeps the ones it was provisioned with.
+    /// `--mcp-disabled`, ticked in the prompt, or none with `--no-mcp`).
+    /// `None`: each client keeps the ones it was provisioned with.
     pub(crate) chosen: Option<Vec<uuid::Uuid>>,
+    /// Which of `chosen` are written OFF: set whenever `chosen` is — a run
+    /// that names the servers states each one's state too. `None`: each
+    /// client keeps the state its servers were provisioned with.
+    pub(crate) off: Option<Vec<uuid::Uuid>>,
+}
+
+/// The servers of a client written OFF, sorted: of its gateway servers, the
+/// run's `gateway_off` when the run named them, else those `recorded` off; of
+/// its local servers, likewise from `local_off`. A server the client is not
+/// given is never off.
+pub(crate) fn off_ids(
+    gateway_off: Option<&[uuid::Uuid]>,
+    local_off: Option<&[uuid::Uuid]>,
+    gateway: &[uuid::Uuid],
+    local: &[uuid::Uuid],
+    recorded: &[uuid::Uuid],
+) -> Vec<uuid::Uuid> {
+    let part = |ids: &[uuid::Uuid], off: Option<&[uuid::Uuid]>| -> Vec<uuid::Uuid> {
+        let off = off.unwrap_or(recorded);
+        ids.iter().copied().filter(|id| off.contains(id)).collect()
+    };
+    let mut out = part(gateway, gateway_off);
+    out.extend(part(local, local_off));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Ask which of the servers just picked are written OFF; `recorded` (ids)
+/// starts ticked. `servers` are `(id, label)` in pick order. Not asked when
+/// no selected client can write a server off (`asks`): the recorded state of
+/// each is kept as it is.
+fn pick_off(servers: &[(uuid::Uuid, String)], recorded: &BTreeSet<uuid::Uuid>, asks: bool) -> Result<Vec<uuid::Uuid>> {
+    if !asks {
+        return Ok(servers.iter().map(|(id, _)| *id).filter(|id| recorded.contains(id)).collect());
+    }
+    if servers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let labels: Vec<Choice> = servers.iter().map(|(_, label)| Choice::new(label.clone())).collect();
+    let ticked: Vec<usize> = (0..servers.len()).filter(|&i| recorded.contains(&servers[i].0)).collect();
+    let picks = pick_many_ticked(
+        "Which of these should be written OFF? The client lists them, and you turn them on in it (none: all on)",
+        &labels,
+        0,
+        &ticked,
+    )?;
+    Ok(picks.into_iter().map(|i| servers[i].0).collect())
+}
+
+/// The slugs `named` resolved against `available` (`slug`, `id`), or the
+/// error naming the one that is not there.
+fn slugs_to_ids<'a>(
+    named: &[String],
+    available: impl Iterator<Item = (&'a str, uuid::Uuid)> + Clone,
+    what: &str,
+) -> Result<Vec<uuid::Uuid>> {
+    named
+        .iter()
+        .map(|slug| {
+            available.clone().find(|(s, _)| *s == slug).map(|(_, id)| id).with_context(|| {
+                format!(
+                    "no {what} with slug {slug:?} — available: {}",
+                    available.clone().map(|(s, _)| s.to_string()).collect::<Vec<_>>().join(", ")
+                )
+            })
+        })
+        .collect()
 }
 
 impl McpChoice {
@@ -2812,11 +3245,15 @@ impl McpChoice {
 
 /// Resolve which MCP virtual servers the MCP-capable clients get.
 ///
-/// Precedence: `--no-mcp` → none; `--mcp <slug>…` → exactly those (validated);
-/// `--all-mcp` → every reachable server; otherwise an interactive run where a
-/// selected client can consume MCP proposes the reachable servers — ticked:
-/// the ones a selected client was provisioned with (`recorded`), or all of
-/// them when none was. Any other run with no flag changes nothing: each
+/// Precedence: `--no-mcp` → none; `--mcp <slug>…` and `--mcp-disabled
+/// <slug>…` → exactly those, the latter written off (validated), or with
+/// `--all-mcp` every reachable server, those `--mcp-disabled` names off —
+/// either replaces the clients' whole gateway selection; otherwise an
+/// interactive run where a selected client can consume MCP proposes the
+/// reachable servers — ticked: the ones a selected client was provisioned
+/// with (`recorded`), or all of them when none was — then asks which are
+/// written off, when a selected client can write one off (`recorded_off`
+/// ticked). Any other run with no flag changes nothing: each
 /// client keeps the ones it was provisioned with (those still offered), and a
 /// client provisioned for the first time gets none. Any chosen
 /// `per_user_oauth` server the current user hasn't linked yet prints a
@@ -2826,55 +3263,46 @@ async fn resolve_mcp_servers(
     api: &ApiClient,
     workspace_id: uuid::Uuid,
     args: &ProvisionArgs,
-    any_client_supports_mcp: bool,
+    (any_client_supports_mcp, any_client_writes_off): (bool, bool),
     recorded: &BTreeSet<uuid::Uuid>,
+    recorded_off: &BTreeSet<uuid::Uuid>,
 ) -> Result<McpChoice> {
     if args.no_mcp {
-        return Ok(McpChoice { offered: None, chosen: Some(Vec::new()) });
+        return Ok(McpChoice { offered: None, chosen: Some(Vec::new()), off: Some(Vec::new()) });
     }
 
-    // An explicit `--mcp <slug>` list always wins (validated against the
-    // reachable set), even for a client that has no MCP template.
-    if !args.mcp.is_empty() {
+    // An explicit `--mcp <slug>` / `--mcp-disabled <slug>` list always wins
+    // (validated against the reachable set), even for a client that has no
+    // MCP template; `--all-mcp` selects every server beside the ones
+    // `--mcp-disabled` names off.
+    if !args.mcp.is_empty() || !args.mcp_disabled.is_empty() || args.all_mcp {
         let available = api.mcp_virtual_servers(workspace_id).await?;
-        let selected: Vec<McpVirtualServer> = args
-            .mcp
-            .iter()
-            .map(|slug| {
-                available
-                    .iter()
-                    .find(|s| &s.slug == slug)
-                    .cloned()
-                    .with_context(|| {
-                        format!(
-                            "no MCP server with slug {slug:?} — available: {}",
-                            available.iter().map(|s| s.slug.clone()).collect::<Vec<_>>().join(", ")
-                        )
-                    })
-            })
-            .collect::<Result<_>>()?;
+        if let Some(both) = args.mcp.iter().find(|s| args.mcp_disabled.contains(s)) {
+            bail!("MCP server {both:?} is named by both --mcp and --mcp-disabled — name it once");
+        }
+        let slugs = || available.iter().map(|s| (s.slug.as_str(), s.id));
+        let off = slugs_to_ids(&args.mcp_disabled, slugs(), "MCP server")?;
+        let mut chosen = if args.all_mcp {
+            available.iter().map(|s| s.id).collect()
+        } else {
+            slugs_to_ids(&args.mcp, slugs(), "MCP server")?
+        };
+        chosen.extend(off.iter().copied().filter(|id| !chosen.contains(id)).collect::<Vec<_>>());
+        let selected: Vec<McpVirtualServer> = available.iter().filter(|s| chosen.contains(&s.id)).cloned().collect();
         warn_connect_first(&selected);
-        return Ok(McpChoice { offered: None, chosen: Some(selected.iter().map(|s| s.id).collect()) });
-    }
-
-    // `--all-mcp` is an explicit request, like `--mcp <slug>` — honour it
-    // regardless of whether a selected client can consume MCP.
-    if args.all_mcp {
-        let available = api.mcp_virtual_servers(workspace_id).await?;
-        warn_connect_first(&available);
-        return Ok(McpChoice { offered: None, chosen: Some(available.iter().map(|s| s.id).collect()) });
+        return Ok(McpChoice { offered: None, chosen: Some(chosen), off: Some(off) });
     }
 
     // Nothing to keep and nobody to ask: nothing is read.
     let asks = any_client_supports_mcp && !args.yes;
     if recorded.is_empty() && !asks {
-        return Ok(McpChoice { offered: None, chosen: None });
+        return Ok(McpChoice { offered: None, chosen: None, off: None });
     }
 
     let available = api.mcp_virtual_servers(workspace_id).await?;
     let offered: BTreeSet<uuid::Uuid> = available.iter().map(|s| s.id).collect();
     if !asks || available.is_empty() {
-        return Ok(McpChoice { offered: Some(offered), chosen: None });
+        return Ok(McpChoice { offered: Some(offered), chosen: None, off: None });
     }
 
     // Interactive proposal — each line shows `name (slug)` plus a connect-first
@@ -2896,8 +3324,15 @@ async fn resolve_mcp_servers(
         (0..available.len()).filter(|&i| recorded.is_empty() || recorded.contains(&available[i].id)).collect();
     let picks = pick_many_ticked("Which MCP servers should I wire into MCP-capable clients?", &labels, 0, &ticked)?;
     let selected: Vec<McpVirtualServer> = picks.into_iter().map(|i| available[i].clone()).collect();
+    // Each picked server is on, or off: the client lists it, and the
+    // developer turns it on there.
+    let off = pick_off(
+        &selected.iter().map(|s| (s.id, format!("{} ({})", s.name, s.slug))).collect::<Vec<_>>(),
+        recorded_off,
+        any_client_writes_off,
+    )?;
     warn_connect_first(&selected);
-    Ok(McpChoice { offered: Some(offered), chosen: Some(selected.iter().map(|s| s.id).collect()) })
+    Ok(McpChoice { offered: Some(offered), chosen: Some(selected.iter().map(|s| s.id).collect()), off: Some(off) })
 }
 
 /// The local MCP servers a run gives its clients.
@@ -2913,6 +3348,8 @@ pub(crate) struct LocalChoice {
     /// The clients a set ticked in the prompt was asked for — the ones the
     /// question named. `None`: the set is for every client (flags).
     pub(crate) picked_for: Option<Vec<String>>,
+    /// Which of `chosen` are written OFF: set whenever `chosen` is.
+    pub(crate) off: Option<Vec<uuid::Uuid>>,
 }
 
 impl LocalChoice {
@@ -2930,6 +3367,17 @@ impl LocalChoice {
         ids.sort();
         ids.dedup();
         ids
+    }
+
+    /// The local servers `client_id` is given OFF when this run states them
+    /// (`None`: it keeps the state they were provisioned with).
+    pub(crate) fn off_for(&self, client_id: &str) -> Option<Vec<uuid::Uuid>> {
+        let named = self.picked_for.as_ref().is_none_or(|clients| clients.iter().any(|c| c == client_id));
+        match (&self.chosen, &self.off) {
+            (Some(_), Some(off)) if named => Some(off.clone()),
+            (Some(_), _) => Some(Vec::new()),
+            (None, _) => None,
+        }
     }
 }
 
@@ -2953,26 +3401,28 @@ async fn resolve_local_mcp_servers(
     workspace_id: uuid::Uuid,
     targets: &[String],
     recorded: &BTreeSet<uuid::Uuid>,
+    (recorded_off, asks_off): (&BTreeSet<uuid::Uuid>, bool),
 ) -> Result<LocalChoice> {
-    let none = LocalChoice { offered: Vec::new(), offered_read: false, chosen: Some(Vec::new()), picked_for: None };
+    let none = LocalChoice {
+        offered: Vec::new(),
+        offered_read: false,
+        chosen: Some(Vec::new()),
+        picked_for: None,
+        off: Some(Vec::new()),
+    };
     if args.no_mcp || args.no_local_mcp {
         return Ok(none);
     }
-    if !args.local_mcp.is_empty() {
+    if !args.local_mcp.is_empty() || !args.local_mcp_disabled.is_empty() {
+        if let Some(both) = args.local_mcp.iter().find(|s| args.local_mcp_disabled.contains(s)) {
+            bail!("local MCP server {both:?} is named by both --local-mcp and --local-mcp-disabled — name it once");
+        }
         let offered = api.mcp_local_servers(workspace_id).await?;
-        let chosen = args
-            .local_mcp
-            .iter()
-            .map(|slug| {
-                offered.iter().find(|s| &s.slug == slug).map(|s| s.id).with_context(|| {
-                    format!(
-                        "no local MCP server with slug {slug:?} — available: {}",
-                        offered.iter().map(|s| s.slug.clone()).collect::<Vec<_>>().join(", ")
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(LocalChoice { offered, offered_read: true, chosen: Some(chosen), picked_for: None });
+        let slugs = || offered.iter().map(|s| (s.slug.as_str(), s.id));
+        let off = slugs_to_ids(&args.local_mcp_disabled, slugs(), "local MCP server")?;
+        let mut chosen = slugs_to_ids(&args.local_mcp, slugs(), "local MCP server")?;
+        chosen.extend(off.iter().copied());
+        return Ok(LocalChoice { offered, offered_read: true, chosen: Some(chosen), picked_for: None, off: Some(off) });
     }
     let asks = !targets.is_empty() && !args.yes;
     let offered = if !recorded.is_empty() {
@@ -2987,7 +3437,7 @@ async fn resolve_local_mcp_servers(
         return Ok(none);
     };
     if !asks || offered.is_empty() {
-        return Ok(LocalChoice { offered, offered_read: true, chosen: None, picked_for: None });
+        return Ok(LocalChoice { offered, offered_read: true, chosen: None, picked_for: None, off: None });
     }
     let labels: Vec<Choice> = offered
         .iter()
@@ -2998,8 +3448,13 @@ async fn resolve_local_mcp_servers(
         .collect();
     let (question, ticked) = local_pick(&offered, recorded, targets);
     let picks = pick_many_ticked(&question, &labels, 0, &ticked)?;
-    let chosen = picks.into_iter().map(|i| offered[i].id).collect();
-    Ok(LocalChoice { offered, offered_read: true, chosen: Some(chosen), picked_for: Some(targets.to_vec()) })
+    let chosen: Vec<uuid::Uuid> = picks.iter().map(|&i| offered[i].id).collect();
+    let off = pick_off(
+        &picks.iter().map(|&i| (offered[i].id, format!("{} ({})", offered[i].name, offered[i].slug))).collect::<Vec<_>>(),
+        recorded_off,
+        asks_off,
+    )?;
+    Ok(LocalChoice { offered, offered_read: true, chosen: Some(chosen), picked_for: Some(targets.to_vec()), off: Some(off) })
 }
 
 /// The interactive pick of local MCP servers: its question and the entries
@@ -3442,6 +3897,7 @@ mod scope_split_tests {
             companions: Vec::new(),
             keyed_arrays: Default::default(),
             local_mcp: Default::default(),
+            mcp_disabled: Default::default(),
             usable_as_tool: false,
             body: String::new(),
         }
@@ -3484,6 +3940,7 @@ mod scope_split_tests {
             provider_id: None,
             mcp_server_ids: Vec::new(),
             mcp_local_server_ids: Vec::new(),
+            mcp_off_ids: Vec::new(),
         }
     }
 
@@ -3684,15 +4141,19 @@ mod splice_tests {
              "reason": "pass_through_key_not_accepted", "message": "MCP server 'jira' was left out: …"},
             {"virtual_server_id": null, "local_server_id": "00000000-0000-0000-0000-000000000003", "slug": "fs",
              "reason": "local_server_project_only", "message": "local MCP server 'fs' is not in this config: …"},
+            {"virtual_server_id": "00000000-0000-0000-0000-000000000004", "slug": "db",
+             "reason": "disabled_project_only", "message": "MCP server 'db' is written on in this config: …"},
         ]))
         .expect("the server's shape deserializes");
         let all = vec![
             "warning: claude-code: MCP server 'gh' was left out: …".to_string(),
             "warning: claude-code: MCP server 'jira' was left out: …".to_string(),
             "warning: claude-code: local MCP server 'fs' is not in this config: …".to_string(),
+            "warning: claude-code: MCP server 'db' is written on in this config: …".to_string(),
         ];
         assert_eq!(super::mcp_warning_lines("claude-code", &warnings, false), all);
-        // A project write carries the local server: only that line goes.
+        // A project write carries the local server and holds the server off:
+        // those lines go.
         assert_eq!(super::mcp_warning_lines("claude-code", &warnings, true), all[..2].to_vec());
         assert!(super::mcp_warning_lines("claude-code", &[], false).is_empty());
     }
@@ -3818,6 +4279,228 @@ mod splice_tests {
     impl Drop for LocalProject {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The bundle client for `template` of the seeded profile `client`, its
+    /// validation servers with `web` handed off.
+    fn seeded_off_bundle(client: &str, index: usize) -> ClientBundle {
+        let seeds: [(&str, &str); 3] = [
+            ("claude-code", include_str!("../../../../seeds/client_profiles/claude-code.json")),
+            ("gemini-cli", include_str!("../../../../seeds/client_profiles/gemini-cli.json")),
+            ("opencode", include_str!("../../../../seeds/client_profiles/opencode.json")),
+        ];
+        let profile: serde_json::Value =
+            serde_json::from_str(seeds.iter().find(|(id, _)| *id == client).unwrap().1).unwrap();
+        let template: ClientProfileTemplate = serde_json::from_value(profile["templates"][index].clone()).unwrap();
+        let mut phs = streamscope_client_templates::fixture::validation_placeholders_for(&template);
+        phs.insert("forward_auth".into(), Value::Bool(false));
+        let phs = streamscope_client_templates::fixture::with_server_off(&phs, "web");
+        let mut cb: ClientBundle = serde_json::from_value(serde_json::json!({
+            "client_id": client, "label": client, "template_index": index,
+            "template": template, "placeholders": phs,
+            "rendered_body": "", "rendered_instructions": null, "launch_command": null, "warnings": [],
+        }))
+        .unwrap();
+        cb.rendered_body = render(&cb.template.body, cb.template.format, &cb.placeholders).unwrap();
+        cb
+    }
+
+    /// Write `cb` into `project` as recorded in `ws`, and record it.
+    fn write_recorded(cb: &ClientBundle, project: &LocalProject, ws: &mut WorkspaceManifest, stamp: &str) {
+        let mode = WriteMode { dry_run: false, print: false, verbose: false };
+        let records = crate::state::FileRecords { ws, others: &[] };
+        let m = provision_one(cb, Some("sk-test"), &mode, stamp, &records, &project.paths, &mut Vec::new())
+            .unwrap()
+            .expect("a written client");
+        ws.clients.retain(|c| c.client_id != cb.client_id);
+        ws.clients.push(m);
+    }
+
+    /// A server written OFF stays as the developer leaves it in the client:
+    /// in a project, for each kind of off form a seeded template writes (a
+    /// list in Gemini CLI's settings, a member in OpenCode's), a developer who
+    /// turns the server on in the file keeps it on through the next write,
+    /// and the one after. Controls: left alone, it stays off; another value
+    /// of ours the developer changed is put back as every write does; the
+    /// file deleted, or reset to one without our servers, is written as the
+    /// render says — the server comes back off, not on.
+    #[test]
+    fn a_server_the_developer_turned_on_stays_on_through_the_next_write() {
+        type Probe = fn(&serde_json::Value, &str) -> bool;
+        fn listed(v: &serde_json::Value, pointer: &str, slug: &str) -> bool {
+            v.pointer(pointer).and_then(|a| a.as_array()).is_some_and(|a| a.iter().any(|s| s == slug))
+        }
+        let gemini: Probe = |v, s| listed(v, "/mcp/excluded", s);
+        let opencode: Probe = |v, s| v.pointer(&format!("/mcp/servers/{s}/disabled")) == Some(&serde_json::json!(true));
+        type TurnOn = fn(&mut serde_json::Value);
+        let gemini_on: TurnOn = |v| v["mcp"]["excluded"].as_array_mut().unwrap().retain(|s| s != "web");
+        let opencode_on: TurnOn = |v| v["mcp"]["servers"]["web"]["disabled"] = serde_json::json!(false);
+        let rows: [(&str, usize, &str, Probe, TurnOn); 2] = [
+            ("gemini-cli", 0, ".gemini/settings.json", gemini, gemini_on),
+            ("opencode", 1, ".opencode/opencode.json", opencode, opencode_on),
+        ];
+        for (client, index, file, is_off, turn_on) in rows {
+            let cb = seeded_off_bundle(client, index);
+            for developer_turns_it_on in [true, false] {
+                let project = LocalProject::new(&format!("off-{client}-{developer_turns_it_on}"));
+                let path = project.dir.join(file);
+                let read = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+                let mut ws = WorkspaceManifest::default();
+                write_recorded(&cb, &project, &mut ws, "20261201T000000Z");
+                let first = read();
+                assert!(is_off(&first, "web") && !is_off(&first, "fs"), "{client}: {first}");
+
+                let mut edited = first.clone();
+                if developer_turns_it_on {
+                    turn_on(&mut edited);
+                }
+                // A value of ours the developer changed that carries no state.
+                let changed = edited.to_string().replace("https://gw.example.com/mcp/fs", "https://elsewhere/fs");
+                std::fs::write(&path, &changed).unwrap();
+                for stamp in ["20261201T000001Z", "20261201T000002Z"] {
+                    write_recorded(&cb, &project, &mut ws, stamp);
+                    let now = read();
+                    assert_eq!(is_off(&now, "web"), !developer_turns_it_on, "{client} {stamp}: {now}");
+                    assert!(!is_off(&now, "fs"), "{client}: {now}");
+                    assert!(!now.to_string().contains("https://elsewhere/fs"), "{client}: the url is ours: {now}");
+                }
+                // The file deleted, or reset to one without our servers: the
+                // next write puts the server back as the render says — off.
+                for reset in [None, Some("{}")] {
+                    match reset {
+                        None => std::fs::remove_file(&path).unwrap(),
+                        Some(text) => std::fs::write(&path, text).unwrap(),
+                    }
+                    write_recorded(&cb, &project, &mut ws, "20261201T000003Z");
+                    assert!(is_off(&read(), "web"), "{client} after {reset:?}: {}", read());
+                }
+            }
+        }
+    }
+
+    /// A server whose state the developer changed, then left out of the
+    /// selection: its state leaf goes with its definition, never left behind
+    /// as a stub entry the client cannot load.
+    #[test]
+    fn a_state_the_developer_changed_goes_with_its_server() {
+        let cb = seeded_off_bundle("opencode", 1);
+        let project = LocalProject::new("off-stub");
+        let path = project.dir.join(".opencode/opencode.json");
+        let read = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let mut ws = WorkspaceManifest::default();
+        write_recorded(&cb, &project, &mut ws, "20261201T000000Z");
+        let mut v = read();
+        v["mcp"]["servers"]["web"]["disabled"] = serde_json::json!(false);
+        std::fs::write(&path, v.to_string()).unwrap();
+        // The next run without `web`.
+        let mut without = seeded_off_bundle("opencode", 1);
+        if let Some(Value::List(servers)) = without.placeholders.get_mut("mcp_servers") {
+            servers.retain(|item| !matches!(item.get("slug"), Some(Value::String(s)) if s == "web"));
+        }
+        without.rendered_body = render(&without.template.body, without.template.format, &without.placeholders).unwrap();
+        write_recorded(&without, &project, &mut ws, "20261201T000001Z");
+        let now = read();
+        assert!(now.pointer("/mcp/servers/web").is_none(), "no stub left: {now}");
+        assert!(now.pointer("/mcp/servers/fs").is_some(), "the other server stays: {now}");
+    }
+
+    /// The renders are paired by file name: a companion written only while a
+    /// server is off shifts every later file of the off render, and a later
+    /// file's values are still the gateway's, never held as state.
+    #[test]
+    fn a_file_written_only_while_a_server_is_off_shifts_no_other_files_state() {
+        let mut cb = seeded_off_bundle("gemini-cli", 0);
+        let companion = |path: &str, body: &str| {
+            serde_json::from_value::<streamscope_client_templates::CompanionTemplate>(serde_json::json!({
+                "project_path": path, "format": "json", "title": path, "instructions": "", "body": body,
+            }))
+            .unwrap()
+        };
+        cb.template.companions = vec![
+            companion(".gemini/off.json", r#"{{#each mcp_servers}}{{#unless enabled}}{{#if (eq slug "web")}}{"off": "web"}{{/if}}{{/unless}}{{/each}}"#),
+            companion(".gemini/after.json", r#"{"gateway": "{{base_url}}", "kept": "as written"}"#),
+        ];
+        let project = LocalProject::new("off-shift");
+        let after = project.dir.join(".gemini/after.json");
+        let mut ws = WorkspaceManifest::default();
+        write_recorded(&cb, &project, &mut ws, "20261201T000000Z");
+        let ours = std::fs::read_to_string(&after).unwrap();
+        assert!(project.dir.join(".gemini/off.json").exists(), "written while web is off");
+        std::fs::write(&after, r#"{"gateway": "https://elsewhere", "kept": "as written"}"#).unwrap();
+        write_recorded(&cb, &project, &mut ws, "20261201T000001Z");
+        let now: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&after).unwrap()).unwrap();
+        let ours: serde_json::Value = serde_json::from_str(&ours).unwrap();
+        assert_eq!(now["gateway"], ours["gateway"], "the value is the gateway's, not a held state");
+    }
+
+    /// Where a project's list of servers held off replaces the user's (Gemini
+    /// CLI), each direction names what the other scope's list loses: a
+    /// project list leaves the user's other names on in the project; a user
+    /// list is replaced in a project that has its own. No list on either
+    /// side: nothing to say.
+    #[test]
+    fn a_list_that_replaces_the_other_scopes_names_what_it_loses() {
+        let p = "/mcp/excluded";
+        let user = r#"{"mcp": {"excluded": ["mine", "web"]}}"#;
+        let project = r#"{"mcp": {"excluded": ["web"]}}"#;
+        assert_eq!(off_list_replaced(true, project, Some(user), p), vec!["mine".to_string()]);
+        assert_eq!(off_list_replaced(false, user, Some(project), p), vec!["mine".to_string()]);
+        assert!(off_list_replaced(true, project, Some(project), p).is_empty());
+        assert!(off_list_replaced(true, project, None, p).is_empty());
+        assert!(off_list_replaced(true, "{}", Some(user), p).is_empty());
+        assert!(off_list_replaced(false, user, Some("{}"), p).is_empty());
+        // Only Gemini CLI's list replaces; Qwen Code's is added to.
+        assert_eq!(REPLACING_OFF_LISTS.iter().map(|(id, ..)| *id).collect::<Vec<_>>(), vec!["gemini-cli"]);
+    }
+
+    /// Claude Code is handed a server off as one rejected in the project's
+    /// `.claude/settings.json` (`disabledMcpjsonServers`) and still defined
+    /// in its `.mcp.json`. A developer who turns it on by taking it out of
+    /// that list keeps it on through the next writes: the hold is anchored on
+    /// the server's definition in the OTHER file. Controls: left alone it
+    /// stays off; the settings deleted, or the server's definition taken out
+    /// of `.mcp.json`, the next write rejects it again.
+    #[test]
+    fn claude_code_rejects_a_server_off_and_keeps_the_developers_removal() {
+        let cb = seeded_off_bundle("claude-code", 0);
+        for developer_turns_it_on in [true, false] {
+            let project = LocalProject::new(&format!("off-claude-code-{developer_turns_it_on}"));
+            let mut ws = WorkspaceManifest::default();
+            write_recorded(&cb, &project, &mut ws, "20261201T000000Z");
+            let settings = project.dir.join(".claude/settings.json");
+            let read = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap() };
+            let rejected = |v: &serde_json::Value| -> bool {
+                v["disabledMcpjsonServers"].as_array().is_some_and(|a| a.iter().any(|s| s == "web"))
+            };
+            let first = read();
+            assert!(rejected(&first), "{first}");
+            assert_eq!(first["enabledMcpjsonServers"], serde_json::json!(["fs", "localfs"]), "{first}");
+            assert!(std::fs::read_to_string(project.dir.join(".mcp.json")).unwrap().contains("\"web\""));
+            if developer_turns_it_on {
+                let mut v = first.clone();
+                v["disabledMcpjsonServers"].as_array_mut().unwrap().retain(|s| s != "web");
+                std::fs::write(&settings, v.to_string()).unwrap();
+            }
+            for stamp in ["20261201T000001Z", "20261201T000002Z"] {
+                write_recorded(&cb, &project, &mut ws, stamp);
+                assert_eq!(rejected(&read()), !developer_turns_it_on, "{stamp}: {}", read());
+            }
+            // The settings deleted: rejected again.
+            std::fs::remove_file(&settings).unwrap();
+            write_recorded(&cb, &project, &mut ws, "20261201T000003Z");
+            assert!(rejected(&read()), "after the settings were deleted: {}", read());
+            // Taken out again, but the server's definition is gone from
+            // `.mcp.json`: written back, and rejected again.
+            let mut v = read();
+            v["disabledMcpjsonServers"].as_array_mut().unwrap().retain(|s| s != "web");
+            std::fs::write(&settings, v.to_string()).unwrap();
+            let mcp = project.dir.join(".mcp.json");
+            let mut servers: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&mcp).unwrap()).unwrap();
+            servers["mcpServers"].as_object_mut().unwrap().remove("web");
+            std::fs::write(&mcp, servers.to_string()).unwrap();
+            write_recorded(&cb, &project, &mut ws, "20261201T000004Z");
+            assert!(rejected(&read()), "after the definition went: {}", read());
         }
     }
 
@@ -3969,6 +4652,39 @@ mod splice_tests {
     /// gateway servers and local ones alike; a named or ticked set replaces
     /// that kind for the run; a client with no record gets nothing by default.
     #[test]
+    fn a_client_keeps_each_servers_state_unless_the_run_states_it() {
+        let id = |n: u128| uuid::Uuid::from_u128(n);
+        // Gateway 1, 2 and local 7, 8; recorded off: 2 and 8 (and 9, no longer given).
+        let (gateway, local, recorded) = ([id(1), id(2)], [id(7), id(8)], [id(9), id(8), id(2)]);
+        // No MCP flag: each server keeps its state.
+        assert_eq!(off_ids(None, None, &gateway, &local, &recorded), vec![id(2), id(8)]);
+        // `--mcp` / the prompt restates the gateway servers' state, and only theirs.
+        assert_eq!(off_ids(Some(&[id(1)]), None, &gateway, &local, &recorded), vec![id(1), id(8)]);
+        assert_eq!(off_ids(Some(&[]), None, &gateway, &local, &recorded), vec![id(8)]);
+        // `--local-mcp` likewise for the local ones.
+        assert_eq!(off_ids(None, Some(&[]), &gateway, &local, &recorded), vec![id(2)]);
+        // A server the client is not given is never off.
+        assert_eq!(off_ids(Some(&[id(5)]), Some(&[id(6)]), &gateway, &local, &[]), Vec::<uuid::Uuid>::new());
+        // The bundle asks for each selected server on or off, from the group.
+        let group = Group {
+            client_id: "c".into(),
+            mode: Mode::Gateway,
+            provider_id: None,
+            mcp_server_ids: gateway.to_vec(),
+            mcp_local_server_ids: local.to_vec(),
+            mcp_off_ids: vec![id(2), id(8)],
+            indices: vec![0],
+        };
+        let on: Vec<(uuid::Uuid, bool)> = group.mcp_selections().iter().map(|s| (s.virtual_server_id, s.enabled)).collect();
+        assert_eq!(on, vec![(id(1), true), (id(2), false)]);
+        let on: Vec<(uuid::Uuid, bool)> = group.mcp_local_selections().iter().map(|s| (s.local_server_id, s.enabled)).collect();
+        assert_eq!(on, vec![(id(7), true), (id(8), false)]);
+        // A group with nothing off keeps the signature it had without the state.
+        let plain = Group { mcp_off_ids: Vec::new(), ..group };
+        assert!(!plain.signature().contains("off="));
+    }
+
+    #[test]
     fn a_client_keeps_its_recorded_servers_of_each_kind_unless_the_run_says_otherwise() {
         let id = uuid::Uuid::from_u128;
         let server = |n: u128, slug: &str| -> crate::api::McpLocalServer {
@@ -3980,31 +4696,31 @@ mod splice_tests {
         // ---- gateway servers ----
         let recorded = [id(2), id(1), id(9)];
         // No flag, nothing read: the record as it stands.
-        let untouched = McpChoice { offered: None, chosen: None };
+        let untouched = McpChoice { offered: None, chosen: None, off: None };
         assert_eq!(untouched.for_client(&recorded), (vec![id(1), id(2), id(9)], 0));
         assert_eq!(untouched.for_client(&[]), (vec![], 0));
         // No flag, the offer read: the recorded ones still offered.
-        let kept = McpChoice { offered: Some(BTreeSet::from([id(1), id(2), id(3)])), chosen: None };
+        let kept = McpChoice { offered: Some(BTreeSet::from([id(1), id(2), id(3)])), chosen: None, off: None };
         assert_eq!(kept.for_client(&recorded), (vec![id(1), id(2)], 1));
         // `--mcp` / `--all-mcp` / the prompt: that set, whatever was recorded.
-        let named = McpChoice { offered: None, chosen: Some(vec![id(3)]) };
+        let named = McpChoice { offered: None, chosen: Some(vec![id(3)]), off: None };
         assert_eq!(named.for_client(&recorded), (vec![id(3)], 0));
         assert_eq!(named.for_client(&[]), (vec![id(3)], 0));
         // `--no-mcp`: none.
-        let none = McpChoice { offered: None, chosen: Some(Vec::new()) };
+        let none = McpChoice { offered: None, chosen: Some(Vec::new()), off: None };
         assert_eq!(none.for_client(&recorded), (vec![], 0));
 
         // ---- local servers ----
         let recorded = managed_with_local("cursor", &[(2, "git"), (1, "fs"), (9, "gone")]).mcp_local_servers;
         let offered = vec![server(1, "fs"), server(2, "git"), server(3, "db")];
-        let kept = LocalChoice { offered: offered.clone(), offered_read: true, chosen: None, picked_for: None };
+        let kept = LocalChoice { offered: offered.clone(), offered_read: true, chosen: None, picked_for: None, off: None };
         assert_eq!(kept.for_client("cursor", &recorded), vec![id(1), id(2)]);
         assert!(kept.for_client("cursor", &[]).is_empty());
         // The offer not read: the record as it stands.
-        let unread = LocalChoice { offered: Vec::new(), offered_read: false, chosen: None, picked_for: None };
+        let unread = LocalChoice { offered: Vec::new(), offered_read: false, chosen: None, picked_for: None, off: None };
         assert_eq!(unread.for_client("cursor", &recorded), vec![id(1), id(2), id(9)]);
         // Named on the command line: the set, for every client.
-        let named = LocalChoice { offered: offered.clone(), offered_read: true, chosen: Some(vec![id(3)]), picked_for: None };
+        let named = LocalChoice { offered: offered.clone(), offered_read: true, chosen: Some(vec![id(3)]), picked_for: None, off: None };
         assert_eq!(named.for_client("cursor", &recorded), vec![id(3)]);
         assert_eq!(named.for_client("zed", &[]), vec![id(3)]);
         // Ticked in the prompt: only for the clients the prompt named.
@@ -4013,11 +4729,16 @@ mod splice_tests {
             offered_read: true,
             chosen: Some(vec![id(3)]),
             picked_for: Some(vec!["cursor".to_string()]),
+            off: Some(vec![id(3)]),
         };
         assert_eq!(picked.for_client("cursor", &[]), vec![id(3)]);
         assert!(picked.for_client("zed", &[]).is_empty());
+        // The state ticked in the prompt goes with the set it was asked for.
+        assert_eq!(picked.off_for("cursor"), Some(vec![id(3)]));
+        assert_eq!(picked.off_for("zed"), Some(vec![]));
+        assert_eq!(kept.off_for("cursor"), None);
         // `--no-local-mcp` / `--no-mcp`: none.
-        let none = LocalChoice { offered: Vec::new(), offered_read: false, chosen: Some(Vec::new()), picked_for: None };
+        let none = LocalChoice { offered: Vec::new(), offered_read: false, chosen: Some(Vec::new()), picked_for: None, off: None };
         assert!(none.for_client("cursor", &recorded).is_empty());
 
         // The interactive pick is one selection for the run: ticked is what
@@ -4142,6 +4863,7 @@ mod splice_tests {
             provider_id: None,
             mcp_server_ids: mcp.iter().map(|n| id(*n)).collect(),
             mcp_local_server_ids: local.iter().map(|n| id(*n)).collect(),
+            mcp_off_ids: Vec::new(),
             indices: vec![0],
         };
         let mcp = Some(TemplateKind::Mcp);
@@ -4176,6 +4898,7 @@ mod splice_tests {
             provider_id: None,
             mcp_server_ids: Vec::new(),
             mcp_local_server_ids: local.iter().map(|n| id(*n)).collect(),
+            mcp_off_ids: Vec::new(),
         };
         let mut plans = vec![plan("writes", &[1, 2]), plan("project", &[1]), plan("plain", &[1, 2]), plan("unknown", &[1])];
         let slugs = BTreeMap::from([(id(1), "fs".to_string()), (id(2), "git".to_string())]);
@@ -4326,10 +5049,12 @@ mod splice_tests {
                 format,
                 title: "c".into(),
                 instructions: String::new(),
+                keyed_arrays: Default::default(),
                 body: body.into(),
             }],
             keyed_arrays: Default::default(),
             local_mcp: Default::default(),
+            mcp_disabled: Default::default(),
             usable_as_tool: false,
             body: String::new(),
         }
@@ -4483,6 +5208,7 @@ mod group_tests {
             provider_id: provider,
             mcp_server_ids: mcp.to_vec(),
             mcp_local_server_ids: Vec::new(),
+            mcp_off_ids: Vec::new(),
         }
     }
 
@@ -4552,6 +5278,7 @@ mod group_tests {
                 mcp_server_ids: vec![web],
                 mcp_local_servers: vec![],
                 mcp_local_commands: Default::default(),
+                mcp_off_server_ids: Vec::new(),
                 files: vec![],
                 last_provisioned: chrono::Utc::now(),
                 launch_command: None,
@@ -4565,6 +5292,7 @@ mod group_tests {
             provider_id: Some(provider),
             mcp_server_ids: vec![web],
             mcp_local_server_ids: vec![],
+            mcp_off_ids: Vec::new(),
             indices: vec![0],
         }
         .signature();
@@ -4715,5 +5443,21 @@ mod retire_tests {
         retire_file(&rec, &[], "20261010T000000Z", &dir.join("state")).unwrap();
         assert!(!only_ours.exists(), "a file holding only our entries is removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn an_opencode_project_config_dir_git_ignores_its_service_config() {
+        let tmp = std::env::temp_dir().join(format!("ss-oc-ignore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root = dunce::canonicalize(&tmp).unwrap();
+        std::fs::create_dir_all(root.join(".opencode")).unwrap();
+        let file = |p: &Path| ManagedFile { path: p.to_string_lossy().into_owned(), format: "json".into(), owned: vec![], file_hash: String::new() };
+        let in_dir = [file(&root.join(".opencode/opencode.json"))];
+        assert_eq!(config_dir_secrets_ignored("opencode", &in_dir, &root).as_deref(), Some(".opencode/service*.json"));
+        // A root-level config is no config dir; another client takes none.
+        assert_eq!(config_dir_secrets_ignored("opencode", &[file(&root.join("opencode.json"))], &root), None);
+        assert_eq!(config_dir_secrets_ignored("claude", &in_dir, &root), None);
+        assert_eq!(config_dir_secrets_ignored("opencode", &[], &root), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

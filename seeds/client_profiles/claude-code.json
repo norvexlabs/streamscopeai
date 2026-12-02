@@ -18,7 +18,8 @@
       "instructions": "Place at the path above (or merge into your existing settings.json){{#if mcp_servers}}; the MCP servers are added with the commands below{{/if}}. Restart `claude` to pick up the changes.{{#if forward_auth}} This is a BYOK setup — only `ANTHROPIC_BASE_URL` is set, so Claude Code keeps using your existing Anthropic login and model selection; requests now route through the gateway (for audit and policy) and your native Anthropic models pass through unchanged.{{else}} `ANTHROPIC_AUTH_TOKEN` is used (not `ANTHROPIC_API_KEY`) because gateway-issued tokens don't follow the `sk-ant-*` shape Anthropic's SDK validates on. `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL` point Claude Code's `sonnet`, `opus` and `haiku` model choices at the gateway's default, plan and fast models — `opus` also serves the plan phase of `opusplan`, and `haiku` Claude Code's background tasks — so none of them reaches for a model the gateway does not serve. When the gateway knows the windows of the models the conversation runs on (the default and plan models), `CLAUDE_CODE_MAX_CONTEXT_TOKENS` states the smallest of them and `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, when it is below Claude Code's own 32,000, an output cap that leaves room for the prompt: for a model it does not know, Claude Code otherwise assumes a 1M-token window and asks for 32,000 output tokens on every call. Optional: set `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` (Claude Code 2.1.129+) so the CLI fetches the model list from the gateway's `/v1/models` endpoint.{{/if}} Vision is auto-detected from request content — no explicit capability flag is needed. One variable in `env` turns off what Claude Code sends Anthropic beside your requests (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`: telemetry, error reports, auto-updates, feedback, release notes); an admin who wants it back can edit this template.",
       "mcp_auth_mode": "static",
       "keyed_arrays": {
-        "/enabledMcpjsonServers": "="
+        "/enabledMcpjsonServers": "=",
+        "/disabledMcpjsonServers": "="
       },
       "companions": [
         {
@@ -36,7 +37,8 @@
         }
       ],
       "local_mcp": "project",
-      "body": "{\n  \"env\": {\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"ANTHROPIC_BASE_URL\": \"{{base_url}}\"{{#unless forward_auth}},\n    \"ANTHROPIC_AUTH_TOKEN\": \"{{api_key}}\",\n    \"ANTHROPIC_MODEL\": \"{{model_alias}}\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"{{model_slot_default}}\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"{{model_slot_plan}}\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"{{model_slot_fast}}\"{{#if slots_context_window}},\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"{{slots_context_window}}\"{{/if}}{{#if slots_max_output_tokens}}{{#if (lt slots_max_output_tokens 32000)}},\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"{{slots_max_output_tokens}}\"{{/if}}{{/if}}{{/unless}}{{#each mcp_servers}}{{#if @first}}{{#unless local}}{{#unless ../forward_auth}},\n    \"STREAMSCOPE_MCP_KEY\": \"{{api_key}}\"{{/unless}}{{/unless}}{{/if}}{{/each}}\n  }{{#if project_scope}}{{#if mcp_servers}},\n  \"enabledMcpjsonServers\": [{{#each mcp_servers}}\"{{slug}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{/if}}{{/if}}\n}\n"
+      "mcp_disabled": "project",
+      "body": "{\n  \"env\": {\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"ANTHROPIC_BASE_URL\": \"{{base_url}}\"{{#unless forward_auth}},\n    \"ANTHROPIC_AUTH_TOKEN\": \"{{api_key}}\",\n    \"ANTHROPIC_MODEL\": \"{{model_alias}}\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"{{model_slot_default}}\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"{{model_slot_plan}}\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"{{model_slot_fast}}\"{{#if slots_context_window}},\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"{{slots_context_window}}\"{{/if}}{{#if slots_max_output_tokens}}{{#if (lt slots_max_output_tokens 32000)}},\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"{{slots_max_output_tokens}}\"{{/if}}{{/if}}{{/unless}}{{#each mcp_servers}}{{#if @first}}{{#unless local}}{{#unless ../forward_auth}},\n    \"STREAMSCOPE_MCP_KEY\": \"{{api_key}}\"{{/unless}}{{/unless}}{{/if}}{{/each}}\n  }{{#if project_scope}}{{#if mcp_servers}},\n  \"enabledMcpjsonServers\": {{mcp_on_slugs mcp_servers}},\n  \"disabledMcpjsonServers\": {{mcp_off_slugs mcp_servers}}{{/if}}{{/if}}\n}\n"
     },
     {
       "kind": "combined",
@@ -49,7 +51,8 @@
       "instructions": "Place at the path above (or merge into your existing settings.json){{#if mcp_servers}}; the MCP servers are added with the commands below{{/if}}. Restart `claude` to pick up the changes.{{#if forward_auth}} This is a BYOK setup — only `ANTHROPIC_BASE_URL` is set, so Claude Code keeps using your existing Anthropic login and models; requests route through the gateway.{{else}} When the gateway knows the windows of the models the conversation runs on (the default and plan models), `CLAUDE_CODE_MAX_CONTEXT_TOKENS` states the smallest of them and `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, when it is below Claude Code's own 32,000, an output cap that leaves room for the prompt: for a model it does not know, Claude Code otherwise assumes a 1M-token window and asks for 32,000 output tokens on every call.{{/if}} One variable in `env` turns off what Claude Code sends Anthropic beside your requests (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`: telemetry, error reports, auto-updates, feedback, release notes); an admin who wants it back can edit this template.",
       "mcp_auth_mode": "spec_oauth",
       "keyed_arrays": {
-        "/enabledMcpjsonServers": "="
+        "/enabledMcpjsonServers": "=",
+        "/disabledMcpjsonServers": "="
       },
       "companions": [
         {
@@ -67,7 +70,8 @@
         }
       ],
       "local_mcp": "project",
-      "body": "{\n  \"env\": {\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"ANTHROPIC_BASE_URL\": \"{{base_url}}\"{{#unless forward_auth}},\n    \"ANTHROPIC_AUTH_TOKEN\": \"{{api_key}}\",\n    \"ANTHROPIC_MODEL\": \"{{model_alias}}\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"{{model_slot_default}}\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"{{model_slot_plan}}\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"{{model_slot_fast}}\"{{#if slots_context_window}},\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"{{slots_context_window}}\"{{/if}}{{#if slots_max_output_tokens}}{{#if (lt slots_max_output_tokens 32000)}},\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"{{slots_max_output_tokens}}\"{{/if}}{{/if}}{{/unless}}\n  }{{#if project_scope}}{{#if mcp_servers}},\n  \"enabledMcpjsonServers\": [{{#each mcp_servers}}\"{{slug}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{/if}}{{/if}}\n}\n"
+      "mcp_disabled": "project",
+      "body": "{\n  \"env\": {\n    \"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\": \"1\",\n    \"ANTHROPIC_BASE_URL\": \"{{base_url}}\"{{#unless forward_auth}},\n    \"ANTHROPIC_AUTH_TOKEN\": \"{{api_key}}\",\n    \"ANTHROPIC_MODEL\": \"{{model_alias}}\",\n    \"ANTHROPIC_DEFAULT_SONNET_MODEL\": \"{{model_slot_default}}\",\n    \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"{{model_slot_plan}}\",\n    \"ANTHROPIC_DEFAULT_HAIKU_MODEL\": \"{{model_slot_fast}}\"{{#if slots_context_window}},\n    \"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"{{slots_context_window}}\"{{/if}}{{#if slots_max_output_tokens}}{{#if (lt slots_max_output_tokens 32000)}},\n    \"CLAUDE_CODE_MAX_OUTPUT_TOKENS\": \"{{slots_max_output_tokens}}\"{{/if}}{{/if}}{{/unless}}\n  }{{#if project_scope}}{{#if mcp_servers}},\n  \"enabledMcpjsonServers\": {{mcp_on_slugs mcp_servers}},\n  \"disabledMcpjsonServers\": {{mcp_off_slugs mcp_servers}}{{/if}}{{/if}}\n}\n"
     },
     {
       "kind": "mcp",

@@ -2892,8 +2892,43 @@ fn tools_fingerprint(tools: &serde_json::Value) -> u64 {
 /// (the solo preamble and the panel contract) names the `submit_analysis` call,
 /// so capable models still emit it unforced. A successful fallback memoizes the
 /// (alias, schema) pair; later calls start on `"auto"` directly. Every expert
-/// call path goes through here.
+/// call path goes through here, so this is where a call ends and is counted
+/// (`streamscope_admin_agent_calls_total`), once, whatever its retries.
 async fn agent_analysis_call(
+    client: &reqwest::Client,
+    config: &AgentConfig,
+    body: serde_json::Value,
+    timeout: std::time::Duration,
+) -> anyhow::Result<serde_json::Value> {
+    counted_call(&super::metrics::AGENT_CALLS, client, config, body, timeout).await
+}
+
+/// [`agent_analysis_call`] counted into `calls`, once, when it ends.
+async fn counted_call(
+    calls: &super::metrics::AgentCalls,
+    client: &reqwest::Client,
+    config: &AgentConfig,
+    body: serde_json::Value,
+    timeout: std::time::Duration,
+) -> anyhow::Result<serde_json::Value> {
+    let result = call_with_choice_fallback(client, config, body, timeout).await;
+    calls.record(call_result(&result));
+    result
+}
+
+/// What a finished call counts as.
+fn call_result(result: &anyhow::Result<serde_json::Value>) -> super::metrics::CallResult {
+    use super::metrics::CallResult;
+    match result {
+        Ok(_) => CallResult::Ok,
+        Err(e) if model_unavailable(e).is_some() => CallResult::ModelUnavailable,
+        Err(e) if is_deterministic_failure(e) => CallResult::Refused,
+        Err(_) => CallResult::Failed,
+    }
+}
+
+/// [`agent_analysis_call`]'s call, uncounted.
+async fn call_with_choice_fallback(
     client: &reqwest::Client,
     config: &AgentConfig,
     mut body: serde_json::Value,
@@ -5597,6 +5632,27 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// A proxy answering each connection with the next of `replies`, the last
+    /// one from then on.
+    async fn proxy_answering_in_turn(replies: &'static [(&'static str, &'static str)]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut next = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (status, body) = replies[next.min(replies.len() - 1)];
+                next += 1;
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let len = body.len();
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}");
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
     async fn refused_call(status: &'static str, body: &'static str) -> anyhow::Error {
         let url = proxy_answering(status, body).await;
         agent_analysis_call(
@@ -5625,6 +5681,45 @@ mod tests {
         let err = refused_call("422 Unprocessable Entity", "{}").await;
         assert_eq!(model_unavailable(&err), None);
         assert!(is_deterministic_failure(&err));
+    }
+
+    /// Each finished call is counted once, under what it ended as: a 404 as an
+    /// unserved model, a session-specific 4xx as refused, a client error a
+    /// retry would not mend as failed, an answer as ok — the forced-choice
+    /// fallback's second attempt included in the one call it belongs to.
+    #[tokio::test]
+    async fn every_call_is_counted_once_by_how_it_ended() {
+        use super::super::metrics::{AGENT_CALLS, AgentCalls, CallResult};
+        let call = |calls: &'static AgentCalls, url: String, choice: &'static str| async move {
+            let body = serde_json::json!({"model": "counted-call", "tool_choice": choice, "tools": []});
+            counted_call(calls, &reqwest::Client::new(), &proxy_config(url), body, std::time::Duration::from_secs(5))
+                .await
+        };
+        static CALLS: AgentCalls = AgentCalls::new();
+        let mut expected = [0u64; 4];
+        for (status, result) in [
+            ("404 Not Found", CallResult::ModelUnavailable),
+            ("422 Unprocessable Entity", CallResult::Refused),
+            ("401 Unauthorized", CallResult::Failed),
+        ] {
+            let answer = call(&CALLS, proxy_answering(status, "{}").await, "auto").await;
+            assert_eq!(call_result(&answer), result, "{status}");
+            expected[result as usize] += 1;
+            assert_eq!(CALLS.counts(), expected, "{status}");
+        }
+        // A forced choice refused with a 400, then answered under `auto`: one
+        // call, counted ok.
+        let url = proxy_answering_in_turn(&[("400 Bad Request", "{}"), ("200 OK", r#"{"ok":true}"#)]).await;
+        let answer = call(&CALLS, url, "required").await.expect("the fallback answers");
+        assert_eq!(answer["ok"], true);
+        expected[CallResult::Ok as usize] += 1;
+        assert_eq!(CALLS.counts(), expected, "the fallback's two attempts are one call");
+
+        // The process counter is the one `agent_analysis_call` feeds (other
+        // tests call through it meanwhile: at least this call).
+        let before = AGENT_CALLS.counts()[CallResult::Refused as usize];
+        refused_call("422 Unprocessable Entity", "{}").await;
+        assert!(AGENT_CALLS.counts()[CallResult::Refused as usize] > before);
     }
 
     #[test]

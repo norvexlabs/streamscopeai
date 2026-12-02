@@ -306,6 +306,12 @@ pub async fn automation_key_ip_rate_limit_mw(
 
     if limiter.is_limited(&source) {
         tracing::warn!(%ip, "automation-key authentication throttled by source");
+        // Refused before the auth layer, which counts every other `ak-`
+        // attempt: this one is counted here.
+        state.metrics.auth_attempts.record(
+            crate::middleware::AuthMethod::AutomationKey,
+            crate::middleware::AuthResult::RateLimited,
+        );
         return ApiError::too_many_requests("too many failed authentications — try again later")
             .into_response();
     }

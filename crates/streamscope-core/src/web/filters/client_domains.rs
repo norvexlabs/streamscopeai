@@ -457,8 +457,10 @@ mod tests {
 
     fn label() -> impl Strategy<Value = String> {
         // A label starting with a letter: an all-digit last label is read as
-        // an IPv4 address by the URL parser, not as a name.
-        "[a-z]([a-z0-9-]{0,6}[a-z0-9])?"
+        // an IPv4 address by the URL parser, not as a name. Never `xn--`: a
+        // punycode label is valid only when it decodes, and one that does not
+        // is refused as an entry (the property's stated non-claim).
+        "[a-z]([a-z0-9-]{0,6}[a-z0-9])?".prop_filter("not a punycode label", |l| !l.starts_with("xn--"))
     }
 
     fn piece() -> impl Strategy<Value = String> {

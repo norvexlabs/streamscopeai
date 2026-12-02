@@ -52,6 +52,50 @@ pub struct JsonRpcResponse {
     /// error. Never on the wire.
     #[serde(skip)]
     pub audit_error: Option<JsonRpcError>,
+    /// Who produced this answer: one read from bytes is an upstream's, one
+    /// the gateway builds (its constructors below, or an error the gateway
+    /// puts in an upstream's place) is the gateway's. Never on the wire.
+    #[serde(skip, default = "Producer::upstream")]
+    pub by: Producer,
+}
+
+/// Who produced a JSON-RPC answer: the gateway (a refusal of its own, or an
+/// answer of its own built-in server) or an upstream server whose answer the
+/// gateway relays. The code alone does not say — an upstream's `-32602` is
+/// the same number as the gateway's — and the request's outcome depends on
+/// it: a relayed error is the upstream's, whatever its code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Producer {
+    Gateway,
+    Upstream,
+}
+
+impl Producer {
+    /// What an answer read from an upstream's bytes is.
+    pub const fn upstream() -> Self {
+        Self::Upstream
+    }
+}
+
+/// A JSON-RPC error code an answer carried, and who produced it — what the
+/// audit row records ([`Self::code`]) and what the request's outcome is read
+/// from (both).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnsweredCode {
+    pub code: i32,
+    pub by: Producer,
+}
+
+impl AnsweredCode {
+    /// A code the gateway sent of its own.
+    pub const fn gateway(code: i32) -> Self {
+        Self { code, by: Producer::Gateway }
+    }
+
+    /// An upstream's own code, relayed.
+    pub const fn upstream(code: i32) -> Self {
+        Self { code, by: Producer::Upstream }
+    }
 }
 
 /// The audit category of a recorded error: a tool's own reported failure
@@ -95,12 +139,17 @@ pub fn tool_failure_text(result: &serde_json::Value) -> Option<String> {
 
 impl JsonRpcResponse {
     pub fn ok(id: RpcId, result: serde_json::Value) -> Self {
-        Self { jsonrpc: "2.0".into(), id, result: Some(result), error: None, audit_error: None }
+        Self { jsonrpc: "2.0".into(), id, result: Some(result), error: None, audit_error: None, by: Producer::Gateway }
     }
     /// The error the audit records: the JSON-RPC error, else the failure the
     /// result reported ([`Self::audit_error`]).
     pub fn audited_error(&self) -> Option<&JsonRpcError> {
         self.error.as_ref().or(self.audit_error.as_ref())
+    }
+    /// [`Self::audited_error`] with who produced it ([`Self::by`]): a
+    /// failure a result reports is the answer's like its error is.
+    pub fn audited_code(&self) -> Option<(AnsweredCode, &str)> {
+        self.audited_error().map(|e| (AnsweredCode { code: e.code, by: self.by }, e.message.as_str()))
     }
     /// A `tools/call` answered as a tool execution error (MCP § Tools, Error
     /// Handling): a result with `isError` whose one text block is what the
@@ -124,6 +173,7 @@ impl JsonRpcResponse {
             result: None,
             error: Some(JsonRpcError { code, message: message.into(), data: None }),
             audit_error: None,
+            by: Producer::Gateway,
         }
     }
     /// An error carrying the typed `data` payload a client branches on.
@@ -148,6 +198,7 @@ impl JsonRpcResponse {
                 data: Some(data),
             }),
             audit_error: None,
+            by: Producer::Gateway,
         }
     }
 }

@@ -1107,7 +1107,7 @@ mod tests {
     fn a_client_without_a_row_has_no_volume_and_an_unreadable_layer_stops_the_run() {
         let dir = temp("fail");
         assert!(plan(&spec("bash", vec![], vec![]), "0123456789abcdef", "/h", &dir).unwrap().volumes.is_empty());
-        let leaf = crate::state::OwnedLeaf { path: "/env".into(), entry: None, value_hash: String::new() };
+        let leaf = crate::state::OwnedLeaf { path: "/env".into(), entry: None, value_hash: String::new(), state: false };
         let gone = HomeFile { path: dir.join("gone.json"), named: "~/.claude/settings.json".into(), format: Some(TemplateFormat::Json), owned: vec![leaf] };
         let Err(e) = plan(&spec("claude", vec![gone], vec![]), "0123456789abcdef", "/h", &dir) else { panic!("the run must be refused") };
         assert!(format!("{e:#}").contains("gone.json"), "{e:#}");
@@ -1142,7 +1142,7 @@ mod tests {
     #[test]
     fn a_tool_is_skipped_on_a_broken_file_or_an_environment_layer() {
         let dir = temp("tools");
-        let leaf = crate::state::OwnedLeaf { path: "/provider".into(), entry: None, value_hash: String::new() };
+        let leaf = crate::state::OwnedLeaf { path: "/provider".into(), entry: None, value_hash: String::new(), state: false };
         let gone = HomeFile { path: dir.join("gone.json"), named: "~/.opencodereview/config.json".into(), format: Some(TemplateFormat::Json), owned: vec![leaf] };
         let p = plan(&spec("claude", vec![], vec![("ocr", vec![gone.clone()])]), "0123456789abcdef", "/h", &dir).unwrap();
         assert_eq!(p.volumes.iter().map(|(_, at)| at.as_str()).collect::<Vec<_>>(), ["/ssai-state/claude"]);
@@ -1167,7 +1167,7 @@ mod tests {
         // A name twice in one file: the last, once, as a dotenv loader.
         let twice = dir.join("twice.env");
         std::fs::write(&twice, "OPENAI_MODEL=a\nOPENAI_MODEL=b\n").unwrap();
-        let leaf = crate::state::OwnedLeaf { path: "OPENAI_MODEL".into(), entry: None, value_hash: String::new() };
+        let leaf = crate::state::OwnedLeaf { path: "OPENAI_MODEL".into(), entry: None, value_hash: String::new(), state: false };
         let file = HomeFile { path: twice, named: "~/.qwen/.env".into(), format: Some(TemplateFormat::Shell), owned: vec![leaf] };
         let p = plan(&spec("qwen", vec![file], vec![]), "0123456789abcdef", "/h", &dir).unwrap();
         let models: Vec<&str> = p.defaults.iter().filter(|(k, _)| k == "OPENAI_MODEL").map(|(_, v)| v.as_str()).collect();

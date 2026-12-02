@@ -37,12 +37,18 @@ pub struct RunArgs {
     pub sandbox: String,
     /// The network profile: what the sandbox may reach besides the gateway —
     /// `workspace` (the workspace's), `gateway` (the gateway only), one of
-    /// your administrator's presets or one of your own (`network.json`);
-    /// `ssai network list` shows them. Wins over the docker sandbox's
-    /// sandbox.json `network` and your default. A learn run reaches the
+    /// your administrator's presets, one of your own (`network.json`) or one
+    /// of the project's (`project:<name>`, once approved);
+    /// `ssai network list` shows them. Wins over the project's sandbox.json
+    /// `network` and your default. A learn run reaches the
     /// gateway alone.
     #[arg(long)]
     pub network: Option<String>,
+    /// Approve the network profile the project chooses (its sandbox.json
+    /// `network`, or the `project:` profile `--network` names) as it resolves
+    /// now, printing what changed, then run — as `ssai network trust` would.
+    #[arg(long)]
+    pub trust_network: bool,
     /// Surface the egress guard's per-connection denial lines (blocked domains,
     /// etc.). Off by default so they can't corrupt the client's terminal UI.
     #[arg(long, short = 'v')]
@@ -122,6 +128,9 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // Only a run that applies a network profile reads one: `--sandbox off`
     // applies none, and a learn run reaches the gateway alone, so a block
     // entry this build cannot read refuses neither.
+    if args.trust_network && matches!(choice, SandboxChoice::Off | SandboxChoice::Learn) {
+        bail!("`--trust-network` approves the network profile a sandboxed run uses, and this run applies none — drop it");
+    }
     if args.network.is_some() && choice == SandboxChoice::Off {
         bail!("`--network` picks the sandbox's network profile, and `--sandbox off` runs without one — drop one of them");
     }
@@ -132,13 +141,18 @@ pub async fn run(args: RunArgs) -> Result<()> {
         );
     }
     let (destinations, network_label, local_profile) = run_destinations(choice, || {
-        // The docker sandbox reads the project's sandbox.json for a name.
-        let in_file =
-            if choice == SandboxChoice::Docker { sandbox::docker_network(&resolved.confine_root)? } else { None };
+        // Every tier reads the project's sandbox.json for a name, once —
+        // unless `--network` names the profile, which a broken file then
+        // does not refuse.
+        let mut project = super::project_network::Project::load(&resolved.confine_root, &resolved.host_key, args.network.is_none())?;
+        let in_file = project.named.clone();
         let Some(access) = &access else {
             // Unknown: the gateway alone. A name other than `gateway` cannot
             // be honoured, and a run is never made on another than it named.
             let named = args.network.as_deref().map(|n| ("--network", n)).or(in_file.as_deref().map(|n| ("the project's sandbox.json", n)));
+            if args.trust_network {
+                bail!("`--trust-network` approves a network profile, and what this workspace offers is unknown (never recorded, and the gateway did not answer) — run `ssai sync`");
+            }
             if let Some((source, name)) = named.filter(|(_, n)| *n != GATEWAY) {
                 bail!("{source} names '{name}', and what this workspace offers is unknown (never recorded, and the gateway did not answer) — run `ssai sync`, or use `--network gateway`");
             }
@@ -146,7 +160,10 @@ pub async fn run(args: RunArgs) -> Result<()> {
         };
         let named = args.network.as_deref().or(in_file.as_deref());
         let local = super::network::load_for_choice(access, &resolved.host_key, named)?;
-        let choice = super::network::choose(access, local.as_ref(), args.network.as_deref(), in_file.as_deref())?;
+        if args.trust_network {
+            super::network::trust_for_run(&super::project_network::trust_path()?, access, local.as_ref(), &mut project, args.network.as_deref(), &resolved.host_key)?;
+        }
+        let choice = super::network::choose(access, local.as_ref(), args.network.as_deref(), Some(&project))?;
         for w in &choice.warnings {
             crate::ui::warn("", format_args!("{w}"));
         }
@@ -159,14 +176,22 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let proxy_origins = resolved.proxy_origins;
     let project_root = resolved.confine_root;
 
+    let tier = sandbox::select_tier(choice)?;
+
     // For a client whose user config outranks a project's, the project config
-    // dir as its user config dir. First in the list, so the CA, profile and
-    // `--env` entries below win over it.
+    // dir as its user config dir, for the invocations a server of the run's
+    // own serves. First in the list, so the CA, profile and `--env` entries
+    // below win over it.
     let mut env: Vec<(String, String)> = Vec::new();
-    if let Some(dir) = resolved.project_config_dir
-        && let Some(var) = sandbox::profiles::agent_for(&command).and_then(|a| a.config_dir_env)
+    let (config_dir, client_args) =
+        project_config_launch(&command, &args.client_args, tier, resolved.project_config_dir.as_deref());
+    env.extend(config_dir);
+    if let Some(dir) = &resolved.project_config_dir
+        && sandbox::profiles::agent_for(&command).is_some_and(|a| a.config_dir_env.is_some())
+        && let Some(note) =
+            sandbox::profiles::config_dir_secrets_warning(&sandbox::profiles::config_dir_secret_files(dir))
     {
-        env.push((var.to_string(), dir.to_string_lossy().into_owned()));
+        crate::ui::warn("", format_args!("{note}"));
     }
 
     // CA trust + env. `SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE`
@@ -244,7 +269,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let cwd = cwd_or_friendly_error().and_then(resolve_real_root)?;
     let spec = LaunchSpec {
         command,
-        args: args.client_args.clone(),
+        args: client_args,
         project_root,
         cwd,
         proxy_origins,
@@ -262,7 +287,6 @@ pub async fn run(args: RunArgs) -> Result<()> {
         tool_clients,
     };
 
-    let tier = sandbox::select_tier(choice)?;
     // What OpenCode loads in the launch this run starts, judged from where it
     // starts. Under the docker tier the container's init has it judged inside;
     // the Windows sandbox starts the client as an account with a home of its
@@ -625,6 +649,51 @@ fn tool_clients_of(ws: &WorkspaceManifest, launched: &ManagedClient, in_project:
     (tools, unknown)
 }
 
+/// The project config dir `dir` as the user config dir of `command args`
+/// (its `config_dir_env`), and the client args to launch with.
+///
+/// OpenCode keeps its service config — the background server's password —
+/// in its user config dir, so no invocation that has the project's dir may
+/// start or reach its background server:
+/// - one that manages that server (the engine's `machine_paths`: `service`,
+///   `serve --service`, `pair`, `machine`, …) keeps the account's own dir;
+/// - a command a server answers (the engine's `attach_paths`) is attached to
+///   the sandbox's engine (native and learn tiers), else given
+///   `--standalone`, OpenCode's private server for that one command, which
+///   reads and writes no service config (`--sandbox off`, `docker`);
+/// - any other (`acp`, which starts a private server of its own, `plugin
+///   add`, `mcp add`, a plain `serve`, one naming its own server) has the
+///   project's dir, so what it writes is what the sessions read.
+fn project_config_launch(
+    command: &str,
+    args: &[String],
+    tier: sandbox::Tier,
+    dir: Option<&Path>,
+) -> (Option<(String, String)>, Vec<String>) {
+    let agent = sandbox::profiles::agent_for(command);
+    let (Some(dir), Some(var)) = (dir, agent.and_then(|a| a.config_dir_env)) else {
+        return (None, args.to_vec());
+    };
+    let env = Some((var.to_string(), dir.to_string_lossy().into_owned()));
+    let Some(engine) = agent.and_then(|a| a.engine) else {
+        return (env, args.to_vec());
+    };
+    if engine.touches_machine_state(args) {
+        return (None, args.to_vec());
+    }
+    let Some(at) = engine.attach_at(args) else {
+        return (env, args.to_vec());
+    };
+    let mut args = args.to_vec();
+    let served_by_the_sandbox = matches!(tier, sandbox::Tier::Native | sandbox::Tier::Learn);
+    let private = |a: &String| engine.private_flags.contains(&a.split('=').next().unwrap_or(a));
+    let before_dash = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
+    if !served_by_the_sandbox && !before_dash.iter().any(private) {
+        args.splice(at..at, engine.private_flags.iter().map(|f| f.to_string()));
+    }
+    (env, args)
+}
+
 /// The user config dir `run` hands `managed` in the project at `project_root`
 /// ([`sandbox::profiles::project_config_dir`] of its main config).
 fn config_dir_of(managed: &ManagedClient, project_root: &Path) -> Option<PathBuf> {
@@ -645,9 +714,8 @@ fn resolve_real_root(p: PathBuf) -> Result<PathBuf> {
 /// The folder `ssai run` confines a sandboxed client to, from `dir` (the
 /// current folder when `None`): the provisioned project it is in, else the
 /// folder itself (a client provisioned globally confines to where it runs) —
-/// spelled real, as the run's root is. `ssai sandbox revoke` and `doctor`
-/// name a project by it.
-#[cfg_attr(not(windows), allow(dead_code, reason = "the Windows sandbox's commands name a project by it"))]
+/// spelled real, as the run's root is. `ssai sandbox revoke`, `doctor` and
+/// `ssai network` name a project by it.
 pub(crate) fn sandbox_root(dir: Option<&Path>) -> Result<PathBuf> {
     root_of_scope(resolve_scope(dir, false, false)?, cwd_or_friendly_error)
 }
@@ -655,7 +723,6 @@ pub(crate) fn sandbox_root(dir: Option<&Path>) -> Result<PathBuf> {
 /// [`sandbox_root`] for the scope `scope`, the current folder from `cwd`. A
 /// folder no longer on disk (a project deleted or moved since its grant) is
 /// named as recorded, absolute, so its grant can still be taken back.
-#[cfg_attr(not(windows), allow(dead_code, reason = "the Windows sandbox's commands name a project by it"))]
 fn root_of_scope(scope: ManifestScope, cwd: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
     let folder = match scope {
         ManifestScope::Project(root) => root,
@@ -1026,5 +1093,44 @@ mod tests {
         let pem = String::from_utf8(system_ca_pem().unwrap().expect("a Windows machine has roots")).unwrap();
         assert!(pem.matches("-----BEGIN CERTIFICATE-----").count() > 5, "{} bytes", pem.len());
         assert_eq!(pem.matches("-----BEGIN CERTIFICATE-----").count(), pem.matches("-----END CERTIFICATE-----").count());
+    }
+    #[test]
+    fn opencode_takes_the_projects_config_dir_only_where_a_server_of_the_run_serves_it() {
+        use sandbox::Tier;
+        let dir = Path::new("/p/.opencode");
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let launch = |args: &[&str], tier| project_config_launch("opencode", &a(args), tier, Some(dir));
+        let var = Some(("OPENCODE_CONFIG_DIR".to_string(), "/p/.opencode".to_string()));
+        // Attached to the sandbox's engine: the override, the args as given.
+        assert_eq!(launch(&[], Tier::Native), (var.clone(), a(&[])));
+        assert_eq!(launch(&["run", "hi"], Tier::Learn), (var.clone(), a(&["run", "hi"])));
+        // No engine of the run's: a private server for the command.
+        assert_eq!(launch(&[], Tier::Off), (var.clone(), a(&["--standalone"])));
+        assert_eq!(launch(&["run", "hi"], Tier::Docker), (var.clone(), a(&["run", "--standalone", "hi"])));
+        assert_eq!(launch(&["--standalone"], Tier::Off), (var.clone(), a(&["--standalone"])));
+        assert_eq!(launch(&["--", "--standalone"], Tier::Off).1, a(&["--standalone", "--", "--standalone"]));
+        assert_eq!(launch(&["mcp", "list"], Tier::Off), (var.clone(), a(&["mcp", "list", "--standalone"])));
+        // What manages OpenCode's background server: the account's own dir.
+        for args in [
+            &["serve", "--service"][..],
+            &["serve", "--port", "1", "--service"],
+            &["service", "set", "port", "1"],
+            &["pair"],
+            &["machine", "list"],
+            &["--print-logs", "debug", "heap-dump"],
+            &["upgrade"],
+        ] {
+            for tier in [Tier::Native, Tier::Off, Tier::Docker] {
+                assert_eq!(launch(args, tier), (None, a(args)), "{args:?} {tier:?}");
+            }
+        }
+        // Anything else keeps the project's dir, as given: what it writes is
+        // what the sessions read.
+        for args in [&["acp"][..], &["plugin", "add", "x"], &["mcp", "add", "x"], &["serve", "--port", "1"], &["--server", "http://h:1"]] {
+            assert_eq!(launch(args, Tier::Off), (var.clone(), a(args)), "{args:?}");
+        }
+        // No project config dir, or a client without the override: unchanged.
+        assert_eq!(project_config_launch("opencode", &a(&[]), Tier::Off, None), (None, a(&[])));
+        assert_eq!(project_config_launch("claude", &a(&["-p"]), Tier::Off, Some(dir)), (None, a(&["-p"])));
     }
 }

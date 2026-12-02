@@ -331,6 +331,21 @@ pub struct AdaptiveDecisions {
     /// was at [`KV_CEILING`].
     pub cut_preemption: u64,
     pub cut_kv_full: u64,
+    /// The window went back to [`INITIAL_WINDOW`] after [`IDLE_RESTART`]
+    /// unused — no cut: an idle window says nothing about the engine.
+    pub idle_restarts: u64,
+}
+
+impl AdaptiveDecisions {
+    /// Add `other`'s counts to these.
+    pub fn add(&mut self, other: &Self) {
+        let Self { grew, stepped_down, cut_preemption, cut_kv_full, idle_restarts } = other;
+        self.grew += grew;
+        self.stepped_down += stepped_down;
+        self.cut_preemption += cut_preemption;
+        self.cut_kv_full += cut_kv_full;
+        self.idle_restarts += idle_restarts;
+    }
 }
 
 /// One engine reading, and what this replica did at the engine since the last.
@@ -1174,6 +1189,7 @@ impl AdaptiveWindow {
             return;
         }
         self.restarted = true;
+        self.decisions.idle_restarts += 1;
         // Slow start ends at the window it restarts from when that had grown
         // past the guess. One at or below it keeps the threshold it had: a
         // cut's, so a window an overload left small grows additively as it did
@@ -1780,6 +1796,8 @@ mod tests {
     fn a_report_missing_a_decision_kind_reads_it_as_none() {
         let read: AdaptiveDecisions = serde_json::from_str(r#"{"grew":3,"cut_kv_full":1}"#).expect("readable");
         assert_eq!(read, AdaptiveDecisions { grew: 3, cut_kv_full: 1, ..AdaptiveDecisions::default() });
+        // A gateway that does not count idle restarts reports none.
+        assert_eq!(read.idle_restarts, 0);
     }
 
     #[test]
@@ -1829,8 +1847,12 @@ mod tests {
         w.observe(&idle(1, 0), None);
         w.observe(&idle(1 + IDLE_RESTART.as_secs() - 1, 999), None);
         assert_eq!(w.limit(None), 64, "one millisecond short of the idle spell");
+        assert_eq!(w.decisions().idle_restarts, 0, "no restart short of the spell");
         w.observe(&idle(1 + IDLE_RESTART.as_secs(), 0), None);
         assert_eq!((w.limit(None), w.state()), (INITIAL_WINDOW as u32, AdaptiveState::Steady));
+        // Counted, and as no cut: an idle window says nothing about the engine.
+        let d = w.decisions();
+        assert_eq!((d.idle_restarts, d.cut_preemption, d.cut_kv_full, d.stepped_down), (1, 0, 0, 0));
         // Unheard, the restarted window is the limit: a burst whose engine goes
         // quiet must not go out at the size the restart took back.
         assert_eq!(w.unheard_limit(None), Some(INITIAL_WINDOW as u32));
@@ -1838,6 +1860,7 @@ mod tests {
         // leaves the window and where slow start ends alone.
         w.observe(&idle(3 + IDLE_RESTART.as_secs(), 0), None);
         assert_eq!(w.limit(None), INITIAL_WINDOW as u32);
+        assert_eq!(w.decisions().idle_restarts, 1, "one restart per spell");
         // Slow start again, up to the window it restarted from, then additive.
         let burst = |s: u64, in_flight| at(obs(0.1, in_flight, true), t0 + Duration::from_secs(120 + s));
         for (s, expect) in [(0, 8), (2, 16), (4, 32), (6, 64), (8, 66)] {

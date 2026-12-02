@@ -131,6 +131,15 @@ postgres:
       # that already holds another cluster's WAL, so a cluster created again
       # (a restore, a reset) archives under a new name.
       serverName: ""
+    # PostgreSQL metrics: a PodMonitor (Prometheus Operator; requires its CRD)
+    # for the metrics exporter CloudNativePG runs in every instance (port
+    # `metrics`). The chart renders it, rather than the Cluster's deprecated
+    # monitoring.enablePodMonitor, so it carries the labels your Prometheus
+    # selects by. The alerts for these metrics are in metrics.prometheusRule.
+    monitoring:
+      enablePodMonitor: false
+      # Extra labels for the PodMonitor (e.g. release: prometheus).
+      podMonitorLabels: {}
     # Create the cluster from a backup instead of empty. Read only when the
     # Cluster is created: set it, with the cluster deleted, to restore; it is
     # ignored on a cluster that exists.
@@ -172,6 +181,26 @@ metrics:
     interval: 30s
     # Extra labels for the ServiceMonitor objects (e.g. release: prometheus).
     labels: {}
+  # Prometheus Operator PrometheusRule with the product's recording rules and
+  # alerts (SLO burn rates, audit loss, configuration sync, degraded boot,
+  # background workers, PostgreSQL). Requires the PrometheusRule CRD. Each
+  # alert's runbook is a section of the Operator Guide.
+  prometheusRule:
+    enabled: false
+    # Extra labels, the ones your Prometheus selects rules by (e.g. release: prometheus).
+    labels: {}
+  # The Overview, Gateway and Control plane Grafana dashboards, one ConfigMap
+  # each, for Grafana's dashboard sidecar (kube-prometheus-stack's
+  # sidecar.dashboards). Each picks its Prometheus data source itself.
+  grafanaDashboards:
+    enabled: false
+    # The label the sidecar watches (its `label` / `labelValue` settings).
+    labels:
+      grafana_dashboard: "1"
+    # e.g. {grafana_folder: Streamscope AI} with the sidecar's folderAnnotation.
+    annotations: {}
+    # The namespace the sidecar watches; empty: the release's.
+    namespace: ""
 
 # ---------------------------------------------------------------------------
 # admin-api — control plane. Scales horizontally (leader-elected workers in PG).

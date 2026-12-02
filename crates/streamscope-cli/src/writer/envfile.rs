@@ -69,6 +69,7 @@ pub fn merge(
             path: k.clone(),
             entry: None,
             value_hash: sha256_hex(v.as_bytes()),
+            state: false,
         })
         .collect();
 

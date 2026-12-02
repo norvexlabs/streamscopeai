@@ -1,0 +1,106 @@
+# Zabbix templates
+
+`streamscope-templates.yaml` holds two templates for the Prometheus metrics the gateway and the
+admin API publish on their metrics listener. They chart what the Grafana and Kibana dashboards beside
+them chart, and raise what the Prometheus rules alert on:
+
+- **Streamscope AI Gateway by HTTP**: one host per gateway replica.
+- **Streamscope AI Control plane by HTTP**: one host per admin API replica.
+
+Each template reads its replica's metrics address with one HTTP agent item. Every metric is a
+dependent item cut from that read. A counter is stored as its rate per second. A histogram's buckets
+are found by low-level discovery, and its p50, p95 and p99 are calculated over them
+(`bucket_percentile`, over `{$STREAMSCOPE.PERCENTILE.WINDOW}`). Each template carries a dashboard:
+an **Overview** page with the signals that say healthy or not, then one page per subsystem. Its
+triggers follow the Prometheus rules' Streamscope alerts, each tagged `alert: <the Prometheus alert's
+name>` and `scope` (`availability`, `performance`, `capacity` or `security`), with a link to the alert's section of the Operator Guide. For PostgreSQL, link Zabbix's own
+PostgreSQL template to the database host instead of the rules' PostgreSQL alerts. The metric catalog the templates are built
+from is [`../metrics.json`](../metrics.json).
+
+**Minimum version:** Zabbix **7.0** (LTS). The file imports unchanged into later versions.
+
+## 1. Import the templates
+
+**Data collection → Templates → Import**, choose `streamscope-templates.yaml`, and tick **Update
+existing** and **Delete missing** when updating to a newer file. Or through the API
+(`configuration.import` with `format: yaml`).
+
+## 2. Create one host per replica
+
+Read **every replica's own metrics address**, never one address behind a load balancer: each host
+charts one replica, and readings from replicas taking turns behind one address do not add up.
+
+For each replica, create a host (no interface is needed: the HTTP agent item carries the address),
+link the template of its service, and set the host macro:
+
+| Macro | Value |
+|---|---|
+| `{$STREAMSCOPE.METRICS.URL}` | the replica's metrics address, e.g. `https://10.0.0.5:9090/metrics` |
+
+The templates' other macros, which you may override on the template or a host:
+
+| Macro | Default | What it sets |
+|---|---|---|
+| `{$STREAMSCOPE.METRICS.INTERVAL}` | `30s` | how often the address is read; keep it under a minute (the shares and ages read the last 5 minutes) |
+| `{$STREAMSCOPE.PERCENTILE.WINDOW}` | `5m` | the window the percentiles are calculated over; at most `1d`, the history the buckets keep |
+| `{$STREAMSCOPE.FLEET.GROUP}` | `Streamscope AI` | Control plane only: the host group holding every admin API host of this deployment, and only those |
+
+Put every admin API host of one deployment in the host group `{$STREAMSCOPE.FLEET.GROUP}` names. A
+background worker runs on one replica at a time, so whether it stalled is read across that group:
+a host outside it, or a group holding another deployment's hosts, makes the worker triggers wrong.
+
+The address must be reachable from the Zabbix server (or the Zabbix proxy that monitors the host),
+and that address must be allowed to read it: on the VM appliance and Docker, add the Zabbix server's
+or proxy's address to `METRICS_ALLOW`. For an address served over TLS with a private certificate
+authority, the server's or proxy's operating system must trust it (or set the items' SSL settings).
+
+On **Kubernetes** the metrics port stays inside the cluster and replicas come and go with their pods,
+which a host per replica does not follow. Use the Grafana dashboards and the Prometheus rules there
+(the chart renders both), or run a Zabbix proxy inside the cluster and keep the hosts in step with
+the pods yourself.
+
+## 3. What differs from the Grafana dashboards
+
+- **One replica per dashboard.** A template dashboard shows the host it is opened on. For a view of
+  every replica side by side, build a global dashboard whose Graph widgets select the hosts of your
+  Streamscope host group and the item names the template defines (for example
+  `Request outcomes [class=5xx] per second`).
+- **Percentiles appear once a histogram has data.** A family that renders a series only once used
+  (request duration, upstream duration, time to first token, MCP operations) gets its percentile
+  items from discovery, when the first request of its kind arrives; until then its graphs are empty.
+  A window with no observation (an idle replica) stores a percentile of 0. An age (since the last
+  configuration sync, since a worker last ran here) counts from the process start while the event
+  has not happened since: a gateway that has not synced since it started raises its
+  stale-configuration trigger about 10 minutes after the start, where the Prometheus rule fires at 5.
+- **Calculated items need a reading of the last 5 minutes.** A share of two rates is averaged over
+  5 minutes, as the Prometheus rules read a rate; a share of a ceiling or an age reads the last
+  value. When a replica stops answering, these items stop too: its triggers go unknown instead of
+  reading the last values for ever, and the "No metrics" trigger says why. A problem already open
+  then stays open, unknown, until the replica answers again.
+- **The slow burn windows (6 hours, 3 days) are read from Zabbix's hourly trends**, up to the last
+  full hour, which keeps days of readings out of the server's value cache. On a new host they read
+  "unknown" until the first full hour of trends is stored.
+- **Triggers are per replica.** A trigger reads its own host: the availability and overhead
+  budgets, refused sign-ins and the other rates are held per replica, where some Prometheus rules
+  sum a service's replicas. The worker-stall triggers are the exception: they read the fleet's
+  host group. What every admin API replica reports alike (the gateways live and synced, a stalled
+  worker) opens one problem per admin API host: correlate them in your actions, or link the
+  fleet-wide triggers' actions to one host.
+- **Burn-rate triggers fire as soon as both windows burn.** The Prometheus burn alerts also wait
+  (`for:` 2 minutes, 15 minutes, 1 hour); Zabbix opens the problem at the first read past the
+  bound in both windows.
+- **Increases are read from rates.** A counter that goes down (a restart) yields no rate for that
+  read, so a restart never reads as a burst.
+
+## Regenerating
+
+The YAML is generated from the catalog; do not edit it by hand. From the repository root:
+
+```sh
+python3 -I docs/monitoring/zabbix/generate.py          # rewrite streamscope-templates.yaml
+python3 -I docs/monitoring/zabbix/generate.py --check  # exit 1 if it is out of date
+```
+
+The generator refuses a Prometheus pattern that reads a series, a label or a label value the catalog
+does not declare, a catalog family no dashboard page charts without a stated reason, a Prometheus alert with no
+trigger, and a trigger whose runbook is not a section of the Operator Guide.

@@ -119,6 +119,54 @@ impl LocalMcpForm {
     }
 }
 
+/// Whether, and how, a template writes an MCP server OFF: written, so the
+/// developer finds it in the client, but not connected until they turn it on
+/// there. A declaration, never inferred from the body, and a checked claim: a
+/// template that declares a form writes a server handed with `enabled = false`
+/// differently from one handed on, in every scope the form names, and one
+/// that declares none writes the two alike. The server hands `enabled =
+/// false` only to a template that declares a form; for any other it writes
+/// the server on and says so.
+///
+/// A template writes the form inside its `{{#each mcp_servers}}` loop from
+/// the item's `enabled` member ([`crate::render::MCP_ITEM_ENABLED`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McpDisabledForm {
+    /// The client has no way to hold a server off in the file this template
+    /// writes: a server asked for off is written on.
+    #[default]
+    None,
+    /// A member of the server's own entry (`"disabled": true`, `enabled =
+    /// false`).
+    Member,
+    /// A list of server names beside the servers (Gemini CLI's
+    /// `mcp.excluded`).
+    List,
+    /// A list written only in a file of a project scope: Claude Code's
+    /// `disabledMcpjsonServers` in `.claude/settings.json`, beside the server
+    /// in the project's `.mcp.json` — off in every mode, headless included.
+    /// Outside a project the server is written on.
+    Project,
+}
+
+impl McpDisabledForm {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Whether a server handed off is written off in the scope at hand:
+    /// `project` when the template is written at its project-local path.
+    pub fn writes_off(self, project: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::Member | Self::List => true,
+            Self::Project => project,
+        }
+    }
+}
+
 /// A part of a template's configuration that is not its body: a credential
 /// the tool reads from its own secrets or `.env` file, a part of the config
 /// the tool reads from a file of its own (Claude Code's project MCP servers),
@@ -148,6 +196,11 @@ pub struct CompanionTemplate {
     /// Why this file exists, rendered above the snippet.
     #[serde(default)]
     pub instructions: String,
+    /// Arrays of the companion the CLI merges entry by entry — the same
+    /// declaration, and the same save-time check, as a template's
+    /// [`ClientProfileTemplate::keyed_arrays`]. Omitted from the wire when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keyed_arrays: BTreeMap<String, String>,
     pub body: String,
 }
 
@@ -231,6 +284,10 @@ pub struct ClientProfileTemplate {
     /// [`LocalMcpForm`]. Omitted from the wire when it has no form.
     #[serde(default, skip_serializing_if = "LocalMcpForm::is_none")]
     pub local_mcp: LocalMcpForm,
+    /// Whether, and how, this template writes an MCP server off — see
+    /// [`McpDisabledForm`]. Omitted from the wire when it has none.
+    #[serde(default, skip_serializing_if = "McpDisabledForm::is_none")]
+    pub mcp_disabled: McpDisabledForm,
     /// The config this template provisions is reachable from the sandboxed
     /// runs (`ssai run`) of the workspace's other clients, so their agents
     /// can run this client as a tool: its files, and the gateway key they

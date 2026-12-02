@@ -538,6 +538,19 @@ pub struct EdgeProxyStats {
     /// upstream. Non-zero means the edge is queueing (admin-api disconnected,
     /// remote backpressure, or a sync_request in flight).
     pub pending_audit_count: u64,
+    /// Requests that waited for room in a full audit channel before they were
+    /// let through (`AUDIT_FAIL_MODE=closed`). CUMULATIVE since the process
+    /// started, like `requests_total`: nothing was lost, but the gateway slowed
+    /// its callers to keep the trail whole.
+    pub audit_held_total: u64,
+    /// Audit records dropped because their channel was full
+    /// (`AUDIT_FAIL_MODE=open`). CUMULATIVE since the process started. Each one
+    /// is a request the audit trail will never show.
+    pub audit_dropped_total: u64,
+    /// Audit records the on-disk outbox evicted at its size cap
+    /// (`EDGE_OUTBOX_MAX_MB`) before admin-api answered for them. CUMULATIVE
+    /// since the process opened the outbox. Each one never reaches admin-api.
+    pub outbox_evicted_total: u64,
     /// Response-cache occupancy and lifetime counters for the replica that sent
     /// this heartbeat.
     pub cache: EdgeCacheStats,
@@ -567,6 +580,17 @@ pub struct EdgeCacheStats {
     /// Entries dropped for reaching their TTL — the cache working as configured,
     /// deliberately counted apart from eviction.
     pub expired_total: u64,
+    /// Finalized requests under a cache policy served from the cache.
+    /// Like the three below, CUMULATIVE since the process started.
+    pub hits_total: u64,
+    /// Requests that matched an entry under `observe` and were deliberately
+    /// not served from it.
+    pub observe_hits_total: u64,
+    /// Requests no entry matched.
+    pub misses_total: u64,
+    /// Requests whose client opted out (`Cache-Control: no-cache` /
+    /// `no-store`): the cache was not asked, so they belong in no hit ratio.
+    pub bypasses_total: u64,
 }
 
 /// Runtime-config state an edge reports with its instance state.

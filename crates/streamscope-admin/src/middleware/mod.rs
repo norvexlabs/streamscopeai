@@ -1,6 +1,7 @@
 //! Cross-cutting axum middleware for the admin API.
 
 pub mod admin_audit;
+pub mod auth_attempts;
 pub mod audit_common;
 pub mod error_body;
 pub mod ip_rate_limit;
@@ -10,6 +11,7 @@ pub mod run_to_completion;
 pub mod security_audit;
 
 pub use admin_audit::admin_audit_mw;
+pub use auth_attempts::{auth_attempts_mw, AuthMethod, AuthResult};
 pub use audit_common::{AuditDiffSink, DryRun, PortalAuditTarget};
 pub use error_body::json_error_body_mw;
 pub use ip_rate_limit::{

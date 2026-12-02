@@ -464,7 +464,7 @@ fn resolve_held(req: &SyncRequest, stored: Option<&HeldMap>) -> Option<HeldMap> 
     (digest_of_held(&empty) == req.held_digest).then_some(empty)
 }
 
-fn digest_of_held(held: &HeldMap) -> Digest {
+pub(crate) fn digest_of_held(held: &HeldMap) -> Digest {
     let names: Vec<(String, Digest)> = held.iter().map(|(r, d)| (r.to_string(), *d)).collect();
     held_digest(names.iter().map(|(r, d)| (r.as_str(), d)))
 }
