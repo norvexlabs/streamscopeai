@@ -927,6 +927,26 @@ cost and status, and a request does not open.
   expert finds are console-only, since they name other people's sessions.
 - The list is the console's tree: a sub-agent opens under its parent, and only a parent the
   member may see folds one — another member's session never does.
+- **Export** on a session's page downloads it as one JSON file, `session-<id>-<level>.json`: the
+  session's details and its conversation as the page shows it, followed by the sub-agent and
+  continuation sessions linked to it that you can open yourself. The button is there only when
+  your administrator allows exports for every workspace you belong to, and never while
+  conversations are hidden. Pick a level — **Redacted** is preselected:
+  - **Full** — everything the page shows you. It never includes the raw wire form of each call,
+    which only the console's administrators can export.
+  - **Redacted** — the conversation with people, workspaces and keys named `<USER_1>`,
+    `<WORKSPACE_1>`, `<KEY_1>`, and tokens and keys found in its text replaced by placeholders such
+    as `<CREDENTIAL_1>`. Personal data in the text — names, addresses, numbers you or the model
+    wrote — is kept: the file is not anonymised, so read it before you share it. The same value has
+    the same placeholder throughout one file, and a new export numbers them afresh.
+  - **Metadata** — no content at all: what happened, when, with which model, how many tokens, what
+    it cost and how it ended.
+
+  Images, audio and binary documents are never in the file, only their fingerprint and size (a text
+  document is kept like a message), and a session too large to export at the level you chose (over
+  16 MiB with its linked sessions) is refused — **Metadata** may still fit. Each export is recorded in
+  your organisation's portal audit, with its level. Your administrator decides who may export
+  ([Admin Guide § 9c](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations), **Allow session export**).
 
 ## 11. Run your team (workspace managers)
 

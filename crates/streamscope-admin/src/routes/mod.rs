@@ -47,6 +47,7 @@ pub mod portal_mcp;
 pub mod portal_mcp_connections;
 pub mod portal_mcp_test;
 pub mod portal_pages;
+pub mod session_export;
 pub mod cli_dist;
 pub mod provision;
 pub mod quickstart;
@@ -945,6 +946,15 @@ pub enum ApiErrorCode {
     /// A grant of a pass-through provider whose upstream server is off: it
     /// reaches nothing, so it is not granted. Append-only.
     PassthroughServerOff,
+    /// A session export, its linked sessions included, is over the export
+    /// size limit: it is refused, never truncated. Append-only.
+    SessionExportTooLarge,
+    /// Session export is not allowed for the caller: a workspace they act in
+    /// is on a Portal & clients profile that does not allow it. Append-only.
+    PortalExportDisabled,
+    /// As many session exports as one replica builds at once are under way:
+    /// retry shortly. Append-only.
+    SessionExportBusy,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.
@@ -2627,6 +2637,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             "/sessions/{session_id}/linked",
             get(audit::get_session_linked),
         )
+        .route("/sessions/{session_id}/export", session_export::admin_export_route())
         // Settings — verbs moved to /admin/maintenance/* since they modify audit data, not settings
         .route(
             "/settings",
@@ -3196,6 +3207,7 @@ pub fn portal_sessions_router() -> Router<Arc<AdminState>> {
         .route("/sessions", get(portal::my_sessions))
         .route("/sessions/{id}/conversation", get(portal::my_session_conversation))
         .route("/sessions/{id}/linked", get(portal::my_session_linked))
+        .route("/sessions/{id}/export", session_export::portal_export_route())
         .route_layer(axum::middleware::from_fn(portal_pages::sessions_fence))
 }
 

@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::routes::audit::McpTransformDiff;
 
 pub mod build;
+pub mod export;
 pub use build::{build_events, stored_protocol, TurnRow};
 
 /// The stored blobs one request carried, read from its `chat_media_summary`:

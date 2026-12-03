@@ -257,6 +257,15 @@ tests:
       - eval_time: 15m
         alertname: StreamscopeGatewayMetricsAbsent
         exp_alerts: []
+      - eval_time: 15m
+        alertname: StreamscopeAdminMetricsAbsent
+        exp_alerts:
+          - exp_labels:
+              severity: "critical"
+            exp_annotations:
+              description: "Prometheus has scraped no admin API for 10 minutes: every replica is down, or none is scraped."
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemetricsabsent"
+              summary: "No admin API is reporting metrics"
   - name: "control plane"
     interval: 1m
     input_series:
@@ -410,7 +419,7 @@ tests:
         alertname: StreamscopeGatewayMetricsAbsent
         exp_alerts:
           - exp_labels:
-              severity: "warning"
+              severity: "critical"
             exp_annotations:
               description: "Prometheus has scraped no gateway for 10 minutes: every gateway is down, or none is scraped."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemetricsabsent"

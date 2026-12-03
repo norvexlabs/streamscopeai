@@ -1320,7 +1320,7 @@ never on their public service ports:
 
 Every series — its type, unit, labels and what it means — is listed in the metric catalog
 published with the product's documentation (`metrics.json`), beside ready-made **Kibana dashboards**
-(an Overview, a Gateway and a Control plane dashboard, one section per subsystem) and the
+(Essential, Gateway and Control plane — see *The dashboards* below) and the
 collector configuration they expect: the Elastic Agent Prometheus integration (or Metricbeat's
 `prometheus` module) with typed metrics and counter rates. Import the dashboards from **Stack
 Management → Saved Objects → Import**. The same dashboards for Grafana and Zabbix, Prometheus alert rules and Kibana alerting rules are
@@ -1529,6 +1529,27 @@ does not hold the metric back.
 
 #### Alert rules, Grafana dashboards, Kibana alerting and Zabbix templates
 
+**The dashboards.** Kibana, Grafana and Zabbix get the same three views:
+
+- **Essential** answers one question, *does something need action now?* Eight tiles, each with its
+  limit written on it, turn red at the limit of a critical alert; amber is an early sign below it.
+  A tile reads its value now, without the hold an alert waits through before it fires. The tiles:
+  gateways reporting, server errors the gateway causes and requests it slows over the last hour
+  (the two objectives below; red at the fast-burn alert's limit, 14.4 times the budget), audit records lost in the last 10 minutes, the fullest audit buffer, the oldest
+  gateway configuration, the control plane, and database connection waits that timed out (amber
+  only: its alert is a warning). Under them, requests by result (OK, client error,
+  provider error, gateway error) and latency (gateway overhead p99, time to first token p95). A
+  number that is only a count is not on it. On Zabbix it is the first page of each template's
+  dashboard, for one replica: the gateway's six tiles (with *Metrics arriving* for that host, amber
+  when its metrics stop, in place of the fleet count), and the control plane's own state, its
+  database waits and *Gateways not in sync*.
+- **Gateway** groups its charts by question: *Traffic & errors* (with *Failures by kind*: access,
+  limits & load, request refused, provider, other), *Latency & queueing*, *Providers*,
+  *Audit & sync*, *Tools* (MCP and web) and *Resources*.
+- **Control plane**: admin API traffic, database, gateway fleet, background workers and resources.
+
+Everywhere, a colour on a tile means a status: a tile that is only a count is neutral.
+
 Beside the catalog and the Kibana dashboards, the product's monitoring documentation publishes:
 
 - **Prometheus rules** (`prometheus/rules.yaml`): recording rules and alerts, each alert with a
@@ -1537,17 +1558,19 @@ Beside the catalog and the Kibana dashboards, the product's monitoring documenta
   (`prometheus/tests.yaml`) show each alert firing and staying silent; run them with the
   Prometheus image's own tool: `docker run --rm -v "$PWD":/w -w /w --entrypoint promtool
   prom/prometheus:v3.16.0 test rules tests.yaml`.
-- **Grafana dashboards** (`grafana/`): the same Overview, Gateway and Control plane dashboards for a
+- **Grafana dashboards** (`grafana/`): the same Essential, Gateway and Control plane dashboards for a
   Prometheus data source. Import each JSON file (**Dashboards → New → Import**); each has a data
-  source, a **Service** (`job`) and a **Replica** (`instance`) control. Grafana 10.4 or later.
-- **Kibana alerting rules** (`kibana/alert-rules.json`) for the Overview's critical tiles — audit
-  records lost, a degraded admin API, stale gateway configuration, the gateway's own server errors
-  — as Elasticsearch query rules in ES|QL. Saved Objects import would bring a rule in disabled;
+  source, and the Gateway and Control plane dashboards a **Service** (`job`) and a **Replica**
+  (`instance`) control; Essential covers every service and replica. Two Essential tiles (server
+  errors, requests slowed) read the recording rules below, so load them too. Grafana 10.4 or later.
+- **Kibana alerting rules** (`kibana/alert-rules.json`) for critical conditions — audit records
+  lost, a degraded admin API, stale gateway configuration, the gateway's own server errors — as
+  Elasticsearch query rules in ES|QL. Saved Objects import would bring a rule in disabled;
   `kibana/install-rules.py` creates them enabled through Kibana's alerting API and updates them on
   a later run (`KIBANA_API_KEY=… python3 install-rules.py --kibana https://<kibana>`), keeping the actions
   you add to them in Kibana.
 - **Zabbix templates** (`zabbix/streamscope-templates.yaml`): a template per service, linked to one
-  host per replica, with the same Overview and per-subsystem pages as a template dashboard and
+  host per replica, with the same Essential page and grouped detail pages as a template dashboard and
   triggers for the Streamscope alerts above (each tagged with the alert's name and linking its
   section below; for PostgreSQL, use Zabbix's own PostgreSQL templates).
   Import the file in **Data collection → Templates → Import**, then set each host's

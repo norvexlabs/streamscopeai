@@ -123,6 +123,15 @@
     void update({ alerts_shown: shown }, shown ? 'Alerts shown in the portal' : 'Alerts hidden in the portal');
   }
 
+  /** Let this profile's members download their sessions, or not. */
+  function setSessionExport(allowed: boolean) {
+    if (!content) return;
+    void update(
+      { allow_session_export: allowed },
+      allowed ? 'Session export allowed in the portal' : 'Session export not allowed in the portal',
+    );
+  }
+
   /** Offer every client, or none, in one save. */
   function setAll(on: boolean) {
     if (!content) return;
@@ -242,6 +251,15 @@
           value={content.alerts_shown}
           disabled={saving}
           onValueChange={(v: boolean) => setAlertsShown(v)}
+        />
+      </div>
+      <div class="px-5 border-t border-(--border)" data-testid="client-access-allow-session-export">
+        <ToggleSetting
+          label="Allow session export"
+          description="Members may download their sessions as JSON, at any redaction level. Like the pages, decided by every workspace a member belongs to: allowed only where all of them allow it."
+          value={content.allow_session_export}
+          disabled={saving}
+          onValueChange={(v: boolean) => setSessionExport(v)}
         />
       </div>
     </div>

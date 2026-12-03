@@ -2,7 +2,8 @@
 //!
 //! Records WHO (which portal end-user) performed WHAT mutating portal call on
 //! `/api/v1/portal/*`. Runs *after* `portal_auth` (so [`PortalUser`] is on
-//! extensions) and skips non-mutating verbs. Same insert discipline as
+//! extensions) and skips non-mutating verbs, except the `AUDITED_READS` (a
+//! session export), recorded with their query. Same insert discipline as
 //! `admin_audit_mw`: synchronous, 500ms-bounded, fail-open (audit is
 //! observability, not authorization).
 //!
@@ -21,7 +22,7 @@ use uuid::Uuid;
 use crate::db::tenant::{TenantConn, TenantId};
 use crate::middleware::audit_common::{
     CONSOLE_BODY_LIMIT, build_generic_diff, capped_change_diff, buffer_request_body, capture_created_id, capture_error_body, derive_action,
-    first_string_field, recorded_action, is_mutating, needs_before_snapshot, resolve_diff_target,
+    first_string_field, recorded_action, audited_path, is_audited, AuditedQuery, needs_before_snapshot, resolve_diff_target,
     snapshot_row, workspace_id_from_path, AuditDiffSink, DiffKind, PortalAuditTarget,
     AUDIT_WRITE_TIMEOUT, CONTROL_PLANE_ACTION_OVERRIDES,
 };
@@ -38,7 +39,11 @@ pub async fn portal_audit_mw(
     next: Next,
 ) -> Response {
     let method = req.method().clone();
-    if !is_mutating(&method) {
+    let route_template = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_string());
+    if !is_audited(&method, route_template.as_deref()) {
         return next.run(req).await;
     }
 
@@ -47,10 +52,11 @@ pub async fn portal_audit_mw(
         .get::<OriginalUri>()
         .map(|o| o.0.path().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
-    let route_template = req
+    let query = req
         .extensions()
-        .get::<MatchedPath>()
-        .map(|m| m.as_str().to_string());
+        .get::<OriginalUri>()
+        .map_or_else(|| req.uri().query(), |o| o.0.query())
+        .map(str::to_string);
     let user = req.extensions().get::<PortalUser>().cloned();
     let request_id = req
         .extensions()
@@ -99,6 +105,7 @@ pub async fn portal_audit_mw(
         Err(refused) => (refused.1.into_api_error().into_response(), None),
     };
     let status = resp.status().as_u16();
+    let stated = resp.extensions().get::<AuditedQuery>().cloned();
     let handler_diff = sink.take();
     let target_user_id = target.take();
 
@@ -147,6 +154,7 @@ pub async fn portal_audit_mw(
             CONTROL_PLANE_ACTION_OVERRIDES,
         );
         let action = recorded_action(action, &sink);
+        let recorded_path = audited_path(&method, &path, query.as_deref(), stated.as_ref());
         let pool = state.db.clone();
         let write = write_portal_audit(
             &pool,
@@ -155,7 +163,7 @@ pub async fn portal_audit_mw(
             target_user_id,
             actor_ip.as_deref(),
             method.as_str(),
-            &path,
+            &recorded_path,
             route_template.as_deref(),
             &action,
             &resource_kind,

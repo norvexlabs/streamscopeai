@@ -3,8 +3,11 @@
 
 Reads the published catalog (`docs/monitoring/metrics.json`) and writes the saved objects an
 operator imports (`docs/monitoring/kibana/streamscope-dashboards.ndjson`): one data view over the
-Elastic Prometheus collector's data streams and three dashboards — Overview, Gateway (one section per
-gateway category) and Control plane (one per admin API category). Lens panels only, by value.
+Elastic Prometheus collector's data streams and three dashboards — Essential (eight status tiles, each
+coloured by value from thresholds the Prometheus rules generator holds, and two context charts), Gateway (six
+groups by operator question, one section per gateway category within) and Control plane (one section
+per admin API category). Lens panels only, by value. A tile's colour states a status, from thresholds;
+a plain figure stays neutral.
 
 Every chart reads literal `prometheus.<family>.<rate|value|histogram>` fields; a family the catalog
 lists is charted somewhere unless it carries `dashboard_omitted` (the generator refuses to write
@@ -12,11 +15,13 @@ otherwise). The output is deterministic: ids derive from names, keys are sorted,
 clock — an unchanged catalog regenerates byte-identical.
 
 It also writes `alert-rules.json`: Kibana alerting rules (Elasticsearch query rules in ES|QL) for the
-Overview's critical tiles, created through Kibana's alerting API by `install-rules.py`.
+conditions the Essential dashboard also shows, created through Kibana's alerting API by
+`install-rules.py`.
 
     python3 -I docs/monitoring/kibana/generate.py [--catalog PATH] [--out PATH] [--rules-out PATH] [--check]
 """
 import argparse
+import importlib.util
 import json
 import pathlib
 import re
@@ -73,15 +78,47 @@ F_SMALL = {"id": "number", "params": {"decimals": 3}}  # rates of rare events, a
 F_BYTES = {"id": "bytes", "params": {"decimals": 1}}
 F_BYTES_RATE = {"id": "bytes", "params": {"decimals": 1}}
 F_PCT = {"id": "percent", "params": {"decimals": 1}}
+F_PCT2 = {"id": "percent", "params": {"decimals": 2}}
 F_CORES = {"id": "number", "params": {"decimals": 2}}
 F_SECONDS = {"id": "duration", "params": {"decimals": 1, "fromUnit": "seconds", "toUnit": "humanizePrecise", "compact": True}}
 F_MS = {"id": "duration", "params": {"decimals": 1, "fromUnit": "seconds", "toUnit": "asMilliseconds", "compact": True}}
+
+def _prometheus_rules():
+    """The Prometheus rules generator beside this one: the single source of every alert limit."""
+    spec = importlib.util.spec_from_file_location("streamscope_prometheus_rules", HERE.parent / "prometheus/generate.py")
+    module = importlib.util.module_from_spec(spec)
+    # Leave no bytecode beside it in the published tree.
+    write, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = write
+    return module
+
+
+# The single source of every alert limit, and of the gateway groups and failure kinds the three
+# dashboard tools share.
+_PROM = _prometheus_rules()
+
 
 # Runtime fields on the data view: an age is the scrape time minus a timestamp gauge.
 RUNTIME_AGES = {
     "streamscope.uptime_seconds": "prometheus.process_start_time_seconds.value",
     "streamscope.config_sync_age_seconds": "prometheus.streamscope_proxy_config_synced_timestamp_seconds.value",
     "streamscope.leader_release_age_seconds": "prometheus.streamscope_admin_leader_last_release_timestamp_seconds.value",
+}
+# Ages whose timestamp is 0 until a first event: the age then counts from the process start, in the
+# same scrape document (every unlabelled family of one scrape shares one), so a gateway that has not
+# synced since it started reads the time since it started. Charts that want only real syncs filter on
+# the timestamp above 0.
+START = "prometheus.process_start_time_seconds.value"
+RUNTIME_AGES_FROM_START = {"streamscope.config_sync_age_seconds"}
+
+# Runtime fields on the data view: a share of a ceiling, two gauges of one scrape document, where the
+# ceiling is set (above 0).
+RUNTIME_RATIOS = {
+    "streamscope.outbox_fill_ratio": ("prometheus.streamscope_proxy_outbox_bytes.value",
+                                      "prometheus.streamscope_proxy_outbox_max_bytes.value"),
 }
 
 
@@ -125,14 +162,17 @@ class Catalog:
 # ── Lens columns ─────────────────────────────────────────────────────────────
 
 
-def col_metric(op, source, label, fmt=None, kql=None, time_scale=False, extra_params=None):
+def col_metric(op, source, label, fmt=None, kql=None, time_scale=False, extra_params=None, window=None,
+               empty_as_null=True):
+    """One Lens metric column. `window` ("1h", "10m") reads only the end of the dashboard's time range
+    (Lens's reduced time range), so a tile states a fixed window whatever range is picked."""
     c = {
         "customLabel": True,
         "dataType": "number",
         "isBucketed": False,
         "label": label,
         "operationType": op,
-        "params": {"emptyAsNull": True} if op not in ("percentile", "last_value") else {},
+        "params": {"emptyAsNull": empty_as_null} if op not in ("percentile", "percentile_rank", "last_value") else {},
         "scale": "ratio",
         "sourceField": source,
     }
@@ -144,6 +184,8 @@ def col_metric(op, source, label, fmt=None, kql=None, time_scale=False, extra_pa
         c["filter"] = {"language": "kuery", "query": kql}
     if time_scale:
         c["timeScale"] = "s"
+    if window:
+        c["reducedTimeRange"] = window
     return c
 
 
@@ -161,12 +203,12 @@ def pct(name, p, label=None, fmt=F_SECONDS, kql=None):
                               extra_params={"percentile": p}))
 
 
-def runtime(name, label, op="max", fmt=F_SECONDS, kql=None):
-    return ("col", col_metric(op, name, label, fmt, kql))
+def runtime(name, label, op="max", fmt=F_SECONDS, kql=None, window=None):
+    return ("col", col_metric(op, name, label, fmt, kql, window=window))
 
 
-def uniq(source, label, kql=None, fmt=F_COUNT):
-    return ("col", col_metric("unique_count", source, label, fmt, kql))
+def uniq(source, label, kql=None, fmt=F_COUNT, window=None, empty_as_null=True):
+    return ("col", col_metric("unique_count", source, label, fmt, kql, window=window, empty_as_null=empty_as_null))
 
 
 def formula(text, label, parts, ast, fmt):
@@ -175,14 +217,21 @@ def formula(text, label, parts, ast, fmt):
     return ("formula", {"text": text, "label": label, "parts": [p[1] for p in parts], "ast": ast, "fmt": fmt})
 
 
+RECORDS = "___records___"  # Lens's document count source
+
+
 def leaf_text(c):
     op = {"average": "average"}.get(c["operationType"], c["operationType"])
-    args = [c["sourceField"]]
+    args = [] if c["sourceField"] == RECORDS else [c["sourceField"]]
     if op == "percentile":
         args.append(f"percentile={c['params']['percentile']}")
+    if op == "percentile_rank":
+        args.append(f"value={c['params']['value']}")
     if c.get("filter"):
         q = c["filter"]["query"].replace("'", "\\'")
         args.append(f"kql='{q}'")
+    if c.get("reducedTimeRange"):
+        args.append(f"reducedTimeRange='{c['reducedTimeRange']}'")
     return f"{op}({', '.join(args)})"
 
 
@@ -231,8 +280,8 @@ def expand(col_id, item):
             return leaf_ids[node]
         if node[0] == "const":
             return node[1]
-        op, a, b = node
-        return {"type": "function", "name": op, "args": [tree(a), tree(b)]}
+        op, *args = node
+        return {"type": "function", "name": op, "args": [tree(a) for a in args]}
 
     math_id = f"{col_id}X{len(leaf_ids)}"
     t = tree(spec["ast"])
@@ -336,7 +385,7 @@ class Panel:
 
 
 def xy(key, title, metrics, *, query, split=None, series="line", fmt_axis=None, w=16, h=10, description="",
-       y_min_zero=True, colours=None, legend="bottom"):
+       y_min_zero=True, colours=None, legend="bottom", right=()):
     """Time on x; one column per metric item, or one metric split by `split` (a terms column)."""
     x_id = sid(key, "x")
     cols = {x_id: col_date()}
@@ -353,10 +402,13 @@ def xy(key, title, metrics, *, query, split=None, series="line", fmt_axis=None, 
         order.extend(o)
         accessors.append(o[-1])
     y_config = []
-    if colours:
-        for acc, colour in zip(accessors, colours):
+    for i, acc in enumerate(accessors):
+        colour = colours[i] if colours and i < len(colours) else None
+        if colour or i in right:
+            entry = {"axisMode": "right" if i in right else "left", "forAccessor": acc}
             if colour:
-                y_config.append({"axisMode": "left", "color": colour, "forAccessor": acc})
+                entry["color"] = colour
+            y_config.append(entry)
     layer = {
         "accessors": accessors,
         "layerId": None,
@@ -393,35 +445,64 @@ def xy(key, title, metrics, *, query, split=None, series="line", fmt_axis=None, 
     return p
 
 
-def flag_palette(ok=GOOD, bad=BAD):
-    """A metric colour by value: `ok` below 0.5, `bad` from 0.5 up (a 0/1 flag)."""
-    stops = [{"color": ok, "stop": 0.5}, {"color": bad, "stop": 1}]
+def status_palette(*bands):
+    """A metric's colour by value, from thresholds only: `bands` are (from, colour) pairs in ascending
+    order, each colour holding from its value up to the next band's (the first also below it)."""
+    bands = [(round(start, 9), colour) for start, colour in bands]  # 1 - 0.999 is 0.0010000000000000009
+    stops = [{"color": colour, "stop": bands[i + 1][0] if i + 1 < len(bands) else bands[i][0] + 1}
+             for i, (_, colour) in enumerate(bands)]
     return {
         "name": "custom",
         "params": {
-            "colorStops": [{"color": ok, "stop": 0}, {"color": bad, "stop": 0.5}],
-            "continuity": "above",
+            "colorStops": [{"color": colour, "stop": start} for start, colour in bands],
+            "continuity": "all",
             "maxSteps": 5,
             "name": "custom",
             "progression": "fixed",
             "rangeMax": None,
-            "rangeMin": 0,
+            "rangeMin": None,
             "rangeType": "number",
             "reverse": False,
-            "steps": 2,
+            "steps": len(bands),
             "stops": stops,
         },
         "type": "palette",
     }
 
 
-def metric_tile(key, title, item, *, query, colour=INFO, w=6, h=5, subtitle="", description="", palette=None):
+def flag_palette():
+    """A 0/1 flag: green at 0, red from 1."""
+    return status_palette((0, GOOD), (0.5, BAD))
+
+
+def metric_tile(key, title, item, *, query, w=6, h=5, subtitle="", description="", palette=None, secondary=None,
+                secondary_prefix="", breakdown=None, collapse=None, rank_by=None):
+    """A single figure. Its colour states a status, so only a `palette` (thresholds) colours it; without
+    one the tile stays the neutral panel colour."""
     m_id = sid(key, "m")
     cols, order = expand(m_id, item)
-    vis = {"color": colour, "layerId": None, "layerType": "data", "metricAccessor": m_id, "showBar": False}
+    vis = {"layerId": None, "layerType": "data", "metricAccessor": m_id, "showBar": False}
+    if secondary:
+        s_id = sid(key, "s")
+        c2, o2 = expand(s_id, secondary)
+        cols.update(c2)
+        order = order + o2
+        vis["secondaryMetricAccessor"] = s_id
+        vis["secondaryPrefix"] = secondary_prefix
+    if breakdown is not None:
+        # Ranked largest first by `rank_by` (a column Lens can sort terms by — a max, never a last
+        # value): the terms cut keeps the replicas a "max" collapse needs, however many there are.
+        if collapse != "max" or rank_by is None or rank_by[1]["operationType"] != "max":
+            raise SystemExit(f"generate.py: {key}: a breakdown is ranked by a max, for a max collapse")
+        b_id = sid(key, "b")
+        breakdown = dict(breakdown, params=dict(breakdown["params"], orderBy={"type": "custom"},
+                                                orderAgg=rank_by[1], orderDirection="desc"))
+        cols[b_id] = breakdown
+        order = [b_id] + order
+        vis["breakdownByAccessor"] = b_id
+        vis["collapseFn"] = collapse
     if palette:
         vis["palette"] = palette
-        del vis["color"]
     if subtitle:
         vis["subtitle"] = subtitle
     p = Panel(key, title, "lnsMetric", cols, order, vis, query, w, h, description)
@@ -571,6 +652,7 @@ def bytes_vs_ceiling(cat, svc, used, ceiling, title, *, w=16, h=10):
 
 
 OUTCOMES = "streamscope_proxy_request_outcomes_total"
+OWN_SERVER_ERRORS = 'prometheus.labels.origin : "gateway" and prometheus.labels.class : "5xx"'
 WAIT = "streamscope_proxy_dispatch_wait_seconds"
 WEB_OPS = "streamscope_proxy_web_operations_total"
 AUTH = "streamscope_admin_auth_attempts_total"
@@ -627,6 +709,31 @@ def why_failed(cat, key, w=32, h=12):
               legend="right", description="Requests that did not end served, by reason. " + f["help"])
 
 
+# The outcome reasons in five kinds, for "Failures by kind", shared with the other dashboard tools: each
+# colour meaning mapped to this palette. Every catalog reason but `ok` is in exactly one kind, or the
+# generator stops: a new reason must not vanish from the chart.
+MEANING_COLOURS = {"warn": WARN, "alert": ALERT, "odd": ODD, "bad": BAD, "muted": MUTED}
+FAILURE_KINDS = [(title, reasons, MEANING_COLOURS[meaning]) for title, reasons, meaning in _PROM.FAILURE_KINDS]
+
+
+def failures_by_kind(cat, key, w=16, h=12):
+    f = cat.fam("proxy", OUTCOMES)
+    reasons = cat.label_values("proxy", OUTCOMES, "reason")
+    kinds = [r for _, rs, _ in FAILURE_KINDS for r in rs]
+    if len(kinds) != len(set(kinds)) or "ok" in kinds:
+        raise SystemExit("generate.py: FAILURE_KINDS names a reason twice, or ok")
+    unknown = sorted(set(kinds) - set(reasons))
+    stray = sorted(set(reasons) - set(kinds) - {"ok"})
+    if unknown or stray:
+        raise SystemExit(f"generate.py: FAILURE_KINDS: not catalog reasons {unknown}; reasons in no kind {stray}")
+    items = [rate(OUTCOMES, title, "prometheus.labels.reason : (" + " or ".join(f'"{r}"' for r in rs) + ")")
+             for title, rs, _ in FAILURE_KINDS]
+    return xy(key, "Failures by kind", items, query=exists(field(OUTCOMES, "rate")), series="bar_stacked", w=w, h=h,
+              colours=[c for _, _, c in FAILURE_KINDS],
+              description="Requests that did not end served, in five kinds: " + "; ".join(
+                  f"{t}: {', '.join(rs)}" for t, rs, _ in FAILURE_KINDS) + ". " + f["help"])
+
+
 def by_label(name, label, title, size):
     return col_terms(f"prometheus.labels.{label}", title, size)
 
@@ -642,6 +749,7 @@ def proxy_sections(cat):
         outcomes_by_class(cat, "proxy/outcomes/class", "Requests by status class"),
         failures_by_origin(cat, "proxy/outcomes/origin"),
         failure_share_by_origin(cat, "proxy/outcomes/share"),
+        failures_by_kind(cat, "proxy/outcomes/kind"),
         why_failed(cat, "proxy/outcomes/reason"),
         counter_chart(cat, P, OUTCOMES, "Requests by surface", label="surface", w=16, h=12, key="proxy/outcomes/surface"),
         counter_chart(cat, P, "streamscope_proxy_requests_total", "Requests received per replica",
@@ -958,97 +1066,159 @@ def admin_sections(cat):
     return s
 
 
-def overview_panels(cat):
+
+
+# Essential tiles: each turns red at the limit of the critical Prometheus alert it names, amber below
+# it as an early sign. Every limit is read from the Prometheus rules generator.
+AVAILABILITY_BUDGET = 1 - _PROM.AVAILABILITY_OBJECTIVE  # share of requests a gateway may fail itself
+OVERHEAD_BUDGET = 1 - _PROM.OVERHEAD_OBJECTIVE          # share of requests over OVERHEAD_LE in the gateway
+OVERHEAD_LE = float(_PROM.OVERHEAD_LE)                  # seconds, a bucket bound of the overhead histogram
+# The burn factor of the critical burn alert whose long window is the tile's (the fast burn): red
+# from there.
+TILE_WINDOW = _PROM.TILE_WINDOW
+TILE_BURN = _PROM.TILE_BURN
+OUTBOX_NEAR, OUTBOX_FULL = _PROM.OUTBOX_NEAR, _PROM.OUTBOX_FULL
+ABSENT_WINDOW = _PROM.ABSENT_FOR
+NOW_WINDOW = "2m"                                       # a gauge's current reading: the last scrapes
+
+
+# Requests by result on Essential: the outcome's origin, read as the operator says it.
+RESULT_OF_ORIGIN = [("none", "OK", GOOD), ("client", "client error", WARN), ("upstream", "provider error", ALERT),
+                    ("gateway", "gateway error", BAD)]
+
+
+def pct_text(share):
+    """A limit as the percentage it is, no digit rounded away (0.0144 is "1.44%")."""
+    return f"{round(share * 100, 6):g}%"
+
+
+def essential_panels(cat):
     P, A = "proxy", "admin"
     ovh, ttft = "streamscope_proxy_overhead_seconds", "streamscope_proxy_time_to_first_token_seconds"
-    for n in (OUTCOMES, ovh, ttft):
-        cat.fam(P, n)
-    sync = "streamscope_proxy_config_synced_timestamp_seconds"
+    pinfo, ainfo = "streamscope_proxy_build_info", "streamscope_admin_build_info"
+    evicted, dropped = "streamscope_proxy_outbox_evicted_records_total", "streamscope_proxy_audit_dropped_records_total"
+    sync, outbox, outbox_max = ("streamscope_proxy_config_synced_timestamp_seconds", "streamscope_proxy_outbox_bytes",
+                                "streamscope_proxy_outbox_max_bytes")
+    timeouts = "streamscope_admin_db_pool_acquire_timeouts_total"
+    for svc, n in ((P, OUTCOMES), (P, ovh), (P, ttft), (P, pinfo), (A, ainfo), (P, evicted), (P, dropped), (P, sync),
+                   (P, outbox), (P, outbox_max), (A, timeouts), (A, DEGRADED)):
+        cat.fam(svc, n)
+    origins = cat.label_values(P, OUTCOMES, "origin")
+    if sorted(origins) != sorted(o for o, _, _ in RESULT_OF_ORIGIN):
+        raise SystemExit(f"generate.py: outcome origins {origins} differ from RESULT_OF_ORIGIN")
+
+    def total(name, label, window, kql=None):
+        """A counter's increase over `window` (the sum of the collector's per-scrape deltas)."""
+        return ("col", col_metric("sum", field(name, "rate"), label, F_COUNT, kql, window=window, empty_as_null=False))
+
+    def replicas(info, window):
+        # No replica reporting reads 0, not an empty value: the tile's red.
+        return uniq(INSTANCE, "replicas", kql=f"{field(info, 'value')} : *", window=window, empty_as_null=False)
+
+    red_at_zero = status_palette((0, BAD), (1, GOOD))
+    red_above_zero = status_palette((0, GOOD), (0.5, BAD))
+    # No request in the hour reads 0 %: own / max(requests, 1).
+    own, ended = total(OUTCOMES, "gateway server errors", TILE_WINDOW, OWN_SERVER_ERRORS), total(OUTCOMES, "requests", TILE_WINDOW)
+    errors = formula(f"{leaf_text(own[1])} / pick_max({leaf_text(ended[1])}, 1)", "of requests", [own, ended],
+                     ("divide", 0, ("pick_max", 1, ("const", 1))), F_PCT2)
+    rank = ("col", col_metric("percentile_rank", field(ovh, "histogram"), "within", window=TILE_WINDOW,
+                              extra_params={"value": OVERHEAD_LE}))
+    # An idle gateway still writes an all-zero histogram every scrape, which Kibana ranks 0: the share is
+    # held to 0 % (none slowed) when no request ended in the hour, multiplied by min(requests, 1).
+    served = total(OUTCOMES, "requests", TILE_WINDOW)
+    slow = formula(f"(1 - {leaf_text(rank[1])}) * pick_min({leaf_text(served[1])}, 1)", "of requests",
+                   [rank, served], ("multiply", ("subtract", ("const", 1), 0), ("pick_min", 1, ("const", 1))), F_PCT2)
+    lost = summed([total(evicted, "evicted", "10m"), total(dropped, "dropped", "10m")], "records", F_COUNT)
+    fullest = ("col", col_metric("max", "streamscope.outbox_fill_ratio", "fullest", window=NOW_WINDOW))
+    fill = formula(f"defaults({leaf_text(fullest[1])}, 0)", "fullest", [fullest], ("defaults", 0, ("const", 0)), F_PCT)
+    # A gateway that has not synced yet publishes 0: its age is counted from its process start.
+    # Each replica's age at its last scrape (the tile takes the largest), so a gateway that synced
+    # again reads its current age at once.
+    age = ("col", col_metric("last_value", "streamscope.config_sync_age_seconds", "oldest", F_SECONDS, window=NOW_WINDOW,
+                             extra_params={"sortField": "@timestamp", "showArrayValues": False}))
+    deg = ("col", col_metric("max", field(DEGRADED, "value"), "degraded", window=NOW_WINDOW))
+    seen = replicas(ainfo, ABSENT_WINDOW)
+    # Degraded where a replica says so; where none has reported for the absent window, also red.
+    control = formula(f"defaults({leaf_text(deg[1])}, 1 - pick_min({leaf_text(seen[1])}, 1))", "status",
+                      [deg, seen], ("defaults", 0, ("subtract", ("const", 1), ("pick_min", 1, ("const", 1)))), F_COUNT)
     tiles = [
-        metric_tile("ov/rps", "Requests", rate("streamscope_proxy_requests_total", "per second"),
-            query=exists(field("streamscope_proxy_requests_total", "rate")), colour=INFO, subtitle="per second, fleet"),
-        metric_tile("ov/fail-gateway", "Gateway failures", outcome_share("gateway"),
-                    query=exists(field(OUTCOMES, "rate")), colour=BAD, subtitle="of requests: the gateway's doing"),
-        metric_tile("ov/fail-upstream", "Upstream failures", outcome_share("upstream"),
-                    query=exists(field(OUTCOMES, "rate")), colour=ALERT, subtitle="of requests: provider or server"),
-        metric_tile("ov/fail-client", "Client failures", outcome_share("client"),
-                    query=exists(field(OUTCOMES, "rate")), colour=WARN, subtitle="of requests: malformed or left"),
-        metric_tile("ov/tile-overhead", "Gateway overhead", pct(ovh, 99, "p99", F_MS), query=exists(field(ovh, "histogram")),
-                    colour=ODD, subtitle="p99"),
-        metric_tile("ov/tile-ttft", "First token", pct(ttft, 95, "p95"), query=exists(field(ttft, "histogram")),
-                    colour=ODD, subtitle="p95"),
-        metric_tile("ov/tile-lost", "Audit records lost", summed(
-            [("col", col_metric("sum", field("streamscope_proxy_outbox_evicted_records_total", "rate"), "evicted")),
-             ("col", col_metric("sum", field("streamscope_proxy_audit_dropped_records_total", "rate"), "dropped"))],
-            "lost", F_COUNT),
-            query=exists(field("streamscope_proxy_outbox_evicted_records_total", "rate")), colour=BAD,
-            subtitle="in the period, evicted + dropped"),
-        metric_tile("ov/tile-breakers", "Breakers open", gauge("streamscope_proxy_upstream_breakers", "open", "max",
-                                                          kql_eq("state", "open")),
-                    query=exists(field("streamscope_proxy_upstream_breakers", "value")), colour=ALERT,
-                    subtitle="most on one replica"),
-        metric_tile("ov/tile-sync", "Config sync age", runtime("streamscope.config_sync_age_seconds", "age",
-                                                          kql=f"{field(sync, 'value')} > 0"),
-                    query=exists(field(sync, "value")), colour=WARN, subtitle="oldest replica"),
-        metric_tile("ov/tile-fleet", "Gateways synced", ratio(
-            gauge("streamscope_admin_edge_instances", "synced", "min", kql_eq("state", "synced")),
-            gauge("streamscope_admin_edge_instances", "live", "max", kql_eq("state", "live")), "synced", F_PCT),
-            query=exists(field("streamscope_admin_edge_instances", "value")), colour=GOOD, subtitle="of live, lowest"),
+        metric_tile("es/gateways", "Gateways reporting", replicas(pinfo, ABSENT_WINDOW),
+                    query=exists(field(pinfo, "value")), palette=red_at_zero,
+                    subtitle=f"in the last {_PROM.ABSENT_WORDS} · red at 0",
+                    description=f"Gateway replicas whose metrics arrived in the last {_PROM.ABSENT_WORDS}. "
+                    "Mirrors StreamscopeGatewayMetricsAbsent."),
+        metric_tile("es/errors", f"Server errors we cause ({TILE_WINDOW})", errors, query=exists(field(OUTCOMES, "rate")),
+                    palette=status_palette((0, GOOD), (AVAILABILITY_BUDGET, WARN), (AVAILABILITY_BUDGET * TILE_BURN, BAD)),
+                    subtitle=f"budget {pct_text(AVAILABILITY_BUDGET)} · red at {pct_text(AVAILABILITY_BUDGET * TILE_BURN)} "
+                    f"({TILE_BURN:g}× budget)",
+                    description="Share of the requests the gateways ended over the last hour that were their own server "
+                    "errors (origin gateway, class 5xx). A refusal owed to a client (a key, a limit, a policy) is not "
+                    f"one; no request in the hour reads 0 %. Amber from the budget; red at {TILE_BURN:g}× the budget over "
+                    "the last hour (the fast-burn alert's limit)."),
+        # The histogram and the outcome counter are in different scrape documents: the panel reads both.
+        metric_tile("es/slow", f"Requests slowed by the gateway ({TILE_WINDOW})", slow,
+                    query=exists(field(ovh, "histogram"), field(OUTCOMES, "rate")),
+                    palette=status_palette((0, GOOD), (OVERHEAD_BUDGET, WARN), (OVERHEAD_BUDGET * TILE_BURN, BAD)),
+                    subtitle=f"over {OVERHEAD_LE * 1000:g} ms · budget {pct_text(OVERHEAD_BUDGET)} · red at "
+                    f"{pct_text(OVERHEAD_BUDGET * TILE_BURN)} ({TILE_BURN:g}× budget)",
+                    description=f"Share of the last hour's requests that spent more than {OVERHEAD_LE * 1000:g} ms in the "
+                    "gateway itself, "
+                    "provider time excluded: one minus the percentile rank of that bound in the overhead histogram "
+                    "(approximate near the bound: Elasticsearch interpolates within the histogram's buckets); no request "
+                    "in the hour reads 0 %. Amber from the budget; "
+                    f"red at {TILE_BURN:g}× the budget over the last hour (the fast-burn alert's limit)."),
+        metric_tile("es/lost", "Audit records lost (10m)", lost, query=exists(field(evicted, "rate"), field(dropped, "rate")),
+                    palette=red_above_zero, subtitle="evicted + dropped · red above 0",
+                    description="Audit records that will never reach the control plane: evicted at the audit buffer's "
+                    "ceiling, or dropped. Mirrors StreamscopeAuditRecordsLost."),
+        metric_tile("es/outbox", "Audit buffer (fullest)", fill, query=f"{field(outbox_max, 'value')} > 0",
+                    palette=status_palette((0, GOOD), (OUTBOX_NEAR, WARN), (OUTBOX_FULL, BAD)),
+                    subtitle=f"of its ceiling · amber {OUTBOX_NEAR:.0%} · red {OUTBOX_FULL:.0%}",
+                    description="The fullest gateway audit buffer against its ceiling, now; 0 where no ceiling is set. Mirrors "
+                    "StreamscopeAuditOutboxNearCeiling and StreamscopeAuditOutboxFull."),
+        metric_tile("es/sync", "Config age (oldest)", age, query=exists(field(sync, "value")),
+                    palette=status_palette((0, GOOD), (_PROM.CONFIG_AGE_EARLY_SECONDS, WARN),
+                                           (_PROM.CONFIG_STALE_SECONDS, BAD)),
+                    subtitle=f"amber at {_PROM.CONFIG_AGE_EARLY_SECONDS / 60:g} min · red at "
+                    f"{_PROM.CONFIG_STALE_SECONDS / 60:g} min",
+                    breakdown=by_replica(), collapse="max",
+                    rank_by=("col", col_metric("max", "streamscope.config_sync_age_seconds", "rank", window=NOW_WINDOW)),
+                    description="Time since the most out-of-date gateway last held all the configuration the control "
+                    "plane has for it, each at its last scrape; a gateway that has not synced since it started reads the "
+                    "time since it started. "
+                    "Mirrors StreamscopeConfigSyncStale."),
+        metric_tile("es/control", "Control plane", control,
+                    query=f"{exists(field(DEGRADED, 'value'), field(ainfo, 'value'))}",
+                    palette=status_palette((0, GOOD), (0.5, BAD)), subtitle="0 OK · red at 1: degraded or not reporting",
+                    secondary=replicas(ainfo, ABSENT_WINDOW), secondary_prefix="replicas reporting",
+                    description=f"1 when an admin API replica booted degraded, or when none has reported in the last {_PROM.ABSENT_WORDS}. "
+                    "Mirrors StreamscopeAdminDegraded and StreamscopeAdminMetricsAbsent."),
+        metric_tile("es/db", "Database waits timed out (10m)", total(timeouts, "requests", "10m"),
+                    query=exists(field(timeouts, "rate")), palette=status_palette((0, GOOD), (0.5, WARN)),
+                    subtitle="amber above 0",
+                    description="Requests that gave up waiting for a database connection in the last 10 minutes. "
+                    "Mirrors StreamscopeDbPoolAcquireTimeouts, a warning: this tile never turns red."),
     ]
-    tiles.insert(6, degraded_tile(cat, "ov/tile-degraded"))
-    tiles.append(metric_tile("ov/tile-pool", "Database pool wait", pct(ACQ, 95, "p95", F_MS),
-                             query=exists(field(ACQ, "histogram")), colour=ODD, subtitle="p95, both pools"))
+    # Two rows of four: at an eighth of the width a tile's limit line does not fit.
     for t in tiles:
-        t.w, t.h = 8, 5
+        t.w, t.h = 12, 6
     charts = [
-        outcomes_by_class(cat, "ov/outcomes", "Gateway requests by status class"),
-        failures_by_origin(cat, "ov/origin"),
-        failure_share_by_origin(cat, "ov/gw-share", split_replica=True),
-        xy("ov/overhead", "Gateway overhead", [pct(ovh, 50, "p50", F_MS), pct(ovh, 99, "p99", F_MS)],
-           query=exists(field(ovh, "histogram")), colours=[GOOD, BAD], w=16,
-           description=cat.fam(P, ovh)["help"]),
-        xy("ov/ttft", "Time to first token", [pct(ttft, 50, "p50"), pct(ttft, 95, "p95")],
-           query=exists(field(ttft, "histogram")), colours=[GOOD, WARN], w=16,
-           description=cat.fam(P, ttft)["help"]),
-        gauge_chart(cat, P, "streamscope_proxy_active_streams", "Active streams", w=16, key="ov/streams"),
-        gauge_chart(cat, P, "streamscope_proxy_dispatch_queue_depth", "Dispatch queue depth", w=16, key="ov/queue"),
-        counter_chart(cat, P, "streamscope_proxy_dispatch_refused_total", "Dispatch refusals", label="reason",
-                      series="bar_stacked", w=16, key="ov/refused"),
-        gauge_chart(cat, P, "streamscope_proxy_upstream_breakers", "Breakers out of rotation", label="state",
-                    series="bar_stacked", fmt=F_DEC, w=16, key="ov/breakers-chart"),
-        gauge_chart(cat, P, "streamscope_proxy_pending_audit_records", "Audit outbox depth", w=16, key="ov/outbox"),
-        xy("ov/audit-loss", "Audit records evicted or dropped",
-           [rate("streamscope_proxy_outbox_evicted_records_total", "evicted at the ceiling"),
-            rate("streamscope_proxy_audit_dropped_records_total", "dropped (channel full)")],
-           query=exists(field("streamscope_proxy_outbox_evicted_records_total", "rate")), series="bar_stacked",
-           colours=[BAD, ALERT], w=16, description="Audit records that will never reach the control plane."),
-        xy("ov/sync-age", "Config sync age",
-           [runtime("streamscope.config_sync_age_seconds", "age", kql=f"{field(sync, 'value')} > 0")],
-           query=exists(field(sync, "value")), split=by_replica(), w=16,
-           description=cat.fam(P, sync)["help"] + " Charted as the scrape time minus that time."),
-        share_of_ceiling(cat, P, "streamscope_proxy_memory_working_set_bytes", "streamscope_proxy_memory_limit_bytes",
-                         "Gateway memory (of limit)", w=16, key="ov/proxy-mem"),
-        counter_chart(cat, P, "streamscope_proxy_cpu_seconds_total", "Gateway CPU (cores)", per_replica=True, fmt=F_CORES,
-                      w=16, key="ov/proxy-cpu"),
-        share_of_ceiling(cat, A, "streamscope_admin_memory_working_set_bytes", "streamscope_admin_memory_limit_bytes",
-                         "Admin API memory (of limit)", w=16, key="ov/admin-mem"),
-        counter_chart(cat, A, "streamscope_admin_cpu_seconds_total", "Admin API CPU (cores)", per_replica=True, fmt=F_CORES,
-                      w=16, key="ov/admin-cpu"),
-        counter_chart(cat, A, "streamscope_admin_http_responses_total", "Admin API responses by status class",
-                      label="class", w=16, key="ov/admin-resp", legend="right"),
-        pool_in_use(cat, "ov/db", "Database pool in use (of ceiling)"),
-        gauge_chart(cat, A, "streamscope_admin_edge_instances", "Gateway replicas live and synced", label="state",
-                    w=16, key="ov/fleet-chart"),
-        worker_runs(cat, "ov/worker-runs", w=16, h=10),
-        worker_release_age(cat, "ov/worker-age", w=16, h=10),
+        xy("es/results", "Requests by result",
+           [rate(OUTCOMES, label, kql_eq("origin", o)) for o, label, _ in RESULT_OF_ORIGIN],
+           query=exists(field(OUTCOMES, "rate")), series="area_stacked", colours=[c for _, _, c in RESULT_OF_ORIGIN],
+           w=24, h=12, legend="right", description="Requests per second, by how they ended: served, refused or failed by the client's, "
+           "the provider's or the gateway's doing."),
+        xy("es/latency", "Latency", [pct(ovh, 99, "gateway overhead p99", F_MS), pct(ttft, 95, "time to first token p95")],
+           query=exists(field(ovh, "histogram"), field(ttft, "histogram")), colours=[BAD, INFO], right=[1],
+           w=24, h=12, description="The gateway's own time per request (left axis) and the time to the first token a "
+           "client receives (right axis)."),
     ]
-    return [Markdown("ov/intro", OVERVIEW_TEXT, h=3)] + tiles + charts
+    return [Markdown("es/intro", ESSENTIAL_TEXT, h=2)] + tiles + charts
 
 
-OVERVIEW_TEXT = (
-    "**Is it up, fast, complete and current?** Gateway traffic and latency, admission and upstream health, "
-    "the audit trail, configuration freshness, and the control plane — per replica where it matters. "
-    "Pick a service or replica above; every section has its detail on the Gateway and Control plane dashboards."
+ESSENTIAL_TEXT = (
+    "**Needs action now?** Each tile turns red at a critical alert's limit; amber is an early sign below it. "
+    "Fleet-wide. Details on the Gateway and Control plane dashboards."
 )
 
 
@@ -1070,7 +1240,9 @@ def layout(items):
     return placed
 
 
-def dashboard(dash_key, title, description, items, cat):
+def dashboard(dash_key, title, description, items, cat, controls=True):
+    """`controls`: the Service and Replica selectors. Essential has none: it is fleet-wide, and a
+    service picked there would read the other service as absent."""
     did = DASH[dash_key]
     items = [Links(f"{dash_key}/links", did)] + items
     panels, refs = [], []
@@ -1103,8 +1275,11 @@ def dashboard(dash_key, title, description, items, cat):
             for order, key in enumerate(("overview", "gateway", "admin")):
                 lid = sid(did, "link", key)
                 ref = f"link_{lid}_dashboard"
+                # Essential is fleet-wide: a filter or a control selection carried into it would read a
+                # service as absent, so a link to it keeps only the time range.
                 links.append({"destinationRefName": ref, "id": lid, "order": order, "type": "dashboardLink",
-                              "options": {"openInNewTab": False, "useCurrentDateRange": True, "useCurrentFilters": True}})
+                              "options": {"openInNewTab": False, "useCurrentDateRange": True,
+                                          "useCurrentFilters": key != "overview"}})
                 refs.append({"id": DASH[key], "name": f"{pid}:{ref}", "type": "dashboard"})
             panels.append({
                 "embeddableConfig": {"attributes": {"layout": "horizontal", "links": links}, "enhancements": {},
@@ -1123,8 +1298,9 @@ def dashboard(dash_key, title, description, items, cat):
             })
             refs.append({"id": DATA_VIEW_ID, "name": f"{pid}:indexpattern-datasource-layer-{it.layer_id}",
                          "type": "index-pattern"})
+    selectors = ((JOB, "Service"), (INSTANCE, "Replica")) if controls else ()
     controls = {}
-    for order, (fname, ctitle) in enumerate(((JOB, "Service"), (INSTANCE, "Replica"))):
+    for order, (fname, ctitle) in enumerate(selectors):
         cid = sid(did, "control", fname)
         controls[cid] = {
             "explicitInput": {"enhancements": {}, "fieldName": fname, "id": cid, "title": ctitle,
@@ -1162,19 +1338,44 @@ def dashboard(dash_key, title, description, items, cat):
             "references": refs, "type": "dashboard", "typeMigrationVersion": TYPE_MIGRATION["dashboard"]}
 
 
+# The Gateway dashboard's sections, by the question an operator asks (shared with the other dashboard
+# tools): each group's catalog categories in order. A gateway category in no group is refused.
+GATEWAY_GROUPS = _PROM.GATEWAY_GROUPS
+
+
+def category_items(cat, service, cid, panels):
+    c = next((c for c in cat.categories if c["id"] == cid), None)
+    if c is None:
+        raise SystemExit(f"generate.py: section {cid} is not a catalog category")
+    return [Markdown(f"{service}/{cid}/intro", f"**{c['title']}** — {c['description']}", h=3)] + panels
+
+
+def grouped_items(cat, service, sections, groups):
+    """A heading per group, then each of its categories' sections."""
+    grouped = [cid for _, cids in groups for cid in cids]
+    if len(grouped) != len(set(grouped)):
+        raise SystemExit("generate.py: a category is in two groups")
+    missing = sorted(set(sections) - set(grouped))
+    if missing:
+        raise SystemExit(f"generate.py: sections in no group: {missing}")
+    items = []
+    for n, (title, cids) in enumerate(groups, 1):
+        empty = [cid for cid in cids if not sections.get(cid)]
+        if empty:
+            raise SystemExit(f"generate.py: group {title} names categories with no section: {empty}")
+        items.append(Markdown(f"{service}/group/{n}", f"## {n} · {title}", h=3))
+        for cid in cids:
+            items.extend(category_items(cat, service, cid, sections[cid]))
+    return items
+
+
 def sections_items(cat, service, sections):
     items = []
-    seen = set()
     # The service's own subsystems first, its process resources last.
     for c in sorted(cat.categories, key=lambda c: c["id"] == "process"):
-        panels = sections.get(c["id"])
-        if not panels or c["id"] in seen:
-            continue
-        seen.add(c["id"])
-        text = f"**{c['title']}** — {c['description']}"
-        items.append(Markdown(f"{service}/{c['id']}/intro", text, h=3))
-        items.extend(panels)
-    missing = set(sections) - seen
+        if sections.get(c["id"]):
+            items.extend(category_items(cat, service, c["id"], sections[c["id"]]))
+    missing = set(sections) - {c["id"] for c in cat.categories}
     if missing:
         raise SystemExit(f"generate.py: sections with no catalog category: {sorted(missing)}")
     return items
@@ -1183,17 +1384,28 @@ def sections_items(cat, service, sections):
 def data_view():
     runtime_map = {}
     for name, src in sorted(RUNTIME_AGES.items()):
+        now = "doc['@timestamp'].value.toInstant().toEpochMilli() / 1000.0"
+        has = f"doc.containsKey('{src}') && doc['{src}'].size() > 0"
+        script = f"if ({has} && doc['{src}'].value > 0) {{ emit({now} - doc['{src}'].value); }}"
+        if name in RUNTIME_AGES_FROM_START:
+            script += (f" else if ({has} && doc.containsKey('{START}') && doc['{START}'].size() > 0) "
+                       f"{{ emit({now} - doc['{START}'].value); }}")
+        runtime_map[name] = {"script": {"source": script}, "type": "double"}
+    for name, (used, ceiling) in sorted(RUNTIME_RATIOS.items()):
         script = (
-            f"if (doc.containsKey('{src}') && doc['{src}'].size() > 0 && doc['{src}'].value > 0) "
-            f"{{ emit(doc['@timestamp'].value.toInstant().toEpochMilli() / 1000.0 - doc['{src}'].value); }}"
+            f"if (doc.containsKey('{used}') && doc['{used}'].size() > 0 && doc.containsKey('{ceiling}') "
+            f"&& doc['{ceiling}'].size() > 0 && doc['{ceiling}'].value > 0) "
+            f"{{ emit(doc['{used}'].value / doc['{ceiling}'].value); }}"
         )
         runtime_map[name] = {"script": {"source": script}, "type": "double"}
     formats = {name: {"id": "duration", "params": {"inputFormat": "seconds", "outputFormat": "humanizePrecise",
                                                     "outputPrecision": 1, "useShortSuffix": True}}
                for name in RUNTIME_AGES}
+    formats.update({name: {"id": "percent", "params": {"pattern": "0.0%"}} for name in RUNTIME_RATIOS})
     attrs = {
         "allowNoIndex": True,
-        "fieldAttrs": json.dumps({k: {"customLabel": k.split(".", 1)[1].replace("_", " ")} for k in RUNTIME_AGES},
+        "fieldAttrs": json.dumps({k: {"customLabel": k.split(".", 1)[1].replace("_", " ")}
+                                  for k in [*RUNTIME_AGES, *RUNTIME_RATIOS]},
                                  sort_keys=True, separators=(",", ":")),
         "fieldFormatMap": json.dumps(formats, sort_keys=True, separators=(",", ":")),
         "fields": "[]",
@@ -1209,19 +1421,46 @@ def data_view():
 
 def build(catalog_data):
     cat = Catalog(catalog_data)
-    overview = dashboard("overview", "Streamscope AI — Overview",
-                         "The few signals that say whether the gateways and the control plane are healthy.",
-                         overview_panels(cat), cat)
+    overview = dashboard("overview", "Streamscope AI — Essential",
+                         "Needs action now? Eight fleet-wide status tiles, each red at a critical alert's limit and amber "
+                         "as an early sign below it, and "
+                         "requests and latency for context.",
+                         essential_panels(cat), cat, controls=False)
     gateway = dashboard("gateway", "Streamscope AI — Gateway",
-                        "Every gateway metric, one section per subsystem.",
-                        sections_items(cat, "proxy", proxy_sections(cat)), cat)
+                        "Every gateway metric, in six groups by the question they answer, one section per subsystem.",
+                        grouped_items(cat, "proxy", proxy_sections(cat), GATEWAY_GROUPS), cat)
     admin = dashboard("admin", "Streamscope AI — Control plane",
                       "Every admin API metric, one section per subsystem.",
                       sections_items(cat, "admin", admin_sections(cat)), cat)
     objects = [data_view(), overview, gateway, admin]
+    check_tile_colours(objects)
     text = "".join(json.dumps(o, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n" for o in objects)
     check_fields(cat, text)
     return text
+
+
+def check_tile_colours(objects):
+    """A tile's colour states a status, from thresholds, or nothing: no metric tile carries a fixed
+    colour, a coloured one is coloured by value (at least two thresholds), and every Essential tile is
+    a status tile."""
+    for obj in objects:
+        if obj["type"] != "dashboard":
+            continue
+        for panel in json.loads(obj["attributes"]["panelsJSON"]):
+            attrs = panel.get("embeddableConfig", {}).get("attributes", {})
+            if attrs.get("visualizationType") != "lnsMetric":
+                continue
+            vis, where = attrs["state"]["visualization"], f"{obj['id']}: tile {attrs['title']!r}"
+            if "color" in vis:
+                raise SystemExit(f"generate.py: {where} has a fixed colour; colour a tile by value or not at all")
+            palette = vis.get("palette")
+            if palette is not None:
+                params = palette.get("params", {})
+                colours = {c["color"] for c in params.get("colorStops", [])}
+                if palette.get("type") != "palette" or params.get("rangeType") != "number" or len(colours) < 2:
+                    raise SystemExit(f"generate.py: {where} is not coloured by value from thresholds")
+            elif obj["id"] == DASH["overview"]:
+                raise SystemExit(f"generate.py: {where} is a status tile with no thresholds")
 
 
 SUFFIXES = {"counter": ("counter", "rate"), "gauge": ("value",), "histogram": ("histogram",)}
@@ -1281,8 +1520,10 @@ def esql_rule(rule_id, name, esql, *, window_min, anchor, cat, families):
 
 
 def alert_rules(cat):
-    """One rule per critical Overview tile. Each ES|QL query returns a row per replica in breach, and
-    the rule raises an alert while it returns any."""
+    """Four rules for conditions the Essential dashboard also shows. The stale-configuration rule fires
+    at the tile's limit (CONFIG_STALE_SECONDS); the server-errors rule has a limit of its own (above
+    1 % over 15 minutes), not the tile's fast-burn limit. Each ES|QL
+    query returns a row per replica in breach, and the rule raises an alert while it returns any."""
     lost_e, lost_d = (field("streamscope_proxy_outbox_evicted_records_total", "rate"),
                       field("streamscope_proxy_audit_dropped_records_total", "rate"))
     deg = field(DEGRADED, "value")
@@ -1306,7 +1547,7 @@ def alert_rules(cat):
             "streamscope-config-sync-stale", "Streamscope AI: gateway configuration stale",
             f"{ESQL_FROM}\n| WHERE {sync} IS NOT NULL\n"
             f"| EVAL age = TO_DOUBLE(TO_LONG(@timestamp)) / 1000 - {sync}\n"
-            f"| STATS age = MIN(age) BY {INSTANCE}\n| WHERE age > 300",
+            f"| STATS age = MIN(age) BY {INSTANCE}\n| WHERE age > {_PROM.CONFIG_STALE_SECONDS}",
             window_min=5, anchor="streamscopeconfigsyncstale", cat=cat,
             families=[("proxy", "streamscope_proxy_config_synced_timestamp_seconds")]),
         esql_rule(

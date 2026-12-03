@@ -1349,3 +1349,22 @@ async fn an_automation_key_is_counted_once_where_it_is_decided() {
     assert_eq!(session.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(attempts(&state, AuthMethod::AutomationKey), expected, "a session was counted as a key");
 }
+
+/// An export route serves `GET` alone: a `HEAD` — which would run the whole
+/// export to send no body, and is not an audited read — is a 405 naming
+/// `GET`. `GET` reaches the handler (the positive control: not a 405).
+#[tokio::test]
+async fn an_export_route_refuses_head() {
+    let app = axum::Router::new()
+        .route("/admin/{session_id}", crate::routes::session_export::admin_export_route())
+        .route("/portal/{id}", crate::routes::session_export::portal_export_route())
+        .with_state(test_state(0));
+    let id = "00000000-0000-0000-0000-000000000000";
+    for path in [format!("/admin/{id}"), format!("/portal/{id}")] {
+        let resp = app.clone().oneshot(request("HEAD", &path)).await.expect("router responds");
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(resp.headers().get(header::ALLOW).and_then(|v| v.to_str().ok()), Some("GET"), "{path}");
+        let resp = app.clone().oneshot(request("GET", &path)).await.expect("router responds");
+        assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}: GET is served");
+    }
+}

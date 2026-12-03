@@ -11,7 +11,11 @@
 //!   (`portal_view::WithoutContent`);
 //! - `requests` — the Requests page, the per-request list.
 //!
-//! `portal_auth` resolves both once per request
+//! Beside them, the conservative mirror: session export
+//! (`/sessions/{id}/export`) is allowed only when **every** such profile
+//! allows it ([`HiddenPages::export_allowed`], read by the export handler).
+//!
+//! `portal_auth` resolves all three once per request
 //! ([`client_access_profiles::hidden_pages`], the one reader) and attaches the
 //! [`HiddenPages`] to the request; the fences here, the request list, the Home
 //! and `GET /portal/auth/me` read that. Hiding is enforced on the routes, not
@@ -45,19 +49,30 @@ pub enum PortalPage {
 pub(crate) struct HiddenPages {
     sessions: bool,
     requests: bool,
+    /// Session export is allowed: every workspace the caller acts in is on a
+    /// profile that allows it. Off unless resolved so.
+    export_allowed: bool,
 }
 
 impl HiddenPages {
+    /// The pages hidden, export not allowed.
     pub(crate) fn new(sessions: bool, requests: bool) -> Self {
-        Self { sessions, requests }
+        Self { sessions, requests, export_allowed: false }
+    }
+
+    /// The same, with session export allowed or not.
+    pub(crate) fn with_export_allowed(self, export_allowed: bool) -> Self {
+        Self { export_allowed, ..self }
     }
 
     /// The set a request body names; a page named twice is hidden once.
     pub(crate) fn from_pages(pages: &[PortalPage]) -> Self {
-        Self {
-            sessions: pages.contains(&PortalPage::Sessions),
-            requests: pages.contains(&PortalPage::Requests),
-        }
+        Self::new(pages.contains(&PortalPage::Sessions), pages.contains(&PortalPage::Requests))
+    }
+
+    /// Whether the caller may export a session (`/sessions/{id}/export`).
+    pub(crate) fn export_allowed(self) -> bool {
+        self.export_allowed
     }
 
     pub(crate) fn hides(self, page: PortalPage) -> bool {
@@ -154,7 +169,8 @@ pub async fn options_fence(Extension(hidden): Extension<HiddenPages>, req: Reque
 
 /// The routes of [`PageFence::Sessions`] (`portal_sessions_router`).
 #[cfg(test)]
-pub(crate) const SESSIONS_ROUTES: &[&str] = &["/sessions", "/sessions/{id}/conversation", "/sessions/{id}/linked"];
+pub(crate) const SESSIONS_ROUTES: &[&str] =
+    &["/sessions", "/sessions/{id}/conversation", "/sessions/{id}/linked", "/sessions/{id}/export"];
 
 /// The routes of [`PageFence::Content`] (`portal_content_router`).
 #[cfg(test)]
@@ -224,6 +240,21 @@ pub(crate) const NOT_FENCED_ROUTES: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Export is off unless resolved on, whatever is hidden, and allowing it
+    /// changes no fence.
+    #[test]
+    fn export_is_refused_unless_resolved_allowed_and_moves_no_fence() {
+        assert!(!HiddenPages::default().export_allowed());
+        assert!(!HiddenPages::new(false, false).export_allowed());
+        assert!(!HiddenPages::from_pages(&[]).export_allowed());
+        let allowed = HiddenPages::new(true, false).with_export_allowed(true);
+        assert!(allowed.export_allowed());
+        for fence in [PageFence::Sessions, PageFence::Content, PageFence::Requests, PageFence::Options] {
+            assert_eq!(fence.refuses(allowed), fence.refuses(HiddenPages::new(true, false)), "{fence:?}");
+        }
+        assert_eq!(allowed.into_vec(), vec![PortalPage::Sessions]);
+    }
 
     #[test]
     fn each_group_is_refused_by_the_switch_that_hides_what_it_reads() {

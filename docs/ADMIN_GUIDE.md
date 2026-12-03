@@ -871,7 +871,11 @@ pick its preset (or leave it on the model's default); with auto-sync on, mirrori
 preset automatically — the default keeps the bare model-name alias, others get a `<model>-<preset>`
 alias. The gateway applies the chosen preset's settings to each request just before it leaves for the
 upstream, so the values land correctly whatever protocol the client used; every changed parameter shows
-in the request's audit trail.
+in the request's audit trail. A field a preset leaves blank passes the client's value through, and
+when the client sends none either, the upstream applies its own default: a vLLM server, unless it was
+started with `--generation-config vllm`, applies the model's own `generation_config.json` (the model
+creator's recommended sampling), so a preset on a vLLM model needs only what should override the
+clients.
 
 **Client slots — a client's fast and plan models.** Several clients read more than one model: a
 **fast** one for background work (titles, search, commit messages, thread summaries) and a **plan** one
@@ -2865,6 +2869,40 @@ admin-console only (read-only accounts see them too).
   call with its code, its output as the call's result, and a client's request to compact the
   conversation as **Compaction requested by the client**, apart from a compaction that happened. A session shows each message once: a turn that starts afresh — a compaction requested by the client, a rewritten or cut history — shows a marker with its message count, and the messages the session has not shown yet; its full request is in the turn's trace. Each system prompt shows the first time it appears, and a turn's **Request Params** panel loads that turn's tools when you open it. Each conversation an agent runs is a session of its own, even when the client sends one session id for several. Sessions are **linked** when a new conversation opens by quoting a recent one of the same user: a sub-agent that starts with the prompt its parent's tool call gave it is shown as a **child**, its card placed at that call; a conversation that starts from the summary of an earlier answer (a compaction) **continues** it. A single line two conversations share links nothing, and a side call such as a title stays a session of its own. The **Sessions** list is a tree: a sub-agent is not a row of its own while its parent is on the list — the parent's **N sub-agents** badge opens them under it (up to 25; past that the row says how many more, and the session itself lists them all), and a sub-agent's own sub-agents open the same way, three levels deep. A sub-agent whose parent the list leaves out — another user's, a parent no longer kept, one your filters exclude — stays a row, with a **→ Parent** link. A search, an **Alert** filter or a **Linked** choice lists every matching session flat, each sub-agent with its **→ Parent** link. A parent shows the most severe alert among its sub-agents (**Sub-agent alert: Major**) and keeps its place in the order. A compacted conversation stays a row of its own and shows **Continued in** with a link to the session that continues it. The MCP and A2A calls a client makes under its session id show in the conversation under that id, and are also a session of their own: the list does not show that session beside the conversation (unless it carries an alert you are shown), and the conversation's page links to it — **All tool and agent calls under this client's session id**, including calls made long before or after the conversation, which its timeline leaves out. A client that only makes such calls has its session listed. Each link shows what it was read from: **quoted** for a link the gateway read from the conversation itself, **expert** with the expert's confidence for one the **session_linkage** expert made. A client's parent session header never links two sessions, and the **session_linkage** expert links what no quote did. Severity
   **badges** flag sessions the experts found noteworthy.
+
+  **Exporting a session.** **Export** on a session's page downloads it as one JSON file
+  (`session-<id>-<level>.json`): the session's details (model, totals, alert, the parameters of each
+  turn) and its conversation exactly as the page replays it, followed by every sub-agent and
+  continuation session linked to it, each with its own details and conversation. The linked
+  sessions are followed up to 8 links deep and 100 sessions in all; past that the file says the
+  graph was cut (`linked_truncated`). Choose the level when you export — **Redacted** is preselected:
+
+  | Level | Keeps | Removes or replaces |
+  |---|---|---|
+  | **Full** | everything you can read in the replay, plus each event's raw wire form (what the client sent and received, as the trace's raw view shows it) | nothing you could not already read |
+  | **Redacted** | the whole conversation, structure and figures — personal data in the text included | every issued token, private key or JWT in the text, replaced by a pseudonym such as `<CREDENTIAL_1>`; user, workspace, key, end user, client IP and group names, and an agent caller's label, replaced by `<USER_1>`, `<WORKSPACE_1>`, `<KEY_1>`, `<END_USER_1>`, `<CLIENT_IP_1>`, `<GROUP_1>`; no raw wire form |
+  | **Metadata** | event types, turns, timestamps, token counts, cost, latency, model, provider, status codes, badges and rule ids; each turn's numeric request settings (model, streaming, output cap, temperature, top-p, reasoning effort and budget, store) | every piece of content — message text, thinking, tool names, arguments and results, MCP parameters and results, web queries, agent messages and artifacts, guardrail findings, citations, error details and the alert note; from each turn's request settings, the stop sequences, response format, tool choice, client metadata, system prompt, tool list and every other parameter; identities and tokens replaced as in **Redacted**; tool names inside badges |
+
+  A pseudonym is stable within one export: the same value reads the same everywhere in the file. It is never linkable
+  across exports — the next export numbers again from 1, and nothing keeps the mapping. **Redacted**
+  does not look for personal data in the text: names, addresses and numbers anyone wrote are kept,
+  and a token in a shape the gateway does not know passes through. It is not anonymised — review a
+  file before it leaves your organisation. At every level,
+  a text value under a field named like a secret — a password, a token, an API key, a secret, a
+  private key, an access or signing key, a cookie, an authorization header, a credential — is masked
+  in the payloads, a list of such values too (counts
+  such as token usage are kept), and a key's prefix is never exported.
+
+  Media is never embedded: an image, an audio clip or a binary document is replaced, where it stood,
+  by a marker such as `[media image/png sha256:9f86…0a08 1234 bytes]` — its type when known, the
+  SHA-256 and the size of its bytes — never its bytes; a text document is content, like a message. A session whose file
+  would exceed **16 MiB** at the level you chose, its linked sessions included, is refused rather
+  than cut short — **Metadata**, which carries no content, may still fit. A server builds a few
+  exports at a time; past that, an export is refused until one finishes — try again shortly. Every
+  export is recorded in the **Admin Audit** with the level it ran at, a refused one included. Read-only accounts can export too: an export reads only what
+  they can already read. Members export from the portal only when their profile allows it
+  ([9c](#9c-portal--clients-and-destinations--governance--portal--clients--destinations), **Allow
+  session export**).
 - **Tool Calls** (`/tool-calls`) — every tool invocation (LLM and MCP) with the policy rule that
   classified, blocked, or rewrote it shown inline — the fastest way to audit what agents are doing.
 - **Searching** Audit, Sessions and Tool Calls (and the portal's Requests and Sessions) takes a
@@ -2873,8 +2911,9 @@ admin-console only (read-only accounts see them too).
 - **Admin Audit** (`/admin-audit`) — the control-plane trail: who changed what, every
   create/edit/delete/action with a **before → after diff** (secrets redacted) and the actor, IP, and
   request. A deletion's preview (the impact shown before you confirm a delete) is recorded under
-  its own action, ending in `_dry_run`, so it never reads as the deletion itself. The portal has
-  its own equivalent for manager/member actions.
+  its own action, ending in `_dry_run`, so it never reads as the deletion itself. A session export
+  is recorded too, though it changes nothing: the row names the session and, in its path, the
+  level. The portal has its own equivalent for manager/member actions, member exports included.
 
 Agent (expert) traffic is tagged separately and can be excluded from analytics and audit with one
 toggle, so it never skews your real-usage numbers. Retention is set in Settings (§ 8).
@@ -3100,8 +3139,8 @@ Open a profile to edit it:
   settings apply to the workspaces on this profile. `ssai` enforces these on the developer's machine: a guard against an agent's mistakes and
   injected instructions, not against a developer who edits their own machine. Traffic to an allowed
   destination does not pass the gateway, so it is not in the gateway's audit.
-- **Portal pages** — two switches for what members see of their own activity in the portal, and
-  whether they see the experts' alerts:
+- **Portal pages** — two switches for what members see of their own activity in the portal,
+  whether they see the experts' alerts, and whether they may export a session:
   - **Hide conversations** — the Sessions page and all conversation content: a request's details,
     its media and its tool definitions.
   - **Hide the Requests page** — the list of requests (model, tokens, cost, status).
@@ -3137,6 +3176,16 @@ Open a profile to edit it:
   switches it is decided **per session, by the profile of that session's own workspace**: a member of
   Finance (alerts hidden) and Platform (shown) sees the alerts on Platform's sessions and none on
   Finance's, whichever view they open. A session with no workspace follows the Default.
+
+  **Allow session export** (off by default) lets members download a session they can see from its
+  page in the portal, at any of the three levels described in
+  [9](#9-observe--investigate--dashboard-audit-sessions) — the **Full** level without the raw wire
+  form, which members never get. Like the page switches it follows **every** workspace the member
+  acts in: export is allowed only when each of them is on a profile with it on (a member of no
+  workspace follows the Default; an automation key, the workspace it is bound to), so one workspace
+  that does not allow it is enough to refuse it. Hiding conversations stops it too, whatever this
+  switch says. Each export a member makes is recorded in the portal's audit with its level. A copy
+  of a profile keeps the switch; a profile reset to the seed has it off.
 
 The developers' CLI picks a change up on its next `ssai sync`, or on its next `ssai run` once its
 copy is an hour old. A CLI that has never received the settings — or, just updated, holds only an earlier release's copy —

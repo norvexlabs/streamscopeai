@@ -29,6 +29,18 @@ const UPSTREAM_TIMEOUT_MS = 60_000;
 const APPLIANCE_PREFIX = 'v1/admin/global/appliance/';
 const APPLIANCE_TIMEOUT_MS = 200_000;
 
+/** A session export rebuilds every linked session before it answers, so a
+ *  large graph outlasts the default bound; the export is audited when it is
+ *  sent, so the page must not report a failure for a file still on its way. */
+const SESSION_EXPORT_PATH = /^v1\/(admin|portal)\/sessions\/[^/]+\/export$/;
+const SESSION_EXPORT_TIMEOUT_MS = 200_000;
+
+function upstreamTimeoutMs(path: string): number {
+  if (path.startsWith(APPLIANCE_PREFIX)) return APPLIANCE_TIMEOUT_MS;
+  if (SESSION_EXPORT_PATH.test(path)) return SESSION_EXPORT_TIMEOUT_MS;
+  return UPSTREAM_TIMEOUT_MS;
+}
+
 /**
  * Request headers that may cross to the API.
  *
@@ -112,7 +124,7 @@ export function createApiProxy(
         // not hold the connection to the API until the deadline.
         signal: AbortSignal.any([
           request.signal,
-          AbortSignal.timeout(path.startsWith(APPLIANCE_PREFIX) ? APPLIANCE_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS),
+          AbortSignal.timeout(upstreamTimeoutMs(path)),
         ]),
       });
     } catch (e: unknown) {

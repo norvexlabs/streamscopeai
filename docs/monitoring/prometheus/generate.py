@@ -44,6 +44,56 @@ BURNS = [
     ("Slow", 1, "3d", "6h", "warning", "1h"),
 ]
 WINDOWS = ["5m", "30m", "1h", "6h", "3d"]
+AVAILABILITY_RATIO = "streamscope:gateway_availability_errors:ratio_rate{}"
+OVERHEAD_SLOW_RATIO = "streamscope:gateway_overhead_slow:ratio_rate{}"
+
+# Limits of the gateway's critical and warning alerts. The Grafana, Kibana and Zabbix generators
+# import these (and the objectives and BURNS above) for their Essential tiles, and Zabbix for its
+# triggers, so a tile's limit is the alert's. Kibana's alerting rules carry limits of their own.
+OUTBOX_NEAR, OUTBOX_FULL = 0.8, 0.95   # audit buffer share of its ceiling: warning, critical
+CONFIG_STALE_SECONDS = 300             # gateway configuration older than this: critical
+CONFIG_AGE_EARLY_SECONDS = 120         # dashboards' early sign (amber) for configuration age; no alert
+ABSENT_FOR = "10m"                     # no replica of a service reporting for this long: critical
+MEMORY_NEAR = 0.9                      # working set share of the container limit: warning
+RESTARTS_PER_HOUR = 2                  # process starts within an hour: warning
+# The dashboards and alert texts state these second counts in whole minutes.
+assert CONFIG_STALE_SECONDS % 60 == 0 and CONFIG_AGE_EARLY_SECONDS % 60 == 0
+
+
+# The dashboards' Essential error-budget tiles read the last hour and turn red at the factor of the
+# critical burn alert whose long window is that hour (the fast burn); the 6-hour burns are alerts only.
+TILE_WINDOW = "1h"
+TILE_BURN = next(f for _, f, long_w, _, sev, _ in BURNS if long_w == TILE_WINDOW and sev == "critical")
+
+# Shared by the Grafana, Kibana and Zabbix dashboards, so the three tools group and colour alike.
+# The gateway's detail rows, by question: (title, catalog category ids).
+GATEWAY_GROUPS = [
+    ("Traffic & errors", ["request_lifecycle"]),
+    ("Latency & queueing", ["dispatch_gate", "engine_readings", "adaptive_concurrency"]),
+    ("Providers", ["upstream_health", "response_cache"]),
+    ("Audit & sync", ["audit_pipeline", "config_sync", "session_detector", "usage_counters"]),
+    ("Tools", ["mcp_gateway", "web_tools"]),
+    ("Resources", ["process"]),
+]
+# "Failures by kind": (title, outcome reasons, colour meaning). A colour meaning is one of warn
+# (yellow), alert (orange), odd (purple), bad (red), muted (grey); each tool maps it to its palette.
+FAILURE_KINDS = [
+    ("Access", ["auth"], "warn"),
+    ("Limits & load", ["rate_limit", "budget_exceeded", "shed", "queue_timeout", "gateway_saturated", "superseded",
+                       "shutting_down"], "alert"),
+    ("Request refused", ["policy_block", "egress_refused", "no_route", "model_not_found", "bad_request"], "odd"),
+    ("Provider", ["upstream_error", "upstream_timeout", "upstream_unreachable"], "bad"),
+    ("Other", ["internal", "unclassified", "client_cancelled", "tool_error"], "muted"),
+]
+
+
+def duration_words(d):
+    """A Prometheus duration of one unit ("10m", "1h") in words ("10 minutes", "1 hour")."""
+    n, unit = int(d[:-1]), {"s": "second", "m": "minute", "h": "hour", "d": "day"}[d[-1]]
+    return f"{n} {unit}{'' if n == 1 else 's'}"
+
+
+ABSENT_WORDS = duration_words(ABSENT_FOR)
 
 # A background worker has stalled when no replica has released its lock after a run for this many
 # times the wait its loop chose (streamscope_admin_worker_interval_seconds: its settings, or for the
@@ -114,12 +164,12 @@ def slo_recording():
     rules = []
     for w in WINDOWS:
         rules.append(record(
-            f"streamscope:gateway_availability_errors:ratio_rate{w}",
+            AVAILABILITY_RATIO.format(w),
             f'sum by (job) (rate({OUTCOMES}{{origin="gateway",class="5xx"}}[{w}]))\n'
             f"/\nsum by (job) (rate({OUTCOMES}[{w}]))"))
     for w in WINDOWS:
         rules.append(record(
-            f"streamscope:gateway_overhead_slow:ratio_rate{w}",
+            OVERHEAD_SLOW_RATIO.format(w),
             f'1 - (\n  sum by (job) (rate({OVERHEAD}_bucket{{le="{OVERHEAD_LE}"}}[{w}]))\n'
             f"  /\n  sum by (job) (rate({OVERHEAD}_count[{w}]))\n)"))
     return rules
@@ -154,10 +204,10 @@ OURS = 'on (job, instance) (streamscope_proxy_build_info or streamscope_admin_bu
 def gateway_alerts():
     return [
         rule_alert(
-            "StreamscopeGatewayMetricsAbsent", "absent(streamscope_proxy_build_info)", for_="10m",
-            severity="warning", anchor="streamscopemetricsabsent",
+            "StreamscopeGatewayMetricsAbsent", "absent(streamscope_proxy_build_info)", for_=ABSENT_FOR,
+            severity="critical", anchor="streamscopemetricsabsent",
             summary="No gateway is reporting metrics",
-            description="Prometheus has scraped no gateway for 10 minutes: every gateway is down, or none is scraped."),
+            description=f"Prometheus has scraped no gateway for {ABSENT_WORDS}: every gateway is down, or none is scraped."),
         rule_alert(
             "StreamscopeAuditRecordsLost",
             "increase(streamscope_proxy_outbox_evicted_records_total[10m])\n"
@@ -168,14 +218,14 @@ def gateway_alerts():
                         "gateway's audit buffer ceiling, or dropped with AUDIT_FAIL_MODE=open."),
         rule_alert(
             "StreamscopeAuditOutboxNearCeiling",
-            "streamscope_proxy_outbox_bytes / (streamscope_proxy_outbox_max_bytes > 0) > 0.8",
+            f"streamscope_proxy_outbox_bytes / (streamscope_proxy_outbox_max_bytes > 0) > {OUTBOX_NEAR:g}",
             for_="10m", severity="warning", anchor="streamscopeauditoutboxnearceiling",
             summary="Audit buffer on {{ $labels.instance }} is {{ $value | humanizePercentage }} full",
             description="The gateway's audit buffer is near its ceiling (EDGE_OUTBOX_MAX_MB); past it the oldest "
                         "records are evicted and lost."),
         rule_alert(
             "StreamscopeAuditOutboxFull",
-            "streamscope_proxy_outbox_bytes / (streamscope_proxy_outbox_max_bytes > 0) > 0.95",
+            f"streamscope_proxy_outbox_bytes / (streamscope_proxy_outbox_max_bytes > 0) > {OUTBOX_FULL:g}",
             for_="5m", severity="critical", anchor="streamscopeauditoutboxnearceiling",
             summary="Audit buffer on {{ $labels.instance }} is {{ $value | humanizePercentage }} full",
             description="The gateway's audit buffer is at its ceiling: the oldest records are about to be evicted."),
@@ -189,10 +239,10 @@ def gateway_alerts():
                         "plane answered for none: the gateway cannot reach the admin API, or every share is refused."),
         rule_alert(
             "StreamscopeConfigSyncStale",
-            "time() - streamscope_proxy_config_synced_timestamp_seconds > 300",
+            f"time() - streamscope_proxy_config_synced_timestamp_seconds > {CONFIG_STALE_SECONDS}",
             for_="5m", severity="critical", anchor="streamscopeconfigsyncstale",
             summary="Gateway {{ $labels.instance }} has not held current configuration for {{ $value | humanizeDuration }}",
-            description="For over 5 minutes (or since it started) the gateway has not been told it holds everything "
+            description=f"For over {duration_words(f'{CONFIG_STALE_SECONDS // 60}m')} (or since it started) the gateway has not been told it holds everything "
                         "the control plane has for it: revoked keys and removed providers may still be served."),
         rule_alert(
             "StreamscopeConfigRefused",
@@ -253,7 +303,7 @@ def gateway_alerts():
                         "budget (WEB_FETCH_MEMORY_MIB) was busy or too small for the page."),
         rule_alert(
             "StreamscopeGatewayMemoryNearLimit",
-            "streamscope_proxy_memory_working_set_bytes / streamscope_proxy_memory_limit_bytes > 0.9",
+            f"streamscope_proxy_memory_working_set_bytes / streamscope_proxy_memory_limit_bytes > {MEMORY_NEAR:g}",
             for_="10m", severity="warning", anchor="streamscopememorynearlimit",
             summary="Gateway {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its memory limit",
             description="The gateway's working set is near its container limit; past it the container is killed."),
@@ -271,10 +321,10 @@ def worker_stall_expr():
 def admin_alerts():
     return [
         rule_alert(
-            "StreamscopeAdminMetricsAbsent", "absent(streamscope_admin_build_info)", for_="10m",
-            severity="warning", anchor="streamscopemetricsabsent",
+            "StreamscopeAdminMetricsAbsent", "absent(streamscope_admin_build_info)", for_=ABSENT_FOR,
+            severity="critical", anchor="streamscopemetricsabsent",
             summary="No admin API is reporting metrics",
-            description="Prometheus has scraped no admin API for 10 minutes: every replica is down, or none is scraped."),
+            description=f"Prometheus has scraped no admin API for {ABSENT_WORDS}: every replica is down, or none is scraped."),
         rule_alert(
             "StreamscopeAdminDegraded", "max by (job, instance) (streamscope_admin_degraded) == 1",
             for_="2m", severity="critical", anchor="streamscopeadmindegraded",
@@ -352,13 +402,13 @@ def admin_alerts():
             description="{{ $value | humanize }} notifications could not be delivered to their channel in 30 minutes."),
         rule_alert(
             "StreamscopeAdminMemoryNearLimit",
-            "streamscope_admin_memory_working_set_bytes / streamscope_admin_memory_limit_bytes > 0.9",
+            f"streamscope_admin_memory_working_set_bytes / streamscope_admin_memory_limit_bytes > {MEMORY_NEAR:g}",
             for_="10m", severity="warning", anchor="streamscopememorynearlimit",
             summary="Admin API {{ $labels.instance }} uses {{ $value | humanizePercentage }} of its memory limit",
             description="The admin API's working set is near its container limit; past it the container is killed."),
         rule_alert(
             "StreamscopeProcessRestarting",
-            f"changes(process_start_time_seconds[1h]) >= 2\nand {OURS}",
+            f"changes(process_start_time_seconds[1h]) >= {RESTARTS_PER_HOUR}\nand {OURS}",
             severity="warning", anchor="streamscopeprocessrestarting",
             summary="{{ $labels.job }} {{ $labels.instance }} restarted {{ $value }} times in an hour",
             description="The process started again at least twice in the last hour: it is crashing, or being "

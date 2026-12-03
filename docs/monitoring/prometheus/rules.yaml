@@ -152,7 +152,7 @@ groups:
         expr: "absent(streamscope_proxy_build_info)"
         for: "10m"
         labels:
-          severity: "warning"
+          severity: "critical"
         annotations:
           summary: "No gateway is reporting metrics"
           description: "Prometheus has scraped no gateway for 10 minutes: every gateway is down, or none is scraped."
@@ -298,7 +298,7 @@ groups:
         expr: "absent(streamscope_admin_build_info)"
         for: "10m"
         labels:
-          severity: "warning"
+          severity: "critical"
         annotations:
           summary: "No admin API is reporting metrics"
           description: "Prometheus has scraped no admin API for 10 minutes: every replica is down, or none is scraped."

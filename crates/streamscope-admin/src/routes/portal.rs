@@ -48,6 +48,10 @@ pub struct PortalMeResponse {
     /// only). `requests`: the Requests page (`GET /portal/audit` answers that
     /// 403). Held by the API whatever the portal shows.
     pub hidden_pages: Vec<super::portal_pages::PortalPage>,
+    /// Whether the caller may export a session (`/sessions/{id}/export`):
+    /// every workspace they act in is on a profile that allows it. Held by
+    /// the API whatever the portal shows.
+    pub session_export_allowed: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -280,11 +284,13 @@ pub async fn me(
     let provider_scope = user.key_workspace_id.or(q.workspace_id);
     let providers = accessible_providers(db.conn(), user_id, provider_scope).await?;
     let accounting_currency = crate::routes::pricing::accounting_currency(db.conn()).await;
+    let session_export_allowed = hidden.export_allowed();
     let hidden_pages = hidden.into_vec();
 
     Ok(Json(PortalMeResponse {
         accounting_currency,
         hidden_pages,
+        session_export_allowed,
         user: PortalUserDetail {
             id: user_id,
             email: detail.0,

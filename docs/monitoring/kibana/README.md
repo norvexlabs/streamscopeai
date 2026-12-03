@@ -3,16 +3,32 @@
 `streamscope-dashboards.ndjson` holds a data view and three dashboards for the Prometheus metrics the
 gateway and the admin API publish on their metrics listener (and `alert-rules.json` alerting rules, § 3):
 
-- **Streamscope AI — Overview**: the few signals that say healthy or not — request rate, the
-  share of requests that failed by whose doing (the gateway's, the upstream's, the client's),
-  gateway overhead, time to first token, active streams, dispatch queue and refusals, the audit
-  outbox (depth, evictions, drops), configuration sync age, open breakers, CPU and memory against
-  the limit per replica, a degraded admin API boot, admin API responses, database pool use and
-  wait, gateway replicas live and synced, and the background workers' runs.
-- **Streamscope AI — Gateway**: every gateway metric, one section per subsystem.
+- **Streamscope AI — Essential**: does anything need action now? Eight fleet-wide status tiles: each
+  turns red at a critical alert's limit; amber is an early sign below it (its subtitle states the
+  limit). Then requests by result and latency for context:
+
+  | Tile | Reads | Amber | Red |
+  |---|---|---|---|
+  | Gateways reporting | gateway replicas whose metrics arrived in the last 10 minutes | — | 0 |
+  | Server errors we cause (1h) | the gateways' own server errors (5xx) among the requests they ended (0 % with no request) | 0.1 % (the budget) | 1.44 % (14.4× the budget) |
+  | Requests slowed by the gateway (1h) | requests that spent over 65.536 ms in the gateway itself (approximate near the bound: Elasticsearch interpolates within the histogram's buckets; 0 % with no request) | 1 % (the budget) | 14.4 % (14.4× the budget) |
+  | Audit records lost (10m) | audit records evicted or dropped | — | above 0 |
+  | Audit buffer (fullest) | the fullest audit buffer against its ceiling (0 where no ceiling is set) | 80 % | 95 % |
+  | Config age (oldest) | time since the most out-of-date gateway held current configuration, each at its last scrape (one that has not synced since it started reads the time since it started, so a gateway that cannot sync turns red 5 minutes after it starts) | 2 min | 5 min |
+  | Control plane | 1 when an admin API replica booted degraded or none reports; replicas reporting beside it | — | 1 |
+  | Database waits timed out (10m) | requests that gave up waiting for a database connection | above 0 (its alert is a warning) | — |
+
+  The two share tiles turn red at 14.4× the budget over the last hour (the fast-burn alert's
+  limit). A tile reads its own window — the last hour, the last 10
+  minutes, or the last scrapes — at the end of the picked time range; the window holds only when the
+  range is at least that long (a shorter range shortens it).
+- **Streamscope AI — Gateway**: every gateway metric, in six groups — Traffic & errors (with
+  failures in five kinds: access, limits and load, request refused, provider, other), Latency &
+  queueing, Providers, Audit & sync, Tools, Resources — one section per subsystem within.
 - **Streamscope AI — Control plane**: every admin API metric, one section per subsystem.
 
-Each dashboard has a **Service** and a **Replica** control and links to the other two. The metric
+The Gateway and Control plane dashboards have a **Service** and a **Replica** control; Essential has
+none, being fleet-wide. Each dashboard links to the other two. The metric
 catalog the dashboards are built from — every family, its type, unit, labels and meaning — is
 [`../metrics.json`](../metrics.json).
 
@@ -136,14 +152,16 @@ curl -u <user> -H 'kbn-xsrf: true' \
 ```
 
 The data view (`Streamscope AI metrics`, over `metrics-prometheus.collector-*,metricbeat-*`) carries
-three runtime fields the dashboards chart — uptime, configuration sync age and time since each
-background worker last released its lock after a run — each the scrape time minus a timestamp the services publish.
+four runtime fields the dashboards chart — uptime, configuration sync age and time since each
+background worker last released its lock after a run, each the scrape time minus a timestamp the
+services publish, and the audit buffer's share of its ceiling.
 If your collector writes to other indices, edit the data view's index pattern after the import.
 
 ## 3. Alerting rules
 
-`alert-rules.json` holds Kibana alerting rules for the Overview's critical tiles, as Elasticsearch
-query rules in ES|QL, each raising an alert while a replica is in breach:
+`alert-rules.json` holds four Kibana alerting rules for conditions the Essential dashboard also
+shows, as Elasticsearch query rules in ES|QL, each raising an alert while a replica is in breach. The
+server-errors rule has a limit of its own (1 % over 15 minutes), not the tile's:
 
 | Rule | Fires when |
 |---|---|

@@ -44,6 +44,10 @@ export const load: LayoutServerLoad = async ({ locals }) => {
     // it, and it is re-read (`invalidateAll`) when a refusal or a refresh
     // finds it stale. The gateway withholds what is hidden whatever this says.
     portalHiddenPages: me?.hidden_pages ?? [],
+    // Whether the viewer may export a session (every workspace they act in
+    // allows it): the session page shows its Export button only then. The
+    // gateway refuses an export whatever this says.
+    portalSessionExport: me?.session_export_allowed ?? false,
     // Rides the identity payload rather than a call of its own: the portal has
     // no access to the admin settings endpoint the console reads this from.
     accountingCurrency: me?.accounting_currency ?? null,

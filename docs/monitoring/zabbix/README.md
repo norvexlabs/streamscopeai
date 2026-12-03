@@ -10,14 +10,64 @@ them chart, and raise what the Prometheus rules alert on:
 Each template reads its replica's metrics address with one HTTP agent item. Every metric is a
 dependent item cut from that read. A counter is stored as its rate per second. A histogram's buckets
 are found by low-level discovery, and its p50, p95 and p99 are calculated over them
-(`bucket_percentile`, over `{$STREAMSCOPE.PERCENTILE.WINDOW}`). Each template carries a dashboard:
-an **Overview** page with the signals that say healthy or not, then one page per subsystem. Its
+(`bucket_percentile`, over `{$STREAMSCOPE.PERCENTILE.WINDOW}`). Each template carries a dashboard
+(see [the dashboards](#the-dashboards) below). Its
 triggers follow the Prometheus rules' Streamscope alerts, each tagged `alert: <the Prometheus alert's
 name>` and `scope` (`availability`, `performance`, `capacity` or `security`), with a link to the alert's section of the Operator Guide. For PostgreSQL, link Zabbix's own
 PostgreSQL template to the database host instead of the rules' PostgreSQL alerts. The metric catalog the templates are built
 from is [`../metrics.json`](../metrics.json).
 
 **Minimum version:** Zabbix **7.0** (LTS). The file imports unchanged into later versions.
+
+## The dashboards
+
+Each template's dashboard opens on **Essential**: a line saying what the page is for, then status
+tiles that answer "does this replica need action now?". A tile's colour comes from its limits alone:
+it turns red at a critical alert's limit; amber is an early sign below it. The line under its value
+states those limits. A tile and the trigger it mirrors read the same limit, taken from the
+Prometheus rules.
+
+| Gateway tile | Value | Amber | Red |
+|---|---|---|---|
+| Metrics arriving | whether this replica's metrics were read in the last 10 minutes | no | — |
+| Server errors we cause (1h) | share of requests that ended in a server error the gateway caused | 0.1 % (the budget) | 1.44 % |
+| Slowed by the gateway (1h) | share of requests that spent more than 65.536 ms in the gateway itself | 1 % (the budget) | 14.4 % |
+| Audit records lost (10m) | audit records evicted at the buffer ceiling or dropped | — | above 0 |
+| Audit buffer | the audit buffer's size, of its ceiling | 80 % | 95 % |
+| Config age | time since the gateway last held the current configuration | 2 min | 5 min |
+
+| Control plane tile | Value | Amber | Red |
+|---|---|---|---|
+| Control plane | OK, Degraded (a start-up step failed) or No metrics (none read for 10 minutes) | No metrics | Degraded |
+| Database waits timed out (10m) | requests that gave up waiting for a database connection | above 0 | — |
+| Gateways not in sync | live gateways not holding the current configuration | above 0 | — |
+
+The two error-budget tiles are amber at the budget and red at 14.4× the budget over the last hour
+(the fast-burn alert's limit). The burn-rate triggers themselves read their own pairs of windows.
+
+A replica whose metrics stop arriving is amber, and its "No metrics" trigger a warning: one replica of
+several going quiet (a rollout, a scale-down) is no page. The Prometheus rules page when no replica
+of a service reports at all; Zabbix warns per host.
+
+Under the gateway's tiles, two graphs give the context: **Requests by result** (OK, client error,
+provider error, gateway error) and **Latency** (gateway overhead p99, time to first token p95).
+
+The gateway's detail pages each answer one question, with every metric on one of them:
+
+| Page | What it charts |
+|---|---|
+| Traffic & errors | requests by status, origin, surface and reason (beside the full list of reasons, **Failures by kind** sums them as access, limits & load, request refused, provider and other), durations, tokens |
+| Latency & queueing | the dispatch gate, engine readings, adaptive concurrency |
+| Providers | upstream health (circuit breakers), the response cache |
+| Audit & sync | the audit pipeline, configuration sync, session tracking, budget and rate counters |
+| Tools | the MCP gateway, web search and fetch |
+| Resources | version, uptime, restarts, CPU and memory |
+
+A page holding several subsystems prefixes each widget's title with its subsystem. The control
+plane's detail pages are its subsystems: admin API traffic, database, gateway fleet, background
+workers and process resources. A graph's legend names each series by the host, then a short name —
+`Failed: rate limit /s`, `Requests: provider error /s`; the item's key keeps the label names
+(`streamscope.proxy.request_outcomes.rate["reason=rate_limit"]`).
 
 ## 1. Import the templates
 
@@ -64,7 +114,7 @@ the pods yourself.
 - **One replica per dashboard.** A template dashboard shows the host it is opened on. For a view of
   every replica side by side, build a global dashboard whose Graph widgets select the hosts of your
   Streamscope host group and the item names the template defines (for example
-  `Request outcomes [class=5xx] per second`).
+  `Requests: 5xx /s`).
 - **Percentiles appear once a histogram has data.** A family that renders a series only once used
   (request duration, upstream duration, time to first token, MCP operations) gets its percentile
   items from discovery, when the first request of its kind arrives; until then its graphs are empty.
@@ -78,8 +128,9 @@ the pods yourself.
   reading the last values for ever, and the "No metrics" trigger says why. A problem already open
   then stays open, unknown, until the replica answers again.
 - **The slow burn windows (6 hours, 3 days) are read from Zabbix's hourly trends**, up to the last
-  full hour, which keeps days of readings out of the server's value cache. On a new host they read
-  "unknown" until the first full hour of trends is stored.
+  full hour, which keeps days of readings out of the server's value cache. On a new host, until the
+  first full hour of trends is stored, those triggers stay OK (the windows have nothing to read
+  yet); from then on they read whatever the window holds.
 - **Triggers are per replica.** A trigger reads its own host: the availability and overhead
   budgets, refused sign-ins and the other rates are held per replica, where some Prometheus rules
   sum a service's replicas. The worker-stall triggers are the exception: they read the fleet's
@@ -102,5 +153,7 @@ python3 -I docs/monitoring/zabbix/generate.py --check  # exit 1 if it is out of 
 ```
 
 The generator refuses a Prometheus pattern that reads a series, a label or a label value the catalog
-does not declare, a catalog family no dashboard page charts without a stated reason, a Prometheus alert with no
-trigger, and a trigger whose runbook is not a section of the Operator Guide.
+does not declare, a catalog family no dashboard page charts without a stated reason, a catalog
+category on no dashboard page, a request failure reason in none (or two) of the kinds **Failures by
+kind** sums, a Prometheus alert with no trigger, and a trigger whose runbook is not a section of the
+Operator Guide.

@@ -189,9 +189,10 @@ metrics:
     enabled: false
     # Extra labels, the ones your Prometheus selects rules by (e.g. release: prometheus).
     labels: {}
-  # The Overview, Gateway and Control plane Grafana dashboards, one ConfigMap
+  # The Essential, Gateway and Control plane Grafana dashboards, one ConfigMap
   # each, for Grafana's dashboard sidecar (kube-prometheus-stack's
-  # sidecar.dashboards). Each picks its Prometheus data source itself.
+  # sidecar.dashboards). Each picks its Prometheus data source itself. Two
+  # Essential tiles read the recording rules of prometheusRule above.
   grafanaDashboards:
     enabled: false
     # The label the sidecar watches (its `label` / `labelValue` settings).

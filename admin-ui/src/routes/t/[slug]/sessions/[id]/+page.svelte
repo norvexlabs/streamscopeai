@@ -7,4 +7,4 @@
   let { params }: PageProps = $props();
 </script>
 
-<SessionView plane={consolePlane} sessionId={params.id} />
+<SessionView plane={consolePlane} sessionId={params.id} exportAllowed />

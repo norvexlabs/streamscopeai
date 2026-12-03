@@ -29,6 +29,7 @@
   import SessionAlertBanner from '#lib/components/SessionAlertBanner.svelte';
   import SessionLinkList from '#lib/components/SessionLinkList.svelte';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
+  import SessionExportModal from '#lib/components/SessionExportModal.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
   type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
@@ -36,9 +37,12 @@
   interface Props {
     plane: BrowsePlane;
     sessionId: string;
+    /** Whether the Export button shows. The API decides whether an export is
+     *  allowed; this only spares a member a button that would be refused. */
+    exportAllowed: boolean;
   }
 
-  let { plane, sessionId }: Props = $props();
+  let { plane, sessionId, exportAllowed }: Props = $props();
 
   // svelte-ignore state_referenced_locally
   const p = plane;
@@ -65,6 +69,7 @@
   let viewMode = $state<'effective' | 'original'>('effective');
   let showPrior = $state(false);
   let diff = $state<DiffDetail | null>(null);
+  let exporting = $state(false);
 
   /** Web calls an LLM turn dispatched, by its `request_id`: `undefined` = not
    *  asked yet, `null` = loading, a list once loaded (empty on failure). */
@@ -235,6 +240,17 @@
             { value: 'rendered', label: m.browse_session_rendered() },
             { value: 'raw', label: m.browse_session_raw() },
           ]} />
+        {#if exportAllowed}
+          <button
+            type="button"
+            onclick={() => (exporting = true)}
+            class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors"
+            data-testid="session-export-button"
+          >
+            <Icon name="download" size="sm" tone="neutral" />
+            {m.session_export_button()}
+          </button>
+        {/if}
       </div>
     </div>
 
@@ -482,3 +498,12 @@
 </div>
 
 <DiffPanel {diff} onclose={() => (diff = null)} />
+
+{#if exporting}
+  <SessionExportModal
+    {sessionId}
+    fetchExport={(level) => p.exportSession(sessionId, viewedWorkspace(), level)}
+    carriesRaw={p.exportCarriesRaw}
+    onclose={() => (exporting = false)}
+  />
+{/if}

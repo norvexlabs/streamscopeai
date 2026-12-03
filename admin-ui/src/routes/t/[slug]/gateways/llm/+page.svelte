@@ -3195,6 +3195,13 @@
           <p class="text-[11px] text-(--text-secondary)">
             Fields are this model's native settings. Leave a field blank to pass the request value through untouched.
           </p>
+          {#if servers.find((s) => s.id === presetsModel?.server_id)?.provider === 'vllm'}
+            <p class="text-[11px] text-(--text-secondary)">
+              vLLM fills a field the request leaves out from the model's own <code>generation_config.json</code>
+              (the model creator's recommended sampling) unless the server was started with
+              <code>--generation-config vllm</code>. Set a field here only to override what clients send.
+            </p>
+          {/if}
 
           <div class="grid grid-cols-2 gap-3">
             {#if proto === 'anthropic_messages'}

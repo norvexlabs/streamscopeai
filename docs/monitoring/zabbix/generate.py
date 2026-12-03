@@ -7,9 +7,10 @@ one Zabbix host per replica. A template scrapes the replica's metrics address wi
 item; every metric is a dependent item cut from that scrape by a Prometheus pattern, summed over the
 label values a chart does not split by; a counter is stored as its rate. A histogram's buckets are
 found by low-level discovery, and its percentiles are calculated items over them
-(`bucket_percentile`). Each template carries a dashboard — an Overview page and one page per catalog
-category — charting what the Grafana and Kibana dashboards chart, and triggers for the alerts the
-Prometheus rules raise (each tagged with the Prometheus alert it follows).
+(`bucket_percentile`). Each template carries a dashboard — an Essential page of status tiles coloured
+by the limits their triggers share, then detail pages (the gateway's grouped by operator question,
+GATEWAY_GROUPS) — charting what the Grafana and Kibana dashboards chart, and triggers for the alerts
+the Prometheus rules raise (each tagged with the Prometheus alert it follows).
 
 Every Prometheus pattern reads catalog families only, by their exposition names (a histogram through
 its `_bucket` or `_count` series), with label values the catalog lists; a family the catalog lists
@@ -21,6 +22,7 @@ deterministic: an unchanged catalog regenerates byte-identical.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import pathlib
 import re
@@ -56,15 +58,45 @@ RECENT = "5m"
 ZERO_IF_NEGATIVE = {"type": "IN_RANGE", "parameters": ["0", ""], "error_handler": "CUSTOM_VALUE",
                     "error_handler_params": "0"}
 
-# The availability and overhead objectives of the Prometheus rules (prometheus/generate.py), per
-# replica here: 0.1 % of the requests a gateway ends may be its own server errors, and 99 % of
-# requests spend at most OVERHEAD_LE seconds in the gateway (one of the histogram's own bounds,
-# spelled as it is rendered).
-AVAILABILITY_BUDGET = 0.001
-OVERHEAD_BUDGET = 0.01
-OVERHEAD_LE = "0.065536"
-BURNS = [("fast", 14.4, "1h", "5m", "HIGH"), ("medium", 6, "6h", "30m", "HIGH"), ("slow", 1, "3d", "6h", "WARNING")]
+
+def _prometheus_rules():
+    """The Prometheus rules' generator, the one source of the objectives and alert limits."""
+    spec = importlib.util.spec_from_file_location("prometheus_rules", HERE.parent / "prometheus" / "generate.py")
+    module = importlib.util.module_from_spec(spec)
+    saved = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # leave no bytecode cache in the published tree
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = saved
+    return module
+
+
+PROM = _prometheus_rules()
+# The availability and overhead objectives, per replica here: the error budget is what the
+# objective leaves (rounded: 1 - 0.999 is not 0.001 in binary). OVERHEAD_LE is one of the
+# histogram's own bounds, spelled as it is rendered.
+AVAILABILITY_BUDGET = round(1 - PROM.AVAILABILITY_OBJECTIVE, 9)
+OVERHEAD_BUDGET = round(1 - PROM.OVERHEAD_OBJECTIVE, 9)
+OVERHEAD_LE = PROM.OVERHEAD_LE
+# (speed, factor, long window, short window, trigger priority): a critical burn is HIGH.
+BURNS = [(name.lower(), factor, long_w, short_w, "HIGH" if severity == "critical" else "WARNING")
+         for name, factor, long_w, short_w, severity, _ in PROM.BURNS]
+# An error-budget tile reads the last TILE_WINDOW and turns red at TILE_BURN × the budget: the
+# critical burn alert whose long window that is (the fast burn).
+TILE_WINDOW, TILE_BURN = PROM.TILE_WINDOW, PROM.TILE_BURN
 STALL_FACTOR = 3
+# The limits the Essential tiles and the triggers share, read from the Prometheus rules. A tile
+# turns red at a critical alert's limit; amber is an early sign below it. Literal numbers in the
+# output, not user macros: Zabbix reads a widget threshold as a number only, and a host-level macro
+# would then let a trigger move away from its tile.
+OUTBOX_WARN, OUTBOX_CRIT = round(PROM.OUTBOX_NEAR * 100), round(PROM.OUTBOX_FULL * 100)  # % of the ceiling
+CONFIG_AGE_CRIT = PROM.CONFIG_STALE_SECONDS  # seconds without a complete configuration sync
+CONFIG_AGE_WARN = PROM.CONFIG_AGE_EARLY_SECONDS  # the Config age tile's early sign; no alert reads it
+MEMORY_NEAR = round(PROM.MEMORY_NEAR * 100)  # % of the container's memory limit: warning
+RESTARTS = PROM.RESTARTS_PER_HOUR            # process starts within an hour: warning
+METRICS_ABSENT = PROM.ABSENT_FOR             # no exposition read for this long: the replica is not reporting
+ABSENT_WORDS = PROM.ABSENT_WORDS             # the same, in words
 
 # Colour by meaning, as on the Grafana and Kibana dashboards.
 GOOD, INFO, WARN, ALERT, BAD, MUTED, ODD = "56A64B", "3274D9", "F2CC0C", "FF9830", "E02F44", "B9A888", "A352CC"
@@ -90,6 +122,15 @@ VALUE_COLOURS = {
 QUANTILE_COLOURS = {50: GOOD, 95: WARN, 99: BAD}
 
 GRID = 72  # a Zabbix dashboard page is 72 columns wide
+
+INTRO = ("Needs action now?", "Each tile turns red at a critical alert's limit; amber is an early sign below it. "
+                                 "Details on the other pages.")
+# The gateway's detail pages, one per operator question, and the five kinds "Failures by kind" sums
+# (title, reasons, colour meaning): shared with the Grafana and Kibana dashboards, read from the
+# Prometheus rules' generator. Every reason the catalog lists but `ok` is in exactly one kind.
+GATEWAY_GROUPS = PROM.GATEWAY_GROUPS
+FAILURE_KINDS = PROM.FAILURE_KINDS
+MEANING_COLOURS = {"warn": WARN, "alert": ALERT, "odd": ODD, "bad": BAD, "muted": MUTED}
 
 
 def uuid_for(*parts):
@@ -127,15 +168,65 @@ class Pattern(str):
 
 
 class Graph:
-    def __init__(self, title, series, *, stack=False, bars=False, w=24, h=5, staircase=False):
+    def __init__(self, title, series, *, stack=False, bars=False, w=24, h=5, staircase=False, right=()):
+        """`right`: the indexes of the series read on the right Y axis (a scale of their own)."""
         self.title, self.series, self.stack, self.bars, self.w, self.h = title, series, stack, bars, w, h
-        self.staircase = staircase
+        self.staircase, self.right = staircase, set(right)
 
 
 class Tile:
-    def __init__(self, title, key, *, thresholds=None, colour=INFO, decimals=None, w=12, h=3):
-        self.title, self.key, self.thresholds, self.colour, self.w, self.h = title, key, thresholds or [], colour, w, h
-        self.decimals = decimals
+    """One item's last value. A status tile (thresholds given) is coloured by them alone, from `base`
+    up, and its `limit` line says where the colours change; any other tile keeps the theme's colour."""
+
+    def __init__(self, title, key, *, limit=None, base=None, thresholds=None, decimals=None, w=12, h=3):
+        if bool(thresholds) != bool(base):
+            raise SystemExit(f"generate.py: tile {title}: a status tile needs both a base colour and thresholds")
+        self.title, self.key, self.limit, self.base, self.w, self.h = title, key, limit, base, w, h
+        self.thresholds, self.decimals = thresholds or [], decimals
+
+
+class Note:
+    """A titled line of text across the page (an item value widget showing only its description).
+    Its header stays shown: a hidden one pops up over the page tabs above it on hover."""
+
+    def __init__(self, text, key, *, w=GRID, h=2):
+        (self.title, self.text), self.key, self.w, self.h = text, key, w, h
+
+
+class Row:
+    """Starts a new row on the page."""
+    w = h = 0
+
+
+# Item names: the word a family's series are named by, per label it is split by (None: unsplit),
+# where the family's own name reads poorly in a legend.
+LABEL_WORDS = {
+    ("streamscope_proxy_request_outcomes_total", None): "Requests ended",
+    ("streamscope_proxy_request_outcomes_total", "class"): "Requests",
+    ("streamscope_proxy_request_outcomes_total", "origin"): "Requests",
+    ("streamscope_proxy_request_outcomes_total", "surface"): "Requests",
+    ("streamscope_proxy_request_outcomes_total", "reason"): "Failed",
+    ("streamscope_proxy_requests_total", None): "Requests received",
+    ("streamscope_proxy_requests_total", "surface"): "Requests received",
+    ("streamscope_proxy_outbox_bytes", None): "Outbox size",
+    ("streamscope_proxy_outbox_max_bytes", None): "Outbox ceiling",
+    ("streamscope_proxy_cache_bytes", None): "Cache size",
+    ("streamscope_proxy_cache_max_bytes", None): "Cache ceiling",
+    ("streamscope_proxy_cpu_seconds_total", None): "CPU cores",
+    ("streamscope_admin_cpu_seconds_total", None): "CPU cores",
+}
+# Label values spelled for an operator, where the value itself is not plain English.
+VALUE_WORDS = {
+    ("origin", "none"): "OK", ("origin", "client"): "client error", ("origin", "upstream"): "provider error",
+    ("origin", "gateway"): "gateway error",
+}
+
+
+def value_words(label, value):
+    if value.startswith("{#"):
+        return value
+    words = VALUE_WORDS.get((label, value)) or value.replace("_", " ")
+    return " ".join(Template.ACRONYMS.get(w, w) for w in words.split(" "))
 
 
 def field(kind, name, value):
@@ -159,6 +250,7 @@ class Template:
         self.proto_names = {}
         self.pattern_protos = {}  # a percentile name pattern: the prototype name it is to match
         self.shown_refs = []
+        self.valuemaps = {}
         self.master = f"{self.prefix}.metrics"
         self.items[self.master] = {
             "uuid": uuid_for(self.host, self.master),
@@ -207,6 +299,22 @@ class Template:
         words = re.sub(r"_(seconds|bytes)$", "", self.short(name)).split("_")
         s = " ".join(self.ACRONYMS.get(w, w) for w in words)
         return s[:1].upper() + s[1:]
+
+    def series_name(self, name, matchers, suffix=""):
+        """A short item name for a series: the family's word (or its label's, from LABEL_WORDS), then
+        the matched values in plain words — `Failed: rate limit /s`. Item names are what a graph's
+        legend shows after the host name, so they stay short; the key keeps the label names."""
+        word = self.pretty(name)
+        if len(matchers) == 1:
+            word = LABEL_WORDS.get((name, matchers[0][0]), word)
+        elif not matchers:
+            word = LABEL_WORDS.get((name, None), word)
+        parts = []
+        for label, op, value in matchers:
+            spelled = [value_words(label, v) for v in value.split("|")]
+            text = " or ".join(spelled)
+            parts.append(("not " if op == "!=" else "") + text)
+        return word + (": " + ", ".join(parts) if parts else "") + suffix
 
     def fam(self, name):
         return self.cat.fam(self.svc, name)
@@ -263,20 +371,19 @@ class Template:
             return ""
         return "[" + ",".join(f'"{label}{op}{value}"' for label, op, value in matchers) + "]"
 
-    @staticmethod
-    def label_text(matchers):
-        return (" [" + ", ".join(f"{label}{op}{value}" for label, op, value in matchers) + "]") if matchers else ""
-
-    def rate(self, name, *matchers):
-        """A counter's per-second rate on this replica, summed over every label a matcher leaves free."""
+    def rate(self, name, *matchers, title=None, zero_when_absent=False):
+        """A counter's per-second rate on this replica, summed over every label a matcher leaves free
+        (`title` names it where the matched values make a poor name; `zero_when_absent` reads a
+        family the replica does not render, as on a degraded boot, as 0)."""
         f = self.fam(name)
         if f["type"] != "counter":
             raise SystemExit(f"generate.py: {name} is not a counter")
         units = {"bytes": "Bps", "seconds": ""}.get(f["unit"], "/s")
+        suffix = {"Bps": " B/s", "/s": " /s"}.get(units, "")
         return self.dependent(f"{self.prefix}.{self.short(name)}.rate{self.params(matchers)}",
-                              f"{self.pretty(name)}{self.label_text(matchers)} per second",
+                              (title + suffix) if title else self.series_name(name, matchers, suffix),
                               self.selector(name, matchers), family=name, rate=True, units=units, description=f["help"],
-                              category=f["category"], zero_when_absent=self.on_use(name),
+                              category=f["category"], zero_when_absent=zero_when_absent or self.on_use(name),
                               samples=f["samples"])
 
     def gauge(self, name, *matchers, zero_when_absent=False):
@@ -287,7 +394,7 @@ class Template:
         # a cgroup limit is left out where the cgroup sets none: read as 0, "no ceiling"
         zero_when_absent = zero_when_absent or (f["presence"] == "cgroup" and name.endswith("_limit_bytes"))
         return self.dependent(f"{self.prefix}.{self.short(name)}{self.params(matchers)}",
-                              f"{self.pretty(name)}{self.label_text(matchers)}", self.selector(name, matchers),
+                              self.series_name(name, matchers), self.selector(name, matchers),
                               family=name, units=self.item_units(name), description=f["help"], category=f["category"],
                               samples=f["samples"], zero_when_absent=zero_when_absent)
 
@@ -302,17 +409,20 @@ class Template:
         """A histogram's `_bucket` or `_count` series as a per-second rate (for an objective's share)."""
         f = self.fam(name)
         return self.dependent(f"{self.prefix}.{self.short(name)}{series}.rate{self.params(matchers)}",
-                              f"{self.pretty(name)} {series[1:]}{self.label_text(matchers)} per second",
+                              f"{self.pretty(name)} {series[1:]}"
+                              + "".join(f" {label} {value}" for label, _, value in matchers) + " /s",
                               self.selector(name, matchers, series), family=name, rate=True, units="/s",
                               description=f["help"],
                               category=f["category"], zero_when_absent=self.on_use(name))
 
-    def calc(self, short, name, formula, *, units="", description="", category):
+    def calc(self, short, name, formula, *, units="", description="", category, valuemap=None):
         item = {"name": name, "type": "CALCULATED", "delay": INTERVAL_MACRO, "value_type": "FLOAT"}
         if units:
             item["units"] = units
         item["params"] = formula
         item["description"] = description
+        if valuemap:
+            item["valuemap"] = {"name": self.valuemap(*valuemap)}
         if formula.startswith("bucket_percentile("):
             item["preprocessing"] = [ZERO_IF_NEGATIVE]
         item["tags"] = [{"tag": "component", "value": category}]
@@ -354,6 +464,11 @@ class Template:
             since = f"max({since},{self.fresh(self.gauge('process_start_time_seconds'))})"
         return self.calc(short, name, f"now()-{since}", units="s", description=description, category=category)
 
+    def valuemap(self, name, mappings):
+        if self.valuemaps.setdefault(name, mappings) != mappings:
+            raise SystemExit(f"generate.py: value map {name} defined twice, differently")
+        return name
+
     # Histograms.
 
     def bucket_rule(self, name, by=None):
@@ -369,14 +484,14 @@ class Template:
         if by:
             proto_key = f'{stem}["{{#LE}}","{{#V}}"]'
             sel = self.selector(name, (("le", "=", "{#LE}"), (by, "=", "{#V}")), "_bucket")
-            pname = f"{self.pretty(name)} bucket le={{#LE}} [{by}={{#V}}]"
+            pname = f"{self.pretty(name)} bucket le {{#LE}}: {{#V}}"
             key_js = f's.labels.le + "\\u0000" + s.labels.{by}'
             row_js = f"{{le: s.labels.le, v: s.labels.{by}}}"
             paths = [{"lld_macro": "{#LE}", "path": "$.le"}, {"lld_macro": "{#V}", "path": "$.v"}]
         else:
             proto_key = f'{stem}["{{#LE}}"]'
             sel = self.selector(name, (("le", "=", "{#LE}"),), "_bucket")
-            pname = f"{self.pretty(name)} bucket le={{#LE}}"
+            pname = f"{self.pretty(name)} bucket le {{#LE}}"
             key_js = "s.labels.le"
             row_js = "{le: s.labels.le}"
             paths = [{"lld_macro": "{#LE}", "path": "$.le"}]
@@ -432,7 +547,7 @@ class Template:
         for q in qs:
             suffix = f'["{by}={value}"]' if by else ""
             out[q] = self.calc(f"{self.short(name)}.p{q}{suffix}",
-                               f"{self.pretty(name)} p{q}" + (f" [{by}={value}]" if by else ""),
+                               f"{self.pretty(name)} p{q}" + (f": {value_words(by, value)}" if by else ""),
                                self.percentile_formula(stem, q, value), units="s",
                                description=f"The {q}th percentile over {WINDOW_MACRO}. {f['help']}",
                                category=f["category"])
@@ -449,8 +564,9 @@ class Template:
         for q in qs:
             if by:
                 key = f'{self.prefix}.calc.{self.short(name)}.p{q}["{by}={{#V}}"]'
-                pname = f"{self.pretty(name)} p{q} [{by}={{#V}}]"
-                out[q] = Pattern(f"{self.pretty(name)} p{q} [{by}=*]")
+                # the label stays in the name: two rules of one histogram split it by different labels
+                pname = f"{self.pretty(name)} p{q} by {value_words('', by)}: {{#V}}"
+                out[q] = Pattern(f"{self.pretty(name)} p{q} by {value_words('', by)}: *")
                 formula = self.percentile_formula(stem, q, "{#V}")
             else:
                 key = f'{self.prefix}.calc.{self.short(name)}.p{q}["{{#SCOPE}}"]'
@@ -565,8 +681,11 @@ def process_widgets(t, prefix):
     return [
         Tile("Running version", version, w=12),
         Tile("Uptime", uptime, w=12),
-        Tile("Restarts (1h)", restarts, colour=GOOD, thresholds=[(1, WARN), (2, BAD)], decimals=0, w=12),
-        Tile("Memory of limit", mem, colour=GOOD, thresholds=[(80, WARN), (90, BAD)], w=12),
+        Tile("Restarts (1h)", restarts, limit=f"amber at {RESTARTS} (warning alert)", base=GOOD,
+             thresholds=[(RESTARTS, WARN)],
+             decimals=0, w=12),
+        Tile("Memory of limit", mem, limit=f"amber at {MEMORY_NEAR} % (warning alert)", base=GOOD,
+             thresholds=[(MEMORY_NEAR, WARN)], w=12),
         Graph("CPU (cores)", [(t.rate(cpu), INFO)]),
         Graph("Memory of limit", [(mem, ALERT)]),
         Graph("Memory working set", [(t.gauge(ws), INFO), (t.gauge(lim), BAD)]),
@@ -586,6 +705,7 @@ def proxy_sections(t):
         rates_by(t, "Requests by status class", OUTCOMES, "class"),
         rates_by(t, "Failed requests by origin", OUTCOMES, "origin", values=ORIGINS, bars=True),
         Graph("Failure share by origin", [(shares[o], VALUE_COLOURS["origin"][o]) for o in ORIGINS]),
+        failure_kinds(t, reasons),
         rates_by(t, "Why requests failed", OUTCOMES, "reason", values=reasons, bars=True, w=48, h=6),
         rates_by(t, "Requests by surface", OUTCOMES, "surface", h=6),
         one(t, "Requests received", t.rate("streamscope_proxy_requests_total")),
@@ -710,45 +830,101 @@ def sync_age(t):
                  category="config_sync")
 
 
-def proxy_overview(t):
-    shares = origin_shares(t)
+def failure_kinds(t, reasons):
+    """Failed requests in the five FAILURE_KINDS; refuses a catalog reason in no kind, or in two."""
+    placed = [r for _, rs, _ in FAILURE_KINDS for r in rs]
+    missing = sorted(set(reasons) - set(placed))
+    twice = sorted({r for r in placed if placed.count(r) > 1})
+    if missing or twice or "ok" in placed:
+        raise SystemExit(f"generate.py: failure reasons in no kind: {missing}; in two: {twice}"
+                         + ("; ok is not a failure" if "ok" in placed else ""))
+    unknown = sorted({m for _, _, m in FAILURE_KINDS} - set(MEANING_COLOURS))
+    if unknown:
+        raise SystemExit(f"generate.py: failure kinds with a colour meaning this palette lacks: {unknown}")
+    return Graph("Failures by kind", [(t.rate(OUTCOMES, ("reason", "=~", "|".join(rs)), title=f"Failed: {kind}"),
+                                       MEANING_COLOURS[meaning]) for kind, rs, meaning in FAILURE_KINDS],
+                 bars=True, w=24, h=6)
+
+
+def server_errors_we_cause(t):
+    """The availability objective's errors: server errors the gateway itself caused."""
+    return t.rate(OUTCOMES, ("origin", "=", "gateway"), ("class", "=", "5xx"), title="Server errors we cause")
+
+
+def overhead_slow(t):
+    """(requests over OVERHEAD_LE of overhead per second, every request per second), for the overhead objective."""
+    ovh = "streamscope_proxy_overhead_seconds"
+    fast = t.hist_rate(ovh, "_bucket", ("le", "=", OVERHEAD_LE))
+    count = t.hist_rate(ovh, "_count")
+    slow = t.calc("overhead_slow_rate", f"Requests over {float(OVERHEAD_LE) * 1000:g} ms of overhead /s",
+                  f"(last(//{count})-last(//{fast}))/(count(//{count},{RECENT})>0)", units="/s",
+                  description=f"Requests that spent more than {OVERHEAD_LE} s in the gateway itself (provider time "
+                              "excluded), for the overhead objective.", category="request_lifecycle")
+    return slow, count
+
+
+def window_share(t, short, name, num, den, *, description, category):
+    """100 × num / den, each a rate averaged over TILE_WINDOW; none once den has had no value for RECENT."""
+    n, d = f"avg(//{num},{TILE_WINDOW})", f"avg(//{den},{TILE_WINDOW})"
+    return t.calc(short, name, f"100*{n}/({d}+({d}=0))/(count(//{den},{RECENT})>0)", units="%",
+                  description=f"{description} Over the last {PROM.duration_words(TILE_WINDOW)}.", category=category)
+
+
+def reporting(t, prefix):
+    """1 while the replica's exposition has been read in the last METRICS_ABSENT, else 0."""
+    info = t.gauge(prefix + "_build_info")
+    return t.calc("reporting", "Metrics arriving", f"count(//{info},{METRICS_ABSENT})>0",
+                  description=f"1 while this replica's metrics have been read in the last {ABSENT_WORDS}, else 0.",
+                  category="process",
+                  valuemap=("Streamscope yes or no", [("0", "No"), ("1", "Yes")]))
+
+
+def proxy_essential(t):
+    """The gateway's Essential page: the status tiles of the alerts that page, and two context graphs."""
+    info = t.gauge("streamscope_proxy_build_info")
+    total = t.rate(OUTCOMES)
+    errors = window_share(t, "server_error_share_1h", f"Server errors we cause ({TILE_WINDOW})", server_errors_we_cause(t), total,
+                          description="Share of finished requests that were server errors the gateway itself caused.",
+                          category="request_lifecycle")
+    slow, count = overhead_slow(t)
+    slowed = window_share(t, "overhead_slow_share_1h", f"Requests slowed by the gateway ({TILE_WINDOW})", slow, count,
+                          description=f"Share of requests that spent more than {OVERHEAD_LE} s in the gateway itself.",
+                          category="request_lifecycle")
+    ev, dr = "streamscope_proxy_outbox_evicted_records_total", "streamscope_proxy_audit_dropped_records_total"
+    lost = t.calc("audit_lost_10m", "Audit records lost in the last 10 minutes",
+                  f"600*(avg(//{t.rate(ev)},10m)+avg(//{t.rate(dr)},10m))/(count(//{t.rate(ev)},{RECENT})>0)",
+                  description="Audit records evicted at the buffer ceiling or dropped, over the last 10 minutes (the "
+                              "window of the audit-records-lost trigger).",
+                  category="audit_pipeline")
+    outbox = t.of_ceiling("outbox_share", "Audit outbox of ceiling", "streamscope_proxy_outbox_bytes",
+                          "streamscope_proxy_outbox_max_bytes", category="audit_pipeline")
+    avail, over = AVAILABILITY_BUDGET * 100, OVERHEAD_BUDGET * 100
+    tiles = [
+        Note(INTRO, info),
+        Row(),
+        Tile("Metrics arriving", reporting(t, "streamscope_proxy"),
+             # one replica of several going quiet warns: the fleet-wide absence is what pages
+             limit=f"amber after {ABSENT_WORDS} silent", base=WARN, thresholds=[(1, GOOD)], decimals=0),
+        Tile(f"Server errors we cause ({TILE_WINDOW})", errors,
+             limit=f"budget {avail:g} % · red at {TILE_BURN:g}× (fast burn)",
+             base=GOOD, thresholds=[(avail, WARN), (round(avail * TILE_BURN, 9), BAD)], decimals=2),
+        Tile(f"Slowed by the gateway ({TILE_WINDOW})", slowed,
+             limit=f"budget {over:g} % · red at {TILE_BURN:g}× (fast burn)",
+             base=GOOD, thresholds=[(over, WARN), (round(over * TILE_BURN, 9), BAD)], decimals=2),
+        Tile("Audit records lost (10m)", lost, limit="red above 0", base=GOOD, thresholds=[(0.5, BAD)], decimals=0),
+        Tile("Audit buffer", outbox, limit=f"amber at {OUTBOX_WARN} % · red at {OUTBOX_CRIT} %", base=GOOD,
+             thresholds=[(OUTBOX_WARN, WARN), (OUTBOX_CRIT, BAD)], decimals=1),
+        Tile("Config age", sync_age(t), limit=f"amber at {CONFIG_AGE_WARN // 60} min · red at {CONFIG_AGE_CRIT // 60} min",
+             base=GOOD, thresholds=[(CONFIG_AGE_WARN, WARN), (CONFIG_AGE_CRIT, BAD)], decimals=0),
+    ]
+    results = [("none", GOOD), ("client", WARN), ("upstream", ALERT), ("gateway", BAD)]
     ovh = t.percentiles("streamscope_proxy_overhead_seconds")
     ttft = t.discovered_percentiles("streamscope_proxy_time_to_first_token_seconds")
-    ev, dr = "streamscope_proxy_outbox_evicted_records_total", "streamscope_proxy_audit_dropped_records_total"
-    lost = t.calc("audit_lost_1h", "Audit records lost in the last hour",
-                  f"3600*(avg(//{t.rate(ev)},1h)+avg(//{t.rate(dr)},1h))/(count(//{t.rate(ev)},{RECENT})>0)",
-                  description="Audit records evicted at the buffer ceiling or dropped, over the last hour.",
-                  category="audit_pipeline")
-    mem = t.of_ceiling("memory_share", "Memory of limit", "streamscope_proxy_memory_working_set_bytes",
-                       "streamscope_proxy_memory_limit_bytes", category="process")
-    open_ = t.gauge("streamscope_proxy_upstream_breakers", ("state", "=", "open"))
-    sync = sync_age(t)
-    tiles = [
-        Tile("Requests", t.rate("streamscope_proxy_requests_total")),
-        Tile("Gateway failures", shares["gateway"], colour=GOOD, thresholds=[(1, WARN), (5, BAD)]),
-        Tile("Upstream failures", shares["upstream"], colour=GOOD, thresholds=[(2, WARN), (10, ALERT)]),
-        Tile("Client failures", shares["client"], colour=GOOD, thresholds=[(5, WARN)]),
-        Tile("Gateway overhead p99", ovh[99], colour=GOOD, thresholds=[(0.05, WARN), (0.25, BAD)]),
-        Tile("Audit records lost (1h)", lost, colour=GOOD, thresholds=[(1, BAD)], decimals=0),
-        Tile("Breakers open", open_, colour=GOOD, thresholds=[(1, ALERT)], decimals=0),
-        Tile("Config sync age", sync, colour=GOOD, thresholds=[(60, WARN), (300, BAD)]),
-        Tile("Memory of limit", mem, colour=GOOD, thresholds=[(80, WARN), (90, BAD)]),
-        Tile("Active streams", t.gauge("streamscope_proxy_active_streams"), decimals=0),
-        Tile("Dispatch queue depth", t.gauge("streamscope_proxy_dispatch_queue_depth"), decimals=0),
-        Tile("Audit outbox depth", t.gauge("streamscope_proxy_pending_audit_records"), decimals=0),
-    ]
     charts = [
-        rates_by(t, "Requests by status class", OUTCOMES, "class"),
-        rates_by(t, "Failed requests by origin", OUTCOMES, "origin", values=ORIGINS, bars=True),
-        Graph("Failure share by origin", [(shares[o], VALUE_COLOURS["origin"][o]) for o in ORIGINS]),
-        Graph("Gateway overhead", [(ovh[50], GOOD), (ovh[99], BAD)]),
-        Graph("Time to first token", [(ttft[50], GOOD), (ttft[95], WARN)]),
-        rates_by(t, "Dispatch refusals", "streamscope_proxy_dispatch_refused_total", "reason", bars=True),
-        gauges_by(t, "Breakers out of rotation", "streamscope_proxy_upstream_breakers", "state", stack=True),
-        Graph("Audit records evicted or dropped", [(t.rate(ev), BAD), (t.rate(dr), ALERT)], bars=True),
-        one(t, "Config sync age", sync, ALERT),
-        Graph("CPU (cores)", [(t.rate("streamscope_proxy_cpu_seconds_total"), INFO)]),
-        Graph("Memory of limit", [(mem, ALERT)]),
+        Graph("Requests by result", [(t.rate(OUTCOMES, ("origin", "=", o)), c) for o, c in results], stack=True, w=36),
+        # overhead in milliseconds, time to first token in seconds: each on an axis of its own
+        Graph("Latency: overhead p99 (left), time to first token p95 (right)", [(ovh[99], BAD), (ttft[95], WARN)],
+              w=36, right=(1,)),
     ]
     return tiles + charts
 
@@ -787,7 +963,7 @@ def admin_sections(t):
     refused_by_method = [(t.rate(AUTH, ("method", "=", m), ("result", "=~", "refused|rate_limited")), PALETTE[i])
                          for i, m in enumerate(t.cat.label_values(A, AUTH, "method"))]
     sec["admin_http"] = [
-        Tile("Admin API degraded", degraded, colour=GOOD, thresholds=[(1, BAD)], decimals=0),
+        Tile("Degraded boot", degraded, limit="red at 1", base=GOOD, thresholds=[(1, BAD)], decimals=0),
         Graph("Degraded boot", [(degraded, BAD)], w=12, staircase=True),
         rates_by(t, "Responses by status class", "streamscope_admin_http_responses_total", "class", w=48),
         quantiles("Response time", t.percentiles("streamscope_admin_http_request_duration_seconds"), w=36),
@@ -832,45 +1008,43 @@ def admin_sections(t):
     return sec
 
 
-def synced_share(t):
-    inst = "streamscope_admin_edge_instances"
-    return t.share("gateways_synced", "Gateways synced (of live)", t.gauge(inst, ("state", "=", "synced")),
-                   t.gauge(inst, ("state", "=", "live")),
-                   description="Of the live gateway replicas, those holding the current configuration.",
-                   category="edge_fleet", gauges=True)
-
-
-def admin_overview(t):
+def admin_essential(t):
+    """The control plane's Essential page: the status tiles of the alerts that page."""
     degraded = t.gauge("streamscope_admin_degraded")
-    resp = "streamscope_admin_http_responses_total"
-    server_errors = t.share("server_error_share", "Admin API server error share",
-                            t.rate(resp, ("class", "=", "5xx")), t.rate(resp),
-                            description="Share of admin API responses that are server errors.", category="admin_http")
-    mem = t.of_ceiling("memory_share", "Memory of limit", "streamscope_admin_memory_working_set_bytes",
-                       "streamscope_admin_memory_limit_bytes", category="process")
-    wait = t.percentiles(ACQ, by="pool", value="tenant")
-    tiles = [
-        Tile("Admin API degraded", degraded, colour=GOOD, thresholds=[(1, BAD)], decimals=0),
-        Tile("Server errors", server_errors, colour=GOOD, thresholds=[(1, WARN), (5, BAD)]),
-        Tile("Database pool in use", pool_in_use(t), colour=GOOD, thresholds=[(80, WARN), (95, BAD)]),
-        Tile("Pool wait p95 (tenant)", wait[95], colour=GOOD, thresholds=[(0.05, WARN), (0.5, BAD)]),
-        Tile("Gateways synced", synced_share(t), colour=BAD, thresholds=[(99, GOOD)]),
-        Tile("Memory of limit", mem, colour=GOOD, thresholds=[(80, WARN), (90, BAD)]),
+    state = t.calc("control_plane_state", "Control plane state",
+                   f"2*(count(//{degraded},{METRICS_ABSENT})=0)"
+                   f"+(count(//{degraded},2m)>0 and count(//{degraded},2m,\"eq\",\"1\")=count(//{degraded},2m))",
+                   description=f"0 when the replica serves, 1 when it booted degraded (for 2 minutes), 2 when no "
+                               f"metrics were read from it for {ABSENT_WORDS}.", category="admin_http",
+                   valuemap=("Streamscope control plane state", [("0", "OK"), ("1", "Degraded"), ("2", "No metrics")]))
+    # rendered only on a normal boot: a degraded replica reads 0 here, not an unsupported tile
+    timeouts = t.rate("streamscope_admin_db_pool_acquire_timeouts_total", zero_when_absent=True)
+    waits = t.calc("db_waits_timed_out_10m", "Database waits timed out (10m)",
+                   f"600*avg(//{timeouts},10m)/(count(//{timeouts},{RECENT})>0)",
+                   description="Requests that gave up waiting for a database connection, over the last 10 minutes.",
+                   category="database")
+    return [
+        Note(INTRO, t.gauge("streamscope_admin_build_info")),
+        Row(),
+        # 1 Degraded is critical (red); 2 No metrics is this replica alone going quiet (amber): the
+        # fleet-wide absence is what pages
+        Tile("Control plane", state, limit=f"red when degraded · amber after {ABSENT_WORDS} without metrics",
+             base=GOOD, thresholds=[(1, BAD), (2, WARN)], decimals=0, w=24),
+        # its trigger is a warning: amber, never red
+        Tile("Database waits timed out (10m)", waits, limit="amber above 0", base=GOOD, thresholds=[(0.5, WARN)],
+             decimals=0, w=24),
+        Tile("Gateways not in sync", gateways_behind(t), limit="live gateways without the current configuration · "
+             "amber above 0", base=GOOD, thresholds=[(1, WARN)], decimals=0, w=24),
     ]
-    locks = t.cat.label_values(t.svc, LOCK_ACQ, "lock")
-    ages = worker_ages(t)
-    charts = [
-        rates_by(t, "Responses by status class", resp, "class"),
-        one(t, "Database pool in use (of ceiling)", pool_in_use(t), ALERT),
-        gauges_by(t, "Gateway replicas live and synced", "streamscope_admin_edge_instances", "state"),
-        Graph("Worker runs started here", [(t.rate(LOCK_ACQ, ("lock", "=", lk), ("result", "=", "won")), PALETTE[i])
-                                           for i, lk in enumerate(locks)], bars=True, w=36),
-        Graph("Time since each worker last released its lock here", [(ages[lk], PALETTE[i]) for i, lk in enumerate(locks)],
-              w=36),
-        Graph("CPU (cores)", [(t.rate("streamscope_admin_cpu_seconds_total"), INFO)], w=36),
-        Graph("Memory of limit", [(mem, ALERT)], w=36),
-    ]
-    return tiles + charts
+
+
+def gateways_behind(t):
+    inst = "streamscope_admin_edge_instances"
+    live, synced = t.gauge(inst, ("state", "=", "live")), t.gauge(inst, ("state", "=", "synced"))
+    return t.calc("gateways_not_synced", "Live gateways not holding the current configuration",
+                  f"{t.fresh(live)}-{t.fresh(synced)}",
+                  description="Live gateway replicas that do not hold the current configuration.",
+                  category="edge_fleet")
 
 
 # ── Triggers ────────────────────────────────────────────────────────────────
@@ -887,11 +1061,19 @@ def window_text(window):
 
 
 def ratio_over(t, num, den, window):
+    """num / den over the window. Over a trend window it is guarded: trendavg fails ("not enough
+    data") until an item has its first hourly trend, so the ratio is preceded by `trendcount(…)>0 and`
+    for both items — `0 and <unknown>` is 0, so a host too new to have trends evaluates OK instead
+    of in error, and from its first trend on the expression is the unguarded one."""
     def mean(key):
         if window in TREND_WINDOWS:
             return f"trendavg({t.ref(key)},{TREND_WINDOWS[window]}:now/h)"
         return f"avg({t.ref(key)},{window})"
-    return f"{mean(num)}/({mean(den)}+({mean(den)}=0))"
+    ratio = f"{mean(num)}/({mean(den)}+({mean(den)}=0))"
+    if window not in TREND_WINDOWS:
+        return ratio
+    guard = " and ".join(f"trendcount({t.ref(k)},{TREND_WINDOWS[window]}:now/h)>0" for k in (num, den))
+    return f"{guard} and {ratio}"
 
 
 def burn_triggers(t, alert_stem, what, num, den, budget, anchor):
@@ -910,35 +1092,32 @@ def common_triggers(t, svc_word, prefix):
     info = t.gauge("process_start_time_seconds")
     # build_info is rendered on every boot, degraded included, and stored on every read.
     t.trigger(f"Streamscope{'Gateway' if t.svc == 'proxy' else 'Admin'}MetricsAbsent",
-              f"No metrics from this {svc_word} for 10 minutes",
-              f"nodata({t.ref(t.gauge(prefix + '_build_info'))},10m)=1",
+              f"No metrics from this {svc_word} for {ABSENT_WORDS}",
+              f"nodata({t.ref(t.gauge(prefix + '_build_info'))},{METRICS_ABSENT})=1",
+              # WARNING per host: Prometheus pages only when no replica of the service reports at all
               priority="WARNING", anchor="streamscopemetricsabsent",
-              description=f"Zabbix has read no exposition from this {svc_word} replica for 10 minutes: it is down, "
+              description=f"Zabbix has read no exposition from this {svc_word} replica for "
+                          f"{ABSENT_WORDS}: it is down, "
                           "or its metrics address is not reachable from Zabbix.")
     mem = t.of_ceiling("memory_share", "Memory of limit", f"{prefix}_memory_working_set_bytes",
                        f"{prefix}_memory_limit_bytes", category="process")
     t.trigger(f"Streamscope{'Gateway' if t.svc == 'proxy' else 'Admin'}MemoryNearLimit",
-              f"{svc_word.capitalize()} uses over 90% of its memory limit",
-              f"min({t.ref(mem)},10m)>90", priority="WARNING", anchor="streamscopememorynearlimit", scope="capacity",
+              f"{svc_word.capitalize()} uses over {MEMORY_NEAR}% of its memory limit",
+              f"min({t.ref(mem)},10m)>{MEMORY_NEAR}", priority="WARNING", anchor="streamscopememorynearlimit", scope="capacity",
               description=f"The {svc_word}'s working set is near its container limit; past it the container is killed.")
-    t.trigger("StreamscopeProcessRestarting", f"{svc_word.capitalize()} restarted at least twice in an hour",
-              f"changecount({t.ref(info)},1h)>=2", priority="WARNING", anchor="streamscopeprocessrestarting",
-              description="The process started again at least twice in the last hour: it is crashing, or being "
+    times = {1: "once", 2: "twice"}.get(RESTARTS, f"{RESTARTS} times")
+    t.trigger("StreamscopeProcessRestarting", f"{svc_word.capitalize()} restarted at least {times} in an hour",
+              f"changecount({t.ref(info)},1h)>={RESTARTS}", priority="WARNING", anchor="streamscopeprocessrestarting",
+              description=f"The process started again at least {times} in the last hour: it is crashing, or being "
                           "killed (memory limit, failed liveness).")
 
 
 def proxy_triggers(t):
-    gw5xx = t.rate(OUTCOMES, ("origin", "=", "gateway"), ("class", "=", "5xx"))
+    gw5xx = server_errors_we_cause(t)
     total = t.rate(OUTCOMES)
     burn_triggers(t, "Availability", "availability", gw5xx, total, AVAILABILITY_BUDGET,
                   "streamscopegatewayavailabilityburn")
-    ovh = "streamscope_proxy_overhead_seconds"
-    fast = t.hist_rate(ovh, "_bucket", ("le", "=", OVERHEAD_LE))
-    count = t.hist_rate(ovh, "_count")
-    slow = t.calc("overhead_slow_rate", f"Requests over {OVERHEAD_LE}s of overhead per second",
-                  f"(last(//{count})-last(//{fast}))/(count(//{count},{RECENT})>0)", units="/s",
-                  description=f"Requests that spent more than {OVERHEAD_LE} s in the gateway itself (provider time "
-                              "excluded), for the overhead objective.", category="request_lifecycle")
+    slow, count = overhead_slow(t)
     burn_triggers(t, "Overhead", "overhead", slow, count, OVERHEAD_BUDGET, "streamscopegatewayoverheadburn")
     common_triggers(t, "gateway", "streamscope_proxy")
     ev, dr = t.rate("streamscope_proxy_outbox_evicted_records_total"), t.rate("streamscope_proxy_audit_dropped_records_total")
@@ -949,10 +1128,10 @@ def proxy_triggers(t):
                           "ceiling, or dropped with AUDIT_FAIL_MODE=open.")
     outbox = t.of_ceiling("outbox_share", "Audit outbox of ceiling", "streamscope_proxy_outbox_bytes",
                           "streamscope_proxy_outbox_max_bytes", category="audit_pipeline")
-    t.trigger("StreamscopeAuditOutboxFull", "Audit buffer over 95% full", f"min({t.ref(outbox)},5m)>95",
+    t.trigger("StreamscopeAuditOutboxFull", f"Audit buffer over {OUTBOX_CRIT}% full", f"min({t.ref(outbox)},5m)>{OUTBOX_CRIT}",
               priority="HIGH", anchor="streamscopeauditoutboxnearceiling", scope="capacity",
               description="The gateway's audit buffer is at its ceiling: the oldest records are about to be evicted.")
-    t.trigger("StreamscopeAuditOutboxNearCeiling", "Audit buffer over 80% full", f"min({t.ref(outbox)},10m)>80",
+    t.trigger("StreamscopeAuditOutboxNearCeiling", f"Audit buffer over {OUTBOX_WARN}% full", f"min({t.ref(outbox)},10m)>{OUTBOX_WARN}",
               priority="WARNING", anchor="streamscopeauditoutboxnearceiling", scope="capacity",
               description="The gateway's audit buffer is near its ceiling (EDGE_OUTBOX_MAX_MB); past it the oldest "
                           "records are evicted and lost.")
@@ -963,11 +1142,13 @@ def proxy_triggers(t):
               anchor="streamscopeauditoutboxnotdraining",
               description="Audit records have waited in the gateway's buffer for 20 minutes while the control plane "
                           "answered for none: the gateway cannot reach the admin API, or every share is refused.")
-    t.trigger("StreamscopeConfigSyncStale", "Gateway has not held current configuration for 5 minutes",
-              f"min({t.ref(sync_age(t))},5m)>300", priority="HIGH", anchor="streamscopeconfigsyncstale",
-              description="For over 5 minutes (or, when it has not synced since it started, for 5 minutes past its "
-                          "fifth) the gateway has not been told it holds everything the control plane has for it: "
-                          "revoked keys and removed providers may still be served.")
+    stale, hold = PROM.duration_words(f"{CONFIG_AGE_CRIT // 60}m"), "5m"
+    t.trigger("StreamscopeConfigSyncStale", f"Gateway has not held current configuration for {stale}",
+              f"min({t.ref(sync_age(t))},{hold})>{CONFIG_AGE_CRIT}", priority="HIGH", anchor="streamscopeconfigsyncstale",
+              description=f"Throughout the last {PROM.duration_words(hold)}, the gateway's configuration has been over "
+                          f"{stale} old (counted from its start when it has not synced since it started): it has not "
+                          "been told it holds everything the control plane has for it, so revoked keys and removed "
+                          "providers may still be served.")
     t.trigger("StreamscopeConfigRefused", "Gateway refused configuration it could not read",
               f"max({t.ref(t.rate('streamscope_proxy_config_refused_bodies_total'))},15m)>0", priority="WARNING",
               anchor="streamscopeconfigrefused",
@@ -993,7 +1174,7 @@ def proxy_triggers(t):
                           "could serve them is busy.")
     wait = "streamscope_proxy_dispatch_wait_seconds"
     stem = t.bucket_rule(wait, "outcome")
-    wait95 = t.calc('dispatch_wait.p95_10m["outcome=dispatched"]', "Dispatch wait p95 over 10 minutes [outcome=dispatched]",
+    wait95 = t.calc('dispatch_wait.p95_10m["outcome=dispatched"]', "Dispatch wait p95 over 10 minutes: dispatched",
                     t.percentile_formula(stem, 95, "dispatched", "10m"), units="s",
                     description="The 95th percentile over 10 minutes of the time dispatched requests waited at the gate.",
                     category="dispatch_gate")
@@ -1066,12 +1247,7 @@ def admin_triggers(t):
               priority="WARNING", anchor="streamscopeedgeingestrejected",
               description="Audit shares from the gateways were refused in the last 15 minutes; the console's "
                           "notifications name what was refused.")
-    inst = "streamscope_admin_edge_instances"
-    live, synced = t.gauge(inst, ("state", "=", "live")), t.gauge(inst, ("state", "=", "synced"))
-    behind = t.calc("gateways_not_synced", "Live gateways not holding the current configuration",
-                    f"{t.fresh(live)}-{t.fresh(synced)}",
-                    description="Live gateway replicas that do not hold the current configuration.",
-                    category="edge_fleet")
+    behind = gateways_behind(t)
     t.trigger("StreamscopeGatewaysNotSynced", "Live gateways not holding the current configuration",
               f"min({t.ref(behind)},10m)>0", priority="WARNING", anchor="streamscopegatewaysnotsynced",
               description="Fewer gateway replicas hold the current configuration than are live, for 10 minutes.")
@@ -1121,20 +1297,31 @@ NOT_TRANSLATED = {}
 
 def widget(t, w, x, y):
     base = {"x": str(x), "y": str(y), "width": str(w.w), "height": str(w.h)}
+    if isinstance(w, Note):
+        # description only (show 1), left-aligned and vertically centred
+        fields = [field("ITEM", "itemid.0", {"host": t.host, "key": w.key}), field("INTEGER", "show.0", "1"),
+                  field("STRING", "description", w.text), field("INTEGER", "desc_h_pos", "0"),
+                  field("INTEGER", "desc_v_pos", "1"), field("INTEGER", "desc_size", "25")]
+        return dict({"type": "item", "name": w.title}, **base, fields=fields)
     if isinstance(w, Tile):
         t.shown_refs.append(w.key)
-        item = t.items[w.key]
-        fields = [field("ITEM", "itemid.0", {"host": t.host, "key": w.key}),
-                  field("INTEGER", "show.0", "1"), field("INTEGER", "show.1", "2"),
-                  field("STRING", "description", w.title), field("STRING", "bg_color", w.colour)]
+        if t.items[w.key].get("value_type") == "CHAR" and w.base:
+            raise SystemExit(f"generate.py: tile {w.title}: a text item cannot be a status tile")
+        # the value (show 2), and under it the line naming the limits (show 1, the description)
+        fields = [field("ITEM", "itemid.0", {"host": t.host, "key": w.key}), field("INTEGER", "show.0", "2")]
+        if w.limit:
+            fields += [field("INTEGER", "show.1", "1"), field("STRING", "description", w.limit),
+                       field("INTEGER", "desc_size", "11"), field("INTEGER", "desc_v_pos", "2")]
         if w.decimals is not None:
             fields.append(field("INTEGER", "decimal_places", str(w.decimals)))
+        if t.items[w.key].get("value_type") == "CHAR":
+            fields.append(field("INTEGER", "value_size", "20"))  # a version string is wider than a number
+        if w.base:
+            fields.append(field("STRING", "bg_color", w.base))
         for i, (value, colour) in enumerate(w.thresholds):
             fields += [field("STRING", f"thresholds.{i}.color", colour),
                        field("STRING", f"thresholds.{i}.threshold", f"{value:g}")]
-        if item.get("value_type") == "CHAR":
-            fields = [f for f in fields if f["name"] != "bg_color"]
-        return dict({"type": "item", "name": w.title, "hide_header": "YES"}, **base, fields=fields)
+        return dict({"type": "item", "name": w.title}, **base, fields=fields)
     fields = []
     for i, (ref, colour) in enumerate(w.series):
         t.shown_refs.append(ref)
@@ -1150,6 +1337,8 @@ def widget(t, w, x, y):
                 raise SystemExit(f"generate.py: {w.title}: no item {ref}")
             pattern = t.items[ref]["name"]
         fields += [field("STRING", f"ds.{i}.items.0", pattern), field("STRING", f"ds.{i}.color", colour)]
+        if i in w.right:
+            fields.append(field("INTEGER", f"ds.{i}.axisy", "1"))
         kind = 3 if w.bars else (2 if w.staircase else 0)
         if kind:
             fields.append(field("INTEGER", f"ds.{i}.type", str(kind)))
@@ -1159,12 +1348,14 @@ def widget(t, w, x, y):
             fields.append(field("INTEGER", f"ds.{i}.fill", "5"))
         elif not w.bars:
             fields.append(field("INTEGER", f"ds.{i}.fill", "0"))
-    # Zabbix prefixes each legend entry with the host name: one column keeps the item name readable
-    # for a few series, more columns keep a long list short.
-    # A pattern data set names as many items as discovery made: give it room for a long list.
+    # Zabbix prefixes each legend entry with the host name: a column needs about 16 grid units to show
+    # "host: item name" whole, so a column is added only where the widget is that wide, and only to
+    # keep a long list short. A pattern data set names as many items as discovery made: give it room.
     entries = sum(8 if isinstance(ref, Pattern) else 1 for ref, _ in w.series)
-    columns = 1 if entries <= 4 else (2 if entries <= 8 else 3)
+    columns = 1 if entries <= 4 else max(1, min(w.w // 16, -(-entries // 4)))
     lines = max(1, min(10, -(-entries // columns)))
+    if w.right:
+        fields.append(field("STRING", "righty_min", "0"))
     fields += [field("STRING", "lefty_min", "0"), field("INTEGER", "simple_triggers", "1"),
                field("INTEGER", "legend_lines", str(lines)), field("INTEGER", "legend_columns", str(columns))]
     return dict({"type": "svggraph", "name": w.title}, **base, fields=fields)
@@ -1173,28 +1364,47 @@ def widget(t, w, x, y):
 def page(t, name, widgets):
     out, x, y, row_h = [], 0, 0, 0
     for w in widgets:
-        if x + w.w > GRID:
+        if isinstance(w, Row) or x + w.w > GRID:
             x, y, row_h = 0, y + row_h, 0
+        if isinstance(w, Row):
+            continue
         out.append(widget(t, w, x, y))
         x += w.w
         row_h = max(row_h, w.h)
     return {"name": name, "widgets": out}
 
 
-def dashboard(t, overview, sections):
-    pages = [page(t, "Overview", overview)]
+def titled(category, widgets):
+    """A category's widgets on a page it shares: each title prefixed by the category's, each category
+    starting a row of its own."""
+    for w in widgets:
+        w.title = f"{category} · {w.title}"
+    return [Row()] + widgets
+
+
+def dashboard(t, essential, sections):
+    pages = [page(t, "Essential", essential)]
     known = {c["id"]: c for c in t.cat.categories}
-    order = [c["id"] for c in sorted((c for c in t.cat.categories if c["service"] == t.svc),
-                                     key=lambda c: c["id"] == "process")]
     if set(sections) - set(known):
         raise SystemExit(f"generate.py: sections with no catalog category: {sorted(set(sections) - set(known))}")
-    if "process" not in order:
-        order.append("process")  # the catalog lists the process category once, under the gateway
-    if set(sections) - set(order):
-        raise SystemExit(f"generate.py: sections on no page: {sorted(set(sections) - set(order))}")
-    for cid in order:
-        if cid in sections:
-            pages.append(page(t, known[cid]["title"], sections[cid]))
+    if t.svc == "proxy":
+        groups = GATEWAY_GROUPS
+    else:
+        # the control plane's few categories keep a page each, its process resources last
+        own = sorted((c["id"] for c in t.cat.categories if c["service"] == t.svc), key=lambda c: c == "process")
+        groups = [(known[c]["title"], [c]) for c in own + (["process"] if "process" not in own else [])]
+    grouped = [c for _, cs in groups for c in cs]
+    if set(grouped) - set(known):
+        raise SystemExit(f"generate.py: groups naming no catalog category: {sorted(set(grouped) - set(known))}")
+    service_categories = {c["id"] for c in t.cat.categories if c["service"] == t.svc} | {"process"}
+    if (service_categories | set(sections)) - set(grouped):
+        raise SystemExit(f"generate.py: sections on no page: {sorted((service_categories | set(sections)) - set(grouped))}")
+    for title, cids in groups:
+        cids = [c for c in cids if c in sections]
+        if len(cids) == 1:
+            pages.append(page(t, title, sections[cids[0]]))
+        elif cids:
+            pages.append(page(t, title, [w for c in cids for w in titled(known[c]["title"], sections[c])]))
     return {"uuid": uuid_for(t.host, "dashboard"), "name": t.dashboard_name, "display_period": "60",
             "auto_start": "NO", "pages": pages}
 
@@ -1223,13 +1433,13 @@ def macros(svc):
     return [m for m in out if svc == "admin" or m["macro"] != FLEET_MACRO]
 
 
-def template_object(t, overview, sections):
+def template_object(t, essential, sections):
     items = [t.items[k] for k in sorted(t.items)]
     ordered = []
     for i in items:
         o = {"uuid": i["uuid"], "name": i["name"], "type": i["type"], "key": i["key"]}
         for k in ("delay", "history", "value_type", "trends", "units", "params", "description", "timeout", "url",
-                  "preprocessing", "master_item", "tags"):
+                  "preprocessing", "master_item", "tags", "valuemap"):
             if i.get(k) not in (None, ""):
                 o[k] = i[k]
         ordered.append(o)
@@ -1244,7 +1454,10 @@ def template_object(t, overview, sections):
         "discovery_rules": rules,
         "tags": [{"tag": "class", "value": "application"}, {"tag": "target", "value": "streamscope"}],
         "macros": macros(t.svc),
-        "dashboards": [dashboard(t, overview, sections)],
+        "dashboards": [dashboard(t, essential, sections)],
+        "valuemaps": [{"uuid": uuid_for(t.host, "valuemap", name), "name": name,
+                       "mappings": [{"value": v, "newvalue": text} for v, text in mappings]}
+                      for name, mappings in sorted(t.valuemaps.items())],
     }
 
 
@@ -1312,6 +1525,43 @@ def check_runbooks(urls):
         raise SystemExit(f"generate.py: runbooks with no Operator Guide section: {missing}")
 
 
+def call_args(expr, start):
+    """The text between the parenthesis opening at `start` and its balanced closing one, and the index
+    after it; quoted text (an item key's parameters) is skipped whole."""
+    depth, i, quoted = 0, start, False
+    while i < len(expr):
+        c = expr[i]
+        if quoted:
+            if c == "\\":
+                i += 1
+            elif c == '"':
+                quoted = False
+        elif c == '"':
+            quoted = True
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return expr[start + 1:i], i + 1
+        i += 1
+    raise SystemExit(f"generate.py: unbalanced parenthesis in {expr!r}")
+
+
+def check_trend_guards(t):
+    """Every trendavg in a trigger is preceded by `trendcount(<same item and period>)>0 and`: without
+    it the trigger is in error ("not enough data") on a host with no hourly trend yet. Each call is
+    read to its balanced closing parenthesis, so a key holding one is checked like any other."""
+    for tr in t.triggers:
+        expr = tr["expression"]
+        for m in re.finditer(r"trendavg\(", expr):
+            args, _ = call_args(expr, m.end() - 1)
+            guard = f"trendcount({args})>0 and "
+            at = expr.find(guard)
+            if at < 0 or at > m.start():
+                raise SystemExit(f"generate.py: trigger {tr['name']}: trendavg({args}) without its {guard.strip()} guard")
+
+
 def check_references(t):
     """Every item a trigger or calculated item names is one the template defines (or discovers)."""
     keys = set(t.items)
@@ -1328,21 +1578,22 @@ def check_references(t):
 def build(catalog_data):
     cat = Catalog(catalog_data)
     proxy, admin = Template(cat, "proxy"), Template(cat, "admin")
-    p_overview, p_sections = proxy_overview(proxy), proxy_sections(proxy)
+    p_essential, p_sections = proxy_essential(proxy), proxy_sections(proxy)
     proxy_triggers(proxy)
-    a_overview, a_sections = admin_overview(admin), admin_sections(admin)
+    a_essential, a_sections = admin_essential(admin), admin_sections(admin)
     admin_triggers(admin)
     templates = [proxy, admin]
     check_alerts(templates)
     check_runbooks(tr["url"] for t in templates for tr in t.triggers)
     for t in templates:
         check_references(t)
+        check_trend_guards(t)
     triggers = sorted((tr for t in templates for tr in t.triggers), key=lambda tr: (tr["name"], tr["expression"]))
     names = [tr["name"] for tr in triggers]
     dupes = sorted({n for n in names if names.count(n) > 1})
     if dupes:
         raise SystemExit(f"generate.py: triggers sharing a name: {dupes}")
-    objects = [template_object(proxy, p_overview, p_sections), template_object(admin, a_overview, a_sections)]
+    objects = [template_object(proxy, p_essential, p_sections), template_object(admin, a_essential, a_sections)]
     check_coverage(cat, templates)  # after the dashboards are laid out: it reads what their widgets chart
     doc = {"zabbix_export": {
         "version": "7.0",

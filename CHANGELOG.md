@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.7]
+
+### Added
+
+- Session export: **Export** on a session's page, in the console and in the portal, downloads the
+  session and its linked sub-agent and continuation sessions as one JSON document, at one of three
+  levels — **Full**, **Redacted** (the names of users, workspaces and keys, and tokens and keys found
+  in the text, replaced by pseudonyms stable within the one export; personal data in the text is
+  kept — it is not anonymised) or **Metadata** (no content, only what happened, when, the tokens, cost
+  and status). Media is exported as its fingerprint and size, never its bytes; a document over
+  16 MiB is refused. Every export is recorded in the admin or portal audit with its level. Members
+  can export only where their Portal & clients profile turns on the new **Allow session export**
+  switch (off by default) for every workspace they act in, and never get the raw wire form.
+
+### Changed
+
+- The installer's own front and backup services carry the current BusyBox, and the VM appliance runs
+  on Kairos 4.8.
+
+## [2026.12.6]
+
+### Changed
+
+- The Kibana, Grafana and Zabbix monitoring dashboards open on **Essential**, which answers one
+  question: does something need action now? Eight tiles — gateways reporting, server errors the
+  gateway causes, requests it slows, audit records lost, the fullest audit buffer, the oldest
+  gateway configuration, the control plane and database connection waits — each with its limit
+  written on it, turning red at the limit of a critical alert (database waits, whose alert is a
+  warning, only amber). Under them, requests by result and latency. It replaces the Overview. On
+  Zabbix it is the first page of each template, for one replica, with that service's tiles.
+- The Gateway dashboard groups its charts by question — traffic & errors, latency & queueing,
+  providers, audit & sync, tools, resources — and adds **Failures by kind**, the failure reasons in
+  five groups. Zabbix items carry short names (`Requests: 5xx /s`): a global Zabbix dashboard that
+  selects items by their earlier names must be updated, and one built on
+  `streamscope.proxy.calc.audit_lost_1h` or `streamscope.admin.calc.gateways_synced` (both
+  removed; audit losses are `streamscope.proxy.calc.audit_lost_10m`) must move off them.
+- A colour on a dashboard tile always means a status; a tile that is only a count is neutral.
+- The alerts for a service that reports no metrics (`StreamscopeGatewayMetricsAbsent`,
+  `StreamscopeAdminMetricsAbsent`) are critical: no replica of the service is reporting. A Zabbix
+  host whose own metrics stop still raises a warning.
+- A model preset on a vLLM server says that a field left blank falls back to the model's own
+  recommended sampling.
+
+### Fixed
+
+- Kibana dashboard tiles were coloured by subsystem, so a tile could be green while its value was
+  bad (gateways in sync at 75 %).
+- On a new Zabbix host, the error-budget triggers were unsupported until the first hour of trends was
+  stored; they now stay OK until there is data to judge.
+
 ## [2026.12.5]
 
 ### Added

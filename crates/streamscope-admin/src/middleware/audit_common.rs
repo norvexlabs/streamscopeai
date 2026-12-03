@@ -448,6 +448,60 @@ pub(crate) fn is_mutating(method: &Method) -> bool {
     )
 }
 
+/// Reads audited like mutations, by method and route template (the nested
+/// suffix axum matched): a bulk read of conversation content — a session
+/// export, on the console and on the portal. A closed list: a read joins it
+/// only when reading it is itself an act an administrator must be able to
+/// trace.
+pub(crate) const AUDITED_READS: &[(Method, &str)] = &[
+    (Method::GET, "/sessions/{session_id}/export"),
+    (Method::GET, "/sessions/{id}/export"),
+];
+
+/// Whether the admin and portal audit layers record this request: every
+/// mutating method, and the [`AUDITED_READS`].
+pub(crate) fn is_audited(method: &Method, route_template: Option<&str>) -> bool {
+    is_mutating(method)
+        || route_template.is_some_and(|t| AUDITED_READS.iter().any(|(m, suffix)| m == method && t.ends_with(suffix)))
+}
+
+/// The query an [`AUDITED_READS`] handler states it ran with — its effective
+/// parameters, a default it applied included — set on its response as an
+/// extension; the audit row records it in place of the request's own.
+#[derive(Debug, Clone)]
+pub(crate) struct AuditedQuery(pub String);
+
+/// The parameters an [`AUDITED_READS`] row records when its handler stated
+/// none (a refusal before the handler: a fence, a malformed query): these
+/// alone, never the rest of what a caller put in the query.
+const AUDITED_READ_PARAMS: &[&str] = &["level", "workspace_id"];
+
+/// The path an audit row records: the request path, and — for an
+/// [`AUDITED_READS`] entry, whose parameters say what was read — the query
+/// its handler `stated`, else the request's own [`AUDITED_READ_PARAMS`]
+/// (a value of other than `[A-Za-z0-9_-]` left out).
+pub(crate) fn audited_path(method: &Method, path: &str, query: Option<&str>, stated: Option<&AuditedQuery>) -> String {
+    if is_mutating(method) {
+        return path.to_string();
+    }
+    let known = || {
+        query
+            .unwrap_or_default()
+            .split('&')
+            .filter(|pair| {
+                pair.split_once('=').is_some_and(|(k, v)| {
+                    AUDITED_READ_PARAMS.contains(&k)
+                        && !v.is_empty()
+                        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let q = stated.map_or_else(known, |q| q.0.clone());
+    if q.is_empty() { path.to_string() } else { format!("{path}?{q}") }
+}
+
 /// Parse + redact the inbound request body into the JSON we persist. Returns
 /// None for an empty or non-JSON body; a truncation marker when the redacted
 /// JSON exceeds the persist cap.
@@ -558,6 +612,8 @@ pub(crate) const ADMIN_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     // /maintenance/{verb} — the verb already IS the action; don't prefix with `create_`.
     (Method::POST, "/maintenance/purge-audit", "maintenance.purge_audit"),
     (Method::POST, "/maintenance/wipe-sessions", "maintenance.wipe_sessions"),
+    // An audited read (AUDITED_READS): the export of a session.
+    (Method::GET, "/sessions/{session_id}/export", "session.export"),
     (Method::POST, "/maintenance/flush-response-cache", "maintenance.flush_response_cache"),
     // Workspace membership — "add_member" / "remove_member" reads better than
     // "create_members" / "delete_members".
@@ -637,6 +693,7 @@ pub(crate) const CONTROL_PLANE_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     // --- Portal plane (mounted under /api/v1/portal) ---
     (Method::POST, "/keys/{id}/actions/revoke", "portal_key.revoke"),
     (Method::POST, "/keys", "portal_key.create"),
+    (Method::GET, "/sessions/{id}/export", "portal_session.export"),
     (Method::POST, "/mcp/connections/{upstream_id}/actions/connect", "portal_mcp.connect"),
     (Method::POST, "/mcp/connections/{upstream_id}/actions/revoke", "portal_mcp.revoke_connection"),
     (Method::PATCH, "/mcp/connections/{upstream_id}/inputs", "portal_mcp.update_inputs"),
@@ -1231,6 +1288,58 @@ pub(crate) async fn capture_error_body(resp: Response, status: u16) -> (Response
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session export is audited like a mutation on both planes, with its
+    /// level in the recorded path; the conversation read beside it is not.
+    #[test]
+    fn a_session_export_is_an_audited_read_and_the_conversation_is_not() {
+        for template in ["/api/v1/admin/sessions/{session_id}/export", "/sessions/{session_id}/export", "/sessions/{id}/export"] {
+            assert!(is_audited(&Method::GET, Some(template)), "{template}");
+        }
+        for template in ["/api/v1/admin/sessions/{session_id}/conversation", "/sessions/{id}/conversation", "/sessions/{id}/linked"] {
+            assert!(!is_audited(&Method::GET, Some(template)), "{template}");
+        }
+        assert!(!is_audited(&Method::GET, None), "an unmatched GET");
+        assert!(!is_audited(&Method::HEAD, Some("/sessions/{id}/export")), "only the listed method");
+        assert!(is_audited(&Method::DELETE, Some("/sessions/{id}")), "every mutation stays audited");
+        assert_eq!(
+            audited_path(&Method::GET, "/api/v1/admin/sessions/x/export", Some("level=metadata"), None),
+            "/api/v1/admin/sessions/x/export?level=metadata"
+        );
+        // A default the handler applied is what the row names.
+        let stated = AuditedQuery("level=redacted".into());
+        assert_eq!(audited_path(&Method::GET, "/p", None, Some(&stated)), "/p?level=redacted");
+        assert_eq!(audited_path(&Method::GET, "/p", Some("level=bogus"), Some(&stated)), "/p?level=redacted");
+        assert_eq!(audited_path(&Method::GET, "/p", Some(""), None), "/p");
+        // With no stated query (a refusal before the handler), only the known
+        // parameters are recorded, and only plain values.
+        assert_eq!(
+            audited_path(&Method::GET, "/p", Some("token=hush&level=bogus&workspace_id=0b1c-2d&x=1"), None),
+            "/p?level=bogus&workspace_id=0b1c-2d"
+        );
+        assert_eq!(audited_path(&Method::GET, "/p", Some("level=a%20b&note=hi"), None), "/p");
+        assert_eq!(audited_path(&Method::POST, "/p", Some("a=1"), None), "/p", "a mutation's path is recorded as it always was");
+    }
+
+    #[test]
+    fn an_export_is_recorded_under_its_own_action_on_each_plane() {
+        let admin = derive_action(
+            &Method::GET,
+            Some("/api/v1/admin/sessions/{session_id}/export"),
+            "/api/v1/admin/sessions/0b1c/export",
+            &["/api/v1/admin"],
+            ADMIN_ACTION_OVERRIDES,
+        );
+        assert_eq!(admin, ("session.export".into(), "session".into(), Some("0b1c".into())));
+        let portal = derive_action(
+            &Method::GET,
+            Some("/api/v1/portal/sessions/{id}/export"),
+            "/api/v1/portal/sessions/0b1c/export",
+            &["/api/v1/portal"],
+            CONTROL_PLANE_ACTION_OVERRIDES,
+        );
+        assert_eq!(portal, ("portal_session.export".into(), "portal_session".into(), Some("0b1c".into())));
+    }
     use axum::http::StatusCode;
     use serde_json::json;
 

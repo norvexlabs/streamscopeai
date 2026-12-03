@@ -124,7 +124,7 @@ pub(crate) trait WithoutContent: Sized {
 /// stays. Every other payload is the gateway's own vocabulary: a phase, a
 /// count, a reason it wrote, a rule or program an administrator named, a
 /// model, a category.
-fn badges_without_content(badges: &mut [AuditBadge]) {
+pub(crate) fn badges_without_content(badges: &mut [AuditBadge]) {
     for badge in badges {
         match badge {
             AuditBadge::ToolBlocked { names, .. }

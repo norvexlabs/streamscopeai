@@ -13,6 +13,7 @@ import type { components } from '#lib/generated/api-types.js';
 import { adminApi } from '#lib/api-client.js';
 import { portalApi } from '#lib/portal-client.js';
 import { fetchAllPages } from '#lib/api-helpers.js';
+import type { ExportLevel } from '#lib/sessionExport.js';
 import { AUDIT_FILTER_KEYS, SESSIONS_FILTER_KEYS } from '#lib/deeplinks.js';
 import { PERIOD_FILTER_DEFAULTS, consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
 
@@ -72,6 +73,11 @@ export interface BrowsePlane {
   /** app_id → display name: the Sessions list's one option. */
   apps(): Promise<Map<string, { name?: string }>>;
   conversation(id: string, workspaceId: string | undefined): Promise<Answer<ConversationResponse>>;
+  /** A session's export document at `level`, read like its conversation. */
+  exportSession(id: string, workspaceId: string | undefined, level: ExportLevel): Promise<Answer<Blob>>;
+  /** Whether a `full` export carries each event's raw wire view (console
+   *  only: a member never gets the raw view). */
+  readonly exportCarriesRaw: boolean;
   /** A session's parent and linked sessions; `which` narrows the latter (a
    *  list row's expand reads its sub-agents, capped). */
   linked(id: string, workspaceId: string | undefined, which?: LinkedFilter): Promise<Answer<LinkedSessionsResponse>>;
@@ -151,6 +157,13 @@ export const consolePlane: BrowsePlane = {
     adminApi.GET('/api/v1/admin/sessions/{session_id}/conversation', {
       params: { path: { session_id: id }, query: { format: 'parsed_raw' } },
     }),
+  exportSession: (id, _workspaceId, level) =>
+    adminApi.GET('/api/v1/admin/sessions/{session_id}/export', {
+      params: { path: { session_id: id }, query: { level } },
+      // The bytes as sent: the file is the API's document, never re-serialised.
+      parseAs: 'blob',
+    }),
+  exportCarriesRaw: true,
   linked: (id, _workspaceId, which) =>
     adminApi.GET('/api/v1/admin/sessions/{session_id}/linked', { params: { path: { session_id: id }, query: { ...which } } }),
   webCalls: (requestId) =>
@@ -201,6 +214,12 @@ export const portalPlane: BrowsePlane = {
   },
   conversation: (id, workspaceId) =>
     portalApi.GET('/api/v1/portal/sessions/{id}/conversation', { params: { path: { id }, query: ws(workspaceId) } }),
+  exportSession: (id, workspaceId, level) =>
+    portalApi.GET('/api/v1/portal/sessions/{id}/export', {
+      params: { path: { id }, query: { level, ...ws(workspaceId) } },
+      parseAs: 'blob',
+    }),
+  exportCarriesRaw: false,
   linked: (id, workspaceId, which) =>
     portalApi.GET('/api/v1/portal/sessions/{id}/linked', { params: { path: { id }, query: { ...which, ...ws(workspaceId) } } }),
   webCalls: (requestId, workspaceId) =>

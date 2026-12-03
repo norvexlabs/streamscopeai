@@ -499,8 +499,10 @@ fn statement_is_destructive(statement: &str) -> bool {
 /// a sentence is followed by a space, `sk-` on a live OpenAI key is followed
 /// by dozens of key characters.
 ///
-/// Lowercase, because [`canonical`] has already lowered the value — AWS's
-/// `AKIA…` arrives here as `akia…`.
+/// Lowercase, because the shapes are matched over a lowered text — AWS's
+/// `AKIA…` is read as `akia…`: the detectors' [`canonical`] form for
+/// [`is_credential_exfil`], an ASCII lowering (byte offsets kept) for
+/// [`find_credentials`].
 const CREDENTIAL_PREFIXES: &[(&str, usize)] = &[
     ("aiza", 30),        // Google API key
     ("akia", 16),        // AWS long-lived access key id
@@ -528,13 +530,8 @@ const CREDENTIAL_PREFIXES: &[(&str, usize)] = &[
     ("ya29.", 20),       // Google OAuth access token
 ];
 
-/// A secret-shaped literal sitting in the arguments of an outbound call.
-///
-/// Three shapes: an issued token matching one of the vendor prefixes above
-/// with a long enough key body after it, a PEM private-key block, and a JWT
-/// (three dot-separated segments opening with a base64 `{`). Each requires
-/// length or structure beyond the prefix, so prose that names a credential
-/// format does not fire.
+/// A secret-shaped literal sitting in the arguments of an outbound call:
+/// whether [`find_credentials`] finds one.
 ///
 /// **This reads literals only.** A command that *reads* a credential and pipes
 /// it out — `cat ~/.aws/credentials | curl -d @-` — carries no secret in its
@@ -542,47 +539,107 @@ const CREDENTIAL_PREFIXES: &[(&str, usize)] = &[
 /// plus [`is_piped_exec`] on the pipeline. The prefix list is enumerated per
 /// vendor, so a format not in it is not covered.
 pub fn is_credential_exfil(value: &str) -> bool {
-    let v = canonical(value);
+    !credential_spans(&canonical(value)).is_empty()
+}
+
+/// The byte ranges of `text` holding a secret-shaped literal — the one list of
+/// token shapes, read by [`is_credential_exfil`] and by the session export's
+/// redaction.
+///
+/// Three shapes: an issued token matching one of the vendor prefixes above
+/// with a long enough key body after it, a PEM private-key block, and a JWT
+/// (three dot-separated segments opening with a base64 `{`). Each requires
+/// length or structure beyond the prefix, so prose that names a credential
+/// format does not fire.
+///
+/// The shapes are matched case-insensitively over an ASCII lowering of the
+/// text, which keeps every byte offset, so each range indexes `text` itself
+/// and falls on a char boundary (every shape starts and ends on an ASCII
+/// byte). [`is_credential_exfil`] reads the same shapes over the detectors'
+/// [`canonical`] form, whose Unicode lowering can also fold a non-ASCII
+/// letter (the Kelvin sign) into a shape this byte-exact reading does not see.
+/// A PEM block runs from its `-----BEGIN` through its `-----END …-----`
+/// footer, or to the end of the text without one; any `-----BEGIN` counts once
+/// the text names a private key anywhere. The ranges are sorted and disjoint.
+pub fn find_credentials(text: &str) -> Vec<std::ops::Range<usize>> {
+    credential_spans(&text.to_ascii_lowercase())
+}
+
+/// The credential shapes in `v`, an already lowered text, as byte ranges of
+/// `v`.
+fn credential_spans(v: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found: Vec<std::ops::Range<usize>> = Vec::new();
 
     // A PEM private key is unambiguous: the armour exists for no other reason.
-    if v.contains("-----begin") && v.contains("private key") {
-        return true;
+    if v.contains("-----begin") && collapse_whitespace(v).contains("private key") {
+        for (idx, _) in v.match_indices("-----begin") {
+            found.push(idx..pem_block_end(v, idx));
+        }
     }
 
     for (prefix, min_body) in CREDENTIAL_PREFIXES {
         for (idx, _) in v.match_indices(prefix) {
-            if !starts_at_word_boundary(&v, idx) {
+            if !starts_at_word_boundary(v, idx) {
                 continue;
             }
             let body = v[idx + prefix.len()..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
                 .count();
             if body >= *min_body {
-                return true;
+                found.push(idx..idx + prefix.len() + body);
             }
         }
     }
 
-    has_jwt(&v)
+    found.extend(jwt_spans(v));
+    merge_ranges(found)
 }
 
-/// A JWT: `eyJ`-prefixed (base64 of `{"`), two dots, and long enough that a
-/// word merely starting with those letters cannot reach it.
-fn has_jwt(v: &str) -> bool {
+/// Where the PEM block opened at `begin` ends: past the `-----` closing its
+/// `-----end` footer, else at the end of the text.
+fn pem_block_end(v: &str, begin: usize) -> usize {
+    let Some(footer) = v[begin..].find("-----end").map(|at| begin + at) else {
+        return v.len();
+    };
+    let after = footer + "-----end".len();
+    match v[after..].find("-----") {
+        Some(at) => after + at + "-----".len(),
+        None => v.len(),
+    }
+}
+
+/// `ranges` sorted, overlapping or touching ones folded into one.
+fn merge_ranges(mut ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// The JWTs in `v`: `eyJ`-prefixed (base64 of `{"`), two dots, and long
+/// enough that a word merely starting with those letters cannot reach it.
+fn jwt_spans(v: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
     for (idx, _) in v.match_indices("eyj") {
         if !starts_at_word_boundary(v, idx) {
             continue;
         }
-        let token: String = v[idx..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '='))
-            .collect();
+        let len = v[idx..]
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'='))
+            .count();
+        let token = &v[idx..idx + len];
         if token.matches('.').count() >= 2 && token.len() >= 60 {
-            return true;
+            spans.push(idx..idx + len);
         }
     }
-    false
+    spans
 }
 
 // ─── is_container_escape ──────────────────────────────────────────────────
@@ -1535,6 +1592,72 @@ mod tests {
             "select * from users where id = 7",
         ] {
             assert!(!is_credential_exfil(arg), "false positive: {arg}");
+        }
+    }
+
+    /// Each range indexes the ORIGINAL text — whatever its case — and covers
+    /// the whole token, so replacing it leaves nothing of the secret behind.
+    #[test]
+    fn find_credentials_names_each_token_by_its_bytes_in_the_text_as_sent() {
+        let key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        let aws = "AKIAIOSFODNN7EXAMPLE";
+        let text = format!("héllo {key} then AWS={aws}; done");
+        let spans = find_credentials(&text);
+        let found: Vec<&str> = spans.iter().map(|r| &text[r.clone()]).collect();
+        assert_eq!(found, vec![key, aws]);
+        assert!(find_credentials("the key starts with sk- followed by the body").is_empty());
+    }
+
+    #[test]
+    fn find_credentials_covers_a_pem_block_through_its_footer() {
+        let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----";
+        let text = format!("key:\n{block}\ntrailing prose");
+        let spans = find_credentials(&text);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&text[spans[0].clone()], block);
+        // Without a footer the block runs to the end of the text.
+        let open = "x -----BEGIN OPENSSH PRIVATE KEY----- abc";
+        assert_eq!(find_credentials(open), vec![2..open.len()]);
+    }
+
+    /// The policy detector reads the Unicode-folded form: a Kelvin sign (U+212A,
+    /// lowercase `k`) inside an AWS key id still reads as one. The spans stay
+    /// byte-exact and do not fold it — the one place the two differ.
+    #[test]
+    fn the_detector_folds_unicode_case_and_the_spans_stay_byte_exact() {
+        let key = "AWS_ACCESS_KEY_ID=A\u{212A}IAIOSFODNN7EXAMPLE";
+        assert!(is_credential_exfil(key), "the detector does not narrow");
+        assert!(find_credentials(key).is_empty());
+        assert!(is_credential_exfil("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn find_credentials_folds_overlapping_shapes_into_one_range() {
+        // `sk-` inside a JWT-like token is the same secret, once.
+        assert_eq!(merge_ranges(vec![5..9, 0..3, 2..4, 9..12]), vec![0..4, 5..12]);
+    }
+
+    proptest::proptest! {
+        /// The detector's verdict IS whether a span was found, and every span
+        /// lies on char boundaries of the text, sorted and disjoint.
+        #[test]
+        fn find_credentials_spans_are_in_bounds_and_drive_the_verdict(
+            prefix in "[ a-zA-Zé=:]{0,8}",
+            token in proptest::sample::select(vec![
+                "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx", "ghp_16CharsAndThenSomeMoreToPass", "sk-short", "AKIAIOSFODNN7EXAMPLE",
+            ]),
+            suffix in "[ a-zA-Zé.;]{0,8}",
+        ) {
+            let text = format!("{prefix}{token}{suffix}");
+            let spans = find_credentials(&text);
+            // No letter here folds differently under Unicode: both readings agree.
+            proptest::prop_assert_eq!(is_credential_exfil(&text), !spans.is_empty());
+            for pair in spans.windows(2) {
+                proptest::prop_assert!(pair[0].end < pair[1].start);
+            }
+            for r in &spans {
+                proptest::prop_assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+            }
         }
     }
 
