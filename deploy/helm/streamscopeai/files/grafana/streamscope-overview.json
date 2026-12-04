@@ -182,7 +182,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "max(streamscope:gateway_availability_errors:ratio_rate1h)\nor 0 * max(streamscope:gateway_overhead_slow:ratio_rate1h)",
+          "expr": "max(streamscope:gateway_availability_errors:ratio_rate1h)",
           "instant": true,
           "legendFormat": "",
           "range": false,
@@ -713,7 +713,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Requests per second across the gateways, by how they ended: served, or failed by the client's, the provider's or the gateway's doing. Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason.",
+      "description": "Requests per second across the gateways, by how they ended: served, or failed by the client's, the provider's or the gateway's doing. Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason. A series appears on its first count, except the gateway's own 5xx (origin gateway, class 5xx, each of its reasons on each surface), present at 0 from start-up so a rate counts its first error.",
       "fieldConfig": {
         "defaults": {
           "custom": {

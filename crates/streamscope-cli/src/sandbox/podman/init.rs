@@ -729,6 +729,10 @@ fn compose_up(start: &Start, up: &ComposeUp, signals: &SignalSet, engine: &mut O
     }
     let deadline = std::time::Instant::now() + COMPOSE_READY;
     let mut said = false;
+    // A ready service counts once it has stayed the same run across
+    // `engine::SETTLE` (`engine::Settling`); one the primary waits on to
+    // finish (`must_exit`) counts at once when it is done.
+    let mut settling = engine::Settling::default();
     loop {
         if signals.stop_pending(engine) {
             bail!("the run was stopped while the devcontainer's services started — the agent was not started");
@@ -743,6 +747,7 @@ fn compose_up(start: &Start, up: &ComposeUp, signals: &SignalSet, engine: &mut O
             Err(e) => serde_json::json!({ "busy": format!("{e:#}") }),
         };
         let mut pending: Vec<String> = list.get("busy").and_then(|b| b.as_str()).map(|b| format!("the engine ({b})")).into_iter().collect();
+        let mut unsettled: Vec<String> = Vec::new();
         for svc in &up.services {
             // A `compose run` container is not the service's: one left from an
             // earlier run (it outlives the run, with the engine's volume) never
@@ -766,25 +771,34 @@ fn compose_up(start: &Start, up: &ComposeUp, signals: &SignalSet, engine: &mut O
                     continue;
                 };
                 match engine::readiness(&inspect, must_exit) {
-                    Readiness::Ready => {}
-                    Readiness::Pending(what) => pending.push(format!("{svc} ({what})")),
+                    Readiness::Ready if must_exit => {}
+                    Readiness::Ready => {
+                        if !settling.settled(id, &inspect, std::time::Instant::now()) {
+                            unsettled.push(format!("{svc} (just started)"));
+                        }
+                    }
+                    Readiness::Pending(what) => {
+                        settling.forget(id);
+                        pending.push(format!("{svc} ({what})"));
+                    }
                     Readiness::Failed(what) => {
                         bail!("the devcontainer's service `{svc}` {what} — the agent was not started{}", tail_of(id))
                     }
                 }
             }
         }
-        if pending.is_empty() {
+        if pending.is_empty() && unsettled.is_empty() {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             bail!(
                 "the devcontainer's services were not ready within {}s: {} — the agent was not started",
                 COMPOSE_READY.as_secs(),
-                pending.join(", ")
+                pending.iter().chain(&unsettled).cloned().collect::<Vec<_>>().join(", ")
             );
         }
-        if !said {
+        // Settling alone is a few seconds: said only for a service still starting.
+        if !said && !pending.is_empty() {
             eprintln!("ssai: waiting for the devcontainer's services: {}", pending.join(", "));
             said = true;
         }

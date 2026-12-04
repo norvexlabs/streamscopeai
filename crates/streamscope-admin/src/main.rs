@@ -2785,6 +2785,9 @@ fn build_app(state: Arc<AdminState>) -> Router {
         // only gate, like the public auth-info reads above.
         .nest("/api/v1/cli", routes::cli_dist::router()
             .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::pre_auth_ip_rate_limit_mw)))
+        // A CLI older than the CLI API serves is refused before any
+        // authentication, limiter or audit layer runs (`routes::cli_floor`).
+        .layer(axum::middleware::from_fn(routes::cli_floor::cli_floor_mw))
         .layer(CatchPanicLayer::custom(handle_panic))
         // Outside the panic layer and every audit layer: a mutating request
         // runs on, its audit row included, after its caller hangs up.

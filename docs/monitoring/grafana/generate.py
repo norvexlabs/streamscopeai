@@ -669,10 +669,7 @@ def essential_items(cat):
               description="Gateway replicas whose metrics Prometheus scrapes. Red at 0: no gateway is reporting "
                           "(StreamscopeGatewayMetricsAbsent)."),
          "red at 0"),
-        # The 5xx series exists only from a gateway's first own 5xx, so its ratio is absent until then;
-        # it reads 0 where the overhead ratio shows the rules are loaded, and No data where not.
-        (stat("Server errors we cause (1h)",
-              f"max({AVAILABILITY_RULE})\nor 0 * max({OVERHEAD_RULE})", unit="percentunit",
+        (stat("Server errors we cause (1h)", f"max({AVAILABILITY_RULE})", unit="percentunit",
               thresholds=[(AVAILABILITY_BUDGET, WARN), (av_red, BAD)], decimals=2, mappings=no_traffic,
               description="Share of requests over the last hour that ended in a 5xx the gateway itself caused "
                           f"(origin gateway). Amber at the budget, {pct(AVAILABILITY_BUDGET)}; red at {pct(av_red)}, "

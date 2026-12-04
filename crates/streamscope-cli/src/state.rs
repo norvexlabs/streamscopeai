@@ -1544,7 +1544,14 @@ impl ToolKey {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct UpdateCheckFile {
     #[serde(default)]
+    /// Per organisation (`<API origin>#<slug>`), when its daily check last ran.
     pub last_checked: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
+    /// Per organisation (`<API origin>#<slug>`), whether its Portal & clients
+    /// profile last said the CLI updates itself unasked — remembered for a run
+    /// the gateway refuses as too old, which can no longer ask it; dropped on
+    /// that session's logout.
+    #[serde(default)]
+    pub auto_update: BTreeMap<String, bool>,
 }
 
 impl UpdateCheckFile {

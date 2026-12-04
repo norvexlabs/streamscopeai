@@ -52,6 +52,10 @@ pub struct PortalMeResponse {
     /// every workspace they act in is on a profile that allows it. Held by
     /// the API whatever the portal shows.
     pub session_export_allowed: bool,
+    /// Whether the caller's `ssai` updates itself unasked whenever the
+    /// gateway ships a newer one: every workspace they act in is on a profile
+    /// that turns it on. Read by the CLI.
+    pub cli_auto_update: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -285,12 +289,14 @@ pub async fn me(
     let providers = accessible_providers(db.conn(), user_id, provider_scope).await?;
     let accounting_currency = crate::routes::pricing::accounting_currency(db.conn()).await;
     let session_export_allowed = hidden.export_allowed();
+    let cli_auto_update = hidden.cli_auto_update();
     let hidden_pages = hidden.into_vec();
 
     Ok(Json(PortalMeResponse {
         accounting_currency,
         hidden_pages,
         session_export_allowed,
+        cli_auto_update,
         user: PortalUserDetail {
             id: user_id,
             email: detail.0,

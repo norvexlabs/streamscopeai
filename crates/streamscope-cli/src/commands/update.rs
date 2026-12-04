@@ -76,13 +76,38 @@ pub fn remove_replaced_exe() {
     }
 }
 
+/// What brings this CLI up to the gateway at `origin`: `ssai update` where it
+/// can (an https origin, a system it ships for), the installer otherwise.
+pub fn update_hint(origin: &str) -> String {
+    if self_update_possible(origin) {
+        format!("run: ssai update --host {origin}")
+    } else {
+        // The gateway's own line names `ssai update`, which cannot install
+        // from here: say so, or the two lines give two fixes.
+        format!(
+            "`ssai update` cannot install from {origin} (it takes a build over https, for a system it ships for) — \
+             reinstall it: {}",
+            reinstall_hint(origin)
+        )
+    }
+}
+
+/// Whether `ssai update` can replace this binary from `origin`: it takes a
+/// build over https only, and only for a system it ships for.
+pub fn self_update_possible(origin: &str) -> bool {
+    origin.starts_with("https://") && SELF_TARGET.is_some()
+}
+
 /// How to reinstall when the executable cannot be replaced in place.
 fn reinstall_hint(origin: &str) -> String {
     let url = api::installer_url(origin);
     if cfg!(windows) { format!("irm {url} | iex") } else { format!("curl -fsSL {url} | sh") }
 }
 
-pub async fn run(host: Option<&str>, yes: bool) -> Result<()> {
+/// `newer_only`: install only a build newer than the installed one — an
+/// update nobody asked for never goes back (a replica still on an older
+/// release may answer); `ssai update` itself installs whatever is served.
+pub async fn run(host: Option<&str>, yes: bool, newer_only: bool) -> Result<()> {
     let Some(self_target) = SELF_TARGET else {
         bail!(
             "self-update is not available for this platform (supported: Linux x86_64, macOS Apple Silicon, \
@@ -104,8 +129,19 @@ pub async fn run(host: Option<&str>, yes: bool) -> Result<()> {
     }
 
     let info = api::cli_version(&origin).await?;
-    if info.version == crate::VERSION {
-        println!("Already up to date (v{}).", crate::VERSION);
+    // What is on disk: a long-running `sync --watch` may already have replaced
+    // this process's own build.
+    let current = installed();
+    // An update inside another command (`newer_only`) says its progress on
+    // stderr: that command's stdout may be its output (`provision --print`).
+    let say = |line: String| if newer_only { eprintln!("{line}") } else { println!("{line}") };
+    // Before "up to date": a caller asking for a newer build reads Ok as one
+    // installed (a refusal then runs the command again).
+    if newer_only && !is_newer(&info.version, &current) {
+        bail!("{origin} serves ssai v{} — not newer than v{current}", info.version);
+    }
+    if info.version == current {
+        say(format!("Already up to date (v{current})."));
         return Ok(());
     }
     let target = info
@@ -114,11 +150,7 @@ pub async fn run(host: Option<&str>, yes: bool) -> Result<()> {
         .find(|t| t.target == self_target)
         .with_context(|| format!("the gateway ships no {self_target} build"))?;
 
-    println!(
-        "Updating ssai v{} → v{} from {origin}",
-        crate::VERSION,
-        info.version
-    );
+    say(format!("Updating ssai v{current} → v{} from {origin}", info.version));
     if !yes && !confirm("Proceed?")? {
         bail!("aborted");
     }
@@ -135,7 +167,7 @@ pub async fn run(host: Option<&str>, yes: bool) -> Result<()> {
     #[cfg(target_os = "freebsd")]
     refuse_a_build_this_freebsd_cannot_run(&bytes)?;
 
-    let exe = std::env::current_exe().context("cannot resolve the running executable's path")?;
+    let exe = exe_path().context("cannot resolve the running executable's path")?;
     replace_exe(&exe, &bytes).with_context(|| {
         format!(
             "failed to replace {} — if it's owned by another user, re-run the \
@@ -145,7 +177,7 @@ pub async fn run(host: Option<&str>, yes: bool) -> Result<()> {
         )
     })?;
 
-    println!("Updated to v{} ({}).", info.version, exe.display());
+    say(format!("Updated to v{} ({}).", info.version, exe.display()));
     Ok(())
 }
 
@@ -305,23 +337,204 @@ fn is_newer(shipped: &str, running: &str) -> bool {
 /// gateway that cannot be asked says nothing.
 pub async fn newer_version_notice(origin: &str) -> bool {
     let Ok(info) = api::cli_version(origin).await else { return false };
-    if !is_newer(&info.version, crate::VERSION) {
+    if !is_newer(&info.version, &installed()) {
         return true;
     }
     let served = SELF_TARGET.is_some_and(|t| info.targets.iter().any(|x| x.target == t));
-    // `ssai update` takes a build over https only, and for a system it ships for.
-    let how = if !origin.starts_with("https://") || SELF_TARGET.is_none() {
-        format!("reinstall it: {}", reinstall_hint(origin))
-    } else if served {
-        format!("run: ssai update --host {origin}")
+    let how = if !self_update_possible(origin) || served {
+        update_hint(origin)
     } else {
         "it serves no build for this system".to_string()
     };
     crate::ui::note(
         "",
-        format_args!("the gateway ships ssai v{} (you run v{}) — {how}", info.version, crate::VERSION),
+        format_args!("the gateway ships ssai v{} (you run v{}) — {how}", info.version, installed()),
     );
     true
+}
+
+/// Keep this CLI current with the gateway at `origin`, per its administrator's
+/// switch `auto` (read from `/auth/me` in the session `session_key` names, and
+/// remembered in `stamps`, per organisation, for a later refusal): on, a newer build the gateway serves for this system is installed
+/// at once, unasked; off — or when it cannot be (no https, no build served) —
+/// the new-version notice is shown instead. Returns whether the gateway
+/// answered. Best effort: a failed update is a warning, never the command's
+/// failure; the running command goes on with this binary, the next one runs
+/// the new one.
+pub async fn keep_current(
+    origin: &str,
+    session_key: &str,
+    auto: bool,
+    stamps: &mut crate::state::UpdateCheckFile,
+) -> bool {
+    remember_switch(origin, session_key, auto, stamps);
+    if !auto || !self_update_possible(origin) {
+        return newer_version_notice(origin).await;
+    }
+    let Ok(info) = api::cli_version(origin).await else { return false };
+    let served = SELF_TARGET.is_some_and(|t| info.targets.iter().any(|x| x.target == t));
+    // A long-running `sync --watch` keeps this process's version after an
+    // update replaced the file: compare with what is installed.
+    if !is_newer(&info.version, &installed()) || !served {
+        return newer_version_notice(origin).await;
+    }
+    match run(Some(origin), true, true).await {
+        Ok(()) => {
+            if let Ok(mut held) = UPDATED_TO.lock() {
+                *held = Some(info.version);
+            }
+        }
+        Err(e) => crate::ui::warn("", format_args!("the automatic update failed ({e:#}) — {}", update_hint(origin))),
+    }
+    true
+}
+
+/// Remember the switch `auto` of the organisation `session_key` reaches at
+/// the API `origin` without acting on it (see [`keep_current`]).
+pub fn remember_switch(origin: &str, session_key: &str, auto: bool, stamps: &mut crate::state::UpdateCheckFile) {
+    stamps.auto_update.insert(remembered_key(origin, session_key), auto);
+}
+
+/// Forget the switch remembered for the session `session_key` at the API
+/// `origin` (its logout): a session gone must not keep a refusal from
+/// updating unasked, nor keep its gateway known. Best effort.
+pub fn forget_switch(origin: &str, session_key: &str) {
+    let mut stamps = crate::state::UpdateCheckFile::load();
+    if forget(&mut stamps, origin, session_key)
+        && let Err(e) = stamps.save()
+    {
+        crate::ui::warn("", format_args!("could not forget this session's update setting ({e:#})"));
+    }
+}
+
+/// Save what this process recorded in `stamps` for the session `session_key`
+/// at `origin` — its switch, and the check stamp `checked_at` when this
+/// process made the check — into the file as
+/// it is now, not the copy read before the check: another `ssai` (a logout's
+/// [`forget_switch`], another session's check) may have written it since. A
+/// signed-in session (`ci` false) logged out in the meantime is not brought
+/// back.
+pub fn save_own(
+    stamps: &crate::state::UpdateCheckFile,
+    origin: &str,
+    session_key: &str,
+    ci: bool,
+    checked_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    let mut now = crate::state::UpdateCheckFile::load();
+    let key = remembered_key(origin, session_key);
+    let live = ci || HostsFile::load().is_ok_and(|h| h.hosts.contains_key(session_key));
+    if live && let Some(on) = stamps.auto_update.get(&key) {
+        now.auto_update.insert(key, *on);
+    }
+    if let Some(at) = checked_at {
+        now.last_checked.insert(check_key(origin, session_key), at);
+    }
+    now.save()
+}
+
+/// Where the daily check of the organisation a session reaches at `origin` is
+/// stamped: per organisation, like its switch, so each organisation's switch
+/// is read again every day.
+pub fn check_key(origin: &str, session_key: &str) -> String {
+    remembered_key(origin, session_key)
+}
+
+/// Drop the switch remembered for that session; whether one was.
+fn forget(file: &mut crate::state::UpdateCheckFile, origin: &str, session_key: &str) -> bool {
+    file.auto_update.remove(&remembered_key(origin, session_key)).is_some()
+}
+
+/// The switch last remembered for that organisation; off when none is.
+pub fn remembered_switch(stamps: &crate::state::UpdateCheckFile, origin: &str, session_key: &str) -> bool {
+    stamps.auto_update.get(&remembered_key(origin, session_key)).copied().unwrap_or(false)
+}
+
+/// The version the last automatic update of this process installed, if any
+/// (a long-running `sync --watch` may install several).
+static UPDATED_TO: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The installed executable's path, read once — `main` reads it first thing.
+/// Once an update renamed a build over the running file, the OS names the
+/// running image as gone (Linux: `<path> (deleted)`; Windows: the file renamed
+/// aside), so a later read would name the wrong file for a second update or
+/// for the re-run.
+pub fn exe_path() -> std::io::Result<std::path::PathBuf> {
+    static EXE: std::sync::OnceLock<Result<std::path::PathBuf, std::io::ErrorKind>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().map_err(|e| e.kind())).clone().map_err(std::io::Error::from)
+}
+
+/// The version on disk (see [`installed`]).
+pub fn installed_version() -> String {
+    installed()
+}
+
+/// Whether an update during this process already installed a build newer than
+/// the running one.
+pub fn installed_newer() -> bool {
+    is_newer(&installed(), crate::VERSION)
+}
+
+/// Whether the gateway at `origin` serves a build for this system newer than
+/// this binary; false when it cannot be asked.
+pub async fn serves_newer(origin: &str) -> bool {
+    let Ok(info) = api::cli_version(origin).await else { return false };
+    let served = SELF_TARGET.is_some_and(|t| info.targets.iter().any(|x| x.target == t));
+    served && is_newer(&info.version, crate::VERSION)
+}
+
+/// The installed version: what an automatic update last installed during
+/// this process, else this binary's.
+fn installed() -> String {
+    UPDATED_TO.lock().ok().and_then(|held| held.clone()).unwrap_or_else(|| crate::VERSION.to_string())
+}
+
+/// Where the switch of the organisation a session (`session_key`, its
+/// `origin#slug`) reaches at the API `origin` is remembered:
+/// `<origin_key>#<slug>`.
+fn remembered_key(origin: &str, session_key: &str) -> String {
+    let slug = session_key.rsplit_once('#').map_or("", |(_, slug)| slug);
+    format!("{}#{slug}", origin_key(origin))
+}
+
+/// The switches remembered for the gateway API `origin`, one per organisation.
+fn remembered(file: &crate::state::UpdateCheckFile, origin: &str) -> Vec<bool> {
+    let prefix = format!("{}#", origin_key(origin));
+    file.auto_update.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(_, v)| *v).collect()
+}
+
+/// One spelling per origin (`https://GW.example.com:443/` and
+/// `https://gw.example.com` are one key): what the remembered switch is
+/// stored and looked up by, and what a refusal's origin is matched with.
+pub fn origin_key(origin: &str) -> String {
+    url::Url::parse(origin).map_or_else(|_| origin.to_string(), |u| u.origin().ascii_serialization())
+}
+
+/// Whether this CLI updates itself unasked after a refusal from the gateway
+/// API `origin`: a refusal names no organisation, so only when every
+/// organisation remembered there (by [`keep_current`]) last said so.
+pub fn auto_update_remembered(origin: &str) -> bool {
+    let switches = remembered(&crate::state::UpdateCheckFile::load(), origin);
+    !switches.is_empty() && switches.iter().all(|on| *on)
+}
+
+/// Whether `origin` is a gateway API this CLI already works with: a stored
+/// login's, one whose switch [`keep_current`] remembered (every session's,
+/// a CI one's included: it records the API origin the session discovered), or
+/// the one `STREAMSCOPE_URL` names. Only such a gateway is offered — or
+/// allowed — to replace this binary after a refusal. A stored login counts:
+/// signing in to a gateway is trusting it with this CLI.
+pub fn is_known_gateway(origin: &str) -> bool {
+    let key = origin_key(origin);
+    let configured = std::env::var("STREAMSCOPE_URL")
+        .ok()
+        .and_then(|u| crate::oauth::parse_portal_url(&u).ok())
+        .is_some_and(|(o, _)| origin_key(&o) == key);
+    configured
+        || !remembered(&crate::state::UpdateCheckFile::load(), origin).is_empty()
+        || crate::state::HostsFile::load().is_ok_and(|h| {
+            h.hosts.values().any(|e| origin_key(&e.api_origin) == key || origin_key(&e.origin) == key)
+        })
 }
 
 /// The gateway origin to update from: `--host` / `STREAMSCOPE_URL` (any
@@ -347,6 +560,38 @@ fn resolve_origin(host: Option<&str>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_updates_unasked_only_when_every_organisation_remembered_there_said_so() {
+        let mut file = crate::state::UpdateCheckFile::default();
+        let gw = "https://GW.example.com:443/";
+        // One spelling per origin, one entry per organisation.
+        file.auto_update.insert(remembered_key(gw, "https://portal.example#acme"), true);
+        assert_eq!(remembered(&file, "https://gw.example.com"), vec![true]);
+        file.auto_update.insert(remembered_key("https://gw.example.com", "https://portal.example#beta"), false);
+        let all = remembered(&file, gw);
+        assert_eq!(all.len(), 2);
+        assert!(!all.iter().all(|on| *on), "one organisation off keeps the question");
+        // Another gateway is no part of it.
+        assert!(remembered(&file, "https://gw.example.com.evil").is_empty());
+        assert!(remembered(&file, "https://other.example").is_empty());
+        // The organisation that said off is logged out of: its say goes with it.
+        assert!(forget(&mut file, gw, "https://portal.example#beta"));
+        assert_eq!(remembered(&file, gw), vec![true]);
+        assert!(!forget(&mut file, gw, "https://portal.example#beta"), "forgotten once");
+        // The last one gone, the gateway is no longer remembered at all.
+        assert!(forget(&mut file, "https://gw.example.com", "https://portal.example#acme"));
+        assert!(remembered(&file, gw).is_empty());
+    }
+
+    #[test]
+    fn the_installed_version_is_the_last_one_installed() {
+        assert_eq!(installed(), crate::VERSION);
+        *UPDATED_TO.lock().unwrap() = Some("2999.1.1".into());
+        *UPDATED_TO.lock().unwrap() = Some("2999.1.2".into());
+        assert_eq!(installed(), "2999.1.2");
+        *UPDATED_TO.lock().unwrap() = None;
+    }
 
     /// A minimal ELF64: a `PT_LOAD` header, then a `PT_NOTE` one whose segment
     /// holds an unrelated note and then the ABI note — and, outside every

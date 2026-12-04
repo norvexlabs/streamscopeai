@@ -126,8 +126,10 @@ alternative ([section 9](#the-web-wizard)).
 ## 2. Install the `ssai` CLI
 
 The `ssai` command-line tool automates the whole Quickstart flow: instead of copy-pasting a snippet
-per tool, it writes each AI client's configuration directly. The gateway itself serves the CLI, and
-the installers verify the download's checksum:
+per tool, it writes each AI client's configuration directly. The gateway itself serves the CLI, the
+same version as the gateway and part of its signed release (your operator's software bill of
+materials lists what each build is made of), and the installers and `ssai update` verify each
+download against the checksum the gateway publishes:
 
 - Linux x86_64;
 - Windows x86_64;
@@ -658,6 +660,17 @@ the jail shows: [The FreeBSD sandbox in depth](#the-freebsd-sandbox-in-depth).
   take over. The key it holds stays valid until you revoke it on the **API keys** page.
 - **`ssai update`** — updates the CLI from the gateway, checksum-verified. `provision` says when a
   newer version is served, and `sync` once a day.
+  - When the gateway no longer supports your `ssai` (a release changed what the CLI relies on), every
+    command it would answer is refused with a line naming `ssai update`. In a terminal, `ssai`
+    offers to update from a gateway you are signed in to, then runs your command again; in a script or a CI job it stops with exit
+    code 4 and prints `ssai update --host <gateway>` (the installer's line, for a gateway not on
+    https), never replacing itself unattended — unless your administrator has `ssai` update itself
+    (below). Updating is never refused. `ssai run` is the exception: it still starts your tool, on
+    the sandbox access it last recorded (the gateway alone when none is), and warns that the gateway
+    refused it — run `ssai update`.
+  - Where your administrator has `ssai` update itself ([Admin Guide](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations)),
+    you see `Updating ssai v… → v…` on a `provision` or the first `sync` of the day, and a refused
+    command updates and runs again without a question.
 - **`ssai logout`** — revokes this machine's access at once. The keys already written into your
   tools keep working; revoke those on the **API keys** page if needed.
 - **`ssai licenses`** — the CLI's licence and those of the software it bundles.
@@ -1036,7 +1049,8 @@ In this mode:
 | *You are not a member of any workspace yet* | an administrator adds you to a workspace (or your sign-on groups do) |
 | a request to a model is refused | the key's workspace may not be granted that model's provider: ask your administrator |
 | an MCP server answers with the **Sign-ins** page's address | connect your account there ([section 8](#8-connect-your-accounts-to-mcp-servers)) |
-| Home's **To do** names a machine with an older `ssai` | run `ssai update` on it |
+| Home's **To do** names a machine with an older `ssai` | run `ssai update` on it (a machine the gateway no longer supports is not newly listed: its refused calls record nothing) |
+| *this ssai (v…) is older than the oldest this gateway supports* (exit code 4 in scripts) | run `ssai update` (with `--host <portal URL>` when signed in to several gateways); in a terminal `ssai` offers it |
 | `ssai run` refuses to launch the tool | the machine cannot enforce the sandbox, and `run` never launches a tool unconfined; `--sandbox off` and `--sandbox learn` are refused when your administrator requires the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) |
 | `ssai run` stops on a `noexec` mount | set `STREAMSCOPE_TMPDIR` to a folder of your own on a disk that allows running programs |
 | the sandbox refused a destination | ask your administrator to allow it, then `ssai sync` |

@@ -21,7 +21,7 @@ use streamscope_core::metrics::{
 };
 use streamscope_core::proxy::response_cache::CacheStats;
 use streamscope_core::proxy::outcome::{
-    McpErrorType, McpMethod, ProviderLabel, Reason, RequestEnd, Surface,
+    McpErrorType, McpMethod, Origin, ProviderLabel, Reason, RequestEnd, Surface,
 };
 use streamscope_core::proxy::{Completion, ProxyStatsTrait};
 
@@ -443,14 +443,18 @@ impl ProxyStats {
     }
 
     /// The outcome counter: every `(surface, class, origin, reason)` that
-    /// counted anything — a series appears on its first request.
+    /// counted anything — a series appears on its first request — and, from
+    /// boot, every 5xx the gateway itself may cause, at 0. The availability
+    /// rules and every dashboard rate that series: `rate()` / `increase()` and
+    /// a per-scrape delta do not count the step from no series to its first
+    /// value, so a series born at its first count would lose it.
     fn render_outcomes(&self, buf: &mut PromBuf) {
         buf.family(&c::PROXY_REQUEST_OUTCOMES_TOTAL);
         for surface in Surface::ALL {
             for (class, class_label) in c::STATUS_CLASSES.iter().enumerate() {
                 for reason in Reason::ALL {
                     let n = self.outcomes[outcome_slot(surface, class, reason)].load(Ordering::Relaxed);
-                    if n > 0 {
+                    if n > 0 || (*class_label == "5xx" && reason.origin() == Origin::Gateway) {
                         buf.sample_u64(
                             c::PROXY_REQUEST_OUTCOMES_TOTAL.name,
                             &[
@@ -1069,8 +1073,34 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
         }
-        assert_eq!(text.lines().filter(|l| l.starts_with(outcomes)).count(), 3, "{text}");
-        assert!(!text.lines().any(|l| l.starts_with(outcomes) && l.contains("surface=\"a2a\"")), "{text}");
+        let counted = |l: &&str| l.starts_with(outcomes) && !l.ends_with(" 0");
+        assert_eq!(text.lines().filter(counted).count(), 3, "{text}");
+        assert!(!text.lines().filter(counted).any(|l| l.contains("surface=\"a2a\"")), "{text}");
+    }
+
+    /// From boot, the exposition carries each surface's 5xx of every reason the
+    /// gateway owns at 0 — and no other outcome; a first count moves its series.
+    #[test]
+    fn the_gateways_own_server_errors_are_rendered_at_zero_from_boot() {
+        let outcomes = "streamscope_proxy_request_outcomes_total";
+        let gateway = Reason::ALL.iter().filter(|r| r.origin() == Origin::Gateway).count();
+        assert!(gateway > 0);
+        let stats = ProxyStats::new();
+        let text = rendered(&stats);
+        let at_boot: Vec<&str> = text.lines().filter(|l| l.starts_with(outcomes)).collect();
+        assert_eq!(at_boot.len(), Surface::ALL.len() * gateway, "{text}");
+        for line in &at_boot {
+            assert!(line.contains("class=\"5xx\",origin=\"gateway\"") && line.ends_with(" 0"), "{line}");
+        }
+        for surface in Surface::ALL {
+            let line = format!("{outcomes}{{surface=\"{}\",class=\"5xx\",origin=\"gateway\",reason=\"internal\"}} 0", surface.as_str());
+            assert!(at_boot.contains(&line.as_str()), "{line} missing:\n{text}");
+        }
+        stats.record_request_end(&end(Surface::Llm, Some(503), Reason::Shed, 1));
+        let text = rendered(&stats);
+        let line = format!("{outcomes}{{surface=\"llm\",class=\"5xx\",origin=\"gateway\",reason=\"shed\"}} 1");
+        assert!(text.lines().any(|l| l == line), "{line} missing:\n{text}");
+        assert_eq!(text.lines().filter(|l| l.starts_with(outcomes)).count(), at_boot.len(), "the series it was: no new one");
     }
 
     /// An MCP request is one operation, timed under its method and the error

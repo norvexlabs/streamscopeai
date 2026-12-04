@@ -731,10 +731,11 @@ mod tests {
     async fn a_dial_moves_past_an_address_that_refuses_the_connection() {
         let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live = up.local_addr().unwrap();
-        let closed = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // Bound and never listening: the port refuses a connection and stays
+        // this test's — a freed port another test may take and listen on.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = reserved.local_addr().unwrap();
         assert!(connect_first(&[closed, live]).await.is_some());
         assert!(connect_first(&[closed]).await.is_none());
     }

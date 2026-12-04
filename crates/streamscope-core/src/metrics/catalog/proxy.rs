@@ -64,7 +64,7 @@ pub const PROXY_REQUEST_OUTCOMES_TOTAL: Family = Family {
     name: "streamscope_proxy_request_outcomes_total",
     kind: Kind::Counter,
     unit: "requests",
-    help: "Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason.",
+    help: "Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason. A series appears on its first count, except the gateway's own 5xx (origin gateway, class 5xx, each of its reasons on each surface), present at 0 from start-up so a rate counts its first error.",
     labels: &[
         Label { name: "surface", values: &SURFACES },
         Label { name: "class", values: &STATUS_CLASSES },

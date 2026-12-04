@@ -14,7 +14,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="Licence: AGPL-3.0" src="https://img.shields.io/badge/licence-AGPL--3.0-2b78a8"></a>
   <a href="COMMERCIAL.md"><img alt="Commercial licence available" src="https://img.shields.io/badge/commercial-licence%20available-2b78a8"></a>
-  <a href="CHANGELOG.md"><img alt="Status: alpha" src="https://img.shields.io/badge/status-alpha-b6770b"></a>
+  <a href="CHANGELOG.md"><img alt="Status: beta" src="https://img.shields.io/badge/status-beta-2f6fb6"></a>
   <img alt="Protocols: OpenAI, Anthropic, Gemini, MCP, A2A" src="https://img.shields.io/badge/speaks-OpenAI%20%C2%B7%20Anthropic%20%C2%B7%20Gemini%20%C2%B7%20MCP%20%C2%B7%20A2A-2b78a8">
   <img alt="Shapes: Docker, Kubernetes, VM appliance" src="https://img.shields.io/badge/runs%20on-Docker%20%C2%B7%20Kubernetes%20%C2%B7%20VM-2b78a8">
   <a href="https://github.com/norvexlabs/stowage"><img alt="packed with Stowage" src="https://raw.githubusercontent.com/norvexlabs/stowage/main/docs/img/packed-with-stowage.svg" height="20"></a>
@@ -33,10 +33,10 @@ MCP tool call and every agent-to-agent task passes through it, so you get **one 
 credentials, audit, policy and spend. Point a client at Streamscope instead of the provider; nothing
 else changes.
 
-> **Alpha — not for production use.** Core features work, but this is an early release: breaking
-> changes may occur between versions (they are marked in the [CHANGELOG](CHANGELOG.md)), and it has
-> not been audited for production, security-critical or regulated workloads. You use it at your own
-> risk; see [Disclaimer](#disclaimer).
+> **Beta.** Core features are stable and in use; the product is still maturing: a release may change
+> behaviour (breaking changes are marked in the [CHANGELOG](CHANGELOG.md)), and it has not yet had an
+> independent security audit. Not yet recommended for production, security-critical or regulated
+> workloads; see [Disclaimer](#disclaimer).
 
 <p align="center">
   <a href="docs/img/console-session-blocked.png"><img src="docs/img/console-session-blocked.png" alt="A coding-agent session replayed in the console: the agent's attempts to read /etc/passwd and /etc/shadow are blocked by the tool policy, with the rule that fired" width="100%"></a>
@@ -363,7 +363,7 @@ users. A **commercial licence** is available for uses the AGPL does not fit; see
 
 ## Disclaimer
 
-THIS SOFTWARE IS AN ALPHA RELEASE AND IS NOT INTENDED FOR PRODUCTION USE. IT IS PROVIDED "AS IS",
+THIS SOFTWARE IS A BETA RELEASE AND IS NOT YET RECOMMENDED FOR PRODUCTION USE. IT IS PROVIDED "AS IS",
 WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
 MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. THE ENTIRE RISK AS TO
 THE QUALITY, PERFORMANCE AND SECURITY OF THE SOFTWARE IS WITH YOU.

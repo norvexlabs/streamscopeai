@@ -73,7 +73,9 @@ trusts; an unsigned or foreign release is refused.
 
 Each image, the installer, the OS bundle and each disk of a release carries an SBOM (SPDX), attested
 with the release's signing key. An image's SBOM also lists what is compiled into it — the Rust
-crates of each binary, the packages the console bundles — which no scan of the image itself finds. On your workstation, `ssai-stow audit [--version V] [--fail-on high]
+crates of each binary, the packages the console bundles — which no scan of the image itself finds.
+The admin API's image carries the `ssai` CLI for every platform the gateway serves, so its SBOM, its
+signature and the audit below cover the CLI your members download too. On your workstation, `ssai-stow audit [--version V] [--fail-on high]
 [--json] [--db FILE]` checks those attestations and scans them for known vulnerabilities, printed by
 severity, each with the file its package was found in where the SBOM records it; a package found in
 two programs is two findings. `--db` gives the scanner's database to a machine that cannot fetch it.

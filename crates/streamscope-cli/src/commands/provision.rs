@@ -142,15 +142,34 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
     crate::state::keep_global_state_out_of_git()?;
     let session = session::open(args.host.as_deref()).await?;
     let api = &session.api;
-    // First, so a provision this build can no longer make still names the fix.
-    super::update::newer_version_notice(&api.origin).await;
     // CI sessions (`STREAMSCOPE_AK`) never prompt — an ambiguous choice is an
     // error, exactly as if --yes had been passed.
     if session.ci {
         args.yes = true;
     }
 
-    let me = api.me().await?;
+    let me = match api.me().await {
+        Ok(me) => me,
+        Err(e) => {
+            // A refusal names its own fix; any other failure still says when
+            // the gateway ships a newer ssai, which may be what it needs.
+            if !e.chain().any(|c| c.is::<crate::UpgradeRequired>()) {
+                super::update::newer_version_notice(&api.origin).await;
+            }
+            return Err(e);
+        }
+    };
+    {
+        // A print or a dry run installs nothing: the notice only.
+        let auto = me.cli_auto_update && !args.dry_run && !args.print;
+        let mut stamps = crate::state::UpdateCheckFile::load();
+        super::update::keep_current(&api.origin, &session.key, auto, &mut stamps).await;
+        if auto != me.cli_auto_update {
+            // Remember the switch as it is, not as this run used it.
+            super::update::remember_switch(&api.origin, &session.key, me.cli_auto_update, &mut stamps);
+        }
+        let _ = super::update::save_own(&stamps, &api.origin, &session.key, session.ci, None);
+    }
 
     // ----- Workspace -----
     let workspace = match &args.workspace {
@@ -796,6 +815,8 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
         let mut proxy_origins: BTreeSet<String> = BTreeSet::new();
         // What the workspace offers, as the last bundle answered.
         let mut client_access: Option<crate::api::ClientAccess> = None;
+        // A floor refusal ends the loop; the groups written are still recorded below.
+        let mut refusal: Option<anyhow::Error> = None;
 
         for group in &groups {
             let forward_auth = matches!(group.mode, Mode::Byok);
@@ -868,6 +889,12 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             // the groups already written are recorded below.
             let bundle = match bundle {
                 Ok(bundle) => bundle,
+                // A floor refusal is about the CLI, not the group: every later
+                // call is refused too, and the refusal is what updates the CLI.
+                Err(e) if e.chain().any(|c| c.is::<crate::UpgradeRequired>()) => {
+                    refusal = Some(e);
+                    break;
+                }
                 Err(e) => {
                     eprintln!("{}: {:#}", group.client_id, disabled_by_admin(e, &group.client_id));
                     failures.push(group.client_id.clone());
@@ -956,7 +983,8 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 ws.client_access = Some(crate::state::ClientAccessRecord::now(access));
             }
             ws.external_key_sha256 = None;
-            let stamp_etag = !args.dry_run && !args.print && failures.is_empty();
+            // A refused run did not reach every group: as a failure, it stamps and prunes nothing.
+            let stamp_etag = !args.dry_run && !args.print && failures.is_empty() && refusal.is_none();
             for gr in &group_results {
                 record_group(
                     ws,
@@ -972,7 +1000,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             // Prune orphaned keys only after a fully-successful real run — a
             // dry-run/print/failed run records a (possibly freshly-minted) key whose
             // client wasn't written yet, and pruning it here would strand it.
-            if !args.dry_run && !args.print && failures.is_empty() {
+            if stamp_etag {
                 note_unused_keys(&prune_unused_keys(ws));
                 prune_unused_etags(ws);
             }
@@ -982,6 +1010,9 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 crate::ui::warn("  ", format_args!("the manifest was not backed up with this run ({e:#}) — `restore` cannot reconcile it"));
             }
             job.manifest.save(&job.paths)?;
+        }
+        if let Some(e) = refusal {
+            return Err(e);
         }
 
         // A tool whose other configs outrank what was just written says so
@@ -3428,7 +3459,12 @@ async fn resolve_local_mcp_servers(
     let offered = if !recorded.is_empty() {
         api.mcp_local_servers(workspace_id).await?
     } else if asks {
-        let (offered, warning) = proposal_or_none(api.mcp_local_servers(workspace_id).await);
+        let read = match api.mcp_local_servers(workspace_id).await {
+            // Not a list to do without: the gateway refuses this CLI.
+            Err(e) if e.chain().any(|c| c.is::<crate::UpgradeRequired>()) => return Err(e),
+            read => read,
+        };
+        let (offered, warning) = proposal_or_none(read);
         if let Some(warning) = warning {
             crate::ui::warn("", format_args!("{warning}"));
         }

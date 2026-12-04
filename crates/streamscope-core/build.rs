@@ -6,8 +6,11 @@ use std::fs;
 use std::path::Path;
 
 fn main() {
-    let changelog = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../CHANGELOG.md");
+    // Read where cargo runs the script, never `env!` (where it was compiled):
+    // cargo reuses a compiled build script across a checkout moved under the
+    // same target directory, and a baked-in path then names the old checkout.
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR for a build script");
+    let changelog = Path::new(&manifest_dir).join("../../CHANGELOG.md");
 
     println!("cargo:rerun-if-changed={}", changelog.display());
 

@@ -55,7 +55,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason.",
+      "description": "Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason. A series appears on its first count, except the gateway's own 5xx (origin gateway, class 5xx, each of its reasons on each surface), present at 0 from start-up so a rate counts its first error.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -205,7 +205,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Requests that did not end served, by whose doing: the gateway's own refusals and failures, the upstream's errors and timeouts, the client's malformed requests and departures. Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason.",
+      "description": "Requests that did not end served, by whose doing: the gateway's own refusals and failures, the upstream's errors and timeouts, the client's malformed requests and departures. Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason. A series appears on its first count, except the gateway's own 5xx (origin gateway, class 5xx, each of its reasons on each surface), present at 0 from start-up so a rate counts its first error.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -463,7 +463,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Requests that did not end served, by reason. Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason.",
+      "description": "Requests that did not end served, by reason. Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason. A series appears on its first count, except the gateway's own 5xx (origin gateway, class 5xx, each of its reasons on each surface), present at 0 from start-up so a rate counts its first error.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -522,7 +522,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Requests that did not end served, sorted into five kinds of reason. Access: auth; Limits & load: rate_limit, budget_exceeded, shed, queue_timeout, gateway_saturated, superseded, shutting_down; Request refused: policy_block, egress_refused, no_route, model_not_found, bad_request; Provider: upstream_error, upstream_timeout, upstream_unreachable; Other: internal, unclassified, client_cancelled, tool_error. Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason.",
+      "description": "Requests that did not end served, sorted into five kinds of reason. Access: auth; Limits & load: rate_limit, budget_exceeded, shed, queue_timeout, gateway_saturated, superseded, shutting_down; Request refused: policy_block, egress_refused, no_route, model_not_found, bad_request; Provider: upstream_error, upstream_timeout, upstream_unreachable; Other: internal, unclassified, client_cancelled, tool_error. Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason. A series appears on its first count, except the gateway's own 5xx (origin gateway, class 5xx, each of its reasons on each surface), present at 0 from start-up so a rate counts its first error.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -705,7 +705,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason.",
+      "description": "Requests the gateway served, each counted once when it ended (a stream at its last byte), by surface, the HTTP status class the client got (other: the client left before any status), whose doing the end was (none: served; gateway: refused or failed in the gateway; upstream: the provider or server answered an error, timed out or could not be reached; client: a malformed request, or the client went away) and why. A JSON-RPC error rides a 2xx and is counted with its own origin and reason. A series appears on its first count, except the gateway's own 5xx (origin gateway, class 5xx, each of its reasons on each surface), present at 0 from start-up so a rate counts its first error.",
       "fieldConfig": {
         "defaults": {
           "custom": {

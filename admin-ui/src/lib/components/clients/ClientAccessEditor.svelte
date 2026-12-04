@@ -132,6 +132,15 @@
     );
   }
 
+  /** Let this profile's members' `ssai` update itself unasked, or not. */
+  function setCliAutoUpdate(on: boolean) {
+    if (!content) return;
+    void update(
+      { cli_auto_update: on },
+      on ? 'The CLI updates itself' : 'The CLI asks before it updates',
+    );
+  }
+
   /** Offer every client, or none, in one save. */
   function setAll(on: boolean) {
     if (!content) return;
@@ -260,6 +269,15 @@
           value={content.allow_session_export}
           disabled={saving}
           onValueChange={(v: boolean) => setSessionExport(v)}
+        />
+      </div>
+      <div class="px-5 border-t border-(--border)" data-testid="client-access-cli-auto-update">
+        <ToggleSetting
+          label="Update the CLI automatically"
+          description="Members' ssai installs each newer version the gateway ships on its next provision or daily sync, without asking, and when the gateway no longer supports it, updates and runs the command again. Like the pages, decided by every workspace a member belongs to: on only where all of them turn it on."
+          value={content.cli_auto_update}
+          disabled={saving}
+          onValueChange={(v: boolean) => setCliAutoUpdate(v)}
         />
       </div>
     </div>

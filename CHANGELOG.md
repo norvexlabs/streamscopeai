@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.9]
+
+### Added
+
+- A gateway names the oldest `ssai` it still supports, and refuses an older one with a message that
+  says to run `ssai update` — a message every `ssai` since 2026.11.30 already prints, so a machine
+  that never updated learns why a command fails instead of meeting an unexplained error. In a
+  terminal, `ssai` now offers to update from a gateway it is signed in to and then runs the command
+  again; in a script or a CI job it stops with exit code 4 and prints the
+  `ssai update --host <gateway>` line. Updating, and signing out, are never refused.
+  `GET /api/v1/cli/version` publishes the oldest supported version as `min_version`.
+- **Update the CLI automatically**, a Portal & clients profile switch beside **Allow session
+  export** (off by default): the members' `ssai` installs each newer version the gateway ships on its
+  next `provision` or first `sync` of the day without asking, and when the gateway no longer supports
+  it, updates and runs the command again without a question (`ssai run` instead warns and starts
+  the tool on its recorded access).
+
+## [2026.12.8]
+
+### Fixed
+
+- The container sandbox starts the agent only once each of a devcontainer's compose services has
+  stayed up for a few seconds: a service that crashes just after it starts, or one caught running
+  inside a restart loop, no longer counts as ready.
+- A gateway's first server errors of its own after it starts are now counted by the availability
+  recording rules, the burn alerts and the dashboards' "Server errors we cause": the series exists
+  at 0 from start-up, where the first errors used to create it and went uncounted.
+
 ## [2026.12.7]
 
 ### Added

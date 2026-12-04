@@ -111,6 +111,8 @@ proptest = "1"
 # The stack probe the template parser (pest) reads: keep it the version pest
 # depends on, so the test measures what the parser measures.
 stacker = "0.1"
+# Builds the gateway answers the error decoders are tested on.
+http = "1"
 
 [lints]
 workspace = true

@@ -69,6 +69,8 @@ pub async fn run(args: SyncArgs) -> Result<()> {
             // A dead session won't heal by looping — surface exit code 2 so a
             // supervisor can react (re-login / rotate the ak- key).
             Err(e) if e.downcast_ref::<crate::AuthRequired>().is_some() => return Err(e),
+            // Nor will a CLI the gateway no longer serves: it must be updated.
+            Err(e) if refused(&e) => return Err(e),
             // The user answered a prompt with Esc / Ctrl-C: they meant to stop.
             // Earlier passes may have written; only this one wrote nothing.
             Err(e) if e.downcast_ref::<crate::Cancelled>().is_some() => {
@@ -93,8 +95,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     crate::state::keep_global_state_out_of_git()?;
     let session = session::open(args.host.as_deref()).await?;
     let api = &session.api;
-    // First, so a sync this build can no longer make still names the fix.
-    update_notice(&api.origin).await;
+    update_notice(api, &session.key, session.ci).await?;
     let yes = args.yes || session.ci;
 
     // Auto-resolve the scope from the cwd: inside a provisioned project (one with
@@ -186,6 +187,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     } else {
         match api.mcp_local_servers(workspace_id).await {
             Ok(list) => Some(list.into_iter().map(|s| (s.id, s.slug)).collect()),
+            Err(e) if refused(&e) => return Err(e),
             Err(e) => {
                 crate::ui::warn(
                     "",
@@ -229,7 +231,11 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         selected.contains(&c.client_id)
             && (!c.mcp_local_servers.is_empty() || (c.mcp_server_ids.is_empty() && c.provider_id.is_none()))
     }) {
-        if let Ok(profile) = api.client_profile(&c.client_id, workspace_id).await
+        let profile = match api.client_profile(&c.client_id, workspace_id).await {
+            Err(e) if refused(&e) => return Err(e),
+            read => read.ok(),
+        };
+        if let Some(profile) = profile
             && profile.templates.get(c.template_index).is_some()
         {
             recorded_templates.insert(c.client_id.clone(), profile.templates);
@@ -423,6 +429,8 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     let mut client_access: Option<crate::api::ClientAccess> = None;
     // Clients the administrator no longer offers: left as they are.
     let mut disabled: Vec<String> = Vec::new();
+    // A floor refusal ends the loop; what is written is still recorded below.
+    let mut refusal: Option<anyhow::Error> = None;
 
     for group in &groups {
         let forward_auth = matches!(group.mode, Mode::Byok);
@@ -520,6 +528,12 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             Err(e) if crate::api::error_code(&e) == Some(crate::api::CLIENT_DISABLED) => {
                 disabled.extend(selected_here.iter().map(|p| p.client_id.clone()));
                 continue;
+            }
+            // A floor refusal is about the CLI, not the group: every later
+            // call is refused too, and the refusal is what updates the CLI.
+            Err(e) if refused(&e) => {
+                refusal = Some(e);
+                break;
             }
             Err(e) => {
                 let names: Vec<String> =
@@ -658,7 +672,8 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         // Only prune orphaned keys after a clean run — a failed group records a
         // (possibly re-minted) key whose client wasn't written, and pruning it
         // here would strand it.
-        if failures.is_empty() {
+        // A refused run did not reach every group either.
+        if failures.is_empty() && refusal.is_none() {
             super::provision::note_unused_keys(&prune_unused_keys(entry));
         }
         // Best effort: the configs are written, and the manifest recording them
@@ -667,6 +682,9 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             crate::ui::warn("  ", format_args!("the manifest was not backed up with this run ({e:#}) — `restore` cannot reconcile it"));
         }
         manifest.save(&paths)?;
+    }
+    if let Some(e) = refusal {
+        return Err(e);
     }
 
     if !disabled.is_empty() {
@@ -699,20 +717,36 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     Ok(())
 }
 
-/// The new-version notice, at most once a day per gateway — a `--watch`
-/// would otherwise ask on every pass. Best effort, never fails the sync.
-async fn update_notice(origin: &str) {
+/// Whether `e` is the gateway refusing this CLI as too old: it ends the pass,
+/// never one tool's failure, so the refusal reaches its update handling.
+fn refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<crate::UpgradeRequired>())
+}
+
+/// The new-version check, at most once a day per organisation — a `--watch`
+/// would otherwise ask on every pass: the notice, or the update itself where
+/// the administrator's profile says so ([`super::update::keep_current`]).
+/// Best effort, never fails the sync — but a floor refusal of its `/auth/me`
+/// is returned: it is the pass's answer, before anything else can fail.
+async fn update_notice(api: &crate::api::ApiClient, session_key: &str, ci: bool) -> Result<()> {
+    let origin = api.origin.as_str();
     let mut stamps = UpdateCheckFile::load();
     let now = chrono::Utc::now();
-    if let Some(last) = stamps.last_checked.get(origin)
+    if let Some(last) = stamps.last_checked.get(&super::update::check_key(origin, session_key))
         && now - *last < chrono::Duration::hours(24)
     {
-        return;
+        return Ok(());
     }
-    if super::update::newer_version_notice(origin).await {
-        stamps.last_checked.insert(origin.to_string(), now);
-        let _ = stamps.save();
-    }
+    // A refused CLI is updated by the refusal itself; a switch that cannot be
+    // read otherwise is the one last read.
+    let auto = match api.me().await {
+        Ok(me) => me.cli_auto_update,
+        Err(e) if refused(&e) => return Err(e),
+        Err(_) => super::update::remembered_switch(&stamps, origin, session_key),
+    };
+    let checked = super::update::keep_current(origin, session_key, auto, &mut stamps).await.then_some(now);
+    let _ = super::update::save_own(&stamps, origin, session_key, ci, checked);
+    Ok(())
 }
 
 #[cfg(test)]

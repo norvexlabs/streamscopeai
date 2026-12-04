@@ -7,7 +7,11 @@ use std::fs;
 use std::path::Path;
 
 fn main() {
-    let changelog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../CHANGELOG.md");
+    // Read where cargo runs the script, never `env!` (where it was compiled):
+    // cargo reuses a compiled build script across a checkout moved under the
+    // same target directory, and a baked-in path then names the old checkout.
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR for a build script");
+    let changelog = Path::new(&manifest_dir).join("../../CHANGELOG.md");
 
     println!("cargo:rerun-if-changed={}", changelog.display());
 
@@ -46,7 +50,7 @@ fn main() {
     // for the tests that check each against the CLI's path table, so a test
     // binary run on another machine carries them. Empty where the tree has no
     // seeds (a dependency-cache build); those tests then fail on the count.
-    let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seeds/client_profiles");
+    let seeds = Path::new(&manifest_dir).join("../../seeds/client_profiles");
     println!("cargo:rerun-if-changed={}", seeds.display());
     let mut files: Vec<_> = fs::read_dir(&seeds)
         .map(|dir| {

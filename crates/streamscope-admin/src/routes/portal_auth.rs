@@ -463,7 +463,7 @@ const PROVISION_ALLOWED: &[(&str, &str)] = &[
     ("GET", "/client-access"),
 ];
 
-fn provision_scope_allows(method: &axum::http::Method, path: &str) -> bool {
+pub(crate) fn provision_scope_allows(method: &axum::http::Method, path: &str) -> bool {
     let Some(rel) = path.strip_prefix("/api/v1/portal") else {
         return false;
     };

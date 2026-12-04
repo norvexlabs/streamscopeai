@@ -171,6 +171,41 @@ pub fn readiness(inspect: &Value, must_exit: bool) -> Readiness {
     }
 }
 
+/// How long a ready running service must stay the same run — its start and
+/// its restart count unchanged — before the agent starts: one that crashes a
+/// second after it came up, or a restart loop caught while running, is not
+/// ready.
+pub const SETTLE: Duration = Duration::from_secs(3);
+
+/// The ready containers of a wait, each with the run it was first seen ready
+/// in and when.
+#[derive(Default)]
+pub struct Settling {
+    seen: std::collections::HashMap<String, (std::time::Instant, Value, Value)>,
+}
+
+impl Settling {
+    /// Whether container `id`, read ready now, has been ready in this same run
+    /// for [`SETTLE`]. A changed start or restart count starts the wait again.
+    pub fn settled(&mut self, id: &str, inspect: &Value, now: std::time::Instant) -> bool {
+        let run = (inspect["State"]["StartedAt"].clone(), inspect["RestartCount"].clone());
+        match self.seen.get(id) {
+            Some((since, started, restarts)) if (started, restarts) == (&run.0, &run.1) => {
+                now.saturating_duration_since(*since) >= SETTLE
+            }
+            _ => {
+                self.seen.insert(id.to_string(), (now, run.0, run.1));
+                false
+            }
+        }
+    }
+
+    /// Container `id` was read not ready: it starts its wait again when it is.
+    pub fn forget(&mut self, id: &str) {
+        self.seen.remove(id);
+    }
+}
+
 /// The address of the compose `project`'s running service `name` (asked
 /// lowercase, as DNS asks), from the engine's container list: on the
 /// project's default network, else the first of its networks by name. Only a
@@ -243,6 +278,36 @@ mod tests {
         assert_matches!(migrate("running", 0), Readiness::Pending(_));
         assert_eq!(migrate("exited", 0), Readiness::Ready);
         assert_matches!(migrate("exited", 2), Readiness::Failed(_));
+    }
+
+    #[test]
+    fn a_ready_service_settles_only_by_staying_the_same_run() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let run = |started: &str, restarts: i64| json!({"State": {"Status": "running", "StartedAt": started}, "RestartCount": restarts});
+        let mut s = Settling::default();
+        assert!(!s.settled("a", &run("t1", 0), at(0)), "first seen ready: not yet");
+        assert!(!s.settled("a", &run("t1", 0), at(2)), "short of the window");
+        assert!(s.settled("a", &run("t1", 0), at(3)), "the same run across the window");
+        // A restart in between — by count, or by a new start — waits again.
+        let mut s = Settling::default();
+        s.settled("b", &run("t1", 0), at(0));
+        assert!(!s.settled("b", &run("t1", 1), at(3)), "restarted (its count moved)");
+        assert!(!s.settled("b", &run("t1", 1), at(5)));
+        assert!(s.settled("b", &run("t1", 1), at(6)));
+        let mut s = Settling::default();
+        s.settled("c", &run("t1", 0), at(0));
+        assert!(!s.settled("c", &run("t2", 0), at(3)), "started again (a new start)");
+        // Read not ready in between: its wait starts over.
+        let mut s = Settling::default();
+        s.settled("d", &run("t1", 0), at(0));
+        s.forget("d");
+        assert!(!s.settled("d", &run("t1", 0), at(3)));
+        // Each container on its own.
+        let mut s = Settling::default();
+        s.settled("e", &run("t1", 0), at(0));
+        assert!(!s.settled("f", &run("t1", 0), at(3)));
+        assert!(s.settled("e", &run("t1", 0), at(3)));
     }
 
     #[test]

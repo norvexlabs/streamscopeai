@@ -3187,6 +3187,20 @@ Open a profile to edit it:
   switch says. Each export a member makes is recorded in the portal's audit with its level. A copy
   of a profile keeps the switch; a profile reset to the seed has it off.
 
+  **Update the CLI automatically** (off by default) has the members' `ssai` install each newer
+  version the gateway ships without asking: on their next `ssai provision`, or the first `ssai sync`
+  of the day. Off, `ssai` only says a newer version is available. Either way, when the gateway no
+  longer supports a member's `ssai` (a release changed what the CLI relies on), it is refused with a
+  line naming `ssai update`; with this switch on it updates and runs the command again without a
+  question (`ssai run` excepted: it warns and starts the tool on its recorded access), in a script
+  or a CI job too — on a machine that has run `ssai` against the gateway
+  before, which is where the switch is remembered (a CI job that starts from an empty home stops
+  with exit code 4 on every run instead, until its `ssai` is updated — install it from the gateway's
+  installer at the start of the job). Like the page switches it follows
+  **every** workspace the member acts in: on only when each of them is on a profile with it on. It
+  applies to a gateway reached over https, the only one `ssai update` installs from. A copy of a profile keeps the
+  switch; a profile reset to the seed has it off.
+
 The developers' CLI picks a change up on its next `ssai sync`, or on its next `ssai run` once its
 copy is an hour old. A CLI that has never received the settings — or, just updated, holds only an earlier release's copy —
 and cannot reach the gateway runs

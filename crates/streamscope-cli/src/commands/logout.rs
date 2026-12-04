@@ -19,6 +19,7 @@ pub async fn run(selector: Option<&str>) -> Result<()> {
 
     hosts.hosts.remove(&key);
     hosts.save()?;
+    super::update::forget_switch(&entry.api_origin, &key);
     println!(
         "Logged out of {} (tenant {}). Provisioned config files were left untouched.",
         entry.origin, entry.tenant_slug

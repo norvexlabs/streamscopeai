@@ -49,6 +49,7 @@ pub mod portal_mcp_test;
 pub mod portal_pages;
 pub mod session_export;
 pub mod cli_dist;
+pub mod cli_floor;
 pub mod provision;
 pub mod quickstart;
 pub mod cache_presets;
@@ -955,6 +956,10 @@ pub enum ApiErrorCode {
     /// As many session exports as one replica builds at once are under way:
     /// retry shortly. Append-only.
     SessionExportBusy,
+    /// The `ssai` CLI that sent the request is older than the oldest one this
+    /// gateway's CLI API still serves (400): the message says how to update.
+    /// Append-only.
+    CliUpgradeRequired,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.
@@ -1031,6 +1036,10 @@ impl ApiError {
     /// or encryption key, a service secret). Retrying does not help.
     pub fn server_misconfigured(msg: impl Into<String>) -> Self {
         Self { status: StatusCode::SERVICE_UNAVAILABLE, message: msg.into(), error_type: "service_unavailable", code: ApiErrorCode::ServerMisconfigured }
+    }
+    /// 400 for an `ssai` CLI older than the CLI API serves (`cli_floor`).
+    pub fn cli_upgrade_required(msg: impl Into<String>) -> Self {
+        Self { status: StatusCode::BAD_REQUEST, message: msg.into(), error_type: "upgrade_required", code: ApiErrorCode::CliUpgradeRequired }
     }
     pub fn bad_gateway(msg: impl Into<String>) -> Self {
         Self { status: StatusCode::BAD_GATEWAY, message: msg.into(), error_type: "upstream_error", code: ApiErrorCode::UpstreamUnreachable }

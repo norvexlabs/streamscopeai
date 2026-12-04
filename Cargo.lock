@@ -4388,6 +4388,7 @@ dependencies = [
  "demand",
  "dunce",
  "hex",
+ "http",
  "jsonc-parser",
  "landlock",
  "libc",

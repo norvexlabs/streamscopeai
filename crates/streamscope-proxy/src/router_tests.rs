@@ -897,13 +897,14 @@ async fn the_exposition_matches_the_catalog() {
     assert!(problems.is_empty(), "the exposition departs from the catalog:\n{}\n\n{text}", problems.join("\n"));
 }
 
-/// The outcome series of a rendered exposition, with their values.
+/// The outcome series of a rendered exposition that counted anything, with
+/// their values (the gateway's own 5xx series are rendered at 0 from boot).
 fn outcomes(stats: &crate::stats::ProxyStats) -> Vec<String> {
     let mut buf = streamscope_core::metrics::PromBuf::new();
     stats.render_prometheus(&mut buf);
     buf.finish()
         .lines()
-        .filter(|l| l.starts_with("streamscope_proxy_request_outcomes_total{"))
+        .filter(|l| l.starts_with("streamscope_proxy_request_outcomes_total{") && !l.ends_with(" 0"))
         .map(str::to_string)
         .collect()
 }

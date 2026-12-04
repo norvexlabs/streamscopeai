@@ -419,7 +419,7 @@ async fn cli_updates(
         if outdated.len() == MAX_ITEMS as usize {
             break;
         }
-        if version_is_older(&h.version, served) == Some(true)
+        if super::cli_floor::version_is_older(&h.version, served) == Some(true)
             && super::cli_dist::serves_current_for_os(&h.os).await
         {
             outdated.push(h);
@@ -428,48 +428,11 @@ async fn cli_updates(
     Ok((served.to_string(), outdated))
 }
 
-/// Whether dotted-number version `a` is older than `b`, field by field as
-/// numbers (CalVer `YYYY.M.MICRO`: `2026.11.9` < `2026.11.30`), a missing
-/// trailing field older than a present one. `None` when either is not a
-/// dotted number (a pre-release or a build suffix): such a version is never
-/// called out of date.
-fn version_is_older(a: &str, b: &str) -> Option<bool> {
-    fn fields(v: &str) -> Option<Vec<u64>> {
-        v.split('.')
-            .map(|f| if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) { f.parse::<u64>().ok() } else { None })
-            .collect()
-    }
-    Some(fields(a)? < fields(b)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::audit_store::usage::PortalDayUsage;
     use streamscope_core::pricing::Currency;
-
-    #[test]
-    fn calver_compares_each_field_as_a_number() {
-        assert_eq!(version_is_older("2026.11.9", "2026.11.30"), Some(true));
-        assert_eq!(version_is_older("2026.11.30", "2026.11.9"), Some(false));
-        assert_eq!(version_is_older("2026.9.40", "2026.11.1"), Some(true));
-        assert_eq!(version_is_older("2025.12.400", "2026.1.1"), Some(true));
-        // Equal is not older, either way round.
-        assert_eq!(version_is_older("2026.11.29", "2026.11.29"), Some(false));
-        // One step on each side of the boundary.
-        assert_eq!(version_is_older("2026.11.28", "2026.11.29"), Some(true));
-        assert_eq!(version_is_older("2026.11.30", "2026.11.29"), Some(false));
-        // A missing trailing field is older than a present one.
-        assert_eq!(version_is_older("2026.11", "2026.11.0"), Some(true));
-    }
-
-    #[test]
-    fn a_version_that_is_not_a_dotted_number_is_never_out_of_date() {
-        for v in ["", "2026.11.x", "2026.11.29-dev", "v2026.11.29", "2026..29", "+1.2", "2026.11.+1"] {
-            assert_eq!(version_is_older(v, "2026.11.29"), None, "{v:?}");
-            assert_eq!(version_is_older("2026.11.29", v), None, "{v:?}");
-        }
-    }
 
     fn row(day: Option<DateTime<Utc>>, requests: i64, amount: f64, currencies: &[&str]) -> PortalDayUsage {
         PortalDayUsage {

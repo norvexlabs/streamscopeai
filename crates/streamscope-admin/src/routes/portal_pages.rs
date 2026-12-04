@@ -52,17 +52,30 @@ pub(crate) struct HiddenPages {
     /// Session export is allowed: every workspace the caller acts in is on a
     /// profile that allows it. Off unless resolved so.
     export_allowed: bool,
+    /// The caller's `ssai` updates itself unasked: every workspace the caller
+    /// acts in is on a profile that turns it on. Off unless resolved so.
+    cli_auto_update: bool,
 }
 
 impl HiddenPages {
     /// The pages hidden, export not allowed.
     pub(crate) fn new(sessions: bool, requests: bool) -> Self {
-        Self { sessions, requests, export_allowed: false }
+        Self { sessions, requests, export_allowed: false, cli_auto_update: false }
     }
 
     /// The same, with session export allowed or not.
     pub(crate) fn with_export_allowed(self, export_allowed: bool) -> Self {
         Self { export_allowed, ..self }
+    }
+
+    /// The same, with the CLI's unasked update on or not.
+    pub(crate) fn with_cli_auto_update(self, cli_auto_update: bool) -> Self {
+        Self { cli_auto_update, ..self }
+    }
+
+    /// Whether the caller's `ssai` updates itself unasked.
+    pub(crate) fn cli_auto_update(self) -> bool {
+        self.cli_auto_update
     }
 
     /// The set a request body names; a page named twice is hidden once.

@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use streamscope_client_templates::{ClientProfileTemplate, Value};
 
-use crate::AuthRequired;
+use crate::{AuthRequired, UpgradeRequired};
 
 pub const CLI_CLIENT_ID: &str = "streamscope-cli";
 
@@ -48,6 +48,10 @@ pub struct TokenResponse {
 pub struct PortalMe {
     pub workspaces: Vec<PortalWorkspace>,
     pub downstream_providers: Vec<PortalProvider>,
+    /// The administrator's Portal & clients profile has this CLI update
+    /// itself, unasked, whenever the gateway ships a newer one.
+    #[serde(default)]
+    pub cli_auto_update: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -362,6 +366,10 @@ impl std::error::Error for GatewayError {}
 pub fn error_code(e: &anyhow::Error) -> Option<&str> {
     e.chain().find_map(|c| c.downcast_ref::<GatewayError>()).and_then(|g| g.code.as_deref())
 }
+
+/// The refusal of a CLI older than the gateway's CLI API serves (400), in
+/// the portal envelope's `code` (only the portal routes refuse).
+const UPGRADE_REQUIRED: &str = "cli_upgrade_required";
 
 /// The refusal for a client the administrator has disabled.
 pub const CLIENT_DISABLED: &str = "client_disabled";
@@ -919,12 +927,18 @@ struct OauthErrorEnvelope {
 
 async fn decode_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
     let status = resp.status();
+    let origin = resp.url().origin().ascii_serialization();
     let bytes = resp.bytes().await.context("failed to read response body")?;
     if status.is_success() {
         return serde_json::from_slice(&bytes).context("unexpected response shape from gateway");
     }
     let envelope = serde_json::from_slice::<ApiErrorEnvelope>(&bytes).ok();
     let code = envelope.as_ref().and_then(|e| e.error.code.clone());
+    if code.as_deref() == Some(UPGRADE_REQUIRED)
+        && let Some(e) = envelope
+    {
+        bail!(UpgradeRequired { origin, message: e.error.message });
+    }
     let detail = envelope
         .map(|e| match e.error.code {
             Some(code) => format!("{} ({code})", e.error.message),
@@ -937,6 +951,33 @@ async fn decode_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response
         )));
     }
     Err(GatewayError { code, detail }.into())
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    fn answer(status: u16, body: &str) -> reqwest::Response {
+        use reqwest::ResponseBuilderExt;
+        let url = reqwest::Url::parse("https://gw.example.com:8443/api/v1/portal/auth/me").unwrap();
+        http::Response::builder().status(status).url(url).body(body.to_string()).unwrap().into()
+    }
+
+    fn refused(e: &anyhow::Error) -> Option<(&str, &str)> {
+        e.chain().find_map(|c| c.downcast_ref::<UpgradeRequired>()).map(|u| (u.origin.as_str(), u.message.as_str()))
+    }
+
+    #[tokio::test]
+    async fn a_floor_refusal_in_the_portal_envelope_names_its_gateway() {
+        let body = r#"{"error":{"message":"too old - ssai update","type":"upgrade_required","code":"cli_upgrade_required"}}"#;
+        let e = decode_response::<serde_json::Value>(answer(400, body)).await.unwrap_err();
+        assert_eq!(refused(&e), Some(("https://gw.example.com:8443", "too old - ssai update")));
+        // Positive control: another code stays a plain gateway error.
+        let body = r#"{"error":{"message":"no","type":"auth_error","code":"permission_denied"}}"#;
+        let e = decode_response::<serde_json::Value>(answer(403, body)).await.unwrap_err();
+        assert!(refused(&e).is_none());
+        assert_eq!(error_code(&e), Some("permission_denied"));
+    }
 }
 
 #[cfg(test)]

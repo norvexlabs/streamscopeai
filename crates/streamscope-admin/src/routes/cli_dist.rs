@@ -248,6 +248,10 @@ pub struct CliVersionResponse {
     /// Application version this gateway ships (the CLI binary is built from
     /// the same release).
     pub version: String,
+    /// The oldest `ssai` this gateway's CLI API serves: an older CLI is
+    /// refused there (400 `cli_upgrade_required`) and should update. `null`
+    /// when none is refused.
+    pub min_version: Option<String>,
     pub targets: Vec<CliTargetInfo>,
 }
 
@@ -268,6 +272,7 @@ pub async fn version() -> Result<axum::Json<CliVersionResponse>, ApiError> {
     }
     Ok(axum::Json(CliVersionResponse {
         version: streamscope_core::VERSION.to_string(),
+        min_version: super::cli_floor::min_cli_version().map(str::to_string),
         targets: targets
             .into_iter()
             .map(|(target, sha256)| CliTargetInfo {

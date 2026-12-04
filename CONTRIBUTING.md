@@ -18,7 +18,8 @@ request cannot be merged. Issues, bug reports and feature requests are welcome m
 ## Reporting a security issue
 
 Do not open a public issue for a vulnerability. Report it privately through the repository's
-**Security** tab ("Report a vulnerability").
+**Security** tab ("Report a vulnerability"); [SECURITY.md](SECURITY.md) says what to include and
+what happens next.
 
 ## Building from source
 
@@ -42,6 +43,17 @@ Each application image builds its checks beside its binary and refuses to build 
 
 A pull request is expected to build all four. The maintainers also run architectural checks and an
 end-to-end suite before merging; a review may ask for a change those find.
+
+**The CLI API and the CLIs already shipped.** A gateway serves `ssai` CLIs from a floor up
+(`min_cli_version` in `crates/streamscope-admin/cli-api.lock.json`) and refuses an older one with
+400 `cli_upgrade_required`, naming `ssai update`; the update path itself is never refused and only
+gains fields. The lock also holds the hash of the CLI API's published shape (every operation under
+`/api/v1/cli/` and the portal routes a provision token reaches): a change to it fails the admin
+tests until the change is declared, by running `the_cli_api_shape_is_the_locked_one` with
+`STREAMSCOPE_WRITE_CLI_API=compatible` (every released CLI still works; the floor stays) or
+`=breaking` (the floor becomes the release; its CHANGELOG entry says BREAKING and names the CLI
+versions that must update). The maintainers' end-to-end suite runs the previous release's CLI
+against the change to check that declaration.
 
 The admin-api image bundles the `ssai` CLI for Linux, for Windows (`ssai.exe`, cross-built with
 mingw-w64; the image lints its Windows-only code) and for FreeBSD amd64 (cross-built with clang and

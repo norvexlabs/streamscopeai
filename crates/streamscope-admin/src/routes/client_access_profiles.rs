@@ -128,6 +128,12 @@ pub struct ClientAccessResponse {
     /// their sessions from the portal, at any level. Allowed for a member
     /// only when every workspace they act in allows it. Off by default.
     pub allow_session_export: bool,
+    /// Whether the `ssai` CLI of the members of the workspaces on this
+    /// profile updates itself, unasked, whenever the gateway ships a newer
+    /// one — and, refused as too old, updates and runs the command again
+    /// without a question. On for a member only when every workspace they act
+    /// in turns it on. Off by default.
+    pub cli_auto_update: bool,
 }
 
 /// `PATCH /api/v1/admin/profiles/{id}/client-access`. Each section absent =
@@ -160,6 +166,9 @@ pub struct UpdateClientAccessRequest {
     /// sessions from the portal.
     #[serde(default)]
     pub allow_session_export: Option<bool>,
+    /// Whether the `ssai` CLI of the profile's members updates itself unasked.
+    #[serde(default)]
+    pub cli_auto_update: Option<bool>,
 }
 
 /// The sandbox settings to change; a field absent is unchanged. An unknown
@@ -437,6 +446,19 @@ pub async fn update_profile_client_access(
         .await
         .map_err(write_failed("write session export"))?;
     }
+    // Its own column too, written alone for the same reason.
+    if let Some(auto) = body.cli_auto_update {
+        sqlx::query(
+            "INSERT INTO client_access_portal (tenant_id, profile_id, cli_auto_update) VALUES ($1, $2, $3) \
+             ON CONFLICT (tenant_id, profile_id) DO UPDATE SET cli_auto_update = EXCLUDED.cli_auto_update, updated_at = now()",
+        )
+        .bind(tenant_id)
+        .bind(id)
+        .bind(auto)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_failed("write CLI auto-update"))?;
+    }
     // Read before the commit: the audited "after" is what this request wrote,
     // not what a later writer left.
     let after = load_content(&mut tx, id, is_default).await?;
@@ -565,9 +587,10 @@ const RESOLVE_PROFILE_SQL: &str = concat!("SELECT ", resolved_profile_sql!("$1")
 /// `ak-` key is bound to, or NULL): what the profile of EVERY workspace the
 /// caller acts in hides — a person's memberships, a key's one workspace. A
 /// caller in no workspace follows the Default. Each workspace is one row of
-/// `effective`; a profile without a row hides nothing. The third column is
-/// the conservative mirror: session export is allowed only when EVERY such
-/// profile allows it, and a profile without a row does not.
+/// `effective`; a profile without a row hides nothing. The third and fourth
+/// columns are the conservative mirror: session export is allowed, and the
+/// CLI updates itself unasked, only when EVERY such profile says so, and a
+/// profile without a row does not.
 const HIDDEN_PAGES_SQL: &str = concat!(
     "WITH mine AS ( \
        SELECT wm.workspace_id AS id FROM workspace_members wm \
@@ -583,24 +606,28 @@ const HIDDEN_PAGES_SQL: &str = concat!(
        WHERE kind = 'client_access' AND is_default AND NOT EXISTS (SELECT 1 FROM mine)) \
      SELECT COALESCE(bool_and(COALESCE(h.hide_sessions, false)), false), \
             COALESCE(bool_and(COALESCE(h.hide_requests, false)), false), \
-            COALESCE(bool_and(COALESCE(h.allow_session_export, false)), false) \
+            COALESCE(bool_and(COALESCE(h.allow_session_export, false)), false), \
+            COALESCE(bool_and(COALESCE(h.cli_auto_update, false)), false) \
      FROM effective e \
      LEFT JOIN client_access_portal h ON h.profile_id = e.profile_id"
 );
 
-/// What the portal hides for `user`, and whether they may export a session —
+/// What the portal hides for `user`, whether they may export a session and
+/// whether their CLI updates itself unasked —
 /// the ONE reader of those rules. Called
 /// once per portal request, by `portal_auth`, which attaches the answer to the
 /// request: the page fences, the request list, the Home and
 /// `GET /portal/auth/me` read it there. One statement, never cached, so an
 /// administrator's change holds from the caller's next request.
 pub(crate) async fn hidden_pages(conn: &mut Scoped, user: &PortalUser) -> Result<HiddenPages, sqlx::Error> {
-    let (sessions, requests, export_allowed): (bool, bool, bool) = sqlx::query_as(HIDDEN_PAGES_SQL)
+    let (sessions, requests, export_allowed, cli_auto_update): (bool, bool, bool, bool) = sqlx::query_as(HIDDEN_PAGES_SQL)
         .bind(user.user_id)
         .bind(user.key_workspace_id)
         .fetch_one(&mut *conn)
         .await?;
-    Ok(HiddenPages::new(sessions, requests).with_export_allowed(export_allowed))
+    Ok(HiddenPages::new(sessions, requests)
+        .with_export_allowed(export_allowed)
+        .with_cli_auto_update(cli_auto_update))
 }
 
 /// The one resolution behind [`offered_clients`] and
@@ -909,25 +936,29 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
         hidden_pages: portal.hidden_pages,
         alerts_shown: portal.alerts_shown,
         allow_session_export: portal.allow_session_export,
+        cli_auto_update: portal.cli_auto_update,
     })
 }
 
 /// What `profile_id` hides in the portal, `sessions` before `requests`,
-/// whether it shows the experts' alerts and whether it allows session export.
-/// A profile without a row hides nothing and allows no export.
+/// whether it shows the experts' alerts, whether it allows session export and
+/// whether the CLI updates itself. A profile without a row hides nothing,
+/// allows no export and leaves the update to the developer.
 async fn load_portal(conn: &mut Scoped, profile_id: Uuid) -> Result<PortalSwitches, ApiError> {
-    let row: Option<(bool, bool, bool, bool)> = sqlx::query_as(
-        "SELECT hide_sessions, hide_requests, hide_alerts, allow_session_export FROM client_access_portal WHERE profile_id = $1",
+    let row: Option<(bool, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT hide_sessions, hide_requests, hide_alerts, allow_session_export, cli_auto_update \
+         FROM client_access_portal WHERE profile_id = $1",
     )
     .bind(profile_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(read_failed("load hidden portal pages"))?;
-    let (sessions, requests, hide_alerts, allow_session_export) = row.unwrap_or_default();
+    let (sessions, requests, hide_alerts, allow_session_export, cli_auto_update) = row.unwrap_or_default();
     Ok(PortalSwitches {
         hidden_pages: HiddenPages::new(sessions, requests).into_vec(),
         alerts_shown: !hide_alerts,
         allow_session_export,
+        cli_auto_update,
     })
 }
 
@@ -936,6 +967,7 @@ struct PortalSwitches {
     hidden_pages: Vec<PortalPage>,
     alerts_shown: bool,
     allow_session_export: bool,
+    cli_auto_update: bool,
 }
 
 /// Seed a profile's content: every live client offered, the sandbox allowing
@@ -1127,8 +1159,9 @@ pub(crate) async fn copy_content(
            WHERE d.tenant_id = $1 AND d.profile_id = $2), \
          hidden AS ( \
            INSERT INTO client_access_portal (tenant_id, profile_id, hide_sessions, hide_requests, hide_alerts, \
-             allow_session_export) \
-           SELECT $1, $3, hide_sessions, hide_requests, hide_alerts, allow_session_export FROM client_access_portal \
+             allow_session_export, cli_auto_update) \
+           SELECT $1, $3, hide_sessions, hide_requests, hide_alerts, allow_session_export, cli_auto_update \
+           FROM client_access_portal \
            WHERE tenant_id = $1 AND profile_id = $2), \
          presets AS ( \
            INSERT INTO client_access_presets (tenant_id, profile_id, name, document) \

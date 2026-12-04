@@ -9,7 +9,7 @@
 //!
 //! Exit codes: 0 success · 1 generic failure · 2 authentication required
 //! (run `ssai login`) · 3 partial write (some files written, see
-//! stderr).
+//! stderr) · 4 the gateway no longer serves this version (run `ssai update`).
 
 mod api;
 mod commands;
@@ -48,6 +48,64 @@ impl std::fmt::Display for PartialWrite {
     }
 }
 impl std::error::Error for PartialWrite {}
+
+/// The gateway at `origin` refused this CLI as older than its CLI API serves
+/// (400 `cli_upgrade_required`); `message` is the gateway's, naming the fix.
+/// Maps to exit code 4.
+#[derive(Debug, Clone)]
+pub struct UpgradeRequired {
+    pub origin: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for UpgradeRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+impl std::error::Error for UpgradeRequired {}
+
+/// Context on a refusal whose update was already tried or is already
+/// installed: its own line says what to do, so `finish` adds no update hint.
+#[derive(Debug)]
+struct UpdateTried(String);
+
+impl std::fmt::Display for UpdateTried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for UpdateTried {}
+
+/// What a refusal leads to (see [`update_when_refused`]).
+#[derive(Debug, PartialEq, Eq)]
+enum OnRefusal {
+    /// Leave the refusal as it is: exit 4 with the update line.
+    Exit,
+    /// Ask at the terminal, then update and run again on a yes.
+    Ask,
+    /// Update and run again, unasked.
+    Update,
+}
+
+/// The one decision behind [`update_when_refused`]: nothing unless `ssai
+/// update` can install from the refusing gateway (`possible`), that gateway
+/// is one this CLI already works with (`known`) and it serves a build newer
+/// than this one (`newer` — what ends the loop: a re-run the gateway still
+/// refuses is that build, and nothing newer is served); then unasked where
+/// the gateway's profile said so (`auto`), asked where someone is at the
+/// terminal (`attended`).
+fn on_refusal(possible: bool, known: bool, newer: bool, auto: bool, attended: bool) -> OnRefusal {
+    if !possible || !known || !newer {
+        OnRefusal::Exit
+    } else if auto {
+        OnRefusal::Update
+    } else if attended {
+        OnRefusal::Ask
+    } else {
+        OnRefusal::Exit
+    }
+}
 
 /// The user cancelled a prompt (Esc / Ctrl-C). Every prompt runs before its
 /// command writes a tool config, mints a key or replaces a file, so that pass
@@ -253,7 +311,9 @@ enum Command {
 }
 
 fn main() {
-    // First, before parsing: `--version` and `--help` exit inside the parser.
+    // Before any update can rename a build over the running file.
+    let _ = commands::update::exe_path();
+    // Before parsing: `--version` and `--help` exit inside the parser.
     #[cfg(windows)]
     commands::update::remove_replaced_exe();
     // The docker sandbox engine's `runc` (a link to this binary): runc's
@@ -317,7 +377,103 @@ fn main() {
         _ => {}
     }
 
-    finish(on_cli_runtime(move || dispatch(cli.command)));
+    // The refusal's update runs on the command's own runtime (the HTTP client's
+    // pooled connections belong to it); the re-run, after it ends.
+    // A watch is unattended in a terminal too: a prompt would stop it, unseen.
+    let watching = matches!(&cli.command, Command::Sync(args) if args.watch);
+    let outcome = on_cli_runtime(move || async move { update_when_refused(dispatch(cli.command).await, watching).await });
+    match outcome {
+        Ok(Some(exe)) => finish(run_again(&exe).map(|never| match never {})),
+        Ok(None) => finish(Ok(())),
+        Err(e) => finish(Err(e)),
+    }
+}
+
+/// When the gateway refused this CLI as too old ([`UpgradeRequired`]): update
+/// it — unasked where that gateway's Portal & clients profile last said the
+/// CLI updates itself, otherwise only when someone at the terminal says yes —
+/// then answer the binary to run the same command again with ([`run_again`],
+/// once this runtime has ended). Only from a gateway this CLI already works
+/// with ([`on_refusal`]). Anything else returns `result`'s error unchanged
+/// (`None` for success); a failed update returns the refusal with the failure
+/// as its context.
+async fn update_when_refused(result: anyhow::Result<()>, watching: bool) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use commands::update;
+    use std::io::IsTerminal;
+    let e = match result {
+        Ok(()) => return Ok(None),
+        Err(e) => e,
+    };
+    let Some(UpgradeRequired { origin, message }) = e.chain().find_map(|c| c.downcast_ref::<UpgradeRequired>()).cloned()
+    else {
+        return Err(e);
+    };
+    // stdout too: the plain prompt writes its question there.
+    let attended = !watching
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+        // A CI session is one `session::open` would open: a non-empty key.
+        && std::env::var("STREAMSCOPE_AK").map_or(true, |v| v.is_empty());
+    let possible = update::self_update_possible(&origin);
+    let known = update::is_known_gateway(&origin);
+    // A build this process already installed (a `sync --watch`'s daily check)
+    // is run as it is; otherwise asked only of a gateway the update could come from.
+    let installed = update::installed_newer();
+    let newer = possible && known && (installed || update::serves_newer(&origin).await);
+    match on_refusal(possible, known, newer, update::auto_update_remembered(&origin), attended) {
+        // A build this process installed needs no update, only a new start.
+        OnRefusal::Exit if installed => {
+            return Err(e.context(UpdateTried(format!(
+                "ssai v{} is already installed — run the command again",
+                update::installed_version()
+            ))));
+        }
+        OnRefusal::Exit => return Err(e),
+        // Unasked: the gateway's own line says why the binary is replaced.
+        OnRefusal::Update => eprintln!("{origin}: {message}"),
+        OnRefusal::Ask => {
+            let question = format!("This ssai is older than {origin} supports. Update it now and run the command again?");
+            if !matches!(commands::session::confirm(&question), Ok(true)) {
+                return Err(e);
+            }
+        }
+    }
+    let exe = match update::exe_path() {
+        Ok(exe) => exe,
+        Err(err) => return Err(e.context(format!("cannot resolve the running executable's path to update it: {err}"))),
+    };
+    // A failed update keeps the refusal (exit 4, its update line) and says why.
+    if !installed
+        && let Err(err) = update::run(Some(&origin), true, true).await
+    {
+        return Err(e.context(UpdateTried(format!("the update failed: {err:#}"))));
+    }
+    Ok(Some(exe))
+}
+
+/// Run this command's arguments again with the binary at `exe`, the one just
+/// installed: on Unix in this process's place (`exec`, so a supervisor's
+/// signal reaches it), elsewhere as a child whose exit code this process
+/// exits with. Returns only when the binary cannot be started.
+fn run_again(exe: &std::path::Path) -> anyhow::Result<std::convert::Infallible> {
+    // What the refused run printed without a newline is not lost with its image.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1));
+    let cannot = |err: std::io::Error| anyhow::anyhow!("updated, but cannot run the command again ({err}) — run it again yourself");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cannot(cmd.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status().map_err(cannot)?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
 }
 
 /// Run the future `make` returns on the CLI's runtime, on [`on_cli_thread`].
@@ -372,7 +528,7 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
         } => commands::login::run(portal_url, no_browser, device, device_name).await,
         Command::Provision(args) => commands::provision::run(args).await,
         Command::Sync(args) => commands::sync::run(args).await,
-        Command::Update { host, yes } => commands::update::run(host.as_deref(), yes).await,
+        Command::Update { host, yes } => commands::update::run(host.as_deref(), yes, false).await,
         Command::Status { host } => commands::status::run(host.as_deref()).await,
         Command::Forget { clients, host } => commands::forget::run(&clients, host.as_deref()).await,
         Command::Restore(args) => commands::restore::run(args).await,
@@ -411,15 +567,25 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
 }
 
 /// Print any error and exit with the matching code (0 success · 1 generic ·
-/// 2 auth required · 3 partial write). Never returns.
+/// 2 auth required · 3 partial write · 4 this CLI must be updated). Never
+/// returns.
 fn finish(result: anyhow::Result<()>) -> ! {
     if let Err(e) = result {
         eprintln!("{} {e:#}", ui::error_mark());
         if let Some(hint) = api::untrusted_certificate_hint(&e) {
             ui::note("", hint);
         }
+        let refused = e.chain().find_map(|c| c.downcast_ref::<UpgradeRequired>());
+        if let Some(refused) = refused
+            && !e.chain().any(|c| c.is::<UpdateTried>())
+        {
+            ui::note("", commands::update::update_hint(&refused.origin));
+        }
+        // A refusal before a partial write: the run's failures are the refusal's.
         let code = if e.downcast_ref::<AuthRequired>().is_some() {
             2
+        } else if refused.is_some() {
+            4
         } else if e.downcast_ref::<PartialWrite>().is_some() {
             3
         } else {
@@ -428,6 +594,24 @@ fn finish(result: anyhow::Result<()>) -> ! {
         std::process::exit(code);
     }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod refusal_decision_tests {
+    use super::{on_refusal, OnRefusal};
+
+    #[test]
+    fn a_refusal_updates_only_from_a_known_gateway_serving_a_newer_build_it_can_install_from() {
+        // possible, known, newer, auto, attended
+        assert_eq!(on_refusal(true, true, true, true, false), OnRefusal::Update);
+        assert_eq!(on_refusal(true, true, true, true, true), OnRefusal::Update);
+        assert_eq!(on_refusal(true, true, true, false, true), OnRefusal::Ask);
+        assert_eq!(on_refusal(true, true, true, false, false), OnRefusal::Exit);
+        // Each guard alone stops it, switch on and someone at the terminal.
+        assert_eq!(on_refusal(false, true, true, true, true), OnRefusal::Exit);
+        assert_eq!(on_refusal(true, false, true, true, true), OnRefusal::Exit);
+        assert_eq!(on_refusal(true, true, false, true, true), OnRefusal::Exit);
+    }
 }
 
 #[cfg(test)]
