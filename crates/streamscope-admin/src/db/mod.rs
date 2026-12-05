@@ -630,6 +630,48 @@ fn database_url_source() -> (&'static str, String) {
 mod tests {
     use std::assert_matches;
 
+    /// `sslmode=require` (or `verify-ca` / `verify-full`) in `DATABASE_URL` is how
+    /// an operator reaches a managed PostgreSQL that refuses an unencrypted
+    /// connection, and it works only when the driver is built with TLS. A server
+    /// that answers the SSLRequest with `S` must then receive a TLS ClientHello
+    /// (a handshake record, first byte 0x16) — a driver without TLS refuses the
+    /// URL before it sends anything.
+    #[tokio::test]
+    async fn a_database_url_asking_for_tls_gets_a_tls_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.ok()?;
+            let mut request = [0u8; 8];
+            sock.read_exact(&mut request).await.ok()?;
+            sock.write_all(b"S").await.ok()?;
+            let mut record = [0u8; 1];
+            sock.read_exact(&mut record).await.ok()?;
+            Some((request, record[0]))
+        });
+        let client = tokio::spawn(async move {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_secs(5))
+                .connect(&format!("postgres://u:p@127.0.0.1:{port}/db?sslmode=require"))
+                .await
+                .map(|_| ())
+        });
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("the server side finishes")
+            .expect("server task");
+        client.abort();
+        // The SSLRequest: length 8, code 80877103.
+        let ssl_request = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+        assert_eq!(
+            seen,
+            Some((ssl_request, 0x16)),
+            "the driver did not start a TLS handshake after the server accepted TLS"
+        );
+    }
+
     /// No tier can fail one statement inside an otherwise healthy request, so what
     /// holds the probe is the source: every transaction door's `commit` must run
     /// `refuse_aborted` before it commits.

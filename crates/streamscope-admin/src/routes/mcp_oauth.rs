@@ -1056,8 +1056,8 @@ async fn build_authorization_server_metadata(
         token_endpoint: format!("{issuer}/token"),
         revocation_endpoint: Some(format!("{issuer}/revoke")),
         device_authorization_endpoint: None,
-        // Access tokens on this surface are ES256-signed, so a holder can
-        // verify one locally against the keys published here.
+        // Access tokens on this surface are ES384-signed, and ES256 ones under the P-256 key
+        // also verify, so a holder can verify one locally against the keys published here.
         jwks_uri: Some(format!("{issuer}/jwks.json")),
         grant_types_supported: vec![
             "authorization_code".to_string(),
@@ -2906,9 +2906,9 @@ pub struct McpRevokeRequest {
 
 /// The subset of claims revocation needs, common to both token types.
 ///
-/// Access and refresh tokens are signed with the same per-tenant key and differ
-/// only in `typ` and the refresh token's `original_jti`, so one shape decodes
-/// either and the caller does not have to say which it holds — RFC 7009 §2.1
+/// Access and refresh tokens are signed under different keys (ECDSA and HMAC)
+/// but their payloads differ only in `typ` and the refresh token's
+/// `original_jti`, so one shape decodes either and the caller does not have to say which it holds — RFC 7009 §2.1
 /// makes `token_type_hint` optional precisely because a client may not know.
 #[derive(serde::Deserialize)]
 struct RevocableClaims {
@@ -2932,7 +2932,7 @@ impl super::oauth_common::RefreshClaims for RevocableClaims {
 /// Decode either kind of token RFC 7009 may be handed on this surface.
 ///
 /// **Two decoders because there are two signature algorithms, not two formats.**
-/// An MCP *access* token is ES256 (its public key is published so a resource
+/// An MCP *access* token is ES384 or ES256 (its public key is published so a resource
 /// server can verify it); a *refresh* token stays HS256, because only we ever
 /// verify one. `token_type_hint` is optional per RFC 7009 §2.1 and a client may
 /// not know which it holds, so the endpoint must try both — trying only one

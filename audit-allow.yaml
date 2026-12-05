@@ -478,64 +478,64 @@
   artifact: postgres
   package: libcrypto3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.9-r2 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-107493
   artifact: postgres
   package: libssl3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.9-r2 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-107494
   artifact: postgres
   package: libcrypto3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.10-r0 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-107494
   artifact: postgres
   package: libssl3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.10-r0 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-121482
   artifact: postgres
   package: libcrypto3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.10-r0 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-121482
   artifact: postgres
   package: libssl3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.10-r0 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-124709
   artifact: postgres
   package: libcrypto3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.9-r2 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-124709
   artifact: postgres
   package: libssl3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.9-r2 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-84786
   artifact: postgres
   package: libcrypto3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.10-r0 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-84786
   artifact: postgres
   package: libssl3
   reason: "OpenSSL 3.5.9-r0 in the official postgres image; 3.5.10-r0 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r0; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-140044
   artifact: postgres
   package: busybox
   reason: "BusyBox 1.37.0-r31 in the official postgres image; 1.37.0-r32 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r31; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-140044
   artifact: postgres
   package: busybox-binsh
   reason: "BusyBox 1.37.0-r31 in the official postgres image; 1.37.0-r32 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r31; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08
 - id: CVE-2026-140044
   artifact: postgres
   package: ssl_client
   reason: "BusyBox 1.37.0-r31 in the official postgres image; 1.37.0-r32 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, 0115267a, carries r31; re-checked 2026-12-04). The database is reached only by the stack's own services, never published"
-  expires: 2026-12-09
+  expires: 2027-01-08

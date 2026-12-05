@@ -30,7 +30,7 @@ pub struct ConfigResponse {
     /// Revoked spec-OAuth JWT `jti`s. Set by the proxy on every
     /// inbound JWT bearer; tokens whose `jti` is here are rejected.
     pub mcp_revoked_jtis: Vec<uuid::Uuid>,
-    /// The tenant's ES256 public keys — every generation on this admin-api's
+    /// The tenant's ES384 and ES256 public keys — every generation on this admin-api's
     /// signing ring, derived at build time.
     ///
     /// The proxy holds no signing secret, so this is the *only* way it can

@@ -338,8 +338,12 @@ through the UI — continue in the [Admin Guide](ADMIN_GUIDE.md).
   ```
 
   The file is encrypted to the age public keys you name (1 to 16, repeat `--recipient`); no private
-  key is needed on the VM. Keep it **off the VM**, beside the age private key that decrypts it — it is
-  what lets a rebuilt VM read the data a backup restores (see *Recovery playbook*).
+  key is needed on the VM. Prefer **post-quantum** keys (`age-keygen -pq`, `age1pq1…`; age 1.3 or
+  later): whoever keeps a copy of a file encrypted to a classic `age1…` key can open it once quantum
+  computers break X25519. A list must not mix the two kinds, which is refused when given: to move,
+  replace every recipient at once, and keep the old private key to decrypt the exports written
+  before. Keep the export **off the VM**, beside the age private key that decrypts it — it is what
+  lets a rebuilt VM read the data a backup restores (see *Recovery playbook*).
 
 - **Backups are one-way.** Backups are encrypted to age **public** keys; the VM never holds a
   private key, so a compromised VM cannot decrypt its own past backups (see *Backup & restore*).
@@ -453,15 +457,23 @@ mode and moved to `byo` by a re-run.
 > doesn't already trust your enterprise root can't install the CLI over TLS (the installer refuses
 > rather than trusting a leaf certificate).
 
-> **`internal`-mode trust collision (`SEC_ERROR_BAD_SIGNATURE`).** The local CA uses a fixed generic
-> subject (`Caddy Local Authority - … Root`) — only the key differs per instance. If your browser
-> already trusts a *different* such CA (typically from local development), it matches the VM's
-> certificate to that stale root by name, verifies with the wrong key, and hard-fails with
-> `SEC_ERROR_BAD_SIGNATURE` — no click-through. Fix: remove every **"Caddy Local Authority"** entry
-> from the browser's trusted authorities (Firefox: Settings → Privacy & Security → Certificates →
-> View Certificates → Authorities → Delete/Distrust), then reload and accept the warning, or import
-> this install's root, which `https://<api-host>/api/v1/cli/ca` serves. For real browser access use
-> `byo` or `acme`/`dns-cloudflare` instead.
+> **The `internal` local CA's name, and a trust collision.** A new install's local CA is an ECDSA
+> P-384 root named for itself alone, `streamscopeai Local CA <year> <ID>` (the ID taken from its
+> key), so no other root shares its name. An install made before keeps the root its members already
+> trust, across upgrades and a rebuild with `--secrets`, and with it that root's generic name
+> (`Caddy Local Authority - … Root`), which every Caddy local CA uses — only the key differs. A
+> browser or a Windows machine that already trusts a *different* root of that name (from local
+> development, `caddy trust`, another install) matches the certificate to it by name, verifies with
+> the wrong key, and refuses: `SEC_ERROR_BAD_SIGNATURE` in Firefox, a signature error on Windows —
+> no click-through. Fix: remove every other **"Caddy Local Authority"** entry from that machine's
+> trusted authorities (Firefox: Settings → Privacy & Security → Certificates → View Certificates →
+> Authorities; Windows: `certlm.msc` → Trusted Root Certification Authorities), then import this
+> install's root, which `https://<api-host>/api/v1/cli/ca` serves. Moving an existing install to a
+> uniquely named root is a new root every member must trust again, so no upgrade does it; a fresh
+> install (without `--secrets`) gets one. The local CA names no revocation service, so Windows
+> `curl.exe` refuses an `internal` install even with its root trusted
+> (`CRYPT_E_NO_REVOCATION_CHECK`) unless given `--ssl-no-revoke`; browsers and the `ssai` CLI carry
+> on. For real browser access use `byo` or `acme`/`dns-cloudflare` instead.
 
 #### First-boot lifecycle
 
@@ -527,7 +539,10 @@ file) or `TRUENAS_INSECURE_SKIP_VERIFY=1` for a self-signed host, and are safe t
 **The VM's SSH host key.** The commands that reach the VM over SSH from your workstation (`vm
 host-key`) take its key as one known_hosts line, `--known-hosts-line LINE`: the seed's
 `known_hosts_line` until the first install retires that one-time key, then the line `vm host-key
---json` prints.
+--json` prints. The VM also serves an ECDSA P-384 host key (CNSA 1.0) beside its ed25519 one: `vm
+host-key --json` gives it as `known_hosts_line_p384` and `fingerprint_p384`, for an SSH client held
+to P-384. Pinning it is your choice; an ed25519 pin keeps working. Your own SSH key may be ECDSA
+P-384 or RSA-3072 as well (`--ssh-key`).
 
 **A VM created by an installer of release 2026.11.65 or earlier with `vm create --create
 opentofu`** keeps running and upgrading as any other VM; only its creation state is left behind, in
@@ -690,8 +705,8 @@ endpoint = s3.us-west-1.wasabisys.com
 Over SSH:
 
 ```bash
-age-keygen -o backup.key               # on your workstation; the private key never goes to the VM
-age-keygen -y backup.key               # → age1…, the recipient
+age-keygen -pq -o backup.key           # on your workstation; the private key never goes to the VM
+age-keygen -y backup.key               # → age1pq1…, the recipient
 
 ssh <user>@<vm> ssai-stow backup config --destination backup:my-bucket/streamscope \
     --rclone-config - --recipient age1… [--retention-days 30] [--schedule '*-*-* 03:00:00 UTC'] \
@@ -1911,10 +1926,22 @@ the two connection strings at install (Step 3):
 > instance's `max_connections` for 32 per control-plane replica — counting both the old and the new
 > replica during a rolling update — plus your own tooling.
 
-> **TLS.** Most managed providers require an encrypted connection. Append the appropriate `sslmode`
-> to **both** URLs — e.g. `?sslmode=require` (encrypt only) or `?sslmode=verify-full` (encrypt +
-> verify the server certificate, recommended). If `verify-full` needs the provider's CA, point
-> `sslrootcert` at it.
+> **TLS.** Most managed providers require an encrypted connection; say so with `sslmode` on **both**
+> URLs. Without it the connection is encrypted when the server offers TLS, unverified (`prefer`);
+> unlike `psql`, there is no retry without TLS, so a server that offers TLS but fails the handshake,
+> or whose `pg_hba.conf` admits the role only as `hostnossl`, stops the control API from starting —
+> `sslmode=disable` connects without TLS.
+> - `DATABASE_URL`: `?sslmode=verify-full` (encrypted, the server's certificate and name verified —
+>   recommended). It trusts the public certificate authorities of Mozilla's list; for a provider
+>   that signs with its own CA (Amazon RDS, Cloud SQL), add that CA as `&sslrootcert=` followed by
+>   its PEM certificate itself, every character but letters and digits percent-encoded — a `+`
+>   left as it is reads as a space and the certificate no longer parses
+>   (`python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(open(sys.argv[1]).read(), safe=""))' ca.pem`):
+>   the container has no file to point at. That CA is trusted in addition to Mozilla's list, not
+>   instead of it.
+> - `MIGRATION_DATABASE_URL`: `?sslmode=require` (encrypted, unverified). The installer's schema
+>   check also connects with it, through `psql`, which reads `sslrootcert` only as a file path and
+>   finds no CA file in its pod, so `verify-full` there fails that check.
 
 **`cnpg` — in-cluster HA.** Install the [CloudNativePG](https://cloudnative-pg.io) operator, 1.27.1
 or later (the first to run PostgreSQL 18), into the cluster first (one-time, e.g. `kubectl apply -f` its release manifest). That is the
@@ -1954,6 +1981,16 @@ the release's own (Step 3).
 
 Web search and the prompt-injection classifier are extensions, connected in the console (§ E,
 *Extensions*).
+
+With cert-manager, each hostname's certificate has an **RSA-3072** key (CNSA 1.0), which every TLS
+client accepts; a release that changes the key re-issues the certificates once, with no step of
+yours. An issuer whose policy allows only RSA-2048 (some Vault PKI roles, private CAs) refuses the
+new request: the current certificate keeps serving until it expires, so widen the issuer's policy
+to RSA-3072 before then (`kubectl describe certificaterequest` names the refusal). What the controller offers — TLS versions, cipher suites, key exchanges — is the
+controller's setting, not the chart's. For CNSA 1.0, offer TLS 1.2 and 1.3 with the ECDHE-AES-GCM
+suites and the key exchanges `X25519MLKEM768` (post-quantum), `secp384r1` and the controller's
+defaults for older clients (ingress-nginx: `ssl-protocols`, `ssl-ciphers` and `ssl-ecdh-curve` in
+its ConfigMap); removing X25519 or P-256 refuses the clients that offer nothing else.
 
 The Ingress sends `Strict-Transport-Security` whenever it terminates TLS, since that is the layer
 that knows whether the certificate is publicly trusted. If you front the cluster with a **private
@@ -2194,6 +2231,12 @@ default — allowlist your monitoring namespace via `metrics.scrapeNamespaceSele
 Monitoring). This requires a CNI that enforces NetworkPolicy (Calico, Cilium, or an equivalent
 built-in controller); on a cluster whose CNI ignores NetworkPolicy the rules are inert, so confirm
 enforcement before relying on them.
+
+Traffic between the chart's pods — the gateway to the control API, the control API to an `embedded`
+database — is not TLS: it stays inside the cluster network. A `cnpg` database offers TLS, so the
+control API reaches it encrypted but unverified; an `external` one is encrypted by its `sslmode`
+(Step 1). When the cluster network crosses machines you do not trust, encrypt it at the CNI (Cilium
+or Calico with WireGuard, or IPsec).
 
 ### Backups, HA, and scaling
 

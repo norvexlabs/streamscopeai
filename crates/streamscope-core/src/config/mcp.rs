@@ -347,7 +347,7 @@ pub struct McpConfig {
     /// `oauth_issued_tokens WHERE revoked_at IS NOT NULL` for tokens not yet
     /// past `expires_at + slop`.
     pub revoked_jtis: std::collections::HashSet<Uuid>,
-    /// The tenant's ES256 public keys — every generation that can verify a live
+    /// The tenant's ES384 and ES256 public keys — every generation that can verify a live
     /// MCP access token, as admin-api derived them at snapshot-build time.
     ///
     /// **This is the proxy's only source of MCP token verification keys.** The

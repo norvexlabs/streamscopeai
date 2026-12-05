@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.10]
+
+### Added
+
+- MCP access tokens are signed with ECDSA P-384 (`ES384`, CNSA 1.0) over a per-tenant key of its
+  own; the key set at `jwks_uri` publishes it beside the P-256 key, and
+  `resource_signing_alg_values_supported` lists `ES384` and `ES256`. A token signed `ES256` before
+  the upgrade stays valid until it expires, and MCP clients need no change. **BREAKING** only for
+  a resource server of your own that verifies our tokens with `ES256` alone allowed: allow `ES384`
+  too. On Kubernetes, during the rolling upgrade itself, a replica still on the previous release can refuse
+  a new token, so a client may be asked to sign in again once; after a rollback to the previous
+  release a new token is refused until the client refreshes it, which it does on its own.
+- The VM and the Docker deployment upgrade their TLS front and installer:
+  - the front also offers the P-384 key exchange (`secp384r1`), so a client held to CNSA's curve
+    connects; nothing is removed, and every client served before is still served;
+  - a new install in the `internal` TLS mode gets an ECDSA P-384 local CA named for itself alone
+    (`streamscopeai Local CA <year> <ID>`), which Windows no longer confuses with another
+    "Caddy Local Authority" root; an existing install keeps its root, its name and its members'
+    trust; such an install restarts its front once during the upgrade;
+  - backups and the secrets export take post-quantum age keys (`age1pq1…`, from
+    `age-keygen -pq`); a list mixing them with classic keys is refused, and `restore` reads
+    archives of both kinds;
+  - the VM serves an ECDSA P-384 SSH host key beside its ed25519 one (`vm host-key --json`:
+    `known_hosts_line_p384`); an ed25519 pin keeps working.
+- Releases are verified against a second, ECDSA P-384 signing key as well as the current one:
+  this release is still signed with the current key. A later release will be signed with the new
+  key only, and an install must upgrade through this release (or a later one listing both keys) to
+  accept it.
+- Kubernetes: cert-manager certificates get an RSA-3072 key (cert-manager's default was
+  RSA-2048); each is re-issued once on upgrade.
+- `SECURITY.md`: how to report a vulnerability privately, which release receives fixes, and how to
+  verify a release.
+
+### Fixed
+
+- A database connection string with `sslmode=require`, `verify-ca` or `verify-full` now connects
+  over TLS: the control API was built without TLS to PostgreSQL, so a managed database that
+  requires encryption refused it at start. With no `sslmode`, a database that offers TLS (such as
+  CloudNativePG) is now reached encrypted, unverified, as libpq's default does. **BREAKING** for
+  some external databases — there is no retry without TLS: one that offers TLS yet fails the
+  handshake, or admits the role only without TLS (`hostnossl`), now refuses the start; add
+  `sslmode=disable` (or fix its TLS) before upgrading.
+
 ## [2026.12.9]
 
 ### Added

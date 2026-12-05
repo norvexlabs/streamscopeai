@@ -30,7 +30,7 @@ registry:
 signing:
   provider: cosign-key
   key: env://STREAMSCOPE_SIGNING_KEY
-  public_keys: [keys/release-2026.pub]
+  public_keys: [keys/release-2026.pub, keys/release-2027-p384.pub]
 
 images:
   proxy:      { context: ., dockerfile: docker/Dockerfile.proxy }

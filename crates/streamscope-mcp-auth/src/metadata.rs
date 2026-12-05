@@ -35,9 +35,11 @@ pub struct ProtectedResourceMetadata {
     /// We accept the bearer in the `Authorization: Bearer <token>` header.
     pub bearer_methods_supported: Vec<String>,
 
-    /// We sign access tokens for this resource with ES256. A holder that wants
-    /// to verify one locally fetches the authorization server's `jwks_uri` and
-    /// selects the key by the token's `kid`.
+    /// We sign access tokens for this resource with ES384, and an ES256 token
+    /// under the P-256 key also verifies: both are listed, the signing one
+    /// first. A
+    /// holder that wants to verify one locally fetches the authorization
+    /// server's `jwks_uri` and selects the key by the token's `kid`.
     pub resource_signing_alg_values_supported: Vec<String>,
 
     /// Every scope a client may request for this resource. A client following
@@ -131,14 +133,14 @@ pub struct AuthorizationServerMetadata {
 
 /// One public key in the set published at `jwks_uri`.
 ///
-/// Only the shape we actually publish: a P-256 verification key. Every field is
+/// Only the shape we actually publish: an EC verification key, P-384 or P-256. Every field is
 /// mandatory on the wire because every field is one a verifier needs to select
 /// and use the key, so `Option` would only describe documents we never emit.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct JsonWebKey {
     /// Key type. Always `EC`.
     pub kty: String,
-    /// Curve. Always `P-256`.
+    /// Curve: `P-384` for an `ES384` key, `P-256` for an `ES256` one.
     pub crv: String,
     /// Base64url (unpadded) big-endian affine x coordinate.
     pub x: String,
@@ -147,7 +149,7 @@ pub struct JsonWebKey {
     /// Always `sig` — these keys verify signatures and nothing else.
     #[serde(rename = "use")]
     pub use_: String,
-    /// Always `ES256`.
+    /// `ES384` or `ES256`: the one algorithm this key verifies.
     pub alg: String,
     /// Matches the `kid` header of the tokens this key verifies, so a client
     /// selects by header rather than by trying each key in turn.
@@ -363,7 +365,10 @@ pub fn build_protected_resource_metadata(
             tenant_slug
         )],
         bearer_methods_supported: vec!["header".to_string()],
-        resource_signing_alg_values_supported: vec!["ES256".to_string()],
+        resource_signing_alg_values_supported: crate::keys::EcAlg::published()
+            .iter()
+            .map(|a| a.jwk_alg().to_string())
+            .collect(),
         scopes_supported: SUPPORTED_SCOPES.iter().map(|s| s.to_string()).collect(),
     }
 }
@@ -371,6 +376,19 @@ pub fn build_protected_resource_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The metadata names every algorithm a published key verifies, the
+    /// signing one first — the same pair the key set at `jwks_uri` carries.
+    #[test]
+    fn the_metadata_lists_both_token_algorithms_signing_one_first() {
+        let prm = build_protected_resource_metadata(
+            "https://gw.example.com",
+            "https://api.example.com",
+            "acme",
+            "files",
+        );
+        assert_eq!(prm.resource_signing_alg_values_supported, ["ES384", "ES256"]);
+    }
 
     #[test]
     fn audience_strips_trailing_slash() {

@@ -94,6 +94,14 @@ spec:
   secretName: {{ include "streamscope.tlsSecretName" (dict "root" $ "host" $host) }}
   dnsNames:
     - {{ $host | quote }}
+  # RSA-3072 (CNSA 1.0), not cert-manager's RSA-2048 default: every TLS client
+  # accepts an RSA certificate. Not ECDSA P-384: a TLS 1.2 client offering only
+  # P-256 would be refused it. A changed spec re-issues the certificate, and
+  # `Always` makes the new key with it.
+  privateKey:
+    algorithm: RSA
+    size: 3072
+    rotationPolicy: Always
   issuerRef:
     name: {{ $cm.issuerName }}
     kind: {{ $cm.issuerKind }}

@@ -71,7 +71,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 
 # Database
-sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "uuid", "chrono", "json"] }
+sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid", "chrono", "json"] }
 sqlx-sqlite = { version = "0.9", package = "sqlx", features = ["sqlite", "runtime-tokio"] }
 
 # Config hot reload
@@ -99,10 +99,11 @@ aes-gcm = "0.11"
 hkdf = "0.13"
 hmac = "0.13"
 base64 = "0.23"
-# P-256 for the per-tenant ES256 JWT signing key. Only the key material is built
+# P-256 and P-384 for the per-tenant ES256 / ES384 JWT signing keys. Only the key material is built
 # here — jsonwebtoken does the signing and verifying — so the ECDSA feature is
 # deliberately left off.
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "pkcs8", "std"] }
+p384 = { version = "0.14", default-features = false, features = ["arithmetic", "pkcs8", "std"] }
 # Hex encoding of digest outputs — sha2 0.11 returns `Array<u8, _>` (hybrid-array)
 # which no longer implements `LowerHex`, so `format!("{:x}", h.finalize())` no longer
 # compiles. `hex::encode` works against any `AsRef<[u8]>`, which the new Array still is.

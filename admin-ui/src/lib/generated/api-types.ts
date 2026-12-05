@@ -13125,14 +13125,14 @@ export interface components {
         /**
          * @description One public key in the set published at `jwks_uri`.
          *
-         *     Only the shape we actually publish: a P-256 verification key. Every field is
+         *     Only the shape we actually publish: an EC verification key, P-384 or P-256. Every field is
          *     mandatory on the wire because every field is one a verifier needs to select
          *     and use the key, so `Option` would only describe documents we never emit.
          */
         JsonWebKey: {
-            /** @description Always `ES256`. */
+            /** @description `ES384` or `ES256`: the one algorithm this key verifies. */
             alg: string;
-            /** @description Curve. Always `P-256`. */
+            /** @description Curve: `P-384` for an `ES384` key, `P-256` for an `ES256` one. */
             crv: string;
             /**
              * @description Matches the `kid` header of the tokens this key verifies, so a client
@@ -18761,9 +18761,11 @@ export interface components {
              */
             resource: string;
             /**
-             * @description We sign access tokens for this resource with ES256. A holder that wants
-             *     to verify one locally fetches the authorization server's `jwks_uri` and
-             *     selects the key by the token's `kid`.
+             * @description We sign access tokens for this resource with ES384, and an ES256 token
+             *     under the P-256 key also verifies: both are listed, the signing one
+             *     first. A
+             *     holder that wants to verify one locally fetches the authorization
+             *     server's `jwks_uri` and selects the key by the token's `kid`.
              */
             resource_signing_alg_values_supported: string[];
             /**
