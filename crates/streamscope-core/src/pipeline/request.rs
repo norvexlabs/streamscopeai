@@ -1444,8 +1444,13 @@ pub async fn scan_inbound_request(
                 of_item.iter().filter_map(|i| steps_of.get(i)).flatten().collect();
             // A step with no verdict — an error, or a closed-mode withhold of
             // what the detector could not read — is a failure, not an edit to
-            // keep; but an incomplete scan (a text past the detector's window
-            // budget) is the same every time, and is recorded as it came out.
+            // keep; but an incomplete scan (a text past the window cap, empty,
+            // a window no cut can fit, a count refused for its text) is the
+            // same every time, and is recorded as it came out. What a
+            // transient cause left unread (the classifier failing or timing
+            // out, a refusal, the round's time or token budget) carries that
+            // cause's reason, never `incomplete_scan`, so it is screened again
+            // next time.
             let incomplete = |s: &&crate::proxy::content::GuardrailStepDiff| {
                 s.error.as_deref() == Some(crate::guardrail::INCOMPLETE_SCAN_REASON)
             };

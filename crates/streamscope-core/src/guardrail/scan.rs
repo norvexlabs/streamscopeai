@@ -311,16 +311,40 @@ fn step(
 /// cannot withhold, but it must not render a half-screened input as clean:
 /// observe is the bake an operator judges enforce on, and the coverage gap is
 /// exactly what enforce would have acted on.
+#[cfg(test)]
 fn fold_observe(
     inputs: &[GuardrailInput],
     results: &[ScanResult],
     surface: GuardrailSurface,
 ) -> Option<GuardrailObserveOutcome> {
+    fold_observe_with(inputs, results, surface, &[])
+}
+
+/// Why input `i` was not fully read: the cause that cut it short
+/// (`cut_short[i]`, one that may not hold on the next request — a failure,
+/// withheld under `closed` as unavailable, or the round's budget, as
+/// incomplete), else `incomplete_scan`, which reads the same every time.
+fn unscreened_reason(cut_short: &[Option<GuardrailError>], i: usize) -> (String, GuardrailStripReason) {
+    match cut_short.get(i).and_then(Option::as_ref) {
+        Some(e) if e.is_soft() => (error_reason(e), GuardrailStripReason::Incomplete),
+        Some(e) => (error_reason(e), GuardrailStripReason::Unavailable),
+        None => (GuardrailStripReason::Incomplete.token().to_string(), GuardrailStripReason::Incomplete),
+    }
+}
+
+/// [`fold_observe`] with the cause that cut each input short: those carry it,
+/// not `incomplete_scan`; flags read before a failure stand.
+fn fold_observe_with(
+    inputs: &[GuardrailInput],
+    results: &[ScanResult],
+    surface: GuardrailSurface,
+    cut_short: &[Option<GuardrailError>],
+) -> Option<GuardrailObserveOutcome> {
+    let mut reasons: Vec<String> = Vec::new();
     let mut steps = Vec::new();
     let mut categories: Vec<GuardrailCategory> = Vec::new();
     let mut max_conf = 0.0f32;
-    let mut any_unscreened = false;
-    for (inp, r) in inputs.iter().zip(results.iter()) {
+    for (i, (inp, r)) in inputs.iter().zip(results.iter()).enumerate() {
         let v = &r.verdict;
         if v.flagged {
             if !categories.contains(&v.category) {
@@ -336,15 +360,11 @@ fn fold_observe(
                 None,
             ));
         } else if !r.fully_scanned {
-            any_unscreened = true;
-            steps.push(step(
-                inp,
-                surface,
-                None,
-                None,
-                GuardrailStepOutcome::Error,
-                Some(GuardrailStripReason::Incomplete.token().to_string()),
-            ));
+            let (reason, _) = unscreened_reason(cut_short, i);
+            if !reasons.contains(&reason) {
+                reasons.push(reason.clone());
+            }
+            steps.push(step(inp, surface, None, None, GuardrailStepOutcome::Error, Some(reason)));
         }
     }
     if steps.is_empty() {
@@ -358,11 +378,7 @@ fn fold_observe(
             action: GuardrailAction::Flag,
         });
     }
-    if any_unscreened {
-        badges.push(AuditBadge::GuardrailError {
-            reason: GuardrailStripReason::Incomplete.token().to_string(),
-        });
-    }
+    badges.extend(reasons.into_iter().map(|reason| AuditBadge::GuardrailError { reason }));
     Some(GuardrailObserveOutcome { badges, steps })
 }
 
@@ -387,12 +403,28 @@ fn error_observe_outcome(e: &GuardrailError) -> GuardrailObserveOutcome {
 /// not-`fully_scanned` input is *unscreened* → withheld under `closed`, passed
 /// with a visible step under `open`; else (clean + fully scanned) nothing. A
 /// fully-clean, fully-scanned round yields empty everything (a no-op fold).
+#[cfg(test)]
 fn fold_enforce(
     inputs: &[GuardrailInput],
     results: &[ScanResult],
     fail_mode: GuardrailFailMode,
     surface: GuardrailSurface,
 ) -> GuardrailEnforceOutcome {
+    fold_enforce_with(inputs, results, fail_mode, surface, &[])
+}
+
+/// [`fold_enforce`] with the cause that cut each input short: a failure's are
+/// withheld under `closed` as unavailable, with its reason — as a failed round
+/// was before it read anything — a budget's as incomplete; flags read before a
+/// failure still withhold.
+fn fold_enforce_with(
+    inputs: &[GuardrailInput],
+    results: &[ScanResult],
+    fail_mode: GuardrailFailMode,
+    surface: GuardrailSurface,
+    cut_short: &[Option<GuardrailError>],
+) -> GuardrailEnforceOutcome {
+    let mut reasons: Vec<String> = Vec::new();
     debug_assert_eq!(
         inputs.len(),
         results.len(),
@@ -403,8 +435,7 @@ fn fold_enforce(
     let mut steps = Vec::new();
     let mut categories: Vec<GuardrailCategory> = Vec::new();
     let mut max_conf = 0.0f32;
-    let mut any_unscreened = false;
-    for (inp, r) in inputs.iter().zip(results.iter()) {
+    for (i, (inp, r)) in inputs.iter().zip(results.iter()).enumerate() {
         let v = &r.verdict;
         if v.flagged {
             if !categories.contains(&v.category) {
@@ -426,13 +457,12 @@ fn fold_enforce(
         } else if !r.fully_scanned {
             // Scanned-clean but not fully covered ⇒ unscreened. Fail-safe: the
             // operator's `fail_mode` decides whether to withhold the remainder.
-            any_unscreened = true;
-            let token = GuardrailStripReason::Incomplete.token().to_string();
+            let (token, strip) = unscreened_reason(cut_short, i);
+            if !reasons.contains(&token) {
+                reasons.push(token.clone());
+            }
             if closed {
-                strips.insert(
-                    inp.id.clone(),
-                    surface.placeholder(&inp.target, GuardrailStripReason::Incomplete),
-                );
+                strips.insert(inp.id.clone(), surface.placeholder(&inp.target, strip));
             }
             steps.push(step(
                 inp,
@@ -456,11 +486,7 @@ fn fold_enforce(
             action: GuardrailAction::Block,
         });
     }
-    if any_unscreened {
-        badges.push(AuditBadge::GuardrailError {
-            reason: GuardrailStripReason::Incomplete.token().to_string(),
-        });
-    }
+    badges.extend(reasons.into_iter().map(|reason| AuditBadge::GuardrailError { reason }));
     GuardrailEnforceOutcome {
         strips,
         steps,
@@ -534,7 +560,12 @@ pub async fn run_observe(
     let max_windows = surface.window_cap(&cfg);
     let texts: Vec<&str> = inputs.iter().map(|i| i.classifiable.as_str()).collect();
     match classify_with_shared_client(cfg, &texts, max_windows).await {
-        Ok(results) => fold_observe(inputs, &results, surface),
+        Ok(round) => {
+            if let Some(e) = &round.failure {
+                tracing::warn!(error = %e, "inline guardrail classifier error mid-round (observe — what it did not read passed)");
+            }
+            fold_observe_with(inputs, &round.results, surface, &round.cut_short)
+        }
         Err(e) => {
             tracing::warn!(
                 error = %e,
@@ -565,7 +596,18 @@ pub async fn run_enforce(
     let max_windows = surface.window_cap(&cfg);
     let texts: Vec<&str> = inputs.iter().map(|i| i.classifiable.as_str()).collect();
     match classify_with_shared_client(cfg, &texts, max_windows).await {
-        Ok(results) => Some(fold_enforce(inputs, &results, settings.fail_mode, surface)),
+        Ok(round) => {
+            if let Some(e) = &round.failure {
+                tracing::warn!(error = %e, fail_mode = ?settings.fail_mode, "inline guardrail classifier error mid-round (enforce)");
+            }
+            Some(fold_enforce_with(
+                inputs,
+                &round.results,
+                settings.fail_mode,
+                surface,
+                &round.cut_short,
+            ))
+        }
         Err(e) => {
             tracing::warn!(
                 error = %e,
@@ -580,7 +622,8 @@ pub async fn run_enforce(
 #[cfg(test)]
 mod tests {
     use super::{
-        error_observe_outcome, error_reason, fold_enforce, fold_enforce_error, fold_observe,
+        error_observe_outcome, error_reason, fold_enforce, fold_enforce_error, fold_enforce_with, fold_observe,
+        fold_observe_with,
         sanitize_target, GuardrailInput, GuardrailStripReason, GuardrailSurface,
     };
     use std::assert_matches;
@@ -772,6 +815,72 @@ mod tests {
         assert!(out.steps.is_empty(), "error outcome carries no trace step");
         assert_eq!(out.badges.len(), 1);
         assert_matches!(out.badges[0], crate::audit::badge::AuditBadge::GuardrailError { .. });
+    }
+
+    #[test]
+    fn a_round_failure_withholds_what_it_left_unread_and_keeps_its_flags() {
+        // a flagged before the failure, b left unread by it, c read clean.
+        let inputs = vec![ginput("tu_a", "https://a"), ginput("tu_b", "https://b"), ginput("tu_c", "https://c")];
+        let results = vec![scan(true, 0.97), scan_partial(false, 0.0), scan(false, 0.1)];
+        let cut = [None, Some(crate::guardrail::GuardrailError::Timeout(2000)), None];
+        let closed = fold_enforce_with(
+            &inputs,
+            &results,
+            crate::guardrail::GuardrailFailMode::Closed,
+            GuardrailSurface::WebFetch,
+            &cut,
+        );
+        assert!(closed.strips["tu_a"].contains("withheld"), "the flag read before the failure withholds");
+        assert!(closed.strips.contains_key("tu_b"), "fail-closed withholds what the failure left unread");
+        assert!(!closed.strips.contains_key("tu_c"), "what was read clean passes");
+        let unread = closed.steps.iter().find(|s| s.tool_use_id == "tu_b").expect("a step for b");
+        assert_eq!(unread.error.as_deref(), Some("timeout"), "the failure's reason, not incomplete_scan");
+        assert!(closed.badges.iter().any(|b| matches!(b,
+            crate::audit::badge::AuditBadge::GuardrailError { reason } if reason == "timeout")));
+        // Open passes what was unread, visibly; observe reports the same.
+        let open = fold_enforce_with(
+            &inputs,
+            &results,
+            crate::guardrail::GuardrailFailMode::Open,
+            GuardrailSurface::WebFetch,
+            &cut,
+        );
+        assert!(open.strips.contains_key("tu_a") && !open.strips.contains_key("tu_b"));
+        let observed = fold_observe_with(&inputs, &results, GuardrailSurface::WebFetch, &cut).expect("findings");
+        assert!(observed.steps.iter().any(|s| s.tool_use_id == "tu_b" && s.error.as_deref() == Some("timeout")));
+    }
+
+    #[test]
+    fn an_input_incomplete_for_its_own_reason_keeps_incomplete_scan_beside_a_failure() {
+        // a is past its window cap (read in full otherwise); the failure cut b short.
+        let inputs = vec![ginput("tu_a", "https://a"), ginput("tu_b", "https://b")];
+        let results = vec![scan_partial(false, 0.1), scan_partial(false, 0.0)];
+        let out = fold_enforce_with(
+            &inputs,
+            &results,
+            crate::guardrail::GuardrailFailMode::Closed,
+            GuardrailSurface::WebFetch,
+            &[None, Some(crate::guardrail::GuardrailError::Timeout(2000))],
+        );
+        let reason = |id: &str| out.steps.iter().find(|s| s.tool_use_id == id).and_then(|s| s.error.clone());
+        assert_eq!(reason("tu_a").as_deref(), Some("incomplete_scan"));
+        assert_eq!(reason("tu_b").as_deref(), Some("timeout"));
+        assert_eq!(out.badges.len(), 2, "one badge per reason");
+    }
+
+    #[test]
+    fn a_budget_cut_is_read_again_and_withheld_as_incomplete() {
+        let inputs = vec![ginput("tu_a", "https://a")];
+        let results = vec![scan_partial(false, 0.1)];
+        let out = fold_enforce_with(
+            &inputs,
+            &results,
+            crate::guardrail::GuardrailFailMode::Closed,
+            GuardrailSurface::WebFetch,
+            &[Some(crate::guardrail::GuardrailError::RoundBudget)],
+        );
+        assert_eq!(out.steps[0].error.as_deref(), Some("round_budget"), "not incomplete_scan: never recorded as final");
+        assert!(out.strips["tu_a"].contains("too large"), "withheld as too large to screen, not as an outage");
     }
 
     #[test]

@@ -1,0 +1,45 @@
+# How stowage-deploy runs Streamscope AI: one box per deployment, a root per cloud stowage-deploy has
+# (esx/, for vSphere, is applied by the operator alone).
+# The release's inputs, secrets and routes are never restated here: stowage-deploy reads them from
+# the release's `describe --json`.
+format: 1
+product: streamscopeai
+location_var: location       # TrueNAS: the pool; Scaleway: the zone
+roots:
+  truenas: truenas
+  scaleway: scaleway
+installers:
+  streamscopeai: streamscopeai-installer
+
+# The operator's .env: credentials kept across deployments.
+env:
+  CLOUDFLARE_API_TOKEN: { var: cloudflare_api_token, secret: true, optional: true }
+
+# Each deployment's own choices.
+create_options:
+  admin-email:        { var: setup_admin_email, ask: true }
+  tls:                { var: tls, ask: true, one_of: [acme, dns-cloudflare, internal] }
+  dns-zone:           { var: dns_zone }
+  domains:            { var: domains, map: true }
+  acme-email:         { var: acme_email }
+  tenant-name:        { var: tenant_name }
+  tenant-slug:        { var: tenant_slug }
+  tenant-admin-email: { var: tenant_admin_email }
+  metrics-allow:      { var: metrics_allow, list: true }
+  address:            { var: address }
+  instance-type:      { var: instance_type }
+
+templates:
+  trial:
+    description: A private CA's certificates, for a trial on a private network
+    tls: internal
+  public:
+    description: Let's Encrypt certificates through Cloudflare DNS-01 (CLOUDFLARE_API_TOKEN in .env)
+    tls: dns-cloudflare
+
+checks:
+  streamscopeai: "ssai-stow health --json >/dev/null 2>&1 && echo ready_ok=yes || echo ready_ok=no"
+
+# The database is never reachable from outside the VM.
+closed_ports:
+  streamscopeai: [5432]

@@ -2678,6 +2678,10 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             get(guardrail::get_guardrail_settings)
                 .patch(guardrail::update_guardrail_settings),
         )
+        .route(
+            "/settings/guardrail/actions/test",
+            post(guardrail::test_guardrail_classifier),
+        )
         // Response cache — tenant-wide switch + entry-size ceiling. Per-alias
         // policy rides the named cache preset a route references.
         .route(

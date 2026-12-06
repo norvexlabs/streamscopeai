@@ -180,3 +180,20 @@ describe('offeredBadgeFilter', () => {
 		expect(offeredBadgeFilter('session_alert,nope', ['llm', 'mcp', 'web', 'a2a'])).toEqual([]);
 	});
 });
+
+describe('guardrail_error tooltip', () => {
+	const tooltip = (reason: string) =>
+		BADGE_REGISTRY.guardrail_error.tooltip({ code: 'guardrail_error', reason } as AuditBadge);
+
+	it('tells what reads the same every time from what is read again', () => {
+		expect(tooltip('incomplete_scan')).toContain('scan window cap');
+		expect(tooltip('incomplete_scan')).not.toContain('screened again');
+		expect(tooltip('round_budget')).toContain('screened again on the next request');
+		expect(tooltip('refused')).toContain('screened again on the next request');
+	});
+
+	it('names any other reason as the detector error it is', () => {
+		expect(tooltip('timeout')).toContain('detector errored (timeout)');
+		expect(tooltip('transport')).toContain('detector errored (transport)');
+	});
+});

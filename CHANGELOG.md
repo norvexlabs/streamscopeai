@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.12]
+
+### Added
+
+- **Settings → Guardrail → Test Classifier**: calls the organisation's classifier the way screening
+  does and shows the model it serves, its labels, how text is cut for it, and the score it gives a
+  harmless and an injection sample — with a warning when the positive label is not one the model
+  emits, a sample lands on the wrong side of the threshold, or the endpoint does not describe itself.
+
+### Changed
+
+- The prompt-injection guardrail sizes what it sends from the classifier itself. A Text Embeddings
+  Inference classifier (such as the classifier extension) is read for its limits and labels, every
+  chunk is counted in its tokens before it is sent, and text denser than ordinary prose (hex,
+  base64, CJK, emoji) is cut smaller at the classifier's own token boundaries — never cut short by
+  the classifier, refused, or timed out into the fail mode. A screening round reads at most what the
+  classifier gets through in 25 seconds; what it cannot read is reported as an incomplete scan (and,
+  when the cause may not hold next time — the classifier failing, the round's budget, a refusal —
+  screened again on the next request), never passed as clean. A classifier that does not describe
+  itself is sent the same fixed chunks as before. A long page on a two-CPU classifier is now read in
+  up to 25 seconds where it used to time out; give the classifier more cores where pages are long and
+  the guardrail enforces.
+
+## [2026.12.11]
+
+### Added
+
+- Each release publishes its OpenTofu roots, signed, as `ghcr.io/norvexlabs/streamscopeai-opentofu`:
+  a complete root per platform (TrueNAS SCALE; Scaleway and VMware vSphere, checked offline only)
+  that makes the VM and installs the release on it, and the install's settings (TLS mode, names,
+  inputs) as a module a root of your own can source by digest. See the Operator Guide, "The release's OpenTofu package".
+
+### Changed
+
+- Releases are published with Stowage 0.58: `ssai-stow`'s SSH to a VM trusts the VM's pinned host
+  key alone.
+
 ## [2026.12.10]
 
 ### Added

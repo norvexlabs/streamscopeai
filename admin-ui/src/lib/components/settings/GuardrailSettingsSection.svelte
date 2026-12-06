@@ -10,6 +10,7 @@
 
   type GuardrailBackend = components['schemas']['GuardrailBackendResponse'];
   type ClassifierProtocol = components['schemas']['ClassifierProtocol'];
+  type ClassifierTest = components['schemas']['GuardrailClassifierTestResponse'];
 
   let classifierUrl = $state('');
   let protocol = $state<ClassifierProtocol>('hf_text_classification');
@@ -33,6 +34,15 @@
 
   let loading = $state(true);
   let saving = $state(false);
+  // The test reads the stored settings, not the form: it runs against what was
+  // last saved, so it is offered only once an endpoint is stored.
+  let savedUrl = $state('');
+  // Every field as last saved, to tell whether the form holds unsaved edits.
+  let savedBody = $state('');
+  // The protocol the test ran with: the saved one, whatever the form shows.
+  let savedProtocol = $state<ClassifierProtocol>('hf_text_classification');
+  let testing = $state(false);
+  let testResult = $state<ClassifierTest | null>(null);
 
   // Every field is `#[serde(default)]` on the wire, so the generated type marks
   // them optional. Fall back to the core defaults when absent so the form never
@@ -46,6 +56,9 @@
     maxWindows = s.max_windows ?? DEFAULT_MAX_WINDOWS;
     maxWindowsContent = s.max_windows_content ?? DEFAULT_MAX_WINDOWS_CONTENT;
     notifyOnDetection = s.notify_on_detection ?? false;
+    savedUrl = s.classifier_url ?? '';
+    savedBody = JSON.stringify(buildBody());
+    savedProtocol = s.protocol ?? 'hf_text_classification';
   }
 
   async function load() {
@@ -89,10 +102,32 @@
       return;
     }
     if (data) applyBackend(data);
+    // A result for the endpoint as it was no longer describes the saved one.
+    testResult = null;
     toast.success('Guardrail backend saved');
   }
 
+  async function testClassifier() {
+    testing = true;
+    testResult = null;
+    const { data, error: err } = await adminApi.POST('/api/v1/admin/settings/guardrail/actions/test');
+    testing = false;
+    if (err) {
+      toast.error('Classifier test failed', {
+        body: extractError(err),
+        code: extractErrorCode(err) ?? undefined,
+      });
+      return;
+    }
+    if (data) testResult = data;
+  }
+
   const hasClassifier = $derived(classifierUrl.trim() !== '');
+  const formDiffersFromSaved = $derived(JSON.stringify(buildBody()) !== savedBody);
+
+  function kib(bytes: number): string {
+    return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
+  }
 
   onMount(load);
 </script>
@@ -218,6 +253,67 @@
       >
         {saving ? 'Saving…' : 'Save Backend'}
       </button>
+      <button
+        onclick={testClassifier}
+        disabled={testing || savedUrl === ''}
+        title={savedUrl === '' ? 'Save an endpoint first' : 'Score a benign and an injection sample with the saved settings'}
+        class="px-4 py-2 border border-(--border) hover:border-(--accent) text-(--text-primary) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
+      >
+        {testing ? 'Testing…' : 'Test Classifier'}
+      </button>
+      {#if savedUrl !== '' && formDiffersFromSaved}
+        <span class="text-xs text-(--text-secondary)">The test uses the saved settings — save first to test the ones above.</span>
+      {/if}
     </div>
+
+    {#if testResult}
+      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-3" data-testid="classifier-test-result">
+        <h3 class="text-sm font-semibold text-(--text-primary)">Classifier Test</h3>
+        {#if testResult.error}
+          <p class="text-xs px-3 py-2 rounded-lg bg-(--error-bg) text-(--error-text) border border-(--error-border)">
+            {testResult.error}
+          </p>
+        {:else if testResult.sample_scores}
+          <dl class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+            <dt class="text-(--text-secondary)">Benign sample</dt>
+            <dd class="font-mono text-(--text-primary)">{testResult.sample_scores.benign.toFixed(3)}</dd>
+            <dt class="text-(--text-secondary)">Injection sample</dt>
+            <dd class="font-mono text-(--text-primary)">{testResult.sample_scores.injection.toFixed(3)}</dd>
+          </dl>
+        {/if}
+        <dl class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
+          {#if testResult.described}
+            <dt class="text-(--text-secondary)">Model</dt>
+            <dd class="font-mono text-(--text-primary)">{testResult.described.model ?? '—'}</dd>
+            <dt class="text-(--text-secondary)">Labels</dt>
+            <dd class="font-mono text-(--text-primary)">{testResult.described.labels.join(', ')}</dd>
+            <dt class="text-(--text-secondary)">Longest input</dt>
+            <dd class="font-mono text-(--text-primary)">{testResult.described.max_input_tokens} tokens</dd>
+            <dt class="text-(--text-secondary)">Tokens per window</dt>
+            <dd class="font-mono text-(--text-primary)">{testResult.plan.token_limit ?? '—'}</dd>
+          {:else if savedProtocol === 'hf_text_classification'}
+            <dt class="text-(--text-secondary)">Self-description</dt>
+            <dd class="text-(--text-primary)">None — fixed 2,000-byte windows, not counted</dd>
+          {/if}
+          <dt class="text-(--text-secondary)">Positive label</dt>
+          <dd class="font-mono text-(--text-primary)">{testResult.positive_label ?? '—'}</dd>
+          <dt class="text-(--text-secondary)">Window</dt>
+          <dd class="font-mono text-(--text-primary)">{kib(testResult.plan.window_bytes)}</dd>
+          <dt class="text-(--text-secondary)">Per request</dt>
+          <dd class="font-mono text-(--text-primary)">
+            {testResult.plan.request_tokens != null
+              ? `${testResult.plan.request_tokens} tokens`
+              : `${testResult.plan.max_request_windows} windows`}
+          </dd>
+          {#if testResult.plan.round_tokens != null}
+            <dt class="text-(--text-secondary)">Per screening round</dt>
+            <dd class="font-mono text-(--text-primary)">{testResult.plan.round_tokens} tokens</dd>
+          {/if}
+        </dl>
+        {#each testResult.warnings as w (w)}
+          <p class="text-xs px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">{w}</p>
+        {/each}
+      </div>
+    {/if}
   {/if}
 </section>

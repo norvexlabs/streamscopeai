@@ -837,7 +837,9 @@ async fn emit(ctx: &WebContext<'_>, record: WebAuditRecord) {
 ///
 /// The fetched/searched content goes straight back to the MCP client, so there
 /// is nothing to strip or block here: this is observe-only. We score the
-/// untrusted text inline — bounded by the tenant's `timeout_ms`, fail-open —
+/// untrusted text inline — bounded by the tenant's `timeout_ms` per request
+/// and, for a described classifier, by its round's budget (at most 25 s, after a
+/// count of `timeout_ms` and, the first time, up to 2 s for its `/info`), fail-open —
 /// and return badges to stamp on the same `web_audit` row: a
 /// [`AuditBadge::Guardrail`] (`action: Flag`) when a finding clears the
 /// threshold, or [`AuditBadge::GuardrailError`] when the detector itself fails
@@ -863,7 +865,9 @@ async fn guardrail_observe_badges(ctx: &WebContext<'_>, classifiable: &str) -> V
     let max_windows = cfg.max_windows_content;
     match crate::guardrail::classify_with_shared_client(cfg, &[classifiable], max_windows).await {
         // `classify_texts` returns one `ScanResult` per input; we passed one.
-        Ok(results) => match results.first() {
+        // A failure mid-round leaves the page unread past it: a flag read
+        // before it stands, else the failure is the badge.
+        Ok(round) => match round.results.first() {
             Some(r) if r.verdict.flagged => vec![AuditBadge::Guardrail {
                 categories: vec![r.verdict.category],
                 max_confidence: r.verdict.confidence,
@@ -873,7 +877,13 @@ async fn guardrail_observe_badges(ctx: &WebContext<'_>, classifiable: &str) -> V
             // to the client unscreened. Badge it — same signal the fold-back
             // observe path emits — so a partial scan never reads as an all-clear.
             Some(r) if !r.fully_scanned => vec![AuditBadge::GuardrailError {
-                reason: crate::guardrail::scan::INCOMPLETE_SCAN_REASON.to_string(),
+                reason: round.cut_short.first().and_then(Option::as_ref).map_or_else(
+                    || crate::guardrail::scan::INCOMPLETE_SCAN_REASON.to_string(),
+                    |e| {
+                        tracing::warn!(request_id = %ctx.request_id, error = %e, "/mcp/web inline guardrail scan cut short (observe)");
+                        e.reason_token().to_string()
+                    },
+                ),
             }],
             _ => Vec::new(),
         },

@@ -350,7 +350,7 @@ checks, no image. The commands, the
 rules a contribution is reviewed against and the Contributor Licence Agreement are in
 **[CONTRIBUTING.md](CONTRIBUTING.md)**.
 
-Releases (images, installer, Helm chart, VM disks) are packaged, signed and published by
+Releases (images, installer, Helm chart, VM disks, OpenTofu roots) are packaged, signed and published by
 **[Stowage](https://github.com/norvexlabs/stowage)** from one spec, `stowage.yaml`.
 
 ## License

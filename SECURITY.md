@@ -28,7 +28,8 @@ Every image, chart, installer and VM disk of a release is signed and carries a s
 materials (SBOM), and every install and upgrade verifies the signature before it runs anything. The
 `ssai` CLI a gateway serves is part of that release. `ssai-stow audit` checks a release against
 today's vulnerability advisories, and `ssai-stow sbom export` writes its SBOMs for your own tools
-(see the Operator Guide, "Getting the installer").
+(see the Operator Guide, "Getting the installer"). The release's OpenTofu package is signed with the
+same key (see the Operator Guide, "The release's OpenTofu package").
 
 ## Scope
 

@@ -335,14 +335,18 @@ fn default_max_windows() -> u32 {
 }
 
 fn default_max_windows_content() -> u32 {
-    // ~58 KB of extracted text at the classifier's window size — a long article
+    // 32 windows (adjacent ones sharing a tenth): ~58 KB of extracted text at
+    // the fixed 2,000-byte windows of a classifier that does not describe
+    // itself, ~104 KB at the 3.6 KB windows the extension's default model is
+    // sent, ~53 KB at the 1.8 KB windows of a 512-token model — a long article
     // or reference page read end-to-end, where the prose cap (~11 KB) stops a
-    // fifth of the way in and leaves the tail unclassified, and above the ~55K
-    // characters hosted detectors accept for retrieved grounding material. Equal
-    // to `MAX_CLIENT_BATCH_WINDOWS`, so one fetched document costs at most one
-    // detector round-trip and one `timeout_ms` budget; keep the two in step, and
-    // note the per-round ceiling in `classify_texts` bounds a many-result round
-    // regardless.
+    // fifth of the way in and leaves the tail unclassified, and about the ~55K
+    // characters hosted detectors accept for retrieved grounding material (a
+    // 512-token model falls just short of it). A described detector's round
+    // also reads at most what its time does (~12,500 tokens, ~50 KB of prose
+    // on a 2-CPU classifier): a page at this cap may be read in part, and is
+    // then reported so; the per-round ceilings in `classify_texts` bound a
+    // many-result round regardless.
     32
 }
 

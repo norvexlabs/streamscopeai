@@ -3500,6 +3500,30 @@ export interface paths {
         patch: operations["update_guardrail_settings"];
         trace?: never;
     };
+    "/api/v1/admin/settings/guardrail/actions/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test the tenant's classifier the way the guardrail calls it: the same
+         *     SSRF-guarded client, a fresh read of what the endpoint says it accepts, the
+         *     same label check and window sizing, and one request scoring a benign and an
+         *     injection sample with the default profile's threshold. It changes no
+         *     setting; it refreshes the gateway's cached description of the endpoint, and
+         *     as a POST it is audited like any other action.
+         */
+        post: operations["test_guardrail_classifier"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/settings/pricing": {
         parameters: {
             query?: never;
@@ -9124,6 +9148,22 @@ export interface components {
             series: components["schemas"]["ServerTraffic"][];
         };
         /**
+         * @description What a classifier test found: how the endpoint describes itself, the
+         *     windows the gateway sends it, the label it scores, and two sample scores.
+         */
+        ClassifierProbe: {
+            described?: components["schemas"]["DetectorInfo"] | null;
+            /** @description Why scoring failed, sanitized — `None` when it succeeded. */
+            error?: string | null;
+            /** @description The windows and requests the gateway sends it. */
+            plan: components["schemas"]["WindowPlan"];
+            /** @description The label whose score is the injection confidence. */
+            positive_label?: string | null;
+            sample_scores?: components["schemas"]["SampleScores"] | null;
+            /** @description Conditions that weaken screening without failing it. */
+            warnings: string[];
+        };
+        /**
          * @description Wire protocol the configured classifier endpoint speaks. Lets one
          *     `classifier_url` target the classifier extension **or** another service
          *     without per-vendor code.
@@ -10874,6 +10914,26 @@ export interface components {
          * @enum {string}
          */
         DestinationMode: "allow" | "block";
+        /** @description A classifier's self-description, from TEI's `/info`. */
+        DetectorInfo: {
+            /**
+             * @description The server's own default for an over-long input is to cut it. The
+             *     gateway overrides it on every request, so this only informs.
+             */
+            auto_truncate: boolean;
+            /** @description The labels the model emits. */
+            labels: string[];
+            /** @description Inputs one forward pass holds. */
+            max_batch_requests: number;
+            /** @description Tokens one forward pass holds. */
+            max_batch_tokens: number;
+            /** @description Inputs one request may carry. */
+            max_client_batch: number;
+            /** @description The longest input the server accepts, in tokens. */
+            max_input_tokens: number;
+            /** @description The model the server names (its `--served-model-name`, else its model id). */
+            model?: string | null;
+        };
         DeviceAuthorizationRequest: {
             /** @description Must be [`CLI_CLIENT_ID`]. */
             client_id: string;
@@ -12697,6 +12757,8 @@ export interface components {
          * @enum {string}
          */
         GuardrailCategory: "prompt_injection" | "jailbreak" | "pii";
+        /** @description Response for `POST /api/v1/admin/settings/guardrail/actions/test`. */
+        GuardrailClassifierTestResponse: components["schemas"]["ClassifierProbe"];
         /**
          * @description How a detector failure (timeout / transport / parse error) is handled.
          * @enum {string}
@@ -19720,6 +19782,13 @@ export interface components {
                 [key: string]: boolean;
             };
         };
+        /** @description Injection confidence of the two probe samples. */
+        SampleScores: {
+            /** Format: float */
+            benign: number;
+            /** Format: float */
+            injection: number;
+        };
         /**
          * @description What the sandbox of a workspace's developers is offered: the provision
          *     bundle's `sandbox` section and the portal's sandbox policy. A run picks a
@@ -25135,6 +25204,41 @@ export interface components {
         WebTestResponse: components["schemas"]["SearchResult"] & {
             /** Format: uuid */
             request_id: string;
+        };
+        /** @description How text is cut into windows and windows grouped into requests and rounds. */
+        WindowPlan: {
+            /** @description Most windows in one request. */
+            max_request_windows: number;
+            /**
+             * @description Bytes adjacent windows share, so an injection straddling a cut lands
+             *     whole in one of them.
+             */
+            overlap_bytes: number;
+            /**
+             * @description Most tokens in one request (at least one window always goes). `None`:
+             *     unbounded (an undescribed server; `max_request_windows` binds).
+             */
+            request_tokens?: number | null;
+            /**
+             * Format: int64
+             * @description The round's time budget, its requests' together; windows not sent by
+             *     then are unread. `None`: unbounded (each request still has `timeout_ms`).
+             */
+            round_ms?: number | null;
+            /**
+             * @description Most tokens one round sends; windows past it are unread. `None`:
+             *     unbounded (an undescribed server; the window ceilings bind).
+             */
+            round_tokens?: number | null;
+            /**
+             * @description For a described server: the most tokens one window may carry, the
+             *     special ones aside — the model's limit and the request's latency budget,
+             *     whichever is less. A window is sent only with the server's own count
+             *     within it. `None`: an undescribed server, whose windows are not counted.
+             */
+            token_limit?: number | null;
+            /** @description Longest first-cut window, in bytes. */
+            window_bytes: number;
         };
         WipeResponse: {
             status: string;
@@ -39331,6 +39435,53 @@ export interface operations {
                 };
             };
             /** @description Invalid body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    test_guardrail_classifier: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the classifier test found */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GuardrailClassifierTestResponse"];
+                };
+            };
+            /** @description No classifier endpoint set */
             400: {
                 headers: {
                     [name: string]: unknown;

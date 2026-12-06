@@ -39,8 +39,8 @@ inference engine behind the gateway) and everything in the Admin Guide apply to 
 ## A. How Streamscope is delivered
 
 A release is published to the GitHub Container Registry, `ghcr.io/norvexlabs`, as one signed set:
-the container images, the installer, the Helm chart, the VM's OS bundle and its disk images, all for
-the same version (`v<version>`, never rewritten). Every package is public: nothing needs an account
+the container images, the installer, the Helm chart, the VM's OS bundle and its disk images, and an
+OpenTofu package (its roots, [below](#the-releases-opentofu-package)), all for the same version (`v<version>`, never rewritten). Every package is public: nothing needs an account
 or a sign-in to install.
 
 The commands in this guide read `ghcr.io/norvexlabs`. A site that installs from its own mirror
@@ -552,6 +552,112 @@ installer no longer reads. To remove such a VM, run that earlier installer's `vm
 blocks (each example lists its resources' import IDs). Its host key for `--known-hosts-line` is
 that directory's `known_hosts`.
 
+### The release's OpenTofu package
+
+Each release also publishes its OpenTofu roots, signed with the release key, as
+`ghcr.io/norvexlabs/streamscopeai-opentofu:v<version>`. Use it instead of an example when one
+VM per deployment fits:
+
+| Path | What it is |
+|---|---|
+| `truenas/` | a complete root for TrueNAS SCALE: the VM, its seed and its install (its `slug` letters and digits only, as TrueNAS names the VM after it) |
+| `scaleway/`, `esx/` | the same for Scaleway and VMware vSphere; checked offline only, not yet applied on either |
+| `modules/streamscopeai/` | the install's settings alone (TLS mode, names, inputs), for a root of your own |
+| `stowage-deploy.yaml` | the descriptor a stack tool reads to run the TrueNAS and Scaleway roots |
+
+The release keys, current and next: save each block as its own file (the root's
+`release_public_key_files` and `cosign --key` read them as files). `release-2026.pub`:
+
+```text
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAWOvkWVYYgjUEoiXDTL65sPinzO7
+sJh3PAi+w4ftHnaj+/J3Qz1ASIou3p/ZXMqc3FyFxHXivL0m/JjVifpEmA==
+-----END PUBLIC KEY-----
+```
+
+`release-2027-p384.pub`:
+
+```text
+-----BEGIN PUBLIC KEY-----
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEvK8AXBh2xqXJlnvHNmUeSgVfCAfKAOo9
+5Kno/lfejm/ypbtybSdEG17LyNNFhzIuLDmURCSRX+faao8KtrnwOnUrIgJT3L7S
+9XpmMEenNMwVFJNZpWINcCMaLRzBE8zm
+-----END PUBLIC KEY-----
+```
+
+On the machine you apply from: OpenTofu 1.11 or later, `xorriso` on TrueNAS and vSphere (the VM's
+seed is built there), and `cosign` and `oras` for this check. Check the package's signature, then
+unpack it (`cosign` and `oras` are the Sigstore and ORAS tools; the zip is the package's one layer). A release is signed with one of the keys above:
+`release-2026.pub` for now, `release-2027-p384.pub` once releases move to it (its CHANGELOG says
+so):
+
+```bash
+cosign verify --key release-2026.pub --insecure-ignore-tlog=true \
+  ghcr.io/norvexlabs/streamscopeai-opentofu:v<version>     # prints the digest it verified
+oras pull -o package ghcr.io/norvexlabs/streamscopeai-opentofu@sha256:<that digest>
+unzip package/*.zip -d streamscopeai-opentofu
+```
+
+Every root needs the same few values:
+
+| Variable | Meaning |
+|---|---|
+| `setup_admin_email` | the platform administrator (required) |
+| `tls` | `acme`, `dns-cloudflare` or `internal` (required) |
+| `dns_zone` | names each route `<route>.<slug>.<dns_zone>` (`console`, `api`, `gateway`, `metrics-api`, `metrics-gateway`); or give `domains`, route → name |
+| `cloudflare_api_token` | with `dns-cloudflare` only (ignored otherwise), on every plan: a plan without it is refused; give it as `TF_VAR_cloudflare_api_token`, never in a file |
+| `installers` | `{ streamscopeai = "ghcr.io/norvexlabs/streamscopeai-installer@sha256:…" }`, the release by digest (`oras resolve ghcr.io/norvexlabs/streamscopeai-installer:v<version>` prints it; the provider checks its signature against the keys) |
+| `release_public_key_files` | the release keys above, as files: the package carries none, so you decide what it trusts |
+| `ssh_sources` | the CIDRs the VM's SSH answers (required) |
+| `ssh_key_file` | your SSH private key, its `.pub` beside it (default `~/.ssh/id_ed25519`; ECDSA P-384 or RSA-3072 too) |
+| `slug`, `location` (the pool, the zone or the datastore) and the platform's own | where the VM goes (required). TrueNAS: `parent_dataset`, `attach` (the bridge), `address`, `gateway`, `dns`. Scaleway: `instance_type`, and `image_id` or `bucket`, as no Scaleway image is published. vSphere: `datacenter`, `esxi_host`, `network`, `address`, `gateway`, `dns` |
+
+`tenant_name`, `tenant_slug`, `tenant_admin_email`, `acme_email`, `metrics_allow` and `inputs` (any
+other setting) are optional: a value you leave out is not sent, and the release's default applies.
+The release generates its own secrets. Backups are set by `backup`: `recipients` (the age public
+keys the backups are encrypted to, required) and optionally `destination`, `keep_local`,
+`retention_days`, `schedule` and `profile`, as `ssai-stow backup` takes them. A remote
+`destination` takes its rclone configuration as `backup_rclone_config` (give it as
+`TF_VAR_backup_rclone_config`); raise `backup_rclone_config_version` to give a changed one again.
+`secret_rotations` (secret → a number) rotates a release-generated secret when its number is
+raised; `user` is the VM's SSH user (default `ops`).
+
+The platform's account comes from the environment only, never a file: `TRUENAS_ENDPOINT` and
+`TRUENAS_API_KEY` (and `insecure = true` for a self-signed host); `SCW_ACCESS_KEY` and
+`SCW_SECRET_KEY`; `VSPHERE_SERVER`, `VSPHERE_USER`, `VSPHERE_PASSWORD` (and
+`VSPHERE_ALLOW_UNVERIFIED_SSL` for a self-signed certificate).
+
+Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
+-backend-config=…`, or put another backend in an override file beside it (`backend_override.tf`).
+**Encrypt the state before the first apply** (OpenTofu's state encryption, through
+`TF_ENCRYPTION`, enforced for the state and the plan): it holds the VM's one-time SSH host key
+and every input.
+
+The roots use the Stowage provider (`norvexlabs/stowage` 0.14.0), which no public OpenTofu
+registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.14.0)
+take your platform's zip, `terraform-provider-stowage_0.14.0_SHA256SUMS` and its `.sig`; check the
+signature with Norvex Labs' GPG key (`keys/norvexlabs-gpg-public.asc` in that repository,
+fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip with `sha256sum --ignore-missing -c` (on macOS `shasum -a 256 --ignore-missing -c`), then unzip it into
+`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.14.0/<os>_<arch>/`. Each root's
+`.terraform.lock.hcl` holds that release's checksums for Linux and macOS, amd64 and arm64.
+
+`installers` names the VM's first release only: a new digest there changes nothing, as the VM is
+never made again. To upgrade, set `release_version = "<version>"` and apply: the VM's installer
+upgrades it in place. The token reaches the install when
+`secret_inputs_version` changes: set it (`1`) at create, and raise it after you rotate the token. `deletion_protection` (default `true`) refuses a destroy:
+set it to `false` and apply before `tofu destroy`.
+
+A plan does not reach the VM (`plan_dry_run = false`): an upgrade the installer refuses (a
+release it cannot take) fails at apply. Set `plan_dry_run = true` to have the
+plan run the installer's dry run over SSH instead.
+
+To use the install's settings from a root of your own, source the module by the package's digest:
+`source = "oci://ghcr.io/norvexlabs/streamscopeai-opentofu//modules/streamscopeai?digest=sha256:…"`.
+It makes nothing itself: give its `tls`, `domains`, `inputs` and (ephemeral) `secret_inputs` outputs
+to your VM's install.
+
+On vSphere the VM runs while it exists: `power = "off"` is refused at plan.
+
 ### Other hypervisors and clouds
 
 Import the disk `vm create` downloaded (`streamscope-<version>.<format>`) as the VM's boot disk,
@@ -1053,14 +1159,14 @@ released on the same registry and installed with its own installer:
 | Extension | What it serves | Installer image (`docker run`) | Installer command (day-2) |
 |---|---|---|---|
 | Web search | A self-hosted SearXNG metasearch engine, behind the built-in web tool | `ssai-searxng-installer` | `ssai-searxng-stow` |
-| Prompt-injection classifier | A text-classification service (Hugging Face Text Embeddings Inference, the ProtectAI deberta-v3-base-prompt-injection-v2 model baked in, fully offline) that the guardrail uses to screen untrusted text | `ssai-protectai-installer` | `ssai-protectai-stow` |
+| Prompt-injection classifier | A text-classification service (Hugging Face Text Embeddings Inference with a prompt-injection model baked in — Horizon-Labs prompt-injection-guard by default — fully offline) that the guardrail uses to screen untrusted text | `ssai-classifier-installer` | `ssai-classifier-stow` |
 
 Fetch an extension's installer exactly as you fetch the product's (§ A, *Getting the installer*),
 with its app name:
 
 ```bash
 docker run --rm ghcr.io/norvexlabs/ssai-searxng-installer:latest > ssai-searxng.sh
-docker run --rm ghcr.io/norvexlabs/ssai-protectai-installer:latest > ssai-protectai.sh
+docker run --rm ghcr.io/norvexlabs/ssai-classifier-installer:latest > ssai-classifier.sh
 ```
 
 An extension is connected in the console, not at install:
@@ -1077,6 +1183,23 @@ Web search needs no extension when an organisation uses **Staan**, a European we
 backend: it sets its own Staan API key in the console, and the gateway and the admin API (which runs
 the console's test search) then need outbound HTTPS to `api.staan.ai` (a public address — nothing to list on an egress list; open it on your firewall if
 outbound traffic is filtered).
+
+The classifier extension ships several models in one image and serves the one its
+`CLASSIFIER_MODEL` install input names (`sh ssai-classifier.sh --set CLASSIFIER_MODEL=horizon-small`,
+or `k8s install --set …`; set it again to change models):
+
+| `CLASSIFIER_MODEL` | Model | Languages | Memory (peak; 2-CPU limit) | Longest input |
+|---|---|---|---|---|
+| `horizon-base` (default) | Horizon-Labs prompt-injection-guard, 308M | multilingual | 2.3 GiB; 2.1 GiB | 2,048 tokens |
+| `horizon-small` | Horizon-Labs prompt-injection-guard small, 141M | multilingual | 1.2 GiB; 1.1 GiB | 2,048 tokens |
+| `protectai-v2` | ProtectAI deberta-v3-base-prompt-injection-v2 | English | 1.3 GiB; 1.3 GiB | 512 tokens |
+
+The gateway reads what the served model accepts from the endpoint itself and sizes what it sends
+to fit, so no guardrail setting changes with the model. On CPU a model reads about one token per
+millisecond on two cores, and the gateway sizes each request to finish within half the
+organisation's detector timeout: a long page is read in that many requests, one after another, so
+give the service 2 vCPUs or more where fetched pages are long and the guardrail enforces (the Admin
+Guide covers the timeout itself).
 
 The endpoint must be one the gateway can reach. An extension installed on Docker in loopback mode
 prints `http://127.0.0.1:<port>`, which is the host's loopback, not the gateway container's: install

@@ -4,6 +4,7 @@
 //!   manages [`GuardrailBackendSettings`] (the classifier deployment shared by
 //!   every guardrail profile: URL, protocol, label, timeout, windows, spotlight,
 //!   notify-on-detection). Stored in `system_settings.guardrail`.
+//!   `POST /api/v1/admin/settings/guardrail/actions/test` tests that classifier.
 //! - **Policy (per-profile)** — `GET/PATCH /api/v1/admin/profiles/{id}/guardrail`
 //!   manages a guardrail profile's [`GuardrailPolicy`] (posture: enabled, mode,
 //!   scan_inbound, threshold, fail_mode, PII). Stored one row per profile in the
@@ -20,7 +21,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use streamscope_core::config::ProfileKind;
 use streamscope_core::guardrail::{
-    ClassifierProtocol, GuardrailBackendSettings, GuardrailFailMode, GuardrailMode,
+    probe_classifier, ClassifierConfig, ClassifierProbe, ClassifierProtocol, GuardrailBackendSettings, GuardrailFailMode, GuardrailMode,
     GuardrailPolicy, GuardrailSettings, PiiSettings, PII_ENTITY_TYPES,
 };
 use utoipa::ToSchema;
@@ -123,6 +124,51 @@ pub async fn update_guardrail_settings(
     audit_sink.record(Some(&before), Some(&current));
 
     Ok(Json(GuardrailBackendResponse { settings: current }))
+}
+
+/// Response for `POST /api/v1/admin/settings/guardrail/actions/test`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GuardrailClassifierTestResponse {
+    #[serde(flatten)]
+    pub probe: ClassifierProbe,
+}
+
+/// Test the tenant's classifier the way the guardrail calls it: the same
+/// SSRF-guarded client, a fresh read of what the endpoint says it accepts, the
+/// same label check and window sizing, and one request scoring a benign and an
+/// injection sample with the default profile's threshold. It changes no
+/// setting; it refreshes the gateway's cached description of the endpoint, and
+/// as a POST it is audited like any other action.
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/settings/guardrail/actions/test",
+    tag = "Guardrail",
+    responses(
+        (status = 200, description = "What the classifier test found", body = GuardrailClassifierTestResponse),
+        (status = 400, description = "No classifier endpoint set", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn test_guardrail_classifier(
+    mut db: TenantConn,
+) -> Result<Json<GuardrailClassifierTestResponse>, ApiError> {
+    let tenant_id = db.tenant_uuid();
+    let mut settings = load_default_resolved(db.conn(), tenant_id).await?;
+    // The classifier may sit behind a CA a super-admin uploaded: read it fresh
+    // on this replica, as every user-triggered outbound call here does.
+    crate::custom_ca::refresh_from_conn(db.conn()).await;
+    // Released before the outbound calls: one connection per request at a time.
+    drop(db);
+    // A profile switched off still names the classifier the others would use.
+    settings.enabled = true;
+    let Some(cfg) = ClassifierConfig::from_settings(&settings) else {
+        return Err(ApiError::bad_request(
+            "no classifier endpoint set — set classifier_url before running a test",
+        ));
+    };
+    Ok(Json(GuardrailClassifierTestResponse { probe: probe_classifier(cfg).await }))
 }
 
 /// The constrained fields of a backend patch: a positive `timeout_ms`, and a

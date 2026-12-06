@@ -823,6 +823,7 @@ async fn advance_cors_origins(
         routes::web::test_web,
         routes::guardrail::get_guardrail_settings,
         routes::guardrail::update_guardrail_settings,
+        routes::guardrail::test_guardrail_classifier,
         routes::settings::get_db_stats,
         routes::settings::wipe_audit_sessions,
         // Audit
@@ -1606,6 +1607,11 @@ async fn advance_cors_origins(
         // Guardrail admin surface — tenant-wide backend + per-profile policy
         routes::guardrail::GuardrailBackendResponse,
         routes::guardrail::UpdateGuardrailBackendRequest,
+        routes::guardrail::GuardrailClassifierTestResponse,
+        streamscope_core::guardrail::ClassifierProbe,
+        streamscope_core::guardrail::SampleScores,
+        streamscope_core::guardrail::DetectorInfo,
+        streamscope_core::guardrail::WindowPlan,
         routes::guardrail::GuardrailPolicyResponse,
         routes::guardrail::UpdateGuardrailPolicyRequest,
         routes::expert_profiles::ExpertMembershipResponse,

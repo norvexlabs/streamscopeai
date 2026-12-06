@@ -2337,7 +2337,18 @@ on enforcement. In observe mode the check runs while the model call is already i
 so it adds no noticeable latency. The guardrail needs a classifier endpoint, which is your organisation's own setting
 (Settings → Guardrail): your installation may have set it for you, and you can change it. Enter a
 self-hosted classifier or an OpenAI-moderations-compatible service. An endpoint you enter must be an
-`http`/`https` URL on a public address; only the one your installation was given may be internal. Turning the
+`http`/`https` URL on a public address; only the one your installation was given may be internal.
+After saving it, press **Test Classifier**: the gateway calls the endpoint the way screening does
+and shows the model it serves, its labels, the chunk size it will be sent, and the score it gave a
+harmless and an injection sample — with a warning if the positive label is not one the model emits
+or a sample lands on the wrong side of the default profile's threshold. A self-hosted classifier
+that describes itself (Hugging Face Text Embeddings Inference does) is sent chunks sized to what
+it accepts, and the positive label is checked against the model's own; any other endpoint is sent
+fixed 2,000-byte chunks and the label as you entered it. The **detector timeout** sizes those
+chunks: each request carries what the classifier reads in about half of it, so a longer timeout
+reads more of a long page per request — and makes a slow classifier's answer wait longer. Text the
+gateway could not read within its budget for one request (a very long or very dense page) is
+reported as an incomplete scan, which your fail mode then decides, never passed as clean. Turning the
 guardrail on also wraps fetched web content in clear "treat as untrusted data" markers for
 the model (spotlighting). The same screening covers web searches and fetches a client makes
 **directly** (calling the built-in web tools over the MCP endpoint, not through an

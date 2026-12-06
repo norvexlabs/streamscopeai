@@ -44,3 +44,7 @@ docs/*.md
 
 # The audit gate's allowances: read by stowage ship only, never an image input.
 audit-allow.yaml
+
+# The release's OpenTofu package: published by stowage ship on its own, never an image
+# input. A `tofu init` run in it leaves provider binaries (hundreds of MB) behind.
+deploy/opentofu/

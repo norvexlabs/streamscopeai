@@ -11,6 +11,9 @@
 //! - [`classifier`] — the batch-first [`GuardrailDetector`] transport trait,
 //!   its standard-protocol adapters ([`HttpClassifier`]), windowing, and the
 //!   [`Verdict`] type.
+//! - [`discovery`] — what a classifier accepts, read from its `/info`:
+//!   [`DetectorInfo`], the [`WindowPlan`] it implies, and the positive-label
+//!   check.
 //! - [`scan`] — the surface-agnostic verdict → audit-badge / trace-step fold
 //!   (observe + enforce) shared by both hops, parameterized by
 //!   [`scan::GuardrailSurface`].
@@ -22,6 +25,8 @@
 //! fold.
 
 pub mod classifier;
+pub mod discovery;
+mod info_cache;
 pub mod pii;
 pub mod pii_recognizers;
 pub mod scan;
@@ -29,9 +34,10 @@ pub mod screened;
 pub mod settings;
 
 pub use classifier::{
-    classify_texts, classify_with_shared_client, windows,
+    classify_texts, classify_with_shared_client, probe_classifier, windows, ClassifierProbe,
+    SampleScores,
     ClassifierConfig, GuardrailCategory, GuardrailDetector, GuardrailError, HttpClassifier,
-    ScanResult, Verdict,
+    BatchRead, Round, ScanResult, TokenCount, Verdict,
 };
 pub use pii::{
     detect_pii, redact, run_pii_enforce, run_pii_observe, PiiEnforceOutcome, PiiFinding,
@@ -41,6 +47,7 @@ pub use scan::{
     run_enforce, run_observe, GuardrailEnforceOutcome, GuardrailInput, GuardrailObserveOutcome,
     GuardrailSurface, INCOMPLETE_SCAN_REASON,
 };
+pub use discovery::{DetectorInfo, WindowPlan};
 pub use settings::{
     ClassifierProtocol, GuardrailBackendSettings, GuardrailFailMode, GuardrailMode, GuardrailPolicy,
     GuardrailSettings, PiiSettings, PII_ENTITY_TYPES,

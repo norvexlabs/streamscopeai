@@ -246,3 +246,11 @@ shapes:
       recommended: { cpus: 4, memory: 8G, disk: 40G }
     health_gate: { deadline_s: 600, deadline_after_reset_s: 1800, poll_s: 30 }
     host_api: [admin-api]
+
+# The OpenTofu package each release publishes: a root per platform, the install's settings as a
+# module (modules/streamscopeai) and the stack tool's descriptor. The VM module is vendored at
+# modules/vm by its signed package's digest.
+opentofu:
+  dir: deploy/opentofu
+  modules:
+    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:514fc0557c86dc49eb0d5d08d7a07ec441c5f354c646479fe2937332ef4f2f6b

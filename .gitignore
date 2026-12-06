@@ -40,3 +40,32 @@ __pycache__/
 
 # Docker image exports
 *.tar
+
+# The OpenTofu package's working copy of the VM module (its pinned package unpacked, or a link to a
+# checkout): ship vendors the pinned package in its place.
+/deploy/opentofu/modules/vm
+# What a local `tofu` run leaves in the package: never committed, as the package never carries it (a
+# state holds the seed's one-time host key and every input). The lock files are kept.
+/deploy/opentofu/**/.terraform/
+/deploy/opentofu/**/.terraform.d/
+/deploy/opentofu/**/*.tfstate
+/deploy/opentofu/**/*.tfstate.*
+/deploy/opentofu/**/.terraform.tfstate.lock.info
+/deploy/opentofu/**/*.tfvars
+/deploy/opentofu/**/*.tfvars.json
+/deploy/opentofu/**/*.tfbackend
+/deploy/opentofu/**/*.tfplan
+/deploy/opentofu/**/crash.log
+/deploy/opentofu/**/crash.*.log
+/deploy/opentofu/**/override.tf
+/deploy/opentofu/**/override.tofu
+/deploy/opentofu/**/*_override.tf
+/deploy/opentofu/**/*_override.tofu
+/deploy/opentofu/**/override.tf.json
+/deploy/opentofu/**/*_override.tf.json
+/deploy/opentofu/**/override.tofu.json
+/deploy/opentofu/**/*_override.tofu.json
+/deploy/opentofu/**/.terraformrc
+/deploy/opentofu/**/terraform.rc
+/deploy/opentofu/**/.tofurc
+/deploy/opentofu/**/tofu.rc

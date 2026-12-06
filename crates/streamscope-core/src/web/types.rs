@@ -1169,7 +1169,7 @@ mod tests {
         let windows = crate::guardrail::GuardrailSettings::default().max_windows_content;
         let r = untrusted_page(format!("{}BODY_TAIL", "lorem ipsum ".repeat(50_000)));
         let c = r.classifiable();
-        let scanned = crate::guardrail::classifier::windows(&c, windows).concat();
+        let scanned = crate::guardrail::classifier::windows(&c, windows, crate::guardrail::WindowPlan::LEGACY).concat();
         for marker in ["PAYLOAD_URL", "PAYLOAD_FINAL", "PAYLOAD_CTYPE", "PAYLOAD_HOP", "PAYLOAD_TITLE", "PAYLOAD_DATE"] {
             assert!(scanned.contains(marker), "{marker} is past the scan window");
         }
