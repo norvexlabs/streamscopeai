@@ -55,12 +55,14 @@ pub enum BlobType {
     ChatFile,
     /// Image produced by the Responses `image_generation` built-in tool.
     ImageGenerationOutput,
+    /// Video clip embedded inline in a chat message.
+    ChatVideo,
 }
 
 impl BlobType {
     /// Every variant — the closed set the DB `CHECK` constraint enforces and
     /// the serving endpoint accepts.
-    pub const ALL: [BlobType; 7] = [
+    pub const ALL: [BlobType; 8] = [
         BlobType::RequestUpload,
         BlobType::ResponseBody,
         BlobType::ChatImage,
@@ -68,6 +70,7 @@ impl BlobType {
         BlobType::ChatDocument,
         BlobType::ChatFile,
         BlobType::ImageGenerationOutput,
+        BlobType::ChatVideo,
     ];
 
     /// Wire form — the exact string stored in the `blob_type` column.
@@ -80,6 +83,7 @@ impl BlobType {
             BlobType::ChatDocument => "chat_document",
             BlobType::ChatFile => "chat_file",
             BlobType::ImageGenerationOutput => "image_generation_output",
+            BlobType::ChatVideo => "chat_video",
         }
     }
 }

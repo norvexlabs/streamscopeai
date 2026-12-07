@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 
-const upstream = vi.hoisted(() => ({ response: new Response(), urls: [] as string[] }));
+const upstream = vi.hoisted(() => ({ response: new Response(), urls: [] as string[], sent: new Headers() }));
 vi.mock('#lib/server/admin-fetch.js', () => ({
-  adminFetch: async (url: string) => {
+  adminFetch: async (url: string, init?: RequestInit) => {
     upstream.urls.push(url);
+    upstream.sent = new Headers(init?.headers);
     return upstream.response;
   },
 }));
@@ -13,11 +14,16 @@ import { apiPathOf } from '#lib/tenant.js';
 
 type ProxyEvent = Parameters<ReturnType<typeof createApiProxy>>[0];
 
-async function relay(url: string, headers: Record<string, string> = {}): Promise<Response> {
-  upstream.response = new Response('blob', { status: 200, headers });
+async function relay(
+  url: string,
+  headers: Record<string, string> = {},
+  status = 200,
+  requestHeaders: Record<string, string> = {},
+): Promise<Response> {
+  upstream.response = new Response('blob', { status, headers });
   const handler = createApiProxy(() => 'token');
   const event: Pick<ProxyEvent, 'request' | 'locals'> = {
-    request: new Request(url),
+    request: new Request(url, { headers: requestHeaders }),
     locals: {} as App.Locals,
   };
   const res = await handler(event as ProxyEvent);
@@ -43,6 +49,29 @@ describe('createApiProxy response headers', () => {
     expect(res.headers.get('content-type')).toBe('image/svg+xml');
     expect(res.headers.get('x-content-type-options')).toBe('nosniff');
     expect(res.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+  });
+
+  /**
+   * WebKit plays `<audio>` / `<video>` only from a server that answers a byte
+   * range: the range asked for crosses to the API, and its answer — status,
+   * range and length — crosses back. A length the fetch can no longer vouch
+   * for (a body it decoded) does not.
+   */
+  it('carries_a_byte_range_to_the_api_and_its_answer_back', async () => {
+    const res = await relay(
+      MEDIA,
+      { 'content-type': 'audio/mpeg', 'accept-ranges': 'bytes', 'content-range': 'bytes 0-1/4', 'content-length': '2' },
+      206,
+      { range: 'bytes=0-1' },
+    );
+    expect(upstream.sent.get('range')).toBe('bytes=0-1');
+    expect(res.status).toBe(206);
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(res.headers.get('content-range')).toBe('bytes 0-1/4');
+    expect(res.headers.get('content-length')).toBe('2');
+
+    const decoded = await relay(MEDIA, { 'content-length': '2', 'content-encoding': 'gzip' });
+    expect(decoded.headers.get('content-length')).toBeNull();
   });
 
   it('carries no header off its list', async () => {

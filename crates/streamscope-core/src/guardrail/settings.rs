@@ -14,6 +14,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use super::vendor_credential::VendorCredential;
+
 /// Posture applied to a flagged verdict.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema,
@@ -64,6 +66,25 @@ pub enum ClassifierProtocol {
     /// shape (OpenAI / Azure / various vendors). Unlocks hosted
     /// guardrails with zero per-vendor code.
     OpenaiModerations,
+    /// Lakera Guard (`POST …/v2/guard`), API key. The URL is the full guard URL.
+    LakeraGuard,
+    /// Azure AI Content Safety Prompt Shields, subscription key. The URL is the
+    /// resource endpoint; the gateway appends the API path and version.
+    AzurePromptShields,
+    /// Google Cloud Model Armor (`…/templates/{t}:sanitizeUserPrompt`),
+    /// service account. The URL is the full regional sanitize URL.
+    GoogleModelArmor,
+    /// AWS Bedrock Guardrails (`…/guardrail/{id}/version/{v}/apply`), Bedrock
+    /// API key. The URL is the full apply URL.
+    AwsBedrockGuardrails,
+}
+
+impl ClassifierProtocol {
+    /// A third party's hosted detector, called with a stored credential — no
+    /// `/info` description, no token count.
+    pub fn is_vendor(self) -> bool {
+        !matches!(self, Self::HfTextClassification | Self::OpenaiModerations)
+    }
 }
 
 /// Per-tenant configuration for the inline injection guardrail.
@@ -162,6 +183,11 @@ pub struct GuardrailSettings {
     /// in-process). Inert by default ([`PiiSettings::enabled`] is `false`).
     #[serde(default)]
     pub pii: PiiSettings,
+
+    /// A commercial detector's credential, opened for the configured protocol
+    /// and endpoint host ([`VendorCredential::open`]). Never serialized.
+    #[serde(skip)]
+    pub credential: VendorCredential,
 }
 
 /// All PII entity types the v1 detector recognizes. The default
@@ -367,6 +393,7 @@ impl Default for GuardrailSettings {
             max_windows_content: default_max_windows_content(),
             notify_on_detection: false,
             pii: PiiSettings::default(),
+            credential: VendorCredential::default(),
         }
     }
 }
@@ -426,7 +453,10 @@ impl GuardrailSettings {
     /// Invariant: `resolve(&BackendDefault, &PolicyDefault) == GuardrailSettings::default()`
     /// and `resolve` preserves [`is_active`](Self::is_active) — a profile with
     /// `enabled = false` stays inert even when the backend has a classifier URL.
-    pub fn resolve(backend: &GuardrailBackendSettings, policy: &GuardrailPolicy) -> Self {
+    ///
+    /// `credential` is the tenant's opened vendor credential, carried for the
+    /// detector call.
+    pub fn resolve(backend: &GuardrailBackendSettings, policy: &GuardrailPolicy, credential: &VendorCredential) -> Self {
         Self {
             // ── per-profile policy ──
             enabled: policy.enabled,
@@ -444,6 +474,7 @@ impl GuardrailSettings {
             max_windows: backend.max_windows,
             max_windows_content: backend.max_windows_content,
             notify_on_detection: backend.notify_on_detection,
+            credential: credential.clone(),
         }
     }
 }
@@ -637,6 +668,7 @@ mod tests {
                 redaction_placeholder: "<{entity}>".to_string(),
                 fail_mode: GuardrailFailMode::Closed,
             },
+            credential: VendorCredential::default(),
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: GuardrailSettings = serde_json::from_str(&json).unwrap();
@@ -672,6 +704,7 @@ mod tests {
         let resolved = GuardrailSettings::resolve(
             &GuardrailBackendSettings::default(),
             &GuardrailPolicy::default(),
+            &VendorCredential::default(),
         );
         assert_eq!(resolved, GuardrailSettings::default());
     }
@@ -683,7 +716,7 @@ mod tests {
             ..Default::default()
         };
         // enabled profile + backend url ⇒ active.
-        let on = GuardrailSettings::resolve(&backend, &GuardrailPolicy::default());
+        let on = GuardrailSettings::resolve(&backend, &GuardrailPolicy::default(), &VendorCredential::default());
         assert!(on.is_active());
 
         // A profile that opts out stays inert EVEN WITH a backend url present —
@@ -691,6 +724,7 @@ mod tests {
         let off = GuardrailSettings::resolve(
             &backend,
             &GuardrailPolicy { enabled: false, ..Default::default() },
+            &VendorCredential::default(),
         );
         assert!(!off.is_active());
 
@@ -698,6 +732,7 @@ mod tests {
         let enforce = GuardrailSettings::resolve(
             &backend,
             &GuardrailPolicy { mode: GuardrailMode::Enforce, ..Default::default() },
+            &VendorCredential::default(),
         );
         assert!(enforce.enforces());
     }
@@ -722,7 +757,7 @@ mod tests {
             fail_mode: GuardrailFailMode::Closed,
             pii: PiiSettings { scan_response: true, ..Default::default() },
         };
-        let r = GuardrailSettings::resolve(&backend, &policy);
+        let r = GuardrailSettings::resolve(&backend, &policy, &VendorCredential::default());
         // backend half
         assert_eq!(r.classifier_url.as_deref(), Some("http://c:8000"));
         assert_eq!(r.protocol, ClassifierProtocol::OpenaiModerations);

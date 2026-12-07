@@ -2335,9 +2335,19 @@ result in the session trace (with a Low/Medium/High severity) and a badge on the
 so you can see what *would* be blocked and judge the false-positive rate before switching
 on enforcement. In observe mode the check runs while the model call is already in flight,
 so it adds no noticeable latency. The guardrail needs a classifier endpoint, which is your organisation's own setting
-(Settings → Guardrail): your installation may have set it for you, and you can change it. Enter a
-self-hosted classifier or an OpenAI-moderations-compatible service. An endpoint you enter must be an
-`http`/`https` URL on a public address; only the one your installation was given may be internal.
+(Settings → Guardrail): your installation may have set it for you, and you can change it. Enter one
+of:
+
+- **the classifier extension** (protocol *HuggingFace text-classification*), self-hosted and fully
+  offline, serving the model its installation chose: Horizon-Labs prompt-injection-guard base (the
+  default) or small, both multilingual, or ProtectAI deberta-v3 v2 (English);
+- **another text-classification server** speaking the same protocol, such as your own Hugging Face
+  Text Embeddings Inference with a prompt-injection model;
+- **an OpenAI-moderations-compatible service**;
+- **a hosted prompt-attack detector**: Lakera Guard, Azure AI Content Safety Prompt Shields, Google
+  Cloud Model Armor or AWS Bedrock Guardrails (below).
+
+An endpoint you enter must be an `http`/`https` URL on a public address; only the one your installation was given may be internal.
 After saving it, press **Test Classifier**: the gateway calls the endpoint the way screening does
 and shows the model it serves, its labels, the chunk size it will be sent, and the score it gave a
 harmless and an injection sample — with a warning if the positive label is not one the model emits
@@ -2348,7 +2358,42 @@ fixed 2,000-byte chunks and the label as you entered it. The **detector timeout*
 chunks: each request carries what the classifier reads in about half of it, so a longer timeout
 reads more of a long page per request — and makes a slow classifier's answer wait longer. Text the
 gateway could not read within its budget for one request (a very long or very dense page) is
-reported as an incomplete scan, which your fail mode then decides, never passed as clean. Turning the
+reported as an incomplete scan, which your fail mode then decides, never passed as clean.
+
+**A hosted detector instead of your own.** The Protocol list also offers four hosted prompt-attack
+detectors. Choose one, enter its URL and its credential, and save:
+
+| Detector | URL | Credential |
+|---|---|---|
+| Lakera Guard | the guard URL, ending in `/v2/guard` (`https://api.lakera.ai/v2/guard`, or a regional host) | API key, and optionally the project whose policy screens (the default policy otherwise) |
+| Azure AI Content Safety — Prompt Shields | the Content Safety resource endpoint, without a path | the resource key |
+| Google Cloud Model Armor | the template's regional sanitize URL, ending in `:sanitizeUserPrompt` | a service-account JSON key file whose account holds the Model Armor User role |
+| AWS Bedrock Guardrails | the guardrail's apply URL, `https://bedrock-runtime.<region>.amazonaws.com/guardrail/<id>/version/<version>/apply` | a Bedrock API key |
+
+The text the guardrail screens — prompts, responses, fetched pages — is then sent to that vendor,
+and **the vendor's own policy decides what is flagged** (Lakera's project policy, Model Armor's
+template, the Bedrock guardrail's prompt-attack filter): the guardrail profile's threshold does not
+apply, while its mode and fail mode do. A vendor answer that cannot say whether it looked for a
+prompt attack — a Lakera policy without prompt defense, a Model Armor template whose prompt-injection
+filter did not run, a Bedrock guardrail without a prompt-attack filter — is a detector failure,
+which your fail mode decides, never a pass. A vendor refusing the call (HTTP 401 or 403) is shown as
+such: a credential revoked or rotated, a missing role, or a spent quota (Azure's free tier answers
+403 once its monthly allowance is used).
+
+The credential is write-only: the page shows only whether one is set. It is bound to the URL's host
+and the protocol it was entered for — change either and it is no longer sent (the page says so)
+until you enter it again; **Clear the stored credential** removes it. The URL must be `https` and
+carry no key of its own. Each chunk is one call to the vendor (Azure checks it both as a prompt and as a document, so a
+direct attack and one hidden in fetched content are both caught), so a long
+page costs several calls, made four at a time — at most 128 for one screened request (Azure is billed
+for each chunk twice, as the prompt and as the document). A vendor's rate limit — such as Azure's
+free tier, 5 requests a second — fails a screening round it is reached in, which your fail mode
+decides. **Test Classifier** sends the two samples to the vendor the same way and shows the chunk
+size and the vendor's verdict on each (a flagged sample scores 0.5 or more); a hosted detector has
+no model description or labels to show. For Lakera the page shows the project the stored key was
+entered with; entering a new key sends the project shown with it.
+
+Turning the
 guardrail on also wraps fetched web content in clear "treat as untrusted data" markers for
 the model (spotlighting). The same screening covers web searches and fetches a client makes
 **directly** (calling the built-in web tools over the MCP endpoint, not through an

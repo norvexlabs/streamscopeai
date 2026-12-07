@@ -143,3 +143,49 @@ pub(crate) async fn get(
     .fetch_optional(&mut *conn)
     .await
 }
+
+/// One blob's media type and length in bytes, by `(tenant, content_hash,
+/// blob_type)` — what a byte range is answered against, without its bytes;
+/// `None` when the tenant holds no such blob.
+pub(crate) async fn meta(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    content_hash: &str,
+    blob_type: BlobType,
+) -> sqlx::Result<Option<(String, i64)>> {
+    sqlx::query_as(
+        "SELECT media_type, octet_length(data)::bigint FROM audit_media_blobs \
+         WHERE tenant_id = $1 AND content_hash = $2 AND blob_type = $3",
+    )
+    .bind(tenant_id)
+    .bind(content_hash)
+    .bind(blob_type.as_str())
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// The `len` bytes of one blob from byte `start` (0-based), read in SQL so a
+/// range request moves only its slice; `None` when the tenant holds no such
+/// blob. A blob is never rewritten, so the slice is of the bytes [`meta`] measured.
+/// `substring` on `bytea` takes `integer` offsets: a `bytea` holds at most
+/// 1 GB, so every offset into one fits.
+pub(crate) async fn slice(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    content_hash: &str,
+    blob_type: BlobType,
+    start: i32,
+    len: i32,
+) -> sqlx::Result<Option<Vec<u8>>> {
+    sqlx::query_scalar(
+        "SELECT substring(data FROM $4 FOR $5) FROM audit_media_blobs \
+         WHERE tenant_id = $1 AND content_hash = $2 AND blob_type = $3",
+    )
+    .bind(tenant_id)
+    .bind(content_hash)
+    .bind(blob_type.as_str())
+    .bind(start + 1)
+    .bind(len)
+    .fetch_optional(&mut *conn)
+    .await
+}

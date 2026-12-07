@@ -790,6 +790,7 @@ mod tests {
             timeout_ms: 500,
             max_windows: 4,
             max_windows_content: 16,
+            credential: Default::default(),
         };
         // Content the gateway fetched draws on the wider budget …
         assert_eq!(GuardrailSurface::WebFetch.window_cap(&cfg), 16);

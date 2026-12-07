@@ -960,6 +960,9 @@ pub enum ApiErrorCode {
     /// gateway's CLI API still serves (400): the message says how to update.
     /// Append-only.
     CliUpgradeRequired,
+    /// A stored media blob was asked for a byte range it does not hold (416):
+    /// the range starts past its end. Append-only.
+    MediaRangeNotSatisfiable,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.

@@ -7,6 +7,7 @@
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { onMount } from 'svelte';
+  import { VENDORS, credentialApplies, credentialBody } from '#lib/guardrail-vendors.js';
 
   type GuardrailBackend = components['schemas']['GuardrailBackendResponse'];
   type ClassifierProtocol = components['schemas']['ClassifierProtocol'];
@@ -43,6 +44,13 @@
   let savedProtocol = $state<ClassifierProtocol>('hf_text_classification');
   let testing = $state(false);
   let testResult = $state<ClassifierTest | null>(null);
+  // A hosted classifier's credential: write-only, typed fresh to set it.
+  type CredentialState = components['schemas']['GuardrailCredentialState'];
+  let credentialState = $state<CredentialState>('absent');
+  let apiKey = $state('');
+  let projectId = $state('');
+  let serviceAccount = $state('');
+  let clearCredential = $state(false);
 
   // Every field is `#[serde(default)]` on the wire, so the generated type marks
   // them optional. Fall back to the core defaults when absent so the form never
@@ -56,6 +64,13 @@
     maxWindows = s.max_windows ?? DEFAULT_MAX_WINDOWS;
     maxWindowsContent = s.max_windows_content ?? DEFAULT_MAX_WINDOWS_CONTENT;
     notifyOnDetection = s.notify_on_detection ?? false;
+    // The typed credential is dropped before the saved snapshot is taken: the
+    // form then sends none, and the snapshot never holds a secret.
+    credentialState = s.credential_state;
+    apiKey = '';
+    projectId = s.credential_project_id ?? '';
+    serviceAccount = '';
+    clearCredential = false;
     savedUrl = s.classifier_url ?? '';
     savedBody = JSON.stringify(buildBody());
     savedProtocol = s.protocol ?? 'hf_text_classification';
@@ -85,6 +100,7 @@
       max_windows: maxWindows,
       max_windows_content: maxWindowsContent,
       notify_on_detection: notifyOnDetection,
+      credential: credentialBody(protocol, { apiKey, projectId, serviceAccount }, clearCredential),
     };
   }
 
@@ -123,6 +139,22 @@
   }
 
   const hasClassifier = $derived(classifierUrl.trim() !== '');
+  const vendor = $derived(VENDORS[protocol]);
+  // A stored credential is bound to the saved protocol and host: once the form
+  // names another, it no longer applies and a new one must be entered.
+  const storedApplies = $derived(
+    credentialApplies({ protocol, url: classifierUrl }, { protocol: savedProtocol, url: savedUrl }),
+  );
+  const shownState = $derived<CredentialState | 'needs_new'>(
+    credentialState !== 'absent' && !storedApplies ? 'needs_new' : credentialState,
+  );
+  const credentialLabel: Record<CredentialState | 'needs_new', string> = {
+    needs_new: 'The stored one is for the saved endpoint and protocol — enter one for these',
+    absent: 'Not set',
+    set: 'Set',
+    other_endpoint: 'Entered for another endpoint or protocol — not sent; enter it again',
+    unreadable: 'Stored, but this server cannot decrypt it — enter it again',
+  };
   const formDiffersFromSaved = $derived(JSON.stringify(buildBody()) !== savedBody);
 
   function kib(bytes: number): string {
@@ -161,8 +193,8 @@
     <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Classifier</h3>
       <p class="text-xs text-(--text-secondary) mt-1 mb-3">
-        The classifier endpoint: a self-hosted text-classification server or an
-        OpenAI-moderations-compatible service.
+        The classifier endpoint: a self-hosted text-classification server, an
+        OpenAI-moderations-compatible service, or a hosted prompt-attack detector.
       </p>
 
       <label class="block">
@@ -172,10 +204,13 @@
         <input
           type="url"
           bind:value={classifierUrl}
-          placeholder="https://classifier.example.com"
+          placeholder={vendor?.urlPlaceholder ?? 'https://classifier.example.com'}
           class="w-full mt-1 px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm font-mono text-(--text-primary) focus:outline-hidden focus:border-(--accent) transition-colors"
         />
       </label>
+      {#if vendor}
+        <p class="text-xs text-(--text-secondary) mt-1">{vendor.urlHelp}</p>
+      {/if}
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
         <label class="block">
@@ -187,6 +222,9 @@
           >
             <option value="hf_text_classification">HuggingFace text-classification (TEI / bundled)</option>
             <option value="openai_moderations">OpenAI moderations (external)</option>
+            {#each Object.entries(VENDORS) as [value, info] (value)}
+              <option {value}>{info?.label}</option>
+            {/each}
           </SelectInput>
         </label>
 
@@ -203,6 +241,65 @@
           </label>
         {/if}
       </div>
+
+      {#if vendor}
+        <div class="mt-4 space-y-3" data-testid="classifier-credential">
+          <p class="text-xs px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">
+            Screened text — prompts, responses, fetched pages — is sent to {vendor.label}. The vendor's
+            own policy decides what is flagged; the guardrail threshold does not apply.
+          </p>
+          <p class="text-xs text-(--text-secondary)">
+            Credential: <span class="text-(--text-primary)" data-testid="credential-state">{credentialLabel[shownState]}</span>.
+            It is bound to the endpoint host and protocol it is entered for: changing either needs it entered again.
+          </p>
+          {#if vendor.credential === 'service_account'}
+            <label class="block">
+              <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Service-account key file (JSON)</span>
+              <textarea
+                bind:value={serviceAccount}
+                rows="4"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder={shownState === 'set' ? 'Stored — paste a key file to replace it' : 'Paste the JSON key file'}
+                class="w-full mt-1 px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-xs font-mono text-(--text-primary) focus:outline-hidden focus:border-(--accent) transition-colors"
+              ></textarea>
+            </label>
+          {:else}
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label class="block">
+                <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">API key</span>
+                <input
+                  type="password"
+                  bind:value={apiKey}
+                  autocomplete="off"
+                  placeholder={shownState === 'set' ? 'Stored — type to replace it' : ''}
+                  class="w-full mt-1 px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm font-mono text-(--text-primary) focus:outline-hidden focus:border-(--accent) transition-colors"
+                />
+              </label>
+              {#if protocol === 'lakera_guard'}
+                <label class="block">
+                  <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Project ID (optional)</span>
+                  <input
+                    type="text"
+                    bind:value={projectId}
+                    placeholder="The default policy when empty"
+                    class="w-full mt-1 px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm font-mono text-(--text-primary) focus:outline-hidden focus:border-(--accent) transition-colors"
+                  />
+                </label>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+      {#if credentialState !== 'absent'}
+        <div class="mt-3">
+          <ToggleSetting
+            label="Clear the stored credential"
+            description="Removes the hosted classifier's stored credential on save; a hosted classifier is then not called."
+            bind:value={clearCredential}
+          />
+        </div>
+      {/if}
     </div>
 
     <!-- Alerting + advanced -->

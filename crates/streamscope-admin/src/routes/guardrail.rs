@@ -21,6 +21,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use streamscope_core::config::ProfileKind;
 use streamscope_core::guardrail::{
+    CredentialMiss, VendorCredential, GUARDRAIL_CREDENTIAL_KEY,
     probe_classifier, ClassifierConfig, ClassifierProbe, ClassifierProtocol, GuardrailBackendSettings, GuardrailFailMode, GuardrailMode,
     GuardrailPolicy, GuardrailSettings, PiiSettings, PII_ENTITY_TYPES,
 };
@@ -42,6 +43,52 @@ const GUARDRAIL_SETTINGS_KEY: &str = "guardrail";
 pub struct GuardrailBackendResponse {
     #[serde(flatten)]
     pub settings: GuardrailBackendSettings,
+    /// The hosted classifier's credential, never its value.
+    pub credential_state: GuardrailCredentialState,
+    /// The Lakera project the stored credential names, when it names one (not
+    /// a secret: shown so a new key can be entered with it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_project_id: Option<String>,
+}
+
+impl GuardrailBackendResponse {
+    fn new(settings: GuardrailBackendSettings, credential: &VendorCredential) -> Self {
+        let credential_project_id = match credential.get() {
+            Ok(o) => match &o.secret {
+                streamscope_core::guardrail::VendorSecret::ApiKey { project_id, .. } => project_id.clone(),
+                streamscope_core::guardrail::VendorSecret::ServiceAccount { .. } => None,
+            },
+            Err(_) => None,
+        };
+        Self { settings, credential_state: GuardrailCredentialState::of(credential), credential_project_id }
+    }
+}
+
+/// Whether a hosted classifier's credential is stored, and whether it can be
+/// used for the endpoint the backend names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardrailCredentialState {
+    /// None is stored.
+    Absent,
+    /// Stored for the configured protocol and endpoint host.
+    Set,
+    /// Stored for another protocol or endpoint host: it is not sent; enter it
+    /// again for this endpoint.
+    OtherEndpoint,
+    /// Stored, and this replica cannot open it (no or another `ENCRYPTION_KEY`).
+    Unreadable,
+}
+
+impl GuardrailCredentialState {
+    fn of(c: &VendorCredential) -> Self {
+        match c.get() {
+            Ok(_) => Self::Set,
+            Err(CredentialMiss::Absent) => Self::Absent,
+            Err(CredentialMiss::OtherEndpoint) => Self::OtherEndpoint,
+            Err(CredentialMiss::NoEncryptionKey | CredentialMiss::Undecryptable) => Self::Unreadable,
+        }
+    }
 }
 
 /// Body for `PATCH /api/v1/admin/settings/guardrail`. All fields optional.
@@ -57,6 +104,14 @@ pub struct UpdateGuardrailBackendRequest {
     pub max_windows_content: Option<u32>,
     pub spotlight: Option<bool>,
     pub notify_on_detection: Option<bool>,
+    /// A hosted classifier's credential, write-only: an object sets it for the
+    /// protocol and endpoint host the update leaves configured (Lakera
+    /// `{api_key, project_id?}`, Azure and Bedrock `{api_key}`, Model Armor
+    /// `{service_account_json}`), and must come with `classifier_url` and
+    /// `protocol`; `""` clears it; absent or `null` keeps it.
+    /// Changing the endpoint host or protocol leaves a stored credential
+    /// unused until it is set again.
+    pub credential: Option<serde_json::Value>,
 }
 
 fn pii_entity_types() -> Vec<String> {
@@ -78,7 +133,8 @@ pub async fn get_guardrail_settings(
     mut db: TenantConn,
 ) -> Result<Json<GuardrailBackendResponse>, ApiError> {
     let settings = load_backend(db.conn()).await?;
-    Ok(Json(GuardrailBackendResponse { settings }))
+    let credential = load_credential(db.conn(), &settings).await?;
+    Ok(Json(GuardrailBackendResponse::new(settings, &credential)))
 }
 
 #[utoipa::path(
@@ -109,9 +165,27 @@ pub async fn update_guardrail_settings(
     // the write (an unpatched value was already validated on its own write).
     let patch = backend_patch_json(&body);
     validate_backend_patch(&patch)?;
+    let credential = CredentialChange::from_body(body.credential.as_ref())?;
+    // A credential is bound to the endpoint it is entered for: that endpoint
+    // travels with it, so a concurrent update of the URL alone can never
+    // decide where the key is sent.
+    if matches!(credential, CredentialChange::Set(_)) && (body.classifier_url.is_none() || body.protocol.is_none()) {
+        return Err(ApiError::bad_request(
+            "credential: send classifier_url and protocol with it — the credential is bound to them",
+        )
+        .code(ApiErrorCode::ValidationFailed));
+    }
     let base = super::default_merged::<GuardrailBackendSettings>(&patch);
+    // One transaction: the backend and its credential land together, or not at
+    // all. The credential is sealed for the protocol and host this update
+    // leaves configured; a concurrent update to either leaves it unused, never
+    // sent elsewhere (`VendorCredential::open`).
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("begin guardrail settings tx: {e}");
+        ApiError::internal("failed to update settings")
+    })?;
     let (old, new) =
-        super::merge_settings_blob(db.conn(), GUARDRAIL_SETTINGS_KEY, tenant_id, &base, &patch)
+        super::merge_settings_blob(&mut tx, GUARDRAIL_SETTINGS_KEY, tenant_id, &base, &patch)
             .await?;
 
     let before: GuardrailBackendSettings =
@@ -120,10 +194,36 @@ pub async fn update_guardrail_settings(
         tracing::error!("deserialize merged guardrail backend: {e}");
         ApiError::internal("failed to update settings")
     })?;
+    if current.protocol.is_vendor()
+        && let Some(url) = current.classifier_url.as_deref()
+        && let Err(reason) = check_vendor_url(current.protocol, url)
+    {
+        return Err(ApiError::bad_request(format!("classifier_url: {reason}")).code(ApiErrorCode::ValidationFailed));
+    }
+    let stored_before = load_credential_row(&mut tx).await?;
+    let stored_after = match credential {
+        CredentialChange::Keep => stored_before.clone(),
+        CredentialChange::Clear => {
+            delete_credential_row(&mut tx).await?;
+            None
+        }
+        CredentialChange::Set(input) => {
+            let row = seal_credential(&current, &input)?;
+            write_credential_row(&mut tx, tenant_id, &row).await?;
+            Some(row)
+        }
+    };
+    tx.commit().await.map_err(|e| {
+        tracing::error!("commit guardrail settings: {e}");
+        ApiError::internal("failed to update settings")
+    })?;
 
-    audit_sink.record(Some(&before), Some(&current));
-
-    Ok(Json(GuardrailBackendResponse { settings: current }))
+    audit_sink.record(
+        Some(&BackendAuditView::new(&before, stored_before.as_ref())),
+        Some(&BackendAuditView::new(&current, stored_after.as_ref())),
+    );
+    let opened = VendorCredential::open(stored_after.as_ref(), streamscope_core::crypto::get_encryption_key().as_ref(), &current);
+    Ok(Json(GuardrailBackendResponse::new(current, &opened)))
 }
 
 /// Response for `POST /api/v1/admin/settings/guardrail/actions/test`.
@@ -458,12 +558,127 @@ pub(crate) async fn load_default_resolved(
     tenant_id: Uuid,
 ) -> Result<GuardrailSettings, ApiError> {
     let backend = load_backend(conn).await?;
+    let credential = load_credential(conn, &backend).await?;
     let policy =
         match super::profiles::default_profile_id(conn, tenant_id, ProfileKind::Guardrail).await? {
             Some(profile_id) => load_policy(conn, tenant_id, profile_id).await?,
             None => GuardrailPolicy::default(),
         };
-    Ok(GuardrailSettings::resolve(&backend, &policy))
+    Ok(GuardrailSettings::resolve(&backend, &policy, &credential))
+}
+
+/// What the PATCH body's `credential` asks for. Read from the raw value with
+/// fixed messages: a typed deserialization would echo a mistyped secret into
+/// the 400 and the audit row.
+enum CredentialChange {
+    Keep,
+    Clear,
+    Set(serde_json::Value),
+}
+
+impl CredentialChange {
+    fn from_body(v: Option<&serde_json::Value>) -> Result<Self, ApiError> {
+        match v {
+            None | Some(serde_json::Value::Null) => Ok(Self::Keep),
+            Some(serde_json::Value::String(s)) if s.is_empty() => Ok(Self::Clear),
+            Some(obj @ serde_json::Value::Object(_)) => Ok(Self::Set(obj.clone())),
+            Some(_) => Err(ApiError::bad_request("credential must be an object, \"\" to clear it, or null to keep it")
+                .code(ApiErrorCode::ValidationFailed)),
+        }
+    }
+}
+
+fn check_vendor_url(protocol: ClassifierProtocol, url: &str) -> Result<(), &'static str> {
+    streamscope_core::guardrail::vendor::check_url(protocol, url)
+}
+
+/// The stored row for `input`, sealed for the protocol and host `backend` names.
+fn seal_credential(backend: &GuardrailBackendSettings, input: &serde_json::Value) -> Result<serde_json::Value, ApiError> {
+    if !backend.protocol.is_vendor() {
+        return Err(ApiError::bad_request("credential: the classifier protocol takes no credential")
+            .code(ApiErrorCode::ValidationFailed));
+    }
+    let Some(url) = backend.classifier_url.as_deref() else {
+        return Err(ApiError::bad_request("credential: set classifier_url first, the credential is bound to its host")
+            .code(ApiErrorCode::ValidationFailed));
+    };
+    let secret = streamscope_core::guardrail::vendor_credential::parse_input(backend.protocol, input)
+        .map_err(|reason| ApiError::bad_request(format!("credential: {reason}")).code(ApiErrorCode::ValidationFailed))?;
+    let key = streamscope_core::crypto::get_encryption_key()
+        .ok_or_else(|| ApiError::server_misconfigured("ENCRYPTION_KEY not configured"))?;
+    streamscope_core::guardrail::vendor_credential::seal(backend.protocol, url, &secret, &key).map_err(|_| {
+        tracing::error!("seal the guardrail classifier credential failed");
+        ApiError::internal("failed to store the credential")
+    })
+}
+
+async fn load_credential_row(conn: &mut Scoped) -> Result<Option<serde_json::Value>, ApiError> {
+    sqlx::query_scalar("SELECT value FROM system_settings WHERE key = $1")
+        .bind(GUARDRAIL_CREDENTIAL_KEY)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("load guardrail credential: {e}");
+            ApiError::internal("failed to load settings")
+        })
+}
+
+/// The tenant's hosted-classifier credential, opened for `backend`.
+pub(crate) async fn load_credential(conn: &mut Scoped, backend: &GuardrailBackendSettings) -> Result<VendorCredential, ApiError> {
+    let row = load_credential_row(conn).await?;
+    Ok(VendorCredential::open(row.as_ref(), streamscope_core::crypto::get_encryption_key().as_ref(), backend))
+}
+
+async fn write_credential_row(conn: &mut Scoped, tenant_id: Uuid, row: &serde_json::Value) -> Result<(), ApiError> {
+    // settings-blob-ok: one opaque sealed value, replaced whole; the guardrail
+    // backend update is its only writer.
+    sqlx::query(
+        "INSERT INTO system_settings (key, tenant_id, value, updated_at) VALUES ($1, $2, $3, now())
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+    )
+    .bind(GUARDRAIL_CREDENTIAL_KEY)
+    .bind(tenant_id)
+    .bind(row)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("store guardrail credential: {e}");
+        ApiError::internal("failed to update settings")
+    })?;
+    Ok(())
+}
+
+async fn delete_credential_row(conn: &mut Scoped) -> Result<(), ApiError> {
+    sqlx::query("DELETE FROM system_settings WHERE key = $1")
+        .bind(GUARDRAIL_CREDENTIAL_KEY)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("clear guardrail credential: {e}");
+            ApiError::internal("failed to update settings")
+        })?;
+    Ok(())
+}
+
+/// The backend as its audit diff records it: the settings, and the stored
+/// credential named by a digest of its sealed value (a new save is a new
+/// digest; the value is never recorded).
+#[derive(Serialize)]
+struct BackendAuditView<'a> {
+    #[serde(flatten)]
+    settings: &'a GuardrailBackendSettings,
+    stored_key_digest: Option<String>,
+}
+
+impl<'a> BackendAuditView<'a> {
+    fn new(settings: &'a GuardrailBackendSettings, row: Option<&serde_json::Value>) -> Self {
+        use sha2::Digest;
+        let stored_key_digest = row.map(|r| {
+            let digest = sha2::Sha256::digest(r.to_string().as_bytes());
+            format!("sha256:{}", hex::encode(&digest[..6]))
+        });
+        Self { settings, stored_key_digest }
+    }
 }
 
 /// One `guardrail_policies` row — the storage projection of [`GuardrailPolicy`]
@@ -710,6 +925,22 @@ mod tests {
     // shallow merge the SQL `||` applies) proves every key is a real serde field
     // and every normalization (trim, empty→clear) survives.
     #[test]
+    fn a_credential_change_is_read_from_the_raw_value_without_echoing_it() {
+        assert!(matches!(CredentialChange::from_body(None), Ok(CredentialChange::Keep)));
+        assert!(matches!(CredentialChange::from_body(Some(&serde_json::Value::Null)), Ok(CredentialChange::Keep)));
+        assert!(matches!(CredentialChange::from_body(Some(&serde_json::json!(""))), Ok(CredentialChange::Clear)));
+        assert!(matches!(
+            CredentialChange::from_body(Some(&serde_json::json!({ "api_key": "k" }))),
+            Ok(CredentialChange::Set(_))
+        ));
+        for bad in [serde_json::json!("sk-typed-as-a-string"), serde_json::json!(["sk-in-a-list"]), serde_json::json!(424242)] {
+            let Err(e) = CredentialChange::from_body(Some(&bad)) else { panic!("{bad} accepted") };
+            let shown = format!("{e:?}");
+            assert!(!shown.contains("sk-") && !shown.contains("424242"), "{shown}");
+        }
+    }
+
+    #[test]
     fn backend_patch_round_trips_every_field() {
         let body = UpdateGuardrailBackendRequest {
             classifier_url: Some("  https://classify.example  ".into()),
@@ -720,8 +951,11 @@ mod tests {
             max_windows_content: Some(21),
             spotlight: Some(false),
             notify_on_detection: Some(true),
+            credential: Some(serde_json::json!({ "api_key": "sk-never-in-the-blob" })),
         };
         let patch = backend_patch_json(&body);
+        // The credential never rides the backend blob (shipped, echoed, diffed).
+        assert!(!patch.to_string().contains("sk-never-in-the-blob"), "{patch}");
         let merged = super::super::default_merged::<GuardrailBackendSettings>(&patch);
         let got: GuardrailBackendSettings =
             serde_json::from_value(merged).expect("merged base must deserialize");

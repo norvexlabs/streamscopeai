@@ -343,7 +343,11 @@ through the UI — continue in the [Admin Guide](ADMIN_GUIDE.md).
   computers break X25519. A list must not mix the two kinds, which is refused when given: to move,
   replace every recipient at once, and keep the old private key to decrypt the exports written
   before. Keep the export **off the VM**, beside the age private key that decrypts it — it is what
-  lets a rebuilt VM read the data a backup restores (see *Recovery playbook*).
+  lets a rebuilt VM read the data a backup restores (see *Recovery playbook*). From 2026.12.15 on it
+  also carries what the install was given beyond its secrets — its other inputs, a `byo` front's
+  certificate, key and CA and its client CA, the TLS mode — which an install from it takes back
+  (`install --secrets`; `vm seed --await-secrets --tls byo` waits for such an export with its
+  certificate): export again once you run 2026.12.15 or later.
 
 - **Backups are one-way.** Backups are encrypted to age **public** keys; the VM never holds a
   private key, so a compromised VM cannot decrypt its own past backups (see *Backup & restore*).
@@ -1200,6 +1204,14 @@ millisecond on two cores, and the gateway sizes each request to finish within ha
 organisation's detector timeout: a long page is read in that many requests, one after another, so
 give the service 2 vCPUs or more where fetched pages are long and the guardrail enforces (the Admin
 Guide covers the timeout itself).
+
+An organisation can use a hosted prompt-attack detector instead of the extension — Lakera Guard,
+Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS Bedrock Guardrails — set with
+its credential under Settings → Guardrail (the Admin Guide covers each). Nothing is installed for it:
+the gateway and the admin API (which runs the console's Test Classifier) need outbound HTTPS to the
+vendor's host, and Model Armor's also to `oauth2.googleapis.com` for its access token — public
+addresses, nothing to list on an egress list; open them on your firewall if outbound traffic is
+filtered. Every text screened then leaves for that vendor.
 
 The endpoint must be one the gateway can reach. An extension installed on Docker in loopback mode
 prints `http://127.0.0.1:<port>`, which is the host's loopback, not the gateway container's: install
@@ -2194,7 +2206,9 @@ ssai-stow k8s secrets export --namespace <ns> --recipient age1… -o streamscope
 ```
 
 It carries the generated secrets, the secret inputs and the provisioned administrators'
-credentials, never the registry login. A first install on a new cluster — or on any shape — takes
+credentials, never the registry login — and from 2026.12.15 on what the install was given beyond
+them (its other inputs, the front's TLS mode and `byo` certificate, key and CA, its client CA), which
+an install from it takes back: export again once you run 2026.12.15 or later. A first install on a new cluster — or on any shape — takes
 the decrypted file back with `--secrets FILE` (`-` for standard input): `k8s install --secrets` is
 refused where the release's Secret already exists, and leaves provisioning to an explicit `k8s
 provision`, run once the old install's database is restored. Installing with 2026.11.89 or later
@@ -2738,7 +2752,9 @@ on the VM (§ D, *Backups kept on the appliance*) — except that an upgrade her
 `snapshots/` rather than adding a kept backup, and the disk-pressure watch reads the filesystem
 holding Docker's data, which may not be the one holding the install directory.
 
-Keep the secrets export beside the backups: to rebuild on a new host, install with the decrypted
+Keep the secrets export beside the backups — from 2026.12.15 on it also carries the install's other
+inputs and its front's TLS mode and `byo` material, so take a new one after upgrading: to rebuild on
+a new host, install with the decrypted
 export (`sh streamscopeai.sh --secrets secrets.yaml`, the same release; with 2026.11.89 or later
 and an export taken before it, add the top-level line `export: true` first, see § D, *Recovery
 playbook (appliance)*, scenario 6) — it starts without

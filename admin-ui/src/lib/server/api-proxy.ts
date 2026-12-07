@@ -50,9 +50,10 @@ function upstreamTimeoutMs(path: string): number {
  * browser-supplied one would let any visitor name themselves.
  *
  * `Authorization` is absent deliberately. It is not forwarded from the request;
- * it is set from the session, below.
+ * it is set from the session, below. `range` asks a stored media blob for a
+ * part: WebKit plays `<audio>` / `<video>` only from a server that answers one.
  */
-const FORWARD_REQUEST_HEADERS = ['content-type', 'accept', 'accept-language'] as const;
+const FORWARD_REQUEST_HEADERS = ['content-type', 'accept', 'accept-language', 'range'] as const;
 
 /**
  * Response headers that may cross back.
@@ -62,7 +63,9 @@ const FORWARD_REQUEST_HEADERS = ['content-type', 'accept', 'accept-language'] as
  * `content-security-policy`: a stored blob is served as a document that runs
  * nothing, and dropping either here would let one opened in a tab (an SVG a
  * client sent) run script on this origin. `x-request-id` is what lets a
- * browser-side report be matched to a backend trace.
+ * browser-side report be matched to a backend trace. `accept-ranges` and
+ * `content-range` carry a media blob's byte-range answer (with its 206 / 416
+ * status) back to a player.
  */
 const FORWARD_RESPONSE_HEADERS = [
   'content-type',
@@ -71,6 +74,8 @@ const FORWARD_RESPONSE_HEADERS = [
   'x-content-type-options',
   'content-security-policy',
   'x-request-id',
+  'accept-ranges',
+  'content-range',
   // Calls are made with `redirect: 'manual'` (see admin-fetch.ts), so a 3xx
   // reaches the browser as the redirect admin-api issued.
   'location',
@@ -136,6 +141,10 @@ export function createApiProxy(
       const v = res.headers.get(name);
       if (v) responseHeaders.set(name, v);
     }
+    // The length of the body as relayed: the API's, unless the fetch decoded
+    // a compressed body, whose length is then unknown here.
+    const length = res.headers.get('content-length');
+    if (length && !res.headers.has('content-encoding')) responseHeaders.set('content-length', length);
 
     return new Response(res.body, { status: res.status, headers: responseHeaders });
   };

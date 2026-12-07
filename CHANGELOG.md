@@ -5,6 +5,78 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.15]
+
+### Added
+
+- **Video input for chat models that read it**: a video clip a client sends — its bytes, or a
+  plain web URL — as a Gemini `inlineData` / `fileData` part or a Chat Completions `video_url`
+  part reaches a Chat Completions model declared to take video as a `video_url` part, the form
+  llama.cpp and vLLM read (OpenAI's own Chat Completions API has no video input and answers its
+  own error), and a Gemini model as its clip. A clip only Google can fetch (`gs://`, a Gemini Files
+  API or YouTube URI) and a clip sent to a Responses or Anthropic Messages model declared to take
+  video — those APIs have no video input — goes as a marker the request's translation badge names,
+  as does a clip's interval and frame rate (Gemini `videoMetadata`), which `video_url` has no place
+  for. A model not declared to take video refuses any clip (see Changed).
+- A chat message's video clip is stored as video and plays in the session view.
+
+### Changed
+
+- **BREAKING**: a `video_url` part (Chat Completions or Responses), a video or audio clip sent in
+  an image or document part (any protocol), a Gemini clip typed in another case (`Video/MP4`), or a
+  Gemini `application/*` document other than a PDF,
+  sent to a model not declared to take that kind of input, is now refused (400) like any other
+  video, audio or document input, where it was forwarded unchecked. If a model you serve reads
+  them, turn on its **Video Input** / **Audio Input** / **PDF Input** capability (Gateways → LLM, the
+  model's settings).
+- Rolling back to an earlier release after this one recorded a chat video clip makes that
+  release's audit pages fail to load wherever a request holding such a clip is listed, until you
+  roll forward again: the earlier release does not know the clip's kind. Nothing is lost.
+
+- Built with Stowage 0.59.1 (was 0.58.2): the secrets export (`ssai-stow secrets export`) now also
+  carries the non-secret inputs, a `byo` front's certificate, key and CA, the client CA and the TLS
+  mode, which an install from it takes back — take a new export after upgrading. `vm kit` and `vm host-key` refuse an `--ssh-key` that is not a `.pub`
+  file on this machine.
+
+### Fixed
+
+- Stored audio and video showed "Media not available" in Safari and on iOS: the media endpoints now
+  answer byte-range requests, which those browsers need to play them.
+- A Gemini audio clip typed `audio/mpeg` reached a Chat Completions model in a format it does not
+  take; it now goes as `mp3`.
+- A Chat `file` or Responses `input_file` part carrying audio or video was refused as "does not
+  support PDF/document input": every part is now gated by the kind of media it carries — a clip in
+  a document or image part, or in an Anthropic image or document block, needs the model's video or
+  audio capability, not its document or vision one.
+
+## [2026.12.14]
+
+### Fixed
+
+- A chat turn's request and response sizes were never recorded: the request size was always
+  empty, and a turn that answered only with tool calls had no response size. Both are now recorded
+  — the request as the gateway received it, the response as its text plus its tool calls. Turns
+  recorded before this release keep empty sizes.
+
+## [2026.12.13]
+
+### Added
+
+- **Hosted prompt-attack detectors for the guardrail**: Settings → Guardrail can call Lakera Guard,
+  Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS Bedrock Guardrails instead
+  of a self-hosted classifier. The vendor's own policy decides what is flagged; its credential is
+  stored encrypted, never shown again, and only ever sent to the endpoint host it was entered for —
+  changing the URL's host or the protocol asks for it again. **Test Classifier** runs against the
+  vendor too. A vendor answer that cannot say whether it screened for a prompt attack is a detector
+  failure, decided by the fail mode, never a pass.
+  Rolling back to an earlier release while a hosted detector is selected leaves the guardrail without
+  a classifier (that release does not know the protocol) until you select one it knows.
+
+### Changed
+
+- Built with Stowage 0.58.2 (was 0.58.1): its own release checksums are now signed with an ECDSA
+  P-384 key and SHA-384; installs and upgrades are unchanged.
+
 ## [2026.12.12]
 
 ### Added

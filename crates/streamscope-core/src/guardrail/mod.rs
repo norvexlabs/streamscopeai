@@ -14,6 +14,9 @@
 //! - [`discovery`] — what a classifier accepts, read from its `/info`:
 //!   [`DetectorInfo`], the [`WindowPlan`] it implies, and the positive-label
 //!   check.
+//! - [`vendor`] / [`vendor_credential`] — the commercial detectors (Lakera,
+//!   Azure Prompt Shields, Model Armor, Bedrock Guardrails) and their sealed,
+//!   endpoint-bound credential.
 //! - [`scan`] — the surface-agnostic verdict → audit-badge / trace-step fold
 //!   (observe + enforce) shared by both hops, parameterized by
 //!   [`scan::GuardrailSurface`].
@@ -32,6 +35,8 @@ pub mod pii_recognizers;
 pub mod scan;
 pub mod screened;
 pub mod settings;
+pub mod vendor;
+pub mod vendor_credential;
 
 pub use classifier::{
     classify_texts, classify_with_shared_client, probe_classifier, windows, ClassifierProbe,
@@ -48,6 +53,7 @@ pub use scan::{
     GuardrailSurface, INCOMPLETE_SCAN_REASON,
 };
 pub use discovery::{DetectorInfo, WindowPlan};
+pub use vendor_credential::{CredentialMiss, VendorCredential, VendorSecret, GUARDRAIL_CREDENTIAL_KEY};
 pub use settings::{
     ClassifierProtocol, GuardrailBackendSettings, GuardrailFailMode, GuardrailMode, GuardrailPolicy,
     GuardrailSettings, PiiSettings, PII_ENTITY_TYPES,

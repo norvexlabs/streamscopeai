@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mediaUrl } from '#lib/media.js';
+import { mediaUrl, SAFE_VIDEO_TYPES } from '#lib/media.js';
 
 /**
  * A stored blob is named (hash, kind, owning request); each plane builds its
@@ -41,5 +41,16 @@ describe('mediaUrl', () => {
   it('gives the portal no URL without the owning request, and the console one', () => {
     expect(mediaUrl('acme', '/portal/t/acme/audit', 'abc', 'response_body')).toBe('');
     expect(mediaUrl('acme', '/t/acme/audit', 'abc', 'response_body')).not.toBe('');
+  });
+});
+
+describe('SAFE_VIDEO_TYPES', () => {
+  it('plays_only_video_types_a_browser_renders_with_no_script_surface', () => {
+    for (const t of ['video/mp4', 'video/webm', 'video/ogg', 'video/quicktime']) {
+      expect(SAFE_VIDEO_TYPES.has(t)).toBe(true);
+    }
+    for (const t of ['image/svg+xml', 'text/html', 'application/xhtml+xml', 'video/MP4', '']) {
+      expect(SAFE_VIDEO_TYPES.has(t)).toBe(false);
+    }
   });
 });

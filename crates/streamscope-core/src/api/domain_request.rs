@@ -558,6 +558,30 @@ pub enum DomainContentBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    /// A video clip: its bytes (`data`, base64, under `media_type`) or, with
+    /// `data` empty, its URL (`url`, `media_type` the type the client stated,
+    /// if any). Read from a Chat `video_url` part (the llama.cpp / vLLM
+    /// extension — OpenAI's Chat spec has no video part) and a Gemini
+    /// `inlineData` / `fileData` part of a `video/*` type. Chat and Gemini
+    /// walks send it; Responses and Anthropic have no video input, so their
+    /// walks name it.
+    Video {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        data: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        media_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+        /// The Gemini part's members beside the clip, as the client wrote them
+        /// (`videoMetadata` — its interval and frame rate — `mediaProcessing`,
+        /// …): only Gemini has a place for them, so its walk sends them and
+        /// [`DomainRequest::not_carried_to`] names them on any other target.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[schema(value_type = Object)]
+        members: BTreeMap<String, Value>,
+    },
     /// Opaque file reference — provider file IDs or URLs that can't be inlined.
     File {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -634,6 +658,7 @@ impl DomainContentBlock {
             | Self::ToolUse { cache_control, .. }
             | Self::Document { cache_control, .. }
             | Self::Audio { cache_control, .. }
+            | Self::Video { cache_control, .. }
             | Self::File { cache_control, .. }
             | Self::BlobRef { cache_control, .. } => Some(cache_control),
             _ => None,
@@ -648,6 +673,7 @@ impl DomainContentBlock {
             | Self::ToolUse { cache_control, .. }
             | Self::Document { cache_control, .. }
             | Self::Audio { cache_control, .. }
+            | Self::Video { cache_control, .. }
             | Self::File { cache_control, .. }
             | Self::BlobRef { cache_control, .. } => cache_control.as_ref(),
             _ => None,
@@ -2728,7 +2754,10 @@ fn synthetic_block_to_value(block: &DomainContentBlock) -> Option<Value> {
 
 // ─── from_chat_completions helpers ───
 
-fn convert_chat_content_to_domain(content: Option<&MessageContent>) -> Vec<DomainContentBlock> {
+/// A Chat message's content (`chat`), or a Responses message's read through
+/// the same typed parts: only Chat reads the `video_url` extension, which the
+/// Responses input union has no place for — there it is the client's part.
+fn convert_chat_content_to_domain(content: Option<&MessageContent>, chat: bool) -> Vec<DomainContentBlock> {
     match content {
         Some(MessageContent::Text(text)) => {
             vec![DomainContentBlock::Text {
@@ -2749,8 +2778,8 @@ fn convert_chat_content_to_domain(content: Option<&MessageContent>) -> Vec<Domai
                     let detail = image_url.detail.clone();
                     if let Some((media_type, data)) = split_data_uri(&image_url.url) {
                         return DomainContentBlock::Image {
-                            data: data.to_string(),
-                            media_type: media_type.to_string(),
+                            data: settled_base64(data),
+                            media_type: media_type.to_ascii_lowercase(),
                             cache_control: None,
                             detail,
                         };
@@ -2774,15 +2803,70 @@ fn convert_chat_content_to_domain(content: Option<&MessageContent>) -> Vec<Domai
                     format: input_audio.format.clone(),
                     cache_control: None,
                 },
-                ContentPart::Unknown(v) => parse_responses_content_part(v),
+                ContentPart::Unknown(v) => chat.then(|| chat_video_block(v)).flatten().unwrap_or_else(|| parse_responses_content_part(v)),
             })
             .collect(),
         None => Vec::new(),
     }
 }
 
+/// A Chat `video_url` part as a video block: `{"type": "video_url",
+/// "video_url": {"url": …}}`, the url a base64 data URL of a `video/*` type
+/// (its bytes) or any other URL (the clip by URL); a bare string `video_url`
+/// is read the same. The llama.cpp / vLLM extension, not OpenAI's Chat spec.
+/// `None` — the part kept as sent — for any other part, a part with members
+/// beside its `type` and `video_url` the block has no field for, an empty
+/// url, or a data URL of another type.
+fn chat_video_block(part: &Value) -> Option<DomainContentBlock> {
+    let obj = part.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("video_url") || obj.len() != 2 {
+        return None;
+    }
+    let inner = obj.get("video_url")?;
+    let url = inner.as_str().or_else(|| {
+        let inner = inner.as_object()?;
+        (inner.len() == 1).then_some(())?;
+        inner.get("url")?.as_str()
+    })?;
+    if url.is_empty() {
+        return None;
+    }
+    if url.starts_with("data:") {
+        let (media_type, data) = split_data_uri(url)?;
+        // A media type is case-insensitive: read, and held, in lower case.
+        let media_type = media_type.to_ascii_lowercase();
+        let data = settled_base64(data);
+        return (media_type.starts_with("video/") && !data.is_empty()).then_some(DomainContentBlock::Video {
+            data,
+            media_type,
+            url: None,
+            cache_control: None,
+            members: BTreeMap::new(),
+        });
+    }
+    Some(DomainContentBlock::Video { data: String::new(), media_type: String::new(), url: Some(url.to_string()), cache_control: None, members: BTreeMap::new() })
+}
+
+/// A data URL's base64 payload in the standard padded alphabet every walk's
+/// base64 field takes — encoding is settled at the parser: one already so
+/// spelled is kept as written (no copy of a decode), any other spelling a data
+/// URL's reader accepts (URL-safe, unpadded, line-wrapped) decoded and
+/// re-encoded, and a payload that is no base64 at all kept as written, for the
+/// upstream to judge.
+fn settled_base64(b64: &str) -> String {
+    use base64::Engine;
+    if is_standard_base64(b64) {
+        return b64.to_string();
+    }
+    decode_proto_bytes(b64).map_or_else(|| b64.to_string(), |bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 /// A base64 data URL's media type (without its parameters) and payload — the one
 /// reader of the `data:<type>;base64,<payload>` shape for every part.
+/// A reader compares the media type it returns in lower case (RFC 2045). The
+/// scheme and the `base64` token are read as spelled: one reader of the shape
+/// for the parsers, the capability gate and the scripts' write-back alike, so
+/// a spelling none of them takes is a URL to all.
 pub(crate) fn split_data_uri(uri: &str) -> Option<(&str, &str)> {
     let (head, data) = uri.strip_prefix("data:")?.split_once(";base64,")?;
     // The domain compares bare media types: a parameterised string would miss
@@ -2812,12 +2896,22 @@ fn input_audio_of(value: &Value) -> Option<(String, String)> {
             if s.starts_with("data:") {
                 let (media_type, data) = split_data_uri(s)?;
                 let format = audio_format_of_media_type(media_type).or_else(|| sniff_audio_format(data))?;
-                return Some((data.to_string(), format));
+                return Some((settled_base64(data), format));
             }
             let format = sniff_audio_format(s)?;
             Some((s.clone(), format))
         }
         _ => None,
+    }
+}
+
+/// The media type of audio in this format word, as a Gemini blob or a
+/// console player takes it: `audio/<format>`, but an `m4a` clip — read from
+/// `audio/mp4` — as that type, `audio/m4a` being no registered type.
+pub fn audio_media_type(format: &str) -> String {
+    match format {
+        "m4a" => "audio/mp4".to_string(),
+        f => format!("audio/{f}"),
     }
 }
 
@@ -3067,7 +3161,7 @@ fn parse_responses_content_part(part: &Value) -> DomainContentBlock {
             Some(url) => {
                 let detail = part.pointer("/image_url/detail").and_then(Value::as_str).map(String::from);
                 if let Some((mt, b64)) = split_data_uri(url) {
-                    return DomainContentBlock::Image { data: b64.to_string(), media_type: mt.to_string(), cache_control: None, detail };
+                    return DomainContentBlock::Image { data: settled_base64(b64), media_type: mt.to_ascii_lowercase(), cache_control: None, detail };
                 }
                 DomainContentBlock::Image { data: url.to_string(), media_type: "image/url".to_string(), cache_control: None, detail }
             }
@@ -3078,8 +3172,8 @@ fn parse_responses_content_part(part: &Value) -> DomainContentBlock {
                 let detail = part.get("detail").and_then(Value::as_str).map(String::from);
                 if let Some((mt, b64)) = split_data_uri(url) {
                     return DomainContentBlock::Image {
-                        data: b64.to_string(),
-                        media_type: mt.to_string(),
+                        data: settled_base64(b64),
+                        media_type: mt.to_ascii_lowercase(),
                         cache_control: None,
                         detail,
                     };
@@ -3118,9 +3212,11 @@ fn parse_responses_content_part(part: &Value) -> DomainContentBlock {
             if let Some(data_uri) = file_data
                 && let Some((mime, b64)) = split_data_uri(data_uri)
             {
+                // A media type is case-insensitive: read, and held, in lower case.
+                let mime = &mime.to_ascii_lowercase();
                 if mime.starts_with("image/") {
                     return DomainContentBlock::Image {
-                        data: b64.to_string(),
+                        data: settled_base64(b64),
                         media_type: mime.to_string(),
                         cache_control: None,
                         detail,
@@ -3154,7 +3250,7 @@ fn parse_responses_content_part(part: &Value) -> DomainContentBlock {
                     };
                 }
                 return DomainContentBlock::Document { detail: detail.clone(),
-                    data: b64.to_string(),
+                    data: settled_base64(b64),
                     media_type: mime.to_string(),
                     title: filename,
                     context: None,
@@ -3365,7 +3461,10 @@ fn assistant_media_dropped(target: ApiVersion, block: &DomainContentBlock) -> bo
             target != ApiVersion::GoogleGemini || data.is_empty() || media_type.is_empty()
         }
         DomainContentBlock::BlobRef { .. } | DomainContentBlock::Stripped { .. } => true,
-        DomainContentBlock::Image { .. } | DomainContentBlock::Audio { .. } => target != ApiVersion::GoogleGemini,
+        // A model turn's clip reaches only Gemini, which takes one in any turn.
+        DomainContentBlock::Image { .. } | DomainContentBlock::Audio { .. } | DomainContentBlock::Video { .. } => {
+            target != ApiVersion::GoogleGemini
+        }
         DomainContentBlock::Text { .. }
         | DomainContentBlock::ToolUse { .. }
         | DomainContentBlock::ToolResult { .. }
@@ -3410,12 +3509,14 @@ fn anthropic_reads_media(block: &DomainContentBlock) -> bool {
                 || (!data.is_empty()
                     && (media_type == "application/pdf" || media_type == "document/url" || media_type.starts_with("text/")))
         }
+        // The Messages API has no video input.
+        DomainContentBlock::Video { .. } => false,
         _ => true,
     }
 }
 
-/// Whether `target` refuses the whole request for this image or document in a
-/// USER message, so that a translation sends a text marker in its place
+/// Whether `target` refuses the whole request for this image, video or document in a
+/// USER message (a clip by a URL its target cannot fetch among them), so that a translation sends a text marker in its place
 /// ([`user_media_marker`]) — the one predicate [`DomainRequest::user_content`]
 /// and [`DomainRequest::not_carried_to`] read (locked by
 /// `a_user_turns_media_is_carried_or_named_on_every_target`). Anthropic reads
@@ -3431,6 +3532,17 @@ fn anthropic_reads_media(block: &DomainContentBlock) -> bool {
 fn user_media_refused(target: ApiVersion, block: &DomainContentBlock) -> bool {
     match (target, block) {
         (_, DomainContentBlock::Image { data, .. }) if data.is_empty() => true,
+        // A clip reaches Chat as a `video_url` and Gemini as a blob or a file
+        // part; Responses and Anthropic have no video input. Chat fetches a
+        // clip by URL only where another provider can read it.
+        (ApiVersion::Responses, DomainContentBlock::Video { .. }) => true,
+        (ApiVersion::ChatCompletions, DomainContentBlock::Video { url: Some(url), .. }) => !uri_read_elsewhere(url),
+        // Gemini fetches a clip by a web URL or its own `gs://` / Files API /
+        // YouTube URI; a local path (vLLM's `file://`) or a relative one it
+        // refuses, failing the whole request.
+        (ApiVersion::GoogleGemini, DomainContentBlock::Video { url: Some(url), data, .. }) if data.is_empty() => {
+            !url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "gs"))
+        }
         (ApiVersion::AnthropicMessages, DomainContentBlock::File { file_id: None, url: None, .. }) => true,
         (ApiVersion::GoogleGemini, DomainContentBlock::File { url: None, .. }) => true,
         (ApiVersion::AnthropicMessages | ApiVersion::Responses, DomainContentBlock::File { file_id: None, url: Some(url), media_type, .. }) => {
@@ -3881,7 +3993,7 @@ fn chat_conversation(items: &[Message]) -> ChatConversation {
                 }],
             });
         } else {
-            let content = convert_chat_content_to_domain(msg.content.as_ref());
+            let content = convert_chat_content_to_domain(msg.content.as_ref(), true);
             if !content.is_empty() {
                 messages.push(DomainMessage {
                     role: DomainRole::User,
@@ -3911,7 +4023,7 @@ fn responses_conversation(input: &ResponseInput, from: usize) -> Vec<DomainMessa
         }
         ResponseInput::Messages(msgs) => {
             for msg in tail(msgs, from) {
-                let mut content = convert_chat_content_to_domain(Some(&msg.content));
+                let mut content = convert_chat_content_to_domain(Some(&msg.content), false);
                 // One block per part: a Responses part (a `ContentPart::Unknown`
                 // to the Chat reader) marks its breakpoint here.
                 if let MessageContent::Parts(parts) = &msg.content {
@@ -3964,23 +4076,31 @@ fn gemini_conversation(items: &[GeminiContent]) -> Vec<DomainMessage> {
                         signed_by: thought_signature.as_ref().map(|_| ApiVersion::GoogleGemini),
                     });
                 }
-                GeminiPart::InlineData { inline_data, .. } => {
+                GeminiPart::InlineData { inline_data, members } => {
                     // A blob the domain has no block for travels as sent, the
-                    // part's members beside it included (a clip's interval).
-                    content_blocks.push(gemini_inline_block(&inline_data.mime_type, &inline_data.data).unwrap_or_else(
+                    // part's members beside it included; a clip keeps its own.
+                    let mut block = gemini_inline_block(&inline_data.mime_type, &inline_data.data).unwrap_or_else(
                         || DomainContentBlock::Unknown { value: serde_json::to_value(part).unwrap_or(Value::Null) },
-                    ));
+                    );
+                    if let DomainContentBlock::Video { members: kept, .. } = &mut block {
+                        kept.clone_from(members);
+                    }
+                    content_blocks.push(block);
                 }
-                // A clip by URI is of no kind the domain has a block for, like a
-                // clip's bytes (`gemini_inline_block`).
-                GeminiPart::FileData { file_data, .. } if gemini_file_is_unknown(file_data) => {
-                    content_blocks.push(DomainContentBlock::Unknown { value: serde_json::to_value(part).unwrap_or(Value::Null) });
+                GeminiPart::FileData { file_data, members } if gemini_file_is_video(file_data) => {
+                    content_blocks.push(DomainContentBlock::Video {
+                        data: String::new(),
+                        media_type: file_data.mime_type.as_deref().unwrap_or_default().to_ascii_lowercase(),
+                        url: Some(file_data.file_uri.clone()),
+                        cache_control: None,
+                        members: members.clone(),
+                    });
                 }
                 GeminiPart::FileData { file_data, .. } => {
                     content_blocks.push(DomainContentBlock::File { detail: None,
                         file_id: None,
                         url: Some(file_data.file_uri.clone()),
-                        media_type: file_data.mime_type.clone(),
+                        media_type: file_data.mime_type.as_deref().map(str::to_ascii_lowercase),
                         filename: None,
                         cache_control: None,
                     });
@@ -4204,17 +4324,18 @@ fn gemini_text_blob_data(text: &str) -> String {
 /// padded or not ([`decode_proto_bytes`]), and the block holds standard padded
 /// base64, the encoding every walk's base64 field takes — data already spelled
 /// so is kept as written, any other spelling decoded and re-encoded. A text
-/// file is its text ([`text_file_document`]); an audio clip, a document
-/// (`application/*`) or an image is that block. `None` — the caller keeps the
-/// part as sent — when the data is not base64, a text file's bytes are not
-/// UTF-8, or the media type is of a kind the domain has no block for (a
-/// `video/*` clip, which only Gemini takes).
+/// file is its text ([`text_file_document`]); an audio clip, a video clip, a
+/// document (`application/*`) or an image is that block. `None` — the caller
+/// keeps the part as sent — when the data is not base64, a text file's bytes
+/// are not UTF-8, or the media type is of a kind the domain has no block for.
 fn gemini_inline_block(mt: &str, data: &str) -> Option<DomainContentBlock> {
     // The kinds read as a block are `gemini_inline_is_typed`'s, which decides
-    // whether a part's members are named on a translation.
+    // whether a part's members are named on a translation. A media type is
+    // case-insensitive: read, and held, in lower case.
     if !gemini_inline_is_typed(mt) {
         return None;
     }
+    let mt = &mt.to_ascii_lowercase();
     let standard = |data: &str| -> Option<String> {
         use base64::Engine;
         if is_standard_base64(data) {
@@ -4225,7 +4346,14 @@ fn gemini_inline_block(mt: &str, data: &str) -> Option<DomainContentBlock> {
     let (kind, subtype) = mt.split_once('/')?;
     match kind {
         "text" => text_file_document(mt, decode_proto_bytes(data)?, None),
-        "audio" => Some(DomainContentBlock::Audio { data: standard(data)?, format: subtype.to_string(), cache_control: None }),
+        // The format word every walk writes (`audio/mpeg` is Chat's `mp3`, one
+        // of the two formats its `input_audio` takes); a type with no word is
+        // its subtype.
+        "audio" => Some(DomainContentBlock::Audio {
+            data: standard(data)?,
+            format: audio_format_of_media_type(mt).unwrap_or_else(|| subtype.to_string()),
+            cache_control: None,
+        }),
         "application" => Some(DomainContentBlock::Document { detail: None,
             data: standard(data)?,
             media_type: mt.to_string(),
@@ -4236,6 +4364,8 @@ fn gemini_inline_block(mt: &str, data: &str) -> Option<DomainContentBlock> {
             nested_content: None,
         }),
         "image" => Some(DomainContentBlock::Image { detail: None, data: standard(data)?, media_type: mt.to_string(), cache_control: None }),
+        // An empty clip is not the clip the client sent: its part, as sent.
+        "video" => Some(DomainContentBlock::Video { data: standard(data).filter(|d| !d.is_empty())?, media_type: mt.to_string(), url: None, cache_control: None, members: BTreeMap::new() }),
         _ => None,
     }
 }
@@ -4263,19 +4393,33 @@ fn is_standard_base64(data: &str) -> bool {
 }
 
 /// A function response's part as a domain block: an image's, a PDF's, an
-/// audio clip's or a text file's blob as [`gemini_inline_block`] reads it, and
-/// any other part — a blob of another kind (video), one it reads as none — as
-/// sent.
+/// audio clip's, a video clip's or a text file's blob as [`gemini_inline_block`]
+/// reads it, a clip by URI as a video block, and any other part — a blob of
+/// another kind, one it reads as none — as sent.
 fn gemini_function_response_part(part: &Value) -> DomainContentBlock {
     let unknown = || detect_synthetic_block(part).unwrap_or_else(|| DomainContentBlock::Unknown { value: part.clone() });
     // A reference is a message's `fileData` over again, a clip by URI included.
     // One stating a member the domain has no field for stays as written.
     if let Some(uri) = part.pointer("/fileData/fileUri").and_then(Value::as_str) {
-        let mt = part.pointer("/fileData/mimeType").and_then(Value::as_str);
+        let mt = part.pointer("/fileData/mimeType").and_then(Value::as_str).map(str::to_ascii_lowercase);
+        let mt = mt.as_deref();
         let modelled = part.as_object().is_some_and(|p| p.len() == 1)
             && part["fileData"].as_object().is_some_and(|f| f.keys().all(|k| matches!(k.as_str(), "fileUri" | "mimeType" | "displayName")));
-        if !modelled || mt.is_some_and(|m| m.starts_with("video/")) {
+        if !modelled {
             return unknown();
+        }
+        // A video block has no name: a clip with one stays as written.
+        if mt.is_some_and(|m| m.starts_with("video/")) {
+            if part.pointer("/fileData/displayName").is_some() {
+                return unknown();
+            }
+            return DomainContentBlock::Video {
+                data: String::new(),
+                media_type: mt.unwrap_or_default().to_string(),
+                url: Some(uri.to_string()),
+                cache_control: None,
+                members: BTreeMap::new(),
+            };
         }
         return DomainContentBlock::File { detail: None,
             file_id: None,
@@ -4291,7 +4435,13 @@ fn gemini_function_response_part(part: &Value) -> DomainContentBlock {
     ) else {
         return unknown();
     };
-    if mt.starts_with("text/") || mt.starts_with("image/") || mt.starts_with("audio/") || mt == "application/pdf" {
+    let kind = mt.to_ascii_lowercase();
+    // A clip has members a video block keeps only in a message: a function
+    // response's with one beside its blob stays as written.
+    if kind.starts_with("video/") && part.as_object().is_some_and(|p| p.len() != 1) {
+        return unknown();
+    }
+    if kind.starts_with("text/") || kind.starts_with("image/") || kind.starts_with("audio/") || kind.starts_with("video/") || kind == "application/pdf" {
         gemini_inline_block(mt, data).unwrap_or_else(unknown)
     } else {
         unknown()
@@ -4304,13 +4454,25 @@ fn gemini_function_response_part(part: &Value) -> DomainContentBlock {
 /// fails to decode is kept whole as well, and its members are then named though
 /// they travel.
 fn gemini_inline_is_typed(mime_type: &str) -> bool {
-    matches!(mime_type.split_once('/'), Some(("text" | "audio" | "application" | "image", _)))
+    let kind = mime_type.split_once('/').map(|(kind, _)| kind.to_ascii_lowercase());
+    matches!(kind.as_deref(), Some("text" | "audio" | "application" | "image" | "video"))
 }
 
-/// Whether a message part's `fileData` is kept whole as `Unknown`: a clip by
-/// URI, of no kind the domain has a block for.
-fn gemini_file_is_unknown(file_data: &crate::api::gemini::GeminiFileData) -> bool {
-    file_data.mime_type.as_deref().is_some_and(|m| m.starts_with("video/"))
+/// Whether a message part's `inlineData` is read as a video block — the one
+/// reading [`gemini_inline_block`] makes, a clip whose data is no base64 being
+/// the client's part, its members with it.
+fn gemini_inline_block_is_video(mime_type: &str, data: &str) -> bool {
+    // The same decision without the copy of the clip: standard data is read
+    // with no allocation; only another spelling is decoded.
+    mime_type.split_once('/').is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("video"))
+        && !data.is_empty()
+        && (is_standard_base64(data) || decode_proto_bytes(data).is_some_and(|b| !b.is_empty()))
+}
+
+/// Whether a message part's `fileData` is a video clip by URI, read as a
+/// [`DomainContentBlock::Video`] rather than a file reference.
+fn gemini_file_is_video(file_data: &crate::api::gemini::GeminiFileData) -> bool {
+    file_data.mime_type.as_deref().is_some_and(|m| m.to_ascii_lowercase().starts_with("video/"))
 }
 
 /// The members of a Gemini content the domain does not model — a media
@@ -4326,11 +4488,14 @@ fn gemini_history_parts(content: &GeminiContent) -> Vec<Value> {
         // A media part's members beside its blob: a part the domain keeps as
         // `Unknown` travels whole, so only one read as a typed block loses them.
         // An empty setting (`videoMetadata: {}`) asks for nothing.
+        // A clip's members ride its video block, which names them itself.
         let members = match part {
+            GeminiPart::InlineData { inline_data, .. } if gemini_inline_block_is_video(&inline_data.mime_type, &inline_data.data) => None,
             GeminiPart::InlineData { inline_data, members } if gemini_inline_is_typed(&inline_data.mime_type) => {
                 Some(members)
             }
-            GeminiPart::FileData { file_data, members } if !gemini_file_is_unknown(file_data) => Some(members),
+            GeminiPart::FileData { file_data, .. } if gemini_file_is_video(file_data) => None,
+            GeminiPart::FileData { members, .. } => Some(members),
             _ => None,
         };
         out.extend(
@@ -4355,7 +4520,7 @@ fn gemini_history_parts(content: &GeminiContent) -> Vec<Value> {
             }
             // An image reference's title has no place on an image anywhere else.
             if p.pointer("/fileData/displayName").is_some()
-                && p.pointer("/fileData/mimeType").and_then(Value::as_str).is_some_and(|m| m.starts_with("image/"))
+                && p.pointer("/fileData/mimeType").and_then(Value::as_str).is_some_and(|m| m.to_ascii_lowercase().starts_with("image/"))
             {
                 out.push(entry("displayName"));
             }
@@ -4391,14 +4556,15 @@ fn gemini_part_kind(part: &GeminiPart) -> &str {
         GeminiPart::FunctionCall { .. } => "function call",
         GeminiPart::FunctionResponse { .. } => "function response",
         GeminiPart::InlineData { inline_data, .. } if gemini_inline_is_typed(&inline_data.mime_type) => {
-            match inline_data.mime_type.split_once('/').map(|(kind, _)| kind) {
+            match inline_data.mime_type.split_once('/').map(|(kind, _)| kind.to_ascii_lowercase()).as_deref() {
                 Some("image") => "image",
                 Some("audio") => "audio",
+                Some("video") => "video",
                 _ => "document",
             }
         }
         GeminiPart::InlineData { .. } => "inlineData",
-        GeminiPart::FileData { file_data, .. } if gemini_file_is_unknown(file_data) => "fileData",
+        GeminiPart::FileData { file_data, .. } if gemini_file_is_video(file_data) => "video",
         GeminiPart::FileData { .. } => "file",
         GeminiPart::Unknown(v) => unknown_part_kind(v),
     }
@@ -4410,7 +4576,7 @@ fn domain_to_chat_content(blocks: &[DomainContentBlock], dialect: crate::api::mi
     let has_multimodal = blocks
         .iter()
         .any(|c| matches!(c, DomainContentBlock::Image { .. } | DomainContentBlock::Document { .. }
-            | DomainContentBlock::Audio { .. } | DomainContentBlock::File { .. }
+            | DomainContentBlock::Audio { .. } | DomainContentBlock::Video { .. } | DomainContentBlock::File { .. }
             | DomainContentBlock::BlobRef { .. } | DomainContentBlock::Stripped { .. }
             | DomainContentBlock::Unknown { value: _ }));
 
@@ -4485,6 +4651,18 @@ fn domain_to_chat_content(blocks: &[DomainContentBlock], dialect: crate::api::mi
                         },
                         extra: BTreeMap::new(),
                     })
+                }
+                // OpenAI's Chat spec has no video part: a clip goes as the
+                // llama.cpp / vLLM `video_url` extension, its bytes as a data
+                // URL, to a model declared to take video (the capability gate
+                // refuses it before any other); an upstream without the
+                // extension answers its own error.
+                DomainContentBlock::Video { data, media_type, url, .. } => {
+                    let url = match url {
+                        Some(url) if data.is_empty() => url.clone(),
+                        _ => format!("data:{media_type};base64,{data}"),
+                    };
+                    Some(ContentPart::Unknown(serde_json::json!({"type": "video_url", "video_url": {"url": url}})))
                 }
                 // Chat Completions locates a file by `file.file_id` (or by
                 // `file_data`, which a bare reference has no bytes for). It has
@@ -4672,8 +4850,23 @@ fn domain_to_gemini_parts(
                 }
             }
             DomainContentBlock::Audio { data, format, .. } => {
-                Some(GeminiPart::inline(format!("audio/{format}"), data.clone()))
+                Some(GeminiPart::inline(audio_media_type(format), data.clone()))
             }
+            // A clip's bytes as `inlineData`, a clip by URI as `fileData`
+            // (whose `mimeType` is optional).
+            DomainContentBlock::Video { data, media_type, url, members, .. } => Some(match url {
+                Some(url) if data.is_empty() => GeminiPart::FileData {
+                    file_data: crate::api::gemini::GeminiFileData {
+                        mime_type: (!media_type.is_empty()).then(|| media_type.clone()),
+                        file_uri: url.clone(),
+                    },
+                    members: members.clone(),
+                },
+                _ => GeminiPart::InlineData {
+                    inline_data: crate::api::gemini::GeminiInlineData { mime_type: media_type.clone(), data: data.clone() },
+                    members: members.clone(),
+                },
+            }),
             DomainContentBlock::Document { data, media_type, title, .. } => {
                 // `inlineData.data` is base64 under a real media type, so neither
                 // raw prose nor an empty body belongs there: a `text/plain`
@@ -4762,6 +4955,11 @@ fn domain_to_responses_input_parts(blocks: &[DomainContentBlock]) -> Vec<Value> 
                 "type": "input_text",
                 "text": format!("[Audio ({format}) omitted — the Responses API has no audio input channel]")
             }))
+        }
+        // The Responses input union has no video part either; a translation
+        // sends the marker `user_content` writes, so this is a re-render's.
+        DomainContentBlock::Video { .. } => {
+            Some(serde_json::json!({"type": "input_text", "text": user_media_marker(b)}))
         }
         // An image by URL is an image: `input_file` lists no image type.
         DomainContentBlock::File { file_id: None, url: Some(url), media_type: Some(mt), .. } if mt.starts_with("image/") => {
@@ -4857,6 +5055,7 @@ fn media_block_kind(block: &DomainContentBlock) -> &str {
         DomainContentBlock::Document { .. } => "document",
         DomainContentBlock::File { .. } => "file",
         DomainContentBlock::Audio { .. } => "audio",
+        DomainContentBlock::Video { .. } => "video",
         DomainContentBlock::Unknown { value } => unknown_part_kind(value),
         DomainContentBlock::BlobRef { .. } | DomainContentBlock::Stripped { .. } => "media",
         _ => "block",
@@ -4985,6 +5184,13 @@ fn domain_to_anthropic_user_blocks(blocks: &[DomainContentBlock]) -> Vec<Content
                 text: format!(
                     "[Audio ({format}) omitted — the Messages API has no audio input channel]"
                 ),
+                cache_control: cache_control.clone(),
+                extra: BTreeMap::new(),
+            }),
+            // Nor a video one: a translation sends the marker `user_content`
+            // writes, so this is the walk's last word on a clip.
+            b @ DomainContentBlock::Video { cache_control, .. } => Some(ContentBlock::Text {
+                text: user_media_marker(b),
                 cache_control: cache_control.clone(),
                 extra: BTreeMap::new(),
             }),
@@ -5644,6 +5850,7 @@ impl DomainRequest {
                     DomainContentBlock::Image { cache_control, .. }
                     | DomainContentBlock::Document { cache_control, .. }
                     | DomainContentBlock::File { cache_control, .. }
+                    | DomainContentBlock::Video { cache_control, .. }
                         if user_media_refused(target, b) =>
                     {
                         DomainContentBlock::Text { text: user_media_marker(b), cache_control: cache_control.clone(), citations: Vec::new() }
@@ -5726,6 +5933,13 @@ impl DomainRequest {
             }
             // A blob of no image type is no image anywhere, nor one with no bytes.
             DomainContentBlock::Image { data, media_type, .. } if !media_type.starts_with("image/") || data.is_empty() => false,
+            // Only a Gemini client's own function response carries a clip back
+            // (no other tool result has a video channel): its bytes ride the
+            // blob above, a clip by URI goes as its `fileData`.
+            DomainContentBlock::Video { url: Some(_), data, .. } if data.is_empty() => {
+                target == ApiVersion::GoogleGemini && self.sends_unknown_user_parts()
+            }
+            DomainContentBlock::Video { .. } => false,
             _ => match target {
                 ApiVersion::ChatCompletions => false,
                 // Anthropic reads a document's bytes as a PDF only, and an
@@ -5851,7 +6065,10 @@ impl DomainRequest {
                 Some((std::borrow::Cow::Borrowed(media_type.as_str()), std::borrow::Cow::Borrowed(data.as_str())))
             }
             DomainContentBlock::Audio { data, format, .. } if own => {
-                Some((std::borrow::Cow::Owned(format!("audio/{format}")), std::borrow::Cow::Borrowed(data.as_str())))
+                Some((std::borrow::Cow::Owned(audio_media_type(format)), std::borrow::Cow::Borrowed(data.as_str())))
+            }
+            DomainContentBlock::Video { data, media_type, .. } if own && !data.is_empty() => {
+                Some((std::borrow::Cow::Borrowed(media_type.as_str()), std::borrow::Cow::Borrowed(data.as_str())))
             }
             DomainContentBlock::Document { data, media_type, .. } if own && media_type.starts_with("text/") => {
                 Some((std::borrow::Cow::Borrowed(media_type.as_str()), std::borrow::Cow::Owned(gemini_text_blob_data(data))))
@@ -5876,6 +6093,13 @@ impl DomainRequest {
             .filter(|b| self.tool_result_carries(b, ApiVersion::GoogleGemini, upstream_model))
             .filter_map(|b| match b {
                 DomainContentBlock::Unknown { value } => Some(value.clone()),
+                DomainContentBlock::Video { url: Some(uri), data, media_type, .. } if data.is_empty() => {
+                    let mut file = serde_json::Map::from_iter([("fileUri".to_string(), Value::from(uri.clone()))]);
+                    if !media_type.is_empty() {
+                        file.insert("mimeType".to_string(), Value::from(media_type.clone()));
+                    }
+                    Some(serde_json::json!({ "fileData": file }))
+                }
                 DomainContentBlock::File { url: Some(uri), media_type, filename, .. } => {
                     let mut file = serde_json::Map::from_iter([("fileUri".to_string(), Value::from(uri.clone()))]);
                     if let Some(mime) = media_type {
@@ -6142,6 +6366,27 @@ impl DomainRequest {
             }),
             str::to_string,
         ));
+        // A clip's members beside it (its interval, its processing mode) reach
+        // Gemini alone, which sends them back with it — named elsewhere as a
+        // history part is, by the Gemini role of the message holding it.
+        if target != ApiVersion::GoogleGemini {
+            out.extend(counted(
+                self.messages
+                    .iter()
+                    .flat_map(|m| m.content.iter().map(move |b| (m, b)))
+                    .filter_map(|(m, b)| match b {
+                        DomainContentBlock::Video { members, .. } => Some((if matches!(m.role, DomainRole::Assistant) { "model" } else { "user" }, members)),
+                        _ => None,
+                    })
+                    .flat_map(|(role, members)| {
+                        members
+                            .iter()
+                            .filter(|(_, v)| !asks_nothing(v) && !v.as_object().is_some_and(serde_json::Map::is_empty))
+                            .map(move |(k, _)| format!("{k} on {} {role} message", crate::api::mistral::a(role)))
+                    }),
+                str::to_string,
+            ));
+        }
         // A Gemini client's built-in tools exist only on Gemini.
         if target != ApiVersion::GoogleGemini
             && let Some(Value::Array(builtins)) = self.extra.get("gemini_builtin_tools")
@@ -15609,7 +15854,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gemini_media_parts_members_are_forwarded_kept_on_a_clip_and_named_on_a_translation() {
+    fn a_gemini_media_parts_members_are_forwarded_and_named_on_a_translation() {
         let clip = serde_json::json!({
             "inlineData": {"mimeType": "video/mp4", "data": "AAAA"},
             "videoMetadata": {"startOffset": "1s", "endOffset": "5s", "fps": 2.0},
@@ -15631,21 +15876,25 @@ mod tests {
         assert_eq!(serde_json::to_value(&req).unwrap()["contents"], contents);
 
         let mut dr = DomainRequest::from_gemini(&req);
-        // A clip is kept whole, so a re-render of the client's request keeps its interval.
+        // A re-render of the client's own request sends a clip back with its
+        // interval and processing mode.
         dr.upstream.rerenders_client_request = true;
         let rerendered = serde_json::to_value(dr.to_gemini()).unwrap();
         assert_eq!(rerendered["contents"][0]["parts"][3], clip);
         assert_eq!(rerendered["contents"][0]["parts"][4], clip_by_uri);
+        assert!(!dr.not_carried_to(ApiVersion::GoogleGemini, "m", true).iter().any(|n| n.contains("videoMetadata") || n.contains("mediaProcessing")));
         dr.upstream.rerenders_client_request = false;
-        // A translation names what the typed image and file blocks leave behind,
-        // and nothing of the clip's own members.
+        // A translation names what the typed image, file and clip blocks leave
+        // behind: a clip's interval has no `video_url` field.
         let mut got: Vec<String> = dr
-            .not_carried_to(ApiVersion::AnthropicMessages, "m", true)
+            .not_carried_to(ApiVersion::ChatCompletions, "m", true)
             .into_iter()
             .filter(|n| n.ends_with(" on a user message") || n.contains(" on a user message ("))
             .collect();
         got.sort();
-        assert_eq!(got, ["mediaResolution on a user message (×2)"]);
+        assert_eq!(got, ["mediaProcessing on a user message", "mediaResolution on a user message (×2)", "videoMetadata on a user message (×2)"]);
+        let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
+        assert_eq!(chat["messages"][0]["content"][3], serde_json::json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}));
 
         // The members key the response cache: it reads the client's request.
         let other: GeminiRequest = serde_json::from_value(serde_json::json!({"contents": [{"role": "user", "parts": [
@@ -16003,12 +16252,12 @@ mod tests {
         assert_eq!(anthropic["messages"][1]["content"][0]["content"], serde_json::json!([
             {"type": "text", "text": "{\"ok\":true}"},
             {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "notes"}},
-            {"type": "text", "text": "[A tool result's inlineData could not be carried to this model.]"},
+            {"type": "text", "text": "[A tool result's video could not be carried to this model.]"},
         ]));
-        assert_eq!(dr.not_carried_to(ApiVersion::AnthropicMessages, "m", true), ["inlineData in a tool result"]);
+        assert_eq!(dr.not_carried_to(ApiVersion::AnthropicMessages, "m", true), ["video in a tool result"]);
         // The text document is text where the result is.
         let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
-        assert_eq!(chat["messages"][1]["content"], "{\"ok\":true}\nnotes\n[A tool result's inlineData could not be carried to this model.]");
+        assert_eq!(chat["messages"][1]["content"], "{\"ok\":true}\nnotes\n[A tool result's video could not be carried to this model.]");
 
         // A document Anthropic does not read as a PDF goes as a marker, named;
         // one it does keeps its name as its title.
@@ -16158,41 +16407,244 @@ mod tests {
         assert_eq!(gemini_first(&dr), raw);
     }
 
-    /// Gemini takes a `video/*` clip as `inlineData` (fetched 2026-11-04);
-    /// Chat, Responses and Anthropic have no video input. The domain has no
-    /// video block, so the clip is the client's part: sent back as it was on
-    /// the client's own re-render, in a user turn and a model turn, and named on
-    /// a translation — never an image.
+    /// Gemini takes a `video/*` clip as `inlineData` and by URI as `fileData`
+    /// (`mimeType` optional) — fetched 2026-12-06. Chat, Responses and
+    /// Anthropic have no video input; a Chat target gets the llama.cpp / vLLM
+    /// `video_url` extension, `{"type": "video_url", "video_url": {"url": …}}`,
+    /// the clip's bytes as a `data:` URL. A clip by a URI only Google reads
+    /// (`gs://`) reaches no Chat model; Responses and Anthropic get a marker;
+    /// a model turn's clip reaches Gemini alone. Each is named where it goes as
+    /// a marker, and never becomes an image.
     #[test]
-    fn a_gemini_video_clip_is_never_an_image() {
-        let by_uri = serde_json::json!({"fileData": {"mimeType": "video/mp4", "fileUri": "gs://b/c.mp4"}});
-        let dr = DomainRequest::from_gemini(&serde_json::from_value(serde_json::json!({"contents": [
-            {"role": "user", "parts": [by_uri.clone()]}]})).unwrap());
-        assert_matches!(&dr.messages[0].content[0], DomainContentBlock::Unknown { value } if *value == by_uri);
-        assert_eq!(dr.not_carried_to(ApiVersion::AnthropicMessages, "m", true), ["user content part fileData"]);
+    fn a_gemini_video_clip_goes_as_video_or_a_named_marker_never_an_image() {
         let clip = serde_json::json!({"inlineData": {"mimeType": "video/mp4", "data": "AAEC"}});
+        let by_web = serde_json::json!({"fileData": {"mimeType": "video/mp4", "fileUri": "https://x/c.mp4"}});
+        let by_gs = serde_json::json!({"fileData": {"mimeType": "video/mp4", "fileUri": "gs://b/c.mp4"}});
         let mut dr = DomainRequest::from_gemini(&serde_json::from_value(serde_json::json!({"contents": [
-            {"role": "user", "parts": [{"text": "describe"}, clip.clone()]},
+            {"role": "user", "parts": [{"text": "describe"}, clip.clone(), by_web.clone(), by_gs.clone()]},
             {"role": "model", "parts": [{"text": "here"}, clip.clone()]},
             {"role": "user", "parts": [{"text": "again"}]},
         ]})).unwrap());
-        for (i, m) in [0, 1].into_iter().map(|i| (i, &dr.messages[i])) {
-            assert_matches!(&m.content[1], DomainContentBlock::Unknown { value } if *value == clip, "message {i}");
+        assert_matches!(&dr.messages[0].content[1], DomainContentBlock::Video { data, media_type, url: None, .. }
+            if data == "AAEC" && media_type == "video/mp4");
+        assert_matches!(&dr.messages[0].content[2], DomainContentBlock::Video { data, url: Some(u), .. }
+            if data.is_empty() && u == "https://x/c.mp4");
+
+        let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
+        assert_eq!(chat["messages"][0]["content"], serde_json::json!([
+            {"type": "text", "text": "describe"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAEC"}},
+            {"type": "video_url", "video_url": {"url": "https://x/c.mp4"}},
+            {"type": "text", "text": "[This message's video could not be carried to this model.]"},
+        ]));
+        assert_eq!(chat["messages"][1]["content"], "here\n[The assistant's video here could not be carried to this model.]");
+        assert_eq!(
+            dr.not_carried_to(ApiVersion::ChatCompletions, "m", true),
+            ["video in an assistant turn", "video in a user turn"]
+        );
+
+        let marker = "[This message's video could not be carried to this model.]";
+        let responses = serde_json::to_value(dr.to_responses()).unwrap();
+        // A turn of text alone goes as its string.
+        assert_eq!(responses["input"][0]["content"], format!("describe{}", marker.repeat(3)), "{responses}");
+        let anthropic = serde_json::to_value(dr.to_anthropic()).unwrap();
+        let blocks = &anthropic["messages"][0]["content"];
+        for i in 1..=3 {
+            assert_eq!(blocks[i], serde_json::json!({"type": "text", "text": marker}), "{anthropic}");
         }
-        for target in [ApiVersion::ChatCompletions, ApiVersion::Responses, ApiVersion::AnthropicMessages] {
+        assert!(!anthropic.to_string().contains("video/mp4") && !anthropic.to_string().contains("\"image\""), "{anthropic}");
+        for target in [ApiVersion::Responses, ApiVersion::AnthropicMessages] {
             assert_eq!(
                 dr.not_carried_to(target, "m", true),
-                ["history item inlineData", "user content part inlineData"],
+                ["video in an assistant turn", "video in a user turn (×3)"],
                 "{target:?}"
             );
         }
-        let anthropic = serde_json::to_value(dr.to_anthropic()).unwrap().to_string();
-        assert!(!anthropic.contains("video/mp4") && !anthropic.contains("\"image\""), "{anthropic}");
+
+        // Gemini gets every clip back as the part it is, in either turn.
         dr.upstream.rerenders_client_request = true;
         let sent = serde_json::to_value(dr.to_gemini_for("gemini-2.5-flash")).unwrap();
         assert_eq!(sent["contents"][0]["parts"][1], clip);
+        assert_eq!(sent["contents"][0]["parts"][2], by_web);
+        assert_eq!(sent["contents"][0]["parts"][3], by_gs);
         assert_eq!(sent["contents"][1]["parts"][1], clip);
         assert!(dr.not_carried_to(ApiVersion::GoogleGemini, "m", true).is_empty());
+    }
+
+    /// A clip in a Gemini function response (`functionResponse.parts`, which
+    /// carries blobs and file references — fetched 2026-12-06) is a video
+    /// block like a message's: a Gemini client's own function response sends
+    /// it back as sent, by its bytes and by URI; no other tool result has a
+    /// video channel, so a translation names it in the result's text.
+    #[test]
+    fn a_gemini_function_responses_clip_is_a_video_sent_back_or_named() {
+        let clip = serde_json::json!({"inlineData": {"mimeType": "video/mp4", "data": "AAEC"}});
+        let by_uri = serde_json::json!({"fileData": {"mimeType": "video/mp4", "fileUri": "https://x/c.mp4"}});
+        let mut dr = DomainRequest::from_gemini(&serde_json::from_value(serde_json::json!({"contents": [
+            {"role": "user", "parts": [{"text": "record"}]},
+            {"role": "model", "parts": [{"functionCall": {"name": "rec", "args": {}}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "rec", "response": {"ok": true}, "parts": [clip.clone(), by_uri.clone()]}}]},
+        ]})).unwrap());
+        let result = dr.messages.iter().find(|m| matches!(m.role, DomainRole::Tool { .. })).unwrap();
+        assert_matches!(&result.content[1], DomainContentBlock::Video { data, url: None, .. } if data == "AAEC");
+        assert_matches!(&result.content[2], DomainContentBlock::Video { url: Some(u), .. } if u == "https://x/c.mp4");
+
+        let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
+        let tool = chat["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap();
+        assert_eq!(tool["content"].as_str().unwrap().matches("[A tool result's video could not be carried to this model.]").count(), 2, "{tool}");
+        for target in [ApiVersion::ChatCompletions, ApiVersion::Responses, ApiVersion::AnthropicMessages] {
+            assert!(dr.not_carried_to(target, "m", true).contains(&"video in a tool result (×2)".to_string()), "{target:?}");
+        }
+
+        dr.upstream.rerenders_client_request = true;
+        let sent = serde_json::to_value(dr.to_gemini_for("gemini-2.5-flash")).unwrap();
+        assert_eq!(sent["contents"][2]["parts"][0]["functionResponse"]["parts"], serde_json::json!([clip, by_uri]), "{sent}");
+        assert!(dr.not_carried_to(ApiVersion::GoogleGemini, "m", true).is_empty());
+    }
+
+    /// Chat's `input_audio.format` is `wav` or `mp3` (fetched 2026-12-06):
+    /// a Gemini clip typed `audio/mpeg` or `audio/x-wav` reaches it as the
+    /// format word, not its subtype, and goes back to Gemini as `audio/mp3` /
+    /// `audio/wav`, types Gemini lists.
+    #[test]
+    fn a_gemini_audio_clips_type_reaches_chat_as_its_format_word() {
+        let dr = DomainRequest::from_gemini(&serde_json::from_value(serde_json::json!({"contents": [{"role": "user", "parts": [
+            {"inlineData": {"mimeType": "audio/mpeg", "data": "AAEC"}},
+            {"inlineData": {"mimeType": "audio/x-wav", "data": "AAEC"}},
+        ]}]})).unwrap());
+        let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
+        let formats: Vec<&Value> = (0..2).map(|i| &chat["messages"][0]["content"][i]["input_audio"]["format"]).collect();
+        assert_eq!(formats, ["mp3", "wav"], "{chat}");
+        let gemini = serde_json::to_value(dr.to_gemini()).unwrap();
+        assert_eq!(gemini["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/mp3");
+        assert_eq!(gemini["contents"][0]["parts"][1]["inlineData"]["mimeType"], "audio/wav");
+        // A type whose format word names no registered type goes back as it came.
+        let m4a = DomainRequest::from_gemini(&serde_json::from_value(serde_json::json!({"contents": [{"role": "user", "parts": [
+            {"inlineData": {"mimeType": "audio/mp4", "data": "AAEC"}},
+        ]}]})).unwrap());
+        assert_eq!(serde_json::to_value(m4a.to_gemini()).unwrap()["contents"][0]["parts"][0]["inlineData"]["mimeType"], "audio/mp4");
+    }
+
+    mod chat_video_properties {
+        use super::super::{chat_video_block, decode_proto_bytes, is_standard_base64, DomainContentBlock};
+        use proptest::prelude::*;
+
+        proptest! {
+            /// `chat_video_block` reads a client's part: whatever its url,
+            /// spelling or members, a block it reads holds exactly one of a
+            /// clip's bytes or its URL — bytes only under a `video/*` type, in
+            /// the standard padded alphabet whenever they are base64 at all,
+            /// a URL only as the client wrote it — and a part with a member
+            /// beside `type` and `video_url` is never read. Deliberately NOT
+            /// claimed: that the bytes are a playable clip, or the URL a
+            /// reachable one.
+            #[test]
+            fn a_video_block_holds_its_bytes_or_its_url(
+                url in "data:(video|image)/[a-z0-9]{0,6};base64,[A-Za-z0-9+/=_\\-]{0,16}|https?://[a-z]{1,8}/[a-z.]{0,8}|[ -~]{0,20}",
+                bare in any::<bool>(),
+                extra in any::<bool>(),
+            ) {
+                let mut part = serde_json::json!({"type": "video_url", "video_url": if bare { serde_json::json!(url.clone()) } else { serde_json::json!({"url": url.clone()}) }});
+                if extra {
+                    part["uuid"] = serde_json::json!("u");
+                }
+                match chat_video_block(&part) {
+                    None => {}
+                    Some(DomainContentBlock::Video { data, media_type, url: link, .. }) => {
+                        prop_assert!(!extra);
+                        prop_assert!(data.is_empty() != link.is_none(), "{part}");
+                        if let Some(link) = link {
+                            prop_assert_eq!(&link, &url);
+                            prop_assert!(!link.starts_with("data:"));
+                        } else {
+                            prop_assert!(media_type.starts_with("video/"), "{part}");
+                            prop_assert!(is_standard_base64(&data) || decode_proto_bytes(&data).is_none(), "{data}");
+                        }
+                    }
+                    Some(other) => prop_assert!(false, "{other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Encoding is settled at the parser: a data URL's base64 in another
+    /// spelling a data URL reader takes (URL-safe, line-wrapped) reaches every
+    /// walk in the standard padded alphabet — a clip and an image alike — and
+    /// one already standard is kept as written.
+    #[test]
+    fn a_data_urls_base64_is_settled_to_the_standard_alphabet() {
+        let req: ChatCompletionsRequest = serde_json::from_value(serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,-_-_"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,+/+/\r\n+/+/"}},
+            {"type": "image_url", "image_url": {"url": "data:Image/PNG;base64,AAEC"}},
+        ]}]})).unwrap();
+        let gemini = serde_json::to_value(DomainRequest::from_chat_completions(&req).to_gemini()).unwrap();
+        let data: Vec<&Value> = (0..3).map(|i| &gemini["contents"][0]["parts"][i]["inlineData"]["data"]).collect();
+        assert_eq!(data, ["+/+/", "+/+/+/+/", "AAEC"], "{gemini}");
+        // A media type is read in lower case.
+        assert_eq!(gemini["contents"][0]["parts"][2]["inlineData"]["mimeType"], "image/png");
+    }
+
+    /// A Chat client's clip — the `video_url` extension, its bytes as a
+    /// `data:` URL or by URL, as an object or a bare string — is a video
+    /// block: a Gemini target gets `inlineData` / `fileData` (no `mimeType`
+    /// where the client stated none), a Chat target the part back. A part
+    /// with a member the block has no field for (vLLM's `uuid`), or a data
+    /// URL of no video type, stays the client's part.
+    #[test]
+    fn a_chat_video_url_is_a_video_block_on_every_target() {
+        let parts = serde_json::json!([
+            {"type": "video_url", "video_url": {"url": "data:video/webm;base64,AAEC"}},
+            {"type": "video_url", "video_url": "https://x/c.mp4"},
+            {"type": "video_url", "video_url": {"url": "https://x/d.mp4"}, "uuid": "u1"},
+            {"type": "video_url", "video_url": {"url": "data:image/png;base64,AAEC"}},
+        ]);
+        let req: ChatCompletionsRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": parts}]})).unwrap();
+        let dr = DomainRequest::from_chat_completions(&req);
+        let c = &dr.messages[0].content;
+        assert_matches!(&c[0], DomainContentBlock::Video { data, media_type, url: None, .. } if data == "AAEC" && media_type == "video/webm");
+        assert_matches!(&c[1], DomainContentBlock::Video { data, media_type, url: Some(u), .. }
+            if data.is_empty() && media_type.is_empty() && u == "https://x/c.mp4");
+        assert_matches!(&c[2], DomainContentBlock::Unknown { .. });
+        assert_matches!(&c[3], DomainContentBlock::Unknown { .. });
+
+        let gemini = serde_json::to_value(dr.to_gemini()).unwrap();
+        assert_eq!(gemini["contents"][0]["parts"][0], serde_json::json!({"inlineData": {"mimeType": "video/webm", "data": "AAEC"}}));
+        assert_eq!(gemini["contents"][0]["parts"][1], serde_json::json!({"fileData": {"fileUri": "https://x/c.mp4"}}));
+
+        // A re-render of the client's own request sends its unmodelled part as sent.
+        let mut dr = dr;
+        dr.upstream.rerenders_client_request = true;
+        let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
+        assert_eq!(chat["messages"][0]["content"][0], serde_json::json!({"type": "video_url", "video_url": {"url": "data:video/webm;base64,AAEC"}}));
+        assert_eq!(chat["messages"][0]["content"][1], serde_json::json!({"type": "video_url", "video_url": {"url": "https://x/c.mp4"}}));
+        assert_eq!(chat["messages"][0]["content"][2], parts[2]);
+    }
+
+    /// Gemini fetches a clip by a web URL or its own `gs://` URI (fetched
+    /// 2026-12-06); a local or relative path it refuses, failing the whole
+    /// request — so such a clip goes to a Gemini model as a named marker, and
+    /// one it fetches goes as `fileData`. A data URL's media type is read in
+    /// lower case.
+    #[test]
+    fn a_clip_gemini_cannot_fetch_is_a_named_marker_there() {
+        let req: ChatCompletionsRequest = serde_json::from_value(serde_json::json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": "file:///data/v.mp4"}},
+            {"type": "video_url", "video_url": {"url": "clips/v.mp4"}},
+            {"type": "video_url", "video_url": {"url": "https://x/v.mp4"}},
+            {"type": "video_url", "video_url": {"url": "data:Video/MP4;base64,AAEC"}},
+        ]}]})).unwrap();
+        let dr = DomainRequest::from_chat_completions(&req);
+        assert_matches!(&dr.messages[0].content[3], DomainContentBlock::Video { media_type, .. } if media_type == "video/mp4");
+        let gemini = serde_json::to_value(dr.to_gemini()).unwrap();
+        let parts = &gemini["contents"][0]["parts"];
+        for i in 0..2 {
+            assert_eq!(parts[i], serde_json::json!({"text": "[This message's video could not be carried to this model.]"}), "{gemini}");
+        }
+        assert_eq!(parts[2], serde_json::json!({"fileData": {"fileUri": "https://x/v.mp4"}}));
+        assert_eq!(parts[3], serde_json::json!({"inlineData": {"mimeType": "video/mp4", "data": "AAEC"}}));
+        assert_eq!(dr.not_carried_to(ApiVersion::GoogleGemini, "m", true), ["video in a user turn (×2)"]);
     }
 
     /// A blob a Gemini client spells in URL-safe or unpadded base64 (proto3
@@ -16461,7 +16913,11 @@ mod tests {
         let block = gemini_function_response_part(&part);
         assert_matches!(&block, DomainContentBlock::File { url: Some(u), filename: Some(n), .. } if u == "https://x/a.png" && n == "a");
         let clip = serde_json::json!({"fileData": {"fileUri": "https://x/a.mp4", "mimeType": "video/mp4"}});
-        assert_matches!(gemini_function_response_part(&clip), DomainContentBlock::Unknown { .. });
+        assert_matches!(gemini_function_response_part(&clip), DomainContentBlock::Video { url: Some(u), .. } if u == "https://x/a.mp4");
+        let named = serde_json::json!({"fileData": {"fileUri": "https://x/a.mp4", "mimeType": "video/mp4", "displayName": "cam1"}});
+        assert_matches!(gemini_function_response_part(&named), DomainContentBlock::Unknown { value } if value == named);
+        let interval = serde_json::json!({"inlineData": {"mimeType": "video/mp4", "data": "AAEC"}, "videoMetadata": {"startOffset": "1s"}});
+        assert_matches!(gemini_function_response_part(&interval), DomainContentBlock::Unknown { value } if value == interval);
         // A member the domain has no field for keeps the part as written.
         for odd in [
             serde_json::json!({"fileData": {"fileUri": "https://x/a.png", "other": 1}}),
@@ -16835,6 +17291,8 @@ mod tests {
     /// block. Deliberately NOT claimed: a string mixing the two alphabets is read
     /// (it is neither spelling, and is refused).
     mod proto_bytes_properties {
+        use std::assert_matches;
+
         use super::super::{decode_proto_bytes, gemini_inline_block, DomainContentBlock};
         use base64::Engine;
         use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -16845,6 +17303,7 @@ mod tests {
             match block {
                 DomainContentBlock::Image { data, .. }
                 | DomainContentBlock::Audio { data, .. }
+                | DomainContentBlock::Video { data, .. }
                 | DomainContentBlock::Document { data, .. } => Some(data),
                 _ => None,
             }
@@ -16854,8 +17313,8 @@ mod tests {
             /// A Gemini blob's encoding is settled at the parser: every
             /// spelling proto3 allows of the same bytes is the same domain
             /// block, a non-text one holding them in standard padded base64;
-            /// a text blob is a document exactly when its bytes are UTF-8; a
-            /// video clip is no block in any spelling.
+            /// a text blob is a document exactly when its bytes are UTF-8, and a
+            /// clip only when it has bytes.
             #[test]
             fn every_spelling_of_the_same_bytes_reads_the_same(bytes in proptest::collection::vec(any::<u8>(), 0..96)) {
                 let wrapped = STANDARD.encode(&bytes).as_bytes().chunks(8).map(|l| String::from_utf8_lossy(l).into_owned()).collect::<Vec<_>>().join("\r\n");
@@ -16872,7 +17331,8 @@ mod tests {
                         );
                         match mt {
                             "text/plain" => prop_assert_eq!(read.is_some(), std::str::from_utf8(&bytes).is_ok()),
-                            "video/mp4" => prop_assert!(read.is_none()),
+                            // An empty clip is not the clip the client sent.
+                            "video/mp4" if bytes.is_empty() => prop_assert!(read.is_none()),
                             _ => {
                                 let read = read.unwrap();
                                 let standard = STANDARD.encode(&bytes);
@@ -16885,15 +17345,16 @@ mod tests {
         }
 
         /// Data that is no spelling of any bytes stays the client's part,
-        /// whatever its length; a media type's case is not folded, so a type in
-        /// another case is of no kind the domain has a block for.
+        /// whatever its length. A media type is case-insensitive: one in
+        /// another case is its kind's block, held in lower case.
         #[test]
         fn what_is_not_base64_or_of_no_known_kind_is_no_block() {
             for data in ["!!!!", "!!!!!", "=AAA"] {
                 assert!(gemini_inline_block("image/png", data).is_none(), "{data}");
             }
-            assert!(gemini_inline_block("Image/PNG", "AAAA").is_none());
-            assert!(gemini_inline_block("image/png", "AAAA").is_some());
+            assert_matches!(gemini_inline_block("Image/PNG", "AAAA"), Some(DomainContentBlock::Image { media_type, .. }) if media_type == "image/png");
+            assert_matches!(gemini_inline_block("Video/MP4", "AAAA"), Some(DomainContentBlock::Video { media_type, .. }) if media_type == "video/mp4");
+            assert!(gemini_inline_block("model/gltf", "AAAA").is_none());
         }
 
         /// Non-zero trailing bits are the same byte, held in its one spelling.

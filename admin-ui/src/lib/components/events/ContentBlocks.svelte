@@ -11,6 +11,7 @@
   import { formatBytes } from '#lib/formatters.js';
   import { m } from '#lib/paraglide/messages.js';
   import type { ContentBlock } from '#lib/components/events/blocks.js';
+  import { SAFE_VIDEO_TYPES } from '#lib/media.js';
 
   interface Props {
     blocks: ContentBlock[];
@@ -46,6 +47,16 @@
 
     {:else if block.type === 'audio'}
       <audio controls src="data:audio/{str(block, 'format') ?? 'wav'};base64,{str(block, 'data') ?? ''}" class="w-full"></audio>
+
+    {:else if block.type === 'video' && str(block, 'data') && SAFE_VIDEO_TYPES.has(str(block, 'media_type') ?? '')}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <video controls src="data:{str(block, 'media_type')};base64,{str(block, 'data')}" class="max-w-md rounded-sm border border-(--border)"></video>
+
+    {:else if block.type === 'video'}
+      <div class="flex items-center gap-2 text-xs text-(--text-secondary)">
+        <Icon name="document" size="sm" color="currentColor" />
+        <span class="font-mono text-(--text-primary) truncate" title={str(block, 'url') ?? ''}>{str(block, 'url') ?? str(block, 'media_type') ?? m.event_blocks_video()}</span>
+      </div>
 
     {:else if block.type === 'document'}
       <div class="flex items-center gap-2 text-xs text-(--text-secondary)">

@@ -1060,6 +1060,13 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.reason === 'round_budget') {
         return 'Injection guardrail screened this content only in part — the round\'s budget (what the classifier reads in one screening, shared by everything screened with it) ran out first. The unscreened remainder is screened again on the next request; meanwhile the per-profile fail-mode decided whether it passed.';
       }
+      // A hosted classifier's credential: none usable here, or refused by it.
+      if (b.reason === 'credential') {
+        return 'Injection guardrail could not call the hosted classifier — no usable credential (none set, entered for another endpoint, or undecryptable). Set it under Settings → Guardrail. The per-profile fail-mode decided the outcome; content went unscored.';
+      }
+      if (b.reason === 'credential_refused') {
+        return 'Injection guardrail was refused by the hosted classifier (HTTP 401/403) — its credential was rejected (revoked, rotated or lacking a role) or its quota is spent. Check it under Settings → Guardrail. The per-profile fail-mode decided the outcome; content went unscored.';
+      }
       return `Injection guardrail detector errored (${b.reason}) — fail-mode decided the outcome; content went unscored`;
     },
     classes: 'bg-red-900/20 text-red-300 border border-red-500/30',

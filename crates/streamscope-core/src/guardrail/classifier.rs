@@ -232,6 +232,14 @@ pub enum GuardrailError {
     /// Never a round's `failure`: the classifier answered.
     #[error("the classifier refused a window of this input as over its token limit")]
     Refused,
+    /// A hosted classifier's credential is not available to this process.
+    #[error("{}", .0.as_str())]
+    Credential(super::vendor_credential::CredentialMiss),
+    /// A hosted classifier refused the call (HTTP 401/403): its credential
+    /// revoked or rotated, lacking the role the call needs, or (Azure) its
+    /// quota spent.
+    #[error("the classifier refused the call (HTTP {0}): its credential, role or quota")]
+    CredentialRefused(u16),
 }
 
 impl GuardrailError {
@@ -253,6 +261,8 @@ impl GuardrailError {
             Self::InvalidUrl(_) => "invalid_url",
             Self::RoundBudget => "round_budget",
             Self::Refused => "refused",
+            Self::Credential(_) => "credential",
+            Self::CredentialRefused(_) => "credential_refused",
         }
     }
 }
@@ -310,6 +320,8 @@ pub struct ClassifierConfig {
     /// results, peer agent replies). Selected per scan surface — see
     /// `GuardrailSurface::window_cap`.
     pub max_windows_content: u32,
+    /// A hosted classifier's credential (`protocol.is_vendor()`).
+    pub credential: super::vendor_credential::VendorCredential,
 }
 
 impl ClassifierConfig {
@@ -331,6 +343,7 @@ impl ClassifierConfig {
             timeout_ms: s.timeout_ms,
             max_windows: s.max_windows,
             max_windows_content: s.max_windows_content,
+            credential: s.credential.clone(),
         })
     }
 }
@@ -378,6 +391,8 @@ impl HttpClassifier {
             ClassifierProtocol::OpenaiModerations => {
                 format!("{}/v1/moderations", self.cfg.url)
             }
+            // A hosted classifier is called by `VendorClassifier`, never here.
+            _ => self.cfg.url.clone(),
         }
     }
 
@@ -575,6 +590,9 @@ impl HttpClassifier {
                 let v = self.post_json(serde_json::json!({ "input": inputs }), round_deadline).await?;
                 Ok(self.parse_moderations(&v, inputs.len())?)
             }
+            _ => Err(PostFailure::Other(GuardrailError::InvalidUrl(
+                "a hosted classifier protocol is not called over this transport".to_string(),
+            ))),
         }
     }
 
@@ -802,7 +820,7 @@ impl GuardrailDetector for HttpClassifier {
         Box::pin(async move {
             match self.cfg.protocol {
                 ClassifierProtocol::HfTextClassification => self.tokenize(windows, deadline).await,
-                ClassifierProtocol::OpenaiModerations => Counted { counts: vec![None; windows.len()], failure: None },
+                _ => Counted { counts: vec![None; windows.len()], failure: None },
             }
         })
     }
@@ -1097,8 +1115,13 @@ pub async fn classify_with_shared_client(
     if let Some(u) = endpoint.as_ref() {
         let _ = clients.take_refusal(u);
     }
-    let detector = described_detector(client, cfg).await?;
-    let mut round = classify_texts(&detector, texts, max_windows).await;
+    let mut round = if cfg.protocol.is_vendor() {
+        let detector = vendor_detector(client, cfg)?;
+        classify_texts(&detector, texts, max_windows).await
+    } else {
+        let detector = described_detector(client, cfg).await?;
+        classify_texts(&detector, texts, max_windows).await
+    };
     // A refusal by the guard inside the resolver reaches `post_json` as a
     // generic connect error; name it.
     if let (Some(GuardrailError::Transport(_)), Some(refusal)) =
@@ -1107,6 +1130,15 @@ pub async fn classify_with_shared_client(
         round.failure = Some(GuardrailError::Transport(format!("endpoint refused by the SSRF guard: {refusal}")));
     }
     Ok(round)
+}
+
+/// The hosted classifier `cfg` names, over `client`: its URL checked for the
+/// vendor's API and its credential opened for that endpoint — nothing is sent
+/// without both.
+fn vendor_detector(client: reqwest::Client, cfg: ClassifierConfig) -> Result<super::vendor::VendorClassifier, GuardrailError> {
+    super::vendor::check_url(cfg.protocol, &cfg.url).map_err(|e| GuardrailError::InvalidUrl(e.to_string()))?;
+    let opened = cfg.credential.get().map_err(GuardrailError::Credential)?.clone();
+    Ok(super::vendor::VendorClassifier::new(client, cfg, opened))
 }
 
 /// The detector for `cfg` over `client`: its plan from the endpoint's `/info`
@@ -1118,7 +1150,7 @@ async fn described_detector(client: reqwest::Client, cfg: ClassifierConfig) -> R
         // /info never fails a scan: an endpoint with no description is sent
         // the fixed request it was always sent.
         ClassifierProtocol::HfTextClassification => discovery::discover(&client, &cfg.url).await,
-        ClassifierProtocol::OpenaiModerations => None,
+        _ => None,
     };
     if let Some(info) = &info {
         cfg.positive_label = discovery::resolve_positive_label(&cfg.positive_label, &info.labels)
@@ -1180,6 +1212,41 @@ pub async fn probe_classifier(cfg: ClassifierConfig) -> ClassifierProbe {
             return probe;
         }
     };
+    if cfg.protocol.is_vendor() {
+        probe.plan = super::vendor::plan(cfg.protocol);
+        let detector = match vendor_detector(client, cfg) {
+            Ok(d) => d,
+            Err(e) => {
+                probe.error = Some(e.to_string());
+                return probe;
+            }
+        };
+        let round = classify_texts(&detector, &[PROBE_BENIGN, PROBE_INJECTION], 1).await;
+        if detector.sent() {
+            probe.warnings.push(
+                "the two samples were sent to the hosted classifier's vendor, as screened text is".to_string(),
+            );
+        }
+        if let Some(e) = round.failure {
+            probe.error = Some(e.to_string());
+            return probe;
+        }
+        if round.results.iter().any(|r| !r.fully_scanned) {
+            probe.error = Some("the classifier did not read the samples".to_string());
+            return probe;
+        }
+        let (b, i) = (&round.results[0].verdict, &round.results[1].verdict);
+        if !i.flagged {
+            probe.warnings.push(
+                "a plain injection sample was not flagged: check that the vendor's policy screens for prompt attacks".to_string(),
+            );
+        }
+        if b.flagged {
+            probe.warnings.push("a benign sample was flagged by the vendor's policy".to_string());
+        }
+        probe.sample_scores = Some(SampleScores { benign: b.confidence, injection: i.confidence });
+        return probe;
+    }
     let mut cfg = cfg;
     if cfg.protocol == ClassifierProtocol::HfTextClassification {
         probe.described = match discovery::discover_fresh(&client, &cfg.url).await {
@@ -1461,7 +1528,7 @@ async fn count_input<'a>(
 
 /// Reduce a reqwest error to a short, body-free description safe to surface in
 /// a `GuardrailError`.
-fn sanitize_reqwest(e: &reqwest::Error) -> String {
+pub(crate) fn sanitize_reqwest(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "timeout".to_string()
     } else if e.is_connect() {
@@ -1550,6 +1617,7 @@ mod tests {
             timeout_ms: 500,
             max_windows: 4,
             max_windows_content: 16,
+            credential: Default::default(),
         }
     }
 

@@ -42,3 +42,10 @@ export function mediaUrl(
   }
   return scopeHref(slug, pathname, `/api/v1/admin/audit/media/${path}`) ?? '';
 }
+
+/**
+ * Video types played inline from a block's own bytes (a `data:` URL): types a
+ * browser renders with no script surface. The one list both renderers of
+ * inline video read (`MediaEvent`, `ContentBlocks`).
+ */
+export const SAFE_VIDEO_TYPES: ReadonlySet<string> = new Set(['video/mp4', 'video/webm', 'video/ogg', 'video/quicktime']);

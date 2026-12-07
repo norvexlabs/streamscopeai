@@ -452,7 +452,7 @@ fn conform_chunks(chunks: &mut Vec<Value>, role: &str, model_reasons: bool, out:
         {
             let media_type = match audio.get("format").and_then(Value::as_str) {
                 Some("mp3") => "audio/mpeg".to_string(),
-                Some(format) => format!("audio/{format}"),
+                Some(format) => crate::api::domain_request::audio_media_type(format),
                 None => "application/octet-stream".to_string(),
             };
             let url = format!("data:{media_type};base64,{data}");

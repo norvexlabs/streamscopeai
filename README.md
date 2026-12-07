@@ -80,7 +80,10 @@ the spellings that would bypass them.
 
 **Guardrails on what goes in and comes out.** Web pages and tool content an agent reads are screened
 for prompt injection and handed to the model as untrusted data; in enforce mode a flagged page is
-withheld (the classifier is an optional extension the installer connects). PII — email addresses,
+withheld. The classifier is your choice: the classifier extension, self-hosted and fully offline
+(Horizon-Labs prompt-injection-guard base or small, or ProtectAI deberta-v3 v2), any
+OpenAI-moderations-compatible service, or a hosted detector — Lakera Guard, Azure AI Content Safety
+Prompt Shields, Google Cloud Model Armor or AWS Bedrock Guardrails. PII — email addresses,
 cards, IBANs, phone numbers, and the national ID and tax numbers of France, Germany, Italy, Spain and
 the United Kingdom, checksums verified — is found in prompts and answers, and masked in an answer
 that is not streamed; a streamed answer's findings are recorded. Scripted request and response

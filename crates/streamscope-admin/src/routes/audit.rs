@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -3933,7 +3934,7 @@ fn mcp_call_event(row: McpCallRowForSession, turn: i32) -> ConversationEvent {
 pub struct BlobQuery {
     /// Blob-type discriminator — one of the canonical `BlobType` wire values
     /// (`request_upload`, `response_body`, `chat_image`, `chat_audio`,
-    /// `chat_document`, `chat_file`, `image_generation_output`). Defaults to
+    /// `chat_document`, `chat_file`, `chat_video`, `image_generation_output`). Defaults to
     /// `response_body`. An unrecognized value is rejected with `400`.
     pub blob_type: Option<String>,
 }
@@ -3948,7 +3949,9 @@ pub struct BlobQuery {
     ),
     responses(
         (status = 200, description = "Binary blob data", content_type = "application/octet-stream"),
+        (status = 206, description = "The single byte range the `Range` header asked for", content_type = "application/octet-stream"),
         (status = 404, description = "Blob not found", body = ApiErrorResponse),
+        (status = 416, description = "The range starts past the blob's end (`media_range_not_satisfiable`)", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -3957,6 +3960,7 @@ pub async fn get_media_blob(
     mut db: TenantConn,
     Path(hash): Path<String>,
     Query(params): Query<BlobQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     // The blob_type discriminator is the closed `BlobType` set — an
     // unrecognized value cannot key any row, so reject it up front with a
@@ -3969,18 +3973,52 @@ pub async fn get_media_blob(
     };
 
     let tenant_id = db.tenant_uuid();
-    let row = crate::content_store::media_blobs::get(db.conn(), tenant_id, &hash, blob_type)
-        .await
-        .map_err(|e| {
-            tracing::error!("media blob query: {e}");
-            ApiError::internal("Failed to query media blob")
-        })?;
+    serve_media_blob(db.conn(), tenant_id, &hash, blob_type, headers.get(axum::http::header::RANGE)).await
+}
 
-    let Some((media_type, data)) = row else {
-        return Err(ApiError::not_found("Media blob not found", ApiErrorCode::MediaBlobNotFound));
+/// Serve one stored blob, both media routes' answer once the caller may read
+/// it: the whole blob, or the one byte range `range` asks for ([`byte_range`]),
+/// read in SQL so a range moves only its slice. 404 when the tenant holds no
+/// such blob, whichever read finds it gone.
+pub(crate) async fn serve_media_blob(
+    conn: &mut crate::db::tenant::Scoped,
+    tenant_id: Uuid,
+    hash: &str,
+    blob_type: BlobType,
+    range: Option<&axum::http::HeaderValue>,
+) -> Result<axum::response::Response, ApiError> {
+    use crate::content_store::media_blobs;
+    let failed = |e: sqlx::Error| {
+        tracing::error!("media blob query: {e}");
+        ApiError::internal("Failed to query media blob")
     };
-
-    Ok(media_blob_response(media_type, data))
+    let missing = || ApiError::not_found("Media blob not found", ApiErrorCode::MediaBlobNotFound);
+    let Some(range) = range.and_then(|r| r.to_str().ok()) else {
+        let (media_type, data) = media_blobs::get(conn, tenant_id, hash, blob_type).await.map_err(failed)?.ok_or_else(missing)?;
+        return Ok(media_blob_response(media_type, data));
+    };
+    let (media_type, len) = media_blobs::meta(conn, tenant_id, hash, blob_type).await.map_err(failed)?.ok_or_else(missing)?;
+    let len = u64::try_from(len).unwrap_or(0);
+    // `start <= end < len`, the length of a `bytea` (at most 1 GB): both fit
+    // an i32, and a range that somehow does not is answered whole.
+    let slice = match byte_range(range, len) {
+        RangeAnswer::Slice(start, end) => match (i32::try_from(start), i32::try_from(end - start + 1)) {
+            (Ok(from), Ok(count)) => Some((start, end, from, count)),
+            _ => None,
+        },
+        RangeAnswer::Unsatisfiable => return Ok(range_not_satisfiable(len)),
+        RangeAnswer::Whole => None,
+    };
+    match slice {
+        None => {
+            let (media_type, data) = media_blobs::get(conn, tenant_id, hash, blob_type).await.map_err(failed)?.ok_or_else(missing)?;
+            Ok(media_blob_response(media_type, data))
+        }
+        Some((start, end, from, count)) => {
+            let bytes = media_blobs::slice(conn, tenant_id, hash, blob_type, from, count).await.map_err(failed)?.ok_or_else(missing)?;
+            Ok(media_part_response(media_type, bytes, start, end, len))
+        }
+    }
 }
 
 /// A stored blob as both media routes serve it. Its bytes are whatever a
@@ -3994,7 +4032,10 @@ pub async fn get_media_blob(
 ///   a tab, the browser saves it rather than rendering it;
 /// - `nosniff` holds the browser to the recorded type, and a sandboxing CSP
 ///   with no source covers whatever is rendered anyway.
-pub(crate) fn media_blob_response(media_type: String, data: Vec<u8>) -> impl IntoResponse {
+///
+/// Every answer says it takes byte ranges ([`serve_media_blob`]): WebKit plays
+/// `<audio>` / `<video>` only from a server that does.
+fn media_blob_headers(media_type: String) -> [(axum::http::HeaderName, String); 5] {
     let essence = media_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     let inline = matches!(
         essence.as_str(),
@@ -4002,13 +4043,94 @@ pub(crate) fn media_blob_response(media_type: String, data: Vec<u8>) -> impl Int
     ) || essence.starts_with("audio/")
         || essence.starts_with("video/");
     let csp = "default-src 'none'; sandbox";
-    let headers = [
+    [
         (axum::http::header::CONTENT_TYPE, media_type),
         (axum::http::header::CONTENT_DISPOSITION, if inline { "inline" } else { "attachment" }.to_string()),
         (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         (axum::http::header::CONTENT_SECURITY_POLICY, csp.to_string()),
+        (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+    ]
+}
+
+/// A whole stored blob (200).
+pub(crate) fn media_blob_response(media_type: String, data: Vec<u8>) -> axum::response::Response {
+    (media_blob_headers(media_type), data).into_response()
+}
+
+/// The bytes `start..=end` of a stored blob of `len` bytes (206).
+fn media_part_response(media_type: String, bytes: Vec<u8>, start: u64, end: u64, len: u64) -> axum::response::Response {
+    let content_range = [(axum::http::header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))];
+    (StatusCode::PARTIAL_CONTENT, media_blob_headers(media_type), content_range, bytes).into_response()
+}
+
+/// A range a blob of `len` bytes holds no byte of (416), its length named. It
+/// is the route's answer like any other: it says it takes ranges, and holds
+/// the browser to its JSON type.
+fn range_not_satisfiable(len: u64) -> axum::response::Response {
+    let content_range = [
+        (axum::http::header::CONTENT_RANGE, format!("bytes */{len}")),
+        (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+        (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
     ];
-    (headers, data)
+    let refused = ApiError {
+        status: StatusCode::RANGE_NOT_SATISFIABLE,
+        message: "The requested range starts past the end of the media".into(),
+        error_type: "invalid_request",
+        code: ApiErrorCode::MediaRangeNotSatisfiable,
+    };
+    (content_range, refused).into_response()
+}
+
+/// How a `Range` header value is answered for a blob of `len` bytes.
+enum RangeAnswer {
+    /// The bytes `start..=end`, both inside the blob.
+    Slice(u64, u64),
+    /// A range the blob holds no byte of (416).
+    Unsatisfiable,
+    /// The whole blob (200): a value this server does not answer with a part.
+    Whole,
+}
+
+/// Read one `bytes=` range (RFC 9110 §14.1.2): `first-last` (a last past the
+/// end is cut to it), `first-` (to the end) or `-suffix` (the last bytes; a
+/// suffix longer than the blob is all of it). A first byte past the end, or an
+/// empty suffix, is unsatisfiable. Several ranges, another unit, or anything
+/// malformed (a last before the first, no digits) is answered whole.
+fn byte_range(value: &str, len: u64) -> RangeAnswer {
+    let Some(spec) = value.trim().strip_prefix("bytes=") else {
+        return RangeAnswer::Whole;
+    };
+    if spec.contains(',') {
+        return RangeAnswer::Whole;
+    }
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return RangeAnswer::Whole;
+    };
+    let number = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u64>().ok()).flatten();
+    match (first.trim(), last.trim()) {
+        ("", suffix) => match number(suffix) {
+            Some(0) => RangeAnswer::Unsatisfiable,
+            Some(_) if len == 0 => RangeAnswer::Unsatisfiable,
+            Some(n) => RangeAnswer::Slice(len.saturating_sub(n), len - 1),
+            None => RangeAnswer::Whole,
+        },
+        (first, last) => {
+            let Some(start) = number(first) else {
+                return RangeAnswer::Whole;
+            };
+            let end = match last {
+                "" => None,
+                l => match number(l) {
+                    Some(e) if e >= start => Some(e),
+                    _ => return RangeAnswer::Whole,
+                },
+            };
+            if start >= len {
+                return RangeAnswer::Unsatisfiable;
+            }
+            RangeAnswer::Slice(start, end.map_or(len - 1, |e| e.min(len - 1)))
+        }
+    }
 }
 
 /// Lazy-fetch a single deduplicated tool-definition blob by hash. Mirrors
@@ -4100,7 +4222,7 @@ mod tests {
     #[test]
     fn a_served_blob_is_a_document_that_runs_nothing() {
         let served = |mt: &str| {
-            let resp = media_blob_response(mt.into(), b"x".to_vec()).into_response();
+            let resp = media_blob_response(mt.into(), b"x".to_vec());
             let h = resp.headers();
             assert_eq!(h[axum::http::header::CONTENT_TYPE], mt);
             assert_eq!(h[axum::http::header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{mt}");
@@ -4113,6 +4235,87 @@ mod tests {
         }
         for mt in ["image/png", "image/jpeg", "IMAGE/WEBP", "audio/mpeg", "video/mp4"] {
             assert_eq!(served(mt), ("inline".into(), true), "{mt}");
+        }
+    }
+
+    /// One range of a blob is answered with its bytes (206), whichever of
+    /// the three forms asks for it, its last byte cut to the blob's; a first
+    /// byte at the end or past it, or an empty suffix, is refused (416, the
+    /// length named); anything else is the whole blob (200). Each boundary
+    /// is held on both sides.
+    #[test]
+    fn a_blob_answers_one_byte_range_and_refuses_one_past_its_end() {
+        use RangeAnswer::*;
+        // The answer as (kind, start, end), so cases compare without a derive.
+        let shown = |a: RangeAnswer| match a {
+            Slice(s, e) => ("slice", s, e),
+            Unsatisfiable => ("unsatisfiable", 0, 0),
+            Whole => ("whole", 0, 0),
+        };
+        let len = 10;
+        for (value, answer) in [
+            ("bytes=0-1", Slice(0, 1)),
+            ("bytes=0-", Slice(0, 9)),
+            ("bytes=9-9", Slice(9, 9)),
+            ("bytes=9-", Slice(9, 9)),
+            ("bytes=10-", Unsatisfiable),
+            ("bytes=10-12", Unsatisfiable),
+            ("bytes=2-99", Slice(2, 9)),
+            ("bytes=2-9", Slice(2, 9)),
+            ("bytes=-3", Slice(7, 9)),
+            ("bytes=-10", Slice(0, 9)),
+            ("bytes=-11", Slice(0, 9)),
+            ("bytes=-0", Unsatisfiable),
+            ("bytes=3-2", Whole),
+            ("bytes=3-3", Slice(3, 3)),
+            ("bytes=0-1,4-5", Whole),
+            ("items=0-1", Whole),
+            ("bytes=a-b", Whole),
+            ("bytes=-", Whole),
+            ("bytes=+1-2", Whole),
+        ] {
+            assert_eq!(shown(byte_range(value, len)), shown(answer), "{value}");
+        }
+        assert_eq!(shown(byte_range("bytes=0-", 0)), shown(Unsatisfiable));
+        assert_eq!(shown(byte_range("bytes=-1", 0)), shown(Unsatisfiable));
+
+        let part = media_part_response("audio/mpeg".into(), b"234".to_vec(), 2, 4, 10);
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.headers()[axum::http::header::CONTENT_RANGE], "bytes 2-4/10");
+        assert_eq!(part.headers()[axum::http::header::ACCEPT_RANGES], "bytes");
+        assert_eq!(part.headers()[axum::http::header::CONTENT_TYPE], "audio/mpeg");
+        assert_eq!(part.headers()[axum::http::header::CONTENT_SECURITY_POLICY], "default-src 'none'; sandbox");
+        let whole = media_blob_response("audio/mpeg".into(), b"0123456789".to_vec());
+        assert_eq!(whole.status(), StatusCode::OK);
+        assert_eq!(whole.headers()[axum::http::header::ACCEPT_RANGES], "bytes");
+        let past = range_not_satisfiable(10);
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(past.headers()[axum::http::header::CONTENT_RANGE], "bytes */10");
+        assert_eq!(past.headers()[axum::http::header::ACCEPT_RANGES], "bytes");
+        assert_eq!(past.headers()[axum::http::header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    proptest::proptest! {
+        /// `byte_range` reads a client's `Range` header: whatever the value,
+        /// a slice it answers lies inside the blob (`start <= end < len`), and
+        /// a refusal is given only
+        /// when the blob holds no byte the value could select (its first byte
+        /// at or past the end, or an empty suffix). Deliberately NOT claimed:
+        /// that every well-formed multi-range or other unit is answered — the
+        /// RFC lets a server answer those whole, and this one does.
+        #[test]
+        fn a_range_answer_never_leaves_the_blob(value in "(bytes=)?[0-9-, ]{0,12}|bytes=[0-9]{0,22}-[0-9]{0,22}", len in 0u64..64) {
+            match byte_range(&value, len) {
+                RangeAnswer::Slice(start, end) => proptest::prop_assert!(start <= end && end < len, "{value} {len}"),
+                RangeAnswer::Unsatisfiable => {
+                    let spec = value.trim().trim_start_matches("bytes=").trim();
+                    let first = spec.split('-').next().unwrap_or("").trim();
+                    let past_end = first.parse::<u64>().is_ok_and(|f| f >= len);
+                    let empty_suffix = spec.trim_start_matches('-').trim().parse::<u64>() == Ok(0);
+                    proptest::prop_assert!(past_end || len == 0 || empty_suffix, "{value} {len}");
+                }
+                RangeAnswer::Whole => {}
+            }
         }
     }
 

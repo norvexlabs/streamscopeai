@@ -18,10 +18,10 @@ pub fn validate_capabilities(
     dialect: crate::api::mistral::ChatDialect,
 ) -> Result<(), AppError> {
     check_function_calling(request, capabilities)?;
-    check_vision(request, capabilities)?;
-    check_audio_input(request, capabilities)?;
-    check_video_input(request, capabilities)?;
-    check_pdf_input(request, capabilities, dialect)?;
+    check_kind(request, capabilities.vision, MediaKind::Image, dialect, "Model does not support vision/image input.")?;
+    check_kind(request, capabilities.audio_input, MediaKind::Audio, dialect, "Model does not support audio input.")?;
+    check_kind(request, capabilities.video_input, MediaKind::Video, dialect, "Model does not support video input.")?;
+    check_kind(request, capabilities.pdf_input, MediaKind::Document, dialect, "Model does not support PDF/document input.")?;
     check_unclassified_media(request, capabilities)?;
     check_system_messages(request, capabilities)?;
     check_response_schema(request, capabilities)?;
@@ -49,125 +49,129 @@ fn check_function_calling(
     Ok(())
 }
 
-/// A PDF smuggled through the image channel arrives as a `data:application/pdf`
-/// URI. Anchored at the scheme on purpose: an ordinary remote image URL that
-/// merely *contains* the string (`https://cdn/application/pdf/cover.png`) is an
-/// image, not a document.
-///
-/// This is the single classifier for the `image_url` channel — [`check_vision`]
-/// and [`check_pdf_input`] both branch on it, so they partition that space
-/// exactly. Keep them complementary: a part matched by neither is unguarded, and
-/// one matched by both needs two capabilities to send one file.
-fn is_pdf_data_uri(url: &str) -> bool {
-    url.starts_with("data:application/pdf")
+/// The kind of media a part carries, for the one capability that admits it.
+/// Each part is of at most one kind ([`part_kind`]), so the four checks
+/// partition the media a request carries: none is unguarded, and none needs two
+/// capabilities to send one file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    Image,
+    /// A document the model reads as one: a PDF, or what a document part holds.
+    Document,
+    Audio,
+    Video,
 }
 
-fn check_vision(request: &ApiRequest, caps: &ModelCapabilities) -> Result<(), AppError> {
-    if caps.vision {
-        return Ok(());
+/// The kind a media type names, in any case (RFC 2045 types are
+/// case-insensitive); a type of no gated kind is `None`.
+fn kind_of_media_type(media_type: &str) -> Option<MediaKind> {
+    let mt = media_type.to_ascii_lowercase();
+    if mt.starts_with("image/") {
+        Some(MediaKind::Image)
+    } else if mt.starts_with("audio/") {
+        Some(MediaKind::Audio)
+    } else if mt.starts_with("video/") {
+        Some(MediaKind::Video)
+    } else if mt == "application/pdf" {
+        Some(MediaKind::Document)
+    } else {
+        None
     }
-    if has_content_type(request, |part| {
-        matches!(part, ContentPart::ImageUrl { image_url, .. } if !is_pdf_data_uri(&image_url.url))
-            // Responses spells it `input_image`, with `image_url` as a PLAIN
-            // STRING rather than the Chat object — so it lands in the `Unknown`
-            // arm and is invisible to the typed match above.
-            || matches!(part, ContentPart::Unknown(v) if {
-                // `input_image` is the Responses spelling; an `image_url` that
-                // reached `Unknown` is Mistral's bare-string form, which the
-                // parser reads as an image all the same.
-                matches!(v.get("type").and_then(|t| t.as_str()), Some("input_image" | "image_url"))
-                    && !v.get("image_url")
-                        .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|u| u.as_str())))
-                        .is_some_and(is_pdf_data_uri)
-            })
-    }) {
-        return Err(AppError::BadRequest(
-            "Model does not support vision/image input.".into(),
-        ));
-    }
-    Ok(())
 }
 
-fn check_audio_input(request: &ApiRequest, caps: &ModelCapabilities) -> Result<(), AppError> {
-    if caps.audio_input {
-        return Ok(());
-    }
-    if has_content_type(request, |part| {
-        matches!(part, ContentPart::InputAudio { .. })
-        || matches!(part, ContentPart::Unknown(v) if v.get("type").and_then(|t| t.as_str()) == Some("input_audio"))
-    }) {
-        return Err(AppError::BadRequest(
-            "Model does not support audio input.".into(),
-        ));
-    }
-    Ok(())
+/// The media type of the data URL a part carries as its data, in whichever
+/// member its spelling holds it: an image part's `image_url` (Chat's object,
+/// Mistral's and Responses' string), a `video_url`, a Chat `file`'s
+/// `file.file_data`, a Responses `input_file`'s `file_data`, Mistral's
+/// `input_audio` string.
+fn data_url_media(part: &ContentPart) -> Option<&str> {
+    let url = match part {
+        ContentPart::ImageUrl { image_url, .. } => Some(image_url.url.as_str()),
+        ContentPart::Unknown(v) => {
+            let member = |m: &str| v.get(m).and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|u| u.as_str())));
+            member("image_url")
+                .or_else(|| member("video_url"))
+                .or_else(|| member("input_audio"))
+                .or_else(|| v.get("file_data").and_then(|d| d.as_str()))
+                .or_else(|| v.pointer("/file/file_data").and_then(|d| d.as_str()))
+        }
+        _ => None,
+    };
+    crate::api::domain_request::split_data_uri(url?).map(|(mt, _)| mt)
 }
 
-fn check_video_input(request: &ApiRequest, caps: &ModelCapabilities) -> Result<(), AppError> {
-    if caps.video_input {
-        return Ok(());
+/// The one classifier of the capability checks: the kind of media `part`
+/// reaches the model as. A clip's own part (`video_url`, `input_audio`, …) is
+/// its kind, the channel it goes on. Any other part's data decides first — its
+/// data URL's media type, or an Anthropic block's source type — whatever the
+/// part's spelling, since the parsers keep that data under its own type and
+/// every walk sends it so (a clip sent through an image or document part
+/// reaches a model as a clip, a PDF through the image channel as a PDF). A
+/// part carrying data of no gated type, or none, is classified by its spelling. Invariant to
+/// preserve: every check reads this function alone, so a part is gated by
+/// exactly one capability.
+fn part_kind(part: &ContentPart, mistral: bool) -> Option<MediaKind> {
+    let v = match part {
+        ContentPart::Text { .. } => return None,
+        ContentPart::InputAudio { .. } => return Some(MediaKind::Audio),
+        ContentPart::ImageUrl { .. } => return Some(data_url_media(part).and_then(kind_of_media_type).unwrap_or(MediaKind::Image)),
+        ContentPart::Unknown(v) => v,
+    };
+    let ct_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    // A clip's own parts are kept under their spelling whatever data they hold
+    // (the parser reads only a clip there, and keeps any other as the client's
+    // part, sent on that channel): their spelling decides.
+    match ct_type {
+        // `video_url` is the Chat spelling the walks send a clip as (the
+        // llama.cpp / vLLM extension); `video` / `input_video` other clients'.
+        "video" | "input_video" | "video_url" => return Some(MediaKind::Video),
+        "input_audio" => return Some(MediaKind::Audio),
+        _ => {}
     }
-    if has_content_type(request, |part| {
-        matches!(part, ContentPart::Unknown(v) if v.get("type").and_then(|t| t.as_str()) == Some("video") || v.get("type").and_then(|t| t.as_str()) == Some("input_video"))
-    }) {
-        return Err(AppError::BadRequest(
-            "Model does not support video input.".into(),
-        ));
+    // An Anthropic block's own source type, as a data URL's.
+    let source_type = v.pointer("/source/media_type").and_then(|t| t.as_str()).and_then(kind_of_media_type);
+    // A file whose data URL states a text type stays a document: its bytes
+    // are text only once decoded, and bytes that are not UTF-8 go on as the
+    // client's file.
+    if let Some(kind) = data_url_media(part).and_then(kind_of_media_type).or(source_type) {
+        return Some(kind);
     }
-    Ok(())
+    // A `text`-sourced document is text on every walk, never a document.
+    let source = v.pointer("/source/type").and_then(|t| t.as_str());
+    match ct_type {
+        // `input_image` is the Responses spelling; an `image_url` that reached
+        // `Unknown` is Mistral's bare-string form, which the parser reads as an
+        // image all the same.
+        "image_url" | "input_image" => Some(MediaKind::Image),
+        // Mistral's `document_url` and its uploaded file (`file` with a
+        // top-level `file_id`; OpenAI's nests `file`) are documents everywhere
+        // but on a Mistral target: no Mistral model publishes a document
+        // capability (its model list has no such leaf, nor does any catalog
+        // row), so gating them there would refuse Mistral's own document
+        // questions on every model. A document by URL is Mistral's own
+        // `document_url` on a Mistral target, whichever client spelled it.
+        "document" => (source != Some("text") && !(mistral && source == Some("url"))).then_some(MediaKind::Document),
+        "input_file" => (!(mistral && v.get("file_url").is_some() && v.get("file_data").is_none())).then_some(MediaKind::Document),
+        "file" => (v.get("file").is_some_and(serde_json::Value::is_object) || !mistral).then_some(MediaKind::Document),
+        "document_url" => (!mistral).then_some(MediaKind::Document),
+        _ => None,
+    }
 }
 
-fn check_pdf_input(
+/// Refuse with `message` when the request carries media of `kind` and the
+/// model is not declared to take it (`declared`).
+fn check_kind(
     request: &ApiRequest,
-    caps: &ModelCapabilities,
+    declared: bool,
+    kind: MediaKind,
     dialect: crate::api::mistral::ChatDialect,
+    message: &'static str,
 ) -> Result<(), AppError> {
     let mistral = dialect == crate::api::mistral::ChatDialect::Mistral;
-    if caps.pdf_input {
+    if declared || !has_content_type(request, |part| part_kind(part, mistral) == Some(kind)) {
         return Ok(());
     }
-    if has_content_type(request, |part| {
-        // A PDF reaches us either as its own block (`document` / `file`) or
-        // smuggled through the image channel as a data URI — which arrives as a
-        // well-formed `image_url` part, so it must be matched on the TYPED
-        // variant, not only in the `Unknown` catch-all.
-        matches!(part, ContentPart::ImageUrl { image_url, .. } if is_pdf_data_uri(&image_url.url))
-            || matches!(part, ContentPart::Unknown(v) if {
-                let ct_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                // `input_file` / `input_image` are the Responses spellings of
-                // the same two channels; without them a Responses client's PDF
-                // reached the walks against a model that declares no PDF support.
-                // Mistral's `document_url` and its uploaded file (`file` with a
-                // top-level `file_id`; OpenAI's nests `file`) are exempt on a
-                // Mistral target only: no Mistral model publishes a document
-                // capability (its model list has no such leaf, nor does any
-                // catalog row), so gating them there would refuse Mistral's own
-                // document questions on every model. Elsewhere they are
-                // documents, gated like any other.
-                let nested_file = v.get("file").is_some_and(serde_json::Value::is_object);
-                // A `text`-sourced document is text on every walk, never a PDF.
-                let source_type = v.pointer("/source/type").and_then(|t| t.as_str());
-                match ct_type {
-                    // A document by URL is Mistral's own `document_url` on a
-                    // Mistral target, whichever client spelled it.
-                    "document" => source_type != Some("text") && !(mistral && source_type == Some("url")),
-                    "input_file" => !(mistral && v.get("file_url").is_some() && v.get("file_data").is_none()),
-                    "file" => nested_file || !mistral,
-                    "document_url" => !mistral,
-                    "image_url" => v
-                        .get("image_url")
-                        .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(|u| u.as_str())))
-                        .is_some_and(is_pdf_data_uri),
-                    "input_image" => v.get("image_url").and_then(|u| u.as_str()).is_some_and(is_pdf_data_uri),
-                    _ => false,
-                }
-            })
-    }) {
-        return Err(AppError::BadRequest(
-            "Model does not support PDF/document input.".into(),
-        ));
-    }
-    Ok(())
+    Err(AppError::BadRequest(message.into()))
 }
 
 /// Gemini's `fileData` may omit `mimeType` — the Files API resolves the type
@@ -302,31 +306,35 @@ fn has_content_type(request: &ApiRequest, pred: impl Fn(&ContentPart) -> bool) -
             }
         }
         ApiRequest::AnthropicMessages(req) => {
-            // Anthropic Image block = vision content.
-            let image = || {
-                pred(&ContentPart::ImageUrl {
-                    image_url: crate::api::domain::ImageUrl {
-                        url: String::new(),
-                        detail: None,
-                    },
-                    extra: Default::default(),
-                })
+            // An image or document block, with how it is sourced and the type
+            // its source states — what `part_kind` classifies it by, as the
+            // parser keeps the block's data under that type.
+            let block = |kind: &str, source: &ImageSource| {
+                pred(&ContentPart::Unknown(serde_json::json!({
+                    "type": kind,
+                    "source": {"type": source.r#type, "media_type": source.media_type},
+                })))
             };
-            // Document block = PDF input (use Unknown with type=document),
-            // with how it is sourced.
+            let image = |source: &ImageSource| block("image_url", source);
+            // A `content`-sourced document's own blocks reach the model too.
             let document = |source: &ImageSource| {
-                pred(&ContentPart::Unknown(serde_json::json!({"type": "document", "source": {"type": source.r#type}})))
+                block("document", source)
+                    || source.content.iter().flatten().any(|inner| match inner {
+                        ContentBlock::Image { source, .. } => image(source),
+                        ContentBlock::Document { source, .. } => block("document", source),
+                        _ => false,
+                    })
             };
             let unknown = |v: &serde_json::Value| serde_json::from_value::<ContentPart>(v.clone()).is_ok_and(|part| pred(&part));
             req.messages.iter().any(|msg| match &msg.content {
                 AnthropicContent::Blocks(blocks) => blocks.iter().any(|block| match block {
-                    ContentBlock::Image { .. } => image(),
+                    ContentBlock::Image { source, .. } => image(source),
                     ContentBlock::Document { source, .. } => document(source),
                     ContentBlock::Unknown(v) => unknown(v),
                     // A tool result's images and documents reach the model too.
                     ContentBlock::ToolResult { content: Some(ToolResultContent::Blocks(inner)), .. } => {
                         inner.iter().any(|b| match b {
-                            ToolResultBlock::Image { .. } => image(),
+                            ToolResultBlock::Image { source, .. } => image(source),
                             ToolResultBlock::Document { source, .. } => document(source),
                             ToolResultBlock::Unknown(v) => unknown(v),
                             ToolResultBlock::Text { .. } => false,
@@ -403,6 +411,8 @@ fn gemini_raw_part_matches(part: &serde_json::Value, pred: &impl Fn(&ContentPart
 /// forwarded and the upstream decides), but every modality we DO gate on must be
 /// mapped here — a missing arm silently disables that check for Gemini clients.
 fn gemini_mime_matches(mime: &str, pred: &impl Fn(&ContentPart) -> bool) -> bool {
+    // A media type is case-insensitive: `Video/MP4` is gated as video.
+    let mime = mime.to_ascii_lowercase();
     if mime.starts_with("image/") {
         pred(&ContentPart::ImageUrl {
             image_url: crate::api::domain::ImageUrl {
@@ -421,7 +431,10 @@ fn gemini_mime_matches(mime: &str, pred: &impl Fn(&ContentPart) -> bool) -> bool
         })
     } else if mime.starts_with("video/") {
         pred(&ContentPart::Unknown(serde_json::json!({"type": "video"})))
-    } else if mime == "application/pdf" {
+    } else if mime.starts_with("application/") {
+        // A message's `application/*` blob is a document to the parser and the
+        // walks; a function response's other than a PDF stays the client's part,
+        // gated alike as the document the client sent.
         pred(&ContentPart::Unknown(serde_json::json!({"type": "document"})))
     } else {
         false
@@ -794,6 +807,83 @@ mod tests {
         }
     }
 
+    /// A part is gated by the kind of the data it carries, whatever its
+    /// spelling or protocol, and by that kind's capability alone (the
+    /// classifier partitions the media): a clip in a Chat `file` / Responses
+    /// `input_file`, an image part or an Anthropic image or document block is
+    /// a clip — admitted by video (or audio) without documents or vision,
+    /// refused without it — and a PDF there is a document.
+    #[test]
+    fn a_part_is_gated_by_the_kind_of_its_data_alone() {
+        let only = |kind: &str| match kind {
+            "video" => ModelCapabilities { video_input: true, ..nothing_supported() },
+            "audio" => ModelCapabilities { audio_input: true, ..nothing_supported() },
+            "pdf" => ModelCapabilities { pdf_input: true, ..nothing_supported() },
+            _ => ModelCapabilities { vision: true, ..nothing_supported() },
+        };
+        let refusal = |request: &ApiRequest, caps: &ModelCapabilities| match validate_capabilities(request, caps, crate::api::mistral::ChatDialect::Compatible) {
+            Err(AppError::BadRequest(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        let chat_file = |mt: &str| chat_parts(serde_json::json!([
+            { "type": "file", "file": { "filename": "a", "file_data": format!("data:{mt};base64,AAAA") } }
+        ]));
+        let image_part = |url: &str| chat_parts(serde_json::json!([{ "type": "image_url", "image_url": { "url": url } }]));
+        let anthropic_block = |kind: &str, mt: &str| anthropic(serde_json::json!({
+            "model": "m", "max_tokens": 8,
+            "messages": [{ "role": "user", "content": [
+                { "type": kind, "source": { "type": "base64", "media_type": mt, "data": "AAAA" } }
+            ]}],
+        }));
+        for (request, kind, message) in [
+            (chat_file("video/mp4"), "video", "video input"),
+            (chat_file("Audio/WAV"), "audio", "audio input"),
+            (chat_file("application/pdf"), "pdf", "PDF/document input"),
+            (image_part("data:video/mp4;base64,AAAA"), "video", "video input"),
+            (image_part("data:Application/PDF;base64,AAAA"), "pdf", "PDF/document input"),
+            (image_part("data:image/png;base64,AAAA"), "image", "vision/image input"),
+            (image_part("https://x/a.png"), "image", "vision/image input"),
+            (anthropic_block("image", "video/mp4"), "video", "video input"),
+            (anthropic_block("image", "application/pdf"), "pdf", "PDF/document input"),
+            (anthropic_block("document", "audio/wav"), "audio", "audio input"),
+            (anthropic_block("document", "application/pdf"), "pdf", "PDF/document input"),
+        ] {
+            assert_accepted(&request, &only(kind));
+            for other in ["video", "audio", "pdf", "image"].into_iter().filter(|o| *o != kind) {
+                let m = refusal(&request, &only(other));
+                assert!(m.contains(message), "{kind} under {other}: {m}");
+            }
+        }
+    }
+
+    /// A clip reaches the model whatever part carries it: in a Chat `file` /
+    /// Responses `input_file` part, a model declared for documents but not
+    /// for video (or audio) refuses it; and a media type is case-insensitive,
+    /// so a Gemini `Video/MP4` blob is gated as video.
+    #[test]
+    fn a_clip_is_gated_by_its_kind_whatever_part_or_case_carries_it() {
+        let docs_only = ModelCapabilities { pdf_input: true, ..nothing_supported() };
+        let file = |mt: &str| responses(serde_json::json!({ "model": "m", "input": [{ "role": "user", "content": [
+            { "type": "input_file", "filename": "a", "file_data": format!("data:{mt};base64,AAAA") }
+        ]}]}));
+        assert_rejected(&file("video/mp4"), &docs_only);
+        assert_accepted(&file("video/mp4"), &ModelCapabilities { video_input: true, ..docs_only });
+        assert_rejected(&file("Audio/WAV"), &docs_only);
+        assert_accepted(&file("Audio/WAV"), &ModelCapabilities { audio_input: true, ..docs_only });
+        // The control: a PDF is the document it is.
+        assert_accepted(&file("application/pdf"), &docs_only);
+        assert_rejected(&gemini_inline("Video/MP4"), &ModelCapabilities { vision: true, ..nothing_supported() });
+        // An image part's data URL is gated by the kind of its data too, in any case.
+        let vision = ModelCapabilities { vision: true, ..nothing_supported() };
+        let image_part = |url: &str| chat_parts(serde_json::json!([{ "type": "image_url", "image_url": { "url": url } }]));
+        assert_rejected(&image_part("data:video/mp4;base64,AAAA"), &vision);
+        assert_accepted(&image_part("data:video/mp4;base64,AAAA"), &ModelCapabilities { video_input: true, ..vision });
+        assert_rejected(&image_part("data:Application/PDF;base64,AAAA"), &vision);
+        assert_accepted(&image_part("data:Application/PDF;base64,AAAA"), &ModelCapabilities { pdf_input: true, ..vision });
+        assert_accepted(&image_part("data:image/png;base64,AAAA"), &vision);
+        assert_accepted(&gemini_inline("Video/MP4"), &ModelCapabilities { video_input: true, ..nothing_supported() });
+    }
+
     #[test]
     fn video_input_requires_video_support() {
         let caps = nothing_supported();
@@ -804,6 +894,10 @@ mod tests {
             // an unrecognized part, which is why the check reads the raw `type`.
             chat_parts(serde_json::json!([{ "type": "video", "video": { "url": "https://x/y.mp4" } }])),
             chat_parts(serde_json::json!([{ "type": "input_video", "input_video": { "data": "AAAA" } }])),
+            // The llama.cpp / vLLM extension the Chat walk sends a clip as, by
+            // URL and by its bytes.
+            chat_parts(serde_json::json!([{ "type": "video_url", "video_url": { "url": "https://x/y.mp4" } }])),
+            chat_parts(serde_json::json!([{ "type": "video_url", "video_url": { "url": "data:video/mp4;base64,AAAA" } }])),
             // Gemini carries it as a MIME type on an inline payload.
             gemini_inline("video/mp4"),
         ] {

@@ -889,6 +889,8 @@
                     <span>{m.conv_media_document()}</span>
                   {:else if event.content_type === 'audio'}
                     <span>{m.conv_media_audio()}</span>
+                  {:else if event.content_type === 'video'}
+                    <span>{m.conv_media_video()}</span>
                   {:else}
                     <span>{m.conv_media_media()}</span>
                   {/if}

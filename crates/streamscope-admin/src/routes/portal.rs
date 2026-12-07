@@ -1423,7 +1423,9 @@ pub struct PortalMediaQuery {
     ),
     responses(
         (status = 200, description = "Binary blob data", content_type = "application/octet-stream"),
+        (status = 206, description = "The single byte range the `Range` header asked for", content_type = "application/octet-stream"),
         (status = 404, description = "Blob not found or not owned", body = ApiErrorResponse),
+        (status = 416, description = "The range starts past the blob's end (`media_range_not_satisfiable`)", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 403, description = "Conversation content is hidden for the caller's workspaces — `sessions` in `hidden_pages` (`portal_page_hidden`)", body = ApiErrorResponse),
     ),
@@ -1434,6 +1436,7 @@ pub async fn my_media(
     Extension(user): Extension<PortalUser>,
     Path(hash): Path<String>,
     Query(params): Query<PortalMediaQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     let blob_type = match params.blob_type.as_deref() {
         Some(s) => s.parse::<BlobType>().map_err(|_| {
@@ -1447,20 +1450,7 @@ pub async fn my_media(
     assert_media_owned(db.conn(), params.request_id, &hash, &scope).await?;
 
     let tenant_id = db.tenant_uuid();
-    let row = crate::content_store::media_blobs::get(db.conn(), tenant_id, &hash, blob_type)
-        .await
-        .map_err(|e| {
-            tracing::error!("portal my_media query: {e}");
-            ApiError::internal("Failed to query media blob")
-        })?;
-
-    let Some((media_type, data)) = row else {
-        return Err(
-            ApiError::not_found("Media blob not found", ApiErrorCode::MediaBlobNotFound)
-        );
-    };
-
-    Ok(super::audit::media_blob_response(media_type, data))
+    super::audit::serve_media_blob(db.conn(), tenant_id, &hash, blob_type, headers.get(axum::http::header::RANGE)).await
 }
 
 /// Tool-definition JSON fetch — the portal twin of

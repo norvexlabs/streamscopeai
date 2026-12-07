@@ -856,7 +856,7 @@ fn append_message_events(
                 let size_bytes = Some(data.len() * 3 / 4);
                 events.push(ConversationEvent::Media {
                     role: role_str.to_string(),
-                    media_type: format!("audio/{format}"),
+                    media_type: streamscope_core::api::domain_request::audio_media_type(format),
                     content_type: "audio".to_string(),
                     data: Some(data.clone()),
                     url: None,
@@ -864,6 +864,24 @@ fn append_message_events(
                     context: None,
                     detail: None,
                     size_bytes,
+                    turn: turn.turn_number,
+                    is_new,
+                    content_hash: None,
+                    blob_type: None,
+                    request_id: None,
+                });
+            }
+            DomainContentBlock::Video { data, media_type, url, .. } => {
+                events.push(ConversationEvent::Media {
+                    role: role_str.to_string(),
+                    media_type: if media_type.is_empty() { "application/octet-stream".to_string() } else { media_type.clone() },
+                    content_type: "video".to_string(),
+                    size_bytes: (!data.is_empty()).then(|| data.len() * 3 / 4),
+                    data: (!data.is_empty()).then(|| data.clone()),
+                    url: url.clone(),
+                    title: None,
+                    context: None,
+                    detail: None,
                     turn: turn.turn_number,
                     is_new,
                     content_hash: None,
@@ -1170,6 +1188,9 @@ fn unknown_part_media_type(value: &Value) -> Option<&str> {
 }
 
 fn media_type_to_category(mt: &str) -> String {
+    // A media type is case-insensitive (one recorded before the audit's media
+    // pass folded it may be in any case).
+    let mt = mt.to_ascii_lowercase();
     if mt.starts_with("image/") {
         "image".into()
     } else if mt.starts_with("audio/") {

@@ -1448,7 +1448,7 @@ fn value_part_may_be_media(part: &serde_json::Value) -> bool {
     }
     matches!(
         part.get("type").and_then(|t| t.as_str()),
-        Some("image" | "image_url" | "input_image" | "computer_screenshot" | "document" | "input_audio" | "input_file" | "file")
+        Some("image" | "image_url" | "input_image" | "computer_screenshot" | "document" | "input_audio" | "video_url" | "input_file" | "file")
     )
 }
 
@@ -2496,7 +2496,7 @@ pub struct StripMediaResult {
 /// When `mutate=false`, only scans for summary metadata without modifying messages.
 ///
 /// Handles `image`, `image_url`, `input_image`, `computer_screenshot`, `document`,
-/// `input_audio`, `input_file` and `file` content block types.
+/// `input_audio`, `video_url`, `input_file` and `file` content block types.
 pub fn strip_media_from_messages(
     messages: &mut serde_json::Value,
     max_blob_bytes: usize,
@@ -2571,13 +2571,7 @@ fn strip_media_parts(
         // Gemini inlineData parts: {"inlineData": {"mimeType": "...", "data": "..."}}
         if let Some(inline) = part.get("inlineData") {
             let mime = inline.get("mimeType").and_then(|m| m.as_str()).unwrap_or("image/png");
-            let blob_type = if mime.starts_with("image/") {
-                BlobType::ChatImage
-            } else if mime.starts_with("audio/") {
-                BlobType::ChatAudio
-            } else {
-                BlobType::ChatDocument
-            };
+            let blob_type = chat_blob_type_of(mime);
             if let Some(b64) = inline.get("data").and_then(|d| d.as_str())
                 && let Some(entry) = extract_and_replace(b64, mime, blob_type, max_blob_bytes, store_blobs)
             {
@@ -2600,7 +2594,7 @@ fn strip_media_parts(
                         .unwrap_or("image/png")
                         .to_string();
                     if let Some(b64) = source.get("data").and_then(|d| d.as_str())
-                        && let Some(entry) = extract_and_replace(b64, &media_type, BlobType::ChatImage, max_blob_bytes, store_blobs)
+                        && let Some(entry) = extract_and_replace(b64, &media_type, chat_blob_type_of(&media_type), max_blob_bytes, store_blobs)
                     {
                         summary.push(entry.summary);
                         blobs.extend(entry.blob);
@@ -2612,18 +2606,19 @@ fn strip_media_parts(
             // is the URL itself.
             "input_image" | "computer_screenshot" => {
                 if let Some((mt, b64)) = part.get("image_url").and_then(|u| u.as_str()).and_then(split_data_uri)
-                    && let Some(entry) = extract_and_replace(b64, mt, BlobType::ChatImage, max_blob_bytes, store_blobs)
+                    && let Some(entry) = extract_and_replace(b64, mt, chat_blob_type_of(mt), max_blob_bytes, store_blobs)
                 {
                     summary.push(entry.summary);
                     blobs.extend(entry.blob);
                     if mutate { *part = entry.replacement; }
                 }
             }
+            // Chat's object, or Mistral's bare string.
             "image_url" => {
                 if let Some(image_url) = part.get("image_url") {
-                    let url_str = image_url.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                    let url_str = image_url.as_str().or_else(|| image_url.get("url").and_then(|u| u.as_str())).unwrap_or("");
                     if let Some((mt, b64)) = split_data_uri(url_str)
-                        && let Some(entry) = extract_and_replace(b64, mt, BlobType::ChatImage, max_blob_bytes, store_blobs)
+                        && let Some(entry) = extract_and_replace(b64, mt, chat_blob_type_of(mt), max_blob_bytes, store_blobs)
                     {
                         summary.push(entry.summary);
                         blobs.extend(entry.blob);
@@ -2649,10 +2644,20 @@ fn strip_media_parts(
                     }
                 }
             }
+            // Mistral's bare data URL.
+            "input_audio" if part.get("input_audio").is_some_and(serde_json::Value::is_string) => {
+                if let Some((mt, b64)) = part.get("input_audio").and_then(|a| a.as_str()).and_then(split_data_uri)
+                    && let Some(entry) = extract_and_replace(b64, mt, BlobType::ChatAudio, max_blob_bytes, store_blobs)
+                {
+                    summary.push(entry.summary);
+                    blobs.extend(entry.blob);
+                    if mutate { *part = entry.replacement; }
+                }
+            }
             "input_audio" => {
                 if let Some(audio) = part.get("input_audio") {
                     let format = audio.get("format").and_then(|f| f.as_str()).unwrap_or("wav");
-                    let media_type = format!("audio/{format}");
+                    let media_type = crate::api::domain_request::audio_media_type(format);
                     if let Some(b64) = audio.get("data").and_then(|d| d.as_str())
                         && let Some(entry) = extract_and_replace(b64, &media_type, BlobType::ChatAudio, max_blob_bytes, store_blobs)
                     {
@@ -2660,6 +2665,19 @@ fn strip_media_parts(
                         blobs.extend(entry.blob);
                         if mutate { *part = entry.replacement; }
                     }
+                }
+            }
+            // A Chat clip (the llama.cpp / vLLM `video_url` extension) by its
+            // bytes, as an object's `url` or a bare string. A clip by URL is the
+            // client's link, nothing to store.
+            "video_url" => {
+                let url = part.get("video_url").and_then(|v| v.as_str().or_else(|| v.get("url")?.as_str())).unwrap_or("");
+                if let Some((mt, b64)) = split_data_uri(url)
+                    && let Some(entry) = extract_and_replace(b64, mt, chat_blob_type_of(mt), max_blob_bytes, store_blobs)
+                {
+                    summary.push(entry.summary);
+                    blobs.extend(entry.blob);
+                    if mutate { *part = entry.replacement; }
                 }
             }
             // A Responses `input_file` holds its file data itself, a Chat `file`
@@ -2680,6 +2698,25 @@ fn strip_media_parts(
     }
 }
 
+/// The kind of blob a chat message's media of this type is stored as, for the
+/// parts read by their data's type — a Gemini blob, a `video_url`, a Chat or
+/// Responses image part, an Anthropic image block — so a clip there is stored
+/// as the clip it is. A document part (`document`, `file`, `input_file`) is
+/// stored under its own kind.
+fn chat_blob_type_of(media_type: &str) -> BlobType {
+    // A media type is case-insensitive.
+    let media_type = media_type.to_ascii_lowercase();
+    if media_type.starts_with("image/") {
+        BlobType::ChatImage
+    } else if media_type.starts_with("audio/") {
+        BlobType::ChatAudio
+    } else if media_type.starts_with("video/") {
+        BlobType::ChatVideo
+    } else {
+        BlobType::ChatDocument
+    }
+}
+
 struct ExtractResult {
     /// Blob entry with actual binary data — only present when storing.
     blob: Option<MessageBlobEntry>,
@@ -2697,6 +2734,9 @@ fn extract_and_replace(
     store_blobs: bool,
 ) -> Option<ExtractResult> {
     let data = crate::api::domain_request::decode_proto_bytes(b64)?;
+    // A media type is case-insensitive: recorded in lower case, so every
+    // reader of the blob's type (its kind, the view's player) reads one spelling.
+    let media_type = &media_type.to_ascii_lowercase();
     let size_bytes = data.len();
     let hash = {
         let mut hasher = Sha256::new();
@@ -2873,6 +2913,13 @@ mod tests {
                     {"type":"input_audio","input_audio":{"data":b64,"format":"wav"}}
                 ]}]
             })).unwrap()),
+            // Chat: a clip's bytes in a `video_url` part
+            ApiRequest::ChatCompletions(serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "messages": [{"role":"user","content":[
+                    {"type":"video_url","video_url":{"url":format!("data:video/mp4;base64,{b64}")}}
+                ]}]
+            })).unwrap()),
             // Anthropic: image block
             ApiRequest::AnthropicMessages(serde_json::from_value(serde_json::json!({
                 "model": "m", "max_tokens": 10,
@@ -3031,6 +3078,48 @@ mod tests {
         assert_eq!(&r.blobs[0].data[..], b"hello");
         assert_eq!(msgs[0]["content"][0]["type"], "blob_ref");
         assert_eq!(msgs[0]["content"][1]["file"]["file_id"], "file-1");
+    }
+
+    /// A clip a chat message carries by its bytes is stored as a video blob —
+    /// a Chat `video_url` data URL (object or bare string) and a Gemini
+    /// `inlineData` of a `video/*` type — and a clip by URL is left as the
+    /// client's link. The kind is the media type's, in any case (recorded in
+    /// lower case): an image in a `video_url` part is an image, and an audio
+    /// blob beside it is the positive control of the kind being read, not
+    /// defaulted.
+    #[test]
+    fn a_chat_video_clip_is_stored_as_a_video_blob() {
+        let clip = "data:video/mp4;base64,aGVsbG8=";
+        let mut msgs = serde_json::json!([
+            {"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": clip}},
+                {"type": "video_url", "video_url": clip},
+                {"type": "video_url", "video_url": {"url": "https://x/clip.mp4"}},
+                {"type": "input_audio", "input_audio": {"data": "aGk=", "format": "wav"}},
+                {"type": "video_url", "video_url": {"url": "data:image/png;base64,aGk="}},
+                {"type": "video_url", "video_url": {"url": "data:VIDEO/MP4;base64,aGk="}},
+                {"type": "image_url", "image_url": "data:video/mp4;base64,aGk="},
+                {"type": "input_audio", "input_audio": "data:audio/wav;base64,aGk="},
+            ]},
+            {"role": "user", "parts": [{"inlineData": {"mimeType": "video/webm", "data": "aGVsbG8="}}]},
+        ]);
+        let r = strip_media_from_messages(&mut msgs, 1024, true);
+        let kinds: Vec<(BlobType, &str)> = r.blobs.iter().map(|b| (b.blob_type, b.media_type.as_str())).collect();
+        assert_eq!(kinds, [
+            (BlobType::ChatVideo, "video/mp4"),
+            (BlobType::ChatVideo, "video/mp4"),
+            (BlobType::ChatAudio, "audio/wav"),
+            (BlobType::ChatImage, "image/png"),
+            (BlobType::ChatVideo, "video/mp4"),
+            (BlobType::ChatVideo, "video/mp4"),
+            (BlobType::ChatAudio, "audio/wav"),
+            (BlobType::ChatVideo, "video/webm"),
+        ]);
+        assert_eq!(msgs[0]["content"][0]["type"], "blob_ref");
+        assert_eq!(msgs[0]["content"][0]["blob_type"], "chat_video");
+        assert_eq!(msgs[0]["content"][1]["type"], "blob_ref");
+        assert_eq!(msgs[0]["content"][2], serde_json::json!({"type": "video_url", "video_url": {"url": "https://x/clip.mp4"}}));
+        assert_eq!(msgs[1]["parts"][0]["blob_type"], "chat_video");
     }
 
     /// A computer call's screenshot is stored like any other image: its `data:`

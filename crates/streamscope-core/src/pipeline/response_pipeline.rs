@@ -9420,7 +9420,7 @@ pub fn assemble_audit_record(
 
     let fingerprints = turn_fingerprints(state, meta.content.as_ref());
 
-    AuditRecord {
+    let mut record = AuditRecord {
         request_id: meta.request_id,
         timestamp: chrono::Utc::now(),
         user_id: meta.user_id,
@@ -9622,6 +9622,12 @@ pub fn assemble_audit_record(
             None
         },
         response_citations: state.answer_citations.iter().filter_map(crate::audit::Citation::from_wire).collect(),
+        request_size_bytes: meta
+            .content
+            .as_ref()
+            .map(|c| i32::try_from(c.request_size_bytes).unwrap_or(i32::MAX)),
+        // Set below, from the recorded answer.
+        response_size_bytes: None,
         response_tool_calls: if state.accumulated_tool_calls.is_empty() {
             None
         } else {
@@ -9720,11 +9726,59 @@ pub fn assemble_audit_record(
         message_blobs: Vec::new(),
         buffered_blobs: Vec::new(),
         chat_media_summary: None,
+    };
+    // Measured from the fields as recorded, before anything shrinks them.
+    record.response_size_bytes = answer_size_bytes(record.response_content.as_deref(), record.response_tool_calls.as_ref());
+    record
+}
+
+/// The size in bytes of an answer as a turn records it: its text plus its
+/// tool calls serialised. `None` when it carried neither, so "no answer" is
+/// never stated as an empty one.
+fn answer_size_bytes(content: Option<&str>, tool_calls: Option<&serde_json::Value>) -> Option<i32> {
+    if content.is_none() && tool_calls.is_none() {
+        return None;
     }
+    let text = content.map_or(0, str::len);
+    let calls = tool_calls.and_then(|v| serde_json::to_vec(v).ok()).map_or(0, |b| b.len());
+    Some(i32::try_from(text.saturating_add(calls)).unwrap_or(i32::MAX))
 }
 
 #[cfg(test)]
 mod tests {
+    mod answer_size_tests {
+        use super::super::answer_size_bytes;
+
+        #[test]
+        fn no_answer_has_no_size() {
+            assert_eq!(answer_size_bytes(None, None), None);
+        }
+
+        #[test]
+        fn an_empty_text_answer_is_sized_zero() {
+            assert_eq!(answer_size_bytes(Some(""), None), Some(0));
+        }
+
+        #[test]
+        fn text_is_counted_in_bytes() {
+            assert_eq!(answer_size_bytes(Some("héllo"), None), Some(6));
+        }
+
+        #[test]
+        fn tool_calls_alone_are_sized_by_their_serialisation() {
+            let calls = serde_json::json!([{"function_name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}]);
+            let expected = serde_json::to_vec(&calls).unwrap().len();
+            assert_eq!(answer_size_bytes(None, Some(&calls)), Some(i32::try_from(expected).unwrap()));
+        }
+
+        #[test]
+        fn text_and_tool_calls_add_up() {
+            let calls = serde_json::json!([{"function_name": "f", "arguments": "{}"}]);
+            let calls_len = serde_json::to_vec(&calls).unwrap().len();
+            assert_eq!(answer_size_bytes(Some("abc"), Some(&calls)), Some(i32::try_from(3 + calls_len).unwrap()));
+        }
+    }
+
     mod turn_fingerprint_tests {
         use super::super::{TransformState, turn_fingerprints};
         use crate::proxy::ContentMeta;

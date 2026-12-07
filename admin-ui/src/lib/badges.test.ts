@@ -196,4 +196,10 @@ describe('guardrail_error tooltip', () => {
 		expect(tooltip('timeout')).toContain('detector errored (timeout)');
 		expect(tooltip('transport')).toContain('detector errored (transport)');
 	});
+
+	it('tells a missing credential from one the vendor refused', () => {
+		expect(tooltip('credential')).toContain('no usable credential');
+		expect(tooltip('credential_refused')).toContain('credential was rejected');
+		expect(tooltip('credential')).not.toContain('detector errored');
+	});
 });

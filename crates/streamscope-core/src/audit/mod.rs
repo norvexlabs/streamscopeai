@@ -479,6 +479,18 @@ pub struct AuditRecord {
     /// protocol is sent them — stored on the turn beside its text.
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub response_citations: Vec<Citation>,
+    /// The client's request body as the gateway received it, in bytes — on
+    /// `/v1/analyze`, the body the inline gateway handed over, as serialised
+    /// in its envelope. Set at assembly with the turn's content; the turn row
+    /// stores it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub request_size_bytes: Option<i32>,
+    /// The answer the turn recorded, in bytes: `response_content` plus the
+    /// serialised `response_tool_calls`. Measured at assembly, before the edge
+    /// fits the record for shipping, so a shrunk answer keeps its true size;
+    /// `None` when the answer carried neither.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub response_size_bytes: Option<i32>,
 
     // Session detection (optional — populated when content_logging_enabled)
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -700,6 +712,8 @@ impl Default for AuditRecord {
             response_content: None,
             response_tool_calls: None,
             response_citations: Vec::new(),
+            request_size_bytes: None,
+            response_size_bytes: None,
             conversation_session_id: None,
             turn_number: None,
             parent_request_id: None,

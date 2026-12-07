@@ -219,7 +219,7 @@ pub async fn access_token(credential_doc: &str) -> Result<String, MintFailure> {
     // The admin write path calls `parse_credential` directly and keeps its
     // operator-facing message.
     let sa = parse_credential(credential_doc).map_err(|e| {
-        tracing::error!(error = %e, "stored Vertex AI service-account key is unusable");
+        tracing::error!(error = %e, "stored Google service-account key is unusable (a Vertex AI upstream or the Model Armor guardrail)");
         AppError::Internal("the upstream credential for this server is not usable".into())
     })?;
     TOKENS.get_or_mint(sa.cache_key(), || mint(&sa)).await

@@ -339,6 +339,13 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
             })
             .unwrap_or_default();
 
+        // A hosted classifier's credential, opened once for the endpoint the
+        // backend names (absent unless sealed for that protocol and host).
+        let credential = streamscope_core::guardrail::VendorCredential::open(
+            s.get(streamscope_core::guardrail::GUARDRAIL_CREDENTIAL_KEY),
+            streamscope_core::crypto::get_encryption_key().as_ref(),
+            &backend,
+        );
         // Resolve a profile's policy under the Default-as-base model. The Default
         // (and any Standalone) uses its own row, falling back to the default
         // policy when absent. A Layered profile with no own row INHERITS the
@@ -367,17 +374,18 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
                 .map(|pid| {
                     (
                         *pid,
-                        streamscope_core::guardrail::GuardrailSettings::resolve(&backend, &policy_for(pid)),
+                        streamscope_core::guardrail::GuardrailSettings::resolve(&backend, &policy_for(pid), &credential),
                     )
                 })
                 .collect();
         // Fallback for a workspace that resolves to no guardrail profile: backend
         // folded with the default profile's policy (or a default policy).
         let default = match default_guardrail_id {
-            Some(pid) => streamscope_core::guardrail::GuardrailSettings::resolve(&backend, &policy_for(&pid)),
+            Some(pid) => streamscope_core::guardrail::GuardrailSettings::resolve(&backend, &policy_for(&pid), &credential),
             None => streamscope_core::guardrail::GuardrailSettings::resolve(
                 &backend,
                 &streamscope_core::guardrail::GuardrailPolicy::default(),
+                &credential,
             ),
         };
         (by_profile, default)

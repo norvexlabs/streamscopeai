@@ -984,6 +984,8 @@ impl ChatTurns {
                 "response_content": v.get("response_content"),
                 "response_tool_calls": v.get("response_tool_calls"),
                 "response_citations": v.get("response_citations"),
+                "request_size_bytes": v.get("request_size_bytes"),
+                "response_size_bytes": v.get("response_size_bytes"),
                 "api_version": v.get("api_version"),
             });
             // An absent field must reach the insert as SQL NULL: kept as a JSON
@@ -2313,8 +2315,8 @@ async fn bulk_insert_chat_turns(
              j->>'response_content', \
              j->'response_tool_calls', \
              j->'response_citations', \
-             NULL::int, \
-             octet_length(j->>'response_content')::int, \
+             (j->>'request_size_bytes')::int, \
+             (j->>'response_size_bytes')::int, \
              j->>'api_version' \
          FROM jsonb_array_elements($1) AS j \
          ON CONFLICT (tenant_id, request_id, timestamp) DO NOTHING \
