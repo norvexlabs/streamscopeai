@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { oneOf, TOOL_CALL_OUTCOMES } from '#lib/filter-values.js';
+  import { oneOf, TOOL_CALL_OUTCOMES, TOOL_RISKS } from '#lib/filter-values.js';
   import { toast } from '#lib/toast.svelte.js';
   import { extractError } from '#lib/api-helpers.js';
   import { page } from '$app/state';
@@ -30,6 +30,8 @@
   import LlmToolInvocationDetail from '#lib/components/tool-calls/LlmToolInvocationDetail.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import AppFilter from '#lib/components/filter/AppFilter.svelte';
+  import { consolePlane } from '#lib/browse/planes.js';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import { searchTooShort, MIN_SEARCH_CHARS } from '#lib/browse/search.js';
   import { m } from '#lib/paraglide/messages.js';
@@ -75,6 +77,7 @@
   type UpstreamRow = components['schemas']['McpUpstreamServerRow'];
   let virtualServers = $state<VirtualServerRow[]>([]);
   let upstreamServers = $state<UpstreamRow[]>([]);
+  let apps = $state<Map<string, { name?: string }>>(new Map());
   let filterKind = $derived<ToolCallKind>(filters.values.kind as ToolCallKind);
 
   const pager = usePagination({ limit: 50 });
@@ -85,6 +88,10 @@
   function rowKey(row: ToolCallRow): string {
     return row.kind === 'llm' ? row.invocation_id : row.request_id;
   }
+
+  // The App filter's suggestions: read once, on their own — a failure leaves
+  // the field free text, and costs the other filters nothing.
+  void consolePlane.apps().then((a) => (apps = a), () => {});
 
   usePeriodicLoad(async () => {
     try {
@@ -151,9 +158,12 @@
         // Per-kind filters skipped on the wire under `kind=all` (operator
         // narrows by kind first, then refines — matches /audit semantics).
         tool_name: filterKind === 'llm' ? (filters.values.tool_name || undefined) : undefined,
+        tool: filterKind === 'llm' ? (filters.values.tool || undefined) : undefined,
         outcome: filterKind === 'llm' ? oneOf(TOOL_CALL_OUTCOMES, filters.values.outcome) : undefined,
+        risk: filterKind === 'llm' ? oneOf(TOOL_RISKS, filters.values.risk) : undefined,
         tool_id: filterKind === 'mcp' ? (filters.values.tool_id || undefined) : undefined,
         resource_uri: filterKind === 'mcp' ? (filters.values.resource_uri || undefined) : undefined,
+        resource: filterKind === 'mcp' ? (filters.values.resource || undefined) : undefined,
         prompt_id: filterKind === 'mcp' ? (filters.values.prompt_id || undefined) : undefined,
         virtual_server_id: filterKind === 'mcp' ? (filters.values.virtual_server_id || undefined) : undefined,
         upstream_server_id: filterKind === 'mcp' ? (filters.values.upstream_server_id || undefined) : undefined,
@@ -170,21 +180,7 @@
     if (err) {
       toast.error(extractError(err));
     } else {
-      let rows = pager.absorbOffset(data);
-
-      // Risk filter is post-filtered client-side (the backend doesn't accept
-      // `risk` as a query param). Pagination caveat: a 50-row page may
-      // render <50 cards after the post-filter. The proper fix is
-      // server-side risk evaluation; tracked separately.
-      const risk = filterKind === 'llm' ? filters.values.risk : '';
-      if (risk) {
-        rows = rows.filter((r) => {
-          if (r.kind !== 'llm') return false;
-          if (risk === 'blocked') return r.outcomes.some((o) => o.startsWith('blocked_'));
-          return r.risk_level === risk;
-        });
-      }
-      calls = rows;
+      calls = pager.absorbOffset(data);
 
       // Deep-link auto-expand: try invocation_id first (LLM-side), then
       // request_id (MCP / Web). The endpoint already returned the matching
@@ -201,13 +197,21 @@
     loading = false;
   }
 
+  // The exact filters a dashboard's link sets, each shown from when it is
+  // applied until a filter applies without it.
+  const EXACT_FILTERS = ['tool', 'resource'] as const;
+  const exactSet = () => EXACT_FILTERS.filter((k) => !!filters.values[k]);
+  let exactShown = $state<string[]>(exactSet());
+
   async function applyFilters() {
+    exactShown = exactSet();
     pager.reset();
     await loadCalls();
   }
 
   async function clearFilters() {
     filters.clear();
+    exactShown = [];
     pager.reset();
     await loadCalls();
   }
@@ -291,13 +295,7 @@
       <UserEmailFilter bind:value={filters.values.user_email} onfilter={applyFilters} />
       <WorkspaceFilter bind:value={filters.values.workspace_ids} onchange={applyFilters} />
       <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
-      <FilterField label="App" class="min-w-27.5">
-        <TextInput
-          bind:value={filters.values.app_id}
-          onkeydown={handleFilterKeydown}
-          placeholder="App..."
-        />
-      </FilterField>
+      <AppFilter bind:value={filters.values.app_id} {apps} label="App" onapply={applyFilters} />
 
       <!-- ── LLM-specific (visible only when kind=llm) ── -->
       {#if filterKind === 'llm'}
@@ -309,11 +307,17 @@
             mono
           />
         </FilterField>
+        <!-- The exact tool, set by a dashboard's per-tool link: shown only
+             while set, so the list says what narrows it. -->
+        {#if exactShown.includes('tool')}
+          <FilterField label="Tool (exact)" class="min-w-35">
+            <TextInput bind:value={filters.values.tool} onkeydown={handleFilterKeydown} mono data-testid="filter-tool-exact" />
+          </FilterField>
+        {/if}
         <FilterField label="Risk" class="min-w-30">
           <SelectInput
             bind:value={filters.values.risk}
             onchange={applyFilters}
-            title="Filter is applied to the currently fetched page (client-side). Deep pages with an active risk filter may render fewer than 50 cards."
           >
             <option value="">All risks</option>
             <option value="safe">Safe</option>
@@ -330,7 +334,8 @@
             <option value="blocked">Blocked</option>
             <option value="redacted">Redacted</option>
             <option value="args_modified">Args modified</option>
-            <option value="not_applied">Would block</option>
+            <option value="would_block">Would block</option>
+            <option value="not_applied">Not applied</option>
           </SelectInput>
         </FilterField>
       {/if}
@@ -353,6 +358,11 @@
             mono
           />
         </FilterField>
+        {#if exactShown.includes('resource')}
+          <FilterField label="Resource (exact)" class="min-w-40">
+            <TextInput bind:value={filters.values.resource} onkeydown={handleFilterKeydown} mono data-testid="filter-resource-exact" />
+          </FilterField>
+        {/if}
         <FilterField label="Prompt ID" class="min-w-35">
           <TextInput
             bind:value={filters.values.prompt_id}

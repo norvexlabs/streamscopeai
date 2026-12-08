@@ -1026,7 +1026,7 @@ them in this order:
 
 Each row is per alias, so a preset shared across several aliases still tells you which of them is
 carrying it. The figures follow the period and workspace you have selected, and clicking a row opens
-the audit log filtered to that alias. An alias whose mode you changed mid-period appears once per
+the requests that alias looked up in its cache, under that mode. An alias whose mode you changed mid-period appears once per
 mode it ran under — the numbers describe what the policy was at the time, not what it is now.
 
 **Why an alias is not caching.** A low hit rate has two very different causes, and the panel
@@ -1075,7 +1075,13 @@ endpoints — no extra setup beyond enabling the matching capability on the mode
 
 Each request is authenticated, budgeted, rate-limited, priced by media type, and audited like any
 chat call (the **Audit** view filters by media type, and analytics break cost/volume down across
-text / embedding / audio / image / video).
+text / embedding / audio / image / video). The **Media** dashboard also counts the images, audio
+and video clips and the documents sent inside chat requests (**image → text**, **audio → text**,
+**video → text**, **document → text**), and the images a chat model generated (**text → image
+(chat)**); a chat request counts once per kind of media it carried, and **Media requests** counts
+each request once. Each figure opens the Audit rows it counts, and the Audit's **Image**, **Audio**,
+**Video** and **Document** media filters list both the endpoint calls and the chat requests carrying
+that kind of media.
 
 **What each one is billed on.** Embeddings bill the tokens the provider reports. Images bill the
 images produced. Text-to-speech bills the characters of text you sent, because the response is
@@ -2889,7 +2895,14 @@ admin-console only (read-only accounts see them too).
   speech-to-text, so it belongs to whichever one the request used, not to a fixed column.
 - **Audit** (`/audit`) — every request, 100% coverage including auth failures, rate-limit rejections,
   and upstream errors. Filter by user, app/client, status, period, workspace, API key, and **kind**
-  (`llm` / `mcp` / `web` / `a2a`); open a row for the full trace. **Badges** lists the requests
+  (`llm` / `mcp` / `web` / `a2a`); open a row for the full trace. **App** (here, on **Sessions** and
+  on **Tool Calls**) takes any piece of an app's name or id, in any case — `code rev` finds Open
+  Code Review — and offers the known apps as you type. A dashboard figure opens exactly the
+  requests it counts, over the period it counted them in (the list keeps that period even if you
+  open the link later): the filters only a figure sets show while set — **App (exact)**, the served
+  and requested model, a web host or query, an MCP resource or methods, an LLM **Server id**,
+  **Cache** (served from cache, not served from cache, looked up in cache) and **Cache mode**.
+  **Upstream** takes any piece of the server's name, in any case. **Badges** lists the requests
   carrying any of the badges you pick — grouped by family (policy and tools, guardrail, translation
   and routing, cache, capacity and cost, web, MCP, record), each with a line saying what it means
   and what to do about it, and narrowed to the badges the chosen kind can carry; a picked badge is
@@ -2915,7 +2928,12 @@ admin-console only (read-only accounts see them too).
   not). The alert badges are not in the picker: **Alert** filters by them. **Sort** lists the
   newest, the oldest, the most severe alerts, the most turns, the most expensive (as recorded,
   whatever its currency) or the most tokens first — the last three over 31 days at most; under a
-  search term only newest and oldest apply. Each session shows messages, tool calls, thinking/reasoning blocks, and media, rendered the same way the
+  search term only newest and oldest apply. A session's header gives when its model turns ran — the
+  first sent to the last answered, its day stated once when it lies within one — and how long they
+  took; the exact instants show on hover. A turn that failed (the upstream refused it, its stream
+  was cut or timed out, its client went away) carries its error and status on the turn's line, the
+  gateway's message below it. A request refused before it reached a model (a budget, a rate limit,
+  an upstream error, an unknown model) is in **Audit**, not in a session. Each session shows messages, tool calls, thinking/reasoning blocks, and media, rendered the same way the
   gateway saw them. A message that cites sources (an Anthropic answer's web-search or document
   citations, an OpenAI answer's web-page and file annotations, or such an answer sent back in a
   conversation's history) carries a collapsed **Sources** list: each source's title or link, the file it

@@ -4,10 +4,10 @@
   // asking: an agent call has no tool and no tokens, so the pivots are the AGENT
   // it addressed, the operation, and how the remote task ended.
   import { adminApi } from '#lib/api-client.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { drillHref, drillLink } from '#lib/drillLinks.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatCount, formatDuration, formatTaskState } from '#lib/formatters.js';
-  import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { latencyCard, reliabilityCard } from '#lib/cardPresets.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { auditKindColor } from '#lib/colormaps/audit_kinds.js';
@@ -35,9 +35,6 @@
 
   const BAR = tagMarkColor(auditKindColor.a2a);
 
-  // Deep-links carry the dashboard's live scope (header workspace pin + period)
-  // so the audit list opens on exactly what this dashboard shows.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
 
   function baseQuery() {
     return { ...currentPeriodQuery(), ...currentWorkspaceQuery(), limit: 10 };
@@ -115,7 +112,7 @@
       // not screen in full — unscreened content reaches the model just the same,
       // so the card must not read as clean when coverage was incomplete.
       // MetricCard scopes the href to the active tenant plane, so pass the
-      // tenant-relative auditHref as-is.
+      // tenant-relative link as-is.
       label: 'Guardrail',
       period: `${consoleScope.periodDays}d`,
       value: summary ? formatCount(summary.guardrail_flagged) : '--',
@@ -129,7 +126,7 @@
       icon: 'shield' as const,
       valueColor:
         summary && summary.guardrail_flagged > 0 ? 'var(--warning)' : 'var(--text-primary)',
-      href: auditHref({ kind: 'a2a', has_guardrail: 'true', ...linkScope }),
+      href: summary ? drillHref(summary.guardrail_drill_down) : undefined,
       trendValue: summary?.guardrail_flagged,
     },
   ]);
@@ -167,7 +164,7 @@
         mono: true,
         title: a.p95_latency_ms != null ? `P95 ${formatDuration(a.p95_latency_ms)}` : undefined,
         barColor: BAR,
-        href: a.key ? auditHref({ kind: 'a2a', agent_slug: a.key, ...linkScope }) : undefined,
+        href: drillLink(a.drill_down),
       })}
     >
       {#snippet emptySlot()}
@@ -193,7 +190,7 @@
         mono: true,
         title: m.p95_latency_ms != null ? `P95 ${formatDuration(m.p95_latency_ms)}` : undefined,
         barColor: BAR,
-        href: auditHref({ kind: 'a2a', methods: m.key, ...linkScope }),
+        href: drillLink(m.drill_down),
       })}
     >
       {#snippet emptySlot()}
@@ -218,7 +215,7 @@
         value: formatCount(t.call_count),
         percent: (t.call_count / max) * 100,
         barColor: BAR,
-        href: auditHref({ kind: 'a2a', task_state: t.key, ...linkScope }),
+        href: drillLink(t.drill_down),
       })}
     >
       {#snippet emptySlot()}
@@ -243,7 +240,7 @@
         percent: (u.call_count / max) * 100,
         barColor: BAR,
         // The row shows a display name; the link filters on the id behind it.
-        href: u.filter_id ? auditHref({ kind: 'a2a', user_id: u.filter_id, ...linkScope }) : undefined,
+        href: drillLink(u.drill_down),
         title: "View this user's A2A audit",
       })}
     >

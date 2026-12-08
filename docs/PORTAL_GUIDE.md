@@ -607,6 +607,20 @@ Good to know:
   seen under the sandbox account.
 - Node-based tools do not read the Windows certificate store: with a private certificate authority,
   `setx NODE_EXTRA_CA_CERTS <root file>`.
+- What a tool keeps in its own folders (OpenCode's sessions database, a log) lives in the sandbox
+  account's profile, which your account may not open. `ssai sandbox exec -- <command>` runs a command
+  as the sandbox account, in its profile, with no input, and exits with the command's code; a
+  sandboxed run that starts or ends meanwhile ends it:
+
+  ```powershell
+  ssai sandbox exec -- cmd /c dir .local\share\opencode
+  ssai sandbox exec -- cmd /c del .local\share\opencode\opencode.db
+  ```
+
+  A built-in of `cmd` (`dir`, `del`, `type`) runs through `cmd /c`; another program is found on the
+  account's `PATH` where you can see into its folders — otherwise give its full path. The output is
+  shown as the command writes it, as a plain `cmd /c` shows it. Close the tool first before you
+  change its files.
 
 Everything the account is granted, how a folder is made private, and what the sandbox does not hold:
 [The Windows sandbox in depth](#the-windows-sandbox-in-depth).
@@ -713,6 +727,7 @@ one (on `provision`, `sync`, `status`, `forget`, `logout`, `update`, `run` and `
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
 | `ssai sandbox prepare <tool>` · `status` · `prune` | the container sandbox's images; `prepare` also updates the tool to its latest release ([The container sandbox](#the-container-sandbox-linux)) | `prune --project [<folder>]`, `--home`, `--engine`, `--state`, `--client <tool>` |
+| `ssai sandbox exec -- <command>` | runs one command as the sandbox runs your tools, to look at or tidy what they keep: as the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)), or in a tool's container sandbox ([What a tool keeps between runs](#what-a-tool-keeps-between-runs)) | `--client <tool>` (the container sandbox: required), `--host` |
 | `ssai forget <tool>` | stops managing a tool, leaving its files as they are | |
 | `ssai restore` | puts back the files a provisioning or a sync changed | `--list`, `--run <timestamp>`, `--global`, `--yes` |
 | `ssai update` | updates `ssai` from the gateway | `--yes` |
@@ -2333,6 +2348,21 @@ tool, mounted at `/ssai-state/<tool>` (Continue's is `/ssai-state/cn`). It is ke
   its own for them.
 - **Removing it.** `ssai sandbox prune` keeps the tools' state; `--state` removes it too, and
   `--state --client <tool>` that tool's state alone, nothing else (with `--project`, this project's).
+- **Looking at it.** `ssai sandbox exec --client <tool> -- <command>` runs one command as the tool's
+  agent in the project's container sandbox, in its home: the tool's image and user, the agent's home
+  and every tool's state of the project mounted where a run mounts them, the project read-only, the
+  project's limits, and no network. It is a look at the files, not a run: none of the run's settings (the gateway's
+  environment, the provisioned files) are given, so start the tool itself with `ssai run`. It exits
+  with the command's code, and is refused before the tool's first sandboxed run in the project; an
+  image a prune removed is built again first, as before a run:
+
+  ```sh
+  ssai sandbox exec --client opencode -- ls -la /ssai-state/opencode/share
+  ssai sandbox exec --client opencode -- tail -n 50 .local/share/opencode/log/dev.log
+  ```
+
+  It runs as the agent's own user (as you, outside the container), so a run on the project at the
+  same time is left alone; close the tool before you change its files.
 
 #### Free disk space
 

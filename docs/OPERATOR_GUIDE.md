@@ -637,12 +637,12 @@ Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
 `TF_ENCRYPTION`, enforced for the state and the plan): it holds the VM's one-time SSH host key
 and every input.
 
-The roots use the Stowage provider (`norvexlabs/stowage` 0.14.0), which no public OpenTofu
-registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.14.0)
-take your platform's zip, `terraform-provider-stowage_0.14.0_SHA256SUMS` and its `.sig`; check the
+The roots use the Stowage provider (`norvexlabs/stowage` 0.15.1), which no public OpenTofu
+registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.15.1)
+take your platform's zip, `terraform-provider-stowage_0.15.1_SHA256SUMS` and its `.sig`; check the
 signature with Norvex Labs' GPG key (`keys/norvexlabs-gpg-public.asc` in that repository,
 fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip with `sha256sum --ignore-missing -c` (on macOS `shasum -a 256 --ignore-missing -c`), then unzip it into
-`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.14.0/<os>_<arch>/`. Each root's
+`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.15.1/<os>_<arch>/`. Each root's
 `.terraform.lock.hcl` holds that release's checksums for Linux and macOS, amd64 and arm64.
 
 `installers` names the VM's first release only: a new digest there changes nothing, as the VM is

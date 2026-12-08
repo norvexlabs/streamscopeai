@@ -159,6 +159,73 @@ pub fn run_argv(f: &RunFacts) -> Vec<String> {
     a
 }
 
+/// What `ssai sandbox exec` runs a command with: the agent's image, user,
+/// home and the project's state volumes, as a run gives them to the agent.
+#[derive(Debug, Clone)]
+pub struct ExecFacts {
+    pub image: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub project: PathBuf,
+    pub workspace: String,
+    pub home_volume: String,
+    pub home: String,
+    /// `(volume, mount point)`: every client's state volume of the project.
+    pub state_volumes: Vec<(String, String)>,
+    pub tty: bool,
+    /// The project's limits, as a run is held to them.
+    pub limits: super::config::Limits,
+    /// The program and its arguments.
+    pub command: Vec<String>,
+}
+
+/// The argv after `podman` for `ssai sandbox exec`: the command run directly
+/// as the agent's own user (no init, no guard), in its home, with no network,
+/// the project's limits, the project read-only, and none of a run's sockets,
+/// run dir, engine or settings (its environment, provisioned files). As the
+/// agent's user — the container's root only where the agent is root, which
+/// rootless podman maps to the developer — so a file it writes is the agent's
+/// as the agent's own are, nothing needs a sweep, and a run live on the
+/// project at the same time is left alone.
+pub fn exec_argv(f: &ExecFacts) -> Vec<String> {
+    let mut a: Vec<String> = ["run", "--rm", "-i", "--pull=never", "--log-driver=none", "--network=none", "--cgroupns=private"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if f.tty {
+        a.push("-t".into());
+    }
+    a.push(format!("--pids-limit={}", f.limits.pids));
+    if let Some(m) = &f.limits.memory {
+        a.push(format!("--memory={m}"));
+    }
+    if let Some(c) = f.limits.cpus {
+        a.push(format!("--cpus={c}"));
+    }
+    if f.uid != 0 {
+        a.push(format!("--userns=keep-id:uid={},gid={}", f.uid, f.gid));
+    }
+    a.push(format!("--user={}:{}", f.uid, f.gid));
+    a.push("--security-opt=label=disable".into());
+    // The project read-only: a run holds its git hooks and config read-only,
+    // and a command here may read what the agent left in its home (a git
+    // config, a shell rc) — it must never reach the project to write one.
+    a.push(volume(&f.project, &f.workspace, ":ro"));
+    a.push(format!("--volume={}:{}", f.home_volume, f.home));
+    for (volume, at) in &f.state_volumes {
+        a.push(format!("--volume={volume}:{at}"));
+    }
+    a.push(format!("--env=HOME={}", f.home));
+    a.push(format!("--workdir={}", f.home));
+    // The program as the entrypoint, so the image's own entrypoint never
+    // wraps it — as a JSON array of one, which podman never splits again.
+    let (program, args) = f.command.split_first().map_or(("", &[][..]), |(p, a)| (p.as_str(), a));
+    a.push(format!("--entrypoint={}", serde_json::json!([program])));
+    a.push(f.image.clone());
+    a.extend(args.iter().cloned());
+    a
+}
+
 /// The agent runs as the container's root, which is then the developer.
 pub fn agent_is_root(f: &RunFacts) -> bool {
     f.uid == 0
@@ -180,6 +247,73 @@ pub fn mountable(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exec_facts() -> ExecFacts {
+        ExecFacts {
+            image: "ssai-agent/opencode:abc".into(),
+            uid: 1000,
+            gid: 1001,
+            project: "/home/dev/app".into(),
+            workspace: "/workspaces/app".into(),
+            home_volume: "ssai-home-k-h".into(),
+            home: "/home/vscode".into(),
+            state_volumes: vec![("ssai-state-k-opencode".into(), "/ssai-state/opencode".into())],
+            tty: false,
+            limits: Limits { pids: 512, memory: Some("2g".into()), cpus: None },
+            command: vec!["ls".into(), "-la".into(), "--".into(), "-x".into()],
+        }
+    }
+
+    #[test]
+    fn exec_runs_the_command_as_the_agent_with_its_home_and_state_and_nothing_else() {
+        let a = exec_argv(&exec_facts());
+        for want in [
+            "--network=none",
+            "--pull=never",
+            "--userns=keep-id:uid=1000,gid=1001",
+            "--user=1000:1001",
+            "--volume=/home/dev/app:/workspaces/app:ro",
+            "--volume=ssai-home-k-h:/home/vscode",
+            "--volume=ssai-state-k-opencode:/ssai-state/opencode",
+            "--env=HOME=/home/vscode",
+            "--workdir=/home/vscode",
+            "--entrypoint=[\"ls\"]",
+            "--pids-limit=512",
+            "--memory=2g",
+            "--cgroupns=private",
+        ] {
+            assert!(a.contains(&want.to_string()), "{want} missing from {a:?}");
+        }
+        // The image, then the arguments verbatim — a `--` or a dash among
+        // them is the command's, never podman's.
+        let at = a.iter().position(|x| x == "ssai-agent/opencode:abc").expect("image");
+        assert_eq!(&a[at + 1..], ["-la", "--", "-x"]);
+        // None of a run's powers: no root, no engine, no socket, no init.
+        for refused in ["--user=0:0", "--privileged", "--device=/dev/fuse", "__sandbox-init", "-t"] {
+            assert!(!a.contains(&refused.to_string()), "{refused} in {a:?}");
+        }
+        assert!(!a.iter().any(|x| x.contains(INIT_BINARY) || x.contains(SOCK_MOUNT) || x.contains(RUN_MOUNT)), "{a:?}");
+    }
+
+    #[test]
+    fn exec_never_reads_a_program_name_as_several_words() {
+        let mut f = exec_facts();
+        f.command = vec!["[\"sh\",\"-c\",\"id\"]".into()];
+        let a = exec_argv(&f);
+        assert!(a.contains(&r#"--entrypoint=["[\"sh\",\"-c\",\"id\"]"]"#.to_string()), "{a:?}");
+    }
+
+    #[test]
+    fn exec_maps_a_root_agent_by_podmans_own_map_and_asks_a_terminal_only_on_one() {
+        let mut f = exec_facts();
+        f.uid = 0;
+        f.gid = 0;
+        f.tty = true;
+        let a = exec_argv(&f);
+        assert!(!a.iter().any(|x| x.starts_with("--userns")), "{a:?}");
+        assert!(a.contains(&"--user=0:0".to_string()));
+        assert!(a.contains(&"-t".to_string()));
+    }
     use crate::sandbox::podman::config::Limits;
 
     fn facts() -> RunFacts {

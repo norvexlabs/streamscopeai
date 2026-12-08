@@ -10,6 +10,8 @@
 // Builders return a tenant-RELATIVE path (`/audit?…`, `/sessions?…`); scope it
 // at the call site with `thref`/`pthref` or `scopeHref` exactly as before.
 
+import type { components } from '#lib/generated/api-types.js';
+
 // ── /audit ──────────────────────────────────────────────────────────────────
 
 /** Filter keys the /audit page reads from the URL and forwards to the backend
@@ -20,21 +22,26 @@
  *  must exist on the backend `AuditQuery`. */
 export const AUDIT_FILTER_KEYS = [
   // Cross-kind (applied on every arm; `has_guardrail` ignored on MCP).
-  'user_email', 'user_id', 'workspace_ids', 'app_id', 'error_category',
+  'user_email', 'user_id', 'workspace_ids', 'app_id', 'app', 'error_category',
   'search', 'kind', 'jti', 'has_guardrail', 'badges', 'key_id',
   // The page's order (`latency` under one kind; `cost` / `tokens` under `llm`).
   'sort',
   // LLM-only.
-  'model', 'finish_reason', 'upstream_server', 'api_version', 'media_type', 'has_blocked',
+  'model', 'model_used', 'model_requested', 'finish_reason', 'upstream_server', 'api_version', 'media_type', 'has_blocked',
+  'cache', 'cache_mode',
   // Web-only.
-  'surface', 'operation',
-  // MCP-only.
-  'tool_id', 'resource_uri', 'prompt_id', 'virtual_server_id', 'upstream_server_id',
-  // A2A-only.
+  'surface', 'operation', 'host', 'web_query',
+  // MCP-only, but `upstream_server_id`: an MCP upstream's id or an LLM server's.
+  'tool_id', 'resource_uri', 'resource', 'prompt_id', 'virtual_server_id', 'upstream_server_id',
+  // A2A-only, but `methods`: an MCP or an A2A method.
   'agent_slug', 'task_state', 'methods',
 ] as const;
 
 type AuditFilterKey = (typeof AUDIT_FILTER_KEYS)[number];
+
+/** The audit keys only the console reads: they name whose rows are shown,
+ *  which the portal's server decides. The portal plane drops them. */
+export const CONSOLE_ONLY_AUDIT_KEYS = ['user_id', 'workspace_ids', 'jti', 'key_id'] as const;
 
 /** Period keys carried by a scoped deep-link so the target window matches the
  *  originating dashboard (a bare deep-link would otherwise fall back to the
@@ -84,9 +91,9 @@ export function sessionsHref(
 export const TOOLCALLS_FILTER_KEYS = [
   'user_email', 'user_id', 'workspace_ids', 'app_id', 'search', 'kind',
   // LLM-only.
-  'tool_name', 'risk', 'outcome',
+  'tool_name', 'tool', 'risk', 'outcome',
   // MCP-only.
-  'tool_id', 'resource_uri', 'prompt_id', 'virtual_server_id', 'upstream_server_id',
+  'tool_id', 'resource_uri', 'resource', 'prompt_id', 'virtual_server_id', 'upstream_server_id',
   // Web-only.
   'surface', 'operation',
 ] as const;
@@ -102,6 +109,56 @@ type ToolCallsLinkKey = ToolCallsFilterKey | PeriodLinkKey | 'request_id' | 'inv
  *  are accepted (compile-checked); empty/nullish values are omitted. */
 export function toolCallsHref(params: Partial<Record<ToolCallsLinkKey, string | null>>): string {
   return buildHref('/tool-calls', params);
+}
+
+// ── a dashboard figure's link ───────────────────────────────────────────────
+
+export type DrillDown = components['schemas']['DrillDown'];
+type DrillTarget = components['schemas']['DrillTarget'];
+type AuditDrill = components['schemas']['AuditDrill'];
+type SessionsDrill = components['schemas']['SessionsDrill'];
+type ToolCallsDrill = components['schemas']['ToolCallsDrill'];
+type PortalRequestsDrill = components['schemas']['PortalRequestsDrill'];
+
+// Every key a drill carries is one its list page reads from the URL: a key the
+// page does not list would be dropped silently. These fail the build when the
+// API adds a drill key a page does not read.
+type Unread<Drill, PageKey> = Exclude<keyof Drill, PageKey>;
+const unreadAudit: [Unread<AuditDrill, AuditLinkKey>] extends [never] ? true : never = true;
+const unreadSessions: [Unread<SessionsDrill, SessionsFilterKey | PeriodLinkKey>] extends [never] ? true : never = true;
+const unreadToolCalls: [Unread<ToolCallsDrill, ToolCallsLinkKey>] extends [never] ? true : never = true;
+/** The audit keys the portal's Requests page reads: the console's but those
+ *  naming whose rows (`CONSOLE_ONLY_AUDIT_KEYS`), plus its own `workspace_id`. */
+type PortalAuditKey = Exclude<AuditLinkKey, (typeof CONSOLE_ONLY_AUDIT_KEYS)[number]> | 'workspace_id';
+const unreadPortal: [Unread<PortalRequestsDrill, PortalAuditKey>] extends [never] ? true : never = true;
+void [unreadAudit, unreadSessions, unreadToolCalls, unreadPortal];
+
+/** A drill's query as URL values: each value as its text, unset ones left out. */
+function drillParams(target: DrillTarget): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(target)) {
+    if (key === 'type' || value === null || value === undefined) continue;
+    out[key] = String(value);
+  }
+  return out;
+}
+
+/** The tenant-relative link of a dashboard figure: the list its `drill_down`
+ *  names, with the exact query the figure was counted under (its window
+ *  included), plus `scope` — the dashboard's workspace scope, which a drill
+ *  never carries (it is the dashboard request's own). A portal list takes no
+ *  console scope. Dashboards call `drillHref` / `drillLink` of
+ *  `#lib/drillLinks.svelte`, which pass the header selector's. Scope the result
+ *  with `thref` (`pthref` for a portal figure). */
+export function drillTargetHref(drill: DrillDown, scope: { workspace_ids?: string } = {}): string {
+  const t = drill.target;
+  const params = drillParams(t);
+  switch (t.type) {
+    case 'audit': return buildHref('/audit', { ...scope, ...params });
+    case 'sessions': return buildHref('/sessions', { ...scope, ...params });
+    case 'tool_calls': return buildHref('/tool-calls', { ...scope, ...params });
+    case 'portal_requests': return buildHref('/portal/audit', params);
+  }
 }
 
 // ── shared ────────────────────────────────────────────────────────────────────

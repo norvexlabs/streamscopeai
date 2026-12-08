@@ -18,6 +18,10 @@ pub(crate) struct ToolCallTurnRow {
     pub session_id: Uuid,
     pub user_id: Uuid,
     pub timestamp: DateTime<Utc>,
+    /// The turn's response-phase block records
+    /// (`transform_diff.response_blocked_tools`): which of its calls policy
+    /// stopped, assigned to them by `conversation::build::assign_response_blocks`.
+    pub response_blocked_tools: Option<serde_json::Value>,
 }
 
 /// The tool-call turns of a window, streamed: one statement, read row by row
@@ -45,7 +49,8 @@ impl ToolCallScan {
                 s.app_id,
                 s.session_id,
                 s.user_id,
-                ct.timestamp
+                ct.timestamp,
+                ct.transform_diff->'response_blocked_tools' AS response_blocked_tools
             FROM conversation_turns ct
             JOIN sessions s ON s.session_id = ct.session_id
             WHERE ct.tenant_id = $1

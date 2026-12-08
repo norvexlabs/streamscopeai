@@ -169,7 +169,7 @@
         {#if event.task_id}
           <a
             data-sveltekit-reload
-            href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', search: event.task_id }))}
+            href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', search: event.task_id }) /* drilldown-ok: the task's other calls, no figure */)}
             onclick={(e) => e.stopPropagation()}
             title={m.event_a2a_task({ id: event.task_id })}
             class="font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) hover:text-(--accent)"
@@ -178,7 +178,7 @@
         {#if event.context_id}
           <a
             data-sveltekit-reload
-            href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', search: event.context_id }))}
+            href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', search: event.context_id }) /* drilldown-ok: the context's other calls, no figure */)}
             onclick={(e) => e.stopPropagation()}
             title={m.event_a2a_context({ id: event.context_id })}
             class="font-mono px-1.5 py-0.5 rounded-sm bg-(--bg-secondary) text-(--text-secondary) hover:text-(--accent)"

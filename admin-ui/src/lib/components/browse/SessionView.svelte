@@ -18,7 +18,7 @@
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { scopeHref } from '#lib/tenant.js';
   import { sessionsHref } from '#lib/deeplinks.js';
-  import { formatDuration, formatTokens, formatSpend, formatTimeAgo, parseAlertLines } from '#lib/formatters.js';
+  import { formatDateTime, formatDuration, formatTimeSpan, formatTokens, formatSpend, formatTimeAgo, parseAlertLines } from '#lib/formatters.js';
   import { setPortalWorkspace, setSelfScoped, sessionHref } from '#lib/selfScoped.js';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import Copyable from '#lib/components/Copyable.svelte';
@@ -299,7 +299,20 @@
               <span>&middot;</span>
               {m.browse_session_reasoning({ count: formatTokens(conversation.summary.total_reasoning_tokens) })}{/if}
           </span>
-          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-(--bg-primary) text-xs">
+          <!-- When: the span the LLM turns covered, then how long it lasted;
+               the exact instants on hover. -->
+          <span
+            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-(--bg-primary) text-xs text-(--text-secondary)"
+            title={conversation.summary.started_at && conversation.summary.ended_at
+              ? `${formatDateTime(conversation.summary.started_at)} → ${formatDateTime(conversation.summary.ended_at)}`
+              : undefined}
+            data-testid="session-time-span"
+          >
+            <Icon name="clock" size="sm" tone="neutral" />
+            {#if conversation.summary.started_at && conversation.summary.ended_at}
+              <span>{formatTimeSpan(conversation.summary.started_at, conversation.summary.ended_at)}</span>
+              <span>&middot;</span>
+            {/if}
             <span class="text-(--text-primary) font-medium">{formatDuration(conversation.summary.duration_ms)}</span>
           </span>
 

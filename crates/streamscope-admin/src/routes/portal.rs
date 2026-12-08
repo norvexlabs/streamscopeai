@@ -804,7 +804,7 @@ async fn accessible_providers(
 // ===========================================================================
 
 use super::audit::{
-    get_session_conversation_impl, get_trace_impl, AuditKind, AuditLogRow,
+    get_session_conversation_impl, get_trace_impl, AuditCacheFilter, AuditCacheMode, AuditKind, AuditLogRow,
     AuditQuery, AuditSort, LinkedSessionsQuery, SessionLinkage, SessionSort, ConversationResponse, LinkedSessions, ResponseFormat,
     SessionListQuery, SessionNotFound, SessionSummary, ToolDefinitionBlobResponse, ToolDefinitionQuery, TraceResponse,
     tool_definition_response,
@@ -954,10 +954,12 @@ pub struct PortalSessionQuery {
     /// (each session's workspace profile decides), and is refused with a
     /// `search` term (`sort_unsupported_with_search`).
     pub sort: Option<SessionSort>,
-    /// Sessions whose alert is exactly this level, among the alerts the member
-    /// is shown: a session whose workspace profile hides alerts never matches.
-    pub alert_level: Option<streamscope_core::audit::AlertLevel>,
-    /// Filter by app_id (agent type, e.g. "opencode", "claude-code").
+    /// Sessions whose alert is this level (`major_or_minor`: either), among the
+    /// alerts the member is shown: a session whose workspace profile hides
+    /// alerts never matches.
+    pub alert_level: Option<super::audit::SessionAlertFilter>,
+    /// A piece of the session's app id or of its name in the app registry,
+    /// case ignored.
     pub app_id: Option<String>,
     /// Filter by linkage.
     pub linked: Option<SessionLinkage>,
@@ -998,15 +1000,31 @@ pub struct PortalAuditQuery {
     pub error_category: Option<String>,
     pub has_guardrail: Option<bool>,
     pub model: Option<String>,
+    /// A web fetch's host, exactly.
+    pub host: Option<String>,
+    /// A web search's query, exactly but for case and surrounding spaces.
+    pub web_query: Option<String>,
+    /// One app id, exactly (`_none`: no app detected).
+    pub app: Option<String>,
+    /// The model that served the request, exactly.
+    pub model_used: Option<String>,
+    /// The model the client asked for, exactly.
+    pub model_requested: Option<String>,
     pub finish_reason: Option<String>,
     pub upstream_server: Option<String>,
     pub api_version: Option<String>,
     pub media_type: Option<String>,
     pub has_blocked: Option<bool>,
+    /// What the response cache did.
+    pub cache: Option<AuditCacheFilter>,
+    /// The cache mode the request ran under.
+    pub cache_mode: Option<AuditCacheMode>,
     pub surface: Option<String>,
     pub operation: Option<String>,
     pub tool_id: Option<String>,
     pub resource_uri: Option<String>,
+    /// One resource URI, exactly.
+    pub resource: Option<String>,
     pub prompt_id: Option<String>,
     pub virtual_server_id: Option<Uuid>,
     pub upstream_server_id: Option<Uuid>,
@@ -1164,8 +1182,9 @@ pub async fn my_session_linked(
 )]
 /// The caller's requests. While conversation content is hidden for the caller
 /// (`sessions` in `hidden_pages`) each row carries its metadata only — the
-/// content fields are absent or null — and `search`, `resource_uri` and
-/// `media_type` are accepted and not applied.
+/// content fields are absent or null — and `search`, `resource_uri`,
+/// `resource`, `host`, `web_query` and `media_type` are accepted and not
+/// applied.
 pub async fn my_audit(
     mut db: TenantConn,
     Extension(user): Extension<PortalUser>,
@@ -1203,15 +1222,23 @@ pub async fn my_audit(
     query.error_category = q.error_category;
     query.has_guardrail = q.has_guardrail;
     query.model = q.model;
+    query.model_used = q.model_used;
+    query.app = q.app;
+    query.host = shown(q.host);
+    query.web_query = shown(q.web_query);
+    query.model_requested = q.model_requested;
     query.finish_reason = q.finish_reason;
     query.upstream_server = q.upstream_server;
     query.api_version = q.api_version;
     query.media_type = shown(q.media_type);
     query.has_blocked = q.has_blocked;
+    query.cache = q.cache;
+    query.cache_mode = q.cache_mode;
     query.surface = q.surface;
     query.operation = q.operation;
     query.tool_id = q.tool_id;
     query.resource_uri = shown(q.resource_uri);
+    query.resource = shown(q.resource);
     query.prompt_id = q.prompt_id;
     query.virtual_server_id = q.virtual_server_id;
     query.upstream_server_id = q.upstream_server_id;

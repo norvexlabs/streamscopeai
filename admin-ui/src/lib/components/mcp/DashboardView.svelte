@@ -1,10 +1,10 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
-  import { auditHref, toolCallsHref } from '#lib/deeplinks.js';
+  import { drillLink } from '#lib/drillLinks.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatCount, formatDuration } from '#lib/formatters.js';
-  import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { latencyCard, reliabilityCard } from '#lib/cardPresets.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import type { ReloadCause } from '#lib/refreshCycle.svelte.js';
@@ -26,9 +26,6 @@
 
   let { virtualServers, upstreams }: { virtualServers: VirtualServerRow[]; upstreams: UpstreamRow[] } = $props();
 
-  // Deep-links carry the dashboard's live scope (header workspace pin + period)
-  // so the audit list opens on exactly what this dashboard shows.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
 
   let summary = $state<Summary | null>(null);
   let timeseries = $state<TimeseriesResp | null>(null);
@@ -281,8 +278,6 @@
 <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6 mb-6">
   <BreakdownPanel
     title="Top Tools"
-    action="View"
-    actionHref={toolCallsHref({ kind: 'mcp', ...linkScope })}
     {loading}
     emptyMessage="No tool calls in this period"
     items={topTools?.items ?? []}
@@ -291,7 +286,7 @@
       label: item.key,
       value: toolsSortBy === 'p95' ? formatDuration(item.p95_latency_ms ?? 0) : formatCount(item.call_count),
       percent: (item.call_count / max) * 100,
-      href: toolCallsHref({ kind: 'mcp', tool_id: item.key, ...linkScope }),
+      href: drillLink(item.drill_down),
       title: `View tool calls for ${item.key}`,
       barColor: 'var(--chart-2)',
     })}
@@ -322,8 +317,9 @@
       label: endpointName(item.key),
       value: formatCount(item.call_count),
       percent: (item.call_count / max) * 100,
-      href: toolCallsHref({ kind: 'mcp', virtual_server_id: item.key, ...linkScope }),
-      title: `View tool calls for endpoint ${endpointName(item.key)}`,
+      // Every method the figure counts: the audit, not the tool-call feed.
+      href: drillLink(item.drill_down),
+      title: `View requests for endpoint ${endpointName(item.key)}`,
       mono: true,
       barColor: 'var(--success)',
     })}
@@ -341,8 +337,8 @@
       label: upstreamName(item.key),
       value: formatCount(item.call_count),
       percent: (item.call_count / max) * 100,
-      href: toolCallsHref({ kind: 'mcp', upstream_server_id: item.key, ...linkScope }),
-      title: `View tool calls for upstream ${upstreamName(item.key)}`,
+      href: drillLink(item.drill_down),
+      title: `View requests for upstream ${upstreamName(item.key)}`,
       barColor: 'var(--warning)',
     })}
   />
@@ -356,17 +352,13 @@
     items={topUsers?.items ?? []}
     getValue={(u) => u.call_count}
     getRow={(item, max) => {
-      const userHref = item.user_email
-        ? toolCallsHref({ kind: 'mcp', user_email: item.user_email, ...linkScope })
-        : item.user_id
-          ? toolCallsHref({ kind: 'mcp', user_id: item.user_id, ...linkScope })
-          : undefined;
+      const userHref = drillLink(item.drill_down);
       return {
         label: item.key,
         value: formatCount(item.call_count),
         percent: (item.call_count / max) * 100,
         href: userHref,
-        title: userHref ? `View tool calls for ${item.key}` : item.key,
+        title: userHref ? `View requests for ${item.key}` : item.key,
         mono: true,
         barColor: 'var(--chart-3)',
       };
@@ -378,8 +370,6 @@
 <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6 mb-6">
   <BreakdownPanel
     title="Top Resources"
-    action="View"
-    actionHref={toolCallsHref({ kind: 'mcp', ...linkScope })}
     {loading}
     emptyMessage="No resources/read calls"
     items={topResources?.items ?? []}
@@ -388,7 +378,7 @@
       label: item.key,
       value: formatCount(item.call_count),
       percent: (item.call_count / max) * 100,
-      href: toolCallsHref({ kind: 'mcp', resource_uri: item.key, ...linkScope }),
+      href: drillLink(item.drill_down),
       title: `View tool calls for ${item.key}`,
       mono: true,
       barColor: tagMarkColor('orange'),
@@ -397,8 +387,6 @@
 
   <BreakdownPanel
     title="Top Prompts"
-    action="View"
-    actionHref={toolCallsHref({ kind: 'mcp', ...linkScope })}
     {loading}
     emptyMessage="No prompts/get calls"
     items={topPrompts?.items ?? []}
@@ -407,7 +395,7 @@
       label: item.key,
       value: formatCount(item.call_count),
       percent: (item.call_count / max) * 100,
-      href: toolCallsHref({ kind: 'mcp', prompt_id: item.key, ...linkScope }),
+      href: drillLink(item.drill_down),
       title: `View tool calls for prompt ${item.key}`,
       barColor: 'var(--chart-5)',
     })}
@@ -416,7 +404,7 @@
   <BreakdownPanel
     title="Method Distribution"
     action="View"
-    actionHref={auditHref({ kind: 'mcp', ...linkScope })}
+    actionHref={drillLink(methodDist?.drill_down)}
     {loading}
     emptyMessage="No traffic"
     items={methodDist?.items ?? []}
@@ -427,6 +415,7 @@
         label: item.key,
         value: `${pct.toFixed(0)}% (${formatCount(item.call_count)})`,
         percent: pct,
+        href: drillLink(item.drill_down),
         mono: true,
         barColor: 'var(--accent)',
       };
@@ -446,8 +435,8 @@
       label: item.key,
       value: formatCount(item.call_count),
       percent: (item.call_count / max) * 100,
-      href: toolCallsHref({ kind: 'mcp', app_id: item.key, ...linkScope }),
-      title: `View tool calls for app ${item.key}`,
+      href: drillLink(item.drill_down),
+      title: `View requests for app ${item.key}`,
       barColor: 'var(--chart-3)',
     })}
   />
@@ -455,8 +444,6 @@
   <!-- Errors by Method (not bar-shaped — Panel shell only) -->
   <Panel
     title="Errors by Method"
-    action="View"
-    actionHref={auditHref({ kind: 'mcp', ...linkScope })}
     {loading}
     empty={!loading && (errorsByMethod?.items?.length ?? 0) === 0}
     emptyMessage="No errors recorded"

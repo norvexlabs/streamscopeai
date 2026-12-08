@@ -14,6 +14,8 @@ use crate::audit_store::filters::{
     MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW, window_sql,
 };
 use crate::db::tenant::{Scoped, TenantConn};
+use crate::routes::audit::{AuditCacheFilter, AuditCacheMode, AuditKind};
+use crate::routes::drill::{AuditDrill, DrillDown, DrillScope};
 use crate::routes::{
     AnalyticsScope, ApiError, SPEND_TOTAL_COLUMNS, SpendBreakdown, SpendTotal, WindowWorkspacesQuery,
     billed_unit_columns, billed_unit_columns_forwarded, read_spend_units, SpendRank,
@@ -398,7 +400,7 @@ pub(crate) async fn usage_breakdown(
         }
         BreakdownBy::App => {
             format!(r#"SELECT
-                COALESCE(g.app_id, 'unknown') as key,
+                COALESCE(g.app_id, '_none') as key,
                 NULL::text as parent_key,{agg_cols}
             FROM {AUDIT_LOG_JOIN}
             WHERE a.tenant_id = $1 AND g.error_category IS NULL{where_extra}
@@ -427,7 +429,49 @@ pub(crate) async fn usage_breakdown(
             ApiError::internal("database query failed")
         })?;
 
-    Ok(UsageBreakdown { entries: rows.iter().map(read_breakdown_entry).collect() })
+    let drill = DrillScope { user_id: scope.user_id, ..DrillScope::window(start_ts, end_ts) };
+    let entries = rows
+        .iter()
+        .map(|row| {
+            let mut entry = read_breakdown_entry(row);
+            entry.drill_down = breakdown_drill(group_by, row, &entry, &drill);
+            entry
+        })
+        .collect();
+    Ok(UsageBreakdown { entries })
+}
+
+/// The Audit list of a breakdown group: each arm's own predicate above, as
+/// filters. Only the dimensions a dashboard links have one.
+fn breakdown_drill(
+    group_by: BreakdownBy,
+    row: &sqlx::postgres::PgRow,
+    entry: &BreakdownEntry,
+    scope: &DrillScope,
+) -> Option<DrillDown> {
+    use sqlx::Row;
+    let llm = AuditDrill { kind: Some(AuditKind::Llm), ..scope.audit() };
+    let no_error = Some("_none".to_owned());
+    let filters = match group_by {
+        BreakdownBy::User => AuditDrill { user_id: Some(entry.user_id?), ..llm },
+        BreakdownBy::Server => AuditDrill {
+            upstream_server_id: Some(entry.server_id?),
+            cache: Some(AuditCacheFilter::NotHit),
+            ..llm
+        },
+        // `COALESCE(g.app_id, '_none')`: `_none` is the App filter's value for
+        // the requests no client was detected on.
+        BreakdownBy::App => AuditDrill { app: Some(entry.key.clone()), error_category: no_error, ..llm },
+        BreakdownBy::Model => AuditDrill {
+            model_used: Some(row.try_get::<Option<String>, _>("key").ok().flatten()?),
+            error_category: no_error,
+            ..llm
+        },
+        BreakdownBy::ServerModel | BreakdownBy::Workspace | BreakdownBy::WorkspaceModel | BreakdownBy::Provider => {
+            return None;
+        }
+    };
+    Some(DrillDown::audit(entry.requests, filters))
 }
 
 /// Usage of the window per hour (a window of a day or less) or per day.
@@ -581,6 +625,7 @@ pub(crate) async fn users_keys_dashboard(
     let tenant_kind = db.tenant_id();
 
     let workspace_ids = scope.workspace_ids;
+    let drill = DrillScope::window(start_ts, end_ts);
 
     // The dashboard fans out to six independent SELECTs. Two are pure
     // metadata reads (`user_counts`, `expiring`) and stay on the inbound
@@ -725,7 +770,7 @@ pub(crate) async fn users_keys_dashboard(
                     GROUP BY key_id \
                 ) \
                 SELECT k.id, k.name, COALESCE(k.key_prefix, LEFT(k.key_hash, 8)), u.email, \
-                    ku.last_used, k.created_at, ws.name \
+                    ku.last_used, k.created_at, ws.name, k.user_id \
                 FROM api_keys k \
                 JOIN users u ON u.id = k.user_id \
                 LEFT JOIN key_usage ku ON ku.key_id = k.id \
@@ -735,7 +780,7 @@ pub(crate) async fn users_keys_dashboard(
                 ORDER BY ku.last_used ASC NULLS FIRST, k.id \
                 LIMIT 20"
             );
-            let mut dormant_q = sqlx::query_as::<_, (Uuid, Option<String>, String, Option<String>, Option<DateTime<Utc>>, DateTime<Utc>, Option<String>)>(sqlx::AssertSqlSafe(&*dormant_sql))
+            let mut dormant_q = sqlx::query_as::<_, (Uuid, Option<String>, String, Option<String>, Option<DateTime<Utc>>, DateTime<Utc>, Option<String>, Uuid)>(sqlx::AssertSqlSafe(&*dormant_sql))
                 .bind(start_ts)
                 .bind(end_ts)
                 .bind(tenant_id_val);
@@ -796,7 +841,7 @@ pub(crate) async fn users_keys_dashboard(
     let expiring_sql = format!(
         "SELECT k.id, k.name, COALESCE(k.key_prefix, LEFT(k.key_hash, 8)), u.email, \
             k.expires_at, EXTRACT(DAY FROM k.expires_at - NOW())::int as days_remaining, \
-            ws.name \
+            ws.name, k.user_id \
         FROM api_keys k \
         JOIN users u ON u.id = k.user_id \
         LEFT JOIN workspaces ws ON ws.id = k.workspace_id \
@@ -805,7 +850,7 @@ pub(crate) async fn users_keys_dashboard(
         ORDER BY k.expires_at ASC, k.id \
         LIMIT 20"
     );
-    let mut expiring_q = sqlx::query_as::<_, (Uuid, Option<String>, String, Option<String>, DateTime<Utc>, i32, Option<String>)>(sqlx::AssertSqlSafe(&*expiring_sql))
+    let mut expiring_q = sqlx::query_as::<_, (Uuid, Option<String>, String, Option<String>, DateTime<Utc>, i32, Option<String>, Uuid)>(sqlx::AssertSqlSafe(&*expiring_sql))
         .bind(tenant_id_val);
     if let Some(ref ws) = workspace_ids {
         expiring_q = expiring_q.bind(ws.clone());
@@ -851,6 +896,10 @@ pub(crate) async fn users_keys_dashboard(
     let top_users_by_cost = top_users
         .into_iter()
         .map(|r| TopUserEntry {
+            drill_down: Some(DrillDown::audit(
+                r.request_count,
+                AuditDrill { kind: Some(AuditKind::Llm), user_id: Some(r.user_id), ..drill.audit() },
+            )),
             user_id: r.user_id,
             email: r.email,
             display_name: r.display_name,
@@ -862,6 +911,10 @@ pub(crate) async fn users_keys_dashboard(
     let top_keys_by_requests = top_keys
         .into_iter()
         .map(|r| TopKeyEntry {
+            drill_down: Some(DrillDown::audit(
+                r.request_count,
+                AuditDrill { kind: Some(AuditKind::Llm), key_id: Some(r.key_id), ..drill.audit() },
+            )),
             key_id: r.key_id,
             key_name: r.key_name,
             key_prefix: r.key_prefix,
@@ -877,8 +930,9 @@ pub(crate) async fn users_keys_dashboard(
 
     let dormant_keys = dormant
         .into_iter()
-        .map(|(key_id, key_name, key_prefix, user_email, last_used_at, created_at, workspace_name)| DormantKeyEntry {
+        .map(|(key_id, key_name, key_prefix, user_email, last_used_at, created_at, workspace_name, user_id)| DormantKeyEntry {
             key_id,
+            user_id,
             key_name,
             key_prefix,
             user_email,
@@ -890,8 +944,9 @@ pub(crate) async fn users_keys_dashboard(
 
     let expiring_soon = expiring
         .into_iter()
-        .map(|(key_id, key_name, key_prefix, user_email, expires_at, days_remaining, workspace_name)| ExpiringKeyEntry {
+        .map(|(key_id, key_name, key_prefix, user_email, expires_at, days_remaining, workspace_name, user_id)| ExpiringKeyEntry {
             key_id,
+            user_id,
             key_name,
             key_prefix,
             user_email,
@@ -1013,6 +1068,7 @@ pub(crate) async fn proxy_dashboard(
             total_tokens: 0,
             error_count: 0,
             spend: spend_total(0, None, 0.0, current),
+            drill_down: None,
         });
     }
     for r in protocol_rows {
@@ -1025,9 +1081,14 @@ pub(crate) async fn proxy_dashboard(
         }
     }
     // outbound = inbound + (translated in) − (translated out), clamped at 0.
+    let drill = DrillScope::window(start_ts, end_ts);
     for (ver, entry) in &mut protocol_map {
         let delta = outbound_delta.get(ver).copied().unwrap_or(0);
         entry.outbound_count = (entry.inbound_count + delta).max(0);
+        entry.drill_down = Some(DrillDown::audit(
+            entry.inbound_count,
+            AuditDrill { kind: Some(AuditKind::Llm), api_version: Some(ver.clone()), ..drill.audit() },
+        ));
     }
     // Busiest first; equal traffic orders by name, so the order is the same on
     // every refresh and every replica (the maps iterate in no fixed order).
@@ -1091,12 +1152,22 @@ pub(crate) async fn error_analytics(
     let cat_query = filters.apply_query_as(
         sqlx::query_as::<_, ErrorCategoryEntry>(sqlx::AssertSqlSafe(&*cat_sql)).bind(tenant_id),
     );
-    let by_category = cat_query.fetch_all(&mut *conn).await
+    let mut by_category = cat_query.fetch_all(&mut *conn).await
         .map_err(|e| {
             tracing::error!("error analytics by_category: {e}");
             ApiError::internal("database query failed")
         })?;
 
+    // Every kind's failures: `gateway_audit` alone, the shared error column.
+    let drill = DrillScope::window(start_ts, end_ts);
+    let failed = |category: &str| AuditDrill {
+        kind: Some(AuditKind::All),
+        error_category: Some(category.to_owned()),
+        ..drill.audit()
+    };
+    for entry in &mut by_category {
+        entry.drill_down = Some(DrillDown::audit(entry.count, failed(&entry.category)));
+    }
     let total_errors: i64 = by_category.iter().map(|e| e.count).sum();
 
     let status_sql = format!(
@@ -1141,6 +1212,7 @@ pub(crate) async fn error_analytics(
         })?;
 
     Ok(ErrorAnalytics {
+        drill_down: DrillDown::audit(total_errors, failed("_any")),
         total_errors,
         by_category,
         by_status_code,
@@ -1159,6 +1231,7 @@ pub(crate) async fn media_analytics(
     // The workspace filter binds at $4 (after tenant/start/end). `g.workspace_id`
     // is qualified (ambiguous bare across the audit join).
     let workspace_ids = scope.workspace_ids;
+    let drill = DrillScope::window(start_ts, end_ts);
     // $1 is the tenant; the window and the workspaces bind after it, and the
     // current currency's code after them.
     let mut filters = AnalyticsFilterBuilder::new(2);
@@ -1193,7 +1266,7 @@ pub(crate) async fn media_analytics(
         WHEN 'audio_translation' THEN 'translation' \
         WHEN 'image_generation' THEN 'generation' \
         WHEN 'image_edit' THEN 'edit' \
-        WHEN 'image_variation' THEN 'edit' \
+        WHEN 'image_variation' THEN 'variation' \
         WHEN 'video_generation' THEN 'generation' \
         ELSE 'unknown' END";
     let media_units = "COALESCE((media_call->>'output_units')::int, 0)";
@@ -1211,20 +1284,32 @@ pub(crate) async fn media_analytics(
             WHERE tenant_id = $1{scope}
                 AND media_call IS NOT NULL
             UNION ALL
-            SELECT
-                CASE WHEN entry->>'media_type' LIKE 'image/%' THEN 'image'
-                     WHEN entry->>'media_type' LIKE 'audio/%' THEN 'audio'
-                     WHEN entry->>'media_type' LIKE 'video/%' THEN 'video' ELSE 'image' END,
-                CASE WHEN entry->>'media_type' LIKE 'image/%' THEN 'vision'
-                     WHEN entry->>'media_type' LIKE 'audio/%' THEN 'input' ELSE 'vision' END,
-                1::bigint, 0::bigint,
-                COALESCE(cost, 0)::double precision / GREATEST(jsonb_array_length(chat_media_summary), 1),
-                cost_currency,
-                latency_total_ms
-            FROM {AUDIT_LOG_JOIN}, jsonb_array_elements(chat_media_summary) AS entry
-            WHERE tenant_id = $1{scope}
-                AND chat_media_summary IS NOT NULL
-                AND media_call IS NULL
+            -- A chat request counts once per kind of media it carried, by the
+            -- recorded `blob_type` (as the audit's `image_input` / `image_output`
+            -- / `audio_input` / `video_input` / `document_input` filters list
+            -- it), its cost shared by its media items.
+            SELECT category, direction, 1::bigint, 0::bigint, SUM(cost_share), cost_currency, latency_total_ms
+            FROM (
+                SELECT request_id,
+                    CASE entry->>'blob_type'
+                         WHEN 'chat_image' THEN 'image' WHEN 'image_generation_output' THEN 'image'
+                         WHEN 'chat_audio' THEN 'audio' WHEN 'chat_video' THEN 'video'
+                         WHEN 'chat_document' THEN 'document' WHEN 'chat_file' THEN 'document'
+                         ELSE 'unknown' END AS category,
+                    CASE entry->>'blob_type'
+                         WHEN 'chat_image' THEN 'vision' WHEN 'chat_video' THEN 'vision'
+                         WHEN 'image_generation_output' THEN 'output'
+                         WHEN 'chat_audio' THEN 'input' WHEN 'chat_document' THEN 'input' WHEN 'chat_file' THEN 'input'
+                         ELSE 'unknown' END AS direction,
+                    COALESCE(cost, 0)::double precision / GREATEST(jsonb_array_length(chat_media_summary), 1) AS cost_share,
+                    cost_currency,
+                    latency_total_ms
+                FROM {AUDIT_LOG_JOIN}, jsonb_array_elements(chat_media_summary) AS entry
+                WHERE tenant_id = $1{scope}
+                    AND chat_media_summary IS NOT NULL
+                    AND media_call IS NULL
+            ) items
+            GROUP BY request_id, category, direction, cost_currency, latency_total_ms
         ) sub GROUP BY category, direction ORDER BY requests DESC, category, direction"#,
         cat = media_category,
         dir = media_direction,
@@ -1251,6 +1336,12 @@ pub(crate) async fn media_analytics(
             let label = match (category.as_str(), direction.as_str()) {
                 ("image", "generation") => "text → image",
                 ("image", "vision") => "image → text",
+                ("image", "edit") => "image → image",
+                ("image", "variation") => "image → variations",
+                ("audio", "translation") => "audio → English text",
+                ("video", "vision") => "video → text",
+                ("image", "output") => "text → image (chat)",
+                ("document", "input") => "document → text",
                 ("audio", "speech") => "text → audio",
                 ("audio", "transcription") => "audio → text",
                 ("audio", "input") => "audio → text",
@@ -1260,6 +1351,14 @@ pub(crate) async fn media_analytics(
                 _ => "other",
             }.to_string();
             MediaDirectionStat {
+                drill_down: Some(DrillDown::audit(
+                    requests,
+                    AuditDrill {
+                        kind: Some(AuditKind::Llm),
+                        media_type: Some(crate::audit_store::logs::media_filter_for(&category, &direction).to_owned()),
+                        ..drill.audit()
+                    },
+                )),
                 category,
                 direction,
                 label,
@@ -1274,17 +1373,30 @@ pub(crate) async fn media_analytics(
     // --- Top users with per-type columns ---
     // Image / audio counts include both media RPCs (via media_call.endpoint)
     // and chat turns carrying embedded media (via chat_media_summary).
-    let image_count = "SUM(CASE WHEN (a.media_call->>'endpoint') IN ('image_generation','image_edit','image_variation') \
-        OR (a.chat_media_summary IS NOT NULL AND a.chat_media_summary::text LIKE '%image/%') THEN 1 ELSE 0 END)";
-    let audio_count = "SUM(CASE WHEN (a.media_call->>'endpoint') IN ('audio_speech','audio_transcription','audio_translation') \
-        OR (a.chat_media_summary IS NOT NULL AND a.chat_media_summary::text LIKE '%audio/%') THEN 1 ELSE 0 END)";
+    // The audit's media categories, endpoint calls and chat media alike, by the
+    // same predicates its filters apply.
+    use crate::audit_store::filters::chat_media_of;
+    let image_count = concat!(
+        "SUM(CASE WHEN (a.media_call->>'endpoint') IN ('image_generation','image_edit','image_variation') OR ",
+        chat_media_of!("'chat_image','image_generation_output'"),
+        " THEN 1 ELSE 0 END)"
+    );
+    let audio_count = concat!(
+        "SUM(CASE WHEN (a.media_call->>'endpoint') IN ('audio_speech','audio_transcription','audio_translation') OR ",
+        chat_media_of!("'chat_audio'"),
+        " THEN 1 ELSE 0 END)"
+    );
     let embedding_count = "SUM(CASE WHEN (a.media_call->>'endpoint') = 'embeddings' THEN 1 ELSE 0 END)";
-    let video_count = "SUM(CASE WHEN (a.media_call->>'endpoint') = 'video_generation' THEN 1 ELSE 0 END)";
+    let video_count = concat!(
+        "SUM(CASE WHEN (a.media_call->>'endpoint') = 'video_generation' OR ",
+        chat_media_of!("'chat_video'"),
+        " THEN 1 ELSE 0 END)"
+    );
 
     // Ranked by `SpendRank`: never two amounts in different denominations
     // compared. The current currency's code binds after the workspace filter.
     let user_sql = format!(
-        r#"SELECT COALESCE(u.email, g.user_id::text) AS user_email, COUNT(*)::bigint AS total_requests,
+        r#"SELECT g.user_id, COALESCE(u.email, g.user_id::text) AS user_email, COUNT(*)::bigint AS total_requests,
             {SPEND_TOTAL_COLUMNS},
             COALESCE({img}, 0)::bigint AS image_requests,
             COALESCE({aud}, 0)::bigint AS audio_requests,
@@ -1293,7 +1405,7 @@ pub(crate) async fn media_analytics(
         FROM {AUDIT_LOG_JOIN} LEFT JOIN users u ON g.user_id = u.id
         WHERE a.tenant_id = $1{scope}
             AND (a.media_call IS NOT NULL OR a.chat_media_summary IS NOT NULL)
-        GROUP BY 1 ORDER BY {rank}, COUNT(*) DESC, 1 LIMIT 10"#,
+        GROUP BY g.user_id, u.email ORDER BY {rank}, COUNT(*) DESC, 2 LIMIT 10"#,
         img = image_count,
         aud = audio_count,
         emb = embedding_count,
@@ -1314,6 +1426,16 @@ pub(crate) async fn media_analytics(
     let users: Vec<MediaUserStat> = user_rows
         .into_iter()
         .map(|r| MediaUserStat {
+            drill_down: Some(DrillDown::audit(
+                r.total_requests,
+                AuditDrill {
+                    kind: Some(AuditKind::Llm),
+                    user_id: Some(r.user_id),
+                    media_type: Some("_any".to_owned()),
+                    ..drill.audit()
+                },
+            )),
+            user_id: r.user_id,
             user_email: r.user_email,
             total_requests: r.total_requests,
             spend: spend_total(r.currency_count, r.currency, r.amount, current),
@@ -1324,7 +1446,22 @@ pub(crate) async fn media_analytics(
         })
         .collect();
 
-    Ok(MediaAnalyticsResponse { directions, users })
+    // The requests with media of either kind, each once — the audit's
+    // `media_type=_any` list; the figures above count a chat request once per
+    // kind of media it carried.
+    let total_sql = format!(
+        "SELECT COUNT(*)::bigint FROM {AUDIT_LOG_JOIN} \
+         WHERE a.tenant_id = $1{scope} AND (a.media_call IS NOT NULL OR a.chat_media_summary IS NOT NULL)"
+    );
+    let total_requests: i64 = {
+        let q = filters.apply_query_scalar(sqlx::query_scalar(sqlx::AssertSqlSafe(&*total_sql)).bind(tenant_id));
+        q.fetch_one(&mut *conn).await.map_err(|e| {
+            tracing::error!("media request total: {e}");
+            ApiError::internal("database query failed")
+        })?
+    };
+
+    Ok(MediaAnalyticsResponse { total_requests, directions, users })
 }
 
 /// Response-cache activity of the window.
@@ -1342,6 +1479,7 @@ pub(crate) async fn cache_analytics(
     // Denominates the zero of a window with no cached savings, and leads the
     // aliases' spend ranking.
     let current = crate::routes::pricing::accounting_currency(&mut *conn).await;
+    let drill = DrillScope::window(start_ts, end_ts);
     // $1 is the tenant; the window and the workspaces bind after it, and the
     // current currency's code after them in the savings aggregate.
     let mut filters = AnalyticsFilterBuilder::new(2);
@@ -1512,7 +1650,21 @@ pub(crate) async fn cache_analytics(
 
 
         let group = (r.model_requested, r.cache_mode);
+        // The aggregate's own predicate: the alias, the mode, a lookup.
+        let drill_down = AuditCacheMode::from_stored(&group.1).map(|mode| {
+            DrillDown::audit(
+                r.lookups,
+                AuditDrill {
+                    kind: Some(AuditKind::Llm),
+                    model_requested: Some(group.0.clone()),
+                    cache: Some(AuditCacheFilter::LookedUp),
+                    cache_mode: Some(mode),
+                    ..drill.audit()
+                },
+            )
+        });
         out.aliases.push(CacheAliasStat {
+            drill_down,
             store_skips: store_skips.remove(&group).unwrap_or_default(),
             semantic_skips: semantic_skips.remove(&group).unwrap_or_default(),
             alias: group.0,
@@ -2010,6 +2162,7 @@ struct MediaDirectionRow {
 /// One user of the media dashboard's spend ranking.
 #[derive(sqlx::FromRow)]
 struct MediaUserRow {
+    user_id: Uuid,
     user_email: String,
     total_requests: i64,
     amount: f64,
@@ -2115,6 +2268,7 @@ fn read_breakdown_entry(row: &sqlx::postgres::PgRow) -> BreakdownEntry {
         user_email: row.try_get("user_email").ok().flatten(),
         user_id: row.try_get("user_id").ok().flatten(),
         server_id: row.try_get("server_id").ok().flatten(),
+        drill_down: None,
     }
 }
 

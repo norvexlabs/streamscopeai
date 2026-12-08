@@ -701,6 +701,18 @@ pub fn podman_prepare(
     }
 }
 
+/// `ssai sandbox exec <client>` on Linux: `argv` as the client's agent in its
+/// docker sandbox (see `podman::exec`); the command's exit code.
+#[cfg(target_os = "linux")]
+pub fn podman_exec(
+    root: &Path,
+    command: &str,
+    default_image: Option<&streamscope_client_templates::sandbox_image::DefaultImage>,
+    argv: Vec<String>,
+) -> Result<i32> {
+    podman::exec(root, command, default_image, argv)
+}
+
 /// Which of the tools' state volumes a prune removes: none (the default),
 /// all, or one client's.
 #[derive(Debug, Clone, PartialEq, Eq)]

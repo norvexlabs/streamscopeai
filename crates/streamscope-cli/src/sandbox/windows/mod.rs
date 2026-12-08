@@ -11,6 +11,8 @@ pub mod frame;
 pub mod acl;
 #[cfg(windows)]
 pub mod doctor;
+#[cfg(windows)]
+pub mod exec;
 pub mod grants;
 #[cfg(windows)]
 pub mod host;

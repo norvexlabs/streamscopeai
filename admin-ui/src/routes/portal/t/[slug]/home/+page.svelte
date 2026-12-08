@@ -13,7 +13,7 @@
   import { formatAmount, formatCost, formatSpend } from '#lib/formatters.js';
   import { homeTodos } from '#lib/portalHome.js';
   import { pthref } from '#lib/tenant.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { drillLink } from '#lib/drillLinks.svelte.js';
   import { hiddenPages, pageHidden } from '#lib/portalPages.svelte.js';
   import Page from '#lib/components/page/Page.svelte';
   import Callout from '#lib/components/Callout.svelte';
@@ -99,8 +99,9 @@
     if (!loading) void load(workspaceId, true);
   });
 
-  // The 7-day tile opens Requests on its model calls.
-  const last7Days = `/portal${auditHref({ kind: 'llm', days: '7' })}`;
+  // The 7-day tile opens Requests on the model calls it counts, over the
+  // window it counted them in.
+  const last7Days = $derived(drillLink(home?.last_7_days_drill_down));
 
   const todos = $derived(home ? homeTodos(home, Date.now()) : []);
   // The right column renders only what applies; with none of it the

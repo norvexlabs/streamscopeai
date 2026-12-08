@@ -1,9 +1,9 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { drillLink } from '#lib/drillLinks.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatCount, formatDuration, formatBytes } from '#lib/formatters.js';
-  import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { latencyCard, reliabilityCard } from '#lib/cardPresets.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { operationColor } from '#lib/colormaps/web.js';
@@ -31,9 +31,6 @@
   let loading = $state(true);
   let error = $state('');
 
-  // Deep-links carry the dashboard's live scope (header workspace pin + period)
-  // so the audit list opens on exactly what this dashboard shows.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
 
   function baseQuery() {
     return {
@@ -147,7 +144,7 @@
         mono: true,
         title: h.p95_latency_ms != null ? `P95 ${formatDuration(h.p95_latency_ms)}` : undefined,
         barColor: tagMarkColor(operationColor('fetch')),
-        href: h.key ? auditHref({ kind: 'web', operation: 'fetch', search: h.key, ...linkScope }) : undefined,
+        href: drillLink(h.drill_down),
       })}
     >
       {#snippet emptySlot()}
@@ -172,7 +169,7 @@
         percent: (q.requests / max) * 100,
         title: q.p95_latency_ms != null ? `P95 ${formatDuration(q.p95_latency_ms)}` : undefined,
         barColor: tagMarkColor(operationColor('search')),
-        href: q.key ? auditHref({ kind: 'web', operation: 'search', search: q.key, ...linkScope }) : undefined,
+        href: drillLink(q.drill_down),
       })}
     >
       {#snippet emptySlot()}
@@ -197,11 +194,7 @@
       value: formatCount(u.requests),
       sub: u.p95_latency_ms != null ? `P95 ${formatDuration(u.p95_latency_ms)}` : undefined,
       percent: (u.requests / max) * 100,
-      href: u.user_email
-        ? auditHref({ kind: 'web', user_email: u.user_email, ...linkScope })
-        : u.user_id
-          ? auditHref({ kind: 'web', user_id: u.user_id, ...linkScope })
-          : undefined,
+      href: drillLink(u.drill_down),
       title: "View this user's web audit",
     })}
   >

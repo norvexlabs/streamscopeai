@@ -1,9 +1,9 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
-  import { sessionsHref } from '#lib/deeplinks.js';
+  import { drillHref } from '#lib/drillLinks.svelte.js';
   import type { ExpertDashboardResponse, SessionSummary, AppInfo, CrossSessionIssue } from '#lib/api-types.js';
   import { extractError, fetchAllPages } from '#lib/api-helpers.js';
-  import { consoleScope, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { currentPeriodQuery, currentWorkspaceQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { formatCount, appName, formatTimeAgo } from '#lib/formatters.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
@@ -23,10 +23,6 @@
   let loading = $state(true);
   let dashboardError = $state('');
 
-  // Expert data is tenant-wide (not workspace-scoped), so alert deep-links carry
-  // only the period — passing `'all'` yields period-only scope — to match the
-  // window the alert counts are computed over.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, 'all'));
 
   const metricCards = $derived(
     dashboard
@@ -42,7 +38,7 @@
                 ? 'var(--error)'
                 : 'var(--text-primary)',
             trendValue: dashboard.total_alerts?.major ?? 0,
-            href: sessionsHref({ alert_level: 'major', ...linkScope }),
+            href: drillHref(dashboard.total_alert_drill_downs.major),
           },
           {
             label: 'Minor Alerts',
@@ -55,7 +51,7 @@
                 ? 'var(--warning)'
                 : 'var(--text-primary)',
             trendValue: dashboard.total_alerts?.minor ?? 0,
-            href: sessionsHref({ alert_level: 'minor', ...linkScope }),
+            href: drillHref(dashboard.total_alert_drill_downs.minor),
           },
           {
             label: 'Analyzed',
@@ -91,14 +87,15 @@
     loading = true;
     try {
       const period = currentPeriodQuery();
+      const workspaces = currentWorkspaceQuery();
       const [dashboardRes, sessionsRes, issuesRes, appsList] = await Promise.all([
         adminApi.GET('/api/v1/admin/experts/dashboard', {
-          params: { query: period },
+          params: { query: { ...period, ...workspaces } },
         }),
         adminApi.GET('/api/v1/admin/sessions', {
           // The same window as the counts above: an absolute period is used
           // as is, a rolling one as its lookback from now.
-          params: { query: { limit: 15, sort: 'alerts', ...(period.start
+          params: { query: { limit: 15, sort: 'alerts', ...workspaces, ...(period.start
             ? { start: period.start, end: period.end }
             : { start: new Date(Date.now() - (period.days ?? 1) * 86400000).toISOString() }) } },
         }),

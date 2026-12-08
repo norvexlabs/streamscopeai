@@ -1603,9 +1603,10 @@ async fn run_tool_inventory_expert_cycle(
         context.push_str(&format!("## Tool Summary ({} unique tools)\n\n", tools.len()));
         for tool in tools.iter().take(100) {
             let name = tool.get("tool_name").and_then(|n| n.as_str()).unwrap_or("?");
-            let calls = tool.get("call_count").and_then(|c| c.as_i64()).unwrap_or(0);
+            let field = |f: &str| tool.get(f).and_then(|c| c.as_i64()).unwrap_or(0);
+            let (calls, blocked) = (field("call_count"), field("blocked_count"));
             let risk = tool.get("risk_level").and_then(|r| r.as_str()).unwrap_or("unknown");
-            context.push_str(&format!("- **{}**: {} calls, risk={}\n", name, calls, risk));
+            context.push_str(&format!("- **{}**: {} calls, {} blocked, risk={}\n", name, calls, blocked, risk));
         }
     }
 

@@ -7,8 +7,9 @@ use std::sync::LazyLock;
 
 use uuid::Uuid;
 
+use super::filters::chat_media_of;
 use super::filters::{
-    A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, MCP_AUDIT_WINDOW, WEB_AUDIT_WINDOW, since_sql, until_sql,
+    A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, MCP_AUDIT_WINDOW, WEB_AUDIT_WINDOW, since_sql, until_sql, app_is_sql, app_matches_sql, upstream_matches_sql, text_match_binds, TEXT_MATCH_BINDS,
 };
 use super::scope::AuditScope;
 use crate::routes::client_access_profiles::AUDIT_SESSION_ALERTS_SHOWN;
@@ -21,19 +22,13 @@ use crate::routes::audit::{
 };
 use crate::routes::{ApiError, BadgeCodes, OffsetPage};
 
-/// Whitelist for `a2a_audit.task_state` — the 1.0 task lifecycle. Anything else
-/// is rejected at the handler rather than bound, so the filter can never widen
-/// into an unexpected value.
-const ALLOWED_A2A_TASK_STATES: &[&str] = &[
-    "TASK_STATE_SUBMITTED",
-    "TASK_STATE_WORKING",
-    "TASK_STATE_COMPLETED",
-    "TASK_STATE_FAILED",
-    "TASK_STATE_CANCELED",
-    "TASK_STATE_REJECTED",
-    "TASK_STATE_INPUT_REQUIRED",
-    "TASK_STATE_AUTH_REQUIRED",
-];
+/// The longest `a2a_audit.task_state` / `a2a_audit.method` value a filter
+/// names. Both are bound, never spliced, and stored as the agent or client
+/// sent them — the 1.0 vocabulary, a newer state (`Other`) or method
+/// (`Unknown`), `(rejected)` for a refused call — so a filter takes any value
+/// the A2A dashboard can list a figure for, and a value no row carries simply
+/// matches nothing.
+const A2A_FILTER_VALUE_MAX: usize = 256;
 
 /// Whitelist for `web_audit.surface`. Matches the literal `surface` values
 /// the proxy emits — see `crates/streamscope-core/src/web/audit.rs`. Reject
@@ -42,59 +37,38 @@ const ALLOWED_A2A_TASK_STATES: &[&str] = &[
 const ALLOWED_WEB_SURFACES: &[&str] = &["mcp", "substitution", "admin_test"];
 const ALLOWED_WEB_OPERATIONS: &[&str] = &["search", "fetch"];
 
-/// Whitelist for the `methods` query parameter. The closed list prevents
-/// SQL injection through the comma-separated bind list and keeps the UI
-/// contract narrow — only methods the Tool Calls feed currently renders.
-const ALLOWED_MCP_METHODS: &[&str] = &[
-    "tools/call",
-    "resources/read",
-    "prompts/get",
-];
-
-/// The same whitelist for the A2A arm — the seven client-addressable operations
-/// of the 1.0 vocabulary. Per-kind, because the whitelists have no value in
-/// common: screening an A2A method against the MCP list would reject every one of
-/// them, leave an empty bind list, and drop the predicate — a filter that
-/// silently returns everything.
-const ALLOWED_A2A_METHODS: &[&str] = &[
-    "SendMessage",
-    "SendStreamingMessage",
-    "GetTask",
-    "ListTasks",
-    "CancelTask",
-    "SubscribeToTask",
-    "GetExtendedAgentCard",
-];
-
+/// The `methods` filter of the MCP and A2A arms: every non-empty value, up to
+/// [`A2A_FILTER_VALUE_MAX`] bytes, as recorded methods are open-ended (a
+/// dashboard counts every method a client sent). Bound as an array, never
+/// spliced. A filter none of whose values can be a method narrows its arm to
+/// nothing (MCP) or is refused (A2A) — never read as no filter.
 fn parse_method_filter(raw: &str) -> Vec<String> {
-    parse_methods_against(raw, ALLOWED_MCP_METHODS)
-}
-
-fn parse_a2a_method_filter(raw: &str) -> Vec<String> {
-    parse_methods_against(raw, ALLOWED_A2A_METHODS)
-}
-
-fn parse_methods_against(raw: &str, allowed: &[&str]) -> Vec<String> {
     raw.split(',')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter(|s| allowed.contains(s))
-        .map(str::to_string)
+        .filter(|s| !s.is_empty() && s.len() <= A2A_FILTER_VALUE_MAX)
+        .map(|s| streamscope_core::pg_text::storable_str(s).into_owned())
         .collect()
 }
 
-/// Translate a coarse media-type category ("embedding" / "audio" / "image" /
-/// "video") or a canonical `DomainMediaEndpoint::as_str` ("embeddings" /
-/// "audio_speech" / …) into an inline SQL predicate on `media_call->>'endpoint'`.
-/// Returns `None` for an unrecognized value so the caller can reject it rather
-/// than silently match everything.
+/// Translate a media filter value into an inline SQL predicate: a coarse
+/// category ("image" / "audio" / "embedding" / "video": the media endpoints'
+/// calls of that kind AND the chat requests carrying such media, as the media
+/// dashboard counts them), a canonical `DomainMediaEndpoint::as_str`
+/// ("embeddings" / "audio_speech" / …: that endpoint's calls), a chat
+/// request's media alone, by its recorded `blob_type` ("image_input" /
+/// "image_output" — an image a chat model generated — / "audio_input" /
+/// "video_input" / "document_input", also "document"), or
+/// "unknown" (a media call on an endpoint no arm names). `_any` is every
+/// request with media of either kind. Returns `None` for an unrecognized
+/// value so the caller can reject it rather than silently match everything.
+/// [`media_filter_for`] names the value each media dashboard figure links to.
 ///
 /// **Injection safety:** `category` is untrusted (it arrives on the query
 /// string), and it is used only as the *scrutinee* of the match — never as SQL.
 /// Each arm returns a finished `&'static str` fragment, so the returned SQL is a
 /// compile-time constant and no caller-supplied byte can reach it. Keep the
-/// `&'static str` in the return type: build the fragment with `format!` and the
-/// guarantee decays back into a convention.
+/// `&'static str` in the return type: build the fragment with `concat!` over
+/// literals, never `format!`, or the guarantee decays back into a convention.
 fn media_category_filter_sql(category: &str) -> Option<&'static str> {
     const EMBEDDINGS: &str = " AND (a.media_call->>'endpoint') IN ('embeddings')";
     const AUDIO_SPEECH: &str = " AND (a.media_call->>'endpoint') IN ('audio_speech')";
@@ -104,23 +78,77 @@ fn media_category_filter_sql(category: &str) -> Option<&'static str> {
     const IMAGE_EDIT: &str = " AND (a.media_call->>'endpoint') IN ('image_edit')";
     const IMAGE_VARIATION: &str = " AND (a.media_call->>'endpoint') IN ('image_variation')";
     const VIDEO_GENERATION: &str = " AND (a.media_call->>'endpoint') IN ('video_generation')";
-    const AUDIO_ANY: &str = " AND (a.media_call->>'endpoint') \
-                             IN ('audio_speech','audio_transcription','audio_translation')";
-    const IMAGE_ANY: &str = " AND (a.media_call->>'endpoint') \
-                             IN ('image_generation','image_edit','image_variation')";
+    // A media call on an endpoint no arm names, or chat media of a kind the
+    // dashboard's chat arm does not class (both its `unknown` figure).
+    const UNKNOWN: &str = " AND ((a.media_call IS NOT NULL AND COALESCE(a.media_call->>'endpoint', '') NOT IN \
+        ('embeddings','audio_speech','audio_transcription','audio_translation','image_generation','image_edit',\
+         'image_variation','video_generation')) \
+        OR (a.media_call IS NULL AND EXISTS (SELECT 1 FROM jsonb_array_elements(a.chat_media_summary) e \
+         WHERE COALESCE(e->>'blob_type', '') NOT IN \
+         ('chat_image','image_generation_output','chat_audio','chat_video','chat_document','chat_file'))))";
+    const AUDIO_ANY: &str = concat!(
+        " AND ((a.media_call->>'endpoint') IN ('audio_speech','audio_transcription','audio_translation') OR ",
+        chat_media_of!("'chat_audio'"),
+        ")"
+    );
+    const IMAGE_ANY: &str = concat!(
+        " AND ((a.media_call->>'endpoint') IN ('image_generation','image_edit','image_variation') OR ",
+        chat_media_of!("'chat_image','image_generation_output'"),
+        ")"
+    );
+    const VIDEO_ANY: &str = concat!(" AND ((a.media_call->>'endpoint') IN ('video_generation') OR ", chat_media_of!("'chat_video'"), ")");
+    const IMAGE_INPUT: &str = concat!(" AND ", chat_media_of!("'chat_image'"));
+    const IMAGE_OUTPUT: &str = concat!(" AND ", chat_media_of!("'image_generation_output'"));
+    const AUDIO_INPUT: &str = concat!(" AND ", chat_media_of!("'chat_audio'"));
+    const VIDEO_INPUT: &str = concat!(" AND ", chat_media_of!("'chat_video'"));
+    const DOCUMENT_INPUT: &str = concat!(" AND ", chat_media_of!("'chat_document','chat_file'"));
+    const ANY: &str = " AND (a.media_call IS NOT NULL OR a.chat_media_summary IS NOT NULL)";
 
     match category {
+        "_any" => Some(ANY),
         "embedding" | "embeddings" => Some(EMBEDDINGS),
         "audio" => Some(AUDIO_ANY),
         "audio_speech" => Some(AUDIO_SPEECH),
         "audio_transcription" => Some(AUDIO_TRANSCRIPTION),
         "audio_translation" => Some(AUDIO_TRANSLATION),
+        "audio_input" => Some(AUDIO_INPUT),
         "image" => Some(IMAGE_ANY),
         "image_generation" => Some(IMAGE_GENERATION),
         "image_edit" => Some(IMAGE_EDIT),
         "image_variation" => Some(IMAGE_VARIATION),
-        "video" | "video_generation" => Some(VIDEO_GENERATION),
+        "image_input" => Some(IMAGE_INPUT),
+        "image_output" => Some(IMAGE_OUTPUT),
+        "document" | "document_input" => Some(DOCUMENT_INPUT),
+        "video" => Some(VIDEO_ANY),
+        "video_generation" => Some(VIDEO_GENERATION),
+        "video_input" => Some(VIDEO_INPUT),
+        "unknown" => Some(UNKNOWN),
         _ => None,
+    }
+}
+
+/// The audit media filter value that lists the rows a media dashboard figure
+/// counts — the figure's `(category, direction)` as
+/// `analytics::usage::media_analytics` classes it: an endpoint's calls, or a
+/// chat request's media (`vision` / `input`). Keep both in step: a figure
+/// whose link lists other rows than it counted is a figure that cannot be
+/// checked (locked by `every_media_figure_links_to_a_filter_the_audit_applies`).
+pub(crate) fn media_filter_for(category: &str, direction: &str) -> &'static str {
+    match (category, direction) {
+        ("embedding", _) => "embedding",
+        ("image", "generation") => "image_generation",
+        ("image", "edit") => "image_edit",
+        ("image", "variation") => "image_variation",
+        ("image", "vision") => "image_input",
+        ("image", "output") => "image_output",
+        ("document", _) => "document_input",
+        ("audio", "speech") => "audio_speech",
+        ("audio", "transcription") => "audio_transcription",
+        ("audio", "translation") => "audio_translation",
+        ("audio", "input") => "audio_input",
+        ("video", "generation") => "video_generation",
+        ("video", "vision") => "video_input",
+        _ => "unknown",
     }
 }
 
@@ -319,7 +347,6 @@ async fn read_llm<T: ArmRow>(
     // A media category no endpoint belongs to matches nothing: answer that
     // without walking a search over keys that could never pass.
     if let Some(mt) = &query.media_type
-        && mt != "_any"
         && media_category_filter_sql(mt).is_none()
     {
         return Ok(SearchRows { rows: Vec::new(), scan_cut: false });
@@ -544,26 +571,38 @@ fn llm_filters(query: &AuditQuery, scope: &AuditScope, mut bind_idx: u32) -> Llm
         ));
         bind_idx += 1;
     }
+    if query.model_used.is_some() {
+        sql.push_str(&format!(" AND a.model_used = ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if query.model_requested.is_some() {
+        sql.push_str(&format!(" AND a.model_requested = ${bind_idx}"));
+        bind_idx += 1;
+    }
     if query.finish_reason.is_some() {
         sql.push_str(&format!(" AND a.finish_reason = ${bind_idx}"));
         bind_idx += 1;
     }
     if query.app_id.is_some() {
-        sql.push_str(&format!(" AND g.app_id = ${bind_idx}"));
+        sql.push_str(&format!(" AND {}", app_matches_sql("g.app_id", bind_idx)));
+        bind_idx += 1;
+    }
+    if query.app.is_some() {
+        sql.push_str(&format!(" AND {}", app_is_sql("g.app_id", bind_idx)));
         bind_idx += 1;
     }
     if let Some(ec) = &query.error_category {
         if ec == "_any" {
             sql.push_str(" AND g.error_category IS NOT NULL");
+        } else if ec == "_none" {
+            sql.push_str(" AND g.error_category IS NULL");
         } else {
             sql.push_str(&format!(" AND g.error_category = ${bind_idx}"));
             bind_idx += 1;
         }
     }
     if let Some(mt) = &query.media_type {
-        if mt == "_any" {
-            sql.push_str(" AND a.media_call IS NOT NULL");
-        } else if let Some(clause) = media_category_filter_sql(mt) {
+        if let Some(clause) = media_category_filter_sql(mt) {
             sql.push_str(clause);
         } else {
             // Unrecognized category string: match nothing rather than leaking
@@ -581,12 +620,25 @@ fn llm_filters(query: &AuditQuery, scope: &AuditScope, mut bind_idx: u32) -> Llm
         bind_idx += 1;
     }
     if query.upstream_server.is_some() {
-        sql.push_str(&format!(" AND us.name = ${bind_idx}"));
-        bind_idx += 1;
+        sql.push_str(&format!(" AND {}", upstream_matches_sql(bind_idx)));
+        bind_idx += TEXT_MATCH_BINDS;
     }
     if query.api_version.is_some() {
         sql.push_str(&format!(" AND a.api_version = ${bind_idx}"));
         bind_idx += 1;
+    }
+    if query.upstream_server_id.is_some() {
+        sql.push_str(&format!(" AND a.upstream_server_id = ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if let Some(cache) = query.cache {
+        // Static clause — no bind: the predicate is the cache analytics' own.
+        sql.push_str(" AND ");
+        sql.push_str(cache.predicate());
+    }
+    if let Some(mode) = query.cache_mode {
+        sql.push_str(" AND ");
+        sql.push_str(mode.predicate());
     }
     if query.has_blocked == Some(true) {
         // Static clause — no bind. Same predicate as analytics/overview's
@@ -629,14 +681,23 @@ fn bind_llm_filters<'q, T>(
     if let Some(model) = &query.model {
         q = q.bind(contains_pattern(model));
     }
+    if let Some(model) = &query.model_used {
+        q = q.bind(streamscope_core::pg_text::storable_str(model).into_owned());
+    }
+    if let Some(model) = &query.model_requested {
+        q = q.bind(streamscope_core::pg_text::storable_str(model).into_owned());
+    }
     if let Some(finish_reason) = &query.finish_reason {
         q = q.bind(finish_reason.clone());
     }
     if let Some(app_id) = &query.app_id {
-        q = q.bind(app_id.clone());
+        q = q.bind(contains_pattern(app_id));
+    }
+    if let Some(app) = &query.app {
+        q = q.bind(streamscope_core::pg_text::storable_str(app).into_owned());
     }
     if let Some(error_category) = &query.error_category
-        && error_category != "_any" {
+        && !matches!(error_category.as_str(), "_any" | "_none") {
             q = q.bind(error_category.clone());
         }
     // `media_type` carries no bind: `media_category_filter_sql` renders it as an
@@ -648,10 +709,14 @@ fn bind_llm_filters<'q, T>(
         q = q.bind(rid);
     }
     if let Some(server) = &query.upstream_server {
-        q = q.bind(server.clone());
+        let (pattern, text) = text_match_binds(server);
+        q = q.bind(pattern).bind(text);
     }
     if let Some(av) = &query.api_version {
         q = q.bind(av.clone());
+    }
+    if let Some(us_id) = query.upstream_server_id {
+        q = q.bind(us_id);
     }
     bind_shared_filters(q, query)
 }
@@ -707,7 +772,11 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
         bind_idx += 1;
     }
     if query.app_id.is_some() {
-        sql.push_str(&format!(" AND g.app_id = ${bind_idx}"));
+        sql.push_str(&format!(" AND {}", app_matches_sql("g.app_id", bind_idx)));
+        bind_idx += 1;
+    }
+    if query.app.is_some() {
+        sql.push_str(&format!(" AND {}", app_is_sql("g.app_id", bind_idx)));
         bind_idx += 1;
     }
     if query.start.is_some() {
@@ -741,6 +810,9 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
     if has_method_filter {
         sql.push_str(&format!(" AND m.method = ANY(${bind_idx}::text[])"));
         bind_idx += 1;
+    } else if query.methods.as_deref().is_some_and(|m| m.split(',').any(|s| !s.trim().is_empty())) {
+        // Values none of which can be a method: no row, never every row.
+        sql.push_str(" AND FALSE");
     }
     if query.request_id.is_some() {
         sql.push_str(&format!(" AND g.request_id = ${bind_idx}"));
@@ -756,6 +828,10 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
     }
     if query.resource_uri.is_some() {
         sql.push_str(&format!(" AND m.resource_uri ILIKE ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if query.resource.is_some() {
+        sql.push_str(&format!(" AND m.resource_uri = ${bind_idx}"));
         bind_idx += 1;
     }
     if query.prompt_id.is_some() {
@@ -778,6 +854,8 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
     if let Some(ec) = &query.error_category {
         if ec == "_any" {
             sql.push_str(" AND g.error_category IS NOT NULL");
+        } else if ec == "_none" {
+            sql.push_str(" AND g.error_category IS NULL");
         } else {
             sql.push_str(&format!(" AND g.error_category = ${bind_idx}"));
             bind_idx += 1;
@@ -818,7 +896,10 @@ pub(crate) async fn read_mcp<T: ArmRow>(
         q = q.bind(workspace_ids);
     }
     if let Some(app_id) = &query.app_id {
-        q = q.bind(app_id);
+        q = q.bind(contains_pattern(app_id));
+    }
+    if let Some(app) = &query.app {
+        q = q.bind(streamscope_core::pg_text::storable_str(app).into_owned());
     }
     if let Some(start_ts) = query.start {
         q = q.bind(start_ts);
@@ -847,6 +928,9 @@ pub(crate) async fn read_mcp<T: ArmRow>(
     if let Some(resource_uri) = &query.resource_uri {
         q = q.bind(contains_pattern(resource_uri));
     }
+    if let Some(resource) = &query.resource {
+        q = q.bind(streamscope_core::pg_text::storable_str(resource).into_owned());
+    }
     if let Some(prompt_id) = &query.prompt_id {
         q = q.bind(prompt_id);
     }
@@ -857,7 +941,7 @@ pub(crate) async fn read_mcp<T: ArmRow>(
         q = q.bind(us_id);
     }
     if let Some(ec) = &query.error_category
-        && ec != "_any"
+        && !matches!(ec.as_str(), "_any" | "_none")
     {
         q = q.bind(ec);
     }
@@ -955,7 +1039,11 @@ fn web_list_sql(
         bind_idx += 1;
     }
     if query.app_id.is_some() {
-        sql.push_str(&format!(" AND g.app_id = ${bind_idx}"));
+        sql.push_str(&format!(" AND {}", app_matches_sql("g.app_id", bind_idx)));
+        bind_idx += 1;
+    }
+    if query.app.is_some() {
+        sql.push_str(&format!(" AND {}", app_is_sql("g.app_id", bind_idx)));
         bind_idx += 1;
     }
     if query.start.is_some() {
@@ -983,6 +1071,8 @@ fn web_list_sql(
     if let Some(ec) = &query.error_category {
         if ec == "_any" {
             sql.push_str(" AND g.error_category IS NOT NULL");
+        } else if ec == "_none" {
+            sql.push_str(" AND g.error_category IS NULL");
         } else {
             sql.push_str(&format!(" AND g.error_category = ${bind_idx}"));
             bind_idx += 1;
@@ -1002,6 +1092,14 @@ fn web_list_sql(
     }
     if query.operation.as_deref().is_some_and(|s| !s.is_empty()) {
         sql.push_str(&format!(" AND w.operation = ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if query.host.is_some() {
+        sql.push_str(&format!(" AND {} = ${bind_idx}", super::filters::WEB_HOST_SQL));
+        bind_idx += 1;
+    }
+    if query.web_query.is_some() {
+        sql.push_str(&format!(" AND {} = lower(trim(${bind_idx}::text))", super::filters::WEB_QUERY_KEY_SQL));
         bind_idx += 1;
     }
     if query.has_guardrail == Some(true) {
@@ -1043,7 +1141,10 @@ pub(crate) async fn read_web<T: ArmRow>(
         q = q.bind(workspace_ids);
     }
     if let Some(app_id) = &query.app_id {
-        q = q.bind(app_id);
+        q = q.bind(contains_pattern(app_id));
+    }
+    if let Some(app) = &query.app {
+        q = q.bind(streamscope_core::pg_text::storable_str(app).into_owned());
     }
     if let Some(start_ts) = query.start {
         q = q.bind(start_ts);
@@ -1058,7 +1159,7 @@ pub(crate) async fn read_web<T: ArmRow>(
         q = q.bind(pattern);
     }
     if let Some(error_category) = &query.error_category
-        && error_category != "_any"
+        && !matches!(error_category.as_str(), "_any" | "_none")
     {
         q = q.bind(error_category);
     }
@@ -1077,6 +1178,12 @@ pub(crate) async fn read_web<T: ArmRow>(
         && !operation.is_empty()
     {
         q = q.bind(operation.to_string());
+    }
+    if let Some(host) = &query.host {
+        q = q.bind(streamscope_core::pg_text::storable_str(host).into_owned());
+    }
+    if let Some(text) = &query.web_query {
+        q = q.bind(streamscope_core::pg_text::storable_str(text).into_owned());
     }
     q = bind_shared_filters(q, query);
     q = q.bind(limit + 1).bind(offset);
@@ -1137,7 +1244,11 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
         bind_idx += 1;
     }
     if query.app_id.is_some() {
-        sql.push_str(&format!(" AND g.app_id = ${bind_idx}"));
+        sql.push_str(&format!(" AND {}", app_matches_sql("g.app_id", bind_idx)));
+        bind_idx += 1;
+    }
+    if query.app.is_some() {
+        sql.push_str(&format!(" AND {}", app_is_sql("g.app_id", bind_idx)));
         bind_idx += 1;
     }
     if query.start.is_some() {
@@ -1166,15 +1277,13 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
         sql.push_str(&format!(" AND ag.slug = ${bind_idx}"));
         bind_idx += 1;
     }
-    // An unrecognized value is REJECTED, never dropped. A whitelist that silently
-    // discards what it doesn't know leaves the predicate off the query, and the
-    // filter answers with every row — a filter that returns everything is worse
-    // than no filter, because the operator believes it narrowed something.
+    // A value too long to be a state is REJECTED, never dropped: dropping it
+    // would leave the predicate off and answer with every row.
     let task_state = query.task_state.as_deref().filter(|s| !s.is_empty());
     if let Some(state) = task_state
-        && !ALLOWED_A2A_TASK_STATES.contains(&state)
+        && state.len() > A2A_FILTER_VALUE_MAX
     {
-        return Err(ApiError::bad_request("unknown A2A task state"));
+        return Err(ApiError::bad_request("A2A task state too long"));
     }
     if task_state.is_some() {
         sql.push_str(&format!(" AND a2.task_state = ${bind_idx}"));
@@ -1196,14 +1305,12 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
             crate::audit_store::guardrail::guardrail_badge_predicate("a2")
         ));
     }
-    // Same rule as the task state: a `methods` filter naming nothing this
-    // vocabulary knows is a client error, not an invitation to answer with
-    // everything. (The merged `kind=all` feed asks first — an arm that recognizes
-    // none of the requested methods is skipped there rather than queried.)
+    // A `methods` filter whose every value is too long to be a method is a
+    // client error, never an invitation to answer with everything.
     let method_filter: Vec<String> = query
         .methods
         .as_deref()
-        .map(parse_a2a_method_filter)
+        .map(parse_method_filter)
         .unwrap_or_default();
     let has_method_filter = !method_filter.is_empty();
     if !has_method_filter
@@ -1212,7 +1319,7 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
             .as_deref()
             .is_some_and(|m| m.split(',').any(|s| !s.trim().is_empty()))
     {
-        return Err(ApiError::bad_request("unknown A2A method"));
+        return Err(ApiError::bad_request("A2A method too long"));
     }
     if has_method_filter {
         sql.push_str(&format!(" AND a2.method = ANY(${bind_idx}::text[])"));
@@ -1227,6 +1334,8 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
     if let Some(ec) = &query.error_category {
         if ec == "_any" {
             sql.push_str(" AND g.error_category IS NOT NULL");
+        } else if ec == "_none" {
+            sql.push_str(" AND g.error_category IS NULL");
         } else {
             sql.push_str(&format!(" AND g.error_category = ${bind_idx}"));
             bind_idx += 1;
@@ -1256,7 +1365,7 @@ pub(crate) async fn read_a2a<T: ArmRow>(
     let method_filter: Vec<String> = query
         .methods
         .as_deref()
-        .map(parse_a2a_method_filter)
+        .map(parse_method_filter)
         .unwrap_or_default();
     let has_method_filter = !method_filter.is_empty();
 
@@ -1268,7 +1377,10 @@ pub(crate) async fn read_a2a<T: ArmRow>(
         q = q.bind(workspace_ids);
     }
     if let Some(app_id) = &query.app_id {
-        q = q.bind(app_id);
+        q = q.bind(contains_pattern(app_id));
+    }
+    if let Some(app) = &query.app {
+        q = q.bind(streamscope_core::pg_text::storable_str(app).into_owned());
     }
     if let Some(start_ts) = query.start {
         q = q.bind(start_ts);
@@ -1287,7 +1399,7 @@ pub(crate) async fn read_a2a<T: ArmRow>(
         q = q.bind(agent_slug.clone());
     }
     if let Some(state) = task_state {
-        q = q.bind(state.to_string());
+        q = q.bind(streamscope_core::pg_text::storable_str(state).into_owned());
     }
     if has_method_filter {
         q = q.bind(method_filter);
@@ -1296,7 +1408,7 @@ pub(crate) async fn read_a2a<T: ArmRow>(
         q = q.bind(rid);
     }
     if let Some(ec) = &query.error_category
-        && ec != "_any"
+        && !matches!(ec.as_str(), "_any" | "_none")
     {
         q = q.bind(ec);
     }
@@ -1384,19 +1496,16 @@ pub(crate) async fn list_audit_logs_all(
     crate::routes::check_merged_offset(offset)?;
     let target = offset.saturating_add(limit).saturating_add(1);
 
-    // `methods` names an operation in ONE protocol's vocabulary — MCP's
-    // (`tools/call`) or A2A's (`SendMessage`) — and the two share nothing. An arm
-    // whose vocabulary contains none of the requested methods can never match, and
-    // its own filter would parse to an empty list and drop the predicate, so it
-    // would answer with EVERY row: a filter that silently returns everything.
-    // Include only the arms that recognize what was asked for; the LLM and web
-    // arms have no `method` at all, so any methods filter excludes them.
+    // `methods` names an MCP method (`tools/call`) or an A2A one
+    // (`SendMessage`): each arm matches it against its own column, so both
+    // run. The LLM and web arms have no `method` at all, so any methods filter
+    // excludes them.
     let methods = query
         .methods
         .as_deref()
         .filter(|m| !m.split(',').all(|s| s.trim().is_empty()));
-    let mcp_named = methods.is_none_or(|m| !parse_method_filter(m).is_empty());
-    let a2a_named = methods.is_none_or(|m| !parse_a2a_method_filter(m).is_empty());
+    // The cache filters read LLM rows only: the other arms have no cache.
+    let cache_only = query.cache.is_some() || query.cache_mode.is_some();
 
     let llm = if methods.is_some() {
         SearchRows { rows: Vec::new(), scan_cut: false }
@@ -1408,12 +1517,12 @@ pub(crate) async fn list_audit_logs_all(
     // flood the interleave with every MCP row and make a `?has_guardrail=true`
     // deep-link look unfiltered. Exclude the MCP arm entirely when the guardrail
     // filter is requested (it can never contribute a match).
-    let mcp_keys = if query.has_guardrail == Some(true) || !mcp_named {
+    let mcp_keys = if query.has_guardrail == Some(true) || cache_only {
         Vec::new()
     } else {
         read_mcp::<ArmKey>(conn, query, scope, ArmRead::Keys, target, 0).await?
     };
-    let web_keys = if methods.is_some() {
+    let web_keys = if methods.is_some() || cache_only {
         Vec::new()
     } else {
         read_web::<ArmKey>(conn, query, scope, ArmRead::Keys, target, 0, None).await?
@@ -1422,10 +1531,10 @@ pub(crate) async fn list_audit_logs_all(
     // on the badge rather than being excluded — a guardrail deep-link that hid
     // exactly the agent calls the guardrail flagged would be the one place an
     // operator cannot look.
-    let a2a_keys = if a2a_named {
-        read_a2a::<ArmKey>(conn, query, scope, ArmRead::Keys, target, 0).await?
-    } else {
+    let a2a_keys = if cache_only {
         Vec::new()
+    } else {
+        read_a2a::<ArmKey>(conn, query, scope, ArmRead::Keys, target, 0).await?
     };
 
     let page = merge_page(
@@ -1501,6 +1610,69 @@ fn merge_page<A: Copy>(arms: Vec<(A, Vec<ArmKey>)>, offset: i64, limit: i64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every `(category, direction)` the media dashboard's direction query
+    /// can produce (`analytics::usage`): its endpoint arm's CASEs, its chat
+    /// arm's (image / audio / video × vision / input), and `unknown`.
+    const MEDIA_FIGURES: &[(&str, &str, &str)] = &[
+        ("embedding", "encode", "embedding"),
+        ("audio", "speech", "audio_speech"),
+        ("audio", "transcription", "audio_transcription"),
+        ("audio", "translation", "audio_translation"),
+        ("image", "generation", "image_generation"),
+        ("image", "edit", "image_edit"),
+        ("image", "variation", "image_variation"),
+        ("video", "generation", "video_generation"),
+        ("image", "vision", "image_input"),
+        ("image", "output", "image_output"),
+        ("audio", "input", "audio_input"),
+        ("video", "vision", "video_input"),
+        ("document", "input", "document_input"),
+        ("unknown", "unknown", "unknown"),
+    ];
+
+    #[test]
+    fn every_media_figure_links_to_a_filter_the_audit_applies() {
+        for (category, direction, want) in MEDIA_FIGURES {
+            let value = media_filter_for(category, direction);
+            assert_eq!(value, *want, "{category}/{direction}");
+            assert!(media_category_filter_sql(value).is_some(), "{value} is not a filter the audit applies");
+        }
+        // A figure counted from a chat request's media lists chat requests,
+        // never media endpoint calls; an endpoint's figure, that endpoint.
+        for (_, direction, want) in MEDIA_FIGURES {
+            let sql = media_category_filter_sql(want).expect("a filter");
+            let chat = matches!(*direction, "vision" | "input" | "output");
+            // `unknown` reads both: an unnamed endpoint, unclassed chat media.
+            if *want != "unknown" {
+                assert_eq!(sql.contains("chat_media_summary"), chat, "{want}: {sql}");
+                assert_eq!(sql.contains("a.media_call IS NULL"), chat, "{want}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_media_category_is_its_endpoints_and_the_chat_media_of_its_kind() {
+        for (category, blobs) in [
+            ("image", &["'chat_image'", "'image_generation_output'"][..]),
+            ("audio", &["'chat_audio'"][..]),
+            ("video", &["'chat_video'"][..]),
+        ] {
+            let sql = media_category_filter_sql(category).expect("a filter");
+            assert!(sql.contains("a.media_call->>'endpoint'"), "{sql}");
+            for blob in blobs {
+                assert!(sql.contains(blob), "{category} leaves out {blob}: {sql}");
+            }
+        }
+        // A document or file is no image: its own bucket.
+        let image = media_category_filter_sql("image").expect("a filter");
+        assert!(!image.contains("chat_document") && !image.contains("chat_file"), "{image}");
+        assert!(media_category_filter_sql("document").is_some_and(|s| s.contains("'chat_document','chat_file'")));
+        assert!(media_category_filter_sql("embedding").is_some_and(|s| !s.contains("chat_media_summary")));
+        assert!(media_category_filter_sql("_any").is_some_and(|s| s.contains("chat_media_summary")));
+        assert!(media_category_filter_sql("image_inputs").is_none());
+        assert!(media_category_filter_sql("").is_none());
+    }
 
     fn key(secs: i64, id: u128) -> ArmKey {
         ArmKey {

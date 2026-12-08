@@ -14,7 +14,7 @@ import { adminApi } from '#lib/api-client.js';
 import { portalApi } from '#lib/portal-client.js';
 import { fetchAllPages } from '#lib/api-helpers.js';
 import type { ExportLevel } from '#lib/sessionExport.js';
-import { AUDIT_FILTER_KEYS, SESSIONS_FILTER_KEYS } from '#lib/deeplinks.js';
+import { AUDIT_FILTER_KEYS, CONSOLE_ONLY_AUDIT_KEYS, SESSIONS_FILTER_KEYS } from '#lib/deeplinks.js';
 import { PERIOD_FILTER_DEFAULTS, consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
 
 type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
@@ -102,7 +102,7 @@ const CONSOLE_SCOPE_KEYS = ['user_email', 'user_id', 'workspace_ids', 'jti', 'ke
 /** Portal scope keys: the workspace being viewed, and a teammate in it. */
 const PORTAL_SCOPE_KEYS = ['workspace_id', 'user_email'] as const;
 
-const CONSOLE_ONLY = new Set<string>(['user_id', 'workspace_ids', 'jti', 'key_id']);
+const CONSOLE_ONLY = new Set<string>(CONSOLE_ONLY_AUDIT_KEYS);
 
 export const consolePlane: BrowsePlane = {
   portal: false,

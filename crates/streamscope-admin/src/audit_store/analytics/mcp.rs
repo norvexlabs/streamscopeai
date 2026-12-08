@@ -8,6 +8,9 @@ use uuid::Uuid;
 
 use crate::audit_store::filters::{MCP_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
+use crate::routes::analytics::ToolCallKind;
+use crate::routes::audit::AuditKind;
+use crate::routes::drill::{AuditDrill, DrillDown, DrillScope, ToolCallsDrill, exact_app, exact_method};
 use crate::routes::{ApiError, parse_workspace_ids};
 use crate::routes::analytics::{
     DEFAULT_USAGE_DAYS, DashboardSortBy, McpDashboardPanel, McpDashboardQuery,
@@ -312,9 +315,44 @@ pub(crate) async fn mcp_dashboard_errors_by_method(
     })?;
     // Every method's errors, counted before the LIMIT; no row means none.
     let total_errors = rows.first().map_or(0, |r| r.panel_total);
+    // No drill: the figure counts `status_code >= 400 OR error_code IS NOT
+    // NULL`, which no list filter states (`error_category` is not set on every
+    // such row) — a link would open another set.
     let items = rows.into_iter().map(|r| r.item).collect();
 
     Ok(McpErrorsByMethodResponse { items, total_errors })
+}
+
+/// The scope a dashboard panel counted under, for its drills.
+fn drill_scope(query: &McpDashboardQuery, start: DateTime<Utc>, end: DateTime<Utc>) -> DrillScope {
+    DrillScope {
+        app_id: query.app_id.clone(),
+        user_id: query.user_id,
+        ..DrillScope::window(start, end)
+    }
+}
+
+/// The list of one panel row: the pivot's own column, exactly, among the
+/// panel's calls. `None` when the key does not parse as the pivot's id.
+fn panel_row_drill(pivot_column: &'static str, key: &str, user_id: Option<Uuid>, count: i64, drill: &DrillScope) -> Option<DrillDown> {
+    let mcp = || AuditDrill { kind: Some(AuditKind::Mcp), ..drill.audit() };
+    let calls = || drill.tool_calls(ToolCallKind::Mcp);
+    let key_s = || Some(key.to_owned());
+    Some(match pivot_column {
+        "m.tool_id" => DrillDown::tool_calls(count, ToolCallsDrill { tool_id: key_s(), ..calls() }),
+        "m.resource_uri" => DrillDown::tool_calls(count, ToolCallsDrill { resource: key_s(), ..calls() }),
+        "m.prompt_id" => DrillDown::tool_calls(count, ToolCallsDrill { prompt_id: key_s(), ..calls() }),
+        "m.virtual_server_id" => {
+            DrillDown::audit(count, AuditDrill { virtual_server_id: Some(Uuid::parse_str(key).ok()?), ..mcp() })
+        }
+        "m.upstream_server_id" => {
+            DrillDown::audit(count, AuditDrill { upstream_server_id: Some(Uuid::parse_str(key).ok()?), ..mcp() })
+        }
+        "m.method" => DrillDown::audit(count, AuditDrill { methods: Some(exact_method(key)?), ..mcp() }),
+        "g.user_id" => DrillDown::audit(count, AuditDrill { user_id: Some(user_id?), ..mcp() }),
+        "g.app_id" => DrillDown::audit(count, AuditDrill { app: Some(exact_app(key)?), ..mcp() }),
+        _ => return None,
+    })
 }
 
 /// The dashboard's scope filters — app, user, workspaces — bound from
@@ -397,8 +435,8 @@ pub(crate) async fn mcp_dashboard_panel(
     let is_user_pivot = pivot_column == "g.user_id";
     let (key_select, user_join, group_by_clause) = if is_user_pivot {
         (
-            // `user_email` / `user_id` are the deep-link payload; `key` stays
-            // the human-readable display.
+            // `user_id` keys the row's drill; `key` stays the human-readable
+            // display.
             "COALESCE(u.display_name, u.email, g.user_id::TEXT) AS key, \
              u.email AS user_email, \
              g.user_id AS user_id".to_string(),
@@ -463,9 +501,11 @@ pub(crate) async fn mcp_dashboard_panel(
     // `panel_total` is constant across all rows; pull it from the first.
     // Empty result → no rows match the filter, so the total is 0.
     let total_calls = rows.first().map(|r| r.panel_total).unwrap_or(0);
+    let drill = drill_scope(query, start, end);
     let items = rows
         .into_iter()
         .map(|r| McpInvocationCount {
+            drill_down: panel_row_drill(pivot_column, &r.key, r.user_id, r.call_count, &drill),
             key: r.key,
             call_count: r.call_count,
             virtual_server_count: r.virtual_server_count,
@@ -478,9 +518,15 @@ pub(crate) async fn mcp_dashboard_panel(
         })
         .collect();
 
+    // The methods panel opens every MCP call (each has a method). A panel of
+    // one method's calls has none: it counts only the calls naming its pivot
+    // (`tool_id`, `resource_uri`, `prompt_id` set), which no list filter states.
+    let drill_down = (pivot_column == "m.method")
+        .then(|| DrillDown::audit(total_calls, AuditDrill { kind: Some(AuditKind::Mcp), ..drill.audit() }));
     Ok(McpDashboardPanel {
         items,
         total_calls,
+        drill_down,
     })
 }
 

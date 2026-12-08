@@ -974,6 +974,18 @@ static START: Mutex<()> = Mutex::new(());
 /// with `stdio` as its standard handles; suspended until it is in a new
 /// kill-on-close job.
 fn start(account: &Account, line: &str, env: Option<&[u16]>, cwd: &Path, stdio: [&Handle; 3]) -> io::Result<Started> {
+    start_as(account, line, env, cwd, stdio, |e| start_error(account, cwd, e))
+}
+
+/// [`start`], a failure of the start itself told by `refused`.
+fn start_as(
+    account: &Account,
+    line: &str,
+    env: Option<&[u16]>,
+    cwd: &Path,
+    stdio: [&Handle; 3],
+    refused: impl FnOnce(io::Error) -> io::Error,
+) -> io::Result<Started> {
     admit_to_station(account)?;
     let job = new_job()?;
     let wide = |s: &OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
@@ -1017,7 +1029,7 @@ fn start(account: &Account, line: &str, env: Option<&[u16]>, cwd: &Path, stdio: 
     };
     password.iter_mut().for_each(|u| *u = 0);
     std::hint::black_box(&password);
-    result.map_err(|e| start_error(account, cwd, e))?;
+    result.map_err(refused)?;
 
     let (process, thread) = (Handle(info.hProcess), Handle(info.hThread));
     // SAFETY: the job and the new process's handle, both open.
@@ -1214,6 +1226,67 @@ pub fn cleanup(account: &Account, account_sid: &str, timeout: Duration) -> io::R
     unsafe { TerminateJobObject(started.job.0, 1) };
     let bytes = reader.join().map_err(|_| io::Error::other("read the sandbox cleanup's report"))?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), clean))
+}
+
+/// Run `program` with `args` as the account, in its profile, with no input;
+/// its output and errors relayed to the developer's as the bytes come (as a
+/// plain `cmd /c` shows them: a console reads them in its code page); its exit
+/// code. `program` is an absolute path, a path relative to the profile, or a
+/// name found on the account's own `PATH` and `PATHEXT` as far as the
+/// developer can see them — never searched for anywhere else (a checkout's
+/// file of that name would run as the account). Started directly, with no
+/// `ssai __sandbox-host` between: the account need not reach `ssai`'s own
+/// folder, which only a run grants. The command line is a run's
+/// (`cmdline::command_line`: a batch launcher's arguments stay text).
+/// Blocking, until the command ends; its job ends what it left.
+pub fn run_direct(account: &Account, program: &str, args: &[String]) -> io::Result<i32> {
+    let defaults = account_defaults(account)?;
+    let var = |name: &str| defaults.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let profile = PathBuf::from(var("USERPROFILE").unwrap_or_default());
+    let given = Path::new(program);
+    // `D:x.exe` is relative to a drive's own current folder: never meant here.
+    if !given.is_absolute() && program.get(1..2) == Some(":") {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{program}: give a full path (`D:\\…`)")));
+    }
+    let resolved = if given.is_absolute() {
+        given.to_path_buf()
+    } else if program.contains(['\\', '/']) {
+        profile.join(given)
+    } else {
+        crate::program::find_on(program, Some(OsStr::new(var("PATH").unwrap_or_default())), var("PATHEXT")).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{program} is not on the sandbox account's PATH as you can see it — give its full path"),
+            )
+        })?
+    };
+    let cmd_exe = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+    let line = cmdline::command_line(&cmd_exe, utf8(&resolved)?, args)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:#}")))?;
+    let (out_read, out_write) = pipe()?;
+    let (err_read, err_write) = pipe()?;
+    let null = null_device()?;
+    // A batch launcher starts as `cmd.exe`: a failure is then never the file's.
+    let batch = utf8(&resolved)?.to_ascii_lowercase();
+    let batch = batch.ends_with(".cmd") || batch.ends_with(".bat");
+    let started = start_as(account, &line, None, &profile, [&null, &out_write, &err_write], |e| match e.raw_os_error() {
+        // Only the program can be missing or not one; a refusal (5) may be
+        // the sign-in's, the desktop's or the profile's.
+        Some(2 | 3 | 193) if !batch => io::Error::new(e.kind(), format!("{}: {e}", resolved.display())),
+        _ => start_error(account, &profile, e),
+    })?;
+    drop((out_write, err_write, null));
+    let out = spawn_named("ssai-exec-out", move || copy(out_read, Sink::Raw(STD_OUTPUT_HANDLE)))?;
+    let err = spawn_named("ssai-exec-err", move || copy(err_read, Sink::Raw(STD_ERROR_HANDLE)))?;
+    // SAFETY: the command's process handle, open while `started` lives.
+    let waited = unsafe { WaitForSingleObject(started.process.0, INFINITE) };
+    let status = if waited == WAIT_OBJECT_0 { exit_status(&started.process) } else { Err(io::Error::last_os_error()) };
+    // SAFETY: the command's job; what it left running ends with it, so the
+    // relays see their pipes close.
+    unsafe { TerminateJobObject(started.job.0, 1) };
+    let _ = out.join();
+    let _ = err.join();
+    Ok(status?.code().unwrap_or(1))
 }
 
 /// The account's own environment (its `USERPROFILE`, `APPDATA`, `TEMP`, …),

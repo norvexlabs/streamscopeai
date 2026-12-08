@@ -37,7 +37,8 @@
      *  latency but `warning` for expiring keys). */
     iconTone?: Tone;
     subtitle?: string;
-    href: string;
+    /** Absent until the figure's link is known. */
+    href?: string;
     loading?: boolean;
   } = $props();
 

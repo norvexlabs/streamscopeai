@@ -25,6 +25,7 @@
   import { useRefreshView } from '#lib/loadView.svelte.js';
   import { setPortalWorkspace, setSelfScoped } from '#lib/selfScoped.js';
   import { searchTooShort, MIN_SEARCH_CHARS } from '#lib/browse/search.js';
+  import { auditFilterFields, AUDIT_CACHE_FILTERS, AUDIT_CACHE_MODES } from '#lib/browse/auditFilters.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import Page from '#lib/components/page/Page.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
@@ -40,6 +41,7 @@
   import FilterBar from '#lib/components/filter/FilterBar.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import AppFilter from '#lib/components/filter/AppFilter.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
@@ -146,12 +148,6 @@
     filters.pushToUrl();
   }, (cause) => view.refresh(loadLogs, cause));
 
-  /** A per-kind filter is sent only under its kind: under `all` it is hidden
-   *  in the bar and skipped on the wire. */
-  function when(kinds: AuditKind[], v: string | undefined): string | undefined {
-    return kinds.includes(filterKind) && v ? v : undefined;
-  }
-
   function query(): AuditFilterQuery {
     const v = filters.values;
     const pv = period.value;
@@ -161,30 +157,9 @@
     const narrowed = !!focusedRid || !!v.jti;
     return {
       kind: filterKind,
-      model: when(['llm'], v.model),
-      finish_reason: when(['llm'], v.finish_reason),
-      upstream_server: when(['llm'], v.upstream_server),
-      api_version: when(['llm'], v.api_version),
-      media_type: contentHidden ? undefined : when(['llm'], v.media_type),
-      // A policy refusal is badged on an LLM row (a suppressed tool call) and on
-      // an A2A row (a refused agent call).
-      has_blocked: (filterKind === 'llm' || filterKind === 'a2a') && v.has_blocked === 'true' ? true : undefined,
-      // Cross-kind: a gateway column, or a badge on several arms.
-      error_category: v.error_category || undefined,
-      has_guardrail: v.has_guardrail === 'true' ? true : undefined,
+      ...auditFilterFields(v, filterKind, contentHidden),
       badges: badgesSent || undefined,
       sort: sortSent,
-      app_id: v.app_id || undefined,
-      surface: when(['web'], v.surface),
-      operation: when(['web'], v.operation),
-      tool_id: when(['mcp'], v.tool_id),
-      resource_uri: contentHidden ? undefined : when(['mcp'], v.resource_uri),
-      prompt_id: when(['mcp'], v.prompt_id),
-      virtual_server_id: when(['mcp'], v.virtual_server_id),
-      upstream_server_id: when(['mcp'], v.upstream_server_id),
-      agent_slug: when(['a2a'], v.agent_slug),
-      task_state: when(['a2a'], v.task_state),
-      methods: when(['a2a'], v.methods),
       start: narrowed ? undefined : start,
       end: narrowed ? undefined : end,
       // A term too short to search is left out (the API refuses it): the bar
@@ -234,7 +209,57 @@
     if (wasFocused) syncExpansionUrl();
   }
 
+  /** A cache filter value, as the bar names it. */
+  function cacheFilterLabel(value: (typeof AUDIT_CACHE_FILTERS)[number]): string {
+    switch (value) {
+      case 'hit': return m.browse_cache_hit();
+      case 'not_hit': return m.browse_cache_not_hit();
+      case 'looked_up': return m.browse_cache_looked_up();
+    }
+  }
+
+  /** A cache mode, as the bar names it. */
+  function cacheModeLabel(value: (typeof AUDIT_CACHE_MODES)[number]): string {
+    switch (value) {
+      case 'exact': return m.browse_cache_mode_exact();
+      case 'semantic': return m.browse_cache_mode_semantic();
+      case 'observe': return m.browse_cache_mode_observe();
+    }
+  }
+
+  /** A media filter value a dashboard figure links, as the bar names it. */
+  function mediaFilterLabel(value: string): string {
+    const labels: Record<string, () => string> = {
+      embeddings: m.browse_media_embeddings,
+      image_generation: m.browse_media_image_generation,
+      image_edit: m.browse_media_image_edit,
+      image_variation: m.browse_media_image_variation,
+      image_input: m.browse_media_image_input,
+      image_output: m.browse_media_image_output,
+      audio_speech: m.browse_media_audio_speech,
+      audio_transcription: m.browse_media_audio_transcription,
+      audio_translation: m.browse_media_audio_translation,
+      audio_input: m.browse_media_audio_input,
+      video_generation: m.browse_media_video_generation,
+      video_input: m.browse_media_video_input,
+      document_input: m.browse_media_document_input,
+      unknown: m.browse_media_unknown,
+    };
+    return Object.hasOwn(labels, value) ? labels[value]() : value;
+  }
+
+  // The exact filters a dashboard's link sets, each shown from when it is
+  // applied until a filter applies without it: clearing one keeps its field
+  // until Enter reloads the list.
+  const EXACT_FILTERS = [
+    'app', 'model_used', 'model_requested', 'host', 'web_query', 'resource', 'cache', 'cache_mode',
+    'upstream_server_id', 'methods',
+  ] as const;
+  const exactSet = () => EXACT_FILTERS.filter((k) => !!filters.values[k]);
+  let exactShown = $state<string[]>(exactSet());
+
   async function applyFilters() {
+    exactShown = exactSet();
     releaseFocus();
     pager.reset();
     await loadLogs();
@@ -246,6 +271,11 @@
     if (filters.values.sort && !(sorts as string[]).includes(filters.values.sort)) filters.values.sort = '';
     // And the badges it cannot carry: the picker offers no box to untick them.
     filters.values.badges = badgesSent;
+    // A server id and methods name one kind's own vocabulary (an MCP upstream
+    // is no LLM server, an A2A method no MCP one): kept across a kind change
+    // they would empty the new kind's list.
+    filters.values.upstream_server_id = '';
+    filters.values.methods = '';
     await applyFilters();
   }
 
@@ -254,6 +284,7 @@
     const keep: Record<string, string> = p.portal ? { workspace_id: filters.values.workspace_id ?? '' } : {};
     filters.clear();
     filters.values = { ...filters.values, ...keep };
+    exactShown = [];
     focusedRid = null;
     expandedId = null;
     syncExpansionUrl();
@@ -317,14 +348,19 @@
     {/if}
     <ScopeFilters {plane} {filters} {userFilter} onchange={applyFilters} onteam={changeTeam} />
     <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
-    <FilterField label={m.browse_filter_app()} class="min-w-27.5">
-      <TextInput bind:value={filters.values.app_id} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_app_placeholder()} />
-    </FilterField>
+    <AppFilter bind:value={filters.values.app_id} apps={options.apps} onapply={applyFilters} />
+    <!-- One app, set by a dashboard's per-app link: shown only while set. -->
+    {#if exactShown.includes('app')}
+      <FilterField label={m.browse_filter_app_exact()} class="min-w-32.5">
+        <TextInput bind:value={filters.values.app} onkeydown={handleFilterKeydown} mono data-testid="filter-app-exact" />
+      </FilterField>
+    {/if}
     <!-- A gateway column: narrows every arm of the interleaved view. -->
     <FilterField label={m.browse_filter_error()} class="min-w-32.5">
       <SelectInput bind:value={filters.values.error_category} onchange={applyFilters}>
         <option value="">{m.browse_filter_error_none()}</option>
         <option value="_any">{m.browse_filter_error_any()}</option>
+        <option value="_none">{m.browse_filter_error_succeeded()}</option>
         {#each ERROR_CATEGORIES as cat (cat.value)}
           <option value={cat.value}>{cat.label()}</option>
         {/each}
@@ -376,6 +412,44 @@
       <FilterField label={m.browse_filter_model()} class="min-w-30">
         <TextInput bind:value={filters.values.model} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_model_placeholder()} />
       </FilterField>
+      <!-- Exact models, set by a dashboard's per-model or per-alias link:
+           shown only while set, so the list says what narrows it. -->
+      {#if exactShown.includes('model_used')}
+        <FilterField label={m.browse_filter_model_used()} class="min-w-30">
+          <TextInput bind:value={filters.values.model_used} onkeydown={handleFilterKeydown} mono data-testid="filter-model-used" />
+        </FilterField>
+      {/if}
+      {#if exactShown.includes('model_requested')}
+        <FilterField label={m.browse_filter_model_requested()} class="min-w-30">
+          <TextInput bind:value={filters.values.model_requested} onkeydown={handleFilterKeydown} mono data-testid="filter-model-requested" />
+        </FilterField>
+      {/if}
+      <!-- The server and the cache a dashboard figure counted: shown while set. -->
+      {#if exactShown.includes('upstream_server_id')}
+        <FilterField label={m.browse_filter_server_id()} class="min-w-40">
+          <TextInput bind:value={filters.values.upstream_server_id} onkeydown={handleFilterKeydown} mono data-testid="filter-server-id" />
+        </FilterField>
+      {/if}
+      {#if exactShown.includes('cache')}
+        <FilterField label={m.browse_filter_cache()} class="min-w-32.5">
+          <SelectInput bind:value={filters.values.cache} onchange={applyFilters} data-testid="filter-cache">
+            <option value="">{m.browse_all()}</option>
+            {#each AUDIT_CACHE_FILTERS as c (c)}
+              <option value={c}>{cacheFilterLabel(c)}</option>
+            {/each}
+          </SelectInput>
+        </FilterField>
+      {/if}
+      {#if exactShown.includes('cache_mode')}
+        <FilterField label={m.browse_filter_cache_mode()} class="min-w-32.5">
+          <SelectInput bind:value={filters.values.cache_mode} onchange={applyFilters} data-testid="filter-cache-mode">
+            <option value="">{m.browse_all()}</option>
+            {#each AUDIT_CACHE_MODES as c (c)}
+              <option value={c}>{cacheModeLabel(c)}</option>
+            {/each}
+          </SelectInput>
+        </FilterField>
+      {/if}
       <FilterField label={m.browse_filter_result()} class="min-w-30">
         <SelectInput bind:value={filters.values.finish_reason} onchange={applyFilters}>
           <option value="">{m.browse_all()}</option>
@@ -405,6 +479,12 @@
             <option value="audio">{m.browse_filter_media_audio()}</option>
             <option value="embedding">{m.browse_filter_media_embedding()}</option>
             <option value="video">{m.browse_filter_media_video()}</option>
+            <option value="document">{m.browse_filter_media_document()}</option>
+            <!-- A narrower value a dashboard figure links (an endpoint, a chat
+                 request's media): listed while set, so the bar says it. -->
+            {#if filters.values.media_type && !['_any', 'image', 'audio', 'embedding', 'video', 'document'].includes(filters.values.media_type)}
+              <option value={filters.values.media_type}>{mediaFilterLabel(filters.values.media_type)}</option>
+            {/if}
           </SelectInput>
         </FilterField>
       {/if}
@@ -432,6 +512,18 @@
           <option value="admin_test">{m.browse_filter_surface_admin_test()}</option>
         </SelectInput>
       </FilterField>
+      <!-- Exact host / query, set by the Web dashboard's links: shown only
+           while set, so the list says what narrows it. -->
+      {#if !contentHidden && exactShown.includes('host')}
+        <FilterField label={m.browse_filter_web_host()} class="min-w-35">
+          <TextInput bind:value={filters.values.host} onkeydown={handleFilterKeydown} mono data-testid="filter-web-host" />
+        </FilterField>
+      {/if}
+      {#if !contentHidden && exactShown.includes('web_query')}
+        <FilterField label={m.browse_filter_web_query()} class="min-w-35">
+          <TextInput bind:value={filters.values.web_query} onkeydown={handleFilterKeydown} data-testid="filter-web-query" />
+        </FilterField>
+      {/if}
     {/if}
 
     {#if filterKind === 'a2a'}
@@ -449,6 +541,11 @@
           {#each A2A_METHODS as method (method)}
             <option value={method}>{method}</option>
           {/each}
+          <!-- A method outside the 1.0 vocabulary a dashboard figure links
+               (`(rejected)`, a push-notification operation): listed while set. -->
+          {#if filters.values.methods && !(A2A_METHODS as readonly string[]).includes(filters.values.methods)}
+            <option value={filters.values.methods}>{filters.values.methods}</option>
+          {/if}
         </SelectInput>
       </FilterField>
       <FilterField label={m.browse_filter_task_state()} class="min-w-37.5">
@@ -457,6 +554,9 @@
           {#each A2A_TASK_STATES as st (st.value)}
             <option value={st.value}>{st.label()}</option>
           {/each}
+          {#if filters.values.task_state && !A2A_TASK_STATES.some((st) => st.value === filters.values.task_state)}
+            <option value={filters.values.task_state}>{filters.values.task_state}</option>
+          {/if}
         </SelectInput>
       </FilterField>
       <FilterField label={m.browse_filter_blocked()} class="min-w-32.5">
@@ -475,6 +575,11 @@
         <FilterField label={m.browse_filter_resource_uri()} class="min-w-40">
           <TextInput bind:value={filters.values.resource_uri} onkeydown={handleFilterKeydown} placeholder="resource://..." mono />
         </FilterField>
+        {#if exactShown.includes('resource')}
+          <FilterField label={m.browse_filter_resource_exact()} class="min-w-40">
+            <TextInput bind:value={filters.values.resource} onkeydown={handleFilterKeydown} mono data-testid="filter-resource-exact" />
+          </FilterField>
+        {/if}
       {/if}
       <FilterField label={m.browse_filter_prompt_id()} class="min-w-35">
         <TextInput bind:value={filters.values.prompt_id} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_prompt_id_placeholder()} mono />
@@ -495,6 +600,12 @@
           {/each}
         </SelectInput>
       </FilterField>
+      <!-- The methods a dashboard figure counted: shown while set. -->
+      {#if exactShown.includes('methods')}
+        <FilterField label={m.browse_filter_methods()} class="min-w-32.5">
+          <TextInput bind:value={filters.values.methods} onkeydown={handleFilterKeydown} mono data-testid="filter-mcp-methods" />
+        </FilterField>
+      {/if}
     {/if}
 
     <button

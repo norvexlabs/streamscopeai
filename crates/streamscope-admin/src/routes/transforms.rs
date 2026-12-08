@@ -404,6 +404,13 @@ pub struct AlertCounts {
     pub minor: i64,
 }
 
+/// The Sessions list of each alert level's figure.
+#[derive(Serialize, ToSchema)]
+pub struct AlertDrillDowns {
+    pub major: super::drill::DrillDown,
+    pub minor: super::drill::DrillDown,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct SuggestionCounts {
     pub pending: i64,
@@ -457,6 +464,8 @@ pub struct AgentMetrics {
 #[derive(Serialize, ToSchema)]
 pub struct ExpertDashboardResponse {
     pub total_alerts: AlertCounts,
+    /// The sessions each of `total_alerts`' figures counts.
+    pub total_alert_drill_downs: AlertDrillDowns,
     pub total_sessions_analyzed: i64,
     pub pending_suggestions: i64,
     pub pending_tool_rule_suggestions: i64,
@@ -2780,7 +2789,19 @@ pub async fn expert_dashboard(
     let spend =
         super::denominated_spend(db.conn(), usage.currency_count, usage.currency, usage.amount).await;
 
+    // The alert statement's own predicate: the level, the window, the workspaces.
+    let drill = super::drill::DrillScope::window(start_ts, end_ts);
+    let alerts_of = |level: super::audit::SessionAlertFilter, count: i64| {
+        super::drill::DrillDown::sessions(
+            count,
+            super::drill::SessionsDrill { alert_level: Some(level), ..drill.sessions() },
+        )
+    };
     Ok(Json(ExpertDashboardResponse {
+        total_alert_drill_downs: AlertDrillDowns {
+            major: alerts_of(super::audit::SessionAlertFilter::Major, major_alerts),
+            minor: alerts_of(super::audit::SessionAlertFilter::Minor, minor_alerts),
+        },
         total_alerts: AlertCounts { major: major_alerts, minor: minor_alerts },
         total_sessions_analyzed: total_analyzed,
         pending_suggestions: total_pending,

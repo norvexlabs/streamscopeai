@@ -1,9 +1,9 @@
 <script lang="ts">
   import type { ProxyDashboardData } from '#lib/api-types.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { drillLink } from '#lib/drillLinks.svelte.js';
   import { adminApi } from '#lib/api-client.js';
   import { formatCount } from '#lib/formatters.js';
-  import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import ProtocolCard from '#lib/components/dashboard/ProtocolCard.svelte';
@@ -14,9 +14,6 @@
   let data = $state<ProxyDashboardData | null>(null);
   let loading = $state(true);
 
-  // Deep-links carry the dashboard's live scope (header workspace pin + period)
-  // so the audit list opens on exactly what this dashboard shows.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
 
   function protocolLabel(api_version: string): string {
     switch (api_version) {
@@ -90,7 +87,7 @@
           subtitle={`${errRate.toFixed(1)}% errors`}
           icon={protocolIcon(proto.api_version)}
           iconTone={protocolTone(proto.api_version)}
-          href={auditHref({ kind: 'llm', api_version: proto.api_version, ...linkScope })}
+          href={drillLink(proto.drill_down)}
         />
       {/each}
     {/if}

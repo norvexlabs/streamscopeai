@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { formatAge, formatAmount, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, parseAlertLines } from '#lib/formatters.js';
+import { formatAge, formatAmount, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, formatTimeSpan, parseAlertLines } from '#lib/formatters.js';
 import { setAccountingCurrency } from '#lib/currency.svelte.js';
 
 /**
@@ -251,5 +251,37 @@ describe('formatKeyLabel', () => {
     expect(formatKeyLabel(null, 'sk-abc')).toBe('sk-abc…');
     expect(formatKeyLabel('', 'sk-abc')).toBe('sk-abc…');
     expect(formatKeyLabel(null, null)).toBe('');
+  });
+});
+
+describe('formatTimeSpan', () => {
+  const now = new Date('2026-12-07T18:00:00Z');
+  const span = (a: string, b: string) => formatTimeSpan(a, b, now, 'UTC');
+
+  it('states a day once when the span lies within it', () => {
+    const s = span('2026-12-07T14:02:00Z', '2026-12-07T15:40:00Z');
+    expect(s.match(/Dec 7/g)).toHaveLength(1);
+    expect(s).toContain('2:02');
+    expect(s).toContain('3:40');
+    expect(s).not.toContain('2026');
+  });
+
+  it('states both days when the span crosses midnight', () => {
+    const s = span('2026-12-07T23:50:00Z', '2026-12-08T00:10:00Z');
+    expect(s).toContain('Dec 7');
+    expect(s).toContain('Dec 8');
+  });
+
+  it('states the year only outside the current one', () => {
+    expect(span('2025-12-30T10:00:00Z', '2025-12-30T11:00:00Z')).toContain('2025');
+    expect(span('2025-12-31T23:00:00Z', '2026-01-01T01:00:00Z')).toContain('2025');
+    expect(span('2026-01-01T10:00:00Z', '2026-01-01T11:00:00Z')).not.toContain('2026');
+  });
+
+  it('gives the start alone when there is no span', () => {
+    const at = span('2026-12-07T14:02:00Z', '2026-12-07T14:02:00Z');
+    expect(at).toContain('2:02');
+    expect(at).not.toMatch(/[–-]/);
+    expect(span('2026-12-07T14:02:00Z', '2026-12-07T14:00:00Z')).toBe(at);
   });
 });

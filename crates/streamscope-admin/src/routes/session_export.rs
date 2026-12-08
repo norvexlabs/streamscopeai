@@ -505,6 +505,8 @@ mod tests {
                 total_reasoning_tokens: None,
                 spend: None,
                 duration_ms: 1,
+                started_at: None,
+                ended_at: None,
             },
             alert_level: None,
             alert_expert_axis: None,

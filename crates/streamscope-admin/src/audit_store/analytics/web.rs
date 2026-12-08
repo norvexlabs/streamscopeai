@@ -7,6 +7,8 @@ use uuid::Uuid;
 use crate::audit_store::filters::{WEB_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
 use crate::sql_pattern::contains_pattern;
+use crate::routes::audit::AuditKind;
+use crate::routes::drill::{AuditDrill, DrillDown, DrillScope};
 use crate::routes::{ApiError, parse_workspace_ids};
 use crate::routes::analytics::{
     WebDashboardItem, WebDashboardPanel, WebDashboardQuery, WebDashboardSummary,
@@ -89,7 +91,7 @@ pub(crate) async fn web_dashboard_by_host(
     // by-host pivots fetch URLs to their host. The `operation = 'fetch'`
     // predicate is forced here even if the caller passed
     // `operation=search` — by-host on search rows is meaningless.
-    let host_expr = "split_part(split_part(w.query, '://', 2), '/', 1)";
+    let host_expr = crate::audit_store::filters::WEB_HOST_SQL;
     let mut sql = format!(
         "SELECT \
             {host_expr} AS key, \
@@ -127,10 +129,15 @@ pub(crate) async fn web_dashboard_by_host(
         ApiError::internal("failed to query web by-host")
     })?;
 
+    let web = web_drill(query, start, end);
     let total_requests = rows.first().map(|r| r.panel_total).unwrap_or(0);
     let items = rows
         .into_iter()
         .map(|r| WebDashboardItem {
+            drill_down: Some(DrillDown::audit(
+                r.requests,
+                AuditDrill { operation: Some("fetch".to_owned()), host: Some(r.key.clone()), ..web() },
+            )),
             key: r.key,
             requests: r.requests,
             errors: r.errors,
@@ -156,7 +163,7 @@ pub(crate) async fn web_dashboard_by_query(
 
     let mut sql = format!(
         "SELECT \
-            lower(trim(w.query)) AS key, \
+            {query_key} AS key, \
             COUNT(*)::BIGINT AS requests, \
             COUNT(*) FILTER ( \
                 WHERE g.status_code >= 400 OR w.error_category IS NOT NULL \
@@ -173,12 +180,14 @@ pub(crate) async fn web_dashboard_by_query(
            AND trim(w.query) != ''",
         join = crate::audit_store::filters::WEB_AUDIT_JOIN,
         window = window_sql(WEB_AUDIT_WINDOW, 1, 2),
+        query_key = crate::audit_store::filters::WEB_QUERY_KEY_SQL,
     );
     let filters = scope_filters(query, 3);
     sql.push_str(filters.where_sql());
     let next_idx = filters.next_bind_idx();
+    let query_key = crate::audit_store::filters::WEB_QUERY_KEY_SQL;
     sql.push_str(&format!(
-        " GROUP BY lower(trim(w.query)) \
+        " GROUP BY {query_key} \
           ORDER BY requests DESC, key \
           LIMIT ${next_idx}"
     ));
@@ -191,10 +200,15 @@ pub(crate) async fn web_dashboard_by_query(
         ApiError::internal("failed to query web by-query")
     })?;
 
+    let web = web_drill(query, start, end);
     let total_requests = rows.first().map(|r| r.panel_total).unwrap_or(0);
     let items = rows
         .into_iter()
         .map(|r| WebDashboardItem {
+            drill_down: Some(DrillDown::audit(
+                r.requests,
+                AuditDrill { operation: Some("search".to_owned()), web_query: Some(r.key.clone()), ..web() },
+            )),
             key: r.key,
             requests: r.requests,
             errors: r.errors,
@@ -254,10 +268,12 @@ pub(crate) async fn web_dashboard_by_user(
         ApiError::internal("failed to query web by-user")
     })?;
 
+    let web = web_drill(query, start, end);
     let total_requests = rows.first().map(|r| r.panel_total).unwrap_or(0);
     let items = rows
         .into_iter()
         .map(|r| WebDashboardItem {
+            drill_down: r.user_id.map(|id| DrillDown::audit(r.requests, AuditDrill { user_id: Some(id), ..web() })),
             key: r.key,
             requests: r.requests,
             errors: r.errors,
@@ -270,6 +286,16 @@ pub(crate) async fn web_dashboard_by_user(
         })
         .collect();
     Ok(WebDashboardPanel { items, total_requests })
+}
+
+/// The Audit list of the web rows a panel counts, before its own key.
+fn web_drill(query: &WebDashboardQuery, start: DateTime<Utc>, end: DateTime<Utc>) -> impl Fn() -> AuditDrill {
+    let scope = DrillScope {
+        user_id: query.user_id,
+        user_email: query.user_email.clone(),
+        ..DrillScope::window(start, end)
+    };
+    move || AuditDrill { kind: Some(AuditKind::Web), ..scope.audit() }
 }
 
 /// The scope filters shared by all four web-dashboard reads — user,

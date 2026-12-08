@@ -119,7 +119,7 @@
   }
 
   const caughtHref = $derived(
-    thref(slug, auditHref({ badges: 'tool_block_not_applied,modified_not_applied', days: '7' })),
+    thref(slug, auditHref({ badges: 'tool_block_not_applied,modified_not_applied', days: '7' }) /* drilldown-ok: a pointer to the week's not-applied rows, no figure */),
   );
   const where = $derived(
     'in every workspace that uses this profile' + (profile?.is_default ? ' or a Layered profile following it.' : '.'),

@@ -687,7 +687,7 @@
           {row}
           expanded={false}
           onToggle={() => goto(thref(slug, auditHref({ request_id: row.request_id })))}
-          onFilterUser={(email) => goto(thref(slug, auditHref({ search: email, ...linkScope })))}
+          onFilterUser={(email) => goto(thref(slug, auditHref({ search: email, ...linkScope }) /* drilldown-ok: a feed row's user, no figure */))}
         />
       {/each}
     </Panel>

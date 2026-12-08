@@ -15,7 +15,7 @@
   import { eventMetadata, eventRaw, eventTurn, assertNever } from '#lib/api-types.js';
   import type { LinkedSession } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { formatDuration, formatTokens, formatSpend, finishReasonColor, formatFinishReason } from '#lib/formatters.js';
+  import { formatDuration, formatTokens, formatSpend, finishReasonColor, formatFinishReason, formatErrorCategory, errorCategoryColor } from '#lib/formatters.js';
   import { summarizeTransforms, formatTelemetryDropped, type InjectionBlock } from '#lib/diff-utils.js';
   import { guardrailsTone } from '#lib/badges.js';
   import { m } from '#lib/paraglide/messages.js';
@@ -350,10 +350,30 @@
                       {formatFinishReason(meta.finish_reason)}
                     </span>
                   {/if}
+                  <!-- The turn's outcome when it failed: the category and the
+                       status the client was answered, the detail on hover. -->
+                  {#if meta.error_category}
+                    <span
+                      data-testid="turn-error"
+                      class="inline-flex items-center px-1.5 py-0.5 rounded-full border"
+                      style="color: {errorCategoryColor(meta.error_category)}; border-color: color-mix(in srgb, {errorCategoryColor(meta.error_category)} 30%, transparent); background-color: color-mix(in srgb, {errorCategoryColor(meta.error_category)} 8%, transparent)"
+                      title={meta.error_detail ?? undefined}
+                    >
+                      {formatErrorCategory(meta.error_category)}{#if meta.status_code && meta.status_code >= 400}&nbsp;{meta.status_code}{/if}
+                    </span>
+                  {/if}
                 {/if}
               </span>
               <div class="flex-1 border-t border-(--border)"></div>
             </div>
+            {#if meta?.error_category && meta.error_detail}
+              <p
+                data-testid="turn-error-detail"
+                class="mx-auto mt-0.5 max-w-3xl truncate text-center text-[10px] font-mono"
+                style="color: {errorCategoryColor(meta.error_category)}"
+                title={meta.error_detail}
+              >{meta.error_detail}</p>
+            {/if}
             <!-- Sub line: stats + labels + transforms -->
             {#if meta}
               <div class="flex items-center justify-center gap-2 mt-0.5">

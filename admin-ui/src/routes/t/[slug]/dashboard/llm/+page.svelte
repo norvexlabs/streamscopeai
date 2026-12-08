@@ -2,7 +2,7 @@
   import { toast } from '#lib/toast.svelte.js';
   import { extractError } from '#lib/api-helpers.js';
   import { adminApi } from '#lib/api-client.js';
-  import { auditHref, sessionsHref } from '#lib/deeplinks.js';
+  import { drillLink } from '#lib/drillLinks.svelte.js';
   import { fetchAllPages } from '#lib/api-helpers.js';
   import type {
     AppInfo,
@@ -25,7 +25,7 @@
   } from '#lib/formatters.js';
   import { spendUnitSummary } from '#lib/spend.js';
   import * as m from '#lib/paraglide/messages.js';
-  import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import { latencyCard, reliabilityCard } from '#lib/cardPresets.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
@@ -37,10 +37,6 @@
   import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
   import type { RowMeta } from '#lib/components/dashboard/BreakdownRow.svelte';
   import { tagMarkColor } from '#lib/components/TagBadge.svelte';
-
-  // Deep-links carry the dashboard's live scope (header workspace pin + period)
-  // so the audit/sessions list opens on exactly what this dashboard shows.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
 
   let stats = $state<UsageSummary>({
     total_requests: 0,
@@ -429,7 +425,7 @@
           sub: a.mode === 'observe' ? 'would save' : 'net saved',
           percent: max > 0 ? (a.lookups / max) * 100 : 0,
           meta: cacheRowMeta(a),
-          href: auditHref({ kind: 'llm', model: a.alias, ...linkScope }),
+          href: drillLink(a.drill_down),
           title: `View audit log for ${a.alias}`,
           mono: true,
           animateBar: true,
@@ -468,18 +464,14 @@
       getKey={(u) => u.user_id ?? u.user_email ?? u.key}
       getValue={(u) => u.requests}
       getRow={(user, max) => {
-        const userHref = user.user_email
-          ? sessionsHref({ user_email: user.user_email, ...linkScope })
-          : user.user_id
-            ? sessionsHref({ user_id: user.user_id, ...linkScope })
-            : undefined;
+        const userHref = drillLink(user.drill_down);
         return {
           label: user.key,
           value: formatCount(user.requests),
           percent: (user.requests / max) * 100,
           meta: llmRowMeta(user, { cache: true, err: true }),
           href: userHref,
-          title: userHref ? `View sessions for ${user.key}` : user.key,
+          title: userHref ? `View requests for ${user.key}` : user.key,
           mono: true,
           animateBar: true,
           barColor: tagMarkColor('violet'),
@@ -507,8 +499,8 @@
         value: formatCount(app.requests),
         percent: (app.requests / max) * 100,
         meta: llmRowMeta(app, { err: true }),
-        href: sessionsHref({ app_id: app.key, ...linkScope }),
-        title: `View sessions for ${appName(appRegistry, app.key) || app.key}`,
+        href: drillLink(app.drill_down),
+        title: `View requests for ${appName(appRegistry, app.key) || app.key}`,
         mono: true,
         animateBar: true,
         barColor: tagMarkColor('teal'),
@@ -536,9 +528,7 @@
         percent: (server.requests / max) * 100,
         meta: llmRowMeta(server),
         // The server's own dashboard, addressed by id like every server page.
-        href: server.server_id
-          ? `/dashboard/servers/${server.server_id}`
-          : auditHref({ kind: 'llm', upstream_server: server.key, ...linkScope }),
+        href: server.server_id ? `/dashboard/servers/${server.server_id}` : undefined,
         title: `Open the dashboard of ${server.key}`,
         mono: true,
         animateBar: true,
@@ -566,7 +556,7 @@
         value: formatCount(model.requests),
         percent: (model.requests / max) * 100,
         meta: llmRowMeta(model),
-        href: auditHref({ kind: 'llm', model: model.key, ...linkScope }),
+        href: drillLink(model.drill_down),
         title: `View audit log for model ${model.key}`,
         mono: true,
         animateBar: true,
@@ -585,7 +575,7 @@
       <BreakdownPanel
         title="Errors by category"
         action="All errors"
-        actionHref={auditHref({ error_category: '_any', ...linkScope })}
+        actionHref={drillLink(errorAnalytics.drill_down)}
         items={errorAnalytics.by_category}
         maxValue={errorAnalytics.total_errors}
         getKey={(c) => c.category}
@@ -598,7 +588,7 @@
             valueColor: color,
             sub: `${pct.toFixed(1)}%`,
             percent: pct,
-            href: auditHref({ error_category: cat.category, ...linkScope }),
+            href: drillLink(cat.drill_down),
             mono: true,
             animateBar: true,
             barColor: color,

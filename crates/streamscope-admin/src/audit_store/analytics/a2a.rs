@@ -5,6 +5,8 @@ use chrono::{DateTime, Utc};
 
 use crate::audit_store::filters::{A2A_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
+use crate::routes::audit::AuditKind;
+use crate::routes::drill::{AuditDrill, DrillDown, DrillScope, exact_app, exact_method, exact_value};
 use crate::routes::{ApiError, parse_workspace_ids};
 use crate::routes::analytics::{
     A2aBreakdownItem, A2aDashboardPanel, A2aDashboardQuery, A2aDashboardSummary,
@@ -56,7 +58,12 @@ pub(crate) async fn a2a_dashboard_summary(
             ApiError::internal("failed to query A2A dashboard summary")
         })?;
 
+    let guardrail_flagged = row.guardrail_flagged.unwrap_or(0);
     Ok(A2aDashboardSummary {
+        guardrail_drill_down: DrillDown::audit(
+            guardrail_flagged,
+            AuditDrill { has_guardrail: Some(true), ..a2a_drill(query, start, end) },
+        ),
         calls: row.calls.unwrap_or(0),
         agents: row.agents.unwrap_or(0),
         tasks: row.tasks.unwrap_or(0),
@@ -64,7 +71,7 @@ pub(crate) async fn a2a_dashboard_summary(
         unique_users: row.unique_users.unwrap_or(0),
         errors: row.errors.unwrap_or(0),
         blocked: row.blocked.unwrap_or(0),
-        guardrail_flagged: row.guardrail_flagged.unwrap_or(0),
+        guardrail_flagged,
         streamed: row.streamed.unwrap_or(0),
         p50_latency_ms: row.p50_latency_ms.unwrap_or(0.0),
         p95_latency_ms: row.p95_latency_ms.unwrap_or(0.0),
@@ -79,6 +86,31 @@ fn a2a_allowed_pivot(s: &str) -> bool {
         s,
         "ag.slug" | "a2.method" | "a2.task_state" | "g.user_id" | "g.app_id"
     )
+}
+
+/// The Audit list of the A2A calls the dashboard counts, before a figure's own
+/// filter.
+fn a2a_drill(query: &A2aDashboardQuery, start: DateTime<Utc>, end: DateTime<Utc>) -> AuditDrill {
+    let scope = DrillScope {
+        app_id: query.app_id.clone(),
+        user_id: query.user_id,
+        ..DrillScope::window(start, end)
+    };
+    AuditDrill { kind: Some(AuditKind::A2a), ..scope.audit() }
+}
+
+/// A panel row's list: the pivot's own column, exactly. `None` when the row
+/// names no id to filter on.
+fn a2a_row_drill(pivot_column: &'static str, key: &str, filter_id: Option<&str>, count: i64, base: AuditDrill) -> Option<DrillDown> {
+    let filters = match pivot_column {
+        "ag.slug" => AuditDrill { agent_slug: Some(key.to_owned()), ..base },
+        "a2.method" => AuditDrill { methods: Some(exact_method(key)?), ..base },
+        "a2.task_state" => AuditDrill { task_state: Some(exact_value(key)?), ..base },
+        "g.user_id" => AuditDrill { user_id: Some(uuid::Uuid::parse_str(filter_id?).ok()?), ..base },
+        "g.app_id" => AuditDrill { app: Some(exact_app(key)?), ..base },
+        _ => return None,
+    };
+    Some(DrillDown::audit(count, filters))
 }
 
 /// The dashboard's scope filters — app, user, workspaces — bound from
@@ -166,6 +198,13 @@ pub(crate) async fn a2a_dashboard_panel(
         items: rows
             .into_iter()
             .map(|r| A2aBreakdownItem {
+                drill_down: a2a_row_drill(
+                    pivot_column,
+                    &r.key,
+                    r.filter_id.as_deref(),
+                    r.call_count,
+                    a2a_drill(query, start, end),
+                ),
                 key: r.key,
                 filter_id: r.filter_id,
                 call_count: r.call_count,

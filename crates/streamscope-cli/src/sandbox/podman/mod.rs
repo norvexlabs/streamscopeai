@@ -404,29 +404,7 @@ async fn run_container(
         Err(_) => workspace.clone(),
     };
     let home = prepared.user.home.clone();
-    // The image names the home (its passwd), the project the workspace: each
-    // becomes a volume's container side, where podman reads `:` as options.
-    for (what, path) in [("the image's home for the agent user", &home), ("the workspace path", &workspace)] {
-        if !path.starts_with('/') || !config::container_path(path) {
-            bail!("{what}, {path:?}, is not a path the sandbox can mount (absolute, without `..`, `:` or `,`)");
-        }
-    }
-    // Two mounts on one path, or one inside the other: podman refuses the
-    // first, and the second hides one of them.
-    if config::overlaps(&workspace, &home) {
-        bail!(
-            "the workspace path {workspace} overlaps the agent's home {home} — name the image through a \
-             devcontainer.json (`\"devcontainer\"` in sandbox.json) with a `workspaceFolder` elsewhere"
-        );
-    }
-    // The state volumes, per client, keyed by the project (`state`).
-    if config::overlaps(&workspace, state::MOUNT) || config::overlaps(&home, state::MOUNT) {
-        bail!(
-            "the workspace path {workspace} or the agent's home {home} overlaps {}, where the sandbox keeps the \
-             tools' state — name another `workspaceFolder`",
-            state::MOUNT
-        );
-    }
+    check_mount_paths(&workspace, &home)?;
     let key = project_key(root);
     let planned = state::plan(spec, &key, &home, &run.run)?;
     if verbose {
@@ -1140,6 +1118,117 @@ pub fn prepare_project(
     Ok(())
 }
 
+/// The container paths a run and `ssai sandbox exec` mount: the image's home
+/// (its passwd) and the project's workspace each become a volume's container
+/// side, where podman reads `:` as options, and neither may overlap the other
+/// or the tools' state (`state::MOUNT`).
+fn check_mount_paths(workspace: &str, home: &str) -> Result<()> {
+    // The image names the home (its passwd), the project the workspace: each
+    // becomes a volume's container side, where podman reads `:` as options.
+    for (what, path) in [("the image's home for the agent user", home), ("the workspace path", workspace)] {
+        if !path.starts_with('/') || !config::container_path(path) {
+            bail!("{what}, {path:?}, is not a path the sandbox can mount (absolute, without `..`, `:` or `,`)");
+        }
+    }
+    // Two mounts on one path, or one inside the other: podman refuses the
+    // first, and the second hides one of them.
+    if config::overlaps(workspace, home) {
+        bail!(
+            "the workspace path {workspace} overlaps the agent's home {home} — name the image through a \
+             devcontainer.json (`\"devcontainer\"` in sandbox.json) with a `workspaceFolder` elsewhere"
+        );
+    }
+    // The state volumes, per client, keyed by the project (`state`).
+    if config::overlaps(workspace, state::MOUNT) || config::overlaps(home, state::MOUNT) {
+        bail!(
+            "the workspace path {workspace} or the agent's home {home} overlaps {}, where the sandbox keeps the \
+             tools' state — name another `workspaceFolder`",
+            state::MOUNT
+        );
+    }
+    Ok(())
+}
+
+/// `ssai sandbox exec`: run `argv` as `command`'s agent in the project at
+/// `root` — its image and user, its home volume and every client's state
+/// volume mounted where a run mounts them, the project's limits; no network,
+/// no guard, no engine, the project read-only, and none of a run's settings
+/// (environment, provisioned files): a look at the files. Refused before the
+/// client's first run there (no home to look at); the images are prepared
+/// first as for a run, so one a prune removed is built again. A run live on the project
+/// is left alone: the command never writes as the container's root. The
+/// command's exit code.
+pub fn exec(
+    root: &Path,
+    command: &str,
+    default_image: Option<&streamscope_client_templates::sandbox_image::DefaultImage>,
+    argv: Vec<String>,
+) -> Result<i32> {
+    use std::io::IsTerminal;
+    let config = read_config(root, default_image)?;
+    for note in &config.notes {
+        eprintln!("ssai: {note}");
+    }
+    // What a run checks first, before podman is asked anything.
+    preflight::run(false, config.limits.cpus.is_some())?;
+    let key = project_key(root);
+    let home_volume = home_volume(&key, command);
+    let names = volume_names()?;
+    if !names.contains(&home_volume) {
+        bail!(
+            "{command} has not run in the docker sandbox in {} yet — there is nothing of it to look at",
+            root.display()
+        );
+    }
+    if !plan::mountable(&root.to_string_lossy()) {
+        bail!("{} holds a `:` or `,`, which podman cannot mount", root.display());
+    }
+    // The images a run starts from: built again when a prune took them (the
+    // volumes kept), as before a run.
+    let npm = super::profiles::agent_for(command).and_then(|a| a.npm_package);
+    let prepared = prepare::prepare(root, &config, command, npm, false)?;
+    let prefix = format!("{}{key}-", state::VOLUME_PREFIX);
+    let state_volumes = names
+        .iter()
+        .filter_map(|n| n.strip_prefix(&prefix).map(|client| (n.clone(), format!("{}/{client}", state::MOUNT))))
+        .collect();
+    let workspace = workspace(&config, root);
+    check_mount_paths(&workspace, &prepared.user.home)?;
+    let facts = plan::ExecFacts {
+        image: prepared.image,
+        uid: prepared.user.uid,
+        gid: prepared.user.gid,
+        project: root.to_path_buf(),
+        workspace,
+        home_volume,
+        home: prepared.user.home,
+        state_volumes,
+        tty: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        limits: config.limits.clone(),
+        command: argv,
+    };
+    let status = std::process::Command::new("podman")
+        .args(plan::exec_argv(&facts))
+        .status()
+        .context("run podman")?;
+    // Killed by a signal: 128 + its number, as a shell reports it.
+    use std::os::unix::process::ExitStatusExt;
+    Ok(status.code().or_else(|| status.signal().map(|n| 128 + n)).unwrap_or(1))
+}
+
+/// Every podman volume of this user, by name.
+fn volume_names() -> Result<Vec<String>> {
+    let out = std::process::Command::new("podman")
+        .args(["volume", "ls", "--format", "{{.Name}}"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("list podman volumes")?;
+    if !out.status.success() {
+        bail!("could not list the sandbox's volumes — {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
+}
+
 /// `ssai sandbox status`: each project's images and volumes, with sizes.
 pub fn status() -> Result<()> {
     images::status()
@@ -1220,16 +1309,7 @@ fn prune_state(project: Option<&str>, state: &super::StatePrune) -> Result<()> {
 /// Remove, without force, every podman volume `selected` names; `what` names
 /// them in the count.
 fn remove_volumes(selected: impl Fn(&str) -> bool, what: &str) -> Result<()> {
-    let out = std::process::Command::new("podman")
-        .args(["volume", "ls", "--format", "{{.Name}}"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .context("list podman volumes")?;
-    if !out.status.success() {
-        bail!("could not list the sandbox's volumes — {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let names: Vec<String> =
-        String::from_utf8_lossy(&out.stdout).lines().filter(|n| selected(n)).map(str::to_string).collect();
+    let names: Vec<String> = volume_names()?.into_iter().filter(|n| selected(n)).collect();
     let mut failed = Vec::new();
     for name in &names {
         let out = std::process::Command::new("podman").args(["volume", "rm", name.as_str()]).stdin(std::process::Stdio::null()).output();

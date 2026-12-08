@@ -2,14 +2,15 @@
 	import { adminApi } from '#lib/api-client.js';
 	import { extractError } from '#lib/api-helpers.js';
 	import { thref } from '#lib/tenant.js';
-	import { auditHref, sessionsHref } from '#lib/deeplinks.js';
+	import { auditHref } from '#lib/deeplinks.js';
+	import { drillHref } from '#lib/drillLinks.svelte.js';
 	import type { PageProps } from './$types';
 
 	let { params }: PageProps = $props();
 
 	let slug = $derived(params.slug);
 	import type { components } from '#lib/generated/api-types.js';
-	import { consoleScope, currentPeriodQuery, currentWorkspaceQuery, dashboardScopeParams, dashboardWorkspaceParam } from '#lib/scope.svelte.js';
+	import { consoleScope, currentPeriodQuery, currentWorkspaceQuery, dashboardWorkspaceParam } from '#lib/scope.svelte.js';
 	import { usePeriodicLoad } from '#lib/hooks.svelte.js';
 	import { formatCount, formatCost, formatSpend } from '#lib/formatters.js';
 	import { accountingCurrency } from '#lib/currency.svelte.js';
@@ -22,15 +23,11 @@
 	import { upstreamAttention } from '#lib/endpoints.js';
 	import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
 
-	// Deep-links carry the dashboard's live scope (header workspace pin + period)
-	// so the audit/sessions list opens on exactly what this dashboard shows.
-	// Single-request focus links (`request_id`) are exempt — they target one row.
-	const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
-	// Workspace-only scope for the one surface NOT filtered by the header period:
-	// the persistent notification feed. Carrying the period there could open a
-	// window that excludes the very rows an item is about, stranding the link on
-	// an empty list. The attention tiles count over the period, so their links
-	// carry `linkScope`: the list opens on exactly the rows the tile counted.
+	// A figure's link is its `drill_down`: the list, query and window it was
+	// counted under. Workspace-only scope for the one link that is no figure:
+	// the persistent notification feed, NOT filtered by the header period.
+	// Carrying the period there could open a window that excludes the very rows
+	// an item is about, stranding the link on an empty list.
 	const linkWorkspace = $derived(dashboardWorkspaceParam(consoleScope.workspace));
 
 	type CrossTimeseriesResponse = components['schemas']['CrossTimeseriesResponse'];
@@ -269,13 +266,8 @@
 					: thref(slug, '/workspaces'),
 	);
 
-	// Alerts tile click-through: filter to the dominant severity so the
-	// destination list is non-empty. Major wins ties (more actionable).
-	const alertsHref = $derived(
-		attention && attention.alerts.major > 0
-			? thref(slug, sessionsHref({ alert_level: 'major', ...linkScope }))
-			: thref(slug, sessionsHref({ alert_level: 'minor', ...linkScope })),
-	);
+	// Alerts tile click-through: the sessions it counts, major and minor.
+	const alertsHref = $derived(attention ? thref(slug, drillHref(attention.alerts.drill_down)) : undefined);
 
 	// Stacked bar geometry for the timeseries chart.
 	const buckets = $derived(timeseries?.buckets ?? []);
@@ -363,7 +355,7 @@
 					slug,
 					n.target_id
 						? auditHref({ request_id: n.target_id })
-						: auditHref({ has_guardrail: 'true', ...linkWorkspace })
+						: auditHref({ has_guardrail: 'true', ...linkWorkspace }) // drilldown-ok: a notification, no figure: every flagged row of the workspaces
 				);
 			// Systematic expert-analysis failures are acted on from the Experts page
 			// (judge model / routing configuration).
@@ -416,7 +408,7 @@
 			severity={blockedSeverity}
 			subtitle={blockedSubtitle}
 			icon="blocked"
-			href={thref(slug, auditHref({ kind: 'llm', has_blocked: 'true', ...linkScope }))}
+			href={attention ? thref(slug, drillHref(attention.blocked.drill_down)) : undefined}
 		/>
 		<AttentionCard
 			{loading}
@@ -426,7 +418,7 @@
 			severity={guardrailSeverity}
 			subtitle={guardrailSubtitle}
 			icon="shield"
-			href={thref(slug, auditHref({ has_guardrail: 'true', ...linkScope }))}
+			href={attention ? thref(slug, drillHref(attention.guardrail.drill_down)) : undefined}
 		/>
 		<AttentionCard
 			{loading}
@@ -447,7 +439,7 @@
 			severity={errorsSeverity}
 			subtitle={errorsSubtitle}
 			icon="errorCircle"
-			href={thref(slug, auditHref({ error_category: '_any', ...linkScope }))}
+			href={attention ? thref(slug, drillHref(attention.errors.drill_down)) : undefined}
 		/>
 		<AttentionCard
 			{loading}
@@ -621,9 +613,7 @@
 						<span class="w-1.5 h-1.5 rounded-full bg-(--chart-2) shrink-0"></span>
 						<!-- The server's own dashboard, addressed by id like every server page. -->
 						<a
-							href={u.server_id
-								? thref(slug, `/dashboard/servers/${u.server_id}`)
-								: thref(slug, auditHref({ kind: 'llm', upstream_server: u.key, ...linkScope }))}
+							href={u.server_id ? thref(slug, `/dashboard/servers/${u.server_id}`) : undefined}
 							class="flex-1 min-w-0 text-sm text-(--text-primary) hover:text-(--accent) transition-colors truncate"
 						>
 							{u.key}
@@ -661,10 +651,9 @@
 					<li class="flex items-center gap-3 px-1">
 						<span class="w-1.5 h-1.5 rounded-full bg-(--chart-3) shrink-0"></span>
 						<!-- The audit log of every call to this upstream — what the panel
-						     counts. Not the tool-call log: it lists tools/call only, so an
-						     upstream busy with list/resource/prompt calls would show empty. -->
+						     counts. -->
 						<a
-							href={thref(slug, auditHref({ kind: 'mcp', upstream_server_id: u.key, ...linkScope }))}
+							href={u.drill_down ? thref(slug, drillHref(u.drill_down)) : undefined}
 							class="flex-1 min-w-0 text-sm text-(--text-primary) hover:text-(--accent) transition-colors truncate"
 						>
 							{server?.name ?? u.key.slice(0, 8)}
@@ -701,7 +690,7 @@
 					<li class="flex items-center gap-3 px-1">
 						<span class="w-1.5 h-1.5 rounded-full bg-(--chart-5) shrink-0"></span>
 						<a
-							href={thref(slug, auditHref({ kind: 'a2a', agent_slug: a.key, ...linkScope }))}
+							href={a.drill_down ? thref(slug, drillHref(a.drill_down)) : undefined}
 							class="flex-1 min-w-0 text-sm text-(--text-primary) hover:text-(--accent) transition-colors truncate"
 						>
 							{a.key}

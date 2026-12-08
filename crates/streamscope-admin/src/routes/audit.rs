@@ -79,7 +79,7 @@ fn turn_metadata(
 /// rows from the `web_audit` partition (one per dispatched call,
 /// including substitution-loop children); `kind=all` runs every query
 /// server-side and merges by `timestamp DESC`.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditKind {
     #[default]
@@ -105,9 +105,31 @@ pub struct AuditQuery {
     workspace_ids: Option<WorkspaceIds>,
     pub user_email: Option<String>,
     pub model: Option<String>,
+    /// LLM-side: the model that served the request, exactly — a dashboard's
+    /// per-model figure.
+    pub model_used: Option<String>,
+    /// LLM-side: the model the client asked for (an alias), exactly — a
+    /// dashboard's per-alias figure.
+    pub model_requested: Option<String>,
+    /// A piece of the app's id or registry name, case ignored.
     pub app_id: Option<String>,
+    /// One app id, exactly — a dashboard's per-app figure; `_none` for the
+    /// requests no client was detected on (a client sending `X-App-Id: _none`
+    /// is counted with them in the usage breakdown, and not listed here).
+    pub app: Option<String>,
     pub finish_reason: Option<String>,
+    /// One category, `_any` (every failed request) or `_none` (every request
+    /// that did not fail).
     pub error_category: Option<String>,
+    /// LLM-side media: `_any` (any media call or chat media), a category —
+    /// `image`, `audio`, `video` (the endpoint's calls and the chat requests
+    /// carrying that media), `embedding`, `document` — an endpoint
+    /// (`embeddings`, `image_generation`, `image_edit`, `image_variation`,
+    /// `audio_speech`, `audio_transcription`, `audio_translation`,
+    /// `video_generation`), a chat request's media (`image_input`,
+    /// `image_output`, `audio_input`, `video_input`, `document_input`) or
+    /// `unknown` (a media call on an endpoint not listed). Another value
+    /// matches nothing.
     pub media_type: Option<String>,
     /// Inclusive window start (RFC3339).
     pub start: Option<chrono::DateTime<chrono::Utc>>,
@@ -129,28 +151,34 @@ pub struct AuditQuery {
     /// Row family to return. Default `llm`; `mcp` returns MCP gateway rows;
     /// `all` interleaves both by timestamp.
     pub kind: Option<AuditKind>,
-    /// MCP-side method filter (comma-separated). Whitelisted at the handler
-    /// level. The Tool Calls feed (`/tool-calls`) sends
-    /// `methods=tools/call,resources/read,prompts/get` to narrow `kind=mcp`
-    /// to the three caller-addressable methods. Empty / unset means no
-    /// filter. Ignored on the LLM side.
+    /// MCP or A2A methods (comma-separated), each matched exactly against the
+    /// row's recorded method (`tools/call`, `prompts/list`, `SendMessage`);
+    /// values over 256 bytes are no method. Empty / unset means no filter.
+    /// Excludes LLM and web rows.
     pub methods: Option<String>,
     /// MCP-side: filter to a single canonical `tool_id` (from the field-
     /// profile registry). Used by Top-Tools deep-links from the dashboards.
     pub tool_id: Option<String>,
     /// MCP-side: filter to a single resource URI. Substring match.
     pub resource_uri: Option<String>,
+    /// MCP-side: one resource URI, exactly — a dashboard's per-resource figure.
+    pub resource: Option<String>,
     /// MCP-side: filter to a single prompt id. Exact match.
     pub prompt_id: Option<String>,
     /// MCP-side: filter to one virtual server (mount slug → UUID via
     /// `mcp_virtual_servers.id`). Used by Top-Endpoints deep-links.
     pub virtual_server_id: Option<Uuid>,
-    /// MCP-side: filter to one upstream server (`mcp_upstream_servers.id`).
-    /// Used by Top-Upstreams deep-links.
+    /// One upstream server by id: on MCP rows an `mcp_upstream_servers.id`, on
+    /// LLM rows an `upstream_servers.id` — a dashboard's per-server figure.
     pub upstream_server_id: Option<Uuid>,
-    /// LLM-side: filter to one upstream server by name (joined via
-    /// `upstream_servers.name`). Used by the LLM dashboard Top-Servers
-    /// deep-link.
+    /// Web-side: a fetch's host, exactly — the Web dashboard's per-host figure.
+    pub host: Option<String>,
+    /// Web-side: a search's query, exactly but for case and surrounding
+    /// spaces — the Web dashboard's per-query figure.
+    pub web_query: Option<String>,
+    /// LLM-side: a server's whole name, case ignored, that server alone;
+    /// any other text, every server whose name contains it (joined via
+    /// `upstream_servers.name`).
     pub upstream_server: Option<String>,
     /// LLM-side: filter to one wire protocol (`chat_completions` /
     /// `responses` / `anthropic_messages` / `google_gemini`). Bound on
@@ -187,11 +215,71 @@ pub struct AuditQuery {
     pub badges: Option<BadgeCodes>,
     /// The API key the request authenticated with. Applies to every `kind`.
     pub key_id: Option<Uuid>,
+    /// LLM-side: what the response cache did — a dashboard's cache figure.
+    pub cache: Option<AuditCacheFilter>,
+    /// LLM-side: the cache mode the request ran under.
+    pub cache_mode: Option<AuditCacheMode>,
     /// Order of the page. Default `newest`. `latency` needs one `kind` (not
     /// `all`), `cost` and `tokens` the `llm` kind (`sort_unsupported_for_kind`);
     /// none but `newest` takes a search term (`sort_unsupported_with_search`),
     /// and each needs a `start` within 31 days of its `end` (`sort_needs_window`).
     pub sort: Option<AuditSort>,
+}
+
+/// The audit list's response-cache filter (LLM rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditCacheFilter {
+    /// Served from the cache.
+    Hit,
+    /// Not served from the cache: a miss, an observed hit, a bypass, or a
+    /// request on an alias with no cache.
+    NotHit,
+    /// Looked up in the cache: a request on a cached alias the client did not
+    /// opt out of — the cache analytics' lookups.
+    LookedUp,
+}
+
+impl AuditCacheFilter {
+    /// The filter's predicate over `llm_audit` aliased `a`.
+    pub fn predicate(self) -> &'static str {
+        match self {
+            AuditCacheFilter::Hit => "a.cache_outcome = 'hit'",
+            AuditCacheFilter::NotHit => "a.cache_outcome IS DISTINCT FROM 'hit'",
+            AuditCacheFilter::LookedUp => "a.cache_mode IS NOT NULL AND a.cache_outcome <> 'bypass'",
+        }
+    }
+}
+
+/// The audit list's cache-mode filter (LLM rows): the mode in force when the
+/// request ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditCacheMode {
+    Exact,
+    Semantic,
+    Observe,
+}
+
+impl AuditCacheMode {
+    /// The filter's predicate over `llm_audit` aliased `a`.
+    pub fn predicate(self) -> &'static str {
+        match self {
+            AuditCacheMode::Exact => "a.cache_mode = 'exact'",
+            AuditCacheMode::Semantic => "a.cache_mode = 'semantic'",
+            AuditCacheMode::Observe => "a.cache_mode = 'observe'",
+        }
+    }
+
+    /// The mode a stored `cache_mode` names, if any.
+    pub fn from_stored(s: &str) -> Option<Self> {
+        match s {
+            "exact" => Some(AuditCacheMode::Exact),
+            "semantic" => Some(AuditCacheMode::Semantic),
+            "observe" => Some(AuditCacheMode::Observe),
+            _ => None,
+        }
+    }
 }
 
 /// The order of an audit page: newest first, or the largest figure first
@@ -1908,6 +1996,29 @@ impl SessionSort {
     }
 }
 
+/// The session lists' alert filter: one stored level, or `major_or_minor`
+/// (an alert someone should look at, the Overview's Alerts figure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAlertFilter {
+    Major,
+    Minor,
+    Info,
+    MajorOrMinor,
+}
+
+impl SessionAlertFilter {
+    /// The stored `sessions.alert_level` values it matches.
+    pub fn levels(self) -> &'static [&'static str] {
+        match self {
+            SessionAlertFilter::Major => &["major"],
+            SessionAlertFilter::Minor => &["minor"],
+            SessionAlertFilter::Info => &["info"],
+            SessionAlertFilter::MajorOrMinor => &["major", "minor"],
+        }
+    }
+}
+
 #[derive(Deserialize, IntoParams, Default)]
 #[into_params(parameter_in = Query)]
 pub struct SessionListQuery {
@@ -1932,13 +2043,15 @@ pub struct SessionListQuery {
     /// (comma-separated). An unknown code is a 400.
     #[param(value_type = Option<String>)]
     pub badges: Option<BadgeCodes>,
-    /// Sessions whose alert is exactly this level.
-    pub alert_level: Option<streamscope_core::audit::AlertLevel>,
+    /// Sessions whose alert is this level — `major_or_minor` either of the
+    /// two, as the Overview's Alerts figure counts them.
+    pub alert_level: Option<SessionAlertFilter>,
     /// Filter sessions updated after this timestamp (RFC3339).
     pub updated_since: Option<chrono::DateTime<chrono::Utc>>,
     /// Filter sessions updated before this timestamp (RFC3339).
     pub updated_before: Option<chrono::DateTime<chrono::Utc>>,
-    /// Filter by app_id (agent type, e.g. "opencode", "claude-code").
+    /// A piece of the session's app id or of its name in the app registry,
+    /// case ignored ("code rev" finds `open-code-review`).
     pub app_id: Option<String>,
     /// Exclude sessions from this user email (exact match). Caller-supplied;
     /// no default exclusion is applied server-side.
@@ -2181,6 +2294,12 @@ pub struct ConversationSummary {
     /// then stated in different denominations and no single figure states them.
     pub spend: Option<SpendTotal>,
     pub duration_ms: i64,
+    /// When the first LLM turn was sent; `null` for a session with no LLM
+    /// turn (MCP-only, A2A-only), like every other figure here.
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the last LLM turn's answer ended (its send time plus its total
+    /// latency): `started_at` plus `duration_ms`.
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -2746,18 +2865,17 @@ pub async fn get_session_conversation_impl(
     let key_prefix = key_prefix.or(session_identity.key_prefix);
     let workspace_name = workspace_name.or(session_identity.workspace_name);
 
-    let first_ts = rows
-        .first()
-        .map(|r| r.timestamp.timestamp_millis())
-        .unwrap_or(0);
-    // Zero for a session with no LLM turns — every field of the summary is
-    // LLM-denominated, so an MCP/A2A-only timeline reports zeros throughout
-    // rather than borrowing figures from a different measurement.
-    let duration_ms = rows
+    // Zero (and no start or end) for a session with no LLM turns — every field
+    // of the summary is LLM-denominated, so an MCP/A2A-only timeline reports
+    // zeros throughout rather than borrowing figures from a different
+    // measurement.
+    let started_at = rows.first().map(|r| r.timestamp);
+    let ended_at = rows
         .last()
-        .map(|last_row| {
-            (last_row.timestamp.timestamp_millis() + last_row.latency_total_ms.unwrap_or(0)) - first_ts
-        })
+        .map(|r| r.timestamp + chrono::Duration::milliseconds(r.latency_total_ms.unwrap_or(0)));
+    let duration_ms = started_at
+        .zip(ended_at)
+        .map(|(start, end)| (end - start).num_milliseconds())
         .unwrap_or(0);
 
     // Only needed to denominate a zero — a conversation whose turns carry no
@@ -2787,6 +2905,8 @@ pub async fn get_session_conversation_impl(
             )
         },
         duration_ms,
+        started_at,
+        ended_at,
     };
 
     let format_str = match format {

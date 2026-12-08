@@ -4,7 +4,9 @@
   import { toast } from '#lib/toast.svelte.js';
   import { page } from '$app/state';
   import { scopeHref } from '#lib/tenant.js';
-  import { auditHref } from '#lib/deeplinks.js';
+  import { drillTargetHref } from '#lib/deeplinks.js';
+  import { consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
+  import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { formatCount, formatDuration } from '#lib/formatters.js';
   import type { A2aAgentRow } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -42,29 +44,40 @@
 
   let slug = $derived(params.slug);
 
+  // Monotonic load token: a reload, a toggle and a save each load; only the
+  // latest load writes.
+  let loadGen = 0;
+  let loaded = false;
   async function loadAgents() {
-    loading = true;
+    const gen = ++loadGen;
+    // The placeholder on the first load only: a reload keeps the list shown.
+    loading = !loaded;
     loadError = '';
     const [list, panel, settings] = await Promise.all([
       adminApi.GET('/api/v1/admin/a2a/agents', { params: { query: { limit: 200 } } }),
+      // Over every non-Agent workspace, as the Audit list its rows open reads
+      // when no workspace is named (this page has no workspace selector).
       adminApi.GET('/api/v1/admin/a2a/dashboard/by-agent', {
-        params: { query: { days: 7, limit: 100 } },
+        params: { query: { days: 7, limit: 100, ...workspaceIdsQuery(undefined, consoleScope.workspaces) } },
       }),
       adminApi.GET('/api/v1/admin/settings'),
     ]);
+    if (gen !== loadGen) return;
     if (list.error) {
       loadError = extractError(list.error);
     } else if (list.data) {
       agents = list.data.items;
     }
-    traffic = Object.fromEntries((panel.data?.items ?? []).map((i) => [i.key, i]));
-    proxyUrl = (extractInheritedDefaults(settings.data).proxy_public_url ?? '').replace(/\/$/, '');
+    // A failed read keeps what was shown.
+    if (panel.data) traffic = Object.fromEntries(panel.data.items.map((i) => [i.key, i]));
+    if (settings.data) proxyUrl = (extractInheritedDefaults(settings.data).proxy_public_url ?? '').replace(/\/$/, '');
     loading = false;
+    loaded = true;
   }
 
-  $effect(() => {
-    void loadAgents();
-  });
+  // Reloaded when the workspace list arrives (or changes), as the by-agent
+  // figures read every non-Agent workspace of it; one load at a time.
+  usePeriodicLoad(loadAgents);
 
   // What the gateway publishes for this agent — the two URLs an admin hands to a
   // user. The card URL is where a client discovers the agent; the mount is where
@@ -257,10 +270,14 @@
              actually reaching it, and whether it is answering. -->
         <div class="flex items-center gap-4 text-xs text-(--text-secondary) flex-wrap">
           {#if t}
-            <a
-              href={scopeHref(slug, page.url.pathname, auditHref({ kind: 'a2a', agent_slug: row.slug, days: '7' }))}
-              class="text-(--accent) hover:text-(--accent-hover)"
-            >{formatCount(t.call_count)} {t.call_count === 1 ? 'call' : 'calls'} · 7d</a>
+            {#if t.drill_down}
+              <a
+                href={scopeHref(slug, page.url.pathname, drillTargetHref(t.drill_down))}
+                class="text-(--accent) hover:text-(--accent-hover)"
+              >{formatCount(t.call_count)} {t.call_count === 1 ? 'call' : 'calls'} · 7d</a>
+            {:else}
+              <span>{formatCount(t.call_count)} {t.call_count === 1 ? 'call' : 'calls'} · 7d</span>
+            {/if}
             {#if t.error_count > 0}
               <span class="text-(--error)">{formatCount(t.error_count)} errors</span>
             {/if}

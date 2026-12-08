@@ -10,6 +10,7 @@
  * is never rendered in a denomination it was not stated in.
  */
 import { getLocale } from '#lib/paraglide/runtime.js';
+import { NO_APP } from '#lib/filter-values.js';
 import * as m from '#lib/paraglide/messages.js';
 import { accountingCurrency } from '#lib/currency.svelte.js';
 
@@ -275,6 +276,27 @@ export function formatDateTime(dateStr: string | null | undefined): string {
   });
 }
 
+/** A span between two instants, the parts they share stated once: "Dec 7,
+ *  2:02 – 3:40 PM" within a day, "Dec 7, 11:50 PM – Dec 8, 12:10 AM" across
+ *  days; the year appears only when the span does not lie in the current one.
+ *  `timeZone` is for tests: the viewer's own zone otherwise. */
+export function formatTimeSpan(start: string, end: string, now: Date = new Date(), timeZone?: string): string {
+  const a = new Date(start);
+  const b = new Date(end);
+  const yearOf = (d: Date) => Number(new Intl.DateTimeFormat('en', { year: 'numeric', timeZone }).format(d));
+  const thisYear = yearOf(now);
+  const fmt = new Intl.DateTimeFormat(localeTag(), {
+    ...(yearOf(a) !== thisYear || yearOf(b) !== thisYear ? { year: 'numeric' } : {}),
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZone,
+  });
+  // An end before its start is not a span: the start alone.
+  return b.getTime() > a.getTime() ? fmt.formatRange(a, b) : fmt.format(a);
+}
+
 /**
  * Format price with full precision (for rate tables and per-request costs).
  * Unlike formatCost, this never rounds to "<$0.01" — exact values matter.
@@ -397,6 +419,7 @@ export function daysToDateRange(days: number, now: Date = new Date()): { start: 
 /** Look up app name from registry map */
 export function appName(registry: { get(key: string): { name?: string } | undefined }, id: string | null): string {
   if (!id) return '';
+  if (id === NO_APP) return m.browse_app_none();
   return registry.get(id)?.name || id;
 }
 

@@ -16,6 +16,8 @@ use axum::extract::{Query, State};
 use axum::Json;
 use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
+
+use super::drill::DrillDown;
 use uuid::Uuid;
 
 use utoipa::{IntoParams, ToSchema};
@@ -35,7 +37,7 @@ use crate::routes::{
 };
 
 /// The `risk` a tool-inventory list can narrow to.
-#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolRiskFilter {
     Safe,
@@ -59,15 +61,19 @@ impl ToolRiskFilter {
 }
 
 /// The `outcome` a tool-call feed can narrow to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallOutcome {
     Ok,
     Blocked,
-    /// A call policy would have blocked, which ran: an out-of-band exchange's.
+    /// What policy would have done and did not: a call it would have blocked
+    /// (`would_block`) or a result it would have redacted.
     NotApplied,
     Redacted,
     ArgsModified,
+    /// A call policy would have blocked and did not — the Tools dashboard's
+    /// per-tool "would block" figure.
+    WouldBlock,
 }
 
 /// Default lookback window (days) for usage analytics. Public so sibling
@@ -223,6 +229,8 @@ pub struct UsageBreakdown {
 
 #[derive(Serialize, ToSchema)]
 pub struct BreakdownEntry {
+    /// The group: a provider, a model, or an app id — `_none` for the
+    /// requests no client was detected on, the App filter's value for them.
     pub key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_key: Option<String>,
@@ -260,6 +268,10 @@ pub struct BreakdownEntry {
     /// dashboard, which is addressed by id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_id: Option<Uuid>,
+    /// The requests `requests` counts, for the dimensions a dashboard links
+    /// (user, server, app, model); absent for the others and for a group with
+    /// no key to filter on (no user, no model).
+    pub drill_down: Option<DrillDown>,
 }
 
 #[utoipa::path(
@@ -311,6 +323,7 @@ pub struct ToolInventoryQuery {
     pub start: Option<DateTime<Utc>>,
     /// Exclusive window end (RFC3339).
     pub end: Option<DateTime<Utc>>,
+    /// A piece of the app id or of its name in the app registry, case ignored.
     pub app_id: Option<String>,
     pub user_id: Option<Uuid>,
     /// Case-insensitive substring on `tool_name` or resolved `tool_id`.
@@ -349,12 +362,20 @@ pub struct ToolEntry {
     /// Drives the card's border accent and the `?risk=` row filter; the UI
     /// renders the per-risk breakdown via the *_count fields below.
     pub risk_level: String,
+    /// Calls that ran — a call policy stopped in an answer is in
+    /// `blocked_count` alone, and in no per-risk count.
     pub call_count: i64,
+    /// Calls policy stopped in an answer — the rows the tool-call feed lists
+    /// as blocked.
     pub blocked_count: i64,
-    /// What policy would have blocked and nothing stopped in an out-of-band
-    /// exchange, a tool it removed from a request or a call in an answer, entry
-    /// for entry as `blocked_count` counts them: not in `blocked_count`.
+    /// Calls in an answer policy would have stopped and nothing did (an
+    /// out-of-band exchange, an observing policy): not in `blocked_count`.
     pub not_applied_count: i64,
+    /// Times policy removed the tool from a request: no call reached the
+    /// model, so the tool-call feed has no row for it.
+    pub removed_count: i64,
+    /// Times policy would have removed the tool from a request and did not.
+    pub would_remove_count: i64,
     /// Calls classified `safe` in the window.
     pub safe_count: i64,
     /// Calls classified `caution`.
@@ -371,6 +392,29 @@ pub struct ToolEntry {
     pub rule_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_description: Option<String>,
+    /// The tool-call rows each figure counts. `removed_count` and
+    /// `would_remove_count` have none: no call of a removed tool reached the
+    /// model.
+    pub drill_downs: ToolDrillDowns,
+}
+
+/// A tool card's figures, each as the Tool Calls list it opens.
+#[derive(Serialize, ToSchema)]
+pub struct ToolDrillDowns {
+    /// Every call of the tool: `call_count` and `blocked_count` together.
+    pub calls: DrillDown,
+    /// `danger_count`.
+    pub danger: DrillDown,
+    /// `blocked_count`.
+    pub blocked: DrillDown,
+    /// `not_applied_count`.
+    pub would_block: DrillDown,
+    /// `caution_count`.
+    pub caution: DrillDown,
+    /// `unknown_count`.
+    pub unknown: DrillDown,
+    /// `safe_count`.
+    pub safe: DrillDown,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -919,7 +963,7 @@ fn format_compact_value(v: &serde_json::Value, max_len: usize) -> String {
 /// The row families of the tool-calls feed: a tool call is made over LLM
 /// tool use, MCP or the built-in Web tool. An agent call (A2A) is not a tool
 /// call, so `a2a` is not a value here — the audit list carries those.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallKind {
     Llm,
@@ -940,6 +984,8 @@ pub struct ToolCallsQuery {
     pub days: Option<i32>,
     pub start: Option<DateTime<Utc>>,
     pub end: Option<DateTime<Utc>>,
+    /// A piece of the call's app id or of its name in the app registry, case
+    /// ignored.
     pub app_id: Option<String>,
     pub user_id: Option<Uuid>,
     pub user_email: Option<String>,
@@ -951,12 +997,20 @@ pub struct ToolCallsQuery {
     /// instead — see `/tool-calls/+page.svelte` for the resolver.
     pub request_id: Option<Uuid>,
     // ── LLM-specific filters ───────────────────────────────────────────
+    /// A piece of the call's tool name, case ignored.
     pub tool_name: Option<String>,
+    /// The call's tool name, exactly — a dashboard's per-tool figure.
+    pub tool: Option<String>,
     /// What happened to the call.
     pub outcome: Option<ToolCallOutcome>,
+    /// The call's risk level, as the Tools dashboard's per-risk figures count
+    /// it; `blocked` is a call policy stopped, whatever its risk.
+    pub risk: Option<ToolRiskFilter>,
     // ── MCP-specific filters ───────────────────────────────────────────
     pub tool_id: Option<String>,
     pub resource_uri: Option<String>,
+    /// One resource URI, exactly — a dashboard's per-resource figure.
+    pub resource: Option<String>,
     pub prompt_id: Option<String>,
     pub virtual_server_id: Option<Uuid>,
     pub upstream_server_id: Option<Uuid>,
@@ -1112,6 +1166,7 @@ pub async fn tool_calls(
         query.methods = methods;
         query.tool_id = q.tool_id.clone();
         query.resource_uri = q.resource_uri.clone();
+        query.resource = q.resource.clone();
         query.prompt_id = q.prompt_id.clone();
         query.virtual_server_id = q.virtual_server_id;
         query.upstream_server_id = q.upstream_server_id;
@@ -1361,6 +1416,23 @@ async fn collect_tool_invocations(
     let field_profiles = load_field_profiles(db.conn()).await;
     let mcp_names = load_mcp_tool_names(db.conn()).await;
     let tool_name_filter = query.tool_name.as_ref().map(|s| s.to_ascii_lowercase());
+    // The risk filter, on a row's risk level and outcomes.
+    // A risk level is a call that ran: a call policy stopped is `blocked`
+    // whatever its risk, as the Tools dashboard counts them (its per-risk
+    // figures read the answer's calls, which a stopped call is not among).
+    let risk_passes = |risk_level: &str, outcomes: &[String]| {
+        let stopped = outcomes.iter().any(|o| o.starts_with("blocked_"));
+        match query.risk {
+            None => true,
+            Some(ToolRiskFilter::Blocked) => stopped,
+            Some(level) => !stopped && risk_level == level.as_str(),
+        }
+    };
+    // Both name filters, as one test: a piece of the name, and the whole name.
+    let name_passes = |name: &str| {
+        tool_name_filter.as_ref().is_none_or(|f| name.to_ascii_lowercase().contains(f))
+            && query.tool.as_ref().is_none_or(|t| name == t)
+    };
     let outcome_filter = query.outcome;
     // The term the SQL binds, folded like ILIKE folds, so what the SQL
     // admitted (a non-ASCII or NUL-bearing term included) is what is tested here.
@@ -1694,9 +1766,7 @@ async fn collect_tool_invocations(
                 }
                 let call_place = place;
                 place += 1;
-                if let Some(f) = &tool_name_filter
-                    && !name.to_ascii_lowercase().contains(f)
-                {
+                if !name_passes(name) {
                     continue;
                 }
                 if some_call_matches && !call_hit {
@@ -1750,12 +1820,16 @@ async fn collect_tool_invocations(
                         }
                         ToolCallOutcome::Redacted => outcomes.iter().any(|o| o == "redacted"),
                         ToolCallOutcome::ArgsModified => outcomes.iter().any(|o| o == "args_modified"),
+                        ToolCallOutcome::WouldBlock => outcomes.iter().any(|o| o == "not_applied_response"),
                     };
                     if !matches {
                         continue;
                     }
                 }
 
+                if !risk_passes(&risk.risk, &outcomes) {
+                    continue;
+                }
                 invocations.push(ToolInvocation {
                     invocation_id: format!("{}:{}", r.request_id, call_place),
                     tool_name: name.clone(),
@@ -1800,12 +1874,14 @@ async fn collect_tool_invocations(
             } else {
                 ("blocked_response", ToolCallOutcome::Blocked)
             };
-            if let Some(f) = &tool_name_filter
-                && !info.name.to_ascii_lowercase().contains(f)
-            {
+            if !name_passes(&info.name) {
                 continue;
             }
-            if outcome_filter.is_some_and(|of| of != phase_outcome) {
+            // A record not applied is a call policy would have blocked.
+            let outcome_passes = |of: ToolCallOutcome| {
+                of == phase_outcome || (of == ToolCallOutcome::WouldBlock && phase_outcome == ToolCallOutcome::NotApplied)
+            };
+            if outcome_filter.is_some_and(|of| !outcome_passes(of)) {
                 continue;
             }
             // The same rule as the ToolCall branch above: narrow to the blocked
@@ -1814,6 +1890,9 @@ async fn collect_tool_invocations(
                 && some_call_matches
                 && !blocked_matches(info, term)
             {
+                continue;
+            }
+            if !risk_passes("blocked", &[phase_tag.to_string()]) {
                 continue;
             }
             let synthetic_block = Some(Box::new(crate::conversation::ToolCallBlock::of_record(at, info)));
@@ -1882,6 +1961,7 @@ pub struct TimeseriesQuery {
     /// Exclusive window end (RFC3339).
     pub end: Option<DateTime<Utc>>,
     pub user_id: Option<Uuid>,
+    /// A piece of the app id or of its name in the app registry, case ignored.
     pub app_id: Option<String>,
     pub model: Option<String>,
     /// Comma-separated workspace ids to include (UUIDs). Omit for all workspaces.
@@ -1990,6 +2070,8 @@ pub struct TopUserEntry {
     /// `null` when this user's window straddles a change of the accounting
     /// currency.
     pub spend: Option<SpendTotal>,
+    /// The requests `request_count` counts.
+    pub drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -2006,11 +2088,15 @@ pub struct TopKeyEntry {
     pub spend: Option<SpendTotal>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub workspace_name: Option<String>,
+    /// The requests `request_count` counts.
+    pub drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct DormantKeyEntry {
     pub key_id: Uuid,
+    /// The key's owner: the Users page lists the key under them.
+    pub user_id: Uuid,
     pub key_name: Option<String>,
     pub key_prefix: String,
     pub user_email: Option<String>,
@@ -2022,6 +2108,8 @@ pub struct DormantKeyEntry {
 #[derive(Serialize, ToSchema)]
 pub struct ExpiringKeyEntry {
     pub key_id: Uuid,
+    /// The key's owner: the Users page lists the key under them.
+    pub user_id: Uuid,
     pub key_name: Option<String>,
     pub key_prefix: String,
     pub user_email: Option<String>,
@@ -2097,6 +2185,8 @@ pub struct ProtocolStats {
     /// What this protocol's requests cost, and in which currency. `null` when
     /// the window straddles a change of the tenant's accounting currency.
     pub spend: Option<SpendTotal>,
+    /// The requests `inbound_count` counts.
+    pub drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -2163,6 +2253,9 @@ pub struct ErrorCategoryEntry {
     pub category: String,
     pub count: i64,
     pub latest_at: DateTime<Utc>,
+    /// The failed requests `count` counts, of every kind.
+    #[sqlx(skip)]
+    pub drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, sqlx::FromRow, ToSchema)]
@@ -2181,6 +2274,8 @@ pub struct ModelErrorEntry {
 #[derive(Serialize, ToSchema)]
 pub struct ErrorAnalytics {
     pub total_errors: i64,
+    /// The failed requests `total_errors` counts, of every kind.
+    pub drill_down: DrillDown,
     pub by_category: Vec<ErrorCategoryEntry>,
     pub by_status_code: Vec<StatusCodeEntry>,
     pub by_model: Vec<ModelErrorEntry>,
@@ -2715,6 +2810,10 @@ impl MediaAnalyticsQuery {
 /// (e.g. image has generation=text→image and vision=image→text).
 #[derive(Serialize, ToSchema)]
 pub struct MediaAnalyticsResponse {
+    /// The requests with media of either kind, each once (the audit's
+    /// `media_type=_any`); a chat request with media of two kinds is one
+    /// request here and a figure under each kind below.
+    pub total_requests: i64,
     /// Per-direction stats (e.g. "image_generation", "image_vision", "audio_speech", "audio_transcription")
     pub directions: Vec<MediaDirectionStat>,
     /// Top users with per-type request counts
@@ -2723,9 +2822,12 @@ pub struct MediaAnalyticsResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct MediaDirectionStat {
-    /// Media category: "image", "audio", "embedding", "video"
+    /// Media category: "image", "audio", "embedding", "video", "document"
     pub category: String,
-    /// Direction: "generation", "vision", "speech", "transcription", "encode"
+    /// Direction: "generation", "edit", "variation", "vision" (a chat
+    /// request's image or video), "output" (an image a chat model generated),
+    /// "speech", "transcription", "translation", "input" (a chat request's
+    /// audio or document), "encode"
     pub direction: String,
     /// Human label: "text→image", "image→text", etc.
     pub label: String,
@@ -2735,12 +2837,16 @@ pub struct MediaDirectionStat {
     /// window straddles a change of the tenant's accounting currency.
     pub spend: Option<SpendTotal>,
     pub p95_latency: Option<f64>,
+    /// The requests `requests` counts.
+    pub drill_down: Option<DrillDown>,
 }
 
 /// One user of the media spend ranking, ordered by the shared spend rule
 /// (see `TopUserEntry`).
 #[derive(Serialize, ToSchema)]
 pub struct MediaUserStat {
+    pub user_id: Uuid,
+    /// Their email, or their id when they have none.
     pub user_email: String,
     pub total_requests: i64,
     /// `null` when this user's window straddles a change of the accounting
@@ -2750,6 +2856,8 @@ pub struct MediaUserStat {
     pub audio_requests: i64,
     pub embedding_requests: i64,
     pub video_requests: i64,
+    /// The media requests `total_requests` counts.
+    pub drill_down: Option<DrillDown>,
 }
 
 #[utoipa::path(
@@ -2902,6 +3010,8 @@ pub struct CacheAliasStat {
     /// mode that was in force, so an alias that ran both modes in the window
     /// carries each reason on the row that produced it.
     pub semantic_skips: Vec<CacheSkipStat>,
+    /// The requests `lookups` counts.
+    pub drill_down: Option<DrillDown>,
 }
 
 #[utoipa::path(
@@ -2975,6 +3085,9 @@ pub struct McpInvocationCount {
     /// without an email on file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<Uuid>,
+    /// The calls `call_count` counts; absent for a key that names no id.
+    #[sqlx(skip)]
+    pub drill_down: Option<DrillDown>,
 }
 
 /// Wrapper response for the dashboard panels. `total_calls` lets the UI
@@ -2983,6 +3096,8 @@ pub struct McpInvocationCount {
 pub struct McpDashboardPanel {
     pub items: Vec<McpInvocationCount>,
     pub total_calls: i64,
+    /// The calls `total_calls` counts: on the methods panel alone.
+    pub drill_down: Option<DrillDown>,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -2991,6 +3106,7 @@ pub struct McpDashboardQuery {
     pub days: Option<i32>,
     pub start: Option<DateTime<Utc>>,
     pub end: Option<DateTime<Utc>>,
+    /// A piece of the app id or of its name in the app registry, case ignored.
     pub app_id: Option<String>,
     pub user_id: Option<Uuid>,
     /// Top-N rows to return. Default 20, max 100 (server-side cap).
@@ -3399,6 +3515,8 @@ pub struct WebDashboardItem {
     /// User UUID — populated by the `by-user` panel only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<Uuid>,
+    /// The web calls `requests` counts.
+    pub drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -3767,6 +3885,8 @@ pub struct AttentionAlerts {
     pub total: i64,
     pub major: i64,
     pub minor: i64,
+    /// The sessions `total` counts.
+    pub drill_down: DrillDown,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -3775,6 +3895,8 @@ pub struct AttentionBlocked {
     /// Most-frequent rule id across the blocked-tool events in window. Empty
     /// `None` when no blocks. Used by the UI as a one-line subtitle.
     pub top_rule_id: Option<String>,
+    /// The requests `total` counts.
+    pub drill_down: DrillDown,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -3789,6 +3911,8 @@ pub struct AttentionGuardrail {
     /// enforce-mode stripped subset (observe-mode flags are excluded). Only the
     /// substitution loop strips, so this is an LLM-side count.
     pub blocked: i64,
+    /// The rows `total` counts, of every kind.
+    pub drill_down: DrillDown,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -3810,6 +3934,8 @@ pub struct AttentionErrors {
     /// (e.g. `"auth"`, `"upstream"`, `"timeout"`, `"rate_limit"`). `None`
     /// when there are no errors. Surfaces as the tile's subtitle.
     pub top_error_category: Option<String>,
+    /// The failed requests `total` counts, of every kind.
+    pub drill_down: DrillDown,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -4411,6 +4537,7 @@ pub struct A2aDashboardQuery {
     pub days: Option<i32>,
     pub start: Option<DateTime<Utc>>,
     pub end: Option<DateTime<Utc>>,
+    /// A piece of the app id or of its name in the app registry, case ignored.
     pub app_id: Option<String>,
     pub user_id: Option<Uuid>,
     /// Top-N rows. Default 20, max 100.
@@ -4454,6 +4581,8 @@ pub struct A2aDashboardSummary {
     pub p50_latency_ms: f64,
     pub p95_latency_ms: f64,
     pub p99_latency_ms: f64,
+    /// The calls `guardrail_flagged` counts.
+    pub guardrail_drill_down: DrillDown,
 }
 
 /// One row of an A2A breakdown panel.
@@ -4472,6 +4601,8 @@ pub struct A2aBreakdownItem {
     pub error_count: i64,
     pub p95_latency_ms: Option<f64>,
     pub last_used: chrono::DateTime<chrono::Utc>,
+    /// The calls `call_count` counts; absent for a row with no id to filter on.
+    pub drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, ToSchema)]

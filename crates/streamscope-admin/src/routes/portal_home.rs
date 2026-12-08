@@ -80,6 +80,9 @@ pub struct PortalHome {
     /// The caller's own LLM traffic over the last 7 UTC days, today included:
     /// the sum of `daily`.
     pub last_7_days: PortalSpendWindow,
+    /// The requests `last_7_days` counts, in the portal's Requests list —
+    /// `null` while that page is hidden for the caller.
+    pub last_7_days_drill_down: Option<super::drill::DrillDown>,
     /// The caller's own LLM traffic per UTC day, the 7 days ending today,
     /// oldest first — a day without traffic included, with zeros.
     pub daily: Vec<PortalSpendDay>,
@@ -329,6 +332,12 @@ pub async fn home(
         cli_version,
         cli_updates,
         today: strip.today,
+        last_7_days_drill_down: (!hidden.hides(super::portal_pages::PortalPage::Requests)).then(|| {
+            super::drill::DrillDown::portal_requests(
+                strip.total.requests,
+                super::drill::PortalRequestsDrill { start: strip_start, end: now, kind: super::audit::AuditKind::Llm },
+            )
+        }),
         last_7_days: strip.total,
         daily: strip.days,
         limits,

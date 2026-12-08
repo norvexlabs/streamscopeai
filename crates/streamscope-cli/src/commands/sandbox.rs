@@ -64,6 +64,26 @@ pub enum SandboxCommand {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Run one command as the sandbox runs a client, to look at or tidy what
+    /// it keeps there (its sessions, its database, its logs). Windows: as
+    /// the sandbox account, in its profile. Linux: as `--client`'s agent in
+    /// this project's docker sandbox — its image, home and the tools' state,
+    /// with no network. Exits with the command's code. Elsewhere the native
+    /// sandbox runs clients as you: their files are yours to reach directly.
+    Exec {
+        /// Linux (docker sandbox): the client — its id or launch command
+        /// (e.g. `opencode`), as provisioned here — whose agent runs the
+        /// command.
+        #[arg(long)]
+        client: Option<String>,
+        /// The gateway, when several are provisioned (origin or origin#slug),
+        /// as for `ssai run`.
+        #[arg(long, requires = "client")]
+        host: Option<String>,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true, allow_hyphen_values = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
     /// Whether the native sandbox is ready on this computer and what it keeps
     /// between runs (on Windows, every project its account was granted), and
     /// on Linux the docker sandbox's images and volumes, per project, with
@@ -115,6 +135,10 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
             // The root, the client and the default image `run` would use.
             let (root, command, default_image) = super::run::sandbox_target(&client, host.as_deref()).await?;
             tokio::task::spawn_blocking(move || crate::sandbox::podman_prepare(&root, &command, default_image.as_ref())).await?
+        }
+        SandboxCommand::Exec { client, host, command } => {
+            let code = exec(client, host, command).await?;
+            std::process::exit(code);
         }
         SandboxCommand::Status { verbose } => tokio::task::spawn_blocking(move || crate::sandbox::status(verbose)).await?,
         SandboxCommand::Prune { project, state, client, home, engine } => {
@@ -185,5 +209,62 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
         SandboxCommand::Setup { .. } | SandboxCommand::Revoke { .. } | SandboxCommand::Uninstall => bail!(
             "this command is for Windows and FreeBSD only — on Linux and macOS the native sandbox needs no setup"
         ),
+    }
+}
+
+/// `ssai sandbox exec` on this platform; the command's exit code.
+#[cfg(windows)]
+async fn exec(client: Option<String>, host: Option<String>, command: Vec<String>) -> Result<i32> {
+    // One account runs every client: there is no client to choose.
+    if client.is_some() || host.is_some() {
+        bail!("on Windows the sandbox account runs every client — leave out --client and --host");
+    }
+    crate::sandbox::windows::exec::exec(command).await
+}
+
+/// `ssai sandbox exec` on this platform; the command's exit code.
+#[cfg(target_os = "linux")]
+async fn exec(client: Option<String>, host: Option<String>, command: Vec<String>) -> Result<i32> {
+    let Some(client) = client else {
+        bail!("name the client whose docker sandbox runs the command: --client <client> (e.g. `opencode`)");
+    };
+    let (root, launch, default_image) = super::run::sandbox_target(&client, host.as_deref()).await?;
+    tokio::task::spawn_blocking(move || crate::sandbox::podman_exec(&root, &launch, default_image.as_ref(), command)).await?
+}
+
+/// `ssai sandbox exec` on this platform; the command's exit code.
+#[cfg(not(any(windows, target_os = "linux")))]
+async fn exec(_client: Option<String>, _host: Option<String>, _command: Vec<String>) -> Result<i32> {
+    bail!(
+        "the sandbox here runs clients as you — their files are yours to reach directly; `ssai sandbox exec` is for \
+         the Windows sandbox and the docker sandbox"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: super::SandboxCommand,
+    }
+
+    #[test]
+    fn exec_takes_the_command_after_the_separator_verbatim() {
+        let cli = Cli::try_parse_from(["ssai", "exec", "--client", "opencode", "--", "rm", "-f", "--", "a b"]).expect("parses");
+        let super::SandboxCommand::Exec { client, host, command } = cli.command else { panic!("not exec") };
+        assert_eq!(client.as_deref(), Some("opencode"));
+        assert_eq!(host, None);
+        assert_eq!(command, ["rm", "-f", "--", "a b"]);
+    }
+
+    #[test]
+    fn exec_needs_a_command_and_host_needs_a_client() {
+        assert!(Cli::try_parse_from(["ssai", "exec", "--client", "opencode"]).is_err());
+        assert!(Cli::try_parse_from(["ssai", "exec", "--client", "opencode", "--"]).is_err());
+        assert!(Cli::try_parse_from(["ssai", "exec", "--host", "h", "--", "ls"]).is_err());
+        assert!(Cli::try_parse_from(["ssai", "exec", "--", "ls"]).is_ok());
     }
 }

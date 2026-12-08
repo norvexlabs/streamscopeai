@@ -5,14 +5,14 @@
   import { adminApi } from '#lib/api-client.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
-  import { auditHref, sessionsHref } from '#lib/deeplinks.js';
+  import { drillLink, type DrillDown } from '#lib/drillLinks.svelte.js';
 
   let slug = $derived(page.params.slug ?? '');
   import { extractError } from '#lib/api-helpers.js';
   import { formatDuration, formatCount, formatSpend, type Spend } from '#lib/formatters.js';
   import { sumSpend } from '#lib/spend.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
-  import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import Icon from '#lib/components/Icon.svelte';
   import type { IconName } from '#lib/icons.js';
@@ -26,9 +26,12 @@
     units: number;
     spend: Spend | null;
     p95_latency: number | null;
+    /** The requests this figure counts. */
+    drill_down: DrillDown | null;
   }
 
   interface MediaUserStat {
+    user_id: string;
     user_email: string;
     total_requests: number;
     spend: Spend | null;
@@ -36,6 +39,8 @@
     audio_requests: number;
     embedding_requests: number;
     video_requests: number;
+    /** The media requests `total_requests` counts. */
+    drill_down: DrillDown | null;
   }
 
   let loading = $state(true);
@@ -43,10 +48,10 @@
   const view = useLoadView(() => loading);
   let directions = $state<DirectionStat[]>([]);
   let userStats = $state<MediaUserStat[]>([]);
+  /** The requests with media, each once (a figure below counts a chat request
+   *  once per kind of media it carried). */
+  let totalRequests = $state(0);
 
-  // Deep-links carry the dashboard's live scope (header workspace pin + period)
-  // so the audit list opens on exactly what this section shows.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
 
   // `accent` is a mark (the card's left rule); `text` colours the icon and the column header.
   const categoryColors: Record<string, { accent: string; text: string; bg: string; badge: string }> = {
@@ -81,7 +86,9 @@
       toast.error(extractError(err, 'unknown'));
       directions = [];
       userStats = [];
+      totalRequests = 0;
     } else if (data) {
+      totalRequests = data.total_requests;
       directions = (data.directions ?? []).map((d) => ({
         category: d.category,
         direction: d.direction,
@@ -90,8 +97,10 @@
         units: d.units,
         spend: d.spend ?? null,
         p95_latency: d.p95_latency ?? null,
+        drill_down: d.drill_down ?? null,
       }));
       userStats = (data.users ?? []).map((u) => ({
+        user_id: u.user_id,
         user_email: u.user_email,
         total_requests: u.total_requests,
         spend: u.spend ?? null,
@@ -99,6 +108,7 @@
         audio_requests: u.audio_requests,
         embedding_requests: u.embedding_requests,
         video_requests: u.video_requests,
+        drill_down: u.drill_down ?? null,
       }));
     }
     loading = false;
@@ -106,7 +116,6 @@
 
   usePeriodicLoad(loadMediaData);
 
-  let totalRequests = $derived(directions.reduce((sum, d) => sum + d.requests, 0));
   // `null` when the directions are stated in more than one currency.
   let totalCost = $derived(sumSpend(directions.map((d) => d.spend), accountingCurrency()));
   let categoryGroups = $derived.by(() => {
@@ -165,8 +174,9 @@
         </div>
         <div class="grid grid-cols-1 {dirs.length > 1 ? 'md:grid-cols-2' : ''} gap-4">
           {#each dirs as dir}
+            {@const link = drillLink(dir.drill_down)}
             <a
-              href={thref(slug, auditHref({ kind: 'llm', media_type: category, ...linkScope }))}
+              href={link ? thref(slug, link) : undefined}
               class="block bg-(--bg-card) rounded-xl p-5 border border-(--border) hover:bg-(--bg-elevated) hover:border-(--accent) transition-colors cursor-pointer"
               style="border-left: 3px solid {color.accent}"
             >
@@ -220,7 +230,8 @@
           </thead>
           <tbody>
             {#each userStats as user}
-              {@const href = user.user_email ? thref(slug, sessionsHref({ user_email: user.user_email, ...linkScope })) : null}
+              {@const link = drillLink(user.drill_down)}
+              {@const href = link ? thref(slug, link) : undefined}
               <tr
                 class="border-b border-(--border) {href ? 'hover:bg-(--bg-elevated) cursor-pointer' : ''} transition-colors"
                 role={href ? 'link' : undefined}

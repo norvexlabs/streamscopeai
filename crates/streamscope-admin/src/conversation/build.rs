@@ -287,52 +287,34 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
     // text. Turn metadata still lands on the first emitted event, so a
     // block-only turn keeps its tokens/latency.
     //
-    // `call_pins[n]` is the record pinned on the answer's `n`th call.
-    let mut call_pins: Vec<Option<usize>> = assistant_blocks
-        .iter()
-        .filter(|b| matches!(b, DomainContentBlock::ToolUse { .. }))
-        .map(|_| None)
-        .collect();
-    if let Some(diff) = turn.transform_diff
-        && let Some(blocks) = diff.response_blocked_tools.as_ref()
-    {
-        let kept: Vec<(String, String)> = assistant_blocks
+    // Which record each of the answer's calls carries, and the calls rebuilt
+    // for records whose call the row no longer holds (`assign_response_blocks`).
+    let response_blocks: &[streamscope_core::proxy::content::BlockedToolInfo] = turn
+        .transform_diff
+        .and_then(|d| d.response_blocked_tools.as_deref())
+        .unwrap_or(&[]);
+    let assignment = {
+        let kept: Vec<(&str, &str, Value)> = assistant_blocks
             .iter()
             .filter_map(|b| match b {
-                DomainContentBlock::ToolUse { id, name, .. } => Some((id.clone(), name.clone())),
+                DomainContentBlock::ToolUse { id, name, input, input_raw, .. } => {
+                    Some((id.as_str(), name.as_str(), tool_call_arguments(input, input_raw.as_ref())))
+                }
                 _ => None,
             })
             .collect();
-        for (at, info) in blocks.iter().enumerate() {
-            if let Some(n) = info.call_index.map(|n| n as usize)
-                && kept.get(n).is_some_and(|(id, name)| {
-                    *name == info.name && info.tool_use_id.as_ref().is_none_or(|own| own == id)
-                })
-                && let Some(pin) = call_pins.get_mut(n)
-                && pin.is_none()
-            {
-                *pin = Some(at);
-                continue;
-            }
-            let already_present = info
-                .tool_use_id
-                .as_deref()
-                .is_some_and(|id| kept.iter().any(|(kept_id, _)| kept_id == id));
-            let kept_by_name = info.not_applied
-                && info.tool_use_id.is_none()
-                && kept.iter().any(|(_, name)| *name == info.name);
-            if !already_present && !kept_by_name {
-                assistant_blocks.push(DomainContentBlock::ToolUse {
-                    id: info.tool_use_id.clone().unwrap_or_default(),
-                    name: info.name.clone(),
-                    input: info.arguments.clone().unwrap_or(Value::Null),
-                    input_raw: None,
-                    cache_control: None,
-                    thought_signature: None,
-                });
-                call_pins.push(Some(at));
-            }
-        }
+        assign_response_blocks(&kept, response_blocks)
+    };
+    for &at in &assignment.rebuilt {
+        let info = &response_blocks[at];
+        assistant_blocks.push(DomainContentBlock::ToolUse {
+            id: info.tool_use_id.clone().unwrap_or_default(),
+            name: info.name.clone(),
+            input: info.arguments.clone().unwrap_or(Value::Null),
+            input_raw: None,
+            cache_control: None,
+            thought_signature: None,
+        });
     }
     // Index where the current-turn assistant response events begin — the
     // response-phase PII guardrail step attaches to the first of these (the
@@ -377,58 +359,20 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
         turn.model,
     );
 
-    // Attach response-phase block records to matching `ToolCall` events. A
-    // call pinned above takes its record. Any other record matches by
-    // `tool_use_id` (unique per call, correct when the same tool fires
-    // multiple times in one turn with mixed allow/block outcomes), and by tool
-    // name for a record that carries no id. Each block record
-    // is consumed exactly once so same-tool-twice turns distribute banners
-    // correctly across both calls. Request-phase records are NOT attached here
-    // (those tools never reached the model); they surface on the turn's
-    // REQUEST PARAMS header.
-    if let Some(diff) = turn.transform_diff
-        && let Some(blocks) = diff.response_blocked_tools.as_ref()
-        && !blocks.is_empty()
-    {
-        let pin = |at: usize| Some(Box::new(ToolCallBlock::of_record(at, &blocks[at])));
-        let pinned: std::collections::HashSet<usize> = call_pins.iter().flatten().copied().collect();
-        // This turn's response only: a call the client sent back as history is
-        // no call this response's policy saw.
+    // Attach response-phase block records to their `ToolCall` events, as
+    // `assign_response_blocks` assigned them (this turn's response only: a call
+    // the client sent back as history is no call this response's policy saw).
+    // Request-phase records are NOT attached here (those tools never reached
+    // the model); they surface on the turn's REQUEST PARAMS header.
+    if !response_blocks.is_empty() {
         let calls: Vec<usize> = (response_events_start..response_events_end)
             .filter(|i| matches!(events[*i], ConversationEvent::ToolCall { .. }))
             .collect();
         for (call, event_at) in calls.iter().enumerate() {
-            if let Some(Some(at)) = call_pins.get(call)
+            if let Some(Some(at)) = assignment.of_call.get(call)
                 && let ConversationEvent::ToolCall { blocked, .. } = &mut events[*event_at]
             {
-                *blocked = pin(*at);
-            }
-        }
-        let mut remaining: Vec<usize> = (0..blocks.len()).filter(|at| !pinned.contains(at)).collect();
-        // Exact matches first, across every call: where a call policy refused
-        // stays in the answer, a sibling of the same name comes before it as
-        // well as after.
-        for exact in [true, false] {
-            for event_at in &calls {
-                let ConversationEvent::ToolCall { name, id, arguments, blocked, .. } = &mut events[*event_at] else {
-                    continue;
-                };
-                if blocked.is_some() {
-                    continue;
-                }
-                // Name fallback only when the record has no id at all — a record
-                // with a non-matching id was meant for a different call.
-                let found = remaining.iter().position(|at| {
-                    let b = &blocks[*at];
-                    match b.tool_use_id.as_deref() {
-                        Some(call) => exact && call == id.as_str(),
-                        None => b.name == *name && (!exact || b.arguments.as_ref() == Some(&*arguments)),
-                    }
-                });
-                if let Some(found) = found {
-                    let at = remaining.remove(found);
-                    *blocked = pin(at);
-                }
+                *blocked = Some(Box::new(ToolCallBlock::of_record(*at, &response_blocks[*at])));
             }
         }
     }
@@ -562,6 +506,95 @@ pub fn build_events(turn: &TurnRow<'_>) -> Result<BuildEventsResult, AppError> {
     }
 
     Ok(BuildEventsResult { events, params })
+}
+
+/// A tool call's arguments as the conversation shows them: what the model
+/// emitted (`input_raw`, malformed JSON kept as its text) when recorded, else
+/// the parsed `input`.
+pub(crate) fn tool_call_arguments(input: &Value, input_raw: Option<&String>) -> Value {
+    match input_raw {
+        Some(raw) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.clone())),
+        None => input.clone(),
+    }
+}
+
+/// Which response-phase block record each of an answer's tool calls carries.
+pub(crate) struct BlockAssignment {
+    /// Records whose call the answer's row does not hold (it recorded only what
+    /// was delivered): a call is rebuilt for each, after the stored ones.
+    pub rebuilt: Vec<usize>,
+    /// Per call — the stored ones in order, then the rebuilt ones — the record
+    /// it carries.
+    pub of_call: Vec<Option<usize>>,
+}
+
+/// Assign an answer's response-phase block records to its calls: `kept` is
+/// each stored call's `(id, name, arguments)`, in order, its arguments as the
+/// conversation shows them (`tool_call_arguments`).
+///
+/// A record with a place (`call_index`, set for a whole answer, whose row
+/// records every call the model made, the ones policy removed included) names
+/// the stored call at that place. A record without one (a streamed answer,
+/// whose row records only what was delivered) names a stored call by its id —
+/// an entry not applied stripped nothing, so one with no id names a call of its
+/// name — or else had its call stripped: a call is rebuilt for it. Any record
+/// still unassigned then matches by `tool_use_id` (unique per call), and a
+/// record with no id by name (its arguments first): each record is consumed
+/// once, so same-tool-twice answers distribute them across both calls.
+///
+/// **One rule for every reader**: the conversation view pins blocked calls with
+/// it, and the tool inventory counts a call policy stopped from it, so the two
+/// can never name different calls.
+pub(crate) fn assign_response_blocks(
+    kept: &[(&str, &str, Value)],
+    blocks: &[streamscope_core::proxy::content::BlockedToolInfo],
+) -> BlockAssignment {
+    let mut of_call: Vec<Option<usize>> = vec![None; kept.len()];
+    let mut rebuilt = Vec::new();
+    for (at, info) in blocks.iter().enumerate() {
+        if let Some(n) = info.call_index.map(|n| n as usize)
+            && kept
+                .get(n)
+                .is_some_and(|(id, name, _)| *name == info.name && info.tool_use_id.as_deref().is_none_or(|own| own == *id))
+            && let Some(pin) = of_call.get_mut(n)
+            && pin.is_none()
+        {
+            *pin = Some(at);
+            continue;
+        }
+        let already_present = info.tool_use_id.as_deref().is_some_and(|id| kept.iter().any(|(kept_id, ..)| *kept_id == id));
+        let kept_by_name =
+            info.not_applied && info.tool_use_id.is_none() && kept.iter().any(|(_, name, _)| *name == info.name);
+        if !already_present && !kept_by_name {
+            rebuilt.push(at);
+            of_call.push(Some(at));
+        }
+    }
+    let pinned: std::collections::HashSet<usize> = of_call.iter().flatten().copied().collect();
+    let mut remaining: Vec<usize> = (0..blocks.len()).filter(|at| !pinned.contains(at)).collect();
+    // Exact matches first, across every call: where a call policy refused
+    // stays in the answer, a sibling of the same name comes before it as well
+    // as after.
+    for exact in [true, false] {
+        for (call, (id, name, arguments)) in kept.iter().enumerate() {
+            if of_call[call].is_some() {
+                continue;
+            }
+            // Name fallback only when the record has no id at all — a record
+            // with a non-matching id was meant for a different call.
+            let found = remaining.iter().position(|at| {
+                let b = &blocks[*at];
+                match b.tool_use_id.as_deref() {
+                    Some(own) => exact && own == *id,
+                    None => b.name == *name && (!exact || b.arguments.as_ref() == Some(arguments)),
+                }
+            });
+            if let Some(found) = found {
+                of_call[call] = Some(remaining.remove(found));
+            }
+        }
+    }
+    BlockAssignment { rebuilt, of_call }
 }
 
 /// Rebuild the `{role:"assistant", content|tool_calls|thinking}` raw shape
@@ -754,13 +787,7 @@ fn append_message_events(
                 // Flush any pending text as a Message event first so tool_call
                 // events sort after the prose that introduced them.
                 flush_text(events, role_str, &mut text_buf, &mut thinking_buf, &mut cite_buf, turn, &mut raw_slot, &mut meta_slot, is_new, is_from_history);
-                // Prefer input_raw when present — preserves exactly what the
-                // model emitted (including malformed JSON for diagnosis).
-                let arguments = if let Some(raw_s) = input_raw {
-                    serde_json::from_str::<Value>(raw_s).unwrap_or_else(|_| Value::String(raw_s.clone()))
-                } else {
-                    input.clone()
-                };
+                let arguments = tool_call_arguments(input, input_raw.as_ref());
                 events.push(ConversationEvent::ToolCall {
                     name: name.clone(),
                     arguments,
@@ -2428,5 +2455,79 @@ pub(crate) mod tests {
             _ => false,
         }).collect();
         assert_eq!(raws, vec![true, false, false]);
+    }
+}
+
+#[cfg(test)]
+mod block_assignment_tests {
+    use super::assign_response_blocks;
+    use serde_json::{Value, json};
+    use streamscope_core::proxy::content::BlockedToolInfo;
+
+    fn record(v: Value) -> BlockedToolInfo {
+        let mut base = json!({"name": "bash", "title": "t", "description": "d", "rule_id": "R"});
+        if let (Some(b), Some(o)) = (base.as_object_mut(), v.as_object()) {
+            for (k, val) in o {
+                b.insert(k.clone(), val.clone());
+            }
+        }
+        serde_json::from_value(base).expect("a block record")
+    }
+
+    fn calls(v: &[(&'static str, &'static str, Value)]) -> Vec<(&'static str, &'static str, Value)> {
+        v.to_vec()
+    }
+
+    #[test]
+    fn a_calls_arguments_are_what_the_model_emitted_malformed_ones_kept_as_text() {
+        let raw = "{c:rm".to_owned();
+        assert_eq!(super::tool_call_arguments(&Value::Null, Some(&raw)), json!("{c:rm"));
+        assert_eq!(super::tool_call_arguments(&Value::Null, Some(&r#"{"c":"ls"}"#.to_owned())), json!({"c": "ls"}));
+        assert_eq!(super::tool_call_arguments(&json!({"c": "ls"}), None), json!({"c": "ls"}));
+    }
+
+    #[test]
+    fn a_whole_answers_record_names_the_call_at_its_place() {
+        let stored = calls(&[("a", "bash", json!({"c": "ls"})), ("b", "bash", json!({"c": "rm"}))]);
+        let kept: Vec<(&str, &str, Value)> = stored.iter().map(|(i, n, a)| (*i, *n, a.clone())).collect();
+        let got = assign_response_blocks(&kept, &[record(json!({"call_index": 1}))]);
+        assert_eq!(got.of_call, vec![None, Some(0)]);
+        assert!(got.rebuilt.is_empty());
+    }
+
+    #[test]
+    fn a_streamed_answers_record_whose_call_was_stripped_is_rebuilt() {
+        // The row holds only the delivered call; the stopped one has an id it does not hold.
+        let stored = calls(&[("a", "bash", json!({"c": "ls"}))]);
+        let kept: Vec<(&str, &str, Value)> = stored.iter().map(|(i, n, a)| (*i, *n, a.clone())).collect();
+        let got = assign_response_blocks(&kept, &[record(json!({"tool_use_id": "b"}))]);
+        assert_eq!(got.rebuilt, vec![0]);
+        assert_eq!(got.of_call, vec![None, Some(0)], "the delivered call carries nothing");
+    }
+
+    #[test]
+    fn a_record_with_an_id_names_only_that_call() {
+        let stored = calls(&[("a", "bash", json!({})), ("b", "bash", json!({}))]);
+        let kept: Vec<(&str, &str, Value)> = stored.iter().map(|(i, n, a)| (*i, *n, a.clone())).collect();
+        let got = assign_response_blocks(&kept, &[record(json!({"tool_use_id": "b"}))]);
+        assert_eq!(got.of_call, vec![None, Some(0)]);
+    }
+
+    #[test]
+    fn a_not_applied_record_with_no_id_keeps_its_call_and_names_it_by_name_and_arguments() {
+        let stored = calls(&[("a", "bash", json!({"c": "ls"})), ("b", "bash", json!({"c": "rm"}))]);
+        let kept: Vec<(&str, &str, Value)> = stored.iter().map(|(i, n, a)| (*i, *n, a.clone())).collect();
+        let got = assign_response_blocks(&kept, &[record(json!({"not_applied": true, "arguments": {"c": "rm"}}))]);
+        assert!(got.rebuilt.is_empty(), "an entry not applied stripped nothing");
+        assert_eq!(got.of_call, vec![None, Some(0)], "its arguments pick the call");
+    }
+
+    #[test]
+    fn each_record_is_consumed_once_across_same_named_calls() {
+        let stored = calls(&[("a", "bash", json!({})), ("b", "bash", json!({}))]);
+        let kept: Vec<(&str, &str, Value)> = stored.iter().map(|(i, n, a)| (*i, *n, a.clone())).collect();
+        let records = [record(json!({"not_applied": true})), record(json!({"not_applied": true}))];
+        let got = assign_response_blocks(&kept, &records);
+        assert_eq!(got.of_call, vec![Some(0), Some(1)]);
     }
 }

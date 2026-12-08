@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use uuid::Uuid;
 
+use super::filters::app_matches_sql;
 use super::scope::AuditScope;
 use super::search::{SearchRows, SearchWalk};
 use crate::sql_pattern::{contains_pattern, search_pattern};
@@ -950,7 +951,7 @@ fn push_session_filters(
         } else {
             (String::new(), String::new())
         };
-        both(sql, &|a| format!("{a}.alert_level = ${bind_idx}{}", if a == "s" { &own } else { &parents }));
+        both(sql, &|a| format!("{a}.alert_level = ANY(${bind_idx}::text[]){}", if a == "s" { &own } else { &parents }));
         bind_idx += 1;
         post_filtered = true;
     }
@@ -966,7 +967,10 @@ fn push_session_filters(
         bind_idx += 1;
     }
     if query.app_id.is_some() {
-        both(sql, &|a| format!("{a}.app_id = ${bind_idx}"));
+        both(sql, &|a| match a {
+            "s" => app_matches_sql("s.app_id", bind_idx),
+            _ => app_matches_sql("ps.app_id", bind_idx),
+        });
         bind_idx += 1;
         post_filtered = true;
     }
@@ -1100,7 +1104,7 @@ fn bind_session_filters<'q, O>(
         q = q.bind(end_ts);
     }
     if let Some(alert_level) = query.alert_level {
-        q = q.bind(alert_level.as_str());
+        q = q.bind(alert_level.levels());
     }
     if let Some(updated_since) = query.updated_since {
         q = q.bind(updated_since);
@@ -1109,7 +1113,7 @@ fn bind_session_filters<'q, O>(
         q = q.bind(updated_before);
     }
     if let Some(app_id) = &query.app_id {
-        q = q.bind(app_id.clone());
+        q = q.bind(contains_pattern(app_id));
     }
     if let Some(codes) = badge_codes(query) {
         q = q.bind(codes);

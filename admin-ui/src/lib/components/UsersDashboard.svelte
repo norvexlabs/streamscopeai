@@ -1,8 +1,7 @@
 <script lang="ts">
   import { formatCount, formatSpend, formatTimeAgo, formatDate, formatKeyLabel } from '#lib/formatters.js';
   import { amountBeside } from '#lib/spend.js';
-  import { sessionsHref as sessionsListHref } from '#lib/deeplinks.js';
-  import { consoleScope, dashboardScopeParams } from '#lib/scope.svelte.js';
+  import { drillLink } from '#lib/drillLinks.svelte.js';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
@@ -40,14 +39,11 @@
   const dormantKeys = $derived(dashboard?.dormant_keys ?? []);
   const expiringSoon = $derived(dashboard?.expiring_soon ?? []);
 
-  // Deep-links carry the dashboard's live scope (header workspace pin + period)
-  // so the sessions list opens on exactly what this dashboard shows.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
+  // A dormant or expiring key opens under its owner on the Users page, where
+  // it is renewed or revoked: its traffic in the window is none (dormant) or no
+  // figure here.
+  const keyHref = (owner: string) => `/users?${new URLSearchParams({ owner })}`;
 
-  function sessionsHref(email?: string | null): string | null {
-    if (!email) return null;
-    return sessionsListHref({ user_email: email, ...linkScope });
-  }
 
   function expiryCountdown(expiresAt: string): { text: string; color: string } {
     const diff = new Date(expiresAt).getTime() - Date.now();
@@ -144,7 +140,8 @@
           ? (amountBeside(item.spend, costLeader) / max) * 100
           : 0
         : 100,
-      href: sessionsHref(item.email) ?? undefined,
+      // The user's model requests, by id: an email filter matches a fragment.
+      href: drillLink(item.drill_down),
       title: item.display_name ?? undefined,
       barColor: item.spend ? 'var(--chart-2)' : 'var(--text-tertiary)',
       animateBar: true,
@@ -168,7 +165,8 @@
       label: formatKeyLabel(item.key_name, item.key_prefix),
       value: formatCount(item.request_count),
       percent: (item.request_count / max) * 100,
-      href: sessionsHref(item.user_email) ?? undefined,
+      // The key's model requests, which the figure counts.
+      href: drillLink(item.drill_down),
       title: `${item.key_prefix}…`,
       meta: keyMeta(item),
       barColor: tagMarkColor('teal'),
@@ -190,7 +188,7 @@
     getName={(i) => formatKeyLabel(i.key_name, i.key_prefix)}
     getEmail={(i) => i.user_email}
     getProvider={(i) => i.workspace_name ? { name: i.workspace_name } : null}
-    getHref={(i) => sessionsHref(i.user_email)}
+    getHref={(i) => keyHref(i.user_id)}
   >
     {#snippet metaTail(item)}
       {#if item.last_used_at}
@@ -217,7 +215,7 @@
     getName={(i) => formatKeyLabel(i.key_name, i.key_prefix)}
     getEmail={(i) => i.user_email}
     getProvider={(i) => i.workspace_name ? { name: i.workspace_name } : null}
-    getHref={(i) => sessionsHref(i.user_email)}
+    getHref={(i) => keyHref(i.user_id)}
   >
     {#snippet metaTail(item)}
       <span>Expires {formatDate(item.expires_at)}</span>

@@ -16,6 +16,7 @@ pub mod client_profiles_admin;
 pub mod audit;
 pub mod auth_config;
 pub mod double_option;
+pub mod drill;
 pub mod changelog;
 pub mod destination_lists;
 pub mod downstream;

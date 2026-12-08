@@ -14,16 +14,19 @@ use uuid::Uuid;
 use crate::audit_store::AuditScope;
 use crate::audit_store::tool_activity::ToolCallScan;
 use crate::audit_store::filters::{
-    AUDIT_LOG_JOIN, AUDIT_LOG_TURN_WINDOW, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder, WEB_AUDIT_JOIN, WEB_AUDIT_WINDOW,
-    window_sql,
+    A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_TURN_WINDOW, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder,
+    WEB_AUDIT_JOIN, WEB_AUDIT_WINDOW, window_sql,
 };
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::sql_pattern::contains_pattern;
+use crate::routes::audit::{AuditKind, SessionAlertFilter};
+use crate::routes::drill::{AuditDrill, DrillDown, DrillScope, SessionsDrill, ToolCallsDrill};
 use crate::routes::{AnalyticsScope, ApiError, parse_workspace_ids};
 use crate::routes::analytics::{
     AttentionAlerts, AttentionBlocked, AttentionBudget, AttentionErrors, AttentionExpiring,
     AttentionGuardrail, AttentionResponse, AttentionUpstreams, CrossAttentionQuery,
-    ProfileCoverage, ToolEntry, ToolInventoryResponse, ToolRiskFilter, ToolSummary,
+    ProfileCoverage, ToolCallKind, ToolCallOutcome, ToolDrillDowns, ToolEntry, ToolInventoryResponse,
+    ToolRiskFilter, ToolSummary,
     TransformStatEntry, TransformStatsResponse, UnprofiledTool, evaluate_budget_scopes,
     load_field_profiles, load_mcp_tool_names, load_risk_rules,
 };
@@ -48,7 +51,7 @@ pub(crate) async fn tool_inventory_impl(
     let mut filters = AnalyticsFilterBuilder::new(2);
     let (lo, hi) = filters.push_time_window(&["ct.timestamp"], time);
     if let Some(app) = &app_id {
-        filters.push_eq_str("s.app_id", app);
+        filters.push_app_match("s.app_id", app);
     }
     if let Some(uid) = user_id {
         filters.push_eq_uuid("s.user_id", uid);
@@ -75,6 +78,8 @@ pub(crate) async fn tool_inventory_impl(
         call_count: i64,
         blocked_count: i64,
         not_applied_count: i64,
+        removed_count: i64,
+        would_remove_count: i64,
         // Per-risk-level call counts (drive the chip row on the dashboard card).
         safe_count: i64,
         caution_count: i64,
@@ -134,6 +139,31 @@ pub(crate) async fn tool_inventory_impl(
             turn.response_tool_calls.as_ref(),
             None,
         );
+        // A call policy stopped in this answer is counted once, as blocked
+        // (the block entries below), never also as a call that ran: the
+        // records are assigned to the stored calls by the conversation view's
+        // own rule, so this count and the tool-call feed name the same calls.
+        let records: Vec<streamscope_core::proxy::content::BlockedToolInfo> = turn
+            .response_blocked_tools
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let stopped: Vec<bool> = {
+            let kept: Vec<(&str, &str, serde_json::Value)> = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    streamscope_core::api::domain_request::DomainContentBlock::ToolUse { id, name, input, input_raw, .. } => {
+                        Some((id.as_str(), name.as_str(), crate::conversation::build::tool_call_arguments(input, input_raw.as_ref())))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let assignment = crate::conversation::build::assign_response_blocks(&kept, &records);
+            (0..kept.len())
+                .map(|call| assignment.of_call[call].is_some_and(|at| !records[at].not_applied))
+                .collect()
+        };
+        let mut call = 0usize;
         for block in blocks {
             let streamscope_core::api::domain_request::DomainContentBlock::ToolUse {
                 name,
@@ -144,7 +174,9 @@ pub(crate) async fn tool_inventory_impl(
             else {
                 continue;
             };
-            if name.is_empty() {
+            let was_stopped = stopped.get(call).copied().unwrap_or(false);
+            call += 1;
+            if name.is_empty() || was_stopped {
                 continue;
             }
             // Prefer the parsed object. When the model emitted malformed
@@ -203,6 +235,8 @@ pub(crate) async fn tool_inventory_impl(
                 call_count: 0,
                 blocked_count: 0,
                 not_applied_count: 0,
+                removed_count: 0,
+                would_remove_count: 0,
                 safe_count: 0,
                 caution_count: 0,
                 danger_count: 0,
@@ -253,7 +287,7 @@ pub(crate) async fn tool_inventory_impl(
     // once and PostgreSQL substitutes them in both halves.
     let blocked_sql = format!(
         r#"SELECT bt_elem->>'name' AS tool_name, s.app_id, s.session_id, s.user_id, ct.timestamp,
-                COALESCE((bt_elem->>'not_applied')::boolean, false) AS not_applied
+                COALESCE((bt_elem->>'not_applied')::boolean, false) AS not_applied, true AS request_phase
             FROM conversation_turns ct
             JOIN sessions s ON s.session_id = ct.session_id
             CROSS JOIN LATERAL jsonb_array_elements(ct.transform_diff->'blocked_tools') AS bt_elem
@@ -263,7 +297,7 @@ pub(crate) async fn tool_inventory_impl(
               {where_extra}
         UNION ALL
         SELECT bt_elem->>'name' AS tool_name, s.app_id, s.session_id, s.user_id, ct.timestamp,
-                COALESCE((bt_elem->>'not_applied')::boolean, false) AS not_applied
+                COALESCE((bt_elem->>'not_applied')::boolean, false) AS not_applied, false AS request_phase
             FROM conversation_turns ct
             JOIN sessions s ON s.session_id = ct.session_id
             CROSS JOIN LATERAL jsonb_array_elements(ct.transform_diff->'response_blocked_tools') AS bt_elem
@@ -281,6 +315,9 @@ pub(crate) async fn tool_inventory_impl(
         user_id: Uuid,
         timestamp: chrono::DateTime<chrono::Utc>,
         not_applied: bool,
+        /// A tool policy removed from a request (no call to list), not a call
+        /// it stopped in an answer.
+        request_phase: bool,
     }
 
     let blocked_query = filters.apply_query_as(
@@ -314,6 +351,8 @@ pub(crate) async fn tool_inventory_impl(
             call_count: 0,
             blocked_count: 0,
             not_applied_count: 0,
+            removed_count: 0,
+            would_remove_count: 0,
             safe_count: 0,
             caution_count: 0,
             danger_count: 0,
@@ -329,10 +368,16 @@ pub(crate) async fn tool_inventory_impl(
                     .to_string(),
             ),
         });
-        if row.not_applied {
-            agg.not_applied_count += 1;
-        } else {
-            agg.blocked_count += 1;
+        // Per tool, a call stopped in an answer (the tool-call feed lists it)
+        // apart from a tool removed from a request (no call: the feed has no
+        // row for it), so each linked figure counts what its list shows.
+        match (row.request_phase, row.not_applied) {
+            (true, true) => agg.would_remove_count += 1,
+            (true, false) => agg.removed_count += 1,
+            (false, true) => agg.not_applied_count += 1,
+            (false, false) => agg.blocked_count += 1,
+        }
+        if !row.not_applied {
             // Whichever row came first: a real block outranks one that stopped nothing.
             if agg.worst_risk == "caution" && agg.call_count == 0 {
                 agg.worst_risk = "danger".to_string();
@@ -347,14 +392,33 @@ pub(crate) async fn tool_inventory_impl(
     }
 
     // Build tools list sorted by call count
+    let drill = DrillScope { app_id: app_id.clone(), user_id, ..DrillScope::window(time.0, time.1) };
     let mut tools: Vec<ToolEntry> = tool_aggs.into_iter().map(|(name, agg)| {
+        let of_tool = |count: i64, risk: Option<ToolRiskFilter>, outcome: Option<ToolCallOutcome>| {
+            DrillDown::tool_calls(
+                count,
+                ToolCallsDrill { tool: Some(name.clone()), risk, outcome, ..drill.tool_calls(ToolCallKind::Llm) },
+            )
+        };
+        let drill_downs = ToolDrillDowns {
+            calls: of_tool(agg.call_count + agg.blocked_count, None, None),
+            danger: of_tool(agg.danger_count, Some(ToolRiskFilter::Danger), None),
+            blocked: of_tool(agg.blocked_count, Some(ToolRiskFilter::Blocked), None),
+            would_block: of_tool(agg.not_applied_count, None, Some(ToolCallOutcome::WouldBlock)),
+            caution: of_tool(agg.caution_count, Some(ToolRiskFilter::Caution), None),
+            unknown: of_tool(agg.unknown_count, Some(ToolRiskFilter::Unknown), None),
+            safe: of_tool(agg.safe_count, Some(ToolRiskFilter::Safe), None),
+        };
         ToolEntry {
+            drill_downs,
             tool_name: name,
             tool_id: agg.tool_id,
             risk_level: agg.worst_risk,
             call_count: agg.call_count,
             blocked_count: agg.blocked_count,
             not_applied_count: agg.not_applied_count,
+            removed_count: agg.removed_count,
+            would_remove_count: agg.would_remove_count,
             safe_count: agg.safe_count,
             caution_count: agg.caution_count,
             danger_count: agg.danger_count,
@@ -367,9 +431,11 @@ pub(crate) async fn tool_inventory_impl(
             rule_description: agg.worst_description,
         }
     }).collect();
+    // Most attempted first: the calls that ran and those policy stopped, the
+    // figure a tool's card shows and links (`drill_downs.calls`).
     tools.sort_by(|a, b| {
-        b.call_count
-            .cmp(&a.call_count)
+        (b.call_count + b.blocked_count)
+            .cmp(&(a.call_count + a.blocked_count))
             .then_with(|| a.tool_name.cmp(&b.tool_name))
             .then_with(|| a.tool_id.cmp(&b.tool_id))
     });
@@ -438,7 +504,7 @@ pub(crate) async fn tool_inventory_impl(
     }
     match risk {
         None => {}
-        Some(ToolRiskFilter::Blocked) => tools.retain(|t| t.blocked_count > 0),
+        Some(ToolRiskFilter::Blocked) => tools.retain(|t| t.blocked_count > 0 || t.removed_count > 0),
         Some(level) => tools.retain(|t| t.risk_level == level.as_str()),
     }
     tools.truncate(500);
@@ -526,8 +592,9 @@ impl ToolCallTurns {
         let turn_window = window_sql(&["ct.timestamp"], lo, hi);
         let answer = crate::audit_store::trace::answer_laterals(Some((lo, hi)));
         let resolved_window = window_sql(&["r.timestamp"], lo, hi);
+        // The typed App filter, as the MCP and web arms match it.
         if let Some(app) = app_id {
-            filters.push_ilike("s.app_id", &contains_pattern(app));
+            filters.push_app_match("s.app_id", app);
         }
         if let Some(uid) = scope.user_id() {
             filters.push_eq_uuid("s.user_id", uid);
@@ -870,6 +937,7 @@ pub(crate) async fn cross_attention(
     let sessions_window = window_sql(&["updated_at"], 2, 3);
     let audit_window = window_sql(AUDIT_LOG_WINDOW, 2, 3);
     let web_window = window_sql(WEB_AUDIT_WINDOW, 2, 3);
+    let a2a_window = window_sql(A2A_AUDIT_WINDOW, 2, 3);
     let turn_window = window_sql(&["ct.timestamp"], 2, 3);
     let own_window = window_sql(&["timestamp"], 2, 3);
 
@@ -940,14 +1008,16 @@ pub(crate) async fn cross_attention(
     // 2b. Guardrail — rows the inline guardrail wants an operator to look at:
     //     a finding, or content it could not screen in full. Counts both
     //     surfaces through the SHARED predicate so the tile matches the
-    //     `has_guardrail` audit filter it links to exactly: `llm_audit` rows
-    //     (content folded back into a model on the substitution loop) plus
-    //     `web_audit` rows (the direct `/mcp/web` observe scan).
+    //     `has_guardrail` audit filter it links to exactly — every arm that
+    //     filter reads: `llm_audit` rows (content folded back into a model on
+    //     the substitution loop), `web_audit` rows (the direct `/mcp/web`
+    //     observe scan) and `a2a_audit` rows (an agent's flagged reply).
     //     `blocked` is the enforce-mode (stripped) subset — only the
     //     substitution path strips, so it stays an LLM-side count. Honors the
     //     workspace scope (`g`-side, identical across the two joins).
     let llm_guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("a");
     let web_guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("w");
+    let a2a_guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("a2");
     let guardrail_sql = format!(
         "SELECT \
             ( \
@@ -960,6 +1030,11 @@ pub(crate) async fn cross_attention(
                  WHERE g.tenant_id = $1 \
                    {web_window} \
                    AND {web_guardrail}{ws_blocked}) \
+                + \
+                (SELECT COUNT(*) FROM {A2A_AUDIT_JOIN} \
+                 WHERE g.tenant_id = $1 \
+                   {a2a_window} \
+                   AND {a2a_guardrail}{ws_blocked}) \
             )::bigint AS total, \
             (SELECT COUNT(*) FROM {AUDIT_LOG_JOIN} \
              WHERE g.tenant_id = $1 \
@@ -1154,19 +1229,38 @@ pub(crate) async fn cross_attention(
         }
     };
 
+    // Each tile's list: the statement's own predicate, window and workspaces.
+    let drill = DrillScope::window(start, end);
+    let alerts_total = alerts.0.unwrap_or(0);
+    let blocked_total = blocked.0.unwrap_or(0);
+    let guardrail_total = guardrail.0.unwrap_or(0);
+    let errors_total = errors.0.unwrap_or(0);
     Ok(AttentionResponse {
         alerts: AttentionAlerts {
-            total: alerts.0.unwrap_or(0),
+            total: alerts_total,
             major: alerts.1.unwrap_or(0),
             minor: alerts.2.unwrap_or(0),
+            drill_down: DrillDown::sessions(
+                alerts_total,
+                SessionsDrill { alert_level: Some(SessionAlertFilter::MajorOrMinor), ..drill.sessions() },
+            ),
         },
         blocked: AttentionBlocked {
-            total: blocked.0.unwrap_or(0),
+            total: blocked_total,
             top_rule_id: blocked.1,
+            drill_down: DrillDown::audit(
+                blocked_total,
+                AuditDrill { kind: Some(AuditKind::Llm), has_blocked: Some(true), ..drill.audit() },
+            ),
         },
         guardrail: AttentionGuardrail {
-            total: guardrail.0.unwrap_or(0),
+            total: guardrail_total,
             blocked: guardrail.1.unwrap_or(0),
+            // LLM, web and A2A rows: every arm the total sums.
+            drill_down: DrillDown::audit(
+                guardrail_total,
+                AuditDrill { kind: Some(AuditKind::All), has_guardrail: Some(true), ..drill.audit() },
+            ),
         },
         expiring: AttentionExpiring {
             total: expiring.0.unwrap_or(0),
@@ -1175,8 +1269,13 @@ pub(crate) async fn cross_attention(
             lt_7d: expiring.3.unwrap_or(0),
         },
         errors: AttentionErrors {
-            total: errors.0.unwrap_or(0),
+            total: errors_total,
             top_error_category: errors.1,
+            // Every kind's failures: the statement reads `gateway_audit` alone.
+            drill_down: DrillDown::audit(
+                errors_total,
+                AuditDrill { kind: Some(AuditKind::All), error_category: Some("_any".to_owned()), ..drill.audit() },
+            ),
         },
         budget,
         upstreams,

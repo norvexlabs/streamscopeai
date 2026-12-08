@@ -2,7 +2,8 @@ import type { components } from './generated/api-types';
 
 type SessionLinkage = components['schemas']['SessionLinkage'];
 type ToolCallOutcome = components['schemas']['ToolCallOutcome'];
-type AlertLevel = components['schemas']['AlertLevel'];
+type ToolRiskFilter = components['schemas']['ToolRiskFilter'];
+type SessionAlertFilter = components['schemas']['SessionAlertFilter'];
 
 /**
  * A filter value read from the URL or a select, narrowed to the set the API
@@ -23,8 +24,9 @@ export const SESSION_LINKAGE = members<SessionLinkage>({ has_children: true, has
 /** The linkage a viewer picks in the Linked filter. `top_level` is not one:
  *  the session list sends it itself while it shows the list as a tree. */
 export const LINKAGE_CHOICES = SESSION_LINKAGE.filter((l) => l !== 'top_level');
-export const ALERT_LEVELS = members<AlertLevel>({ major: true, minor: true, info: true });
-export const TOOL_CALL_OUTCOMES = members<ToolCallOutcome>({ ok: true, blocked: true, not_applied: true, redacted: true, args_modified: true });
+export const ALERT_LEVELS = members<SessionAlertFilter>({ major: true, minor: true, info: true, major_or_minor: true });
+export const TOOL_RISKS = members<ToolRiskFilter>({ safe: true, caution: true, danger: true, unknown: true, blocked: true });
+export const TOOL_CALL_OUTCOMES = members<ToolCallOutcome>({ ok: true, blocked: true, not_applied: true, redacted: true, args_modified: true, would_block: true });
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -33,3 +35,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export function isWorkspaceId(token: string): boolean {
   return UUID.test(token);
 }
+
+/** The App filter's value, and a usage breakdown's app key, for the requests
+ *  no client was detected on. */
+export const NO_APP = '_none';

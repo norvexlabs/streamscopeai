@@ -30,6 +30,7 @@
   import FilterBar from '#lib/components/filter/FilterBar.svelte';
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
+  import AppFilter from '#lib/components/filter/AppFilter.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
@@ -269,15 +270,14 @@
     </FilterField>
     <ScopeFilters {plane} {filters} {userFilter} onchange={applyFilters} onteam={changeTeam} />
     <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
-    <FilterField label={m.browse_filter_app()} class="min-w-27.5">
-      <TextInput bind:value={filters.values.app_id} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_app_placeholder()} />
-    </FilterField>
+    <AppFilter bind:value={filters.values.app_id} {apps} onapply={applyFilters} />
     <FilterField label={m.browse_filter_model()} class="min-w-30">
       <TextInput bind:value={filters.values.model} onkeydown={handleFilterKeydown} placeholder={m.browse_filter_model_placeholder()} />
     </FilterField>
     <FilterField label={m.browse_filter_alert()} class="min-w-22.5">
       <SelectInput bind:value={filters.values.alert_level} onchange={applyFilters}>
         <option value="">{m.browse_all()}</option>
+        <option value="major_or_minor">{m.browse_alert_major_or_minor()}</option>
         <option value="major">{m.browse_alert_major()}</option>
         <option value="minor">{m.browse_alert_minor()}</option>
         <option value="info">{m.browse_alert_info()}</option>

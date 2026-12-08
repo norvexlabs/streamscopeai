@@ -244,6 +244,8 @@ fn header() -> SessionExportHeader {
             total_reasoning_tokens: None,
             spend: None,
             duration_ms: 1234,
+            started_at: None,
+            ended_at: None,
         },
         alert_level: Some("major".into()),
         alert_expert_axis: None,

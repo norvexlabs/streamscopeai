@@ -5,6 +5,93 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.17]
+
+### Changed
+
+- Every dashboard figure opens exactly the rows it counts, over the window it was counted in: the
+  link no longer moves with the clock between loading the dashboard and clicking it. Links that
+  opened a different set now open the right one: a cache alias opens the requests it looked up,
+  under the mode it ran in; a server opens the requests it served, not those answered from the
+  cache; an MCP method's calls open them (a method other than a tool call, a resource read or a
+  prompt opened every MCP call); dormant and expiring
+  keys open their owner on the Users page (they opened an audit list that could not hold them). A
+  figure no list can show links nowhere: the MCP dashboard's Errors by Method, and the panel-wide
+  View links of its Top Tools, Top Resources and Top Prompts (their rows keep theirs).
+- The Tools dashboard counts a call policy stopped in an answer once, as blocked (it was also
+  counted as a call that ran, under its risk), and ranks tools by their calls and blocks together,
+  the figure each card shows.
+- The Audit list's new **Cache** (served from cache, not served, looked up) and **Cache mode**
+  filters, and an LLM server's id, are what a dashboard figure sets; each shows in the filter bar
+  while set.
+- A dashboard's own app filter (`app_id` on the MCP, A2A, tools and usage analytics) matches a piece
+  of the app id or of its registry name, as the lists' does (it matched the exact id).
+- Built with Stowage 0.60.0. The OpenTofu package uses the Stowage provider 0.15.1 (install it as
+  the Operator Guide says) and the VM module 0.2.1, which plans the restore of a machine that brings
+  its own certificate (`tls = "byo"`).
+- **BREAKING**: the analytics responses carry each linked figure's `drill_down` — the list it opens,
+  that list's query and the count it holds — and the media analytics' `audit_media_type` is removed
+  (its value is the media drill's `media_type`).
+
+## [2026.12.16]
+
+### Added
+
+- **`ssai sandbox exec -- <command>`** runs one command as the sandbox runs your tools, to look at
+  or tidy what they keep there: on Windows as the sandbox account, in its profile (e.g. to remove
+  OpenCode's sessions database); on Linux, with `--client <tool>`, as the tool's agent in the
+  project's container sandbox, with its home and state and no network (e.g. to read a log). It
+  exits with the command's code. Every CLI should update for it.
+- A session's header shows when its model turns ran, first sent to last answered, beside how long
+  they took.
+- A failed turn in a session shows its error and status on the turn's line, the gateway's message
+  below it.
+
+### Changed
+
+- **BREAKING**: the usage breakdown by app (`GET /api/v1/admin/analytics/breakdown?by=app`) names
+  the requests no client was detected on `_none` (the exact `app` filter's value for them), where it
+  said `unknown`.
+- **BREAKING**: the media analytics (`GET /api/v1/admin/analytics/media`) report image variations
+  under the direction `variation` (they were `edit`), class a chat request's media by what it is (a
+  document or file sent in chat is a new `document` category, no longer counted as an image; an
+  image a chat model generated is `image` / `output`), and count a chat request once per kind of
+  media it carried; the audit's `media_type` filter `_any`, `image`, `audio` and `video` now also
+  list the chat requests carrying that media (they listed media endpoint calls only).
+- **BREAKING**: the tool inventory (`GET /api/v1/admin/analytics/tools`) counts a tool policy removed
+  from a request in the new `removed_count` / `would_remove_count`, no longer in `blocked_count` /
+  `not_applied_count` (calls stopped in an answer). The audit's, the sessions' and the tool-call
+  feed's `app_id`, and the LLM audit's `upstream_server`, match a piece of the value, case ignored
+  (they matched the exact id or name); a link naming one app uses the new exact `app`.
+
+### Fixed
+
+- The **App** filter of the audit, session and tool-call lists matched only an app's exact id, so
+  the name the rows show (`OpenCode`, `Open Code Review`) found nothing: it now takes any piece of
+  the app's name or id, in any case, and offers the known apps as you type. The LLM audit's
+  **Upstream** filter takes any piece of the server's name, in any case (a server's whole name,
+  that server alone).
+- A **Media** dashboard figure for images, audio or video sent inside chat requests opened an empty
+  Audit list: the Audit's media filter knew only the media endpoints' calls. Each figure now opens
+  the rows it counts, and the **Image**, **Audio** and **Video** media filters also list the chat
+  requests carrying that media. Image variations are a figure of their own, apart from edits.
+- Dashboard figures now open the rows they count: the Overview's **Guardrail** figure counts flagged
+  agent (A2A) replies as its list does, and **Alerts** opens major and minor alerts together (a new
+  **Major or minor** choice in the Sessions **Alert** filter); the **Experts** dashboard counts and lists
+  the header's workspaces; the LLM dashboard's models open the requests that model served without an
+  error (new **Served model** / **Requested model** and **No error** audit filters), its clients and
+  users theirs (requests with no detected app as "No app detected"), its cache aliases that alias's
+  requests; the Media and Users dashboards' users open their media or model requests; the MCP
+  dashboard's endpoints, upstreams, users and apps open every request in **Audit**, not only tool
+  calls; the **Tools** dashboard opens a tool's own calls (a tool whose name contains another's no
+  longer mixes in), its **would block** chip the calls policy would have blocked, and a tool removed
+  from requests shows **removed** apart from **blocked** calls (no call to list); A2A operations and
+  task states outside the 1.0 vocabulary (`(rejected)`, push-notification configuration) open their
+  requests where they answered an error; the **Web** dashboard's hosts and queries open that host's
+  fetches and that query's searches exactly; resources, users and API keys open exactly theirs; the
+  portal's **Last 7 days** opens the same seven days. The **Tool Calls** risk filter applies to the whole
+  list, not only the page shown.
+
 ## [2026.12.15]
 
 ### Added

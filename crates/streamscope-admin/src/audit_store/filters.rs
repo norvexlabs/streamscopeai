@@ -34,6 +34,79 @@ pub const WEB_AUDIT_JOIN: &str =
 pub const A2A_AUDIT_JOIN: &str =
     "gateway_audit g JOIN a2a_audit a2 USING (request_id, timestamp, tenant_id)";
 
+/// The typed App filter's condition over the row's app id column `app` (a
+/// compile-time constant), its `contains_pattern` bound at `$idx`: every app
+/// whose id, or whose name in the tenant's registry, contains the text, case
+/// ignored — a reader types a piece of the name the rows show ("code rev") as
+/// readily as of the stored id, and an id no registry row names still matches
+/// by itself. A link naming one app uses [`app_is_sql`]. The registry read is
+/// uncorrelated — RLS confines `apps` to the caller's tenant — so it runs once
+/// per query, never per row.
+pub fn app_matches_sql(app: &'static str, idx: u32) -> String {
+    format!(
+        "({app} ILIKE ${idx} OR {app} IN (SELECT reg.app_key FROM apps reg \
+         WHERE NOT reg.suppressed AND reg.name ILIKE ${idx}))"
+    )
+}
+
+/// The exact App filter (`app`), a dashboard figure's link: the row's app id
+/// is the text bound at `$idx`, or, for [`NO_APP`], the row has none.
+pub fn app_is_sql(app: &'static str, idx: u32) -> String {
+    format!("(CASE WHEN ${idx}::text = '{NO_APP}' THEN {app} IS NULL ELSE {app} = ${idx} END)")
+}
+
+/// The typed Upstream filter's condition over `us.name`: a server's whole name, case
+/// ignored, that server alone (a dashboard's Top Servers link, where
+/// `openai` is a piece of `openai-eu`); any other text, every server whose
+/// name contains it. Same two binds; the server read runs once (RLS).
+pub fn upstream_matches_sql(idx: u32) -> String {
+    let raw = idx + 1;
+    format!(
+        "(CASE WHEN EXISTS (SELECT 1 FROM upstream_servers x WHERE lower(x.name) = lower(${raw}::text)) \
+         THEN lower(us.name) = lower(${raw}::text) ELSE us.name ILIKE ${idx} END)"
+    )
+}
+
+/// The exact App filter's value, and the usage breakdown's key, for the
+/// requests no client was detected on (no app id).
+pub const NO_APP: &str = "_none";
+
+/// How many binds [`upstream_matches_sql`] reads: the pattern, then the text
+/// ([`text_match_binds`]).
+pub const TEXT_MATCH_BINDS: u32 = 2;
+
+/// The two binds of a typed text match, in order.
+pub fn text_match_binds(text: &str) -> (String, String) {
+    (
+        crate::sql_pattern::contains_pattern(text),
+        streamscope_core::pg_text::storable_str(text).into_owned(),
+    )
+}
+
+/// A web fetch's host, as the Web dashboard's Top hosts groups it and the
+/// audit's `host` filter matches it: one expression for both.
+pub const WEB_HOST_SQL: &str = "split_part(split_part(w.query, '://', 2), '/', 1)";
+/// A web search's query, as the Web dashboard's Top queries groups it and the
+/// audit's `web_query` filter matches it.
+pub const WEB_QUERY_KEY_SQL: &str = "lower(trim(w.query))";
+
+/// A chat request (no media call) that carried media of the given recorded
+/// `blob_type`s (a literal list, e.g. `"'chat_image'"`): a literal, so every
+/// fragment `concat!` builds from it stays a compile-time constant. The media
+/// dashboard's figures and the audit's media filters class chat media by this
+/// one field.
+macro_rules! chat_media_of {
+    ($blob_types:literal) => {
+        concat!(
+            "(a.media_call IS NULL AND EXISTS (SELECT 1 FROM jsonb_array_elements(a.chat_media_summary) e \
+             WHERE e->>'blob_type' IN (",
+            $blob_types,
+            ")))"
+        )
+    };
+}
+pub(crate) use chat_media_of;
+
 /// The timestamp columns a window is stated on, one per partitioned table of
 /// the join. Postgres prunes a table's partitions only by a condition on that
 /// table: the join's equality does not carry a range across, and a bare
@@ -207,7 +280,8 @@ impl AnalyticsFilterBuilder {
     /// dashboards scope through this one method.
     pub fn push_scope(&mut self, app: Option<&str>, user: Option<Uuid>, workspaces: Option<&[Uuid]>) {
         if let Some(app) = app {
-            self.push_eq_str("g.app_id", app);
+            // The lists' App filter, so a figure and the list it opens agree.
+            self.push_app_match("g.app_id", app);
         }
         if let Some(uid) = user {
             self.push_eq_uuid("g.user_id", uid);
@@ -215,6 +289,14 @@ impl AnalyticsFilterBuilder {
         if let Some(ws) = workspaces {
             self.push_workspaces("g.workspace_id", ws);
         }
+    }
+
+    /// Append the typed App filter ([`app_matches_sql`]) over `app`, for the
+    /// text `value`.
+    pub fn push_app_match(&mut self, app: &'static str, value: &str) {
+        self.sql.push_str(&format!(" AND {}", app_matches_sql(app, self.next_idx)));
+        self.binds.push(FilterBind::Str(crate::sql_pattern::contains_pattern(value)));
+        self.next_idx += 1;
     }
 
     /// Append `AND {col} = $N` for a string.

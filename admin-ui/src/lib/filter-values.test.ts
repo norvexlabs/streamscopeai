@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isWorkspaceId, LINKAGE_CHOICES, oneOf, SESSION_LINKAGE, TOOL_CALL_OUTCOMES } from './filter-values';
+import { ALERT_LEVELS, isWorkspaceId, LINKAGE_CHOICES, oneOf, SESSION_LINKAGE, TOOL_CALL_OUTCOMES, TOOL_RISKS } from './filter-values';
 
 describe('oneOf', () => {
   it('keeps a value the API accepts', () => {
@@ -18,7 +18,9 @@ describe('the filter sets', () => {
     expect([...SESSION_LINKAGE].sort()).toEqual(['has_children', 'has_parent', 'top_level', 'unlinked']);
     // The tree's own value is never a viewer's choice.
     expect([...LINKAGE_CHOICES].sort()).toEqual(['has_children', 'has_parent', 'unlinked']);
-    expect([...TOOL_CALL_OUTCOMES].sort()).toEqual(['args_modified', 'blocked', 'not_applied', 'ok', 'redacted']);
+    expect([...TOOL_CALL_OUTCOMES].sort()).toEqual(['args_modified', 'blocked', 'not_applied', 'ok', 'redacted', 'would_block']);
+    expect([...TOOL_RISKS].sort()).toEqual(['blocked', 'caution', 'danger', 'safe', 'unknown']);
+    expect([...ALERT_LEVELS].sort()).toEqual(['info', 'major', 'major_or_minor', 'minor']);
   });
 });
 

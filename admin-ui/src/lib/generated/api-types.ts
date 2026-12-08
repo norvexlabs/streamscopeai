@@ -5127,8 +5127,9 @@ export interface paths {
         /**
          * The caller's requests. While conversation content is hidden for the caller
          *     (`sessions` in `hidden_pages`) each row carries its metadata only — the
-         *     content fields are absent or null — and `search`, `resource_uri` and
-         *     `media_type` are accepted and not applied.
+         *     content fields are absent or null — and `search`, `resource_uri`,
+         *     `resource`, `host`, `web_query` and `media_type` are accepted and not
+         *     applied.
          */
         get: operations["my_audit"];
         put?: never;
@@ -6119,6 +6120,7 @@ export interface components {
         A2aBreakdownItem: {
             /** Format: int64 */
             call_count: number;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             error_count: number;
             /**
@@ -6171,6 +6173,8 @@ export interface components {
              * @description HTTP 4xx/5xx or a JSON-RPC error code.
              */
             errors: number;
+            /** @description The calls `guardrail_flagged` counts. */
+            guardrail_drill_down: components["schemas"]["DrillDown"];
             /**
              * Format: int64
              * @description Calls carrying at least one inline-guardrail finding (either direction).
@@ -6626,6 +6630,11 @@ export interface components {
             /** Format: int64 */
             minor: number;
         };
+        /** @description The Sessions list of each alert level's figure. */
+        AlertDrillDowns: {
+            major: components["schemas"]["DrillDown"];
+            minor: components["schemas"]["DrillDown"];
+        };
         /**
          * @description Severity of an agent-emitted session alert.
          *
@@ -7079,6 +7088,8 @@ export interface components {
             name: string;
         };
         AttentionAlerts: {
+            /** @description The sessions `total` counts. */
+            drill_down: components["schemas"]["DrillDown"];
             /** Format: int64 */
             major: number;
             /** Format: int64 */
@@ -7087,6 +7098,8 @@ export interface components {
             total: number;
         };
         AttentionBlocked: {
+            /** @description The requests `total` counts. */
+            drill_down: components["schemas"]["DrillDown"];
             /**
              * @description Most-frequent rule id across the blocked-tool events in window. Empty
              *     `None` when no blocks. Used by the UI as a one-line subtitle.
@@ -7128,6 +7141,8 @@ export interface components {
             worst_workspace_id?: string | null;
         };
         AttentionErrors: {
+            /** @description The failed requests `total` counts, of every kind. */
+            drill_down: components["schemas"]["DrillDown"];
             /**
              * @description Most-frequent `gateway_audit.error_category` value in the window
              *     (e.g. `"auth"`, `"upstream"`, `"timeout"`, `"rate_limit"`). `None`
@@ -7165,6 +7180,8 @@ export interface components {
              *     substitution loop strips, so this is an LLM-side count.
              */
             blocked: number;
+            /** @description The rows `total` counts, of every kind. */
+            drill_down: components["schemas"]["DrillDown"];
             /**
              * Format: int64
              * @description Rows in the window whose badges carry a `guardrail` finding — the inline
@@ -7500,6 +7517,53 @@ export interface components {
          * @enum {string}
          */
         AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "unpriced" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error";
+        /**
+         * @description The audit list's response-cache filter (LLM rows).
+         * @enum {string}
+         */
+        AuditCacheFilter: "hit" | "not_hit" | "looked_up";
+        /**
+         * @description The audit list's cache-mode filter (LLM rows): the mode in force when the
+         *     request ran.
+         * @enum {string}
+         */
+        AuditCacheMode: "exact" | "semantic" | "observe";
+        /** @description A query of the console's Audit list. Unset fields are absent. */
+        AuditDrill: {
+            agent_slug?: string | null;
+            api_version?: string | null;
+            app?: string | null;
+            app_id?: string | null;
+            cache?: components["schemas"]["AuditCacheFilter"] | null;
+            cache_mode?: components["schemas"]["AuditCacheMode"] | null;
+            /** Format: date-time */
+            end: string;
+            error_category?: string | null;
+            has_blocked?: boolean | null;
+            has_guardrail?: boolean | null;
+            host?: string | null;
+            /** Format: uuid */
+            key_id?: string | null;
+            kind?: components["schemas"]["AuditKind"] | null;
+            media_type?: string | null;
+            /** @description Comma-separated MCP or A2A methods. */
+            methods?: string | null;
+            model_requested?: string | null;
+            model_used?: string | null;
+            operation?: string | null;
+            /** Format: date-time */
+            start: string;
+            task_state?: string | null;
+            /** Format: uuid */
+            upstream_server_id?: string | null;
+            /** @description A piece of the user's email. */
+            user_email?: string | null;
+            /** Format: uuid */
+            user_id?: string | null;
+            /** Format: uuid */
+            virtual_server_id?: string | null;
+            web_query?: string | null;
+        };
         /**
          * @description Discriminator for the `/audit` endpoint's row families. Defaults to
          *     [`AuditKind::Llm`] so callers that haven't migrated keep the existing
@@ -8599,10 +8663,15 @@ export interface components {
             cache_read_tokens: number;
             /** Format: int64 */
             completion_tokens: number;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             error_count: number;
             /** Format: int64 */
             high_latency_count: number;
+            /**
+             * @description The group: a provider, a model, or an app id — `_none` for the
+             *     requests no client was detected on, the App filter's value for them.
+             */
             key: string;
             /** Format: double */
             p95_latency_ms: number;
@@ -8692,6 +8761,7 @@ export interface components {
         CacheAliasStat: {
             /** @description The alias the client asked for. */
             alias: string;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: double */
             hit_rate: number;
             /** Format: int64 */
@@ -9997,7 +10067,19 @@ export interface components {
         ConversationSummary: {
             /** Format: int64 */
             duration_ms: number;
+            /**
+             * Format: date-time
+             * @description When the last LLM turn's answer ended (its send time plus its total
+             *     latency): `started_at` plus `duration_ms`.
+             */
+            ended_at?: string | null;
             spend?: components["schemas"]["SpendTotal"] | null;
+            /**
+             * Format: date-time
+             * @description When the first LLM turn was sent; `null` for a session with no LLM
+             *     turn (MCP-only, A2A-only), like every other figure here.
+             */
+            started_at?: string | null;
             /** Format: int64 */
             total_cache_creation_tokens?: number | null;
             /** Format: int64 */
@@ -11227,6 +11309,13 @@ export interface components {
             cache_control?: components["schemas"]["CacheControl"] | null;
             data?: string;
             media_type?: string;
+            /**
+             * @description The Gemini part's members beside the clip, as the client wrote them
+             *     (`videoMetadata` — its interval and frame rate — `mediaProcessing`,
+             *     …): only Gemini has a place for them, so its walk sends them and
+             *     [`DomainRequest::not_carried_to`] names them on any other target.
+             */
+            members?: Record<string, never>;
             /** @enum {string} */
             type: "video";
             url?: string | null;
@@ -11398,6 +11487,11 @@ export interface components {
             /** Format: date-time */
             last_used_at?: string | null;
             user_email?: string | null;
+            /**
+             * Format: uuid
+             * @description The key's owner: the Users page lists the key under them.
+             */
+            user_id: string;
             workspace_name?: string | null;
         };
         DrainBody: {
@@ -11407,6 +11501,29 @@ export interface components {
              */
             drain_secs?: number;
         };
+        /** @description A figure's link: the list it opens and how many rows that list holds. */
+        DrillDown: {
+            /**
+             * Format: int64
+             * @description The rows the figure counts — what the list opened by `target` totals.
+             */
+            count: number;
+            target: components["schemas"]["DrillTarget"];
+        };
+        /** @description The list a figure opens (`type`), with its query. */
+        DrillTarget: (components["schemas"]["AuditDrill"] & {
+            /** @enum {string} */
+            type: "audit";
+        }) | (components["schemas"]["SessionsDrill"] & {
+            /** @enum {string} */
+            type: "sessions";
+        }) | (components["schemas"]["ToolCallsDrill"] & {
+            /** @enum {string} */
+            type: "tool_calls";
+        }) | (components["schemas"]["PortalRequestsDrill"] & {
+            /** @enum {string} */
+            type: "portal_requests";
+        });
         /**
          * @description One audit entry per piece of client telemetry that had no equivalent on
          *     the outbound target. Surfaced on `TransformDiff.telemetry_dropped` and
@@ -12328,6 +12445,8 @@ export interface components {
             by_category: components["schemas"]["ErrorCategoryEntry"][];
             by_model: components["schemas"]["ModelErrorEntry"][];
             by_status_code: components["schemas"]["StatusCodeEntry"][];
+            /** @description The failed requests `total_errors` counts, of every kind. */
+            drill_down: components["schemas"]["DrillDown"];
             /** Format: int64 */
             total_errors: number;
         };
@@ -12335,6 +12454,7 @@ export interface components {
             category: string;
             /** Format: int64 */
             count: number;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: date-time */
             latest_at: string;
         };
@@ -12374,6 +12494,8 @@ export interface components {
             /** Format: int64 */
             pending_tool_rule_suggestions: number;
             recent_suggestions: components["schemas"]["RecentSuggestion"][];
+            /** @description The sessions each of `total_alerts`' figures counts. */
+            total_alert_drill_downs: components["schemas"]["AlertDrillDowns"];
             total_alerts: components["schemas"]["AlertCounts"];
             /** Format: int64 */
             total_sessions_analyzed: number;
@@ -12432,6 +12554,11 @@ export interface components {
             key_name?: string | null;
             key_prefix: string;
             user_email?: string | null;
+            /**
+             * Format: uuid
+             * @description The key's owner: the Users page lists the key under them.
+             */
+            user_id: string;
             workspace_name?: string | null;
         };
         /**
@@ -13825,6 +13952,7 @@ export interface components {
          *     render "N of M" alongside the top-K list without a second round trip.
          */
         McpDashboardPanel: {
+            drill_down?: components["schemas"]["DrillDown"] | null;
             items: components["schemas"]["McpInvocationCount"][];
             /** Format: int64 */
             total_calls: number;
@@ -13909,6 +14037,7 @@ export interface components {
         McpInvocationCount: {
             /** Format: int64 */
             call_count: number;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /**
              * Format: int64
              * @description Calls that returned a JSON-RPC error (`mcp_audit.error_code IS NOT NULL`)
@@ -14441,6 +14570,13 @@ export interface components {
         MediaAnalyticsResponse: {
             /** @description Per-direction stats (e.g. "image_generation", "image_vision", "audio_speech", "audio_transcription") */
             directions: components["schemas"]["MediaDirectionStat"][];
+            /**
+             * Format: int64
+             * @description The requests with media of either kind, each once (the audit's
+             *     `media_type=_any`); a chat request with media of two kinds is one
+             *     request here and a figure under each kind below.
+             */
+            total_requests: number;
             /** @description Top users with per-type request counts */
             users: components["schemas"]["MediaUserStat"][];
         };
@@ -14460,10 +14596,16 @@ export interface components {
             unique_hashes: number;
         };
         MediaDirectionStat: {
-            /** @description Media category: "image", "audio", "embedding", "video" */
+            /** @description Media category: "image", "audio", "embedding", "video", "document" */
             category: string;
-            /** @description Direction: "generation", "vision", "speech", "transcription", "encode" */
+            /**
+             * @description Direction: "generation", "edit", "variation", "vision" (a chat
+             *     request's image or video), "output" (an image a chat model generated),
+             *     "speech", "transcription", "translation", "input" (a chat request's
+             *     audio or document), "encode"
+             */
             direction: string;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** @description Human label: "text→image", "image→text", etc. */
             label: string;
             /** Format: double */
@@ -14481,6 +14623,7 @@ export interface components {
         MediaUserStat: {
             /** Format: int64 */
             audio_requests: number;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             embedding_requests: number;
             /** Format: int64 */
@@ -14488,7 +14631,10 @@ export interface components {
             spend?: components["schemas"]["SpendTotal"] | null;
             /** Format: int64 */
             total_requests: number;
+            /** @description Their email, or their id when they have none. */
             user_email: string;
+            /** Format: uuid */
+            user_id: string;
             /** Format: int64 */
             video_requests: number;
         };
@@ -18120,6 +18266,7 @@ export interface components {
              *     the sum of `daily`.
              */
             last_7_days: components["schemas"]["PortalSpendWindow"];
+            last_7_days_drill_down?: components["schemas"]["DrillDown"] | null;
             limits?: components["schemas"]["EffectiveLimitStack"] | null;
             /** @description MCP servers the caller may use that wait for their sign-in (at most 5). */
             mcp_sign_in: components["schemas"]["PortalMcpSignInNeeded"][];
@@ -18430,6 +18577,14 @@ export interface components {
              *     provider, which translates, or a pass-through with no server.
              */
             upstream_protocol?: string | null;
+        };
+        /** @description A query of the portal's Requests list over the caller's own rows. */
+        PortalRequestsDrill: {
+            /** Format: date-time */
+            end: string;
+            kind: components["schemas"]["AuditKind"];
+            /** Format: date-time */
+            start: string;
         };
         PortalRoute: {
             alias: string;
@@ -18860,6 +19015,7 @@ export interface components {
         };
         ProtocolStats: {
             api_version: string;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             error_count: number;
             /**
@@ -20555,6 +20711,12 @@ export interface components {
             id: string;
             name: string;
         };
+        /**
+         * @description The session lists' alert filter: one stored level, or `major_or_minor`
+         *     (an alert someone should look at, the Overview's Alerts figure).
+         * @enum {string}
+         */
+        SessionAlertFilter: "major" | "minor" | "info" | "major_or_minor";
         /** @description A session export — `streamscope.session`, version 1. */
         SessionExport: {
             /** @description The session's replay events, as the conversation endpoint emits them. */
@@ -20726,6 +20888,19 @@ export interface components {
             transform_diff?: components["schemas"]["TransformDiff"] | null;
             /** Format: int32 */
             turn_number: number;
+        };
+        /** @description A query of the console's Sessions list. Unset fields are absent. */
+        SessionsDrill: {
+            alert_level?: components["schemas"]["SessionAlertFilter"] | null;
+            app_id?: string | null;
+            /** Format: date-time */
+            end: string;
+            /** Format: date-time */
+            start: string;
+            /** @description A piece of the user's email. */
+            user_email?: string | null;
+            /** Format: uuid */
+            user_id?: string | null;
         };
         /** @description Body for `POST /api/v1/admin/profiles/{id}/actions/set-analysis-start`. */
         SetAnalysisStartRequest: {
@@ -21599,7 +21774,7 @@ export interface components {
          * @description The `outcome` a tool-call feed can narrow to.
          * @enum {string}
          */
-        ToolCallOutcome: "ok" | "blocked" | "not_applied" | "redacted" | "args_modified";
+        ToolCallOutcome: "ok" | "blocked" | "not_applied" | "redacted" | "args_modified" | "would_block";
         /**
          * @description `kind`-discriminated row family for the unified tool-calls feed. UI
          *     branches on `row.kind` and dispatches to the matching detail component.
@@ -21825,6 +22000,25 @@ export interface components {
             /** @enum {string} */
             kind: "web";
         });
+        /** @description A query of the console's Tool Calls list. Unset fields are absent. */
+        ToolCallsDrill: {
+            app_id?: string | null;
+            /** Format: date-time */
+            end: string;
+            kind: components["schemas"]["ToolCallKind"];
+            outcome?: components["schemas"]["ToolCallOutcome"] | null;
+            prompt_id?: string | null;
+            resource?: string | null;
+            risk?: components["schemas"]["ToolRiskFilter"] | null;
+            /** Format: date-time */
+            start: string;
+            tool?: string | null;
+            tool_id?: string | null;
+            /** @description A piece of the user's email. */
+            user_email?: string | null;
+            /** Format: uuid */
+            user_id?: string | null;
+        };
         /** @description Tool definition payload carried by `Substitute`. */
         ToolDefValue: {
             description?: string | null;
@@ -21860,6 +22054,23 @@ export interface components {
             definition: Record<string, never>;
             hash: string;
         };
+        /** @description A tool card's figures, each as the Tool Calls list it opens. */
+        ToolDrillDowns: {
+            /** @description `blocked_count`. */
+            blocked: components["schemas"]["DrillDown"];
+            /** @description Every call of the tool: `call_count` and `blocked_count` together. */
+            calls: components["schemas"]["DrillDown"];
+            /** @description `caution_count`. */
+            caution: components["schemas"]["DrillDown"];
+            /** @description `danger_count`. */
+            danger: components["schemas"]["DrillDown"];
+            /** @description `safe_count`. */
+            safe: components["schemas"]["DrillDown"];
+            /** @description `unknown_count`. */
+            unknown: components["schemas"]["DrillDown"];
+            /** @description `not_applied_count`. */
+            would_block: components["schemas"]["DrillDown"];
+        };
         /**
          * @description What a tool-policy profile does with a `block` or `replace` rule that
          *     matches. `classify`, `substitute` and `intercept_only` act the same in both.
@@ -21868,9 +22079,17 @@ export interface components {
         ToolEnforcement: "enforce" | "observe";
         ToolEntry: {
             app_ids: string[];
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Calls policy stopped in an answer — the rows the tool-call feed lists
+             *     as blocked.
+             */
             blocked_count: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Calls that ran — a call policy stopped in an answer is in
+             *     `blocked_count` alone, and in no per-risk count.
+             */
             call_count: number;
             /**
              * Format: int64
@@ -21882,15 +22101,26 @@ export interface components {
              * @description Calls classified `danger` (does not include `blocked_count`).
              */
             danger_count: number;
+            /**
+             * @description The tool-call rows each figure counts. `removed_count` and
+             *     `would_remove_count` have none: no call of a removed tool reached the
+             *     model.
+             */
+            drill_downs: components["schemas"]["ToolDrillDowns"];
             /** Format: date-time */
             last_used: string;
             /**
              * Format: int64
-             * @description What policy would have blocked and nothing stopped in an out-of-band
-             *     exchange, a tool it removed from a request or a call in an answer, entry
-             *     for entry as `blocked_count` counts them: not in `blocked_count`.
+             * @description Calls in an answer policy would have stopped and nothing did (an
+             *     out-of-band exchange, an observing policy): not in `blocked_count`.
              */
             not_applied_count: number;
+            /**
+             * Format: int64
+             * @description Times policy removed the tool from a request: no call reached the
+             *     model, so the tool-call feed has no row for it.
+             */
+            removed_count: number;
             /**
              * @description Highest-severity risk seen across all calls to this tool in the window.
              *     Drives the card's border accent and the `?risk=` row filter; the UI
@@ -21919,6 +22149,11 @@ export interface components {
             unknown_count: number;
             /** Format: int64 */
             user_count: number;
+            /**
+             * Format: int64
+             * @description Times policy would have removed the tool from a request and did not.
+             */
+            would_remove_count: number;
         };
         /**
          * @description One entry in the canonical `tool_id` taxonomy shipped with the engine.
@@ -22212,6 +22447,7 @@ export interface components {
             unique_tool_sets: number;
         };
         TopKeyEntry: {
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: uuid */
             key_id: string;
             key_name?: string | null;
@@ -22236,6 +22472,7 @@ export interface components {
          */
         TopUserEntry: {
             display_name?: string | null;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             email?: string | null;
             /** Format: int64 */
             request_count: number;
@@ -25011,6 +25248,7 @@ export interface components {
              * @description Total response bytes — populated by the `by-host` panel only.
              */
             bytes_out?: number | null;
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             errors: number;
             /** @description Pivot value: host (fetch), normalized query (search), or display name (user). */
@@ -25895,6 +26133,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
@@ -25943,6 +26182,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
@@ -25991,6 +26231,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
@@ -26039,6 +26280,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
@@ -26087,6 +26329,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
@@ -26135,6 +26378,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
@@ -27220,6 +27464,7 @@ export interface operations {
                 /** @description Exclusive window end (RFC3339). */
                 end?: string;
                 user_id?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 model?: string;
                 /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
@@ -27269,6 +27514,7 @@ export interface operations {
                 start?: string;
                 /** @description Exclusive window end (RFC3339). */
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /**
@@ -27423,9 +27669,41 @@ export interface operations {
                 workspace_ids?: string;
                 user_email?: string;
                 model?: string;
+                /**
+                 * @description LLM-side: the model that served the request, exactly — a dashboard's
+                 *     per-model figure.
+                 */
+                model_used?: string;
+                /**
+                 * @description LLM-side: the model the client asked for (an alias), exactly — a
+                 *     dashboard's per-alias figure.
+                 */
+                model_requested?: string;
+                /** @description A piece of the app's id or registry name, case ignored. */
                 app_id?: string;
+                /**
+                 * @description One app id, exactly — a dashboard's per-app figure; `_none` for the
+                 *     requests no client was detected on (a client sending `X-App-Id: _none`
+                 *     is counted with them in the usage breakdown, and not listed here).
+                 */
+                app?: string;
                 finish_reason?: string;
+                /**
+                 * @description One category, `_any` (every failed request) or `_none` (every request
+                 *     that did not fail).
+                 */
                 error_category?: string;
+                /**
+                 * @description LLM-side media: `_any` (any media call or chat media), a category —
+                 *     `image`, `audio`, `video` (the endpoint's calls and the chat requests
+                 *     carrying that media), `embedding`, `document` — an endpoint
+                 *     (`embeddings`, `image_generation`, `image_edit`, `image_variation`,
+                 *     `audio_speech`, `audio_transcription`, `audio_translation`,
+                 *     `video_generation`), a chat request's media (`image_input`,
+                 *     `image_output`, `audio_input`, `video_input`, `document_input`) or
+                 *     `unknown` (a media call on an endpoint not listed). Another value
+                 *     matches nothing.
+                 */
                 media_type?: string;
                 /** @description Inclusive window start (RFC3339). */
                 start?: string;
@@ -27454,11 +27732,10 @@ export interface operations {
                  */
                 kind?: components["schemas"]["AuditKind"];
                 /**
-                 * @description MCP-side method filter (comma-separated). Whitelisted at the handler
-                 *     level. The Tool Calls feed (`/tool-calls`) sends
-                 *     `methods=tools/call,resources/read,prompts/get` to narrow `kind=mcp`
-                 *     to the three caller-addressable methods. Empty / unset means no
-                 *     filter. Ignored on the LLM side.
+                 * @description MCP or A2A methods (comma-separated), each matched exactly against the
+                 *     row's recorded method (`tools/call`, `prompts/list`, `SendMessage`);
+                 *     values over 256 bytes are no method. Empty / unset means no filter.
+                 *     Excludes LLM and web rows.
                  */
                 methods?: string;
                 /**
@@ -27468,6 +27745,8 @@ export interface operations {
                 tool_id?: string;
                 /** @description MCP-side: filter to a single resource URI. Substring match. */
                 resource_uri?: string;
+                /** @description MCP-side: one resource URI, exactly — a dashboard's per-resource figure. */
+                resource?: string;
                 /** @description MCP-side: filter to a single prompt id. Exact match. */
                 prompt_id?: string;
                 /**
@@ -27476,14 +27755,21 @@ export interface operations {
                  */
                 virtual_server_id?: string;
                 /**
-                 * @description MCP-side: filter to one upstream server (`mcp_upstream_servers.id`).
-                 *     Used by Top-Upstreams deep-links.
+                 * @description One upstream server by id: on MCP rows an `mcp_upstream_servers.id`, on
+                 *     LLM rows an `upstream_servers.id` — a dashboard's per-server figure.
                  */
                 upstream_server_id?: string;
+                /** @description Web-side: a fetch's host, exactly — the Web dashboard's per-host figure. */
+                host?: string;
                 /**
-                 * @description LLM-side: filter to one upstream server by name (joined via
-                 *     `upstream_servers.name`). Used by the LLM dashboard Top-Servers
-                 *     deep-link.
+                 * @description Web-side: a search's query, exactly but for case and surrounding
+                 *     spaces — the Web dashboard's per-query figure.
+                 */
+                web_query?: string;
+                /**
+                 * @description LLM-side: a server's whole name, case ignored, that server alone;
+                 *     any other text, every server whose name contains it (joined via
+                 *     `upstream_servers.name`).
                  */
                 upstream_server?: string;
                 /**
@@ -27532,6 +27818,10 @@ export interface operations {
                 badges?: string;
                 /** @description The API key the request authenticated with. Applies to every `kind`. */
                 key_id?: string;
+                /** @description LLM-side: what the response cache did — a dashboard's cache figure. */
+                cache?: components["schemas"]["AuditCacheFilter"];
+                /** @description LLM-side: the cache mode the request ran under. */
+                cache_mode?: components["schemas"]["AuditCacheMode"];
                 /**
                  * @description Order of the page. Default `newest`. `latency` needs one `kind` (not
                  *     `all`), `cost` and `tokens` the `llm` kind (`sort_unsupported_for_kind`);
@@ -33674,6 +33964,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -33724,6 +34015,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -33774,6 +34066,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -33824,6 +34117,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -33874,6 +34168,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -33924,6 +34219,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -33974,6 +34270,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -34024,6 +34321,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -34074,6 +34372,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -34124,6 +34423,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -34174,6 +34474,7 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /** @description A piece of the app id or of its name in the app registry, case ignored. */
                 app_id?: string;
                 user_id?: string;
                 /** @description Top-N rows to return. Default 20, max 100 (server-side cap). */
@@ -38862,13 +39163,19 @@ export interface operations {
                  *     (comma-separated). An unknown code is a 400.
                  */
                 badges?: string;
-                /** @description Sessions whose alert is exactly this level. */
-                alert_level?: components["schemas"]["AlertLevel"];
+                /**
+                 * @description Sessions whose alert is this level — `major_or_minor` either of the
+                 *     two, as the Overview's Alerts figure counts them.
+                 */
+                alert_level?: components["schemas"]["SessionAlertFilter"];
                 /** @description Filter sessions updated after this timestamp (RFC3339). */
                 updated_since?: string;
                 /** @description Filter sessions updated before this timestamp (RFC3339). */
                 updated_before?: string;
-                /** @description Filter by app_id (agent type, e.g. "opencode", "claude-code"). */
+                /**
+                 * @description A piece of the session's app id or of its name in the app registry,
+                 *     case ignored ("code rev" finds `open-code-review`).
+                 */
                 app_id?: string;
                 /**
                  * @description Exclude sessions from this user email (exact match). Caller-supplied;
@@ -40286,6 +40593,10 @@ export interface operations {
                 days?: number;
                 start?: string;
                 end?: string;
+                /**
+                 * @description A piece of the call's app id or of its name in the app registry, case
+                 *     ignored.
+                 */
                 app_id?: string;
                 user_id?: string;
                 user_email?: string;
@@ -40298,11 +40609,21 @@ export interface operations {
                  *     instead — see `/tool-calls/+page.svelte` for the resolver.
                  */
                 request_id?: string;
+                /** @description A piece of the call's tool name, case ignored. */
                 tool_name?: string;
+                /** @description The call's tool name, exactly — a dashboard's per-tool figure. */
+                tool?: string;
                 /** @description What happened to the call. */
                 outcome?: components["schemas"]["ToolCallOutcome"];
+                /**
+                 * @description The call's risk level, as the Tools dashboard's per-risk figures count
+                 *     it; `blocked` is a call policy stopped, whatever its risk.
+                 */
+                risk?: components["schemas"]["ToolRiskFilter"];
                 tool_id?: string;
                 resource_uri?: string;
+                /** @description One resource URI, exactly — a dashboard's per-resource figure. */
+                resource?: string;
                 prompt_id?: string;
                 virtual_server_id?: string;
                 upstream_server_id?: string;
@@ -45681,15 +46002,31 @@ export interface operations {
                 error_category?: string;
                 has_guardrail?: boolean;
                 model?: string;
+                /** @description A web fetch's host, exactly. */
+                host?: string;
+                /** @description A web search's query, exactly but for case and surrounding spaces. */
+                web_query?: string;
+                /** @description One app id, exactly (`_none`: no app detected). */
+                app?: string;
+                /** @description The model that served the request, exactly. */
+                model_used?: string;
+                /** @description The model the client asked for, exactly. */
+                model_requested?: string;
                 finish_reason?: string;
                 upstream_server?: string;
                 api_version?: string;
                 media_type?: string;
                 has_blocked?: boolean;
+                /** @description What the response cache did. */
+                cache?: components["schemas"]["AuditCacheFilter"];
+                /** @description The cache mode the request ran under. */
+                cache_mode?: components["schemas"]["AuditCacheMode"];
                 surface?: string;
                 operation?: string;
                 tool_id?: string;
                 resource_uri?: string;
+                /** @description One resource URI, exactly. */
+                resource?: string;
                 prompt_id?: string;
                 virtual_server_id?: string;
                 upstream_server_id?: string;
@@ -47169,11 +47506,15 @@ export interface operations {
                  */
                 sort?: components["schemas"]["SessionSort"];
                 /**
-                 * @description Sessions whose alert is exactly this level, among the alerts the member
-                 *     is shown: a session whose workspace profile hides alerts never matches.
+                 * @description Sessions whose alert is this level (`major_or_minor`: either), among the
+                 *     alerts the member is shown: a session whose workspace profile hides
+                 *     alerts never matches.
                  */
-                alert_level?: components["schemas"]["AlertLevel"];
-                /** @description Filter by app_id (agent type, e.g. "opencode", "claude-code"). */
+                alert_level?: components["schemas"]["SessionAlertFilter"];
+                /**
+                 * @description A piece of the session's app id or of its name in the app registry,
+                 *     case ignored.
+                 */
                 app_id?: string;
                 /** @description Filter by linkage. */
                 linked?: components["schemas"]["SessionLinkage"];

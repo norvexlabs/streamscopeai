@@ -590,6 +590,8 @@ impl Redactor {
             total_reasoning_tokens: _,
             spend,
             duration_ms: _,
+            started_at: _,
+            ended_at: _,
         } = summary;
         spend.iter().for_each(Self::spend);
         link.iter().for_each(|l| {

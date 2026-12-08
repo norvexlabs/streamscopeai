@@ -7,6 +7,7 @@
   import { adminApi } from '#lib/api-client.js';
   import { thref } from '#lib/tenant.js';
   import { toolCallsHref as toolCallsListHref } from '#lib/deeplinks.js';
+  import { drillHref, drillLink, type DrillDown } from '#lib/drillLinks.svelte.js';
   import type { PageProps } from './$types';
 
   let { params }: PageProps = $props();
@@ -46,7 +47,8 @@
   // search-and-browse.
   const TOP_N = 20;
   let topTools = $derived(
-    tools.slice().sort((a, b) => b.call_count - a.call_count).slice(0, TOP_N),
+    // Most attempted first: the figure each card shows and links.
+    tools.slice().sort((a, b) => b.drill_downs.calls.count - a.drill_downs.calls.count).slice(0, TOP_N),
   );
 
   let coveragePct = $derived.by(() => {
@@ -136,9 +138,12 @@
 
   function riskColor(risk: string): string {
     switch (risk) {
-      case 'danger': return 'var(--error)';
+      case 'danger':
+      case 'blocked':
+      case 'removed': return 'var(--error)';
       case 'caution':
-      case 'would block': return 'var(--warning)';
+      case 'would block':
+      case 'would remove': return 'var(--warning)';
       case 'unknown': return 'var(--text-secondary)';
       default: return 'var(--success)';
     }
@@ -176,7 +181,9 @@
     switch (risk) {
       case 'danger': return 'var(--error-bg)';
       case 'caution':
-      case 'would block': return 'var(--warning-bg)';
+      case 'would block':
+      case 'would remove': return 'var(--warning-bg)';
+      case 'removed': return 'var(--error-bg)';
       case 'unknown': return 'var(--bg-elevated)';
       default: return 'var(--success-bg)';
     }
@@ -184,28 +191,27 @@
 
   // Per-card chip rows: one chip per risk level with a non-zero count.
   // Order is fixed worst-first for the eye to catch danger / blocked first.
-  type Chip = { level: 'safe' | 'caution' | 'danger' | 'unknown' | 'blocked' | 'would block'; count: number };
+  // Each chip links the tool-call rows it counts (its `drill_down`); a tool
+  // removed from requests has no call to list, so its chips link nowhere.
+  type ChipLevel = 'safe' | 'caution' | 'danger' | 'unknown' | 'blocked' | 'would block' | 'removed' | 'would remove';
+  type Chip = { level: ChipLevel; count: number; drill?: DrillDown };
   function chipsFor(tool: ToolEntry): Chip[] {
+    const d = tool.drill_downs;
     const rows: Chip[] = [
-      { level: 'danger', count: tool.danger_count },
-      { level: 'blocked', count: tool.blocked_count },
-      { level: 'would block', count: tool.not_applied_count },
-      { level: 'caution', count: tool.caution_count },
-      { level: 'unknown', count: tool.unknown_count },
-      { level: 'safe', count: tool.safe_count },
+      { level: 'danger', count: tool.danger_count, drill: d.danger },
+      { level: 'blocked', count: tool.blocked_count, drill: d.blocked },
+      { level: 'would block', count: tool.not_applied_count, drill: d.would_block },
+      { level: 'removed', count: tool.removed_count },
+      { level: 'would remove', count: tool.would_remove_count },
+      { level: 'caution', count: tool.caution_count, drill: d.caution },
+      { level: 'unknown', count: tool.unknown_count, drill: d.unknown },
+      { level: 'safe', count: tool.safe_count, drill: d.safe },
     ];
     return rows.filter((c) => c.count > 0);
   }
 
-  // Deep-links carry the dashboard's live scope (header workspace pin + period)
-  // so the tool-calls feed opens on exactly what this dashboard shows.
-  const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
-
-  // Deep-link to the LLM tool-calls feed pre-filtered to this tool (and
-  // optionally a single risk level when the chip itself is clicked).
-  function toolCallsHref(toolName: string, risk?: string): string {
-    return thref(slug, toolCallsListHref({ kind: 'llm', tool_name: toolName, risk, ...linkScope }));
-  }
+  // The feed link carries the dashboard's scope: the calls of its window.
+  const feedScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
 
   // Card click handler — keyboard handler mirrors `<a>` Enter/Space semantics
   // for the surrounding `<div role="link">` (Svelte can't nest `<a>` inside
@@ -253,9 +259,9 @@
 
   <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
     {#each [
-      { panel: resourcePanel, title: 'By Resource', subtitle: 'Top resources by `resources/read`', filterKey: 'resource_uri' as const },
-      { panel: promptPanel, title: 'By Prompt', subtitle: 'Top prompts by `prompts/get`', filterKey: 'prompt_id' as const },
-    ] as { panel, title, subtitle, filterKey } (title)}
+      { panel: resourcePanel, title: 'By Resource', subtitle: 'Top resources by `resources/read`' },
+      { panel: promptPanel, title: 'By Prompt', subtitle: 'Top prompts by `prompts/get`' },
+    ] as { panel, title, subtitle } (title)}
       <Panel
         flush
         {title}
@@ -283,13 +289,18 @@
           </thead>
           <tbody>
             {#each panel.items as row (row.key)}
-              {@const href = thref(slug, toolCallsListHref({ kind: 'mcp', [filterKey]: row.key, ...linkScope }))}
+              {@const link = drillLink(row.drill_down)}
+              {@const href = link ? thref(slug, link) : undefined}
               <tr
-                class="border-b border-(--border) last:border-b-0 hover:bg-(--bg-elevated) cursor-pointer transition-colors"
-                onclick={() => window.location.assign(href)}
+                class="border-b border-(--border) last:border-b-0 hover:bg-(--bg-elevated) {href ? 'cursor-pointer' : ''} transition-colors"
+                onclick={() => { if (href) window.location.assign(href); }}
               >
                 <td class="py-2 px-4 font-mono text-(--text-primary) truncate max-w-[18rem]" title={row.key}>
-                  <a href={href} class="hover:text-(--accent)" onclick={(e) => e.stopPropagation()}>{row.key}</a>
+                  {#if href}
+                    <a href={href} class="hover:text-(--accent)" onclick={(e) => e.stopPropagation()}>{row.key}</a>
+                  {:else}
+                    {row.key}
+                  {/if}
                 </td>
                 <td class="py-2 px-4 text-right font-mono text-(--text-primary)">{row.call_count.toLocaleString()}</td>
                 <td class="py-2 px-4 text-right font-mono {row.error_count > 0 ? 'text-(--error)' : 'text-(--text-secondary)'}">{row.error_count}</td>
@@ -305,7 +316,7 @@
   <div class="flex items-center justify-between mb-3">
     <h3 class="text-sm font-semibold text-(--text-primary)">Top {TOP_N} tools by frequency</h3>
     <a
-      href={thref(slug, toolCallsListHref({ kind: 'llm', ...linkScope }))}
+      href={thref(slug, toolCallsListHref({ kind: 'llm', ...feedScope }) /* drilldown-ok: the whole LLM feed, no figure */)}
       class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) transition-colors"
     >Browse invocation feed →</a>
   </div>
@@ -325,7 +336,7 @@
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
       {#each topTools as tool (tool.tool_name)}
         {@const chips = chipsFor(tool)}
-        {@const cardHref = toolCallsHref(tool.tool_name)}
+        {@const cardHref = thref(slug, drillHref(tool.drill_downs.calls))}
         <!-- Outer container is a `<div role="link">` (not `<a>`) so the
              inner per-risk chips can be their own `<a>` tags without
              nesting. Keyboard activation routes through `activateCardOn`
@@ -351,23 +362,35 @@
           {#if chips.length > 0}
             <div class="flex flex-wrap gap-1 mb-2">
               {#each chips as chip (chip.level)}
-                <a
-                  href={toolCallsHref(tool.tool_name, chip.level === 'would block' ? undefined : chip.level)}
-                  onclick={(e) => e.stopPropagation()}
-                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase hover:ring-1 hover:ring-(--accent) transition-shadow"
-                  style="color: {riskColor(chip.level)}; background: {riskBg(chip.level)}"
-                  title="View {chip.level} calls for {tool.tool_name}"
-                >
-                  <span>{chip.level}</span>
-                  <span class="font-mono normal-case">{chip.count.toLocaleString()}</span>
-                </a>
+                {#if chip.drill}
+                  <a
+                    href={thref(slug, drillHref(chip.drill))}
+                    onclick={(e) => e.stopPropagation()}
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase hover:ring-1 hover:ring-(--accent) transition-shadow"
+                    style="color: {riskColor(chip.level)}; background: {riskBg(chip.level)}"
+                    title="View {chip.level} calls for {tool.tool_name}"
+                  >
+                    <span>{chip.level}</span>
+                    <span class="font-mono normal-case">{chip.count.toLocaleString()}</span>
+                  </a>
+                {:else}
+                  <span
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase"
+                    style="color: {riskColor(chip.level)}; background: {riskBg(chip.level)}"
+                    title="Times policy {chip.level === 'removed' ? 'removed' : 'would have removed'} {tool.tool_name} from a request — no call reached the model"
+                  >
+                    <span>{chip.level}</span>
+                    <span class="font-mono normal-case">{chip.count.toLocaleString()}</span>
+                  </span>
+                {/if}
               {/each}
             </div>
           {/if}
 
           <div class="grid grid-cols-2 gap-1.5 text-xs">
             <div>
-              <div class="font-mono text-sm text-(--text-primary)">{tool.call_count.toLocaleString()}</div>
+              <!-- The rows the card opens: the calls that ran and those policy stopped. -->
+              <div class="font-mono text-sm text-(--text-primary)">{(tool.call_count + tool.blocked_count).toLocaleString()}</div>
               <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider">calls</div>
             </div>
             <div>
