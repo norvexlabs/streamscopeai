@@ -368,6 +368,53 @@ pub fn notice(indent: &str, msg: impl std::fmt::Display) {
     mark_line(true, WARNING, "!", "", indent, msg);
 }
 
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once by `main` from the global `--verbose`.
+pub fn set_verbose(on: bool) {
+    VERBOSE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the run asked for `--verbose`.
+pub fn verbose() -> bool {
+    VERBOSE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A muted line on stderr shown only with `--verbose`: how `ssai` did
+/// something, which the user needs only to look into a problem. What a user
+/// must know or act on is never a detail — it is a warning or a note.
+pub fn detail(indent: &str, msg: impl std::fmt::Display) {
+    if verbose() {
+        eprintln!("{indent}{}", paint(MUTED, msg.to_string(), true));
+    }
+}
+
+/// `✓ …` on stdout: something the command was asked to do is done.
+pub fn success_out(indent: &str, msg: impl std::fmt::Display) {
+    mark_line(false, SUCCESS, "✓", "", indent, msg);
+}
+
+/// `✓ …` on stderr: done, inside a command whose stdout is its output (an
+/// update a `provision --print` made on the way).
+pub fn success(indent: &str, msg: impl std::fmt::Display) {
+    mark_line(true, SUCCESS, "✓", "", indent, msg);
+}
+
+/// `ssai: …` on stderr, the lead muted: what `ssai` reports about a run it
+/// shares the terminal with (the sandbox's steps), so it is not taken for the
+/// tool's own output.
+pub fn ssai(msg: impl std::fmt::Display) {
+    eprintln!("{} {msg}", paint(MUTED, "ssai:", true));
+}
+
+/// One themed line from format arguments: `say!(warn, "…", …)` is
+/// `ui::warn("", format_args!("…", …))`; `say!(ssai, …)` is [`ssai`].
+#[macro_export]
+macro_rules! say {
+    (ssai, $($t:tt)*) => { $crate::ui::ssai(format_args!($($t)*)) };
+    ($kind:ident, $($t:tt)*) => { $crate::ui::$kind("", format_args!($($t)*)) };
+}
+
 /// `✗ error: …` on stderr for a failure that does not end the run.
 pub fn error(indent: &str, msg: impl std::fmt::Display) {
     mark_line(true, ERROR, "✗", "error: ", indent, msg);

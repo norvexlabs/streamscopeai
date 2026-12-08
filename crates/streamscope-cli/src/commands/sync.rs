@@ -30,10 +30,10 @@ pub struct SyncArgs {
     /// Watch interval, e.g. 5m, 30s, 1h (default: 5m, with jitter).
     #[arg(long)]
     pub interval: Option<String>,
-    /// TTL for a re-minted replacement key, e.g. 2h, 7d (CI default: 2h).
+    /// How long a replacement key lives, e.g. 2h, 7d (CI default: 2h).
     #[arg(long)]
     pub key_ttl: Option<String>,
-    /// Don't prompt — re-mint a replacement key without confirmation.
+    /// Don't ask — create a replacement key without confirmation.
     #[arg(long, short = 'y')]
     pub yes: bool,
     /// Sync only these client(s) this run (repeatable); the rest of the
@@ -76,7 +76,7 @@ pub async fn run(args: SyncArgs) -> Result<()> {
             Err(e) if e.downcast_ref::<crate::Cancelled>().is_some() => {
                 anyhow::bail!("watch stopped — cancelled before this pass wrote anything (earlier passes' changes stay)")
             }
-            Err(e) => crate::ui::warn("", format_args!("sync failed (will retry): {e:#}")),
+            Err(e) => crate::ui::warn("", format_args!("sync failed, trying again later: {e:#}")),
         }
         // ±10% jitter so a fleet of watchers provisioned at the same moment
         // doesn't thunder against the gateway in lockstep.
@@ -95,7 +95,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     crate::state::keep_global_state_out_of_git()?;
     let session = session::open(args.host.as_deref()).await?;
     let api = &session.api;
-    update_notice(api, &session.key, session.ci).await?;
+    update_notice(api, &session.key, session.ci, false).await?;
     let yes = args.yes || session.ci;
 
     // Auto-resolve the scope from the cwd: inside a provisioned project (one with
@@ -276,14 +276,14 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         match super::provision::withdraw_local_servers(client, &gone, &others, &run_stamp, &paths, false) {
             Ok(changed) => withdrew |= changed,
             Err(e) => {
-                eprintln!("{}: {e:#}", plan.client_id);
+                crate::ui::error("", format_args!("{}: {e:#}", plan.client_id));
                 withdraw_failed.push(plan.client_id.clone());
             }
         }
     }
     if withdrew {
         if let Err(e) = crate::state::backup_manifest_into_run(&paths, &run_stamp, &manifest_before) {
-            crate::ui::warn("  ", format_args!("the manifest was not backed up with this run ({e:#}) — `restore` cannot reconcile it"));
+            crate::ui::warn("  ", format_args!("the record of what ssai manages was not backed up with this run ({e:#}) — `ssai restore` cannot bring it back"));
         }
         manifest.save(&paths)?;
     }
@@ -394,19 +394,19 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     }
     if !dead.is_empty() {
         println!(
-            "Key(s) {} are gone (revoked/expired) — each tool using one gets a replacement and \
-             its config is rewritten.",
+            "Gateway key(s) {} no longer work (revoked or expired) — each tool using one gets a new key, \
+             written into its config.",
             dead.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ")
         );
     }
     if !splitting.is_empty() {
         println!(
-            "Tools on a gateway key that is not their own get one of their own, and their configs are rewritten: {}.",
+            "These tools share a gateway key with another tool; each gets a key of its own, written into its config: {}.",
             splitting.join(", ")
         );
     }
     if !dead.is_empty() || !splitting.is_empty() {
-        if !yes && !confirm("Mint the new key(s)?")? {
+        if !yes && !confirm("Create the new key(s)?")? {
             bail!("aborted — nothing was changed");
         }
         // Tools this filtered run leaves out keep the dead key until their own sync.
@@ -418,7 +418,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             .collect();
         if !left_out.is_empty() {
             println!(
-                "  {} also hold a dead key and are not in this run — `ssai sync` them too.",
+                "  {} also use a key that no longer works and are not in this run — run `ssai sync` for them too.",
                 left_out.join(", ")
             );
         }
@@ -471,11 +471,14 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
                     Some(KeySpec::reuse(k.id, forward_auth))
                 }
                 KeyChoice::Device { key, replaces } => {
-                    println!(
-                        "{}: using its key \"{}\" from this device{}.",
-                        group.client_id,
-                        key.name,
-                        replaces.map(|r| format!(" in place of \"{}\"", r.name)).unwrap_or_default()
+                    crate::ui::note(
+                        "",
+                        format_args!(
+                            "{}: now uses its key \"{}\" from this device{}",
+                            group.client_id,
+                            key.name,
+                            replaces.map(|r| format!(" in place of \"{}\"", r.name)).unwrap_or_default()
+                        ),
                     );
                     key_changed = true;
                     reused_plaintext = Some(key.plaintext);
@@ -489,7 +492,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
                     // config, whatever the etag says.
                     if had_key {
                         if replaces.is_some() && old_live {
-                            println!("{} gets a gateway key of its own.", group.client_id);
+                            crate::ui::note("", format_args!("{} gets a gateway key of its own", group.client_id));
                         }
                         key_changed = true;
                     }
@@ -538,7 +541,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             Err(e) => {
                 let names: Vec<String> =
                     selected_here.iter().map(|p| p.client_id.clone()).collect();
-                eprintln!("{}: {e:#}", names.join(", "));
+                crate::ui::error("", format_args!("{}: {e:#}", names.join(", ")));
                 failures.extend(names);
                 continue;
             }
@@ -587,7 +590,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
                 continue;
             }
             println!(
-                "Up to date on the gateway, but file(s) are missing locally — rewriting {}.",
+                "Config file(s) of {} are missing on this machine — writing them again.",
                 to_write
                     .iter()
                     .map(|p| p.client_id.clone())
@@ -633,7 +636,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    eprintln!("{}: {e:#}", cb.client_id);
+                    crate::ui::error("", format_args!("{}: {e:#}", cb.client_id));
                     failures.push(cb.client_id.clone());
                     group_failed = true;
                 }
@@ -679,7 +682,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         // Best effort: the configs are written, and the manifest recording them
         // (with the keys they hold) must be saved even if its backup copy fails.
         if let Err(e) = crate::state::backup_manifest_into_run(&paths, &run_stamp, &manifest_before) {
-            crate::ui::warn("  ", format_args!("the manifest was not backed up with this run ({e:#}) — `restore` cannot reconcile it"));
+            crate::ui::warn("  ", format_args!("the record of what ssai manages was not backed up with this run ({e:#}) — `ssai restore` cannot bring it back"));
         }
         manifest.save(&paths)?;
     }
@@ -690,7 +693,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     if !disabled.is_empty() {
         crate::ui::warn("", format_args!(
             "{} {} disabled by your administrator — not offered to this workspace; their files are left as \
-             they are (`ssai forget` removes them)",
+             they are (`ssai forget` stops ssai managing them)",
             disabled.join(", "),
             if disabled.len() == 1 { "is" } else { "are" },
         ));
@@ -698,7 +701,7 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     if !failures.is_empty() {
         if failures.len() < total_selected {
             bail!(PartialWrite(format!(
-                "{}/{} clients failed: {}",
+                "{} of {} tools failed: {}",
                 failures.len(),
                 total_selected,
                 failures.join(", ")
@@ -708,11 +711,11 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     }
     super::provision::unignored_failure(&unignored)?;
     if !any_change {
-        println!("Up to date — nothing to rewrite.");
+        crate::ui::success_out("", "Up to date — nothing to change.");
     } else if partial {
-        println!("Synced {wrote_total} of {} managed client(s).", ws.clients.len());
+        crate::ui::success_out("", format_args!("Synced {wrote_total} of {} tool(s).", ws.clients.len()));
     } else {
-        println!("Synced {wrote_total} client(s).");
+        crate::ui::success_out("", format_args!("Synced {wrote_total} tool(s)."));
     }
     Ok(())
 }
@@ -725,16 +728,26 @@ fn refused(e: &anyhow::Error) -> bool {
 
 /// The new-version check, at most once a day per organisation — a `--watch`
 /// would otherwise ask on every pass: the notice, or the update itself where
-/// the administrator's profile says so ([`super::update::keep_current`]).
+/// the administrator's profile says so ([`super::update::keep_current`]). A
+/// switch last read off is read again on every pass — one `/auth/me`, the
+/// price of a switch turned on applying at once rather than a day later; one
+/// read on needs no second look that day.
+/// `attempted`: the caller recorded today's attempt itself (`ssai run`), so
+/// the stamp it wrote does not count as a check made.
 /// Best effort, never fails the sync — but a floor refusal of its `/auth/me`
 /// is returned: it is the pass's answer, before anything else can fail.
-async fn update_notice(api: &crate::api::ApiClient, session_key: &str, ci: bool) -> Result<()> {
+pub(crate) async fn update_notice(
+    api: &crate::api::ApiClient,
+    session_key: &str,
+    ci: bool,
+    attempted: bool,
+) -> Result<()> {
     let origin = api.origin.as_str();
     let mut stamps = UpdateCheckFile::load();
     let now = chrono::Utc::now();
-    if let Some(last) = stamps.last_checked.get(&super::update::check_key(origin, session_key))
-        && now - *last < chrono::Duration::hours(24)
-    {
+    let checked_today = !attempted && super::update::checked_today(&stamps, origin, session_key);
+    let remembered = super::update::remembered_switch(&stamps, origin, session_key);
+    if !reads_switch(checked_today, remembered) {
         return Ok(());
     }
     // A refused CLI is updated by the refusal itself; a switch that cannot be
@@ -742,11 +755,51 @@ async fn update_notice(api: &crate::api::ApiClient, session_key: &str, ci: bool)
     let auto = match api.me().await {
         Ok(me) => me.cli_auto_update,
         Err(e) if refused(&e) => return Err(e),
-        Err(_) => super::update::remembered_switch(&stamps, origin, session_key),
+        Err(_) => remembered,
     };
+    if !checks(checked_today, auto) {
+        return Ok(());
+    }
     let checked = super::update::keep_current(origin, session_key, auto, &mut stamps).await.then_some(now);
     let _ = super::update::save_own(&stamps, origin, session_key, ci, checked);
     Ok(())
+}
+
+/// Whether a sync pass reads the switch: on its first check of the day, and
+/// on every pass while the switch was last read off.
+fn reads_switch(checked_today: bool, remembered: bool) -> bool {
+    !checked_today || !remembered
+}
+
+/// Whether a pass that read the switch `auto` makes the check: its first of
+/// the day, or a switch turned on since.
+fn checks(checked_today: bool, auto: bool) -> bool {
+    !checked_today || auto
+}
+
+#[cfg(test)]
+mod update_check_tests {
+    use super::{checks, reads_switch};
+
+    /// Whether a pass checks, given today's stamp, the switch last read and
+    /// the switch read now (when it reads it).
+    fn pass(checked_today: bool, remembered: bool, now: bool) -> bool {
+        reads_switch(checked_today, remembered) && checks(checked_today, now)
+    }
+
+    #[test]
+    fn the_check_is_daily_unless_the_switch_was_just_turned_on() {
+        // Not checked today: the switch is read and the check made, whatever it says.
+        assert!(reads_switch(false, true) && reads_switch(false, false));
+        assert!(pass(false, false, false) && pass(false, true, true) && pass(false, true, false));
+        // Checked today with the switch on: not even read.
+        assert!(!reads_switch(true, true));
+        assert!(!pass(true, true, true));
+        // Checked today with it off: read on every pass, checked once it is on.
+        assert!(reads_switch(true, false));
+        assert!(pass(true, false, true));
+        assert!(!pass(true, false, false));
+    }
 }
 
 #[cfg(test)]

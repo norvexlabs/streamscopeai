@@ -972,7 +972,7 @@ struct PortalSwitches {
 
 /// Seed a profile's content: every live client offered, the sandbox allowing
 /// the Internet list (nothing when the tenant has none), no preset, the other
-/// settings at their defaults, no portal page hidden (the seed adapter —
+/// settings at their defaults, no portal page hidden, the CLI kept current (the seed adapter —
 /// create-from-seed and reset-to-seed).
 /// Returns the number of clients offered.
 pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<i64, ApiError> {
@@ -987,6 +987,7 @@ pub(crate) async fn apply_seed(conn: &mut Scoped, tenant_id: Uuid, profile_id: U
         sqlx::query(clear).bind(profile_id).execute(&mut *conn).await.map_err(write_failed("clear for seed"))?;
     }
     seed_sandbox(conn, tenant_id, profile_id).await.map_err(write_failed("seed the sandbox"))?;
+    seed_portal(conn, tenant_id, profile_id).await.map_err(write_failed("seed the portal switches"))?;
     seed_members(conn, tenant_id, profile_id).await.map_err(write_failed("seed clients"))
 }
 
@@ -1282,7 +1283,22 @@ pub(crate) async fn create_default_profile(conn: &mut Scoped, tenant_id: Uuid) -
     .fetch_one(&mut *conn)
     .await?;
     seed_sandbox(conn, tenant_id, profile_id).await?;
+    seed_portal(conn, tenant_id, profile_id).await?;
     seed_members(conn, tenant_id, profile_id).await.map(drop)
+}
+
+/// A seeded profile's portal switches: nothing hidden, and the members' `ssai`
+/// kept current with the gateway unasked. Written only when a profile is
+/// seeded (an organization's creation, create-from-seed, reset-to-seed): an
+/// existing profile keeps the switch its administrator left — no row reads
+/// as off.
+async fn seed_portal(conn: &mut Scoped, tenant_id: Uuid, profile_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO client_access_portal (tenant_id, profile_id, cli_auto_update) VALUES ($1, $2, true)")
+        .bind(tenant_id)
+        .bind(profile_id)
+        .execute(&mut *conn)
+        .await
+        .map(drop)
 }
 
 fn read_failed(what: &'static str) -> impl Fn(sqlx::Error) -> ApiError {

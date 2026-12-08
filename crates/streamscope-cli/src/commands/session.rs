@@ -79,7 +79,7 @@ async fn open_ci(selector: Option<&str>, ak: &str) -> Result<ActiveSession> {
             .to_string(),
         None => origin.clone(),
     };
-    eprintln!("CI mode: authenticating with STREAMSCOPE_AK against {api_origin}.");
+    crate::ui::detail("", format_args!("CI mode: signing in with STREAMSCOPE_AK at {api_origin}"));
     let key = crate::state::host_key(&origin, slug.as_deref().unwrap_or("ak"));
     let api = ApiClient::new(&api_origin, ak)?;
     Ok(ActiveSession { key, api, ci: true })

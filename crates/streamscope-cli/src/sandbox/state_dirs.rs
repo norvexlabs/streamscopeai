@@ -19,7 +19,7 @@ pub(super) fn prepare_state_dirs(spec: &LaunchSpec) -> Result<()> {
         let caches = package_caches(&home, &secret_deny(&home));
         for cache in profiles::PACKAGE_CACHES {
             if !caches.iter().any(|(_, c)| std::ptr::eq(*c, cache)) {
-                eprintln!("ssai: {} is behind a link (or touches a secret), so it is not given to the sandbox", cache.dir);
+                crate::say!(warn, "{} is behind a link (or touches a secret), so it is not given to the sandbox", cache.dir);
             }
         }
         create_package_caches(&caches, &on_path);

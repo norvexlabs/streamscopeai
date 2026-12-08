@@ -265,7 +265,7 @@ fn report_opencode(start: &Start, signals: &SignalSet, engine: &mut Option<libc:
         Ok(child) => {
             signals.wait_for(child.id() as libc::pid_t, engine);
         }
-        Err(e) => eprintln!("ssai: OpenCode's configs in the sandbox were not checked: {e:#}"),
+        Err(e) => crate::say!(warn, "OpenCode's configs in the sandbox were not checked: {e:#}"),
     }
 }
 
@@ -377,7 +377,7 @@ fn reap(agent: libc::pid_t, engine: &mut Option<libc::pid_t>) -> Option<i32> {
         }
         if Some(pid) == *engine {
             *engine = None;
-            eprintln!("ssai: the sandbox's docker engine stopped (status {status}) — its log is {ENGINE_LOG} in the container");
+            crate::say!(warn, "the sandbox's docker engine stopped (status {status}) — its log is {ENGINE_LOG} in the container");
         }
         if pid == agent {
             found = Some(if libc::WIFEXITED(status) {
@@ -459,7 +459,7 @@ fn trust_for_engine(cmd: &mut std::process::Command, ca_fallback: bool) {
         Some(p) => {
             cmd.env("PATH", p);
         }
-        None => eprintln!("ssai: the containers the engine creates trust only their own images' CAs (its runc could not be wrapped)"),
+        None => crate::say!(warn, "containers started inside the sandbox will not trust your machine's certificate authorities (its runc could not be wrapped)"),
     }
 }
 
@@ -585,7 +585,7 @@ fn lifecycle(start: &Start, signals: &SignalSet, engine: &mut Option<libc::pid_t
             // Unrecorded, they run again next time: a home the agent broke
             // (`~/.ssai` made a file) costs time, never the run.
             if let Err(e) = write_marker(start, &dir, &marker) {
-                eprintln!("ssai: could not record that the create commands ran ({e:#}) — they run again next time");
+                crate::say!(warn, "could not record that the create commands ran ({e:#}) — they run again next time");
             }
         }
     }
@@ -608,11 +608,11 @@ fn lock_workspace(lock: &std::fs::File, signals: &SignalSet, engine: &mut Option
         let err = std::io::Error::last_os_error();
         // A filesystem without flock (some NFS and FUSE mounts): unlocked.
         if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-            eprintln!("ssai: the project's folder cannot be locked ({err}) — its create commands run unlocked");
+            crate::say!(warn, "the project's folder cannot be locked ({err}) — its create commands run unlocked");
             return Ok(());
         }
         if !said {
-            eprintln!("ssai: waiting for another sandbox run's create commands on this project");
+            crate::say!(ssai, "waiting for another sandbox run's create commands on this project");
             said = true;
         }
         let wait = libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 };
@@ -799,7 +799,7 @@ fn compose_up(start: &Start, up: &ComposeUp, signals: &SignalSet, engine: &mut O
         }
         // Settling alone is a few seconds: said only for a service still starting.
         if !said && !pending.is_empty() {
-            eprintln!("ssai: waiting for the devcontainer's services: {}", pending.join(", "));
+            crate::say!(ssai, "waiting for the devcontainer's services: {}", pending.join(", "));
             said = true;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -866,7 +866,7 @@ fn run_step_with(
     if signals.stop_pending(engine) {
         bail!("the run was stopped before the devcontainer's `{}` — the agent was not started", step.hook);
     }
-    eprintln!("ssai: running {} in the sandbox", step.hook);
+    crate::say!(ssai, "running {} in the sandbox", step.hook);
     let mut cmd = agent_command(start, &step.argv, &start.workspace)?;
     adjust(&mut cmd);
     cmd.stdin(std::process::Stdio::null());

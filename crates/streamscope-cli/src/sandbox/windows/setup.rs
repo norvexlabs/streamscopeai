@@ -121,8 +121,8 @@ pub fn probe() -> std::result::Result<Ready, String> {
 pub fn check() -> Result<()> {
     match probe() {
         Ok(ready) => {
-            println!(
-                "The Windows sandbox is ready: account {} ({}), its egress blocked but for loopback.",
+            crate::say!(success_out,
+                "The Windows sandbox is ready: account {} ({}), its network blocked but for this computer.",
                 ready.record.account, ready.record.account_sid
             );
             Ok(())
@@ -180,7 +180,7 @@ pub fn setup() -> Result<()> {
     save_record(&SetupRecord { account, account_sid, owner_sid, password: protected })?;
     match probe() {
         Ok(ready) => {
-            println!("The Windows sandbox is ready: `ssai run --sandbox native <client>` runs as {}.", ready.record.account);
+            crate::say!(success_out, "The Windows sandbox is ready: `ssai run --sandbox native <tool>` runs as {}.", ready.record.account);
             Ok(())
         }
         Err(reason) => bail!("setup finished but the sandbox is not usable: {reason}"),
@@ -194,7 +194,7 @@ pub fn revoke(root: Option<&Path>) -> Result<()> {
     let progress = crate::progress::Progress::stderr();
     let revoked = super::acl::revoke(&super::acl::record_path()?, &record.account_sid, root, &progress)?;
     progress.pause();
-    println!("Revoked the sandbox account's access on {} path(s).", revoked.len());
+    crate::say!(success_out, "Revoked the sandbox account's access on {} path(s).", revoked.len());
     Ok(())
 }
 
@@ -206,7 +206,7 @@ pub fn revoke(root: Option<&Path>) -> Result<()> {
 pub fn status(verbose: bool) -> Result<()> {
     match probe() {
         Ok(ready) => println!(
-            "Ready: account {} ({}), its egress blocked but for loopback",
+            "Ready: account {} ({}), its network blocked but for this computer",
             ready.record.account, ready.record.account_sid
         ),
         Err(reason) => println!("Not ready: {reason}"),
@@ -281,7 +281,7 @@ pub fn uninstall() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).context("remove the sandbox setup record"),
     }
-    println!("The Windows sandbox is removed.");
+    crate::ui::success_out("", "The Windows sandbox is removed.");
     Ok(())
 }
 
@@ -442,7 +442,7 @@ fn run_elevated(request: &HelperRequest) -> Result<HelperResponse> {
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
     info.nShow = 0; // SW_HIDE: the answer comes back in the file.
-    println!("ssai: setup needs administrator rights — approve the Windows prompt.");
+    crate::say!(ssai, "setup needs administrator rights — approve the Windows prompt.");
     // SAFETY: `info` and the strings it points at are alive for the call.
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let e = std::io::Error::last_os_error();

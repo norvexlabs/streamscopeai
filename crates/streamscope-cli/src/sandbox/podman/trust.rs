@@ -312,7 +312,7 @@ pub fn install_run_extras(extras: &Path) -> bool {
     let candidates = match std::fs::read_to_string(extras) {
         Ok(text) => text,
         Err(e) => {
-            eprintln!("ssai: the run's certificate authorities are not read ({}: {e})", extras.display());
+            crate::say!(warn, "the run's certificate authorities are not read ({}: {e})", extras.display());
             return false;
         }
     };
@@ -320,7 +320,7 @@ pub fn install_run_extras(extras: &Path) -> bool {
     let extra: String = certs_missing(&candidates, &roots).iter().map(|c| format!("{c}\n")).collect();
     let mounts = std::fs::read_to_string("/proc/self/mountinfo").map(|m| mount_points(&m)).unwrap_or_default();
     if let Err(e) = install_cas(Path::new("/"), &extra, &mounts) {
-        eprintln!("ssai: the run's certificate authorities are not added to the container's store ({e:#})");
+        crate::say!(warn, "the run's certificate authorities are not added to the container's store ({e:#})");
     }
     let held = BUNDLE_PATHS.iter().any(|p| {
         std::fs::read_to_string(p).is_ok_and(|text| certs_missing(&extra, &text).is_empty())
@@ -331,7 +331,7 @@ pub fn install_run_extras(extras: &Path) -> bool {
     let all: String = certs_missing(&candidates, &added).iter().map(|c| format!("{c}\n")).collect();
     let written = write_run_bundles(Path::new("/etc/ssai"), &roots, &added, &extra, &all);
     if let Err(e) = &written {
-        eprintln!("ssai: the run's certificate authorities are not written for the engine's containers ({e:#})");
+        crate::say!(warn, "the run's certificate authorities are not written for the engine's containers ({e:#})");
     }
     !held && written.is_ok()
 }

@@ -362,11 +362,10 @@ pub fn main(root: &Path, container_root: Root) -> Result<()> {
             }
         })
     })?;
-    if swept.given_back > 0 || swept.left > 0 || swept.cut {
-        eprintln!(
-            "ssai: sandbox sweep of {}: {} file(s) given back to you, {} left{}{}",
+    if swept.left > 0 || swept.cut {
+        crate::say!(warn,
+            "{}: {} file(s) the sandbox wrote could not be given back to you{}{}",
             root.display(),
-            swept.given_back,
             swept.left,
             if left.is_empty() { String::new() } else { format!(" ({}{})", left.join(", "), if swept.left > 3 { ", …" } else { "" }) },
             if swept.cut { " (stopped early: too many files — some may still be the container's)" } else { "" }

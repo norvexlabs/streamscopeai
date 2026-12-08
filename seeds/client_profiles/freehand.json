@@ -1,0 +1,81 @@
+{
+  "id": "freehand",
+  "label": "FreeHand",
+  "targeted_client_version": "0.1.3",
+  "homepage": "https://github.com/microsoft/FreeHand",
+  "supports_llm": true,
+  "supports_mcp": true,
+  "launch_command": "freehand",
+  "templates": [
+    {
+      "kind": "combined",
+      "protocol": "responses",
+      "route_tag": "freehand",
+      "filename": "~/.freehand/config.json",
+      "format": "json",
+      "title": "FreeHand (OpenAI Responses)",
+      "instructions": "Place at ~/.freehand/config.json. FreeHand's own default API: pick this variant for GPT-5 and o-series models. FreeHand reads one file, ~/.freehand/config.json (or $FREEHAND_HOME/config.json); it has no project configuration, so a project provisioning writes it there too. `model` is the gateway's default model; `/model <name>` in FreeHand picks another model this key reaches. Gateway MCP servers go under `mcp_servers`: FreeHand's model calls them through its one `bash` tool (`freehand mcp call …`), so the gateway's MCP audit shows each call while the conversation shows a `bash` call. FreeHand names each conversation with one small call to the same model, which appears as a session of its own. FreeHand sends no telemetry and checks for no update. The model-catalog download (`freehand models --sync`) is off (`model_catalog_url`); an admin who wants it back can edit this template. Its web workbench (`freehand web`) shows the icon of each site a reply links to, which the browser loads from Google; no setting turns it off.",
+      "local_mcp": "config",
+      "companions": [
+        {
+          "path": "~/.freehand/auth.json",
+          "format": "json",
+          "title": "FreeHand · ~/.freehand/auth.json",
+          "instructions": "config.json names the variable FreeHand reads the key from (`api_key_env`); FreeHand never takes a key from config.json itself, and looks the variable up in this file when the environment does not set it. Merge the entry into your existing auth.json: a ChatGPT sign-in and other keys in it are kept. Keep the file private (chmod 600).",
+          "body": "{\"api_keys\": {\"STREAMSCOPE_API_KEY\": \"{{api_key}}\"}}\n"
+        }
+      ],
+      "body": "{\n  \"provider\": \"openai-responses\",\n  \"model\": \"{{model_alias}}\",\n  \"api_base\": \"{{base_url}}\",\n  \"api_key_env\": \"STREAMSCOPE_API_KEY\",\n  \"auth\": \"api_key\",\n  \"model_catalog_url\": null{{#if context_window}},\n  \"context_window\": {{context_window}}{{/if}}{{#if max_output_tokens}},\n  \"max_output_tokens\": {{max_output_tokens}}{{/if}}{{#if mcp_servers}},\n  \"mcp_servers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }{{/if}}\n}\n"
+    },
+    {
+      "kind": "combined",
+      "protocol": "anthropic_messages",
+      "route_tag": "freehand",
+      "filename": "~/.freehand/config.json",
+      "format": "json",
+      "title": "FreeHand (Native Anthropic)",
+      "instructions": "Place at ~/.freehand/config.json. Pick this variant for Claude models: FreeHand then speaks the Messages API end to end, thinking blocks included. FreeHand reads one file, ~/.freehand/config.json (or $FREEHAND_HOME/config.json); it has no project configuration, so a project provisioning writes it there too. `model` is the gateway's default model; `/model <name>` in FreeHand picks another model this key reaches. Gateway MCP servers go under `mcp_servers`: FreeHand's model calls them through its one `bash` tool (`freehand mcp call …`), so the gateway's MCP audit shows each call while the conversation shows a `bash` call. FreeHand names each conversation with one small call to the same model, which appears as a session of its own. FreeHand sends no telemetry and checks for no update. The model-catalog download (`freehand models --sync`) is off (`model_catalog_url`); an admin who wants it back can edit this template. Its web workbench (`freehand web`) shows the icon of each site a reply links to, which the browser loads from Google; no setting turns it off.",
+      "local_mcp": "config",
+      "companions": [
+        {
+          "path": "~/.freehand/auth.json",
+          "format": "json",
+          "title": "FreeHand · ~/.freehand/auth.json",
+          "instructions": "config.json names the variable FreeHand reads the key from (`api_key_env`); FreeHand never takes a key from config.json itself, and looks the variable up in this file when the environment does not set it. Merge the entry into your existing auth.json: a ChatGPT sign-in and other keys in it are kept. Keep the file private (chmod 600).",
+          "body": "{\"api_keys\": {\"STREAMSCOPE_API_KEY\": \"{{api_key}}\"}}\n"
+        }
+      ],
+      "body": "{\n  \"provider\": \"anthropic\",\n  \"model\": \"{{model_alias}}\",\n  \"api_base\": \"{{base_url}}\",\n  \"api_key_env\": \"STREAMSCOPE_API_KEY\",\n  \"auth\": \"api_key\",\n  \"model_catalog_url\": null{{#if context_window}},\n  \"context_window\": {{context_window}}{{/if}}{{#if max_output_tokens}},\n  \"max_output_tokens\": {{max_output_tokens}}{{/if}}{{#if mcp_servers}},\n  \"mcp_servers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }{{/if}}\n}\n"
+    },
+    {
+      "kind": "combined",
+      "protocol": "chat_completions",
+      "route_tag": "freehand",
+      "filename": "~/.freehand/config.json",
+      "format": "json",
+      "title": "FreeHand (OpenAI-compatible)",
+      "instructions": "Place at ~/.freehand/config.json. Works with every model the gateway serves, through the Chat Completions API. FreeHand reads one file, ~/.freehand/config.json (or $FREEHAND_HOME/config.json); it has no project configuration, so a project provisioning writes it there too. `model` is the gateway's default model; `/model <name>` in FreeHand picks another model this key reaches. Gateway MCP servers go under `mcp_servers`: FreeHand's model calls them through its one `bash` tool (`freehand mcp call …`), so the gateway's MCP audit shows each call while the conversation shows a `bash` call. FreeHand names each conversation with one small call to the same model, which appears as a session of its own. FreeHand sends no telemetry and checks for no update. The model-catalog download (`freehand models --sync`) is off (`model_catalog_url`); an admin who wants it back can edit this template. Its web workbench (`freehand web`) shows the icon of each site a reply links to, which the browser loads from Google; no setting turns it off.",
+      "local_mcp": "config",
+      "companions": [
+        {
+          "path": "~/.freehand/auth.json",
+          "format": "json",
+          "title": "FreeHand · ~/.freehand/auth.json",
+          "instructions": "config.json names the variable FreeHand reads the key from (`api_key_env`); FreeHand never takes a key from config.json itself, and looks the variable up in this file when the environment does not set it. Merge the entry into your existing auth.json: a ChatGPT sign-in and other keys in it are kept. Keep the file private (chmod 600).",
+          "body": "{\"api_keys\": {\"STREAMSCOPE_API_KEY\": \"{{api_key}}\"}}\n"
+        }
+      ],
+      "body": "{\n  \"provider\": \"openai-chat\",\n  \"model\": \"{{model_alias}}\",\n  \"api_base\": \"{{base_url}}\",\n  \"api_key_env\": \"STREAMSCOPE_API_KEY\",\n  \"auth\": \"api_key\",\n  \"model_catalog_url\": null{{#if context_window}},\n  \"context_window\": {{context_window}}{{/if}}{{#if max_output_tokens}},\n  \"max_output_tokens\": {{max_output_tokens}}{{/if}}{{#if mcp_servers}},\n  \"mcp_servers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }{{/if}}\n}\n"
+    },
+    {
+      "kind": "mcp",
+      "protocol": null,
+      "filename": "~/.freehand/config.json",
+      "format": "json",
+      "title": "FreeHand · MCP only (static key)",
+      "instructions": "Merge into ~/.freehand/config.json beside your existing provider settings. No LLM key is minted in this flow. FreeHand's model calls each server through its one `bash` tool (`freehand mcp call …`).",
+      "local_mcp": "config",
+      "body": "{\n  \"mcp_servers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }\n}\n"
+    }
+  ]
+}

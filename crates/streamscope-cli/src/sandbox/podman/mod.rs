@@ -49,7 +49,7 @@ pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
     let root = spec.project_root.clone();
     let config = read_config(&root, spec.default_image.as_ref())?;
     for note in &config.notes {
-        eprintln!("ssai: {note}");
+        crate::say!(note, "{note}");
     }
     let facts = {
         let (docker, cpus) = (config.docker, config.limits.cpus.is_some());
@@ -72,14 +72,15 @@ pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
         let npm = super::profiles::agent_for(&spec.command).and_then(|a| a.npm_package);
         tokio::task::spawn_blocking(move || prepare::prepare(&root, &config, &command, npm, false)).await??
     };
-    eprintln!(
-        "ssai: sandbox=docker — rootless podman {}, image {}, the project at {}, egress only to {}{}",
-        facts.version,
+    crate::ui::ssai(format_args!(
+        "docker sandbox on — {} runs in {}, sees the project at {} and reaches only {}{}",
+        spec.command,
         config.source_name(),
         workspace(&config, &root),
         spec.proxy_origins.join(", "),
         super::destinations_note(&spec),
-    );
+    ));
+    crate::ui::detail("", format_args!("rootless podman {}", facts.version));
 
     let container_root = prepared.container_root;
     let mut run = RunDir::create(&root, container_root, config.docker)?;
@@ -96,8 +97,8 @@ pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
         // record waits, and a later run sweeps once none is.
         let live = records_root().is_ok_and(|r| live_run_on(&r, &boot_id(), &root));
         if live {
-            eprintln!(
-                "ssai: another `--sandbox docker` run is live on (part of) this project — files this run's container \
+            crate::say!(note,
+                "another `--sandbox docker` run is live on (part of) this project — files this run's container \
                  wrote as root are given back when no run is left on it"
             );
         }
@@ -409,12 +410,12 @@ async fn run_container(
     let planned = state::plan(spec, &key, &home, &run.run)?;
     if verbose {
         for (volume, at) in &planned.volumes {
-            eprintln!("ssai: kept between this project's runs: {at} (volume {volume})");
+            crate::say!(detail, "kept between this project's runs: {at} (volume {volume})");
         }
         let own = super::profiles::agent_for(&spec.command).map(|a| format!("{}/{}", state::MOUNT, a.names[0]));
         if own.as_ref().is_some_and(|own| !planned.volumes.iter().any(|(_, at)| at == own)) {
-            eprintln!(
-                "ssai: {} keeps its state in this project's home (volume {}), its settings mounted read-only",
+            crate::say!(detail,
+                "{} keeps its state in this project's home (volume {}), its settings mounted read-only",
                 spec.command,
                 home_volume(&key, &spec.command)
             );
@@ -520,8 +521,8 @@ async fn run_container(
         // The run's own `-e` wins over the image's and the project's.
         let set = spec.env.iter().rev().find(|(k, _)| k == var).map(|(_, v)| v.clone()).or_else(|| lookup(&user_env, var));
         if let Some(v) = set.filter(|v| !v.is_empty() && v.trim_end_matches('/') != format!("{h}/{default}")) {
-            eprintln!(
-                "ssai: {var} is {v} in this sandbox, so {} keeps what it writes there — not in its state volume \
+            crate::say!(detail,
+                "{var} is {v} in this sandbox, so {} keeps what it writes there — not in its state volume \
                  (inside the home it lasts the project's runs, elsewhere only this run)",
                 linked.join(", ")
             );
@@ -621,7 +622,7 @@ async fn run_container(
     {
         match std::fs::write(run.run.join(HOST_CA_FILE), pem) {
             Ok(()) => env.insert(0, (NODE_CA_VAR.to_string(), format!("{}/{HOST_CA_FILE}", plan::RUN_MOUNT))),
-            Err(e) => eprintln!("ssai: the host's certificate store is not given to the sandbox ({e})"),
+            Err(e) => crate::say!(warn, "the host's certificate store is not given to the sandbox ({e})"),
         }
     }
     if let Some(engine) = super::profiles::agent_for(&spec.command).and_then(|a| a.engine) {
@@ -782,7 +783,7 @@ async fn run_container(
     signals.restore_defaults();
 
     if let Some(line) = super::refused_note(spec, &guard.refused()) {
-        eprintln!("{line}");
+        crate::ui::warn("", line);
     }
     let written = read_exit(&exit_file);
     // Podman killed by a signal `n` reads as 128 + n, as the agent's would.
@@ -856,8 +857,8 @@ fn file_mounts(spec: &LaunchSpec, home: &str, host_home: Option<&Path>, carried:
         // directories init gives the agent, outside the home.
         let plain = |rel: &Path| rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
         let Some(rel) = rel.filter(|r| plain(r) && file.is_file() && plan::mountable(&file.to_string_lossy())) else {
-            eprintln!(
-                "ssai: {} is not given to the sandbox (not a plain file under your home) — the client runs \
+            crate::say!(warn,
+                "{} is not given to the sandbox (not a plain file under your home) — the client runs \
                  without it",
                 file.display()
             );
@@ -944,8 +945,8 @@ async fn sweep_project(exe: &Path, root: &Path, container_root: sweep::Root) -> 
         .await;
     let ok = matches!(&status, Ok(s) if s.success());
     if !ok {
-        eprintln!(
-            "ssai: could not sweep {} — files the container wrote as root may stay read-only to you until the next run sweeps it",
+        crate::say!(warn,
+            "could not sweep {} — files the container wrote as root may stay read-only to you until the next run sweeps it",
             root.display()
         );
     }
@@ -1024,7 +1025,7 @@ async fn remove_stale_runs(exe: &Path) {
                     let _ = std::fs::write(base.join(TRIES_FILE), tries.to_string());
                     continue;
                 }
-                eprintln!("ssai: giving up sweeping {} after {tries} tries — check it for files you cannot edit", project.display());
+                crate::say!(warn, "giving up sweeping {} after {tries} tries — check it for files you cannot edit", project.display());
             }
         }
         // Only a socket dir where runs keep them — `…/streamscopeai/sandbox-sockets/`
@@ -1109,12 +1110,12 @@ pub fn prepare_project(
 ) -> Result<()> {
     let config = read_config(root, default_image)?;
     for note in &config.notes {
-        eprintln!("ssai: {note}");
+        crate::say!(note, "{note}");
     }
     preflight::run(config.docker, config.limits.cpus.is_some())?;
     let npm = super::profiles::agent_for(command).and_then(|a| a.npm_package);
     let prepared = prepare::prepare(root, &config, command, npm, true)?;
-    eprintln!("ssai: the docker sandbox's image for {command} is {}", prepared.image);
+    crate::say!(success, "the docker sandbox's image for {command} is ready: {}", prepared.image);
     Ok(())
 }
 
@@ -1167,7 +1168,7 @@ pub fn exec(
     use std::io::IsTerminal;
     let config = read_config(root, default_image)?;
     for note in &config.notes {
-        eprintln!("ssai: {note}");
+        crate::say!(note, "{note}");
     }
     // What a run checks first, before podman is asked anything.
     preflight::run(false, config.limits.cpus.is_some())?;
@@ -1319,7 +1320,7 @@ fn remove_volumes(selected: impl Fn(&str) -> bool, what: &str) -> Result<()> {
             Err(e) => failed.push(format!("{name} ({e})")),
         }
     }
-    eprintln!("ssai: removed {} {what} volume(s)", names.len() - failed.len());
+    crate::say!(success, "removed {} {what} volume(s)", names.len() - failed.len());
     if !failed.is_empty() {
         bail!("could not remove: {}", failed.join("; "));
     }
@@ -1357,13 +1358,13 @@ pub fn prune(state: &super::StatePrune) -> Result<()> {
     if let Ok(cache) = crate::state::cache_dir() {
         let _ = std::fs::remove_dir_all(cache.join("sandbox-ids"));
     }
-    eprintln!("ssai: removed {volumes} sandbox volume(s) and {images} image(s)");
+    crate::say!(success, "removed {volumes} sandbox volume(s) and {images} image(s)");
     let kept_state = String::from_utf8_lossy(&volumes_listed).lines().any(|n| state::pruned(n, None, &super::StatePrune::All));
     if *state == super::StatePrune::Keep && kept_state {
-        eprintln!("ssai: the tools' state is kept (`--state` removes it too)");
+        crate::say!(ssai, "the tools' state is kept (`--state` removes it too)");
     }
     if kept > 0 {
-        eprintln!("ssai: kept {kept} image(s) a container uses or you named too");
+        crate::say!(ssai, "kept {kept} image(s) a container uses or you named too");
     }
     if volumes < names.len() {
         bail!("{} volume(s) could not be removed", names.len() - volumes);

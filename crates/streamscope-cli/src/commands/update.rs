@@ -78,17 +78,17 @@ pub fn remove_replaced_exe() {
 
 /// What brings this CLI up to the gateway at `origin`: `ssai update` where it
 /// can (an https origin, a system it ships for), the installer otherwise.
+/// `--host` is named only when a bare `ssai update` would pick another
+/// gateway, or none (several signed in).
 pub fn update_hint(origin: &str) -> String {
     if self_update_possible(origin) {
-        format!("run: ssai update --host {origin}")
+        // Plain text: the hint is printed on stderr, inside a marked line.
+        let bare = resolve_origin(None).is_ok_and(|o| origin_key(&o) == origin_key(origin));
+        if bare { "update with: ssai update".to_string() } else { format!("update with: ssai update --host {origin}") }
     } else {
         // The gateway's own line names `ssai update`, which cannot install
         // from here: say so, or the two lines give two fixes.
-        format!(
-            "`ssai update` cannot install from {origin} (it takes a build over https, for a system it ships for) — \
-             reinstall it: {}",
-            reinstall_hint(origin)
-        )
+        format!("this gateway cannot update ssai in place — reinstall it: {}", reinstall_hint(origin))
     }
 }
 
@@ -141,14 +141,18 @@ pub async fn run(host: Option<&str>, yes: bool, newer_only: bool) -> Result<()> 
         bail!("{origin} serves ssai v{} — not newer than v{current}", info.version);
     }
     if info.version == current {
-        say(format!("Already up to date (v{current})."));
+        if newer_only {
+            crate::ui::success("", format_args!("ssai is up to date (v{current})"));
+        } else {
+            crate::ui::success_out("", format_args!("ssai is up to date (v{current})"));
+        }
         return Ok(());
     }
     let target = info
         .targets
         .iter()
         .find(|t| t.target == self_target)
-        .with_context(|| format!("the gateway ships no {self_target} build"))?;
+        .with_context(|| format!("the gateway has no ssai build for this system ({self_target})"))?;
 
     say(format!("Updating ssai v{current} → v{} from {origin}", info.version));
     if !yes && !confirm("Proceed?")? {
@@ -159,7 +163,7 @@ pub async fn run(host: Option<&str>, yes: bool, newer_only: bool) -> Result<()> 
     let got_sha = sha256_hex(&bytes);
     if got_sha != target.sha256 {
         bail!(
-            "downloaded binary fails verification (sha256 {got_sha}, gateway manifest says {}) — aborting",
+            "the download does not match what the gateway announced (sha256 {got_sha}, expected {}) — nothing was installed",
             target.sha256
         );
     }
@@ -177,7 +181,8 @@ pub async fn run(host: Option<&str>, yes: bool, newer_only: bool) -> Result<()> 
         )
     })?;
 
-    say(format!("Updated to v{} ({}).", info.version, exe.display()));
+    let done = format!("ssai updated to v{} (was v{current})", info.version);
+    if newer_only { crate::ui::success("", done) } else { crate::ui::success_out("", done) }
     Ok(())
 }
 
@@ -344,11 +349,12 @@ pub async fn newer_version_notice(origin: &str) -> bool {
     let how = if !self_update_possible(origin) || served {
         update_hint(origin)
     } else {
-        "it serves no build for this system".to_string()
+        "the gateway has no build of it for this system".to_string()
     };
+    // Worded so it cannot be read as done: nothing was installed.
     crate::ui::note(
         "",
-        format_args!("the gateway ships ssai v{} (you run v{}) — {how}", info.version, installed()),
+        format_args!("a newer ssai is available: v{} (you have v{}) — {how}", info.version, installed()),
     );
     true
 }
@@ -384,7 +390,7 @@ pub async fn keep_current(
                 *held = Some(info.version);
             }
         }
-        Err(e) => crate::ui::warn("", format_args!("the automatic update failed ({e:#}) — {}", update_hint(origin))),
+        Err(e) => crate::ui::warn("", format_args!("ssai could not update itself ({e:#}) — {}", update_hint(origin))),
     }
     true
 }
@@ -438,6 +444,19 @@ pub fn save_own(
 /// is read again every day.
 pub fn check_key(origin: &str, session_key: &str) -> String {
     remembered_key(origin, session_key)
+}
+
+/// Whether the new-version check for the session `session_key` at `origin`
+/// was made in the last 24 hours, as `stamps` record it.
+pub fn checked_today(stamps: &crate::state::UpdateCheckFile, origin: &str, session_key: &str) -> bool {
+    stamps
+        .last_checked
+        .get(&check_key(origin, session_key))
+        .is_some_and(|last| {
+            // A stamp ahead of the clock (a clock set back) never holds a check off.
+            let age = chrono::Utc::now() - *last;
+            age >= chrono::Duration::zero() && age < chrono::Duration::hours(24)
+        })
 }
 
 /// Drop the switch remembered for that session; whether one was.

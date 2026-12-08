@@ -236,7 +236,7 @@ fn profile_with_ttys(
 /// …) or canonicalize fails, fall back to the per-host parent — never to the
 /// `$TMPDIR` parent itself, which on `/tmp` would write-allow `/private` and on
 /// `$HOME/.tmp` would write-allow the home directory (sidestepping
-/// `SECRET_DENY`). A loud `eprintln!` surfaces the fallback so an operator
+/// `SECRET_DENY`). A note surfaces the fallback on every run so an operator
 /// on an exotic `$TMPDIR` knows their scratch tree lost the narrowing.
 fn per_user_folders_root() -> PathBuf {
     const FALLBACK: &str = "/private/var/folders";
@@ -244,8 +244,8 @@ fn per_user_folders_root() -> PathBuf {
     let canon = match std::fs::canonicalize(&tmp) {
         Ok(c) => c,
         Err(_) => {
-            eprintln!(
-                "ssai: notice — could not canonicalize $TMPDIR {tmp:?}; \
+            crate::say!(note,
+                "could not canonicalize $TMPDIR {tmp:?}; \
                  native-sandbox scratch writes pinned to {FALLBACK}"
             );
             return PathBuf::from(FALLBACK);
@@ -257,8 +257,8 @@ fn per_user_folders_root() -> PathBuf {
     if parent.starts_with(FALLBACK) && parent != std::path::Path::new(FALLBACK) {
         parent.to_path_buf()
     } else {
-        eprintln!(
-            "ssai: notice — $TMPDIR {tmp:?} resolves outside {FALLBACK} \
+        crate::say!(note,
+            "$TMPDIR {tmp:?} resolves outside {FALLBACK} \
              (parent={parent:?}); native-sandbox scratch writes pinned to {FALLBACK}"
         );
         PathBuf::from(FALLBACK)

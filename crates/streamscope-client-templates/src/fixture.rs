@@ -2055,10 +2055,10 @@ mod tests {
                 checked.push(format!("{}/{}", profile.id, t.title));
             }
         }
-        // Every MCP-capable profile has a template here: 13 profiles, 27 templates.
+        // Every MCP-capable profile has a template here: 14 profiles, 31 templates.
         let profiles: std::collections::BTreeSet<&str> =
             checked.iter().map(|c| c.split('/').next().unwrap_or_default()).collect();
-        assert_eq!((profiles.len(), checked.len()), (13, 27), "{checked:#?}");
+        assert_eq!((profiles.len(), checked.len()), (14, 31), "{checked:#?}");
     }
 
     /// Claude Code reads MCP servers only from `~/.claude.json` (user scope)
@@ -2308,6 +2308,79 @@ mod tests {
             }
         }
         assert_eq!(protocols, ["anthropic", "openai", "openai-responses"]);
+    }
+
+    /// FreeHand reads `$FREEHAND_HOME/config.json` (default `~/.freehand`):
+    /// flat `provider` (`openai-responses` | `anthropic` | `openai-chat`),
+    /// `model`, `api_base` (it appends `/responses` or `/chat/completions`;
+    /// the Anthropic SDK appends `/v1/messages`), `api_key_env` naming the
+    /// variable the key is read from and `auth: api_key`. It never takes a key
+    /// from config.json: the variable is looked up in the environment, then in
+    /// `auth.json`'s `api_keys`, which the companion writes.
+    /// `model_catalog_url: null` turns off the catalog download;
+    /// `session_titles` is left to the user. `mcp_servers.<name>` is
+    /// `{command, args, env}` or `{url, headers}`. Shapes from the client's
+    /// own config loader.
+    #[test]
+    fn freehand_names_the_gateway_by_flat_keys_and_reads_its_key_from_auth_json() {
+        let profile = seed("freehand");
+        let mut providers = Vec::new();
+        for t in &profile.templates {
+            let phs = validation_placeholders();
+            let body = crate::render::render(&t.body, t.format, &phs).expect("renders");
+            let doc: serde_json::Value = serde_json::from_str(&body).expect("json");
+            let ctx = t.title.clone();
+            assert_eq!(t.filename.as_deref(), Some("~/.freehand/config.json"), "{ctx}");
+            assert!(t.project_filename.is_none(), "{ctx}: FreeHand has no project configuration");
+            for slug in ["fs", "web"] {
+                let server = &doc["mcp_servers"][slug];
+                assert_eq!(server["url"], format!("https://gw.example.com/mcp/{slug}").as_str(), "{ctx}");
+                assert_eq!(
+                    server["headers"]["Authorization"],
+                    format!("Bearer <paste-your-{slug}-mcp-key-here>").as_str(),
+                    "{ctx}"
+                );
+            }
+            if !t.kind.needs_llm() {
+                assert_eq!(doc.as_object().map(|o| o.len()), Some(1), "{ctx}: only `mcp_servers`\n{body}");
+                assert!(t.companions.is_empty(), "{ctx}");
+                continue;
+            }
+            let provider = doc["provider"].as_str().expect("provider").to_string();
+            let want = match t.protocol.as_deref() {
+                Some("responses") => "openai-responses",
+                Some("anthropic_messages") => "anthropic",
+                Some("chat_completions") => "openai-chat",
+                other => panic!("{ctx}: no FreeHand provider for {other:?}"),
+            };
+            assert_eq!(provider, want, "{ctx}");
+            assert_eq!(doc["model"], str_of(&phs, "model_alias").as_str(), "{ctx}");
+            assert_eq!(doc["api_base"], str_of(&phs, "base_url").as_str(), "{ctx}");
+            assert_eq!(doc["api_key_env"], "STREAMSCOPE_API_KEY", "{ctx}");
+            assert_eq!(doc["auth"], "api_key", "{ctx}");
+            assert!(doc["model_catalog_url"].is_null() && doc.get("model_catalog_url").is_some(), "{ctx}");
+            assert_eq!(doc["context_window"], 200_000, "{ctx}");
+            assert_eq!(doc["max_output_tokens"], 200_000, "{ctx}");
+            assert!(doc.get("session_titles").is_none(), "{ctx}: conversation naming stays the user's");
+            assert!(!body.contains(&str_of(&phs, "api_key")), "{ctx}: the key never sits in config.json");
+            let companions = crate::companions::companion_files(t, &phs).expect("companions render");
+            let [auth] = companions.as_slice() else { panic!("{ctx}: one companion, auth.json") };
+            assert_eq!(auth.path.as_deref(), Some("~/.freehand/auth.json"), "{ctx}");
+            let auth_doc: serde_json::Value = serde_json::from_str(&auth.body).expect("auth.json");
+            assert_eq!(auth_doc["api_keys"]["STREAMSCOPE_API_KEY"], str_of(&phs, "api_key").as_str(), "{ctx}");
+            providers.push(provider);
+            // With no server and no known limits, the config carries neither.
+            let mut bare = validation_placeholders();
+            bare.remove("mcp_servers");
+            bare.remove("context_window");
+            bare.remove("max_output_tokens");
+            let body = crate::render::render(&t.body, t.format, &bare).expect("renders");
+            let doc: serde_json::Value = serde_json::from_str(&body).expect("json");
+            for key in ["mcp_servers", "context_window", "max_output_tokens"] {
+                assert!(doc.get(key).is_none(), "{ctx}: {key}\n{body}");
+            }
+        }
+        assert_eq!(providers, ["openai-responses", "anthropic", "openai-chat"]);
     }
 
     /// Replaces the constant at the former `companions.rs` vibe arm.
@@ -2837,6 +2910,10 @@ mod tests {
             ("crush", 2, false, "/mcp", &typed),
             ("goose", 0, false, "/extensions", &goose),
             ("vibe", 0, false, "/mcp_servers", &vibe),
+            ("freehand", 0, false, "/mcp_servers", &plain),
+            ("freehand", 1, false, "/mcp_servers", &plain),
+            ("freehand", 2, false, "/mcp_servers", &plain),
+            ("freehand", 3, false, "/mcp_servers", &plain),
         ];
         // A servers map is read by slug; an array of servers by its `name`.
         let entry = |servers: &serde_json::Value, slug: &str| -> Option<serde_json::Value> {

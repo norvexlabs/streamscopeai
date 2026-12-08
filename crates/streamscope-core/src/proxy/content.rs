@@ -1274,6 +1274,15 @@ const INJECTED_CONTEXT_PREFIXES: &[&str] = &[
     "# AGENTS.md instructions", // Codex: the repository's AGENTS.md, as a user message
     // Qwen Code: its memory index, a part before the prompt (its header line, then the block).
     "Current memory catalog (full snapshot; supersedes all earlier memory catalogs):\n<system-reminder>",
+    // Qwen Code: the memories it recalls for this request, a part before the prompt — the text of
+    // earlier answers, so no quote of them. One header per recall mode (legacy, then tree).
+    "## Relevant memory\n\nUse the following memories only when they are directly relevant to the current request.",
+    "## Complete memory tree\n\nThis is the latest ",
+    "## Memory focus for this turn\n\nThe paths below are the query-relevant subtree for this turn.",
+    // FreeHand: its notes to the model (the per-turn status line among them), a message of their own.
+    "[harness] ",
+    // FreeHand: the call that names a conversation, quoting its prompt and the start of its answer.
+    "The person wrote:\n",
 ];
 
 /// Context a client puts before or after the user's own text, or sends as a
@@ -1284,6 +1293,10 @@ const INJECTED_CONTEXT_PREFIXES: &[&str] = &[
 const CONTEXT_BLOCK_TAGS: &[(&str, &str)] = &[
     ("<turn-context>", "</turn-context>"), // Goose: the time and working directory, after every user message
     ("<system_reminder>", "</system_reminder>"), // Crush: its todo-list reminder, a user message of its own
+    // FreeHand: its environment, then the instructions files, before the first prompt — its own
+    // shape, never a bare `<context>` a user wraps a paste in; closed by a line starting with
+    // `</context>` (an instructions file holding one ends it there, as FreeHand's own reader does).
+    ("<context>\n<environment>", "\n</context>"),
 ];
 
 /// `text` without its [`CONTEXT_BLOCK_TAGS`] blocks: each from an opening tag
@@ -3941,6 +3954,30 @@ mod tests {
             title_prompt("Remember OSPREY.\n<turn-context>\n<current-time>now</current-time>\n</turn-context>").as_deref(),
             Some("Remember OSPREY.")
         );
+        // FreeHand's context block before its first prompt; its notes and its
+        // naming call are no title. Qwen Code's recalled memories are none.
+        assert_eq!(
+            title_prompt("<context>\n<environment>\ncwd: /src\n</environment>\n</context>\n\nFix the login bug").as_deref(),
+            Some("Fix the login bug")
+        );
+        assert_eq!(title_prompt("[harness] turn 2 | context 9,120 tokens | 0.4 min elapsed"), None);
+        assert_eq!(title_prompt("The person wrote:\nFix the login bug\n\nThe reply began:\nI will"), None);
+        assert_eq!(
+            title_prompt("## Relevant memory\n\nUse the following memories only when they are directly relevant to the current request. Verify file/function claims before relying on them."),
+            None
+        );
+        assert_eq!(title_prompt("## Relevant memory of the outage").as_deref(), Some("## Relevant memory of the outage"));
+        // A `<context>` block a user writes, and an inline close, are the user's own.
+        assert_eq!(
+            title_prompt("<context>\nan earlier answer\n</context>\n\nGo on").as_deref(),
+            Some("<context>\nan earlier answer\n</context>\n\nGo on")
+        );
+        assert_eq!(
+            title_prompt("<context>\n<environment>\ncwd: /src\n</environment>\nmentions </context> inline\n</context>\n\nFix it").as_deref(),
+            Some("Fix it")
+        );
+        // The block alone, its prompt sent apart (or none), trimmed: no title.
+        assert_eq!(title_prompt("<context>\n<environment>\ncwd: /src\n</environment>\n</context>\n\n"), None);
         // A block only of context is no title; a tag named mid-line, or never
         // closed, is the user's own prose.
         assert_eq!(title_prompt("<turn-context>\nnow\n</turn-context>"), None);
@@ -3975,6 +4012,8 @@ mod tests {
                 proptest::strategy::Just("</turn-context>".to_string()),
                 proptest::strategy::Just("</system_reminder>".to_string()),
                 proptest::strategy::Just("<turn-context".to_string()),
+                proptest::strategy::Just("<context>".to_string()),
+                proptest::strategy::Just("\n</context>".to_string()),
             ], 0..12).prop_map(|parts| parts.concat()),
         ) {
             proptest::prop_assume!(CONTEXT_BLOCK_TAGS.iter().all(|(open, _)| !text.contains(open)));
@@ -3992,6 +4031,8 @@ mod tests {
                 "[a-z _<>/\n-]{0,6}",
                 proptest::strategy::Just("<turn-context>".to_string()),
                 proptest::strategy::Just("<system_reminder>".to_string()),
+                proptest::strategy::Just("<context>".to_string()),
+                proptest::strategy::Just("</context>".to_string()),
                 proptest::strategy::Just("</turn-context>".to_string()),
                 proptest::strategy::Just("</system_reminder>".to_string()),
             ], 0..8).prop_map(|parts| parts.concat()),
@@ -3999,6 +4040,8 @@ mod tests {
             (open, close) in proptest::sample::select(CONTEXT_BLOCK_TAGS),
         ) {
             let inside = inside.replace(close, "");
+            // A removal can join its neighbours into another close.
+            proptest::prop_assume!(!inside.contains(close));
             let text = format!("{prose}\n{open}{inside}{close}{after}");
             proptest::prop_assert_eq!(strip_context_blocks(&text).into_owned(), format!("{prose}\n{after}"));
         }

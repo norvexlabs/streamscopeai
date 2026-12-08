@@ -73,7 +73,7 @@ pub fn setup() -> Result<()> {
     // Up once its socket answers with our protocol.
     for _ in 0..50 {
         if super::exec::connect().is_ok() {
-            println!("ssai: the sandbox is set up — `ssai run` confines clients in a jail on this machine");
+            crate::say!(success_out, "the sandbox is set up — `ssai run` runs tools in a jail on this machine");
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -85,7 +85,7 @@ pub fn setup() -> Result<()> {
 pub fn check() -> Result<()> {
     match super::probe() {
         Ok(()) => {
-            println!("ssai: the sandbox is set up and ready");
+            crate::say!(success_out, "the sandbox is set up and ready");
             Ok(())
         }
         Err(e) => bail!("the sandbox is not ready: {e}"),
@@ -94,7 +94,7 @@ pub fn check() -> Result<()> {
 
 /// FreeBSD grants nothing per project: say so.
 pub fn revoke() -> Result<()> {
-    println!("ssai: on FreeBSD the sandbox keeps no grant on a project — each run's jail goes with the run");
+    crate::say!(success_out, "on FreeBSD the sandbox keeps no grant on a project — each run's jail goes with the run");
     Ok(())
 }
 
@@ -113,6 +113,6 @@ pub fn uninstall() -> Result<()> {
         }
     }
     let _ = std::fs::remove_dir(LIBEXEC);
-    println!("ssai: the sandbox daemon is removed (a run still going keeps its jail until it ends)");
+    crate::say!(success_out, "the sandbox daemon is removed (a run still going keeps its jail until it ends)");
     Ok(())
 }

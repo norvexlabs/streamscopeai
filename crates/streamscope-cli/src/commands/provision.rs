@@ -113,10 +113,6 @@ pub struct ProvisionArgs {
     /// Print rendered configs to stdout instead of writing files.
     #[arg(long)]
     pub print: bool,
-    /// Print each client's full setup notes after writing (off by default — the
-    /// CLI already writes the files, so it just shows the path + launch command).
-    #[arg(long)]
-    pub verbose: bool,
     /// Write configs into THIS project (the current directory) and track them
     /// in `./.streamscopeai/`, instead of the global home-dir config. Clients
     /// with only a global config (e.g. Continue) are skipped unless named with
@@ -237,7 +233,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             .collect();
         if !config_only.is_empty() {
             println!(
-                "Not installed (a config dir is left, skipped): {} — name one with --client to provision it anyway.",
+                "Skipped, not installed (only its config folder is left): {} — name one with --client to provision it anyway.",
                 config_only.join(", ")
             );
         }
@@ -249,12 +245,12 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 .map(|c| c.id.clone())
                 .collect();
             bail!(
-                "no installed AI clients detected — pick explicitly with --client. Available: {}",
+                "no installed AI tool found — name one with --client. Available: {}",
                 known.join(", ")
             );
         }
         if args.yes {
-            println!("Detected installed clients: {}", usable.join(", "));
+            println!("Installed tools found: {}", usable.join(", "));
             usable
         } else {
             // One multi-select over the detected set (default: all) rather than
@@ -364,7 +360,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 // skip it with a notice instead of aborting the whole run.
                 None => {
                     println!(
-                        "  skipping {client_id} — only provisionable with an MCP server (pass --mcp <slug>)"
+                        "  skipping {client_id} — it can only be set up with an MCP server (pass --mcp <slug>)"
                     );
                     continue;
                 }
@@ -538,7 +534,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             if !skipped.is_empty() {
                 let ids: Vec<&str> = skipped.iter().map(|p| p.client_id.as_str()).collect();
                 println!(
-                    "  skipping {} — no project-local config form; provision globally with: \
+                    "  skipping {} — it has no per-project config; set it up for your whole account with: \
                      ssai provision --global --client {}",
                     ids.join(", "),
                     ids.join(" --client ")
@@ -636,7 +632,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             let lost_form = plan.mcp_local_server_ids.len() < asked;
             if recorded_local.is_empty() {
                 for line in lines {
-                    eprintln!("{line}");
+                    crate::ui::warn("", line);
                 }
             }
             let gone = local_withdrawals(recorded_local, &plan.mcp_local_server_ids, offered_local.as_ref(), lost_form);
@@ -711,7 +707,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 if want_vk { "BYOK (vk-)" } else { "gateway (sk-)" },
             );
         }
-        println!("Using the gateway key from STREAMSCOPE_GATEWAY_KEY (nothing is minted).");
+        println!("Using the gateway key from STREAMSCOPE_GATEWAY_KEY (no new key is created).");
     }
     let key_ttl = args
         .key_ttl
@@ -748,7 +744,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
 
     // ----- Per-scope-job bundle + render -----
     let run_stamp = crate::state::new_run_stamp("");
-    let write_mode = WriteMode { dry_run: args.dry_run, print: args.print, verbose: args.verbose };
+    let write_mode = WriteMode { dry_run: args.dry_run, print: args.print, verbose: crate::ui::verbose() };
     let mut wrote_any = false;
     let mut failures: Vec<String> = Vec::new();
     // Written project configs (holding a key) that could not be git-ignored.
@@ -764,17 +760,13 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             job.paths.ensure()?;
         }
         if job.is_project {
-            println!(
-                "Provisioning into this project — state tracked in {}",
-                job.paths.base().display()
-            );
+            println!("Setting up tools for this project.");
+            crate::ui::detail("", format_args!("ssai keeps this project's record in {}", job.paths.base().display()));
         } else if run_is_project {
             // The run resolved to a project, but these clients have only a
             // global config — write them to the home directory and say so, so
             // a `--local`/project run doesn't look like it silently dropped them.
-            println!(
-                "Writing global-only tools to your home directory (no project-local config form)."
-            );
+            println!("Tools with no per-project config are set up in your home directory.");
         }
         // Withdrawals first, and recorded at once: a local server that left a
         // client's selection is taken out of that client's files — its own
@@ -794,7 +786,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             match withdraw_local_servers(client, &gone, &others, &run_stamp, &job.paths, preview) {
                 Ok(changed) => withdrew |= changed,
                 Err(e) => {
-                    eprintln!("{client_id}: {e:#}");
+                    crate::ui::error("", format_args!("{client_id}: {e:#}"));
                     failures.push(client_id);
                 }
             }
@@ -802,7 +794,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
         if withdrew {
             wrote_any = true;
             if let Err(e) = crate::state::backup_manifest_into_run(&job.paths, &run_stamp, &job.manifest_before) {
-                crate::ui::warn("  ", format_args!("the manifest was not backed up with this run ({e:#}) — `restore` cannot reconcile it"));
+                crate::ui::warn("  ", format_args!("the record of what ssai manages was not backed up with this run ({e:#}) — `ssai restore` cannot bring it back"));
             }
             job.manifest.save(&job.paths)?;
         }
@@ -855,7 +847,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                 match choose_key(&prev_ws, group, |id| is_live(id, forward_auth), device) {
                     KeyChoice::Own(k) | KeyChoice::Device { key: k, .. } => {
                         let kind = if forward_auth { "BYOK" } else { "gateway" };
-                        println!("Reusing {kind} key \"{}\" for {}.", k.name, group.client_id);
+                        crate::ui::detail("", format_args!("Reusing {kind} key \"{}\" for {}.", k.name, group.client_id));
                         reused_plaintext = Some(k.plaintext.clone());
                         Some(KeySpec::reuse(k.id, forward_auth))
                     }
@@ -896,7 +888,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                     break;
                 }
                 Err(e) => {
-                    eprintln!("{}: {:#}", group.client_id, disabled_by_admin(e, &group.client_id));
+                    crate::ui::error("", format_args!("{}: {:#}", group.client_id, disabled_by_admin(e, &group.client_id)));
                     failures.push(group.client_id.clone());
                     continue;
                 }
@@ -948,7 +940,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        eprintln!("{}: {e:#}", cb.client_id);
+                        crate::ui::error("", format_args!("{}: {e:#}", cb.client_id));
                         failures.push(cb.client_id.clone());
                     }
                 }
@@ -1007,7 +999,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
             // Best effort: the configs are written, and the manifest recording
             // them (with the keys they hold) must be saved even if its backup fails.
             if let Err(e) = crate::state::backup_manifest_into_run(&job.paths, &run_stamp, &job.manifest_before) {
-                crate::ui::warn("  ", format_args!("the manifest was not backed up with this run ({e:#}) — `restore` cannot reconcile it"));
+                crate::ui::warn("  ", format_args!("the record of what ssai manages was not backed up with this run ({e:#}) — `ssai restore` cannot bring it back"));
             }
             job.manifest.save(&job.paths)?;
         }
@@ -1029,7 +1021,7 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
     if !failures.is_empty() {
         if wrote_any {
             bail!(PartialWrite(format!(
-                "{}/{} clients failed: {}",
+                "{} of {} tools failed: {}",
                 failures.len(),
                 scope_jobs.iter().map(|j| j.plans.len()).sum::<usize>(),
                 failures.join(", ")
@@ -1160,7 +1152,7 @@ pub(crate) fn provision_one(
         match cb.template.project_filename.as_deref() {
             Some(rel) => crate::state::join_relative(root, rel).to_string_lossy().into_owned(),
             None => {
-                println!("  skipping {} — no project-local config; provision it globally instead", cb.label);
+                println!("  skipping {} — it has no per-project config; set it up with `ssai provision --global` instead", cb.label);
                 return Ok(None);
             }
         }
@@ -1237,7 +1229,7 @@ pub(crate) fn provision_one(
     // the other scope's says what that costs, before anything is written.
     if let Some(first) = pending.first() {
         for line in off_list_scope_lines(cb, paths.project_root().is_some(), &first.outcome.contents) {
-            eprintln!("{line}");
+            crate::ui::warn("", line);
         }
     }
 
@@ -1458,14 +1450,14 @@ fn off_list_scope_lines(cb: &ClientBundle, in_project: bool, ours: &str) -> Vec<
     let list = pointer.trim_start_matches('/').replace('/', ".");
     let line = if project_write {
         format!(
-            "warning: {}: this project's {list} replaces the one in {user}, so {} {} not held off in this project — add them to {project} to keep them off",
+            "{}: this project's {list} replaces the one in {user}, so {} {} not held off in this project — add them to {project} to keep them off",
             cb.client_id,
             names.join(", "),
             if names.len() == 1 { "is" } else { "are" }
         )
     } else {
         format!(
-            "warning: {}: {} has its own {list}, which replaces this one there, so {} {} on in that project",
+            "{}: {} has its own {list}, which replaces this one there, so {} {} on in that project",
             cb.client_id,
             other.display(),
             names.join(", "),
@@ -1754,7 +1746,7 @@ pub(crate) fn mcp_warning_lines(
             !(project_write
                 && (w.reason == crate::api::LOCAL_SERVER_PROJECT_ONLY || w.reason == crate::api::DISABLED_PROJECT_ONLY))
         })
-        .map(|w| format!("warning: {client_id}: {}", w.message))
+        .map(|w| format!("{client_id}: {}", w.message))
         .collect()
 }
 
@@ -1767,7 +1759,7 @@ fn is_project_write(cb: &ClientBundle, in_project: bool) -> bool {
 /// Print a bundle client's [`mcp_warning_lines`] on stderr.
 pub(crate) fn print_mcp_warnings(cb: &ClientBundle, in_project: bool) {
     for line in mcp_warning_lines(&cb.client_id, &cb.warnings, is_project_write(cb, in_project)) {
-        eprintln!("{line}");
+        crate::ui::warn("", line);
     }
 }
 
@@ -2113,7 +2105,7 @@ pub(crate) fn keep_local_where_writable<'a>(
         plan.mcp_local_server_ids.clear();
         let setup = template.map(|t| t.title.as_str()).unwrap_or("its setup");
         lines.push(format!(
-            "warning: {}: {} not added — {setup} has no form for a server that runs on this machine",
+            "{}: {} not added — {setup} has no form for a server that runs on this machine",
             plan.client_id,
             names.join(", ")
         ));
@@ -3722,6 +3714,7 @@ fn detect_in(dirs: &crate::state::UserDirs, os: Platform, which: impl Fn(&str) -
         ("crush", "crush", "", &[], "~/.config/crush"),
         ("aider", "aider", "", &[], "~/.aider.conf.yml"),
         ("open-code-review", "ocr", "", &[], "~/.opencodereview"),
+        ("freehand", "freehand", "", &[], "~/.freehand"),
         // The Continue CLI (`cn`) and its extension, in any editor, read `~/.continue`.
         ("continue", "cn", "continue.continue-", ANY_EDITOR, "~/.continue"),
         // Cline is configured in VS Code's own settings file, which no fork reads.
@@ -4182,10 +4175,10 @@ mod splice_tests {
         ]))
         .expect("the server's shape deserializes");
         let all = vec![
-            "warning: claude-code: MCP server 'gh' was left out: …".to_string(),
-            "warning: claude-code: MCP server 'jira' was left out: …".to_string(),
-            "warning: claude-code: local MCP server 'fs' is not in this config: …".to_string(),
-            "warning: claude-code: MCP server 'db' is written on in this config: …".to_string(),
+            "claude-code: MCP server 'gh' was left out: …".to_string(),
+            "claude-code: MCP server 'jira' was left out: …".to_string(),
+            "claude-code: local MCP server 'fs' is not in this config: …".to_string(),
+            "claude-code: MCP server 'db' is written on in this config: …".to_string(),
         ];
         assert_eq!(super::mcp_warning_lines("claude-code", &warnings, false), all);
         // A project write carries the local server and holds the server off:
@@ -4944,9 +4937,9 @@ mod splice_tests {
         assert_eq!(plans[1].mcp_local_server_ids, vec![id(1)]);
         assert!(plans[2].mcp_local_server_ids.is_empty() && plans[3].mcp_local_server_ids.is_empty());
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].starts_with("warning: plain: local MCP server 'fs', local MCP server 'git' not added"), "{}", lines[0]);
+        assert!(lines[0].starts_with("plain: local MCP server 'fs', local MCP server 'git' not added"), "{}", lines[0]);
         assert!(lines[0].contains("Plain setup"), "{}", lines[0]);
-        assert!(lines[1].starts_with("warning: unknown: local MCP server 'fs' not added"), "{}", lines[1]);
+        assert!(lines[1].starts_with("unknown: local MCP server 'fs' not added"), "{}", lines[1]);
         // Nothing selected: nothing said.
         let mut plans = vec![plan("plain", &[])];
         assert!(super::keep_local_where_writable(&mut plans, &slugs, |c| templates.get(c).map(Vec::as_slice)).is_empty());

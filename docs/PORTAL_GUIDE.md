@@ -207,8 +207,8 @@ What to know:
 - **Your settings are kept.** The CLI merges into the tool's existing config file: your themes,
   options and other providers stay, and a re-run updates only the entries the gateway manages.
 - **Supported tools**: Claude Code, Codex, Gemini CLI, OpenCode 2, Mistral Vibe, Qwen Code, Goose,
-  Zed, Cursor, Cline, Continue, Aider, Crush, Claude Desktop, Open Code Review, and the curl/SDK
-  snippets (printed to the terminal). Cursor is configured through its own UI: `provision` prints
+  Zed, Cursor, Cline, Continue, Aider, Crush, Claude Desktop, Open Code Review, FreeHand, and the
+  curl/SDK snippets (printed to the terminal). Cursor is configured through its own UI: `provision` prints
   the steps instead of writing a file.
 
 How a tool counts as installed, how merging treats comments and lists, and what each tool is given:
@@ -222,7 +222,7 @@ Decide first **where** `provision` writes:
 |---|---|---|
 | Writes | each tool's configuration in your home directory | the tool's project-local configuration in the project, tracked in its `./.streamscopeai/` folder |
 | Applies to | the tool wherever you start it | that project only |
-| Tools | every detected tool | only tools with a project-local configuration; a global-only tool (Codex, Continue, Crush, Goose, Qwen Code, Mistral Vibe, Open Code Review) is skipped unless you name it, and is then written globally |
+| Tools | every detected tool | only tools with a project-local configuration; a global-only tool (Codex, Continue, Crush, Goose, Qwen Code, Mistral Vibe, Open Code Review, FreeHand) is skipped unless you name it, and is then written globally |
 | Your key and git | a home directory that is a git repository gets the files in its `.git/info/exclude` | the files are added to the project's `.gitignore` |
 | `sync`, `status`, `forget`, `restore` | run anywhere outside a provisioned project | run from inside the project (`restore --global` reaches the home-directory runs) |
 | `ssai run` | confines the tool to the folder you start it in | confines the tool to the project, from any folder in it |
@@ -239,7 +239,7 @@ Decide first **where** `provision` writes:
 ### Picking a variant
 
 A tool that speaks both the OpenAI and the Anthropic protocol (OpenCode, Crush, Continue, Cline,
-Aider, Open Code Review) is provisioned with its **OpenAI-compatible** variant, which works with
+Aider, Open Code Review, FreeHand) is provisioned with its **OpenAI-compatible** variant, which works with
 every model:
 
 - **For Claude models** on a gateway provider, choose `anthropic`: extended thinking and prompt
@@ -281,7 +281,7 @@ offers.
   | Codex | `enabled = false` on the server | `~/.codex/config.toml`: every project |
   | Goose | `enabled: false` on the extension | `~/.config/goose/config.yaml`: every project |
 
-  Continue, Cursor, Claude Desktop and Open Code Review have no setting that keeps a server off: a
+  Continue, Cursor, Claude Desktop, Open Code Review and FreeHand have no setting that keeps a server off: a
   server you ask for off is written on, with a warning naming the tool and the server.
 
   - **Claude Code**: a server in `disabledMcpjsonServers` is refused in every mode, headless runs
@@ -372,6 +372,7 @@ and `ssai run`.
 | Goose | Home-directory configuration only; its YAML keeps your settings but not your comments. In the container sandbox it must already be in the image. |
 | Mistral Vibe | Home-directory configuration only. It stops at its first session under the Windows sandbox, and must already be in the image for the container sandbox. |
 | Open Code Review | Home-directory configuration only. `ssai run` turns its update check off. |
+| FreeHand | Home-directory configuration only (`~/.freehand`, or `$FREEHAND_HOME`): its key goes in `auth.json`, beside any sign-in or other key you keep there. Its model reaches MCP servers through its one `bash` tool, so the conversation shows a `bash` call while the MCP audit shows the server's call. It names each conversation with one small call to the same model, which appears as a session of its own. On Windows it runs only inside WSL2. In the container sandbox it must already be in the image. |
 | Zed | Export `STREAMSCOPE_API_KEY` in your shell (or set it in the Agent Panel): Zed does not read the key from its `settings.json`. No MCP servers. |
 | Cursor | Configured through its own settings: `provision` prints the steps instead of writing a file. |
 | Cline | Its VS Code `settings.json` is edited in place, your comments kept. |
@@ -673,18 +674,23 @@ the jail shows: [The FreeBSD sandbox in depth](#the-freebsd-sandbox-in-depth).
 - **`ssai forget <tool>`** — stops managing a tool; its config is left exactly as it is for you to
   take over. The key it holds stays valid until you revoke it on the **API keys** page.
 - **`ssai update`** — updates the CLI from the gateway, checksum-verified. `provision` says when a
-  newer version is served, and `sync` once a day.
+  newer version is served, and `sync` once a day — as does `run`, after your tool exits, when nothing
+  else checked that day.
   - When the gateway no longer supports your `ssai` (a release changed what the CLI relies on), every
     command it would answer is refused with a line naming `ssai update`. In a terminal, `ssai`
     offers to update from a gateway you are signed in to, then runs your command again; in a script or a CI job it stops with exit
-    code 4 and prints `ssai update --host <gateway>` (the installer's line, for a gateway not on
-    https), never replacing itself unattended — unless your administrator has `ssai` update itself
+    code 4 and prints `ssai update` (with `--host <gateway>` when a plain `ssai update` would not reach that gateway — signed in to
+    several, for example; the
+    installer's line, for a gateway not on https), never replacing itself unattended — unless your administrator has `ssai` update itself
     (below). Updating is never refused. `ssai run` is the exception: it still starts your tool, on
     the sandbox access it last recorded (the gateway alone when none is), and warns that the gateway
     refused it — run `ssai update`.
   - Where your administrator has `ssai` update itself ([Admin Guide](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations)),
-    you see `Updating ssai v… → v…` on a `provision` or the first `sync` of the day, and a refused
-    command updates and runs again without a question.
+    you see `Updating ssai v… → v…`, then `✓ ssai updated to v…`, on a `provision`, the first
+    `sync` of the day, or once an `ssai run` ends when nothing else checked that day (the next run
+    starts the new version), and a refused command updates and runs again without a question. Otherwise
+    the line `! note: a newer ssai is available` says so — nothing is installed until you run
+    `ssai update`.
 - **`ssai logout`** — revokes this machine's access at once. The keys already written into your
   tools keep working; revoke those on the **API keys** page if needed.
 - **`ssai licenses`** — the CLI's licence and those of the software it bundles.
@@ -713,16 +719,20 @@ machine keeps working. CLI sessions otherwise expire after 30 days of disuse.
 
 ### Command reference
 
-Every command takes `--help`. Where you are logged in to several gateways, `--host <origin>` picks
+Every command takes `--help`, and `-v` / `--verbose`: the details behind each step, which you need
+only to look into a problem. Where you are logged in to several gateways, `--host <origin>` picks
 one (on `provision`, `sync`, `status`, `forget`, `logout`, `update`, `run` and `sandbox prepare`).
+
+`ssai` marks what it prints: `✓` something it was asked to do is done, `! warning:` something it
+could not do as asked, `! note:` something you may want to act on, `✗ error:` a failure.
 
 | Command | What it does | Options you will reach for |
 |---|---|---|
 | `ssai login [<portal URL>]` | signs this machine in through the portal ([section 3](#3-log-in-from-the-terminal)) | `--device` (a code to approve from another device), `--no-browser` (print the address instead of opening it), `--device-name` (the name the approval page and the device list show; the host name by default) |
-| `ssai provision` | writes your tools' configurations ([section 4](#4-provision-your-tools)) | `--local` / `--dir <path>` / `--global` (where), `--client <tool>` (which, repeatable), `--workspace` (which workspace's key, asked when you have several), `--provider` (which provider, for every tool or `<tool>=<provider>`), `--mode <tool>=byok` or `--byok` for all (your own provider credential through a `vk-` key; `--mode <tool>=gateway` for one back), `--template <tool>=<variant>`, `--mcp` / `--all-mcp` / `--mcp-disabled` / `--no-mcp` / `--local-mcp` / `--local-mcp-disabled` / `--no-local-mcp`, `--key-name`, `--key-ttl`, `--dry-run` (show, write nothing), `--print` (the configs to the terminal), `--yes`, `--verbose` |
+| `ssai provision` | writes your tools' configurations ([section 4](#4-provision-your-tools)) | `--local` / `--dir <path>` / `--global` (where), `--client <tool>` (which, repeatable), `--workspace` (which workspace's key, asked when you have several), `--provider` (which provider, for every tool or `<tool>=<provider>`), `--mode <tool>=byok` or `--byok` for all (your own provider credential through a `vk-` key; `--mode <tool>=gateway` for one back), `--template <tool>=<variant>`, `--mcp` / `--all-mcp` / `--mcp-disabled` / `--no-mcp` / `--local-mcp` / `--local-mcp-disabled` / `--no-local-mcp`, `--key-name`, `--key-ttl`, `--dry-run` (show, write nothing), `--print` (the configs to the terminal), `--yes`, `--verbose` (each tool's full setup notes) |
 | `ssai sync` | brings every provisioned configuration up to date ([section 6](#6-keep-your-setup-current)) | `--watch` with `--interval` (5 minutes by default), `--client` / `--skip`, `--key-ttl` for a replacement key, `--yes` |
 | `ssai status` | what you are logged in to, what is provisioned, what was edited since | |
-| `ssai run <tool>` | starts a provisioned tool in the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--trust-network`, `--ca-file`, `-e KEY=VALUE`, `--verbose`, `--private-root` (Windows); the tool's own arguments after `--` |
+| `ssai run <tool>` | starts a provisioned tool in the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--trust-network`, `--ca-file`, `-e KEY=VALUE`, `--verbose` (each destination the network guard allows or blocks, as it happens), `--private-root` (Windows); the tool's own arguments after `--` |
 | `ssai network list\|lists\|show\|check\|trust` | the sandbox's network profiles: which a run may pick, the administrator's destination lists to reuse in your own, what one allows, the verdict on a destination, approving the project's choice ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`, `show --project`; `check <host[:port]> [--network <name>]`; `trust [<name>] [--digest <digest>]` |
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
@@ -847,7 +857,7 @@ works — modes and options** opens a short reference). The **Web wizard** tab i
 alternative:
 
 1. Pick your client: Claude Code, opencode, Cursor, Cline, Claude Desktop, Continue, Aider, Gemini
-   CLI, Codex, Mistral Vibe, Qwen Code, Goose, Zed, Open Code Review, or generic curl/SDK.
+   CLI, Codex, Mistral Vibe, Qwen Code, Goose, Zed, Open Code Review, FreeHand, or generic curl/SDK.
 2. The wizard mints a key bound to the chosen provider and renders a copy-paste config with the right
    base URL, model alias and flags.
 
@@ -1411,6 +1421,9 @@ update checks:
   you configure yourself).
 - Open Code Review sends none unless `OCR_ENABLE_TELEMETRY=1` is set; its npm launcher's check for a
   newer release is switched off only by the environment (`OCR_NO_UPDATE=1`, which `ssai run` sets).
+- FreeHand sends no telemetry and checks for no update; its download of a public model catalog is
+  switched off in its config. Its web workbench (`freehand web`) shows the icon of each site a reply
+  links to, which your browser loads from Google — no setting turns that off.
 - Cline and Cursor have no such switch in the files the gateway writes.
 
 Your administrator turns one of these back on in that tool's client profile.
@@ -1680,7 +1693,7 @@ the file. `--sandbox learn` keeps the network to the gateway alone, whatever the
   - **Volta** is the exception: a Node-based tool can write its whole directory, because Volta's
     launchers run from all of it. On macOS the npm configuration inside Volta is still out of reach;
     on Linux it is not, so use nvm or fnm there if a registry token is kept in it.
-- **A Python-based tool** (Aider, Vibe) — uv's and pipx's folders and the pip cache, where a
+- **A Python-based tool** (Aider, Vibe, FreeHand) — uv's and pipx's folders and the pip cache, where a
   `uv tool install` or `pipx install` puts it. The rest of uv's folder, its logins included, is
   writable by a Python-based tool only.
 - A tool's own state folders are created on its first run.
@@ -1998,8 +2011,8 @@ The container is made of two layers:
    machine's certificate authorities, ripgrep (`rg`) and uv (`uv`, `uvx`); the tool (Claude Code,
    Codex, Gemini CLI, Qwen Code, OpenCode, Continue, Crush or Open Code Review, at its latest
    release) with a Node.js runtime of the sandbox's own, so your image needs none; and, with
-   `"docker": true`, a Docker engine when the image has none. Goose, Aider and Vibe must already be in
-   your image.
+   `"docker": true`, a Docker engine when the image has none. Goose, Aider, Vibe and FreeHand must
+   already be in your image.
 
 `ssai` builds both on a project's first run and reuses them afterwards
 ([When the image changes](#when-the-image-changes)).
@@ -2332,6 +2345,9 @@ tool, mounted at `/ssai-state/<tool>` (Continue's is `/ssai-state/cn`). It is ke
   - Open Code Review: its provisioned configuration is mounted whole, read-only (its config file
     outranks every other setting) — `ocr config set` and `ocr provider` cannot save it;
     `ocr review --model <name>` picks another model for a run.
+  - FreeHand: its provisioned `config.json` and `auth.json` are mounted whole, read-only (it reads
+    its address and key from nowhere else), so it cannot save a setting there. Run it with `-p`: an
+    interactive session fails when it saves your answer to whether you trust the folder.
   - An image's own administrator settings for these tools give way: Codex's
     `/etc/codex/managed_config.toml`, Crush's `/etc/crush/crush.json` and Goose's
     `/etc/goose/config.yaml` are replaced for the run (and `run` says so), and Gemini CLI and Qwen Code
@@ -2397,7 +2413,7 @@ ssai sandbox prune [--project] --engine   # only the engine's cache (its images,
 | What you see | What to do |
 |---|---|
 | `no space left on device` | `ssai sandbox status`, then `ssai sandbox prune` |
-| `the sandbox refused egress to <host>:<port>` | the run's network profile does not allow it: `ssai network check <host:port>` says what decided it; pick a profile that allows it (`ssai network list`), add it to one of yours, or ask your administrator, then `ssai sync` |
+| `the sandbox blocked network access to <host>:<port>` | the run's network profile does not allow it: `ssai network check <host:port>` says what decided it; pick a profile that allows it (`ssai network list`), add it to one of yours, or ask your administrator, then `ssai sync` |
 | the banner names an old network profile | `ssai sync` |
 | the image changed, or needs a rebuild | read the change, then `ssai sandbox prepare <tool>` |
 | `another --sandbox docker run is live on this project` | end the other run |
@@ -2471,7 +2487,7 @@ around `/opt/ssai-agent`, where the sandbox installs the tool.
 CLI, Qwen Code, OpenCode, Continue, Crush and Open Code Review, at their latest release), with the
 Node.js runtime the tool runs on: a pinned release, downloaded once on your machine from nodejs.org
 and checked against its checksum, kept apart from the image's own `node`, which the project keeps
-using. Every tool's layer, Goose's, Aider's and Vibe's included, also holds ripgrep 15.1.0 and uv
+using. Every tool's layer, Goose's, Aider's, Vibe's and FreeHand's included, also holds ripgrep 15.1.0 and uv
 (`uv`, `uvx` — the runner a Python MCP server is started with), pinned releases downloaded once on
 your machine from their GitHub releases and checked against their checksums, last on the agent's
 `PATH`: an image's own `rg` or `uv` is found first, and a `PATH` the project sets keeps them last.

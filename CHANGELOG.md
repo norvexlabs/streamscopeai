@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.19]
+
+### Added
+
+- FreeHand is a supported client. `ssai provision` and the portal Quickstart configure it for
+  OpenAI Responses, Anthropic Messages or Chat Completions (the default, which works with every
+  model), with the gateway's MCP servers and your local ones: `~/.freehand/config.json` names the
+  gateway, and the key goes in `auth.json` beside any sign-in or other key you keep there. Its
+  download of a public model catalog is switched off. Its traffic is recognised as FreeHand, by its
+  User-Agent or, on the Anthropic variant, by its system prompt. `ssai run` runs it in the native
+  sandbox; in the container sandbox it must already be in the image and runs headless
+  (`freehand -p`). On Windows it runs only inside WSL2. A FreeHand session reads as a conversation:
+  its title is your first prompt rather than the `<context>` block it opens with, and its per-turn
+  status notes and its call naming the conversation are not taken for your words.
+
+### Fixed
+
+- A Qwen Code session was shown as the continuation of an earlier one whenever Qwen Code recalled a
+  memory into it: the recalled text, quoted from an earlier answer, was read as the user's own words,
+  so one remembered answer linked dozens of unrelated sessions and titled them `## Relevant memory`.
+  Sessions recorded from now on are linked and titled by the prompt; links already recorded stay.
+
+## [2026.12.18]
+
+### Changed
+
+- `ssai` speaks plainly and marks what it prints: `✓` for what is done, `! warning:` for what it
+  could not do as asked, `! note:` for what you may want to act on, `✗ error:` for a failure, and
+  the sandbox's own lines start with a dimmed `ssai:`. A newer version it did not install reads
+  `a newer ssai is available … update with: ssai update` (it named the version as if it had
+  shipped), and an update it made ends with `✓ ssai updated to v…`. `--host` appears in a hint only
+  when a plain `ssai update` would not reach that gateway (signed in to several, for example). Messages use the portal's words (tool, organization,
+  the **API keys** page) instead of internal ones.
+- `-v` / `--verbose` works on every `ssai` command and shows the details behind each step (which key
+  a tool reuses, where ssai keeps a project's record, the sandbox engine's port, the podman version); without it
+  those lines are left out.
+- `ssai run` checks for a newer `ssai` after your tool exits, when nothing else checked that day: it
+  installs it where your administrator has **Update the CLI automatically** on (the next run starts
+  it), and otherwise says it is available. A member who only runs tools stays current.
+- The sandbox's report of what it blocked reads `the sandbox blocked network access to …`.
+- A new organization's Default Portal & clients profile, and a profile created or reset from the
+  seed, has **Update the CLI automatically** on. Existing profiles keep their setting.
+
+### Fixed
+
+- Turning **Update the CLI automatically** on takes effect at the members' next `ssai sync`; a
+  `sync` that had already checked for a new version that day waited until the next day.
+- `ssai sync` said `ssai forget` removes the files of a tool your administrator no longer offers; it
+  stops managing them and leaves the files as they are.
+
 ## [2026.12.17]
 
 ### Changed

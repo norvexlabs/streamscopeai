@@ -1,0 +1,14 @@
+{
+  "id": "freehand",
+  "name": "FreeHand",
+  "description": "Microsoft's terminal coding agent with a single bash tool. Its Responses and Chat Completions calls carry its own User-Agent; on the Anthropic path it calls through the Anthropic SDK, so it is recognised by its system prompt.",
+  "url": "https://github.com/microsoft/FreeHand",
+  "ua_patterns": [
+    "freehand/"
+  ],
+  "referer_patterns": [],
+  "prompt_patterns": [
+    "you are a coding agent. you run inside a minimal framework",
+    "you name conversations. given the start of one"
+  ]
+}

@@ -49,10 +49,6 @@ pub struct RunArgs {
     /// now, printing what changed, then run — as `ssai network trust` would.
     #[arg(long)]
     pub trust_network: bool,
-    /// Surface the egress guard's per-connection denial lines (blocked domains,
-    /// etc.). Off by default so they can't corrupt the client's terminal UI.
-    #[arg(long, short = 'v')]
-    pub verbose: bool,
     /// Extra CA file to trust inside the sandbox (added read-only; preferred for
     /// the CA env vars). Repeatable.
     #[arg(long = "ca-file")]
@@ -82,6 +78,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // global one — so a home-scoped client provisioned globally (the CLI tells
     // you to "provision it globally instead") is runnable from any project.
     let mut resolved = resolve_client(&args.client, args.host.as_deref())?;
+    let host_key = resolved.host_key.clone();
 
     // What the administrator offers this workspace: the client must be one of
     // its clients, `--sandbox off` may be refused, and the sandbox reaches
@@ -298,13 +295,60 @@ pub async fn run(args: RunArgs) -> Result<()> {
     };
     if judged_here && let Some(launch) = &spec.opencode {
         for warning in crate::opencode_global::at_launch_here(launch, &spec.env, &spec.cwd) {
-            eprintln!("ssai: {warning}");
+            crate::say!(warn, "{warning}");
         }
     }
 
-    let code = sandbox::launch(spec, tier, args.verbose).await?;
+    let code = sandbox::launch(spec, tier, crate::ui::verbose()).await?;
+    // After the tool has exited: until then the sandbox runs this very file.
+    daily_update_check(&host_key).await;
     std::process::exit(code);
 }
+
+/// The new-version check `sync` makes once a day (the notice, or the update
+/// where the administrator's profile says so), made once the tool has
+/// exited, so a member who only runs tools stays current too; the next run
+/// starts the new build. Signed in only, for the exact login the tool was
+/// provisioned with (a CI job keeps its CLI current through `sync` and
+/// `provision`), and only when nothing checked that day. The attempt is
+/// recorded before anything is asked — a session refresh included — so an
+/// unreachable gateway delays at most one run's exit; an attempt that failed
+/// counts as the day's check, and the next day tries again. Once the session
+/// is open the check is bounded by [`UPDATE_CHECK_TIMEOUT`]; the session opens
+/// outside it (a token rotation cut short would end the sign-in), so a stalled
+/// gateway can hold the exit for the refresh's own request timeout on top. A gateway
+/// refusing this CLI is left to the next `sync` or `provision`, as at launch.
+/// Best effort: never fails the run.
+async fn daily_update_check(host_key: &str) {
+    if std::env::var("STREAMSCOPE_AK").is_ok_and(|v| !v.is_empty()) {
+        return;
+    }
+    let Some(origin) = crate::state::HostsFile::load().ok().and_then(|h| h.hosts.get(host_key).map(|e| e.api_origin.clone()))
+    else {
+        return;
+    };
+    let stamps = crate::state::UpdateCheckFile::load();
+    if super::update::checked_today(&stamps, &origin, host_key) {
+        return;
+    }
+    // An attempt that cannot be recorded is not made: it would be made again
+    // on every run.
+    if super::update::save_own(&stamps, &origin, host_key, false, Some(chrono::Utc::now())).is_err() {
+        return;
+    }
+    crate::ui::detail("", "checking for a newer ssai…");
+    let Ok(session) = super::session::open(Some(host_key)).await else { return };
+    // The login may have gone since (a logout elsewhere): never another one's.
+    if session.key != host_key {
+        return;
+    }
+    // A refusal (the only error) is left as it is.
+    let _ = tokio::time::timeout(UPDATE_CHECK_TIMEOUT, super::sync::update_notice(&session.api, &session.key, false, true)).await;
+}
+
+/// How long the check after a run may keep the terminal: an update's download
+/// included.
+const UPDATE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// A resolved client to launch: the binary, its egress allowlist, the
 /// directory confined read-write, and what its provisioned config hands it.

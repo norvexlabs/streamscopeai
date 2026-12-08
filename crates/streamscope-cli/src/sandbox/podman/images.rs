@@ -538,12 +538,12 @@ pub fn prune_project(root: &Path, state: &crate::sandbox::StatePrune) -> Result<
             failed.push(volume);
         }
     }
-    eprintln!("ssai: removed {images} image(s) and {volumes} volume(s) of {}", root.display());
+    crate::say!(success, "removed {images} image(s) and {volumes} volume(s) of {}", root.display());
     let key = super::project_key(root);
     if *state == crate::sandbox::StatePrune::Keep
         && volume_names().is_ok_and(|all| all.iter().any(|v| super::state::pruned(v, Some(&key), &crate::sandbox::StatePrune::All)))
     {
-        eprintln!("ssai: the tools' state is kept (`--state` removes it too)");
+        crate::say!(ssai, "the tools' state is kept (`--state` removes it too)");
     }
     if !failed.is_empty() {
         bail!("could not remove (in use, or named by you too): {}", failed.join(", "));

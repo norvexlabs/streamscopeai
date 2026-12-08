@@ -80,7 +80,7 @@ pub async fn run(selector: Option<&str>) -> Result<()> {
                 } else {
                     "access token expired (auto-refreshes on next use)".to_string()
                 };
-                println!("{} (tenant {})", entry.origin, entry.tenant_slug);
+                println!("{} (organization {})", entry.origin, entry.tenant_slug);
                 println!("  logged in as {who} — {token_state}");
             }
             None => {

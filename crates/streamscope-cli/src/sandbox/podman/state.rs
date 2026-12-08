@@ -158,11 +158,11 @@ pub fn plan(spec: &LaunchSpec, project_key: &str, home: &str, run: &Path) -> Res
             Err(e) if launched => return Err(e),
             // A tool's broken file stops only that tool: its files are
             // mounted read-only in the home, and the run names it.
-            Err(e) if !linked(profile) => eprintln!(
-                "ssai: {} keeps its state in the project's home in this run, its provisioned files mounted read-only — {e:#}",
+            Err(e) if !linked(profile) => crate::say!(warn,
+                "{} keeps its state in the project's home in this run, its provisioned files mounted read-only — {e:#}",
                 profile.names[0]
             ),
-            Err(e) => eprintln!("ssai: {} — {e:#}", profile.names[0]),
+            Err(e) => crate::say!(warn, "{} — {e:#}", profile.names[0]),
         }
     }
     // A tool whose state is linked from the home, with no state in this run:
@@ -171,8 +171,8 @@ pub fn plan(spec: &LaunchSpec, project_key: &str, home: &str, run: &Path) -> Res
     for tool in &spec.tool_clients {
         let id = tool.profile.names[0];
         if linked(tool.profile) && !tool.home_files.is_empty() && !out.clients.iter().any(|c| c.id == id) {
-            eprintln!(
-                "ssai: {id} is not given its provisioned settings as a tool in this run — in the container sandbox they \
+            crate::say!(note,
+                "{id} is not given its provisioned settings as a tool in this run — in the container sandbox they \
                  would take the place of the folders it keeps its state in; `ssai run {id}` runs it with them"
             );
             out.carried.extend(tool.home_files.iter().map(|f| (f.path.clone(), String::new())));
@@ -227,8 +227,8 @@ fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, ho
                 file.named
             );
         }
-        eprintln!(
-            "ssai: {id} is provisioned with {}, which the docker sandbox gives only as a read-only file in the home — {id} \
+        crate::say!(note,
+            "{id} is provisioned with {}, which the docker sandbox gives only as a read-only file in the home — {id} \
              keeps its state in the project's home in this run",
             file.named
         );
@@ -326,9 +326,9 @@ fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, ho
                 }
                 for (k, v) in vars {
                     if sandbox_owned(&k) {
-                        eprintln!("ssai: {k} in {} is the sandbox's own — not given to {id}", file.path.display());
+                        crate::say!(note, "{k} in {} is the sandbox's own — not given to {id}", file.path.display());
                     } else if out.defaults.iter().any(|(n, _)| *n == k) {
-                        eprintln!("ssai: {k} in {} is already given to {id} by another of its files — left out", file.path.display());
+                        crate::say!(ssai, "{k} in {} is already given to {id} by another of its files — left out", file.path.display());
                     } else {
                         out.defaults.push((k, v));
                     }
@@ -339,17 +339,17 @@ fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, ho
                 let Variables { vars, others, unnamed, forced } = as_variables(format, &projected, prefix, rest.is_some(), *lines)
                     .with_context(|| format!("read the gateway's settings in {}", file.path.display()))?;
                 for key in unnamed {
-                    eprintln!(
-                        "ssai: the setting {key:?} in {} makes no variable name, or one another setting already made — \
+                    crate::say!(note,
+                        "the setting {key:?} in {} makes no variable name, or one another setting already made — \
                          not given to {id}",
                         file.path.display()
                     );
                 }
                 for (k, v) in vars {
                     if sandbox_owned(&k) {
-                        eprintln!("ssai: {k} from {} is the sandbox's own — not given to {id}", file.path.display());
+                        crate::say!(note, "{k} from {} is the sandbox's own — not given to {id}", file.path.display());
                     } else if out.defaults.iter().any(|(n, _)| *n == k) {
-                        eprintln!("ssai: {k} from {} is already given to {id} by another of its files — left out", file.path.display());
+                        crate::say!(ssai, "{k} from {} is already given to {id} by another of its files — left out", file.path.display());
                     } else if !fits_env(&v) {
                         bail!(
                             "{k} from {} is {} KiB, more than one variable can carry ({} KiB) — provision fewer models or \
@@ -366,9 +366,9 @@ fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, ho
                 // them itself.
                 for (k, v) in forced {
                     if sandbox_owned(&k) {
-                        eprintln!("ssai: {k} from {} is the sandbox's own — not given to {id}", file.path.display());
+                        crate::say!(note, "{k} from {} is the sandbox's own — not given to {id}", file.path.display());
                     } else if out.env.iter().chain(&out.defaults).any(|(n, _)| *n == k) || row_sets(row, &k) {
-                        eprintln!("ssai: {k} from {} is already given to {id} by another of its files — left out", file.path.display());
+                        crate::say!(ssai, "{k} from {} is already given to {id} by another of its files — left out", file.path.display());
                     } else if !fits_env(&v) {
                         bail!(
                             "{k} from {} is {} KiB, more than one variable can carry ({} KiB) — provision fewer models or \
@@ -562,7 +562,7 @@ pub fn install(clients: &[ClientState], layers: &[LayerCopy], uid: u32, gid: u32
         let text = std::fs::read(&layer.from).with_context(|| format!("read {}", layer.from))?;
         let to = Path::new(&layer.to);
         if install_file(to, &text, uid)? {
-            eprintln!("ssai: the image's {} is replaced by the gateway's settings in this run", layer.to);
+            crate::say!(ssai, "the image's {} is replaced by the gateway's settings in this run", layer.to);
         }
     }
     Ok(())
@@ -584,7 +584,7 @@ pub fn install_git_identity(identity: &[(String, String)], env: &[(String, Strin
     for name in ["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM"] {
         let set = env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()).or_else(|| std::env::var(name).ok());
         if set.is_some_and(|v| !v.is_empty()) {
-            eprintln!("ssai: {name} is set in this sandbox, so the agent's git may not read your identity from its system configuration");
+            crate::say!(note, "{name} is set in this sandbox, so the agent's git may not read your identity from its system configuration");
         }
     }
     let mut files = vec![Path::new("/etc/gitconfig")];
@@ -593,7 +593,7 @@ pub fn install_git_identity(identity: &[(String, String)], env: &[(String, Strin
     }
     for file in files {
         if let Err(e) = add_git_identity(file, identity, uid) {
-            eprintln!("ssai: the agent's git is not given your identity — {e:#}");
+            crate::say!(warn, "the agent's git is not given your identity — {e:#}");
         }
     }
     Ok(())
@@ -750,8 +750,8 @@ fn prepare_links(client: &ClientState) -> Result<()> {
             }
             Err(e) => return Err(e).with_context(|| format!("read {}", at.display())),
             Ok(m) if m.file_type().is_symlink() && std::fs::read_link(at).is_ok_and(|t| t == Path::new(target)) => {}
-            Ok(_) => eprintln!(
-                "ssai: {} is not kept between runs: it is already in this project's home (`ssai sandbox prune --project` \
+            Ok(_) => crate::say!(note,
+                "{} is not kept between runs: it is already in this project's home (`ssai sandbox prune --project` \
                  removes that home, with the project's image and engine cache)",
                 at.display()
             ),
@@ -775,7 +775,7 @@ fn seed(file: &Path, key: &str) -> Result<()> {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => map,
             _ => {
-                eprintln!("ssai: {} is not a JSON object — {key} is not set in it", file.display());
+                crate::say!(warn, "{} is not a JSON object — {key} is not set in it", file.display());
                 return Ok(());
             }
         },

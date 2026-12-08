@@ -142,12 +142,17 @@ pub const VERSION: &str = env!("STREAMSCOPE_VERSION");
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Show more: the details behind each step, a tool's full setup notes
+    /// (`provision`), the network guard's refusals while a tool runs (`run`),
+    /// every path a sandbox report found (`sandbox status`, `sandbox doctor`).
+    #[arg(long, short = 'v', global = true)]
+    verbose: bool,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Log in to a gateway (opens your browser). Pass any URL of your
-    /// tenant's portal — e.g. the Quickstart page you're looking at — or
+    /// organization's portal — e.g. the Quickstart page you're looking at — or
     /// leave it out to be asked for it.
     Login {
         /// Portal URL, e.g. https://gw.example.com/portal/t/acme
@@ -165,13 +170,13 @@ enum Command {
         #[arg(long)]
         device_name: Option<String>,
     },
-    /// Provision AI clients: mint/reuse one gateway key and write each
-    /// tool's config (structured merge — your other settings are kept).
+    /// Set up your AI tools to use the gateway: writes each tool's config
+    /// with a gateway key (your other settings in it are kept).
     Provision(commands::provision::ProvisionArgs),
-    /// Re-converge provisioned configs with the gateway (no-op when nothing
-    /// changed; re-mints + rewrites if the gateway key was revoked).
+    /// Bring your tools' configs up to date with the gateway (nothing changes
+    /// when nothing changed; a revoked or expired key is replaced).
     Sync(commands::sync::SyncArgs),
-    /// Self-update from the gateway's distribution surface (sha256-verified).
+    /// Update ssai to the version the gateway offers (checksum-verified).
     Update {
         /// Gateway to update from (origin or any portal URL).
         #[arg(long)]
@@ -180,37 +185,37 @@ enum Command {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Show login state and provisioned-file status.
+    /// Show what you are signed in to and the state of your tools' configs.
     Status {
         /// Gateway to inspect when logged into several (origin or origin#slug).
         #[arg(long)]
         host: Option<String>,
     },
-    /// Stop managing client(s): drop them from the local manifest so `sync`
-    /// no longer rewrites their config (the files are left untouched).
+    /// Stop managing tools: `sync` no longer changes their configs (the files
+    /// are left as they are).
     Forget {
-        /// Client id(s) to forget, e.g. claude-code.
+        /// The tool(s) to forget, e.g. claude-code.
         #[arg(required = true)]
         clients: Vec<String>,
         /// Gateway to forget them for when several are provisioned.
         #[arg(long)]
         host: Option<String>,
     },
-    /// Roll provisioned tool configs back to a pre-write backup (the most
-    /// recent run by default; `--list` shows them).
+    /// Put your tools' configs back as they were before a provision or sync
+    /// (the most recent by default; `--list` shows them).
     Restore(commands::restore::RestoreArgs),
     /// Print this program's licence notice and the licences of the
     /// third-party software it bundles.
     Licenses,
-    /// Revoke this device's tokens server-side and forget them locally.
+    /// Sign this machine out of the gateway (your tools' keys keep working).
     Logout {
         /// Gateway to log out of when logged into several (origin or origin#slug).
         #[arg(long)]
         host: Option<String>,
     },
-    /// Launch a provisioned agent CLI confined to the project, with network
-    /// egress allowed only to the gateway proxy. Requires the current dir to be
-    /// provisioned (run `ssai provision` first).
+    /// Start a provisioned tool in the sandbox: it can change files only in
+    /// the project and reach only the gateway (and what your network profile
+    /// allows).
     Run(commands::run::RunArgs),
     /// The sandbox's network profiles: list them, show what one allows, check
     /// a destination against one.
@@ -322,6 +327,7 @@ fn main() {
         finish(sandbox::podman_runc());
     }
     let cli = Cli::parse();
+    ui::set_verbose(cli.verbose);
 
     // The confined re-exec trampoline forks a seccomp supervisor (the connect()
     // address interposer), so it MUST run while the process is single-threaded.
@@ -431,7 +437,7 @@ async fn update_when_refused(result: anyhow::Result<()>, watching: bool) -> anyh
         }
         OnRefusal::Exit => return Err(e),
         // Unasked: the gateway's own line says why the binary is replaced.
-        OnRefusal::Update => eprintln!("{origin}: {message}"),
+        OnRefusal::Update => ui::note("", format_args!("{origin}: {message}")),
         OnRefusal::Ask => {
             let question = format!("This ssai is older than {origin} supports. Update it now and run the command again?");
             if !matches!(commands::session::confirm(&question), Ok(true)) {

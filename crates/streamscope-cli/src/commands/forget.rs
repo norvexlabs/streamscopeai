@@ -52,15 +52,18 @@ pub async fn run(clients: &[String], selector: Option<&str>) -> Result<()> {
     prune_unused_keys(ws);
     manifest.save(&paths)?;
 
-    println!(
-        "Forgot {} for {key}. Their config files were left untouched — manage them yourself now; \
-         sync will no longer rewrite them.",
-        clients.join(", ")
+    let its = if clients.len() == 1 { "its" } else { "their" };
+    crate::ui::success_out(
+        "",
+        format_args!(
+            "Forgot {} ({key}): {its} config files are left as they are, and `ssai sync` no longer changes them.",
+            clients.join(", ")
+        ),
     );
     if !kept_keys.is_empty() {
         println!(
-            "Gateway key {} is not revoked by this (those files still hold it, and other projects may \
-             use it) — revoke it on the portal's Keys page once nothing uses it.",
+            "  The gateway key {} still works (those files hold it, and other projects may use it) — \
+             revoke it on the portal's API keys page once nothing uses it.",
             kept_keys.join(", ")
         );
     }

@@ -84,7 +84,7 @@ pub fn prepare(root: &Path, config: &DockerConfig, command: &str, npm: Option<&s
     // its build was given ([`features_recipe`]): the project's commands and
     // variables come from the project's file.
     let lifecycle = label_lifecycle(&entries, &|text| super::config::expand_lenient(text, root, &workspace), &|i, e| {
-        eprintln!("ssai: entry {i} of the image {}'s devcontainer.metadata is skipped — {e:#}", config.source_name())
+        crate::say!(warn, "entry {i} of the image {}'s devcontainer.metadata is skipped — {e:#}", config.source_name())
     })
     .then(config.lifecycle.clone());
     // Every client runs on a layer: the host's certificate authorities and
@@ -195,7 +195,7 @@ fn label_lifecycle(
                 return Ok(theirs);
             }
             let hooks: Vec<&str> = theirs.create.iter().chain(&theirs.start).map(|s| s.hook.as_str()).collect();
-            eprintln!("ssai: the image's own devcontainer.json commands ({}) are not run — only its features' are", hooks.join(", "));
+            crate::say!(note, "the image's own devcontainer.json commands ({}) are not run — only its features' are", hooks.join(", "));
             Ok(theirs.env_only())
         });
         match theirs {
@@ -256,7 +256,7 @@ fn base_image(root: &Path, config: &DockerConfig, command: &str, force: bool) ->
                 return Ok(reference.clone());
             }
             changed_since_last_build(before, &source, command, force)?;
-            eprintln!("ssai: pulling {reference} for the docker sandbox");
+            crate::say!(ssai, "pulling {reference} for the docker sandbox");
             podman(&["pull", reference]).with_context(|| format!("pull {reference}"))?;
             images::write(root, &now)?;
             // The sandbox made the image when its pull added it — or brought a
@@ -270,7 +270,7 @@ fn base_image(root: &Path, config: &DockerConfig, command: &str, force: bool) ->
         ImageSource::Build { context, dockerfile, target, args } => {
             let tag = format!("{}{}", images::BUILD_PREFIX, build_hash(root, config)?);
             build(&tag, &|| {
-                eprintln!("ssai: building {} for the docker sandbox", dockerfile.display());
+                crate::say!(ssai, "building {} for the docker sandbox", dockerfile.display());
                 let mut a: Vec<String> = vec![
                     "build".into(),
                     "-t".into(),
@@ -355,7 +355,7 @@ fn feature_lockfile(dc: &Path) -> Result<Option<Vec<u8>>> {
 /// refused naming the install.
 fn build_with_devcontainer_cli(root: &Path, config: &DockerConfig, tag: &str) -> Result<()> {
     let Some(dc) = &config.devcontainer else { bail!("features without a devcontainer.json") };
-    eprintln!("ssai: building {} (with its features) for the docker sandbox", dc.display());
+    crate::say!(ssai, "building {} (with its features) for the docker sandbox", dc.display());
     let dir = private_build_dir("features")?;
     let built = (|| {
         let copy = dir.join("devcontainer.json");
@@ -470,7 +470,7 @@ fn agent_layer(base_id: &str, npm: Option<&str>, engine: bool, compose: bool, ho
             let tag = layer_tag(npm, engine, base_id, &recipe_for(&some));
             if exists(&tag)? {
                 if some.len() < n {
-                    eprintln!("ssai: the docker sandbox's image lacks some pinned tools — `ssai sandbox prepare` adds them");
+                    crate::say!(note, "the docker sandbox's image lacks some pinned tools — `ssai sandbox prepare` adds them");
                 }
                 return Ok(tag);
             }
@@ -484,7 +484,7 @@ fn agent_layer(base_id: &str, npm: Option<&str>, engine: bool, compose: bool, ho
         .filter(|t| match t.fetch() {
             Ok(_) => true,
             Err(e) => {
-                eprintln!("ssai: {} is not added to the docker sandbox's image ({e:#})", t.tool);
+                crate::say!(warn, "{} is not added to the docker sandbox's image ({e:#})", t.tool);
                 false
             }
         })
@@ -503,9 +503,9 @@ fn agent_layer(base_id: &str, npm: Option<&str>, engine: bool, compose: bool, ho
     .into_iter()
     .flatten()
     .collect();
-    eprintln!("ssai: installing {} into the docker sandbox's image", what.join(" and "));
+    crate::say!(ssai, "installing {} into the docker sandbox's image", what.join(" and "));
     if !shell {
-        eprintln!("ssai: the image has no shell (/bin/sh): your machine's certificate authorities are not added to it");
+        crate::say!(warn, "the image has no shell (/bin/sh): your machine's certificate authorities are not added to it");
     }
     // The CAs the image lacks: the base's own store, read before the build.
     let host_text = host_store.map(String::from_utf8_lossy).unwrap_or_default();

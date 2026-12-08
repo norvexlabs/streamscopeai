@@ -578,7 +578,7 @@ pub fn keep_out_of_git(target: GitTarget, what: &str, remedy: &str, left_to_giti
         }
         GitExposure::Exposed => {
             exclude_locally(target).with_context(|| format!("could not keep {shown} out of git, so {what} would reach its next commit"))?;
-            eprintln!("Added {shown} to its repository's .git/info/exclude (it holds {what}).");
+            crate::ui::note("", format_args!("added {shown} to its repository's .git/info/exclude (it holds {what})"));
             Ok(())
         }
     }

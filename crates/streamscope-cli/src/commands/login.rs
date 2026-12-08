@@ -77,11 +77,11 @@ pub async fn run(
 
     match email {
         Some(email) => println!(
-            "{} Logged in to {} (tenant {slug}) as {email}.",
+            "{} Logged in to {} (organization {slug}) as {email}.",
             crate::ui::check(),
             crate::ui::accent(&origin)
         ),
-        None => println!("{} Logged in to {} (tenant {slug}).", crate::ui::check(), crate::ui::accent(&origin)),
+        None => println!("{} Logged in to {} (organization {slug}).", crate::ui::check(), crate::ui::accent(&origin)),
     }
     println!("{} {}", crate::ui::muted("Next:"), crate::ui::accent("ssai provision"));
     Ok(())

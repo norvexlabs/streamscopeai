@@ -173,9 +173,12 @@ pub async fn run(args: RestoreArgs) -> Result<()> {
              and re-provision a tool whose file no longer matches."
         ),
     }
-    println!(
-        "Restored {} file(s). The pre-restore state was saved as backup {undo_stamp}.",
-        snapshot.len()
+    crate::ui::success_out(
+        "",
+        format_args!(
+            "Restored {} file(s). What they held before is saved as backup {undo_stamp}.",
+            snapshot.len()
+        ),
     );
     Ok(())
 }

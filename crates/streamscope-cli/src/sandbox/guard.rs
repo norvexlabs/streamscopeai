@@ -122,7 +122,7 @@ pub async fn start_for_account(policy: EgressPolicy, verbose: bool, account_sid:
             other => {
                 if verbose {
                     let who = other.unwrap_or_else(|e| format!("unknown: {e:#}"));
-                    eprintln!("ssai: guard refused a connection from {peer} (account {who})");
+                    crate::say!(warn, "the network guard refused a connection from another account ({who}, {peer})");
                 }
                 false
             }
@@ -245,7 +245,7 @@ pub async fn start_unix(policy: EgressPolicy, verbose: bool, path: &std::path::P
                     peer => {
                         if verbose {
                             let uid = peer.map(|c| c.uid().to_string()).unwrap_or_else(|_| "unknown".into());
-                            eprintln!("ssai: guard refused a connection from uid {uid}");
+                            crate::say!(warn, "the network guard refused a connection from another account (uid {uid})");
                         }
                         let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
                         continue;
@@ -269,7 +269,7 @@ where
             // guard's — surface a terse line only when asked, so the client's
             // TUI isn't corrupted by default.
             if verbose {
-                eprintln!("ssai: guard connection error: {e}");
+                crate::say!(detail, "network guard: connection error: {e}");
             }
         }
     });
@@ -400,7 +400,7 @@ where
         Ok(dial) => dial,
         Err(Refusal::Unresolved) => {
             if verbose {
-                eprintln!("ssai: guard could not resolve {}", printable(host));
+                crate::say!(ssai, "blocked: {} (its address could not be found)", printable(host));
             }
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
             return Ok(());
@@ -410,7 +410,7 @@ where
             // An IPv6 host bracketed, so the line reads back as the address.
             let dest = if shown.contains(':') { format!("[{shown}]:{port}") } else { format!("{shown}:{port}") };
             if verbose {
-                eprintln!("ssai: guard refused egress to {dest}");
+                crate::say!(ssai, "blocked: {dest} (not allowed by the network profile)");
             }
             if let Ok(mut r) = refused.lock()
                 && (r.len() < MAX_REFUSED || r.contains_key(&dest))
@@ -428,7 +428,7 @@ where
         }
     };
     if verbose {
-        eprintln!("ssai: guard allowed egress to {}:{port}", printable(host));
+        crate::say!(ssai, "allowed: {}:{port}", printable(host));
     }
 
     // A gateway is resolved here, in the parent (full network) — the confined

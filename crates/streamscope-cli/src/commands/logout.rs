@@ -14,15 +14,18 @@ pub async fn run(selector: Option<&str>) -> Result<()> {
     if let Err(e) = api::revoke(&entry.api_origin, &entry.tenant_slug, &entry.refresh_token).await {
         // Local forget still proceeds — the refresh token dies at its 30d
         // expiry server-side; the gateway admin can revoke it sooner.
-        crate::ui::warn("", format_args!("server-side revocation failed ({e:#}); tokens forgotten locally"));
+        crate::ui::warn("", format_args!("the gateway could not be told to end this sign-in ({e:#}) — it is forgotten on this machine"));
     }
 
     hosts.hosts.remove(&key);
     hosts.save()?;
     super::update::forget_switch(&entry.api_origin, &key);
-    println!(
-        "Logged out of {} (tenant {}). Provisioned config files were left untouched.",
-        entry.origin, entry.tenant_slug
+    crate::ui::success_out(
+        "",
+        format_args!(
+            "Logged out of {} (organization {}). Your tools' config files are left as they are.",
+            entry.origin, entry.tenant_slug
+        ),
     );
     Ok(())
 }

@@ -370,6 +370,39 @@ mod tests {
         assert_eq!(json_segments(&own.to_string(), 8), segments(file, 8));
     }
 
+    /// What a client recalls from earlier conversations, or sends on its own
+    /// account, is no quote of them: a message's segments are the user's
+    /// prompt alone. Each shape is the client's own, part by part: Qwen Code's
+    /// memory recall (each of its three headers) is a text part before the
+    /// prompt; FreeHand's naming call quotes the prompt and the start of the
+    /// answer; its notes are messages of their own; its context block opens
+    /// the first message.
+    #[test]
+    fn a_message_leaves_out_what_a_client_recalls_or_sends_itself() {
+        let answer = "The earlier answer had this line.\nAnd this second line of it.\nAnd a third one besides.";
+        let part = |text: &str| serde_json::json!({"type": "text", "text": text});
+        for recall in [
+            format!("## Relevant memory\n\nUse the following memories only when they are directly relevant to the current request. Verify file/function claims before relying on them.\n\n### note (a.md)\n{answer}"),
+            format!("## Complete memory tree\n\nThis is the latest complete memory metadata tree. It replaces any older complete memory tree in the conversation.\n\n{answer}"),
+            format!("## Complete memory tree\n\nThis is the latest memory metadata tree (partially scanned). It replaces any older complete memory tree in the conversation.\n\n{answer}"),
+            format!("## Memory focus for this turn\n\nThe paths below are the query-relevant subtree for this turn. They add focus to the existing memory tree.\n{answer}"),
+        ] {
+            let qwen = serde_json::json!({"role": "user", "content": [part(&recall), part(PROMPT)]});
+            assert_eq!(json_segments(&qwen.to_string(), 8), segments(PROMPT, 8), "{recall}");
+        }
+        let naming = format!("The person wrote:\n{PROMPT}\n\nThe reply began:\n{answer}");
+        assert!(json_segments(&serde_json::json!({"role": "user", "content": naming}).to_string(), 8).is_empty());
+        let note = "[harness] turn 2 | context 9,120 / 65,536 tokens | total in 18,002 (cached 0) out 310 | 0.4 min elapsed";
+        assert!(json_segments(&serde_json::json!({"role": "user", "content": note}).to_string(), 8).is_empty());
+        let first = format!("<context>\n<environment>\ncwd: /src\n</environment>\n<project_instructions path=\"/src/AGENTS.md\">\n{answer}\n</project_instructions>\n</context>\n\n{PROMPT}");
+        let first = serde_json::json!({"role": "user", "content": [{"type": "input_text", "text": first}]});
+        assert_eq!(json_segments(&first.to_string(), 8), segments(PROMPT, 8));
+        // Positive control: the same texts as the user's own are prose.
+        for own in [format!("## Relevant memory of the outage\n{answer}"), format!("The person who wrote it said:\n{answer}"), format!("[harness]{answer}"), format!("<context>\n{answer}\n</context>")] {
+            assert_eq!(json_segments(&serde_json::json!({"role": "user", "content": own}).to_string(), 8), segments(&own, 8), "{own}");
+        }
+    }
+
     #[test]
     fn a_conversation_opens_with_its_first_message_of_the_users_own_prose() {
         let message = |text: &str| serde_json::json!({"role": "user", "content": text}).to_string();

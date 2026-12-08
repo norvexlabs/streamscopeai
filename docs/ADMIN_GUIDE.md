@@ -2077,7 +2077,7 @@ configuration.
   slug for the same client is refused.
 - **Which clients can be given one.** Claude Code (in a project: the server is written to the
   project's own MCP file, so provision it from inside the project), Claude Desktop, Cursor, Cline,
-  Codex, Continue, Crush, Gemini CLI, Goose, Mistral Vibe, OpenCode and Qwen Code. Aider, Zed and
+  Codex, Continue, Crush, FreeHand, Gemini CLI, Goose, Mistral Vibe, OpenCode and Qwen Code. Aider, Zed and
   the curl / SDK snippets take no MCP server; Open Code Review takes only the gateway's (it reads a
   local server's variables as one list, which a re-provision would rewrite over your pasted values); Claude Code outside a project, and its MCP-only
   setups, register servers with a command of their own rather than a file, and are not given
@@ -3002,7 +3002,7 @@ Identifies the **AI clients/apps** hitting the gateway and serves them per-app o
   app outright; otherwise its Referer, then its User-Agent, is matched against each app's patterns;
   and only when none of those matched is the opening of the request's system prompt matched against
   the app's **system prompt patterns**. That last signal is what recognises clients that send no
-  User-Agent (Goose) or a generic one (the Continue CLI, Aider). Patterns match ignoring the case of
+  User-Agent (Goose) or a generic one (the Continue CLI, Aider, FreeHand on its Anthropic variant). Patterns match ignoring the case of
   plain (ASCII) letters; a system prompt pattern is one sentence per line, at least 12 characters (a shorter one would claim
   other clients' traffic), and should be a phrase only that client's prompt opens with — its name,
   typically. Add or edit an app with **+ Add App** / **Edit**; the new patterns name traffic from
@@ -3261,9 +3261,11 @@ Open a profile to edit it:
   switch says. Each export a member makes is recorded in the portal's audit with its level. A copy
   of a profile keeps the switch; a profile reset to the seed has it off.
 
-  **Update the CLI automatically** (off by default) has the members' `ssai` install each newer
-  version the gateway ships without asking: on their next `ssai provision`, or the first `ssai sync`
-  of the day. Off, `ssai` only says a newer version is available. Either way, when the gateway no
+  **Update the CLI automatically** (on in the Default profile of an organization created since
+  2026.12.18 and in a profile created or reset from the seed; an existing profile keeps its setting)
+  has the members' `ssai` install each newer
+  version the gateway ships without asking: on their next `ssai provision`, the first `ssai sync`
+  of the day, or — signed in, when nothing else checked that day — once an `ssai run` ends. Off, `ssai` only says a newer version is available. Either way, when the gateway no
   longer supports a member's `ssai` (a release changed what the CLI relies on), it is refused with a
   line naming `ssai update`; with this switch on it updates and runs the command again without a
   question (`ssai run` excepted: it warns and starts the tool on its recorded access), in a script
@@ -3273,7 +3275,7 @@ Open a profile to edit it:
   installer at the start of the job). Like the page switches it follows
   **every** workspace the member acts in: on only when each of them is on a profile with it on. It
   applies to a gateway reached over https, the only one `ssai update` installs from. A copy of a profile keeps the
-  switch; a profile reset to the seed has it off.
+  switch; a profile reset to the seed has it on.
 
 The developers' CLI picks a change up on its next `ssai sync`, or on its next `ssai run` once its
 copy is an hour old. A CLI that has never received the settings — or, just updated, holds only an earlier release's copy —

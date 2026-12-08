@@ -47,9 +47,6 @@ pub enum SandboxCommand {
         /// With `--fix`: repair without asking (read the report first).
         #[arg(long, requires = "fix")]
         yes: bool,
-        /// List every path found, not the first few.
-        #[arg(long, short)]
-        verbose: bool,
     },
     /// (Re)build this project's image and the agent layer for `client` — after
     /// a change to the image, its Dockerfile's context, or to pick up the
@@ -88,13 +85,7 @@ pub enum SandboxCommand {
     /// between runs (on Windows, every project its account was granted), and
     /// on Linux the docker sandbox's images and volumes, per project, with
     /// their sizes.
-    Status {
-        /// Windows: list every other path whose access each project's grant
-        /// changed (the folders above it, the tool's, the holds on its git
-        /// folder), not only how many.
-        #[arg(long, short)]
-        verbose: bool,
-    },
+    Status,
     /// Remove every docker-sandbox image and volume of yours (the agents'
     /// homes and the engines' caches go with them), or with `--project` one
     /// project's only. What the tools keep between runs (settings, sessions)
@@ -140,7 +131,7 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
             let code = exec(client, host, command).await?;
             std::process::exit(code);
         }
-        SandboxCommand::Status { verbose } => tokio::task::spawn_blocking(move || crate::sandbox::status(verbose)).await?,
+        SandboxCommand::Status => tokio::task::spawn_blocking(|| crate::sandbox::status(crate::ui::verbose())).await?,
         SandboxCommand::Prune { project, state, client, home, engine } => {
             let state = match (state, client) {
                 (false, _) => crate::sandbox::StatePrune::Keep,
@@ -180,13 +171,13 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
             tokio::task::spawn_blocking(move || crate::sandbox::windows::setup::revoke(root.as_deref())).await?
         }
         #[cfg(windows)]
-        SandboxCommand::Doctor { dir, all, fix, yes, verbose } => {
+        SandboxCommand::Doctor { dir, all, fix, yes } => {
             let target = if all {
                 crate::sandbox::doctor::Target::All
             } else {
                 crate::sandbox::doctor::Target::Project(super::run::sandbox_root(dir.as_deref())?)
             };
-            let options = crate::sandbox::doctor::Options { fix, yes, verbose };
+            let options = crate::sandbox::doctor::Options { fix, yes, verbose: crate::ui::verbose() };
             tokio::task::spawn_blocking(move || crate::sandbox::windows::doctor::run(target, options)).await?
         }
         #[cfg(not(windows))]

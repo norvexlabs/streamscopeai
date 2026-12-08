@@ -1287,6 +1287,11 @@ let y = 2;
         ("## Role\nYou are open-code-review, a code review assistant developed by Alibaba, running in the user's command-line environment.", Some("open-code-review")),
         // A generic reviewer prompt is not Open Code Review's.
         ("You are a code reviewer.", None),
+        // FreeHand: its agent prompt and the call that names a conversation.
+        ("You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results.", Some("freehand")),
+        ("You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.", Some("freehand")),
+        // A generic coding-agent opening is not FreeHand's.
+        ("You are a coding agent.", None),
         ("You are opencode, an interactive CLI tool that helps users with software engineering tasks.", Some("opencode")),
         ("You are OpenCode, a coding agent that helps users with software engineering tasks.", Some("opencode")),
         ("You are OpenCode, an interactive general AI agent running on a user's computer.", Some("opencode")),
@@ -1303,7 +1308,10 @@ let y = 2;
     const USER_AGENTS: &[(&str, Option<&str>)] = &[
         ("open-code-review/1.13.9", Some("open-code-review")),
         ("opencode/latest/2.2.5/cli", Some("opencode")),
+        ("freehand/0.1.3", Some("freehand")),
         ("Go-http-client/1.1", None),
+        // FreeHand's Anthropic path: the SDK's own User-Agent, which no app owns.
+        ("Anthropic/Python 1.17.0", None),
     ];
 
     /// The seeded User-Agent patterns, folded as the proxy folds them, name

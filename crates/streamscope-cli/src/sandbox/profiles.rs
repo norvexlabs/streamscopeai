@@ -562,6 +562,22 @@ const VIBE_CONTAINER: ContainerState = ContainerState {
     seed: &[],
 };
 
+/// FreeHand: `FREEHAND_HOME`; it reads its provider only from its own
+/// `config.json` and its key from the environment or `auth.json` — no layer
+/// sits above them, so the provisioned files are its files. Mounted
+/// read-only, they cannot be replaced: a setting FreeHand saves (its trust in
+/// a folder, asked on an interactive start) fails there, so it runs headless.
+const FREEHAND_CONTAINER: ContainerState = ContainerState {
+    vars: &[("FREEHAND_HOME", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[
+        ("~/.freehand/config.json", Layer::Bound("config.json")),
+        ("~/.freehand/auth.json", Layer::Bound("auth.json")),
+    ],
+    seed: &[],
+};
+
 /// Aider: no variable moves its state — `~/.aider` and the developer's own
 /// `~/.aider.conf.yml` are linked into the volume; the gateway as `AIDER_*`
 /// variables (above every `.aider.conf.yml`), its model metadata a file the
@@ -855,6 +871,33 @@ pub const AGENTS: &[AgentProfile] = &[
             RunsCommands { path: "./.crush.json", keys: CRUSH_CONFIG },
         ],
         container: Some(&CRUSH_CONTAINER),
+    },
+    AgentProfile {
+        // FreeHand keeps everything under `FREEHAND_HOME` (`~/.freehand`):
+        // config.json, auth.json, sessions, its persistent MCP servers'
+        // sockets. It has no project configuration. A uv tool, so a Python
+        // tool's grants; it runs natively on Linux and macOS only (Windows
+        // through WSL), and the variable is where it reads its config.
+        names: &["freehand"],
+        state_dirs: &["~/.freehand"],
+        env: &[],
+        engine: None,
+        config_dir_env: None,
+        npm_package: None,
+        windows_config: &[WindowsConfig { var: "FREEHAND_HOME", value: "~/.freehand", granted: "" }],
+        windows_args: &[],
+        windows_seed: &[],
+        windows_skills: None,
+        runs_commands: &[
+            // Its hooks, MCP servers and the environment of every bash command, from this one
+            // file (never a repository's). A session's own copy under `sessions/` holds the last
+            // too; it is not watched — every run writes there.
+            RunsCommands {
+                path: "~/.freehand/config.json",
+                keys: &[&["hooks"], &["mcp_servers"], &["shell_environment_policy"]],
+            },
+        ],
+        container: Some(&FREEHAND_CONTAINER),
     },
     AgentProfile {
         names: &["vibe"],
@@ -1276,6 +1319,7 @@ mod tests {
             include_str!("../../../../seeds/client_profiles/crush.json"),
             include_str!("../../../../seeds/client_profiles/curl-generic.json"),
             include_str!("../../../../seeds/client_profiles/cursor.json"),
+            include_str!("../../../../seeds/client_profiles/freehand.json"),
             include_str!("../../../../seeds/client_profiles/gemini-cli.json"),
             include_str!("../../../../seeds/client_profiles/goose.json"),
             include_str!("../../../../seeds/client_profiles/open-code-review.json"),

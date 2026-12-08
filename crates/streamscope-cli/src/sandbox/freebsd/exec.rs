@@ -214,7 +214,7 @@ pub fn main(run: &str, argv: &[String]) -> Result<()> {
     let conn = match connect_or_refused()? {
         Ok(conn) => conn,
         Err(message) => {
-            eprintln!("ssai: {message}");
+            crate::say!(error, "{message}");
             std::process::exit(127);
         }
     };
@@ -236,7 +236,7 @@ pub fn main(run: &str, argv: &[String]) -> Result<()> {
         // refused it) may have said why: read a moment, never longer.
         let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(2)));
         if let Ok(Some((FromDaemon::Refused { message }, _))) = proto::recv::<FromDaemon>(&conn) {
-            eprintln!("ssai: {message}");
+            crate::say!(error, "{message}");
             std::process::exit(127);
         }
         return Err(e);
@@ -269,7 +269,7 @@ pub fn main(run: &str, argv: &[String]) -> Result<()> {
         Some((FromDaemon::Started { pty: true }, mut fds)) if fds.len() == 1 => Some(fds.remove(0)),
         Some((FromDaemon::Started { pty: false }, _)) => None,
         Some((FromDaemon::Refused { message }, _)) => {
-            eprintln!("ssai: {message}");
+            crate::say!(error, "{message}");
             std::process::exit(127);
         }
         _ => bail!("the sandbox daemon did not start the process"),

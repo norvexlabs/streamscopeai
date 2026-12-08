@@ -142,7 +142,7 @@ pub fn build_in(home: &Path, spec: &LaunchSpec, scratch: &Path) -> AllowList {
 pub(super) fn runtime_of(command: &str) -> String {
     match command {
         "claude" | "opencode" | "gemini" | "qwen" | "cn" | "continue" | "ocr" | "open-code-review" => "node".to_string(),
-        "aider" | "vibe" => "python".to_string(),
+        "aider" | "vibe" | "freehand" => "python".to_string(),
         other => other.to_string(),
     }
 }

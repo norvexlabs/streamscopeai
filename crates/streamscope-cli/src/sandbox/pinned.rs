@@ -274,7 +274,7 @@ pub fn fetch_pinned_best_effort(cache: &str, file: &str, url: &str, sha256: &str
 
 /// `url`'s body (at most `cap` bytes), checked against `sha256`.
 fn download_checked(url: &str, sha256: &str, cap: usize, what: &str) -> Result<Vec<u8>> {
-    eprintln!("ssai: downloading {what} for the sandbox ({url})");
+    crate::say!(ssai, "downloading {what} for the sandbox ({url})");
     let owned = url.to_string();
     let bytes = std::thread::spawn(move || -> Result<Vec<u8>> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;

@@ -398,33 +398,38 @@ pub fn allow_targets(origins: &[String]) -> Result<Vec<(String, u16)>> {
 /// knows which confinement is live (and, for `off`, that there is none).
 fn print_sandbox_banner(spec: &LaunchSpec, tier: Tier) {
     match tier {
-        Tier::Off => eprintln!(
-            "ssai: sandbox=off — WARNING: {} runs with no filesystem or egress confinement",
-            spec.command,
+        Tier::Off => crate::ui::warn(
+            "",
+            format_args!("no sandbox — {} can read and change all your files and reach any address", spec.command),
         ),
         Tier::Native => {
-            eprintln!(
-                "ssai: sandbox=native — filesystem confined to {}, egress only to {}{}",
+            crate::ui::ssai(format_args!(
+                "sandbox on — {} can change files only in {} and reach only {}{}",
+                spec.command,
                 spec.project_root.display(),
                 spec.proxy_origins.join(", "),
                 destinations_note(spec),
-            );
+            ));
             // Landlock grants a tree whole: nothing inside the project can be
-            // held read-only (`protect`), which the other backends do.
+            // held read-only (`protect`), which the other backends do — said
+            // on every run, as what the user must check afterwards.
             if cfg!(target_os = "linux") {
-                eprintln!(
-                    "ssai: note — on Linux the agent can also change the project's git hooks and config \
-                     (.git/hooks, .git/config — in a linked worktree, its main repository's too) and \
-                     .streamscopeai/; look at them before running git or ssai there outside the sandbox \
-                     (`--sandbox docker` holds them read-only)"
+                crate::ui::note(
+                    "",
+                    "the tool can also change the project's git hooks and settings (.git/hooks, .git/config — \
+                     in a linked worktree, its main repository's too) and .streamscopeai/; look at them before \
+                     running git or ssai there outside the sandbox (`--sandbox docker` keeps them read-only)",
                 );
             }
         }
-        Tier::Learn => eprintln!(
-            "ssai: sandbox=learn — OBSERVE ONLY: filesystem NOT confined (egress still only \
-             to {}); recording the paths {} opens to teach your global sandbox profile",
-            spec.proxy_origins.join(", "),
-            spec.command,
+        Tier::Learn => crate::ui::warn(
+            "",
+            format_args!(
+                "learning mode — {} can read and change all your files (it still reaches only {}); the \
+                 paths it opens are recorded for your sandbox profile",
+                spec.command,
+                spec.proxy_origins.join(", "),
+            ),
         ),
         // Printed by the container launch, once it knows the image.
         Tier::Docker => {}
@@ -488,7 +493,7 @@ fn refused_note(spec: &LaunchSpec, refused: &[guard::Refused]) -> Option<String>
         }
     };
     let all = refused.iter().map(|r| r.dest.as_str()).collect::<Vec<_>>().join(", ");
-    Some(format!("ssai: the sandbox refused egress to {all} — {what}"))
+    Some(format!("the sandbox blocked network access to {all} — {what}"))
 }
 
 /// The banner's account of the network profile, empty when the gateway
@@ -657,7 +662,7 @@ pub fn opencode_check(provider: &str, config: &Path, global: bool, inline: bool)
         let user_dir = crate::opencode_global::config_dir_in(&|k| std::env::var(k).ok(), &home, &cwd);
         let judge = if inline { crate::opencode_global::at_launch_inline } else { crate::opencode_global::at_launch };
         for warning in judge(provider, config, global, &user_dir, &cwd) {
-            eprintln!("ssai: {warning}");
+            crate::say!(warn, "{warning}");
         }
         Ok(())
     }
@@ -1254,7 +1259,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     let rg_dir = match tokio::task::block_in_place(|| pinned::ensure_native_rg(&spec.command)) {
         Ok(dir) => dir,
         Err(e) => {
-            eprintln!("ssai: the sandbox's ripgrep is not given to {} ({e:#})", spec.command);
+            crate::say!(warn, "{} runs without the sandbox's ripgrep ({e:#})", spec.command);
             None
         }
     };
@@ -1469,8 +1474,8 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
             }
             return Err(e);
         }
-        eprintln!(
-            "ssai: {} engine confined on 127.0.0.1:{} (log: {})",
+        crate::say!(detail,
+            "{} engine confined on 127.0.0.1:{} (log: {})",
             spec.command,
             plan.port,
             log.display()
@@ -1500,7 +1505,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
             Ok(s) => !s.success() && !interrupted_by_user(s),
         };
         if failed {
-            eprintln!("ssai: the {} engine log is kept: {}", spec.command, log.display());
+            crate::say!(note, "the {} engine log is kept: {}", spec.command, log.display());
             prune_own_kept_logs(&log);
         } else {
             let _ = std::fs::remove_file(log);
@@ -1516,13 +1521,13 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     {
         drop(relay);
         if let Err(e) = tokio::task::block_in_place(|| jail.close()) {
-            eprintln!("ssai: {e:#}");
+            crate::say!(warn, "{e:#}");
         }
     }
 
     // Once the client has the terminal back: what the sandbox refused.
     if let Some(line) = refused_note(&spec, &guard.refused()) {
-        eprintln!("{line}");
+        crate::ui::warn("", line);
     }
 
     Ok(status?.code().unwrap_or(1))
@@ -1672,7 +1677,7 @@ impl LearnRecords {
     fn apply(&self, spec: &LaunchSpec, scratch: &scratch::ScratchDir) {
         for record in &self.0 {
             if let Err(e) = linux::apply_learned(spec, scratch, record) {
-                eprintln!("ssai: learn — could not update the sandbox profile: {e}");
+                crate::say!(warn, "could not add what learning mode recorded to your sandbox profile: {e}");
             }
         }
     }

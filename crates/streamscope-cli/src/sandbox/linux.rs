@@ -574,9 +574,8 @@ pub fn apply_learned(spec: &LaunchSpec, scratch: &ScratchDir, record: &Path) -> 
     }
 
     if candidates.is_empty() {
-        eprintln!(
-            "ssai: learn — no new paths to add; `{}` already runs confined under the \
-             built-in profile.",
+        crate::say!(ssai,
+            "learning mode found nothing new — `{}` already runs under the built-in sandbox profile.",
             spec.command
         );
         return Ok(());
@@ -587,14 +586,14 @@ pub fn apply_learned(spec: &LaunchSpec, scratch: &ScratchDir, record: &Path) -> 
     merged = dedup(merged);
     write_override(&merged)?;
 
-    eprintln!(
-        "ssai: learn — added {} path(s) to the global sandbox profile:",
+    crate::say!(ssai,
+        "learning mode added {} path(s) to your sandbox profile:",
         candidates.len()
     );
     for d in &candidates {
         eprintln!("  + {}", d.display());
     }
-    eprintln!("ssai: `ssai run --sandbox native {}` will now allow them.", spec.command);
+    crate::say!(ssai, "`ssai run --sandbox native {}` will now allow them.", spec.command);
     Ok(())
 }
 
@@ -1257,6 +1256,7 @@ mod runtime_tests {
         for (command, runtime) in [
             ("aider", "python"),
             ("vibe", "python"),
+            ("freehand", "python"),
             ("ocr", "node"),
             ("open-code-review", "node"),
             ("opencode", "node"),

@@ -274,7 +274,7 @@
       <div class="px-5 border-t border-(--border)" data-testid="client-access-cli-auto-update">
         <ToggleSetting
           label="Update the CLI automatically"
-          description="Members' ssai installs each newer version the gateway ships on its next provision or daily sync, without asking, and when the gateway no longer supports it, updates and runs the command again. Like the pages, decided by every workspace a member belongs to: on only where all of them turn it on."
+          description="Members' ssai installs each newer version the gateway ships on its next provision, its daily sync, or after a run on a day nothing else checked, without asking, and when the gateway no longer supports it, updates and runs the command again. Like the pages, decided by every workspace a member belongs to: on only where all of them turn it on."
           value={content.cli_auto_update}
           disabled={saving}
           onValueChange={(v: boolean) => setCliAutoUpdate(v)}

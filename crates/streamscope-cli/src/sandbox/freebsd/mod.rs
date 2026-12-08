@@ -187,7 +187,7 @@ mod live {
             )
             .map_err(anyhow::Error::msg)?;
             for (path, inside) in super::read_only_inside(&req) {
-                eprintln!("ssai: note — {} is read-only in the sandbox: it is inside {}, which it shows read-only", path.display(), inside.display());
+                crate::say!(note, "{} is read-only in the sandbox: it is inside {}, which it shows read-only", path.display(), inside.display());
             }
             let conn = exec::connect()?;
             // A build takes seconds; a daemon that never answers must not
