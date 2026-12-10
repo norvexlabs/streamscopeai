@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.23]
+
+### Changed
+
+- Built with Stowage 0.63.0.
+- **BREAKING** (OpenTofu, TrueNAS): a root still on the OpenTofu package of 2026.12.21 or earlier
+  must not make or restore a VM from the installer of this release or a later one (its
+  `installers` digest): that VM's next destroy or restore fails with the VM left running. Move the
+  root to this package first, its first apply on its own, as the Operator Guide says; a root that
+  already did is saved by the same move.
+
 ## [2026.12.22]
 
 ### Changed

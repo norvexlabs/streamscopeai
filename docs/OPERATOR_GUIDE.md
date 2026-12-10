@@ -652,10 +652,14 @@ fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip wit
 **Moving a TrueNAS box to this package.** After you update the root, apply its first plan by
 itself, with no restore and no removal in it: it replaces the step that stops the VM before a destroy
 without running it, and the VM stays up. Until that apply records the new stop, nothing stops the VM
-before its devices are deleted, and TrueNAS refuses to delete a running VM's devices.
+before its devices are deleted, and TrueNAS refuses to delete a running VM's devices. A root from the
+package of 2026.12.21 or earlier must not make or restore a VM from the installer of 2026.12.23 or
+later (its `installers` digest): that VM's next destroy or restore fails, with the VM left running.
+Move the root to this package first; if it already did, move it now (that first apply on its own)
+and then destroy or restore.
 
-`installers` names the VM's first release only: a new digest there changes nothing, as the VM is
-never made again. To upgrade, set `release_version = "<version>"` and apply: the VM's installer
+`installers` names the VM's first release only: a new digest there changes nothing until a restore makes
+the VM again. To upgrade, set `release_version = "<version>"` and apply: the VM's installer
 upgrades it in place. The token reaches the install when
 `secret_inputs_version` changes: set it (`1`) at create, and raise it after you rotate the token. `deletion_protection` (default `true`) refuses a destroy:
 set it to `false` and apply before `tofu destroy`.
