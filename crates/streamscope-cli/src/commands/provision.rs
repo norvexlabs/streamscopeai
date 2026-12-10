@@ -3637,9 +3637,24 @@ struct Detected {
 /// never by the file Streamscope writes for it.
 fn detect_installed_clients() -> Detected {
     match crate::state::UserDirs::current() {
-        Ok(dirs) => detect_in(&dirs, Platform::current(), |bin| crate::program::find(bin).is_some()),
+        Ok(dirs) => detect_in(&dirs, Platform::current(), crate::program::find),
         Err(_) => Detected { installed: Vec::new(), config_only: Vec::new() },
     }
+}
+
+/// Whether the program at `path` is Pi: its installer's launcher, or its npm
+/// package's, where the path's links lead.
+fn is_pis_own(path: &Path) -> bool {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let comps: Vec<String> = real.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    comps.windows(2).any(|w| w[0] == ".pi" && w[1] == "agent") || comps.iter().any(|c| c == "pi-coding-agent")
+}
+
+/// Whether `path` is a script (a package manager's shim), not a program.
+fn is_script(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 2];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"#!"
 }
 
 /// The platform detection probes for: each keeps its desktop apps elsewhere.
@@ -3691,11 +3706,22 @@ fn installed_extensions(home: &Path) -> Vec<(&'static str, Vec<String>)> {
 }
 
 /// Detection against the user folders `dirs` on the platform `os`, with
-/// `which` answering whether a program is on PATH. A client is installed by
+/// `find` answering where a program on PATH is. A client is installed by
 /// its program (CLI), its editor extension, or its desktop app; a config dir
 /// alone is reported as left over, never as an install.
-fn detect_in(dirs: &crate::state::UserDirs, os: Platform, which: impl Fn(&str) -> bool) -> Detected {
+fn detect_in(dirs: &crate::state::UserDirs, os: Platform, find: impl Fn(&str) -> Option<PathBuf>) -> Detected {
     let home = dirs.home.as_path();
+    // A program named as a client is that client — except `pi`, which names
+    // another program on Debian and Ubuntu (the `pi` package): Pi's is its
+    // own installer's launcher (under `~/.pi/agent/`) or its npm package's,
+    // read where its link leads, or a script beside Pi's own folder (a
+    // package manager's shim leads nowhere; Debian's `pi` is a program). Windows has no other
+    // `pi`, and npm's shim there leads nowhere.
+    let pis_folder = dirs.resolve("~/.pi/agent").is_some_and(|p| p.is_dir());
+    let which = |bin: &str| match find(bin) {
+        Some(path) if bin == "pi" && os != Platform::Windows => is_pis_own(&path) || (pis_folder && is_script(&path)),
+        found => found.is_some(),
+    };
     // Resolved as `expand_tilde` resolves what provisioning writes: the same
     // folder detection looks in.
     let exists = |p: &str| !p.is_empty() && dirs.resolve(p).is_some_and(|p| p.exists());
@@ -3715,6 +3741,7 @@ fn detect_in(dirs: &crate::state::UserDirs, os: Platform, which: impl Fn(&str) -
         ("aider", "aider", "", &[], "~/.aider.conf.yml"),
         ("open-code-review", "ocr", "", &[], "~/.opencodereview"),
         ("freehand", "freehand", "", &[], "~/.freehand"),
+        ("pi", "pi", "", &[], "~/.pi/agent"),
         // The Continue CLI (`cn`) and its extension, in any editor, read `~/.continue`.
         ("continue", "cn", "continue.continue-", ANY_EDITOR, "~/.continue"),
         // Cline is configured in VS Code's own settings file, which no fork reads.
@@ -3803,13 +3830,13 @@ mod detect_tests {
         std::fs::create_dir_all(h.join(".continue")).unwrap(); // the extension's file…
         std::fs::create_dir_all(h.join(".vscode-insiders/extensions/continue.continue-1.2.3")).unwrap();
         std::fs::create_dir_all(h.join(".cursor/extensions/saoudrizwan.claude-dev-3.0.0")).unwrap();
-        let d = detect_in(&dirs(&h), Platform::Linux, |b| b == "claude");
+        let d = detect_in(&dirs(&h), Platform::Linux, |b| (b == "claude").then(|| PathBuf::from("/usr/bin/claude")));
         assert!(d.installed.contains(&"claude-code"), "{:?}", d.installed);
         assert!(d.installed.contains(&"continue"), "extension without `cn`, in any editor: {:?}", d.installed);
         // Cline in a fork reads that fork's settings, which provisioning does not write.
         assert!(!d.installed.contains(&"cline"), "Cline only in Cursor: {:?}", d.installed);
         std::fs::create_dir_all(h.join(".vscode/extensions/saoudrizwan.claude-dev-3.0.0")).unwrap();
-        assert!(detect_in(&dirs(&h), Platform::Linux, |_| false).installed.contains(&"cline"), "Cline in VS Code");
+        assert!(detect_in(&dirs(&h), Platform::Linux, |_| None).installed.contains(&"cline"), "Cline in VS Code");
         assert!(
             !d.installed.contains(&"codex") && d.config_only.contains(&"codex"),
             "{:?} / {:?}",
@@ -3819,13 +3846,52 @@ mod detect_tests {
         let _ = std::fs::remove_dir_all(&h);
     }
 
+    /// `pi` is Pi only where it leads into Pi's own install: Debian's `pi`
+    /// (digits of pi) is not, unless on Windows, which has no other.
+    #[test]
+    fn a_program_named_pi_is_pi_only_where_it_leads_into_pis_install() {
+        let h = home("pi");
+        let pi_at = |path: &Path, os| detect_in(&dirs(&h), os, |b| (b == "pi").then(|| path.to_path_buf())).installed.contains(&"pi");
+        let npm = h.join("lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+        std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
+        std::fs::write(&npm, "").unwrap();
+        let other = h.join("usr/bin/pi");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "").unwrap();
+        // No `~/.pi/agent` yet.
+        assert!(pi_at(&npm, Platform::Linux), "the npm package's");
+        assert!(!pi_at(&other, Platform::Linux), "Debian's `pi`");
+        assert!(pi_at(&other, Platform::Windows), "Windows has no other `pi`");
+        // Only `pi` is checked: another client's program is taken as found.
+        assert!(detect_in(&dirs(&h), Platform::Linux, |b| (b == "claude").then(|| other.clone())).installed.contains(&"claude-code"));
+        // Pi's installer: its launcher in its own folder, through a link too —
+        // and beside that folder any `pi` is Pi's (a package manager's script shim).
+        let launcher = h.join(".pi/agent/bin/pi");
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+        assert!(pi_at(&launcher, Platform::Linux), "the installer's launcher");
+        #[cfg(unix)]
+        {
+            let link = h.join(".local/bin/pi");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&launcher, &link).unwrap();
+            assert!(pi_at(&link, Platform::Linux), "the installer's launcher, through its link");
+        }
+        assert!(!pi_at(&other, Platform::Linux), "Debian's `pi` beside a left-over ~/.pi/agent");
+        let shim = h.join("pnpm/pi");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(&shim, "#!/bin/sh\nexec node pi \"$@\"\n").unwrap();
+        assert!(pi_at(&shim, Platform::Linux), "a script shim beside ~/.pi/agent");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
     #[test]
     fn claude_desktop_in_the_users_applications_folder_counts_on_macos() {
         let h = home("app");
         std::fs::create_dir_all(h.join("Applications/Claude.app")).unwrap();
-        assert!(detect_in(&dirs(&h), Platform::MacOs, |_| false).installed.contains(&"claude-desktop"));
+        assert!(detect_in(&dirs(&h), Platform::MacOs, |_| None).installed.contains(&"claude-desktop"));
         // Positive control for the absence: the same home on Linux has no app path.
-        assert!(!detect_in(&dirs(&h), Platform::Linux, |_| false).installed.contains(&"claude-desktop"));
+        assert!(!detect_in(&dirs(&h), Platform::Linux, |_| None).installed.contains(&"claude-desktop"));
         let _ = std::fs::remove_dir_all(&h);
     }
 
@@ -3843,12 +3909,12 @@ mod detect_tests {
         for d in ["local/AnthropicClaude", "local/Programs/Zed", "roaming/Block/goose/config"] {
             std::fs::create_dir_all(h.join(d)).unwrap();
         }
-        let d = detect_in(&win, Platform::Windows, |_| false);
+        let d = detect_in(&win, Platform::Windows, |_| None);
         assert!(d.installed.contains(&"claude-desktop") && d.installed.contains(&"zed"), "{:?}", d.installed);
         assert!(!d.installed.contains(&"cursor"), "{:?}", d.installed);
         assert!(d.config_only.contains(&"goose"), "{:?}", d.config_only);
         // Control: the same folders mean nothing to a Linux probe.
-        let linux = detect_in(&win, Platform::Linux, |_| false);
+        let linux = detect_in(&win, Platform::Linux, |_| None);
         assert!(!linux.installed.contains(&"claude-desktop") && !linux.installed.contains(&"zed"), "{:?}", linux.installed);
         let _ = std::fs::remove_dir_all(&h);
     }

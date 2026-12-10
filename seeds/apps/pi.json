@@ -1,0 +1,11 @@
+{
+  "id": "pi",
+  "name": "Pi",
+  "description": "Earendil's terminal coding agent. Recognised by its system prompt: its User-Agent (`pi/<version>`) is too short a pattern to tell apart from other clients' (every `…api/` token holds it).",
+  "url": "https://pi.dev",
+  "ua_patterns": [],
+  "referer_patterns": [],
+  "prompt_patterns": [
+    "you are a coding assistant running inside pi, a coding agent harness"
+  ]
+}

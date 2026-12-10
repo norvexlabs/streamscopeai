@@ -57,20 +57,29 @@ pub fn decrypt(encoded: &str, key: &[u8; 32]) -> Result<String, String> {
     String::from_utf8(plaintext).map_err(|e| format!("invalid UTF-8: {e}"))
 }
 
-/// Cached encryption key — derived once from ENCRYPTION_KEY env var at first access.
-static ENCRYPTION_KEY: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+/// The encryption key, derived from the ENCRYPTION_KEY env var the first time
+/// it is found and cached for the process lifetime. Its absence is never
+/// cached: a reader before the variable is set (a test, in a binary whose
+/// other tests set it) must not leave every later reader without the key.
+static ENCRYPTION_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+/// Whether the missing key was already logged.
+static KEY_MISSING_LOGGED: std::sync::Once = std::sync::Once::new();
 
-/// Get encryption key from ENCRYPTION_KEY env var. Derived once and cached for process lifetime.
+/// Get encryption key from ENCRYPTION_KEY env var. Derived once found and
+/// cached for process lifetime; `None` while it is not set — re-read on each
+/// call, which only a test binary or a keyless tool sees: the proxy and
+/// admin-api refuse to start without it (`require_encryption_key`).
 pub fn get_encryption_key() -> Option<[u8; 32]> {
-    *ENCRYPTION_KEY.get_or_init(|| {
-        match std::env::var("ENCRYPTION_KEY") {
-            Ok(secret) if !secret.is_empty() => Some(derive_key(&secret)),
-            _ => {
-                tracing::warn!("ENCRYPTION_KEY not set — API key encryption disabled");
-                None
-            }
+    if let Some(key) = ENCRYPTION_KEY.get() {
+        return Some(*key);
+    }
+    match std::env::var("ENCRYPTION_KEY") {
+        Ok(secret) if !secret.is_empty() => Some(*ENCRYPTION_KEY.get_or_init(|| derive_key(&secret))),
+        _ => {
+            KEY_MISSING_LOGGED.call_once(|| tracing::warn!("ENCRYPTION_KEY not set — API key encryption disabled"));
+            None
         }
-    })
+    }
 }
 
 /// Validate that ENCRYPTION_KEY is set. Call at startup to fail fast.

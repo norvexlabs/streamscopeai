@@ -1,0 +1,146 @@
+{
+  "id": "pi",
+  "label": "Pi",
+  "targeted_client_version": "1.8.0",
+  "homepage": "https://pi.dev",
+  "supports_llm": true,
+  "supports_mcp": true,
+  "launch_command": "pi",
+  "templates": [
+    {
+      "kind": "combined",
+      "protocol": "chat_completions",
+      "route_tag": "pi",
+      "filename": "~/.pi/agent/models.json",
+      "format": "json",
+      "title": "Pi (OpenAI-compatible)",
+      "instructions": "Place at ~/.pi/agent/models.json. Works with every model the gateway serves, through the Chat Completions API. Pi reads its providers only from ~/.pi/agent/models.json (or $PI_CODING_AGENT_DIR/models.json); a project has no models file, so a project provisioning writes it there too. The key is in this file (`apiKey`): keep it private (chmod 600). Every model this key reaches is listed; `/model` in Pi picks another, and settings.json makes the gateway's default model Pi's default. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`. Pi sends no telemetry (`enableAnalytics` is off). On an interactive start it checks pi.dev for a newer version, refreshes its model catalog from pi.dev and checks npm for updates to its packages; only `PI_OFFLINE=1` (or `pi --offline`) turns these off, which no file can set — and offline, Pi does not download fd and ripgrep, which its find and grep tools need, when they are missing. A headless run (`pi -p`) makes none of these calls.",
+      "keyed_arrays": {
+        "/providers/streamscope/models": "id"
+      },
+      "companions": [
+        {
+          "path": "~/.pi/agent/settings.json",
+          "format": "json",
+          "title": "Pi · ~/.pi/agent/settings.json",
+          "instructions": "Merge these keys into your existing ~/.pi/agent/settings.json: everything else in it is kept. They make the gateway's default model Pi's default; `/model` still picks another.",
+          "body": "{\n  \"defaultProvider\": \"streamscope\",\n  \"defaultModel\": \"{{model_alias}}\",\n  \"enableAnalytics\": false\n}\n"
+        },
+        {
+          "path": "~/.pi/agent/mcp.json",
+          "format": "json",
+          "title": "Pi · ~/.pi/agent/mcp.json",
+          "instructions": "Merge the servers into your existing ~/.pi/agent/mcp.json: your own servers are kept. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`.",
+          "body": "{{#if mcp_servers}}{\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }\n}\n{{else}}{}\n{{/if}}"
+        }
+      ],
+      "local_mcp": "config",
+      "mcp_disabled": "member",
+      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"openai-completions\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{supports_reasoning}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
+    },
+    {
+      "kind": "combined",
+      "protocol": "responses",
+      "route_tag": "pi",
+      "filename": "~/.pi/agent/models.json",
+      "format": "json",
+      "title": "Pi (OpenAI Responses)",
+      "instructions": "Place at ~/.pi/agent/models.json. Pick this variant for GPT-5 and o-series models: Pi then speaks the Responses API end to end. Pi reads its providers only from ~/.pi/agent/models.json (or $PI_CODING_AGENT_DIR/models.json); a project has no models file, so a project provisioning writes it there too. The key is in this file (`apiKey`): keep it private (chmod 600). Every model this key reaches is listed; `/model` in Pi picks another, and settings.json makes the gateway's default model Pi's default. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`. Pi sends no telemetry (`enableAnalytics` is off). On an interactive start it checks pi.dev for a newer version, refreshes its model catalog from pi.dev and checks npm for updates to its packages; only `PI_OFFLINE=1` (or `pi --offline`) turns these off, which no file can set — and offline, Pi does not download fd and ripgrep, which its find and grep tools need, when they are missing. A headless run (`pi -p`) makes none of these calls.",
+      "keyed_arrays": {
+        "/providers/streamscope/models": "id"
+      },
+      "companions": [
+        {
+          "path": "~/.pi/agent/settings.json",
+          "format": "json",
+          "title": "Pi · ~/.pi/agent/settings.json",
+          "instructions": "Merge these keys into your existing ~/.pi/agent/settings.json: everything else in it is kept. They make the gateway's default model Pi's default; `/model` still picks another.",
+          "body": "{\n  \"defaultProvider\": \"streamscope\",\n  \"defaultModel\": \"{{model_alias}}\",\n  \"enableAnalytics\": false\n}\n"
+        },
+        {
+          "path": "~/.pi/agent/mcp.json",
+          "format": "json",
+          "title": "Pi · ~/.pi/agent/mcp.json",
+          "instructions": "Merge the servers into your existing ~/.pi/agent/mcp.json: your own servers are kept. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`.",
+          "body": "{{#if mcp_servers}}{\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }\n}\n{{else}}{}\n{{/if}}"
+        }
+      ],
+      "local_mcp": "config",
+      "mcp_disabled": "member",
+      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"openai-responses\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{supports_reasoning}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
+    },
+    {
+      "kind": "combined",
+      "protocol": "anthropic_messages",
+      "route_tag": "pi",
+      "filename": "~/.pi/agent/models.json",
+      "format": "json",
+      "title": "Pi (Native Anthropic)",
+      "instructions": "Place at ~/.pi/agent/models.json. Pick this variant for Claude models: Pi then speaks the Messages API end to end. Pi reads its providers only from ~/.pi/agent/models.json (or $PI_CODING_AGENT_DIR/models.json); a project has no models file, so a project provisioning writes it there too. The key is in this file (`apiKey`): keep it private (chmod 600). Every model this key reaches is listed; `/model` in Pi picks another, and settings.json makes the gateway's default model Pi's default. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`. Pi sends no telemetry (`enableAnalytics` is off). On an interactive start it checks pi.dev for a newer version, refreshes its model catalog from pi.dev and checks npm for updates to its packages; only `PI_OFFLINE=1` (or `pi --offline`) turns these off, which no file can set — and offline, Pi does not download fd and ripgrep, which its find and grep tools need, when they are missing. A headless run (`pi -p`) makes none of these calls.",
+      "keyed_arrays": {
+        "/providers/streamscope/models": "id"
+      },
+      "companions": [
+        {
+          "path": "~/.pi/agent/settings.json",
+          "format": "json",
+          "title": "Pi · ~/.pi/agent/settings.json",
+          "instructions": "Merge these keys into your existing ~/.pi/agent/settings.json: everything else in it is kept. They make the gateway's default model Pi's default; `/model` still picks another.",
+          "body": "{\n  \"defaultProvider\": \"streamscope\",\n  \"defaultModel\": \"{{model_alias}}\",\n  \"enableAnalytics\": false\n}\n"
+        },
+        {
+          "path": "~/.pi/agent/mcp.json",
+          "format": "json",
+          "title": "Pi · ~/.pi/agent/mcp.json",
+          "instructions": "Merge the servers into your existing ~/.pi/agent/mcp.json: your own servers are kept. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`.",
+          "body": "{{#if mcp_servers}}{\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }\n}\n{{else}}{}\n{{/if}}"
+        }
+      ],
+      "local_mcp": "config",
+      "mcp_disabled": "member",
+      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"anthropic-messages\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{supports_reasoning}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
+    },
+    {
+      "kind": "combined",
+      "protocol": "google_gemini",
+      "route_tag": "pi",
+      "filename": "~/.pi/agent/models.json",
+      "format": "json",
+      "title": "Pi (Native Gemini)",
+      "instructions": "Place at ~/.pi/agent/models.json. Pick this variant for Gemini models: Pi then speaks the Gemini API end to end. Pi reads its providers only from ~/.pi/agent/models.json (or $PI_CODING_AGENT_DIR/models.json); a project has no models file, so a project provisioning writes it there too. The key is in this file (`apiKey`): keep it private (chmod 600). Every model this key reaches is listed; `/model` in Pi picks another, and settings.json makes the gateway's default model Pi's default. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`. Pi sends no telemetry (`enableAnalytics` is off). On an interactive start it checks pi.dev for a newer version, refreshes its model catalog from pi.dev and checks npm for updates to its packages; only `PI_OFFLINE=1` (or `pi --offline`) turns these off, which no file can set — and offline, Pi does not download fd and ripgrep, which its find and grep tools need, when they are missing. A headless run (`pi -p`) makes none of these calls.",
+      "keyed_arrays": {
+        "/providers/streamscope/models": "id"
+      },
+      "companions": [
+        {
+          "path": "~/.pi/agent/settings.json",
+          "format": "json",
+          "title": "Pi · ~/.pi/agent/settings.json",
+          "instructions": "Merge these keys into your existing ~/.pi/agent/settings.json: everything else in it is kept. They make the gateway's default model Pi's default; `/model` still picks another.",
+          "body": "{\n  \"defaultProvider\": \"streamscope\",\n  \"defaultModel\": \"{{model_alias}}\",\n  \"enableAnalytics\": false\n}\n"
+        },
+        {
+          "path": "~/.pi/agent/mcp.json",
+          "format": "json",
+          "title": "Pi · ~/.pi/agent/mcp.json",
+          "instructions": "Merge the servers into your existing ~/.pi/agent/mcp.json: your own servers are kept. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`.",
+          "body": "{{#if mcp_servers}}{\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }\n}\n{{else}}{}\n{{/if}}"
+        }
+      ],
+      "local_mcp": "config",
+      "mcp_disabled": "member",
+      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}/v1beta\",\n      \"api\": \"google-generative-ai\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{supports_reasoning}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
+    },
+    {
+      "kind": "mcp",
+      "protocol": null,
+      "filename": "~/.pi/agent/mcp.json",
+      "format": "json",
+      "title": "Pi · MCP only (static key)",
+      "instructions": "Merge into ~/.pi/agent/mcp.json beside your own servers. No LLM key is minted in this flow. Gateway MCP servers go in ~/.pi/agent/mcp.json with `exposure: deferred`: Pi lists each server in its system prompt and its tool_search loads a tool when the model needs it, which the model then calls by its own name (`mcp__<server>__<tool>`), so the conversation shows the MCP call itself. Pi's own default (`codemode`) would reach the tools only from scripts the model writes. A server turned off is written with `enabled: false`.",
+      "local_mcp": "config",
+      "mcp_disabled": "member",
+      "body": "{\n  \"mcpServers\": {\n{{#each mcp_servers}}    \"{{slug}}\": {{#if local}}{\n      \"command\": \"{{command}}\",\n      \"args\": [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]{{#if env}},\n      \"env\": { {{#each env}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{else}}{\n      \"url\": \"{{url}}\"{{#if headers}},\n      \"headers\": { {{#each headers}}\"{{name}}\": \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }{{/if}},\n      \"exposure\": \"deferred\",\n      \"enabled\": {{enabled}}\n    }{{/if}}{{#unless @last}},{{/unless}}\n{{/each}}  }\n}\n"
+    }
+  ]
+}

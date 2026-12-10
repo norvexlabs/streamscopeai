@@ -102,9 +102,9 @@ pub fn build_in(home: &Path, spec: &LaunchSpec, scratch: &Path) -> AllowList {
         }
     }
     ro.extend(spec.ca_files.iter().cloned());
-    // The pinned ripgrep a client that downloads its own is given
-    // ([`super::pinned`]), read + execute.
-    ro.extend(super::pinned::native_rg_dir(&spec.command));
+    // The pinned tools a client that downloads its own is given (ripgrep,
+    // fd — [`super::pinned`]), read + execute.
+    ro.extend(super::pinned::native_tool_dirs(&spec.command));
     // This binary, read + execute: `ssai __connect` is the ProxyCommand that
     // takes `ssh` through the guard (`GIT_SSH_COMMAND`).
     if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
@@ -141,7 +141,7 @@ pub fn build_in(home: &Path, spec: &LaunchSpec, scratch: &Path) -> AllowList {
 /// command name itself (so `python`/`node` invoked directly still match).
 pub(super) fn runtime_of(command: &str) -> String {
     match command {
-        "claude" | "opencode" | "gemini" | "qwen" | "cn" | "continue" | "ocr" | "open-code-review" => "node".to_string(),
+        "claude" | "opencode" | "gemini" | "qwen" | "cn" | "continue" | "ocr" | "open-code-review" | "pi" => "node".to_string(),
         "aider" | "vibe" | "freehand" => "python".to_string(),
         other => other.to_string(),
     }

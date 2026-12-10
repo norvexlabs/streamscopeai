@@ -637,12 +637,12 @@ Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
 `TF_ENCRYPTION`, enforced for the state and the plan): it holds the VM's one-time SSH host key
 and every input.
 
-The roots use the Stowage provider (`norvexlabs/stowage` 0.15.1), which no public OpenTofu
-registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.15.1)
-take your platform's zip, `terraform-provider-stowage_0.15.1_SHA256SUMS` and its `.sig`; check the
+The roots use the Stowage provider (`norvexlabs/stowage` 0.16.0), which no public OpenTofu
+registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.16.0)
+take your platform's zip, `terraform-provider-stowage_0.16.0_SHA256SUMS` and its `.sig`; check the
 signature with Norvex Labs' GPG key (`keys/norvexlabs-gpg-public.asc` in that repository,
 fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip with `sha256sum --ignore-missing -c` (on macOS `shasum -a 256 --ignore-missing -c`), then unzip it into
-`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.15.1/<os>_<arch>/`. Each root's
+`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.16.0/<os>_<arch>/`. Each root's
 `.terraform.lock.hcl` holds that release's checksums for Linux and macOS, amd64 and arm64.
 
 `installers` names the VM's first release only: a new digest there changes nothing, as the VM is
@@ -660,7 +660,15 @@ To use the install's settings from a root of your own, source the module by the 
 It makes nothing itself: give its `tls`, `domains`, `inputs` and (ephemeral) `secret_inputs` outputs
 to your VM's install.
 
-On vSphere the VM runs while it exists: `power = "off"` is refused at plan.
+On vSphere (checked offline only, not yet applied on a live vCenter), `power = "off"` shuts the VM's
+guest down and keeps its disk, and a refreshing apply brings the VM back to `power` whichever way it
+was changed in vCenter; a change of the VM while it is off boots it, and the same apply shuts it
+down again, so change it while it runs. The power is changed by an `ssai-stow` of 2026.12.21 or
+later run on the machine you apply from: a box whose seed gives none for that machine (first made
+from an earlier release, or applied from a machine without a cache directory) is refused until
+`power_ctl_path` is given, and an older installer there fails the apply. The root keeps the module's
+defaults for the shutdown's timeout. The VM module's README in the package (`modules/vm/README.md`,
+vSphere) has the details, the account's privileges and the ESXi host's port included.
 
 ### Other hypervisors and clouds
 

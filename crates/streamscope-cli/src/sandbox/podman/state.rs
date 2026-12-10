@@ -16,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::sandbox::profiles::{self, AgentProfile, Layer};
+use crate::sandbox::profiles::{self, AgentProfile, Layer, RunHome};
 use crate::sandbox::{HomeFile, LaunchSpec};
 use streamscope_client_templates::TemplateFormat;
 
@@ -28,6 +28,11 @@ pub const VOLUME_PREFIX: &str = "ssai-state-";
 const LAYER_DIR: &str = "/etc/ssai-layer";
 /// The run dir's folder of layers, before init installs them.
 const RUN_LAYERS: &str = "layers";
+/// The run dir's folder of copies ([`Layer::Copied`]) and run homes
+/// ([`RunHome`]), each mounted read-write where the client reads it.
+const RUN_COPIES: &str = "copies";
+/// Where a client's run home is mounted: `/ssai-run-home/<client>`.
+pub const RUN_HOME_MOUNT: &str = "/ssai-run-home";
 
 /// `ssai-state-<project key>-<client>`.
 pub fn volume_name(project_key: &str, client: &str) -> String {
@@ -94,6 +99,10 @@ pub struct Planned {
     /// `(file in the run dir, container path)`, mounted read-only after the
     /// volumes.
     pub bound: Vec<(PathBuf, String)>,
+    /// `(file or folder in the run dir, container path)`: copies the client
+    /// saves, mounted read-write after the volumes ([`Layer::Copied`],
+    /// [`RunHome`]). Gone with the run.
+    pub writable: Vec<(PathBuf, String)>,
     /// `(provisioned file, its projection's container path)`: each home file
     /// the client's row takes over — never mounted itself; the path is empty
     /// when its record holds nothing of the gateway's.
@@ -145,15 +154,25 @@ fn fits_env(text: &str) -> bool {
 /// environment string over 128 KiB (`MAX_ARG_STRLEN`) when the agent starts.
 const ENV_VALUE_MAX: usize = 120 << 10;
 
+/// Where the run's folders are in the container: the project's root (its
+/// workspace) and the folder the run starts in.
+#[derive(Debug, Clone, Default)]
+pub struct Places {
+    pub workspace: String,
+    pub cwd: String,
+}
+
 /// Plan the state of every client of `spec` that has a container row, for a
 /// project keyed `project_key`, an agent whose home is `home`, and a run dir
-/// `run` (mounted at [`super::plan::RUN_MOUNT`]). A layer that cannot be
-/// built stops the run: the client would run without the gateway.
-pub fn plan(spec: &LaunchSpec, project_key: &str, home: &str, run: &Path) -> Result<Planned> {
+/// `run` (mounted at [`super::plan::RUN_MOUNT`]), the run's folders at
+/// `places` in the container. A layer that cannot be built stops the run: the
+/// client would run without the gateway.
+pub fn plan(spec: &LaunchSpec, project_key: &str, home: &str, run: &Path, places: &Places) -> Result<Planned> {
     let mut out = Planned::default();
     for (profile, files, launched) in clients(spec) {
         let mut one = Planned::default();
-        match plan_client(profile, files, project_key, home.trim_end_matches('/'), run, &mut one) {
+        let at = Here { spec, places };
+        match plan_client(profile, files, project_key, home.trim_end_matches('/'), run, &at, &mut one) {
             Ok(()) => out.absorb(one),
             Err(e) if launched => return Err(e),
             // A tool's broken file stops only that tool: its files are
@@ -201,6 +220,7 @@ impl Planned {
         self.clients.extend(other.clients);
         self.layers.extend(other.layers);
         self.bound.extend(other.bound);
+        self.writable.extend(other.writable);
         self.carried.extend(other.carried);
         for dir in other.home_dirs {
             if !self.home_dirs.contains(&dir) {
@@ -210,8 +230,14 @@ impl Planned {
     }
 }
 
+/// The run's folders, on the host and in the container.
+struct Here<'a> {
+    spec: &'a LaunchSpec,
+    places: &'a Places,
+}
+
 /// [`plan`] for one client.
-fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, home: &str, run: &Path, out: &mut Planned) -> Result<()> {
+fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, home: &str, run: &Path, at: &Here<'_>, out: &mut Planned) -> Result<()> {
     let Some(row) = profile.container else { return Ok(()) };
     let id = profile.names[0];
     // Its state would move out of the home, where a home file no layer
@@ -235,12 +261,21 @@ fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, ho
         return Ok(());
     }
     // A client whose gateway settings ARE a file mounted over its volume
-    // gets its state only with that file: without it, the mount point a
-    // past run left there would stand in for its configuration.
+    // (`Bound`) gets its state only with that file: without it, the mount
+    // point a past run left there would stand in for its configuration. A
+    // client of copied files gets its state with any of them provisioned;
+    // every one of its copied files is then given (below), so no mount point
+    // a past run left ever stands in for one. Without any, its state stays in
+    // the project's home, as for any client not provisioned.
     let bound_missing = row.layers.iter().any(|(named, layer)| {
         matches!(layer, Layer::Bound(_)) && !files.iter().any(|f| f.named == *named && !f.owned.is_empty())
     });
-    if bound_missing {
+    let has_copied = row.layers.iter().any(|(_, layer)| matches!(layer, Layer::Copied(_)));
+    let copied_given = row
+        .layers
+        .iter()
+        .any(|(named, layer)| matches!(layer, Layer::Copied(_)) && files.iter().any(|f| f.named == *named));
+    if bound_missing || (has_copied && !copied_given) {
         return Ok(());
     }
     let mount = format!("{MOUNT}/{id}");
@@ -270,8 +305,53 @@ fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, ho
         client.links.push((at, under(rel)));
     }
     client.seeds = row.seed.iter().map(|(file, key)| (under(file), key.to_string())).collect();
+    // A run home: the client's state folder in the run, its kept entries
+    // linked into the volume.
+    let run_home = match row.run_home {
+        Some(rh) => Some(plan_run_home(id, &rh, run, &under, &mut client, out)?),
+        None => None,
+    };
     for (n, (named, layer)) in row.layers.iter().enumerate() {
-        let Some(file) = files.iter().find(|f| f.named == *named) else { continue };
+        let file = files.iter().find(|f| f.named == *named);
+        // The client saves the file: a copy of the whole file in the run,
+        // read-write — never in the volume, the key it holds gone with the
+        // run. The file is the client's own configuration, copied whatever
+        // its record holds (a record of nothing leaves the developer's own
+        // settings).
+        if let Layer::Copied(rel) = layer {
+            let mut text = match file {
+                Some(f) if f.path.is_file() => std::fs::read(&f.path).with_context(|| format!("read {}", f.path.display()))?,
+                Some(f) if !f.owned.is_empty() => bail!("{} is not there — `ssai sync` writes it again", f.path.display()),
+                // Not provisioned, or gone with nothing of the gateway's in
+                // it. A run home leaves it out — its folder is new each run.
+                _ if run_home.is_some() => {
+                    out.carried.extend(file.map(|f| (f.path.clone(), String::new())));
+                    continue;
+                }
+                // A file over the volume: an empty document in its place,
+                // never the empty mount point an earlier run left there.
+                _ => empty_document(rel).into_bytes(),
+            };
+            if let Some(trust) = row.run_home.and_then(|rh| rh.trust).filter(|t| t.file == *rel) {
+                text = carry_trust(&text, &trust, at);
+            }
+            let (host, inside) = match &run_home {
+                Some((dir, inside)) => (dir.join(rel), format!("{inside}/{rel}")),
+                None => {
+                    let dir = run.join(RUN_COPIES).join(id);
+                    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+                    let name = Path::new(rel).file_name().map_or_else(|| format!("{n}"), |s| s.to_string_lossy().into_owned());
+                    (dir.join(format!("{n}-{name}")), under(rel))
+                }
+            };
+            write_private(&host, &text)?;
+            if run_home.is_none() {
+                out.writable.push((host, inside.clone()));
+            }
+            out.carried.extend(file.map(|f| (f.path.clone(), inside)));
+            continue;
+        }
+        let Some(file) = file else { continue };
         // A record of nothing (its last gateway entry withdrawn): no layer,
         // and nothing of the file is the gateway's to mount.
         if file.owned.is_empty() {
@@ -399,7 +479,7 @@ fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, ho
                 }
                 out.env.push((var.to_string(), compact));
             }
-            Layer::Bound(_) => {}
+            Layer::Bound(_) | Layer::Copied(_) => {}
         }
     }
     out.clients.push(client);
@@ -514,6 +594,96 @@ fn project(file: &HomeFile) -> Result<String> {
         .with_context(|| format!("read {shown}, which holds the client's gateway settings — run `ssai sync` to write it again"))?;
     crate::writer::project(format, &text, &file.owned)
         .with_context(|| format!("read the gateway's settings in {shown} — fix the file or run `ssai sync`"))
+}
+
+/// A client's run home: its folder in the run (made private, mounted
+/// read-write at `/ssai-run-home/<client>`, named by the row's variable),
+/// each kept entry a link to the same name in the volume — a folder made
+/// there. Returns the folder and its container path.
+fn plan_run_home(
+    id: &str,
+    rh: &RunHome,
+    run: &Path,
+    under: &dyn Fn(&str) -> String,
+    client: &mut ClientState,
+    out: &mut Planned,
+) -> Result<(PathBuf, String)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = run.join(RUN_COPIES);
+    std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
+    let dir = parent.join(format!("home-{id}"));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("create {}", dir.display()))?;
+    for (entry, is_dir) in rh.kept {
+        // Its target is a container path: dangling here, there in the run.
+        std::os::unix::fs::symlink(under(entry), dir.join(entry)).with_context(|| format!("link {entry}"))?;
+        if *is_dir {
+            client.dirs.push(under(entry));
+        }
+    }
+    let inside = format!("{RUN_HOME_MOUNT}/{id}");
+    out.env.push((rh.var.to_string(), inside.clone()));
+    out.writable.push((dir.clone(), inside.clone()));
+    Ok((dir, inside))
+}
+
+/// `text`, a client's copied file, with the developer's trust answer for the
+/// run's folder ([`profiles::TrustCarry`]) written under the folder's
+/// container paths. The client keys a folder by the repository it is in
+/// (its top: the first folder up holding `.git`), else the folder itself. On
+/// the host that key gives the answer; in the container the same folder is
+/// the run's folder (the client's key when the image has no git, or the
+/// repository is above the project and not mounted) or, for a repository in
+/// the project, its place under the workspace. Only an answer among the
+/// carried values is written; anything else (no answer, a file or an object
+/// that does not parse) leaves `text` as it is, and the client asks. A file
+/// it writes holds the same document, its keys in sorted order.
+fn carry_trust(text: &[u8], trust: &profiles::TrustCarry, at: &Here<'_>) -> Vec<u8> {
+    let Ok(mut doc) = serde_json::from_slice::<Value>(text) else { return text.to_vec() };
+    let Ok(cwd) = std::fs::canonicalize(&at.spec.cwd) else { return text.to_vec() };
+    let host_key = cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&cwd).to_path_buf();
+    let answer = doc
+        .get(trust.key)
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(host_key.to_str()?))
+        .and_then(Value::as_str)
+        .filter(|v| trust.values.contains(v))
+        .map(str::to_string);
+    let Some(answer) = answer else { return text.to_vec() };
+    // Both keys as FreeHand gives them: without a trailing `/`.
+    let mut keys = vec![at.places.cwd.trim_end_matches('/').to_string()];
+    if let Ok(root) = std::fs::canonicalize(&at.spec.project_root)
+        && let Ok(rel) = host_key.strip_prefix(&root)
+    {
+        let workspace = at.places.workspace.trim_end_matches('/');
+        keys.push(if rel.as_os_str().is_empty() { workspace.to_string() } else { format!("{workspace}/{}", rel.display()) });
+    }
+    let Some(map) = doc.get_mut(trust.key).and_then(Value::as_object_mut) else { return text.to_vec() };
+    for k in keys {
+        map.insert(k, Value::String(answer.clone()));
+    }
+    serde_json::to_vec_pretty(&doc).map(|mut v| {
+        v.push(b'\n');
+        v
+    }).unwrap_or_else(|_| text.to_vec())
+}
+
+/// A document holding nothing, in the format the file's name gives: what a
+/// client reads as an absent file.
+fn empty_document(file: &str) -> String {
+    if file.ends_with(".json") { "{}\n".to_string() } else { String::new() }
+}
+
+/// `bytes` written to `path`, readable by its owner alone: it holds a key.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    f.write_all(bytes).with_context(|| format!("write {}", path.display()))
 }
 
 /// Write a layer into the run dir: its path there, and in the container.
@@ -889,8 +1059,8 @@ mod tests {
         let gemini_env = provisioned(&dir, "~/.gemini/.env", TemplateFormat::Shell, "MINE=1\n", "GOOGLE_GEMINI_BASE_URL=https://gw\n");
         let ocr = provisioned(&dir, "~/.opencodereview/config.json", TemplateFormat::Json, "{}", r#"{"provider": "gw"}"#);
         let s = spec("gemini", vec![gemini.clone(), gemini_env], vec![("ocr", vec![ocr.clone()])]);
-        let p = plan(&s, "0123456789abcdef", "/home/node/", &run).unwrap();
-        let c = plan(&spec("claude", vec![claude.clone()], vec![]), "0123456789abcdef", "/home/node/", &run).unwrap();
+        let p = plan(&s, "0123456789abcdef", "/home/node/", &run, &Places::default()).unwrap();
+        let c = plan(&spec("claude", vec![claude.clone()], vec![]), "0123456789abcdef", "/home/node/", &run, &Places::default()).unwrap();
 
         assert_eq!(
             p.volumes,
@@ -927,7 +1097,7 @@ mod tests {
     #[test]
     fn opencodes_folders_are_linked_and_their_parents_given_to_the_agent() {
         let dir = temp("links");
-        let p = plan(&spec("opencode", vec![], vec![]), "0123456789abcdef", "/home/node", &dir).unwrap();
+        let p = plan(&spec("opencode", vec![], vec![]), "0123456789abcdef", "/home/node", &dir, &Places::default()).unwrap();
         assert!(p.env.iter().all(|(k, _)| !k.starts_with("XDG_")), "{:?}", p.env);
         assert!(p.clients[0].links.contains(&("/home/node/.config/opencode".into(), "/ssai-state/opencode/config".into())));
         for d in ["/home/node/.config", "/home/node/.local", "/home/node/.local/share", "/home/node/.local/state", "/home/node/.cache"] {
@@ -954,7 +1124,7 @@ mod tests {
             "GOOSE_PROVIDER: openai\nGOOSE_DISABLE_KEYRING: true\nproviders:\n  openai:\n    model: m\nextensions:\n  gw:\n    uri: u\n",
         );
         let secrets = provisioned(&dir, "~/.config/goose/secrets.yaml", TemplateFormat::Yaml, "MINE: x\n", "OPENAI_API_KEY: k\n");
-        let p = plan(&spec("goose", vec![goose, secrets], vec![]), key, "/h", &run).unwrap();
+        let p = plan(&spec("goose", vec![goose, secrets], vec![]), key, "/h", &run, &Places::default()).unwrap();
         let env: BTreeMap<&str, &str> = p.env.iter().chain(&p.defaults).map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!(env["GOOSE_PATH_ROOT"], "/ssai-state/goose");
         assert_eq!((env["GOOSE_PROVIDER"], env["GOOSE_DISABLE_KEYRING"], env["OPENAI_API_KEY"]), ("openai", "true", "k"));
@@ -972,7 +1142,7 @@ mod tests {
             "active_model = \"m\"\nenable_telemetry = false\n[[providers]]\nname = \"gw\"\napi_base = \"https://gw\"\n",
         );
         let vibe_env = provisioned(&dir, "~/.vibe/.env", TemplateFormat::Shell, "MINE=1\n", "STREAMSCOPE_API_KEY=k\n");
-        let p = plan(&spec("vibe", vec![vibe, vibe_env], vec![]), key, "/h", &run).unwrap();
+        let p = plan(&spec("vibe", vec![vibe, vibe_env], vec![]), key, "/h", &run, &Places::default()).unwrap();
         let env: BTreeMap<&str, &str> = p.env.iter().chain(&p.defaults).map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!((env["VIBE_HOME"], env["VIBE_ACTIVE_MODEL"], env["VIBE_ENABLE_TELEMETRY"]), ("/ssai-state/vibe", "m", "false"));
         let providers: Value = serde_json::from_str(env["VIBE_PROVIDERS"]).unwrap();
@@ -988,7 +1158,7 @@ mod tests {
             "openai-api-base: https://gw\nset-env:\n  - ANTHROPIC_API_BASE=https://gw\nanalytics-disable: true\n",
         );
         let meta = provisioned(&dir, "~/.aider.model.metadata.json", TemplateFormat::Json, "{}", r#"{"openai/m": {"mode": "chat"}}"#);
-        let p = plan(&spec("aider", vec![aider, meta], vec![]), key, "/home/u", &run).unwrap();
+        let p = plan(&spec("aider", vec![aider, meta], vec![]), key, "/home/u", &run, &Places::default()).unwrap();
         let env: BTreeMap<&str, &str> = p.env.iter().chain(&p.defaults).map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!((env["AIDER_OPENAI_API_BASE"], env["AIDER_ANALYTICS_DISABLE"]), ("https://gw", "true"));
         // Its `set-env` lines as the variables themselves: one AIDER_SET_ENV
@@ -1009,21 +1179,21 @@ mod tests {
 
         // A tool whose settings are variables gets no row: they would reach
         // every process of the run.
-        let p = plan(&spec("bash", vec![], vec![("aider", vec![]), ("goose", vec![]), ("vibe", vec![])]), key, "/h", &run).unwrap();
+        let p = plan(&spec("bash", vec![], vec![("aider", vec![]), ("goose", vec![]), ("vibe", vec![])]), key, "/h", &run, &Places::default()).unwrap();
         assert!(p.volumes.is_empty() && p.defaults.is_empty() && p.carried.is_empty(), "{:?}", p.volumes);
         // One whose state is linked from the home gets none of its files: a
         // file mounted there would take the place of its link for good.
         let conf = HomeFile { path: dir.join("aider-tool.yml"), named: "~/.aider.conf.yml".into(), format: Some(TemplateFormat::Yaml), owned: vec![] };
-        let p = plan(&spec("bash", vec![], vec![("aider", vec![conf.clone()])]), key, "/h", &run).unwrap();
+        let p = plan(&spec("bash", vec![], vec![("aider", vec![conf.clone()])]), key, "/h", &run, &Places::default()).unwrap();
         assert_eq!(p.carried, [(conf.path.clone(), String::new())]);
         // Launched, the same client is planned as usual.
         std::fs::write(&conf.path, "").unwrap();
-        let p = plan(&spec("aider", vec![conf.clone()], vec![("aider", vec![conf.clone()])]), key, "/h", &run).unwrap();
+        let p = plan(&spec("aider", vec![conf.clone()], vec![("aider", vec![conf.clone()])]), key, "/h", &run, &Places::default()).unwrap();
         assert_eq!(p.clients.len(), 1);
 
         let crush = provisioned(&dir, "~/.config/crush/crush.json", TemplateFormat::Json, r#"{"mine": 1}"#, r#"{"providers": {"gw": {"api_key": "k"}}}"#);
         let cn = provisioned(&dir, "~/.continue/config.yaml", TemplateFormat::Yaml, "mine: 1\n", "models:\n  - name: m\n");
-        let p = plan(&spec("crush", vec![crush], vec![("cn", vec![cn.clone()])]), key, "/h", &run).unwrap();
+        let p = plan(&spec("crush", vec![crush], vec![("cn", vec![cn.clone()])]), key, "/h", &run, &Places::default()).unwrap();
         let env: BTreeMap<&str, &str> = p.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!((env["CRUSH_GLOBAL_CONFIG"], env["CRUSH_GLOBAL_DATA"]), ("/ssai-state/crush/config", "/ssai-state/crush/data"));
         assert_eq!(env["CONTINUE_GLOBAL_DIR"], "/ssai-state/cn");
@@ -1091,10 +1261,10 @@ mod tests {
             provisioned(&dir, "~/.vibe/config.toml", TemplateFormat::Toml, "", &format!("active_model = \"{value}\"\nhttps_proxy = \"http://x\"\n"))
         };
         let at = "a".repeat(ENV_VALUE_MAX);
-        let p = plan(&spec("vibe", vec![vibe(&at)], vec![]), "0123456789abcdef", "/h", &run).unwrap();
+        let p = plan(&spec("vibe", vec![vibe(&at)], vec![]), "0123456789abcdef", "/h", &run, &Places::default()).unwrap();
         assert!(p.defaults.iter().any(|(k, v)| k == "VIBE_ACTIVE_MODEL" && v.len() == ENV_VALUE_MAX));
         assert!(!p.defaults.iter().any(|(k, _)| k == "VIBE_HTTPS_PROXY"), "{:?}", p.defaults.iter().map(|(k, _)| k).collect::<Vec<_>>());
-        let Err(e) = plan(&spec("vibe", vec![vibe(&format!("{at}a"))], vec![]), "0123456789abcdef", "/h", &run) else {
+        let Err(e) = plan(&spec("vibe", vec![vibe(&format!("{at}a"))], vec![]), "0123456789abcdef", "/h", &run, &Places::default()) else {
             panic!("a setting past the cap must be refused")
         };
         assert!(format!("{e:#}").contains("VIBE_ACTIVE_MODEL"), "{e:#}");
@@ -1106,31 +1276,31 @@ mod tests {
     #[test]
     fn a_client_without_a_row_has_no_volume_and_an_unreadable_layer_stops_the_run() {
         let dir = temp("fail");
-        assert!(plan(&spec("bash", vec![], vec![]), "0123456789abcdef", "/h", &dir).unwrap().volumes.is_empty());
+        assert!(plan(&spec("bash", vec![], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap().volumes.is_empty());
         let leaf = crate::state::OwnedLeaf { path: "/env".into(), entry: None, value_hash: String::new(), state: false };
         let gone = HomeFile { path: dir.join("gone.json"), named: "~/.claude/settings.json".into(), format: Some(TemplateFormat::Json), owned: vec![leaf] };
-        let Err(e) = plan(&spec("claude", vec![gone], vec![]), "0123456789abcdef", "/h", &dir) else { panic!("the run must be refused") };
+        let Err(e) = plan(&spec("claude", vec![gone], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()) else { panic!("the run must be refused") };
         assert!(format!("{e:#}").contains("gone.json"), "{e:#}");
         // A record of nothing (its last entry withdrawn): no layer, the file
         // not mounted, the run goes on.
         std::fs::write(dir.join("empty.json"), "{}").unwrap();
         let empty = HomeFile { path: dir.join("empty.json"), named: "~/.claude/settings.json".into(), format: Some(TemplateFormat::Json), owned: vec![] };
-        let p = plan(&spec("claude", vec![empty.clone()], vec![]), "0123456789abcdef", "/h", &dir).unwrap();
+        let p = plan(&spec("claude", vec![empty.clone()], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
         assert!(p.layers.is_empty() && p.carried.iter().any(|(f, _)| *f == empty.path) && p.volumes.len() == 1);
         // A home file no layer carries: the client keeps its state in the
         // home this run, its files mounted read-only there.
         let other = HomeFile { named: "~/.claude/extra.json".into(), ..empty.clone() };
-        let p = plan(&spec("claude", vec![empty.clone(), other], vec![]), "0123456789abcdef", "/h", &dir).unwrap();
+        let p = plan(&spec("claude", vec![empty.clone(), other], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
         assert!(p.volumes.is_empty() && p.env.is_empty() && p.carried.is_empty());
         // OpenCode, whose state is linked from the home, is refused instead.
         let oc = HomeFile { named: "~/.config/opencode/extra.json".into(), ..empty.clone() };
-        let Err(e) = plan(&spec("opencode", vec![oc], vec![]), "0123456789abcdef", "/h", &dir) else { panic!("the run must be refused") };
+        let Err(e) = plan(&spec("opencode", vec![oc], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()) else { panic!("the run must be refused") };
         assert!(format!("{e:#}").contains("~/.config/opencode/extra.json"), "{e:#}");
         // OCR without its bound file: no state at all (no OCR_HOME over a
         // volume whose old mount point would stand in for its config).
         let ocr_empty = HomeFile { named: "~/.opencodereview/config.json".into(), ..empty };
         for files in [vec![], vec![ocr_empty]] {
-            let p = plan(&spec("ocr", files, vec![]), "0123456789abcdef", "/h", &dir).unwrap();
+            let p = plan(&spec("ocr", files, vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
             assert!(p.volumes.is_empty() && p.env.is_empty() && p.defaults.is_empty(), "{:?} {:?}", p.volumes, p.env);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1144,13 +1314,13 @@ mod tests {
         let dir = temp("tools");
         let leaf = crate::state::OwnedLeaf { path: "/provider".into(), entry: None, value_hash: String::new(), state: false };
         let gone = HomeFile { path: dir.join("gone.json"), named: "~/.opencodereview/config.json".into(), format: Some(TemplateFormat::Json), owned: vec![leaf] };
-        let p = plan(&spec("claude", vec![], vec![("ocr", vec![gone.clone()])]), "0123456789abcdef", "/h", &dir).unwrap();
+        let p = plan(&spec("claude", vec![], vec![("ocr", vec![gone.clone()])]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
         assert_eq!(p.volumes.iter().map(|(_, at)| at.as_str()).collect::<Vec<_>>(), ["/ssai-state/claude"]);
         assert!(p.carried.is_empty());
         let qwen_env = provisioned(&dir, "~/.qwen/.env", TemplateFormat::Shell, "", "OPENAI_API_KEY=k\n");
-        let p = plan(&spec("claude", vec![], vec![("qwen", vec![qwen_env])]), "0123456789abcdef", "/h", &dir).unwrap();
+        let p = plan(&spec("claude", vec![], vec![("qwen", vec![qwen_env])]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
         assert!(p.env.iter().chain(&p.defaults).all(|(k, _)| k != "OPENAI_API_KEY" && k != "QWEN_HOME"), "{:?}", p.env);
-        assert!(plan(&spec("ocr", vec![gone], vec![]), "0123456789abcdef", "/h", &dir).is_err());
+        assert!(plan(&spec("ocr", vec![gone], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1161,7 +1331,7 @@ mod tests {
     fn env_layers_are_unquoted_and_a_content_layer_is_compact_and_bounded() {
         let dir = temp("env");
         let qwen = provisioned(&dir, "~/.qwen/.env", TemplateFormat::Shell, "", "OPENAI_API_KEY=\"sk-x\"\nOPENAI_MODEL='m'\n");
-        let p = plan(&spec("qwen", vec![qwen], vec![]), "0123456789abcdef", "/h", &dir).unwrap();
+        let p = plan(&spec("qwen", vec![qwen], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
         let env: BTreeMap<&str, &str> = p.env.iter().chain(&p.defaults).map(|(k, v)| (k.as_str(), v.as_str())).collect();
         assert_eq!((env["OPENAI_API_KEY"], env["OPENAI_MODEL"]), ("sk-x", "m"));
         // A name twice in one file: the last, once, as a dotenv loader.
@@ -1169,15 +1339,15 @@ mod tests {
         std::fs::write(&twice, "OPENAI_MODEL=a\nOPENAI_MODEL=b\n").unwrap();
         let leaf = crate::state::OwnedLeaf { path: "OPENAI_MODEL".into(), entry: None, value_hash: String::new(), state: false };
         let file = HomeFile { path: twice, named: "~/.qwen/.env".into(), format: Some(TemplateFormat::Shell), owned: vec![leaf] };
-        let p = plan(&spec("qwen", vec![file], vec![]), "0123456789abcdef", "/h", &dir).unwrap();
+        let p = plan(&spec("qwen", vec![file], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
         let models: Vec<&str> = p.defaults.iter().filter(|(k, _)| k == "OPENAI_MODEL").map(|(_, v)| v.as_str()).collect();
         assert_eq!(models, ["b"]);
         let small = provisioned(&dir, "~/.config/opencode/opencode.json", TemplateFormat::Json, "{}", r#"{"provider": {"gw": {"x": 1}}}"#);
-        let p = plan(&spec("opencode", vec![small], vec![]), "0123456789abcdef", "/h", &dir).unwrap();
+        let p = plan(&spec("opencode", vec![small], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
         assert!(p.env.contains(&("OPENCODE_CONFIG_CONTENT".into(), r#"{"provider":{"gw":{"x":1}}}"#.into())), "{:?}", p.env);
         let models: serde_json::Map<String, Value> = (0..4000).map(|i| (format!("model-{i:05}"), serde_json::json!({"name": "a fairly long model name"}))).collect();
         let big = provisioned(&dir, "~/.config/opencode/opencode.json", TemplateFormat::Json, "{}", &serde_json::json!({"provider": {"gw": {"models": models}}}).to_string());
-        let Err(e) = plan(&spec("opencode", vec![big], vec![]), "0123456789abcdef", "/h", &dir) else { panic!("the run must be refused") };
+        let Err(e) = plan(&spec("opencode", vec![big], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()) else { panic!("the run must be refused") };
         assert!(format!("{e:#}").contains("more than one variable can carry"), "{e:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1196,7 +1366,7 @@ mod tests {
         }
         let dir = temp("owned");
         let qwen = provisioned(&dir, "~/.qwen/.env", TemplateFormat::Shell, "", "OPENAI_API_KEY=k\nHOME=/root\nHTTPS_PROXY=http://x\n");
-        let p = plan(&spec("qwen", vec![qwen], vec![]), "0123456789abcdef", "/h", &dir).unwrap();
+        let p = plan(&spec("qwen", vec![qwen], vec![]), "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
         assert!(p.defaults.iter().any(|(k, _)| k == "OPENAI_API_KEY") && p.defaults.iter().all(|(k, _)| k != "HOME" && k != "HTTPS_PROXY"), "{:?}", p.defaults);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1346,6 +1516,211 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("other"), dir.join("etc")).unwrap();
         assert!(install(&[], &[layer], uid, gid).is_err());
         assert!(!dir.join("other/x").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pi saves its files in place: each is a copy of the run, read-write
+    /// where Pi reads it, the developer's file never mounted and nothing of
+    /// it in the volume. With any of its files provisioned, every one is
+    /// given (one not provisioned as an empty document, so no mount point a
+    /// past run left in the volume stands in for it); with none, no state.
+    #[test]
+    fn pi_gets_a_read_write_copy_of_each_file_and_none_in_the_volume() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("pi-copies");
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let models = provisioned(&dir, "~/.pi/agent/models.json", TemplateFormat::Json, "{}", r#"{"providers": {"streamscope": {"apiKey": "sk-pi"}}}"#);
+        let settings = provisioned(&dir, "~/.pi/agent/settings.json", TemplateFormat::Json, r#"{"theme": "dark"}"#, r#"{"defaultModel": "m"}"#);
+        let mcp = provisioned(&dir, "~/.pi/agent/mcp.json", TemplateFormat::Json, "{}", r#"{"mcpServers": {"s": {"url": "https://gw/mcp/s"}}}"#);
+        let p = plan(&spec("pi", vec![models.clone(), settings.clone(), mcp.clone()], vec![]), "0123456789abcdef", "/h", &run, &Places::default())
+            .unwrap();
+        assert!(p.bound.is_empty() && p.layers.is_empty(), "nothing read-only, nothing installed by root");
+        assert_eq!(p.env, [("PI_CODING_AGENT_DIR".to_string(), "/ssai-state/pi".to_string())]);
+        let at: Vec<&str> = p.writable.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(at, ["/ssai-state/pi/models.json", "/ssai-state/pi/settings.json", "/ssai-state/pi/mcp.json"]);
+        for ((host, _), original) in p.writable.iter().zip([&models, &settings, &mcp]) {
+            assert!(host.starts_with(run.join(RUN_COPIES)), "a copy of the run: {}", host.display());
+            assert_eq!(std::fs::read(host).unwrap(), std::fs::read(&original.path).unwrap(), "the whole file, the developer's own settings too");
+            assert_eq!(std::fs::metadata(host).unwrap().permissions().mode() & 0o777, 0o600, "{}", host.display());
+        }
+        let carried: Vec<&PathBuf> = p.carried.iter().map(|(f, _)| f).collect();
+        assert_eq!(carried, [&models.path, &settings.path, &mcp.path], "none of them mounted from where it is");
+        // No gateway server: its servers file holds nothing of the gateway's
+        // (the writer records nothing for `{}`) — still Pi's, copied, and Pi
+        // keeps its state.
+        let no_mcp = temp("pi-no-mcp");
+        let mut servers = mcp.clone();
+        servers.owned.clear();
+        let p = plan(&spec("pi", vec![models.clone(), settings.clone(), servers.clone()], vec![]), "0123456789abcdef", "/h", &no_mcp, &Places::default())
+            .unwrap();
+        assert_eq!(p.writable.len(), 3, "{:?}", p.writable);
+        assert_eq!(std::fs::read(&p.writable[2].0).unwrap(), std::fs::read(&servers.path).unwrap());
+        // One of them gone with nothing of the gateway's in it: an empty
+        // document in its place, never the empty mount point an earlier run
+        // left in the volume.
+        let mut gone = servers.clone();
+        gone.path = no_mcp.join("gone.json");
+        let p = plan(&spec("pi", vec![models.clone(), settings.clone(), gone], vec![]), "0123456789abcdef", "/h", &no_mcp.join("2"), &Places::default())
+            .unwrap();
+        assert_eq!(p.writable.len(), 3);
+        assert_eq!(std::fs::read_to_string(&p.writable[2].0).unwrap(), "{}\n");
+        let _ = std::fs::remove_dir_all(&no_mcp);
+        // Only the servers file (an MCP-only provisioning): Pi keeps its
+        // state, every one of its files given — the two not provisioned as
+        // empty documents, never the mount points an earlier run left.
+        let only_mcp = temp("pi-mcp-only");
+        let p = plan(&spec("pi", vec![mcp.clone()], vec![]), "0123456789abcdef", "/h", &only_mcp, &Places::default()).unwrap();
+        let at: Vec<&str> = p.writable.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(at, ["/ssai-state/pi/models.json", "/ssai-state/pi/settings.json", "/ssai-state/pi/mcp.json"]);
+        assert_eq!(std::fs::read_to_string(&p.writable[0].0).unwrap(), "{}\n");
+        assert_eq!(std::fs::read(&p.writable[2].0).unwrap(), std::fs::read(&mcp.path).unwrap());
+        assert_eq!(p.env, [("PI_CODING_AGENT_DIR".to_string(), "/ssai-state/pi".to_string())]);
+        // Nothing of the gateway's in any of them: still Pi's files, copied
+        // read-write (Pi saves them).
+        let none = temp("pi-none");
+        let (mut m, mut st) = (models.clone(), settings.clone());
+        m.owned.clear();
+        st.owned.clear();
+        let p = plan(&spec("pi", vec![m.clone(), st], vec![]), "0123456789abcdef", "/h", &none, &Places::default()).unwrap();
+        assert_eq!(p.writable.len(), 3);
+        assert_eq!(std::fs::read(&p.writable[0].0).unwrap(), std::fs::read(&m.path).unwrap());
+        // Not provisioned at all: no state.
+        let p = plan(&spec("pi", vec![], vec![]), "0123456789abcdef", "/h", &none.join("2"), &Places::default()).unwrap();
+        assert!(p.volumes.is_empty() && p.writable.is_empty() && p.env.is_empty());
+        let _ = std::fs::remove_dir_all(&none);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&only_mcp);
+    }
+
+    /// FreeHand saves by renaming a new file over its own: its home is a
+    /// folder of the run, read-write, with copies of its files, each kept
+    /// entry a link into the volume (a folder made there), the variable
+    /// pointing at it. Provisioned for MCP alone, it still gets its home.
+    #[test]
+    fn freehand_runs_in_a_home_of_the_run_with_its_state_linked_into_the_volume() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("freehand-home");
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let config = provisioned(&dir, "~/.freehand/config.json", TemplateFormat::Json, r#"{"theme": "dark"}"#, r#"{"provider": "openai-chat"}"#);
+        let auth = provisioned(&dir, "~/.freehand/auth.json", TemplateFormat::Json, "{}", r#"{"api_keys": {"STREAMSCOPE_API_KEY": "sk-fh"}}"#);
+        let p = plan(&spec("freehand", vec![config.clone(), auth.clone()], vec![]), "0123456789abcdef", "/h", &run, &Places::default())
+            .unwrap();
+        assert_eq!(p.env, [("FREEHAND_HOME".to_string(), "/ssai-run-home/freehand".to_string())]);
+        assert_eq!(p.volumes, [("ssai-state-0123456789abcdef-freehand".to_string(), "/ssai-state/freehand".to_string())]);
+        let home = run.join(RUN_COPIES).join("home-freehand");
+        assert_eq!(p.writable, [(home.clone(), "/ssai-run-home/freehand".to_string())], "the folder alone, read-write");
+        assert!(p.bound.is_empty());
+        assert_eq!(std::fs::metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+        for (copy, original) in [("config.json", &config), ("auth.json", &auth)] {
+            assert_eq!(std::fs::read(home.join(copy)).unwrap(), std::fs::read(&original.path).unwrap(), "{copy}");
+            assert_eq!(std::fs::metadata(home.join(copy)).unwrap().permissions().mode() & 0o777, 0o600, "{copy}");
+            assert!(!std::fs::symlink_metadata(home.join(copy)).unwrap().file_type().is_symlink(), "{copy} is never a link into the volume");
+        }
+        assert_eq!(std::fs::read_link(home.join("sessions")).unwrap(), Path::new("/ssai-state/freehand/sessions"));
+        assert_eq!(std::fs::read_link(home.join("history")).unwrap(), Path::new("/ssai-state/freehand/history"));
+        // A catalog it renames into place lasts the run: never a link.
+        assert!(!home.join("models.json").exists() && std::fs::symlink_metadata(home.join("models.json")).is_err());
+        let fh = &p.clients[0];
+        assert!(fh.dirs.contains(&"/ssai-state/freehand/sessions".to_string()) && fh.dirs.contains(&"/ssai-state/freehand/trash".to_string()));
+        assert!(!fh.dirs.contains(&"/ssai-state/freehand/history".to_string()), "a file, not a folder");
+        // MCP only: its config alone, in a home of its own still.
+        let mcp_only = temp("freehand-mcp-only");
+        let p = plan(&spec("freehand", vec![config], vec![]), "0123456789abcdef", "/h", &mcp_only, &Places::default()).unwrap();
+        let home = mcp_only.join(RUN_COPIES).join("home-freehand");
+        assert!(home.join("config.json").is_file() && !home.join("auth.json").exists());
+        assert_eq!(p.env, [("FREEHAND_HOME".to_string(), "/ssai-run-home/freehand".to_string())]);
+        // A file whose record holds nothing, gone: the run goes on without it.
+        let mut gone = auth.clone();
+        gone.path = dir.join("gone.json");
+        gone.owned.clear();
+        let gone_run = temp("freehand-gone");
+        let p = plan(&spec("freehand", vec![gone], vec![]), "0123456789abcdef", "/h", &gone_run, &Places::default()).unwrap();
+        assert!(!gone_run.join(RUN_COPIES).join("home-freehand").join("auth.json").exists());
+        assert_eq!(p.env, [("FREEHAND_HOME".to_string(), "/ssai-run-home/freehand".to_string())]);
+        // None of its files: no run home — its state stays in the project's home.
+        let p = plan(&spec("freehand", vec![], vec![]), "0123456789abcdef", "/h", &gone_run.join("2"), &Places::default()).unwrap();
+        assert!(p.env.is_empty() && p.writable.is_empty() && p.volumes.is_empty(), "{:?}", p.env);
+        let _ = std::fs::remove_dir_all(&gone_run);
+        // Its record holding nothing of the gateway's (withdrawn): the
+        // developer's own config is still FreeHand's, copied.
+        let withdrawn = temp("freehand-withdrawn");
+        let mut own = provisioned(&withdrawn, "~/.freehand/config.json", TemplateFormat::Json, r#"{"provider": "mine"}"#, "{}");
+        own.owned.clear();
+        plan(&spec("freehand", vec![own.clone()], vec![]), "0123456789abcdef", "/h", &withdrawn, &Places::default()).unwrap();
+        let copy = withdrawn.join(RUN_COPIES).join("home-freehand").join("config.json");
+        assert_eq!(std::fs::read(copy).unwrap(), std::fs::read(&own.path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&mcp_only);
+        let _ = std::fs::remove_dir_all(&withdrawn);
+    }
+
+    /// The developer's own trust answer, as FreeHand keys it on the host (the
+    /// repository a folder is in, else the folder), is written under the
+    /// container paths FreeHand gives the same folder — and nothing else is:
+    /// no answer, an answer it does not give, an object that is not one.
+    #[test]
+    fn the_trust_answer_is_carried_only_as_given_for_the_runs_folder() {
+        let trust = profiles::TrustCarry { file: "config.json", key: "projects", values: &["trusted", "untrusted"] };
+        let dir = std::fs::canonicalize(temp("trust")).unwrap();
+        let carry = |root: &Path, cwd: &Path, workspace: &str, inside: &str, projects: Value| -> Value {
+            let mut s = spec("freehand", vec![], vec![]);
+            s.project_root = root.to_path_buf();
+            s.cwd = cwd.to_path_buf();
+            let places = Places { workspace: workspace.into(), cwd: inside.into() };
+            let text = serde_json::to_vec(&serde_json::json!({"provider": "p", "projects": projects})).unwrap();
+            let out = carry_trust(&text, &trust, &Here { spec: &s, places: &places });
+            serde_json::from_slice::<Value>(&out).unwrap()["projects"].clone()
+        };
+        let key = |p: &Path| p.to_string_lossy().into_owned();
+        // A repository at the project's root, the run in a subfolder: its
+        // answer under the run's folder (no git in the image) and the
+        // repository's place (git there).
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let got = carry(&repo, &repo.join("src"), "/workspaces/repo", "/workspaces/repo/src", serde_json::json!({ key(&repo): "trusted" }));
+        assert_eq!(got["/workspaces/repo/src"], "trusted");
+        assert_eq!(got["/workspaces/repo"], "trusted");
+        assert_eq!(got[key(&repo)], "trusted", "the host's own entry stays");
+        // Declined: carried as declined.
+        let got = carry(&repo, &repo, "/workspaces/repo", "/workspaces/repo", serde_json::json!({ key(&repo): "untrusted" }));
+        assert_eq!(got["/workspaces/repo"], "untrusted");
+        // A workspace named with a trailing `/`: the key as FreeHand gives it.
+        let got = carry(&repo, &repo, "/workspaces/repo/", "/workspaces/repo/", serde_json::json!({ key(&repo): "trusted" }));
+        assert_eq!(got.as_object().unwrap().len(), 2, "{got}");
+        assert_eq!(got["/workspaces/repo"], "trusted");
+        // Not an answer it gives, no answer, another folder's: nothing.
+        for projects in [
+            serde_json::json!({ key(&repo): "maybe" }),
+            serde_json::json!({ key(&repo): true }),
+            serde_json::json!({}),
+            serde_json::json!({ key(&dir): "trusted" }),
+        ] {
+            let got = carry(&repo, &repo, "/workspaces/repo", "/workspaces/repo", projects.clone());
+            assert_eq!(got, projects, "{projects}");
+        }
+        // `projects` that is not an object: the file as it is.
+        let got = carry(&repo, &repo, "/workspaces/repo", "/workspaces/repo", serde_json::json!(["x"]));
+        assert_eq!(got, serde_json::json!(["x"]));
+        // The project inside a bigger repository (its `.git` not mounted):
+        // the run's folder alone.
+        let inner = repo.join("app");
+        std::fs::create_dir_all(&inner).unwrap();
+        let got = carry(&inner, &inner, "/workspaces/app", "/workspaces/app", serde_json::json!({ key(&repo): "trusted" }));
+        assert_eq!(got.as_object().unwrap().len(), 2, "{got}");
+        assert_eq!(got["/workspaces/app"], "trusted");
+        // No repository: the folder itself.
+        let plain = dir.join("plain").join("sub");
+        std::fs::create_dir_all(&plain).unwrap();
+        let got = carry(&dir.join("plain"), &plain, "/workspaces/plain", "/workspaces/plain/sub", serde_json::json!({ key(&plain): "trusted" }));
+        assert_eq!(got["/workspaces/plain/sub"], "trusted");
+        assert!(got.get("/workspaces/plain").is_none(), "never the folder above the one trusted: {got}");
+        // A file that does not parse: as it is.
+        let s = spec("freehand", vec![], vec![]);
+        let places = Places::default();
+        assert_eq!(carry_trust(b"{not json", &trust, &Here { spec: &s, places: &places }), b"{not json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -609,7 +609,7 @@ async fn analyze_request(
     );
     let client_app = resolve_client_app(
         &envelope.client,
-        pre_content.system_prompt.as_deref(),
+        pre_content.detection_prompt(),
         &ctx.config.app_patterns,
     );
 

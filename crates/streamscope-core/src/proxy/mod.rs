@@ -1285,7 +1285,7 @@ async fn proxy_handler_inner(
     //    named is named by its system prompt's opening — before anything reads the
     //    app, so the audit row and an app-scoped tool rule agree.
     let mut attr = attribution::extract_attribution(&headers, ctx.user.user_id, &ctx.config.app_patterns, ctx.user.inline_ai);
-    attr.classify_by_system_prompt(pre_content.system_prompt.as_deref(), &ctx.config.app_patterns);
+    attr.classify_by_system_prompt(pre_content.detection_prompt(), &ctx.config.app_patterns);
 
     // Enrich error context with model + app info now available.
     err_ctx.model_requested = &model_requested;

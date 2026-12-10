@@ -1228,21 +1228,33 @@ pub fn cleanup(account: &Account, account_sid: &str, timeout: Duration) -> io::R
     Ok((String::from_utf8_lossy(&bytes).into_owned(), clean))
 }
 
-/// Run `program` with `args` as the account, in its profile, with no input;
-/// its output and errors relayed to the developer's as the bytes come (as a
-/// plain `cmd /c` shows them: a console reads them in its code page); its exit
-/// code. `program` is an absolute path, a path relative to the profile, or a
-/// name found on the account's own `PATH` and `PATHEXT` as far as the
-/// developer can see them — never searched for anywhere else (a checkout's
-/// file of that name would run as the account). Started directly, with no
+/// Run `program` with `args` as the account, in `dir` (its profile when
+/// `None`), with no input; its output and errors relayed to the developer's
+/// as the bytes come (as a plain `cmd /c` shows them: a console reads them in
+/// its code page); its exit code. Its environment is a run's
+/// ([`launch_env::environment`]): the account's own, the developer's `PATH`,
+/// `PATHEXT` and terminal variables, then `given`. `program` is an absolute
+/// path, a path relative to the folder it starts in, or a name found on that
+/// `PATH` (the developer's, which replaces the account's as in a run) and `PATHEXT` — never searched for anywhere else (a checkout's file
+/// of that name would run as the account). Started directly, with no
 /// `ssai __sandbox-host` between: the account need not reach `ssai`'s own
 /// folder, which only a run grants. The command line is a run's
 /// (`cmdline::command_line`: a batch launcher's arguments stay text).
 /// Blocking, until the command ends; its job ends what it left.
-pub fn run_direct(account: &Account, program: &str, args: &[String]) -> io::Result<i32> {
+pub fn run_direct(
+    account: &Account,
+    program: &str,
+    args: &[String],
+    dir: Option<&Path>,
+    given: &[(String, String)],
+) -> io::Result<i32> {
     let defaults = account_defaults(account)?;
-    let var = |name: &str| defaults.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
-    let profile = PathBuf::from(var("USERPROFILE").unwrap_or_default());
+    let profile = PathBuf::from(
+        defaults.iter().find(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE")).map(|(_, v)| v.as_str()).unwrap_or_default(),
+    );
+    let env = launch_env::environment(defaults, &|name| std::env::var(name).ok(), given);
+    let var = |name: &str| env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    let start_in = dir.map_or_else(|| profile.clone(), Path::to_path_buf);
     let given = Path::new(program);
     // `D:x.exe` is relative to a drive's own current folder: never meant here.
     if !given.is_absolute() && program.get(1..2) == Some(":") {
@@ -1251,15 +1263,16 @@ pub fn run_direct(account: &Account, program: &str, args: &[String]) -> io::Resu
     let resolved = if given.is_absolute() {
         given.to_path_buf()
     } else if program.contains(['\\', '/']) {
-        profile.join(given)
+        start_in.join(given)
     } else {
         crate::program::find_on(program, Some(OsStr::new(var("PATH").unwrap_or_default())), var("PATHEXT")).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("{program} is not on the sandbox account's PATH as you can see it — give its full path"),
+                format!("{program} is not on the PATH a run gives (yours) as you can see it — give its full path"),
             )
         })?
     };
+    let block = launch_env::block(&env)?;
     let cmd_exe = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
     let line = cmdline::command_line(&cmd_exe, utf8(&resolved)?, args)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:#}")))?;
@@ -1269,11 +1282,25 @@ pub fn run_direct(account: &Account, program: &str, args: &[String]) -> io::Resu
     // A batch launcher starts as `cmd.exe`: a failure is then never the file's.
     let batch = utf8(&resolved)?.to_ascii_lowercase();
     let batch = batch.ends_with(".cmd") || batch.ends_with(".bat");
-    let started = start_as(account, &line, None, &profile, [&null, &out_write, &err_write], |e| match e.raw_os_error() {
-        // Only the program can be missing or not one; a refusal (5) may be
-        // the sign-in's, the desktop's or the profile's.
+    let started = start_as(account, &line, Some(&block), &start_in, [&null, &out_write, &err_write], |e| match e.raw_os_error() {
+        // Only the program can be missing or not one.
         Some(2 | 3 | 193) if !batch => io::Error::new(e.kind(), format!("{}: {e}", resolved.display())),
-        _ => start_error(account, &profile, e),
+        // A refusal (5) may be the sign-in's, the desktop's or the profile's
+        // — or, started in a project's folder, the folder's (a project's held
+        // git folder) or the program's (in a folder of yours no run granted):
+        // exec grants neither, so both are named before the setup's.
+        Some(5) if dir.is_some() => io::Error::new(
+            e.kind(),
+            format!(
+                "run {} as {}: {e} — the sandbox account may not open {} or run that program: exec grants \
+                 nothing (a run grants a project's folders and its tool's), so start it from another folder of \
+                 the project or give a program a run granted; else run `ssai sandbox setup --check`",
+                resolved.display(),
+                account.name,
+                start_in.display()
+            ),
+        ),
+        _ => start_error(account, &start_in, e),
     })?;
     drop((out_write, err_write, null));
     let out = spawn_named("ssai-exec-out", move || copy(out_read, Sink::Raw(STD_OUTPUT_HANDLE)))?;

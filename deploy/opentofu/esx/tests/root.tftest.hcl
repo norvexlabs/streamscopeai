@@ -33,6 +33,7 @@ mock_provider "stowage" {
       version          = "2026.12.11"
       known_hosts_line = "vm-seed-host-key ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIICzc36zJxWVdRkJrpBjULCBDeG4RTNgtmKaq46v67n+"
       ctl_path         = "/nonexistent/ssai-stow"
+      capabilities     = ["vsphere-power"]
       user_data        = "#cloud-config\n"
       meta_data        = "instance-id: ssai\n"
       app_gib          = 20
@@ -77,5 +78,43 @@ run "the_template_reaches_the_install" {
   assert {
     condition     = output.urls.console == "https://console.ssai.example.com/"
     error_message = "the root passes the template's URLs on"
+  }
+}
+
+# A box whose seed cannot change a vSphere VM's power (a release built before it could) plans once
+# the root's power_ctl_path names a later installer: the root hands it the box (refused without it —
+# the module's own precondition, which a root's test cannot expect from a child module).
+run "an_earlier_seed_plans_with_power_ctl_path" {
+  command = plan
+
+  variables {
+    power_ctl_path = "/opt/later/ssai-stow"
+  }
+
+  override_resource {
+    target = module.box.module.core[0].stowage_vm_seed.vm
+    values = {
+      short_name       = "ssai"
+      version          = "2026.12.11"
+      known_hosts_line = "vm-seed-host-key ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIICzc36zJxWVdRkJrpBjULCBDeG4RTNgtmKaq46v67n+"
+      ctl_path         = "/nonexistent/ssai-stow"
+      capabilities     = []
+      user_data        = "#cloud-config\n"
+      meta_data        = "instance-id: ssai\n"
+      app_gib          = 20
+      disk             = { vmware = { format = "ova", image = "r/ssai-disk@sha256:ab", os_gib = 22, image_gib = 40, disk_gib = 42, cloud_image = null } }
+      disk_file        = { path = "/d/ssai.ova", format = "ova", sha256 = "ab00000000000000000000000000000000000000000000000000000000000000", image_gib = 40, disk_gib = 42 }
+      size = {
+        cpus       = { min = 2, recommended = 4 }
+        memory_mib = { min = 4096, recommended = 8192 }
+        app_gib    = { min = 10, recommended = 20 }
+      }
+      firewall = { ssh_sources = ["203.0.113.0/24"], open_ports = [] }
+    }
+  }
+
+  assert {
+    condition     = output.urls.console == "https://console.ssai.example.com/"
+    error_message = "the box plans with a later installer named"
   }
 }

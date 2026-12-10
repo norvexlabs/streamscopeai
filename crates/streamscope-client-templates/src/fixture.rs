@@ -2055,10 +2055,10 @@ mod tests {
                 checked.push(format!("{}/{}", profile.id, t.title));
             }
         }
-        // Every MCP-capable profile has a template here: 14 profiles, 31 templates.
+        // Every MCP-capable profile has a template here: 15 profiles, 36 templates.
         let profiles: std::collections::BTreeSet<&str> =
             checked.iter().map(|c| c.split('/').next().unwrap_or_default()).collect();
-        assert_eq!((profiles.len(), checked.len()), (14, 31), "{checked:#?}");
+        assert_eq!((profiles.len(), checked.len()), (15, 36), "{checked:#?}");
     }
 
     /// Claude Code reads MCP servers only from `~/.claude.json` (user scope)
@@ -2381,6 +2381,79 @@ mod tests {
             }
         }
         assert_eq!(providers, ["openai-responses", "anthropic", "openai-chat"]);
+    }
+
+    /// Pi reads its providers from `~/.pi/agent/models.json` (`providers.<id>`:
+    /// `baseUrl`, `api`, `apiKey`, `models[]` with `id`, `reasoning`,
+    /// `input`, `contextWindow`, `maxTokens`), its default model from
+    /// `settings.json` (`defaultProvider`, `defaultModel`) and its servers from
+    /// `mcp.json` (`mcpServers.<name>`: `{command, args, env}` or `{url,
+    /// headers}`, `exposure`, `enabled`). The base URL is the SDK's: the
+    /// OpenAI ones append `/chat/completions` or `/responses` to a base ending
+    /// in `/v1`, the Anthropic one `/v1/messages` to the origin, and Pi's
+    /// Gemini client drops the SDK's version segment, so the base carries
+    /// `/v1beta`. Shapes from Pi's own docs and providers.
+    #[test]
+    fn pi_lists_every_route_under_one_provider_with_its_sdks_base_url() {
+        let profile = seed("pi");
+        let mut apis = Vec::new();
+        for t in &profile.templates {
+            let phs = validation_placeholders();
+            let ctx = t.title.clone();
+            assert!(t.project_filename.is_none(), "{ctx}: Pi has no project models file");
+            let body = crate::render::render(&t.body, t.format, &phs).expect("renders");
+            let doc: serde_json::Value = serde_json::from_str(&body).expect("json");
+            if !t.kind.needs_llm() {
+                assert_eq!(t.filename.as_deref(), Some("~/.pi/agent/mcp.json"), "{ctx}");
+                assert_eq!(doc["mcpServers"]["fs"]["url"], "https://gw.example.com/mcp/fs", "{ctx}");
+                assert!(t.companions.is_empty(), "{ctx}");
+                continue;
+            }
+            assert_eq!(t.filename.as_deref(), Some("~/.pi/agent/models.json"), "{ctx}");
+            let provider = &doc["providers"]["streamscope"];
+            let (api, base) = match t.protocol.as_deref() {
+                Some("chat_completions") => ("openai-completions", str_of(&phs, "base_url")),
+                Some("responses") => ("openai-responses", str_of(&phs, "base_url")),
+                Some("anthropic_messages") => ("anthropic-messages", str_of(&phs, "base_url")),
+                Some("google_gemini") => ("google-generative-ai", format!("{}/v1beta", str_of(&phs, "base_url"))),
+                other => panic!("{ctx}: no Pi api for {other:?}"),
+            };
+            assert_eq!(provider["api"], api, "{ctx}");
+            assert_eq!(provider["baseUrl"], base.as_str(), "{ctx}");
+            assert_eq!(provider["apiKey"], str_of(&phs, "api_key").as_str(), "{ctx}");
+            let models = provider["models"].as_array().expect("models");
+            let ids: Vec<&str> = models.iter().map(|m| m["id"].as_str().unwrap()).collect();
+            assert_eq!(ids, ["claude-sonnet-4-5", "claude-haiku-4-5"], "{ctx}: every route");
+            assert_eq!(models[0]["reasoning"], true, "{ctx}");
+            assert_eq!(models[0]["input"], serde_json::json!(["text", "image"]), "{ctx}");
+            assert_eq!(models[0]["contextWindow"], 200_000, "{ctx}");
+            assert_eq!(models[0]["maxTokens"], 8192, "{ctx}");
+            assert_eq!(t.keyed_arrays.get("/providers/streamscope/models").map(String::as_str), Some("id"), "{ctx}");
+            let companions = crate::companions::companion_files(t, &phs).expect("companions render");
+            let [settings, mcp] = companions.as_slice() else { panic!("{ctx}: settings.json and mcp.json") };
+            assert_eq!(settings.path.as_deref(), Some("~/.pi/agent/settings.json"), "{ctx}");
+            let settings: serde_json::Value = serde_json::from_str(&settings.body).expect("settings.json");
+            assert_eq!(settings["defaultProvider"], "streamscope", "{ctx}");
+            assert_eq!(settings["defaultModel"], str_of(&phs, "model_alias").as_str(), "{ctx}");
+            assert_eq!(settings["enableAnalytics"], false, "{ctx}");
+            assert_eq!(mcp.path.as_deref(), Some("~/.pi/agent/mcp.json"), "{ctx}");
+            let mcp_doc: serde_json::Value = serde_json::from_str(&mcp.body).expect("mcp.json");
+            for slug in ["fs", "web"] {
+                let server = &mcp_doc["mcpServers"][slug];
+                assert_eq!(server["url"], format!("https://gw.example.com/mcp/{slug}").as_str(), "{ctx}");
+                assert_eq!(server["headers"]["Authorization"], format!("Bearer <paste-your-{slug}-mcp-key-here>").as_str(), "{ctx}");
+                // Called by its own name, not from scripts.
+                assert_eq!(server["exposure"], "deferred", "{ctx}");
+                assert_eq!(server["enabled"], true, "{ctx}");
+            }
+            // No server: an empty servers file, still JSON; no limit known: none written.
+            let mut bare = validation_placeholders();
+            bare.remove("mcp_servers");
+            let companions = crate::companions::companion_files(t, &bare).expect("companions render");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&companions[1].body).expect("json"), serde_json::json!({}), "{ctx}");
+            apis.push(api);
+        }
+        assert_eq!(apis, ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]);
     }
 
     /// Replaces the constant at the former `companions.rs` vibe arm.
@@ -2877,6 +2950,9 @@ mod tests {
             "environment": env,
             "codemode": false,
         });
+        let pi = serde_json::json!({
+            "command": FIXTURE_LOCAL_COMMAND, "args": args, "env": env, "exposure": "deferred", "enabled": true,
+        });
         let continue_ = serde_json::json!({
             "name": "localfs", "type": "stdio", "command": FIXTURE_LOCAL_COMMAND, "args": args, "env": env,
         });
@@ -2914,6 +2990,11 @@ mod tests {
             ("freehand", 1, false, "/mcp_servers", &plain),
             ("freehand", 2, false, "/mcp_servers", &plain),
             ("freehand", 3, false, "/mcp_servers", &plain),
+            ("pi", 0, false, "/mcpServers", &pi),
+            ("pi", 1, false, "/mcpServers", &pi),
+            ("pi", 2, false, "/mcpServers", &pi),
+            ("pi", 3, false, "/mcpServers", &pi),
+            ("pi", 4, false, "/mcpServers", &pi),
         ];
         // A servers map is read by slug; an array of servers by its `name`.
         let entry = |servers: &serde_json::Value, slug: &str| -> Option<serde_json::Value> {
@@ -3111,6 +3192,11 @@ mod tests {
             ("crush", 1, false, Off::Member("/mcp", "disabled", json!(true), None)),
             ("crush", 2, false, Off::Member("/mcp", "disabled", json!(true), None)),
             ("vibe", 0, false, Off::Member("/mcp_servers", "disabled", json!(true), None)),
+            ("pi", 0, false, Off::Member("/mcpServers", "enabled", json!(false), Some(json!(true)))),
+            ("pi", 1, false, Off::Member("/mcpServers", "enabled", json!(false), Some(json!(true)))),
+            ("pi", 2, false, Off::Member("/mcpServers", "enabled", json!(false), Some(json!(true)))),
+            ("pi", 3, false, Off::Member("/mcpServers", "enabled", json!(false), Some(json!(true)))),
+            ("pi", 4, false, Off::Member("/mcpServers", "enabled", json!(false), Some(json!(true)))),
             ("gemini-cli", 0, false, Off::List("/mcp/excluded")),
             ("gemini-cli", 0, true, Off::List("/mcp/excluded")),
             ("gemini-cli", 1, false, Off::List("/mcp/excluded")),

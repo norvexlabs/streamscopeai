@@ -2077,7 +2077,7 @@ configuration.
   slug for the same client is refused.
 - **Which clients can be given one.** Claude Code (in a project: the server is written to the
   project's own MCP file, so provision it from inside the project), Claude Desktop, Cursor, Cline,
-  Codex, Continue, Crush, FreeHand, Gemini CLI, Goose, Mistral Vibe, OpenCode and Qwen Code. Aider, Zed and
+  Codex, Continue, Crush, FreeHand, Gemini CLI, Goose, Mistral Vibe, OpenCode, Pi and Qwen Code. Aider, Zed and
   the curl / SDK snippets take no MCP server; Open Code Review takes only the gateway's (it reads a
   local server's variables as one list, which a re-provision would rewrite over your pasted values); Claude Code outside a project, and its MCP-only
   setups, register servers with a command of their own rather than a file, and are not given
@@ -3001,8 +3001,10 @@ Identifies the **AI clients/apps** hitting the gateway and serves them per-app o
   decides how a request is recognised, in this order: an `X-App-Id` header the client sends names the
   app outright; otherwise its Referer, then its User-Agent, is matched against each app's patterns;
   and only when none of those matched is the opening of the request's system prompt matched against
-  the app's **system prompt patterns**. That last signal is what recognises clients that send no
-  User-Agent (Goose) or a generic one (the Continue CLI, Aider, FreeHand on its Anthropic variant). Patterns match ignoring the case of
+  the app's **system prompt patterns** (on the OpenAI Responses API, its `instructions`, or else its
+  leading system and developer messages — a turn that continues a conversation stored upstream
+  (`previous_response_id`) without resending them is not recognised this way). That last signal is what recognises clients that send no
+  User-Agent (Goose), a generic one (the Continue CLI, Aider, FreeHand on its Anthropic variant) or one no pattern can tell apart from others' (Pi). Patterns match ignoring the case of
   plain (ASCII) letters; a system prompt pattern is one sentence per line, at least 12 characters (a shorter one would claim
   other clients' traffic), and should be a phrase only that client's prompt opens with — its name,
   typically. Add or edit an app with **+ Add App** / **Edit**; the new patterns name traffic from

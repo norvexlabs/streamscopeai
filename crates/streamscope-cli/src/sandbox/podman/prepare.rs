@@ -762,7 +762,7 @@ const ENGINE_INSTALL: &str = "if ! command -v dockerd >/dev/null 2>&1; then \
     fi; \
   fi";
 
-/// Where the layer puts the pinned tools (ripgrep, uv): LAST on the agent's
+/// Where the layer puts the pinned tools (ripgrep, fd, uv): LAST on the agent's
 /// `PATH`, so an image's own copy of each wins.
 pub const TOOLS_BIN: &str = "/opt/ssai-agent/tools/bin";
 /// The build context's folder holding them.
@@ -780,7 +780,7 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 /// running it on the layer's Node; that Node is last on `PATH`, so the
 /// project's own `node` wins and an image without one still has `node`,
 /// `npm` and `npx` (an `npx` MCP server, say); the tools after it, so an
-/// image's own `rg` or `uv` wins.
+/// image's own `rg`, `fd` or `uv` wins.
 ///
 /// The client's `npm install` trusts the baked bundle beside the image's own
 /// `NODE_EXTRA_CA_CERTS`, which Node would otherwise drop (it reads one such

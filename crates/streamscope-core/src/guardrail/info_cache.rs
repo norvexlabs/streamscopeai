@@ -506,6 +506,8 @@ mod tests {
         invalidate(&url);
         let started = Instant::now();
         assert!(discover(&reqwest::Client::new(), &url).await.is_some());
-        assert!(started.elapsed() < Duration::from_millis(100), "{:?}", started.elapsed());
+        // A refresh is cut at INFO_TIMEOUT: an answer well under it never waited on one. Half of it
+        // is wide of a loaded machine's scheduling (a workspace's tests beside another's).
+        assert!(started.elapsed() < INFO_TIMEOUT / 2, "{:?}", started.elapsed());
     }
 }

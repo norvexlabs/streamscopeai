@@ -237,6 +237,19 @@ fn workspace(config: &config::DockerConfig, root: &Path) -> String {
     config.workspace_folder.clone().unwrap_or_else(|| root.to_string_lossy().into_owned())
 }
 
+/// Where in the container `cwd` is, the project at `root` mounted at
+/// `workspace`: the same place under it; the workspace itself for a folder
+/// outside the project. A run's client and `ssai sandbox exec`'s command
+/// start there alike — a tool keying what it keeps by the folder (sessions
+/// per project) finds in one what it kept in the other.
+fn container_cwd(workspace: &str, root: &Path, cwd: &Path) -> String {
+    match cwd.strip_prefix(root) {
+        Ok(rel) if rel.as_os_str().is_empty() => workspace.to_string(),
+        Ok(rel) => format!("{}/{}", workspace.trim_end_matches('/'), rel.display()),
+        Err(_) => workspace.to_string(),
+    }
+}
+
 /// A run's private files, removed when dropped. Its record — the run dir
 /// (read-only in the container), and the project, container root and owner
 /// a later run reads when this one was killed before its sweep — lives under
@@ -399,15 +412,11 @@ async fn run_container(
 ) -> Result<i32> {
     let root = &spec.project_root;
     let workspace = workspace(config, root);
-    let cwd = match spec.cwd.strip_prefix(root) {
-        Ok(rel) if rel.as_os_str().is_empty() => workspace.clone(),
-        Ok(rel) => format!("{}/{}", workspace.trim_end_matches('/'), rel.display()),
-        Err(_) => workspace.clone(),
-    };
+    let cwd = container_cwd(&workspace, root, &spec.cwd);
     let home = prepared.user.home.clone();
     check_mount_paths(&workspace, &home)?;
     let key = project_key(root);
-    let planned = state::plan(spec, &key, &home, &run.run)?;
+    let planned = state::plan(spec, &key, &home, &run.run, &state::Places { workspace: workspace.clone(), cwd: cwd.clone() })?;
     if verbose {
         for (volume, at) in &planned.volumes {
             crate::say!(detail, "kept between this project's runs: {at} (volume {volume})");
@@ -767,6 +776,7 @@ async fn run_container(
         run_dir: run.run.clone(),
         sock_dir: run.sock.clone(),
         files,
+        writable: planned.writable.clone(),
         home_volume: home_volume(&key, &spec.command),
         home,
         state_volumes: planned.volumes.clone(),
@@ -1140,18 +1150,20 @@ fn check_mount_paths(workspace: &str, home: &str) -> Result<()> {
         );
     }
     // The state volumes, per client, keyed by the project (`state`).
-    if config::overlaps(workspace, state::MOUNT) || config::overlaps(home, state::MOUNT) {
-        bail!(
-            "the workspace path {workspace} or the agent's home {home} overlaps {}, where the sandbox keeps the \
-             tools' state — name another `workspaceFolder`",
-            state::MOUNT
-        );
+    for (mount, what) in [(state::MOUNT, "the tools' state"), (state::RUN_HOME_MOUNT, "a tool's files for the run")] {
+        if config::overlaps(workspace, mount) || config::overlaps(home, mount) {
+            bail!(
+                "the workspace path {workspace} or the agent's home {home} overlaps {mount}, where the sandbox keeps \
+                 {what} — name another `workspaceFolder`"
+            );
+        }
     }
     Ok(())
 }
 
 /// `ssai sandbox exec`: run `argv` as `command`'s agent in the project at
-/// `root` — its image and user, its home volume and every client's state
+/// `root`, in the container's folder for `cwd` as a run starts its client
+/// there ([`container_cwd`]) — its image and user, its home volume and every client's state
 /// volume mounted where a run mounts them, the project's limits; no network,
 /// no guard, no engine, the project read-only, and none of a run's settings
 /// (environment, provisioned files): a look at the files. Refused before the
@@ -1161,6 +1173,7 @@ fn check_mount_paths(workspace: &str, home: &str) -> Result<()> {
 /// command's exit code.
 pub fn exec(
     root: &Path,
+    cwd: &Path,
     command: &str,
     default_image: Option<&streamscope_client_templates::sandbox_image::DefaultImage>,
     argv: Vec<String>,
@@ -1189,10 +1202,11 @@ pub fn exec(
     let npm = super::profiles::agent_for(command).and_then(|a| a.npm_package);
     let prepared = prepare::prepare(root, &config, command, npm, false)?;
     let prefix = format!("{}{key}-", state::VOLUME_PREFIX);
-    let state_volumes = names
+    let state_volumes: Vec<(String, String)> = names
         .iter()
         .filter_map(|n| n.strip_prefix(&prefix).map(|client| (n.clone(), format!("{}/{client}", state::MOUNT))))
         .collect();
+    let state_env = exec_state_env(names.iter().filter_map(|n| n.strip_prefix(&prefix)));
     let workspace = workspace(&config, root);
     check_mount_paths(&workspace, &prepared.user.home)?;
     let facts = plan::ExecFacts {
@@ -1200,10 +1214,12 @@ pub fn exec(
         uid: prepared.user.uid,
         gid: prepared.user.gid,
         project: root.to_path_buf(),
+        cwd: container_cwd(&workspace, root, cwd),
         workspace,
         home_volume,
         home: prepared.user.home,
         state_volumes,
+        env: state_env,
         tty: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         limits: config.limits.clone(),
         command: argv,
@@ -1215,6 +1231,23 @@ pub fn exec(
     // Killed by a signal: 128 + its number, as a shell reports it.
     use std::os::unix::process::ExitStatusExt;
     Ok(status.code().or_else(|| status.signal().map(|n| 128 + n)).unwrap_or(1))
+}
+
+/// The variables a run gives each client whose state volume `clients`
+/// names, moving its state into the volume (its row's `vars`): a command of
+/// `ssai sandbox exec` finds each client's files where a run of it does. A
+/// client that keeps its files in a folder of the run (`run_home`) has none:
+/// no run folder outlives the run.
+fn exec_state_env<'a>(clients: impl Iterator<Item = &'a str>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for client in clients {
+        let Some(row) = super::profiles::agent_for(client).and_then(|a| a.container) else { continue };
+        let mount = format!("{}/{client}", state::MOUNT);
+        for (var, rel) in row.vars {
+            out.push((var.to_string(), if rel.is_empty() { mount.clone() } else { format!("{mount}/{rel}") }));
+        }
+    }
+    out
 }
 
 /// Every podman volume of this user, by name.
@@ -1376,6 +1409,32 @@ pub fn prune(state: &super::StatePrune) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_gives_each_client_with_state_the_variables_a_run_gives_it() {
+        let env = exec_state_env(["codex", "opencode", "pi", "no-such-client"].into_iter());
+        let codex = super::super::profiles::agent_for("codex").and_then(|a| a.container).expect("codex row");
+        // Each client's own row, under its own mount; a client its row moves
+        // by links only (OpenCode) and an unknown one add nothing.
+        for (var, rel) in codex.vars {
+            let want = if rel.is_empty() { "/ssai-state/codex".to_string() } else { format!("/ssai-state/codex/{rel}") };
+            assert!(env.contains(&(var.to_string(), want)), "{var} in {env:?}");
+        }
+        assert!(env.contains(&("PI_CODING_AGENT_DIR".to_string(), "/ssai-state/pi".to_string())), "{env:?}");
+        assert!(!codex.vars.is_empty(), "the positive control names a variable");
+        assert!(env.iter().all(|(_, v)| v.starts_with("/ssai-state/codex") || v.starts_with("/ssai-state/pi")), "{env:?}");
+    }
+
+    #[test]
+    fn a_command_starts_where_the_developers_folder_is_in_the_container() {
+        let root = Path::new("/home/dev/app");
+        let at = |cwd: &str| container_cwd("/workspaces/app/", root, Path::new(cwd));
+        assert_eq!(at("/home/dev/app"), "/workspaces/app/");
+        assert_eq!(at("/home/dev/app/src/lib"), "/workspaces/app/src/lib");
+        // Outside the project (a sibling sharing its prefix included): the workspace.
+        assert_eq!(at("/home/dev/application"), "/workspaces/app/");
+        assert_eq!(at("/home/dev"), "/workspaces/app/");
+    }
 
 
     #[test]

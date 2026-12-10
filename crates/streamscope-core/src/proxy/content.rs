@@ -42,6 +42,12 @@ pub struct RequestContent {
     pub tools: Option<serde_json::Value>,
     pub params: Option<serde_json::Value>,
     pub system_prompt: Option<String>,
+    /// A Responses request without `instructions`: the text of its leading
+    /// `system` and `developer` input messages, the spec's instruction tier
+    /// (`instructions` is "a system (or developer) message inserted into the
+    /// model's context"). Read only through [`RequestContent::detection_prompt`];
+    /// never stored.
+    leading_instructions: Option<String>,
     /// The session-link hash of each message — volatile parts and cache
     /// breakpoints left out. Links turns and keys the inbound guardrail's
     /// record; never a content-store key ([`stored_message_key`] is).
@@ -674,6 +680,15 @@ fn strip_provenance(blocks: &mut serde_json::Value) {
 }
 
 impl RequestContent {
+    /// What the system-prompt tier of app detection reads: the system
+    /// prompt, else (a Responses request without `instructions`) its leading
+    /// `system` and `developer` input messages. Stateless: a continuation
+    /// that names its stored conversation (`previous_response_id`) and resends
+    /// none of them has none.
+    pub fn detection_prompt(&self) -> Option<&str> {
+        self.system_prompt.as_deref().filter(|p| !p.is_empty()).or(self.leading_instructions.as_deref())
+    }
+
     /// One key per conversation item, aligned with `link_hashes`, naming
     /// its exact text — what the inbound guardrail's record of what it
     /// screened is keyed by: the item's `link_hashes` entry where that
@@ -1301,40 +1316,58 @@ const CONTEXT_BLOCK_TAGS: &[(&str, &str)] = &[
 
 /// `text` without its [`CONTEXT_BLOCK_TAGS`] blocks: each from an opening tag
 /// at the start of a line of what is kept (spaces and tabs before it allowed)
-/// through its first close; an opening never closed is kept, as prose, with
-/// everything after it. One pass over the text per tag, borrowed when it holds
-/// no opening tag.
+/// through its first close; an opening never closed is kept, as prose (and
+/// its tag is looked for no further: no close follows a later one). One pass over
+/// the text as it came, the earliest opening first — a block inside another
+/// goes with it, and a removal never joins its neighbours into an opening or
+/// a close the text did not hold. Borrowed when nothing is removed.
 fn strip_context_blocks(text: &str) -> std::borrow::Cow<'_, str> {
-    let mut text = std::borrow::Cow::Borrowed(text);
-    for &(open, close) in CONTEXT_BLOCK_TAGS {
-        if !text.contains(open) {
+    if !CONTEXT_BLOCK_TAGS.iter().any(|(open, _)| text.contains(open)) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let (mut cursor, mut from) = (0, 0);
+    // Each tag's next opening at or after `from`, searched again only once
+    // `from` passed it — every tag's openings are walked once, so the pass
+    // stays linear; `None`: no opening of it is left to take (or it was
+    // found unclosed: no close follows a later one either).
+    let mut ahead: Vec<Option<usize>> = CONTEXT_BLOCK_TAGS.iter().map(|(open, _)| text.find(open)).collect();
+    loop {
+        for (slot, &(open, _)) in ahead.iter_mut().zip(CONTEXT_BLOCK_TAGS) {
+            if let Some(at) = *slot
+                && at < from
+            {
+                *slot = text[from..].find(open).map(|f| from + f);
+            }
+        }
+        let Some((i, at)) = ahead.iter().enumerate().filter_map(|(i, a)| a.map(|at| (i, at))).min_by_key(|&(_, at)| at) else {
+            break;
+        };
+        let (open, close) = CONTEXT_BLOCK_TAGS[i];
+        let before = text[cursor..at].trim_end_matches([' ', '\t']);
+        let line_start = if before.is_empty() {
+            let kept = out.trim_end_matches([' ', '\t']);
+            kept.is_empty() || kept.ends_with('\n')
+        } else {
+            before.ends_with('\n')
+        };
+        if !line_start {
+            ahead[i] = text[at + open.len()..].find(open).map(|f| at + open.len() + f);
             continue;
         }
-        let mut out = String::with_capacity(text.len());
-        let (mut cursor, mut from) = (0, 0);
-        while let Some(found) = text[from..].find(open) {
-            let at = from + found;
-            let before = text[cursor..at].trim_end_matches([' ', '\t']);
-            let line_start = if before.is_empty() {
-                let kept = out.trim_end_matches([' ', '\t']);
-                kept.is_empty() || kept.ends_with('\n')
-            } else {
-                before.ends_with('\n')
-            };
-            if !line_start {
-                from = at + open.len();
-                continue;
-            }
-            // No close after this opening: none after a later one either.
-            let Some(end) = text[at..].find(close) else { break };
-            out.push_str(&text[cursor..at]);
-            cursor = at + end + close.len();
-            from = cursor;
-        }
-        out.push_str(&text[cursor..]);
-        text = std::borrow::Cow::Owned(out);
+        let Some(end) = text[at..].find(close) else {
+            ahead[i] = None;
+            continue;
+        };
+        out.push_str(&text[cursor..at]);
+        cursor = at + end + close.len();
+        from = cursor;
     }
-    text
+    if cursor == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[cursor..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// The prompt a session is titled by, from one text of a user message: `None`
@@ -1570,6 +1603,62 @@ fn gemini_may_have_media(contents: &[crate::api::gemini::GeminiContent]) -> bool
     })
 }
 
+/// A Responses input item as [`leading_instructions`] reads it: its `type`,
+/// its role and its text parts.
+type InputItemView<'a> = (Option<&'a serde_json::Value>, Option<&'a str>, Vec<&'a str>);
+
+/// The text of a Responses input's leading `system` and `developer`
+/// messages — none past the first item that is not one (another role, or an
+/// item of another type); a message's parts joined by a space and messages by
+/// a blank line, empty ones left out, as a Chat system prompt is. Read in
+/// place, and only up to what the prompt tier reads
+/// ([`crate::middleware::attribution::SYSTEM_PROMPT_MATCH_WINDOW_CHARS`]).
+fn leading_instructions(input: &ResponseInput) -> Option<String> {
+    use crate::middleware::attribution::SYSTEM_PROMPT_MATCH_WINDOW_CHARS as WINDOW;
+    let instructing = |kind: Option<&serde_json::Value>, role: Option<&str>| {
+        kind.is_none_or(|t| t == "message") && role.is_some_and(|r| matches!(r, "system" | "developer"))
+    };
+    let items: Box<dyn Iterator<Item = InputItemView<'_>> + '_> = match input {
+        ResponseInput::Text(_) => Box::new(std::iter::empty()),
+        ResponseInput::Messages(msgs) => Box::new(msgs.iter().map(|m| {
+            let parts = match &m.content {
+                MessageContent::Text(text) => vec![text.as_str()],
+                MessageContent::Parts(parts) => parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        crate::api::domain::ContentPart::Text { text, .. } => Some(text.as_str()),
+                        crate::api::domain::ContentPart::Unknown(v) => v.get("text").and_then(|t| t.as_str()),
+                        _ => None,
+                    })
+                    .collect(),
+            };
+            (m.extra.get("type"), Some(m.role.as_str()), parts)
+        })),
+        ResponseInput::Raw(items) => Box::new(items.iter().map(|item| {
+            let parts = match item.get("content") {
+                Some(serde_json::Value::String(text)) => vec![text.as_str()],
+                Some(serde_json::Value::Array(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect(),
+                _ => Vec::new(),
+            };
+            (item.get("type"), item.get("role").and_then(|r| r.as_str()), parts)
+        })),
+    };
+    let mut out = String::new();
+    for (kind, role, parts) in items {
+        if !instructing(kind, role) || out.len() >= WINDOW * 4 {
+            break;
+        }
+        let text = parts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&text);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Extract content from a request before transforms are applied.
 /// `body_size` is the raw HTTP body length (avoids re-serializing just to measure size).
 pub fn extract_request_content(api_request: &ApiRequest, body_size: usize) -> RequestContent {
@@ -1691,6 +1780,7 @@ pub fn extract_request_content(api_request: &ApiRequest, body_size: usize) -> Re
                 media_scan_needed,
                 tools,
                 params,
+                leading_instructions: None,
                 system_prompt,
                 link_hashes: message_hashes,
                 hash_exact: exact,
@@ -1833,6 +1923,11 @@ pub fn extract_request_content(api_request: &ApiRequest, body_size: usize) -> Re
                 media_scan_needed,
                 tools,
                 params,
+                leading_instructions: if system_prompt.as_deref().is_some_and(|p| !p.is_empty()) {
+                    None
+                } else {
+                    leading_instructions(&req.input)
+                },
                 system_prompt,
                 link_hashes: message_hashes,
                 hash_exact: exact,
@@ -1916,6 +2011,7 @@ pub fn extract_request_content(api_request: &ApiRequest, body_size: usize) -> Re
                 media_scan_needed,
                 tools,
                 params,
+                leading_instructions: None,
                 system_prompt,
                 link_hashes: message_hashes,
                 hash_exact: exact,
@@ -1999,6 +2095,7 @@ pub fn extract_request_content(api_request: &ApiRequest, body_size: usize) -> Re
                 media_scan_needed,
                 tools,
                 params,
+                leading_instructions: None,
                 system_prompt,
                 link_hashes: message_hashes,
                 hash_exact: exact,
@@ -3708,6 +3805,92 @@ mod tests {
         assert!(!is_injected_content("What is 2+2?"));
     }
 
+    /// App detection reads a Responses request's instructions, or else its
+    /// leading `system` and `developer` input messages — the spec's
+    /// instruction tier, where Pi sends its system prompt — and never one
+    /// after the first message of another role. The captured system prompt is
+    /// `instructions` alone, as before.
+    #[test]
+    fn a_responses_detection_prompt_is_its_instructions_or_leading_system_and_developer_messages() {
+        let prompt = |body: serde_json::Value| {
+            let req: crate::api::responses::ResponsesRequest = serde_json::from_value(body).unwrap();
+            let c = extract_request_content(&ApiRequest::Responses(req), 0);
+            (c.detection_prompt().map(str::to_string), c.system_prompt)
+        };
+        let pi = "You are a coding assistant running inside pi, a coding agent harness.";
+        let (detect, system) = prompt(serde_json::json!({"model": "m", "input": [
+            {"role": "developer", "content": pi},
+            {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "More rules."}]},
+            {"role": "user", "content": "Print OK."},
+        ]}));
+        assert_eq!(detect.as_deref(), Some(&*format!("{pi}\n\nMore rules.")));
+        assert_eq!(system, None, "the captured system prompt is `instructions` alone");
+        // Instructions given: they are the prompt.
+        let (detect, system) = prompt(serde_json::json!({"model": "m", "instructions": "Be brief.", "input": [
+            {"role": "developer", "content": pi},
+        ]}));
+        assert_eq!((detect.as_deref(), system.as_deref()), (Some("Be brief."), Some("Be brief.")));
+        // A developer message after the user's is not the system prompt; a
+        // plain text input has none.
+        let (detect, _) = prompt(serde_json::json!({"model": "m", "input": [
+            {"role": "user", "content": "Print OK."},
+            {"role": "developer", "content": pi},
+        ]}));
+        assert_eq!(detect, None);
+        assert_eq!(prompt(serde_json::json!({"model": "m", "input": "Print OK."})).0, None);
+        // An item of another type first (a reasoning item, a reference) ends
+        // the leading run; so does a system-role item of another type.
+        for first in [
+            serde_json::json!({"type": "reasoning", "id": "r1", "summary": []}),
+            serde_json::json!({"type": "item_reference", "id": "m1"}),
+            serde_json::json!({"type": "function_call_output", "role": "developer", "call_id": "c", "output": "x"}),
+        ] {
+            let (detect, _) = prompt(serde_json::json!({"model": "m", "input": [first.clone(), {"role": "developer", "content": pi}]}));
+            assert_eq!(detect, None, "{first}");
+        }
+        // Empty instructions are none: the leading messages count. Empty
+        // texts are left out, as a Chat system prompt leaves them.
+        let (detect, _) = prompt(serde_json::json!({"model": "m", "instructions": "", "input": [
+            {"role": "developer", "content": ""},
+            {"role": "developer", "content": pi},
+        ]}));
+        assert_eq!(detect.as_deref(), Some(pi));
+        // A tool round-trip in the input (a call and its output): the
+        // leading message is still the prompt; a message's parts join with a
+        // space, as Chat's do.
+        let (detect, _) = prompt(serde_json::json!({"model": "m", "input": [
+            {"type": "message", "role": "developer", "content": [
+                {"type": "input_text", "text": "You are a coding assistant running"},
+                {"type": "input_text", "text": "inside pi, a coding agent harness."},
+            ]},
+            {"role": "user", "content": "List the files."},
+            {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "a.txt"},
+        ]}));
+        assert_eq!(detect.as_deref(), Some(pi));
+        // A system-role item of another type first, among messages alone: not one.
+        let (detect, _) = prompt(serde_json::json!({"model": "m", "input": [
+            {"type": "custom", "role": "developer", "content": pi},
+            {"role": "user", "content": "hi"},
+        ]}));
+        assert_eq!(detect, None);
+        // Read no further than the prompt tier does.
+        let long = "x".repeat(10_000);
+        let (detect, _) = prompt(serde_json::json!({"model": "m", "input": [
+            {"role": "developer", "content": pi}, {"role": "developer", "content": long.clone()},
+            {"role": "developer", "content": long.clone()}, {"role": "developer", "content": "the last"},
+        ]}));
+        let detect = detect.unwrap();
+        assert!(detect.starts_with(pi) && !detect.ends_with("the last"), "{}", detect.len());
+        // Another protocol: the system prompt itself.
+        let chat: crate::api::chat::ChatCompletionsRequest = serde_json::from_value(serde_json::json!({"model": "m", "messages": [
+            {"role": "system", "content": pi}, {"role": "user", "content": "hi"},
+        ]})).unwrap();
+        let c = extract_request_content(&ApiRequest::ChatCompletions(chat), 0);
+        assert_eq!(c.detection_prompt(), c.system_prompt.as_deref());
+        assert!(c.detection_prompt().is_some());
+    }
+
     /// Codex sends every message as a list of `input_text` parts and opens with
     /// injected user messages — the repository's AGENTS.md, then an
     /// `<environment_context>`; the session is titled by the first prompt the
@@ -4002,6 +4185,26 @@ mod tests {
     }
 
     use proptest::strategy::Strategy as _;
+
+    /// Every tag's openings are walked once: a megabyte of openings no line
+    /// starts, beside tags it never holds, ends in one pass, kept whole.
+    #[test]
+    fn a_long_text_of_openings_is_one_pass() {
+        let text = "x<system_reminder>".repeat(60_000);
+        assert!(matches!(strip_context_blocks(&text), std::borrow::Cow::Borrowed(t) if t == text));
+    }
+
+    /// A block inside another is removed with it: no removal joins the text
+    /// around it into an opening or a close the text did not hold.
+    #[test]
+    fn a_block_inside_another_goes_with_it() {
+        let text = "ask\n<context>\n<environment>\n<system_reminder>r</system_reminder></context>\n</context>after";
+        assert_eq!(strip_context_blocks(text), "ask\nafter");
+        // Positive control beside an unclosed block: the other tags' blocks
+        // after it are still removed, and it is kept as prose.
+        let text = "a\n<turn-context>open\n<system_reminder>r</system_reminder>b";
+        assert_eq!(strip_context_blocks(text), "a\n<turn-context>open\nb");
+    }
 
     proptest::proptest! {
         /// A text holding no opening tag is returned as it is, borrowed.

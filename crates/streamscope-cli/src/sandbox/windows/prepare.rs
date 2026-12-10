@@ -366,10 +366,29 @@ fn last<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
 /// A value of the profile table's Windows column: `~` or `~/…` in the
 /// profile, `%APPDATA%/…` in the roaming folder (`None` when it is not known).
 fn anchored(value: &str, host: &Host) -> Option<PathBuf> {
+    anchored_in(value, host.profile, host.appdata)
+}
+
+/// [`anchored`] from the developer's `profile` and `%APPDATA%`.
+fn anchored_in(value: &str, profile: &Path, appdata: Option<&Path>) -> Option<PathBuf> {
     if let Some(rest) = value.strip_prefix("%APPDATA%/") {
-        return host.appdata.map(|base| in_folder(base, rest));
+        return appdata.map(|base| in_folder(base, rest));
     }
-    Some(in_folder(host.profile, value.trim_start_matches('~')))
+    Some(in_folder(profile, value.trim_start_matches('~')))
+}
+
+/// The configuration variables of `agent`'s Windows column as a run sets them
+/// when it names none ([`prepare`]): each at its value among the developer's
+/// folders. Nothing is created, seeded or granted — `ssai sandbox exec`
+/// reaches what a run of the client granted; a value not known on this
+/// computer is left out.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn config_vars(agent: &AgentProfile, profile: &Path, appdata: Option<&Path>) -> Vec<(String, String)> {
+    agent
+        .windows_config
+        .iter()
+        .filter_map(|c| anchored_in(c.value, profile, appdata).map(|v| (c.var.to_string(), v.to_string_lossy().into_owned())))
+        .collect()
 }
 
 /// `rel` (`/`-separated) under `base`.
@@ -418,22 +437,32 @@ fn seed(path: &Path, key: &str) -> Result<()> {
 /// already sets. The trust is the sandbox account's alone, in a project it
 /// may write.
 fn trust_in_git(spec: &mut LaunchSpec) -> Result<()> {
-    let project = protect::resolve(&spec.project_root);
-    let root = git_path(&spec.project_root);
+    let vars = git_trust_vars(&spec.env, &spec.project_root)?;
+    spec.env.extend(vars);
+    Ok(())
+}
+
+/// The `GIT_CONFIG_*` variables trusting the project at `root` as
+/// [`trust_in_git`] says, numbered after the `GIT_CONFIG_COUNT` of `env`
+/// (the last one there wins, as in the environment).
+pub(super) fn git_trust_vars(env: &[(String, String)], root: &Path) -> Result<Vec<(String, String)>> {
+    let project = protect::resolve(root);
+    let root = git_path(root);
     let trusted: Vec<String> = std::iter::once(root.clone())
         .chain(project.extra_rw.iter().map(|p| git_path(p)))
         .chain(std::iter::once(format!("{}/*", root.trim_end_matches('/'))))
         .collect();
-    let start = match last(&spec.env, "GIT_CONFIG_COUNT").map(str::trim) {
+    let start = match last(env, "GIT_CONFIG_COUNT").map(str::trim) {
         None | Some("") => 0,
         Some(n) => n.parse::<usize>().with_context(|| format!("GIT_CONFIG_COUNT={n:?} is not a count"))?,
     };
+    let mut out = Vec::with_capacity(trusted.len() * 2 + 1);
     for (i, dir) in trusted.iter().enumerate() {
-        spec.env.push((format!("GIT_CONFIG_KEY_{}", start + i), "safe.directory".to_string()));
-        spec.env.push((format!("GIT_CONFIG_VALUE_{}", start + i), dir.clone()));
+        out.push((format!("GIT_CONFIG_KEY_{}", start + i), "safe.directory".to_string()));
+        out.push((format!("GIT_CONFIG_VALUE_{}", start + i), dir.clone()));
     }
-    spec.env.push(("GIT_CONFIG_COUNT".to_string(), (start + trusted.len()).to_string()));
-    Ok(())
+    out.push(("GIT_CONFIG_COUNT".to_string(), (start + trusted.len()).to_string()));
+    Ok(out)
 }
 
 /// The account's own global git configuration is empty, so git would make
@@ -614,6 +643,23 @@ fn under(path: &Path, profile: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_gives_a_client_the_folders_a_run_of_it_names() {
+        let profile = Path::new(r"C:\Users\dev");
+        let appdata = Path::new(r"C:\Users\dev\AppData\Roaming");
+        let of = |name: &str, appdata: Option<&Path>| {
+            config_vars(crate::sandbox::profiles::agent_for(name).expect("known"), profile, appdata)
+        };
+        assert_eq!(of("codex", Some(appdata)), [("CODEX_HOME".to_string(), profile.join(".codex").to_string_lossy().into_owned())]);
+        assert_eq!(
+            of("goose", Some(appdata)),
+            [("GOOSE_PATH_ROOT".to_string(), appdata.join("Block").join("goose").to_string_lossy().into_owned())]
+        );
+        // `~` alone is the profile; a value under an unknown %APPDATA% is left out.
+        assert_eq!(of("gemini", None), [("GEMINI_CLI_HOME".to_string(), profile.to_string_lossy().into_owned())]);
+        assert!(of("goose", None).is_empty());
+    }
     use crate::sandbox::profiles::agent_for;
 
     fn scratch(name: &str) -> PathBuf {

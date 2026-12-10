@@ -1257,6 +1257,7 @@ mod runtime_tests {
             ("aider", "python"),
             ("vibe", "python"),
             ("freehand", "python"),
+            ("pi", "node"),
             ("ocr", "node"),
             ("open-code-review", "node"),
             ("opencode", "node"),

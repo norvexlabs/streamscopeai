@@ -701,12 +701,12 @@ mod tests {
     use serde_json::json;
 
     fn with_test_secret<R>(f: impl FnOnce() -> R) -> R {
-        // Tests must observe a stable ENCRYPTION_KEY. The module under test
-        // uses the OnceLock cache in `crate::crypto`, so the first test that
-        // sets the env var wins — subsequent tests inherit it. Set unconditionally
-        // to keep tests order-independent in isolation.
-        // SAFETY: tests run single-threaded by default; this is a `cargo test`
-        // process whose env is private to this crate.
+        // Tests must observe a stable ENCRYPTION_KEY: `crate::crypto` caches the
+        // first key it finds (never its absence), so every setter in a test
+        // binary sets this one value.
+        // SAFETY: std serialises `set_var` against every `var`, and every setter
+        // in this binary writes the same value; nothing here calls getenv
+        // outside std.
         unsafe {
             std::env::set_var("ENCRYPTION_KEY", "test-mcp-token-secret-very-long");
         }

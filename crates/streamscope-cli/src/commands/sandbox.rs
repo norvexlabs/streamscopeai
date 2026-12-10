@@ -62,15 +62,19 @@ pub enum SandboxCommand {
         host: Option<String>,
     },
     /// Run one command as the sandbox runs a client, to look at or tidy what
-    /// it keeps there (its sessions, its database, its logs). Windows: as
-    /// the sandbox account, in its profile. Linux: as `--client`'s agent in
-    /// this project's docker sandbox — its image, home and the tools' state,
-    /// with no network. Exits with the command's code. Elsewhere the native
+    /// it keeps there (its sessions, its database, its logs), in the current
+    /// folder as a run starts there. Windows: as the sandbox account, git
+    /// trusting the project (in the account's profile when no project
+    /// granted to it holds the folder), with `--client`'s variables. Linux: as `--client`'s agent in this
+    /// project's docker sandbox — its image, home and the tools' state, with
+    /// no network. Exits with the command's code. Elsewhere the native
     /// sandbox runs clients as you: their files are yours to reach directly.
     Exec {
-        /// Linux (docker sandbox): the client — its id or launch command
-        /// (e.g. `opencode`), as provisioned here — whose agent runs the
-        /// command.
+        /// The client — its id or launch command (e.g. `opencode`) — whose
+        /// run the command is started as. Linux (docker sandbox, required):
+        /// as provisioned here, whose agent runs the command, with every
+        /// client's state where a run finds it. Windows: optional, the
+        /// variables a run of it is given (where it keeps its files).
         #[arg(long)]
         client: Option<String>,
         /// The gateway, when several are provisioned (origin or origin#slug),
@@ -206,11 +210,20 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
 /// `ssai sandbox exec` on this platform; the command's exit code.
 #[cfg(windows)]
 async fn exec(client: Option<String>, host: Option<String>, command: Vec<String>) -> Result<i32> {
-    // One account runs every client: there is no client to choose.
-    if client.is_some() || host.is_some() {
-        bail!("on Windows the sandbox account runs every client — leave out --client and --host");
+    use anyhow::Context as _;
+    // One account runs every client: a client named only gives the command
+    // the variables a run of it is given (its folders among yours).
+    if host.is_some() {
+        bail!("on Windows the sandbox account runs every client — leave out --host");
     }
-    crate::sandbox::windows::exec::exec(command).await
+    let agent = match client {
+        Some(name) => Some(
+            crate::sandbox::profiles::agent_for(&name)
+                .with_context(|| format!("{name} is not a client the sandbox knows — name one such as `opencode`"))?,
+        ),
+        None => None,
+    };
+    crate::sandbox::windows::exec::exec(command, super::run::current_folder()?, agent).await
 }
 
 /// `ssai sandbox exec` on this platform; the command's exit code.
@@ -220,7 +233,8 @@ async fn exec(client: Option<String>, host: Option<String>, command: Vec<String>
         bail!("name the client whose docker sandbox runs the command: --client <client> (e.g. `opencode`)");
     };
     let (root, launch, default_image) = super::run::sandbox_target(&client, host.as_deref()).await?;
-    tokio::task::spawn_blocking(move || crate::sandbox::podman_exec(&root, &launch, default_image.as_ref(), command)).await?
+    let cwd = super::run::current_folder()?;
+    tokio::task::spawn_blocking(move || crate::sandbox::podman_exec(&root, &cwd, &launch, default_image.as_ref(), command)).await?
 }
 
 /// `ssai sandbox exec` on this platform; the command's exit code.

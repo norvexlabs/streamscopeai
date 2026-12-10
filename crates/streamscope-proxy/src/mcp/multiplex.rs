@@ -849,8 +849,9 @@ mod tests {
     }
 
     fn ensure_token_secret() {
-        // SAFETY: the token module reads ENCRYPTION_KEY once via OnceLock; tests
-        // run single-threaded by default and the env is private to this process.
+        // SAFETY: std serialises `set_var` against every `var`, and every setter
+        // in this binary writes the same value (`crypto` caches the first key it
+        // finds, never its absence).
         unsafe {
             std::env::set_var("ENCRYPTION_KEY", "test-mcp-token-secret-very-long");
         }

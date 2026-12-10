@@ -93,7 +93,7 @@ analyze API and enforce the verdict, under the same policy and the same audit.
 
 **Your coding agents, provisioned in one command, run in a sandbox.** The `ssai` CLI (Linux, macOS,
 Windows, FreeBSD) configures Claude Code, Codex CLI, Gemini CLI, OpenCode, Goose, Cline, Aider, Cursor, Zed,
-Crush, Qwen Code, Mistral Vibe, Open Code Review, FreeHand and more against the gateway: models, keys and MCP servers, merged
+Crush, Qwen Code, Mistral Vibe, Open Code Review, FreeHand, Pi and more against the gateway: models, keys and MCP servers, merged
 into each tool's own config with your other settings kept. What each tool is given comes from a
 client template the admin can edit, preview and add to in the console, and the portal's quickstart
 renders the same templates. `ssai sync` keeps every tool current as the admin changes models or

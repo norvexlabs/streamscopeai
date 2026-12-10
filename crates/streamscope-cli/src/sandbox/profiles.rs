@@ -92,6 +92,48 @@ pub struct ContainerState {
     /// `(file under the volume, key)`: a JSON file whose top-level `key` is
     /// set to `true` when absent — the first-run state the client asks for.
     pub seed: &'static [(&'static str, &'static str)],
+    /// A client that saves its files by renaming a new one over them: its
+    /// state folder is a folder of the run instead ([`RunHome`]).
+    pub run_home: Option<RunHome>,
+}
+
+/// The state folder of a client that replaces its files by renaming a new
+/// one over them (a mounted file cannot be renamed over): a folder of the
+/// run, read-write, holding its [`Layer::Copied`] files, every other entry
+/// of its state a link into its volume. Gone with the run, the copies with
+/// it: what the client saves in them lasts the run, and the gateway key
+/// they hold is never in the volume.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "the container sandbox is Linux-only"))]
+pub struct RunHome {
+    /// The variable naming the client's state folder.
+    pub var: &'static str,
+    /// `(entry, is a folder)`: the entries of its state that are kept, each
+    /// a link to the same name in the volume (a folder made there). Any
+    /// other entry the client makes lasts the run: an entry it replaces by a
+    /// rename (a cache) must not be one, or the rename would put a file in
+    /// the link's place.
+    pub kept: &'static [(&'static str, bool)],
+    /// The developer's own answer to the client's question whether it
+    /// trusts a folder, carried into the copy ([`TrustCarry`]).
+    pub trust: Option<TrustCarry>,
+}
+
+/// Where a client records whether the developer trusts a folder: a JSON
+/// object, keyed by the folder (the repository it is in, else the folder),
+/// in one of its copied files. The developer's answer for the run's folder,
+/// as the client keys it on the host, is written in the copy under the
+/// folder's container paths — only one of `values`, never a guess: with no
+/// answer the client asks, and the answer lasts the run.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "the container sandbox is Linux-only"))]
+pub struct TrustCarry {
+    /// The copied file (its [`Layer::Copied`] path).
+    pub file: &'static str,
+    /// The object's top-level key.
+    pub key: &'static str,
+    /// The answers carried.
+    pub values: &'static [&'static str],
 }
 
 /// How the gateway's part of a provisioned file (its projection,
@@ -125,6 +167,11 @@ pub enum Layer {
     /// volume: for a client with no layer above its own file, the gateway's
     /// settings ARE its file (the rest of it the developer's own, kept).
     Bound(&'static str),
+    /// As [`Layer::Bound`], for a client that saves the file: a copy of it in
+    /// the run, read-write at this path under the volume — or, for a client
+    /// with a [`RunHome`], under that folder. What the client saves lasts the
+    /// run; the gateway key the file holds is never in the volume.
+    Copied(&'static str),
 }
 
 /// A configuration file, or folder, whose content can make a client run a
@@ -148,6 +195,29 @@ pub struct RunsCommands {
 /// per-project settings (Claude Code's `~/.claude.json` `projects`), which
 /// the agent may write for any project, not only the run's.
 pub const ANY_KEY: &str = "*";
+
+/// Pi's `models.json`: a provider's or a model's key and headers, each
+/// possibly a `!command`.
+const PI_MODELS: &[&[&str]] = &[
+    &["providers", ANY_KEY, "apiKey"],
+    &["providers", ANY_KEY, "headers"],
+    &["providers", ANY_KEY, "models"],
+    &["providers", ANY_KEY, "modelOverrides"],
+];
+
+/// Pi's settings that run a command or load code: the shell and the prefix of
+/// every command, the package, editor and update commands, the packages and
+/// extensions it loads, and whether a project's own are loaded unasked.
+const PI_SETTINGS: &[&[&str]] = &[
+    &["shellPath"],
+    &["shellCommandPrefix"],
+    &["npmCommand"],
+    &["selfUpdateCommand"],
+    &["externalEditor"],
+    &["packages"],
+    &["extensions"],
+    &["defaultProjectTrust"],
+];
 
 const CLAUDE_SETTINGS: &[&[&str]] = &[
     &["hooks"],
@@ -443,6 +513,7 @@ const CLAUDE_CONTAINER: ContainerState = ContainerState {
     file_links: &[],
     layers: &[("~/.claude/settings.json", Layer::Managed("/etc/claude-code/managed-settings.d/ssai.json"))],
     seed: &[(".claude.json", "hasCompletedOnboarding")],
+    run_home: None,
 };
 
 /// Codex: `CODEX_HOME`, the gateway in the managed configuration layer.
@@ -452,6 +523,7 @@ const CODEX_CONTAINER: ContainerState = ContainerState {
     file_links: &[],
     layers: &[("~/.codex/config.toml", Layer::Managed("/etc/codex/managed_config.toml"))],
     seed: &[],
+    run_home: None,
 };
 
 /// Gemini CLI: `GEMINI_CLI_HOME` (it keeps `.gemini/` inside); the gateway
@@ -472,6 +544,7 @@ const GEMINI_CONTAINER: ContainerState = ContainerState {
         ("~/.gemini/.env", Layer::Env),
     ],
     seed: &[],
+    run_home: None,
 };
 
 /// Qwen Code: `QWEN_HOME`; the `.env` as the environment (the developer's
@@ -486,6 +559,7 @@ const QWEN_CONTAINER: ContainerState = ContainerState {
         ("~/.qwen/settings.json", Layer::Settings { var: "QWEN_CODE_SYSTEM_SETTINGS_PATH", defaults: None }),
     ],
     seed: &[],
+    run_home: None,
 };
 
 /// OpenCode: no one variable moves its state — its four XDG folders are
@@ -503,6 +577,7 @@ const OPENCODE_CONTAINER: ContainerState = ContainerState {
     file_links: &[],
     layers: &[("~/.config/opencode/opencode.json", Layer::Content("OPENCODE_CONFIG_CONTENT"))],
     seed: &[],
+    run_home: None,
 };
 
 /// Open Code Review: `OCR_HOME`. Its config file outranks every variable it
@@ -513,6 +588,7 @@ const OCR_CONTAINER: ContainerState = ContainerState {
     file_links: &[],
     layers: &[("~/.opencodereview/config.json", Layer::Bound("config.json"))],
     seed: &[],
+    run_home: None,
 };
 
 /// Goose: `GOOSE_PATH_ROOT`; the gateway as variables (goose reads a key's
@@ -529,6 +605,7 @@ const GOOSE_CONTAINER: ContainerState = ContainerState {
         ("~/.config/goose/secrets.yaml", Layer::Vars { prefix: "", rest: None, lines: None }),
     ],
     seed: &[],
+    run_home: None,
 };
 
 /// Crush: its global config and data folders; the gateway in its system
@@ -540,6 +617,7 @@ const CRUSH_CONTAINER: ContainerState = ContainerState {
     file_links: &[],
     layers: &[("~/.config/crush/crush.json", Layer::Managed("/etc/crush/crush.json"))],
     seed: &[],
+    run_home: None,
 };
 
 /// Continue (`cn`): `CONTINUE_GLOBAL_DIR`. Its config file is the only one
@@ -550,6 +628,7 @@ const CONTINUE_CONTAINER: ContainerState = ContainerState {
     file_links: &[],
     layers: &[("~/.continue/config.yaml", Layer::Bound("config.yaml"))],
     seed: &[],
+    run_home: None,
 };
 
 /// Mistral Vibe: `VIBE_HOME`; the gateway as `VIBE_*` variables (above its
@@ -560,22 +639,62 @@ const VIBE_CONTAINER: ContainerState = ContainerState {
     file_links: &[],
     layers: &[("~/.vibe/config.toml", Layer::Vars { prefix: "VIBE_", rest: None, lines: None }), ("~/.vibe/.env", Layer::Env)],
     seed: &[],
+    run_home: None,
 };
 
-/// FreeHand: `FREEHAND_HOME`; it reads its provider only from its own
-/// `config.json` and its key from the environment or `auth.json` — no layer
-/// sits above them, so the provisioned files are its files. Mounted
-/// read-only, they cannot be replaced: a setting FreeHand saves (its trust in
-/// a folder, asked on an interactive start) fails there, so it runs headless.
+/// FreeHand: its provider only from its own `config.json`, its key from the
+/// environment or `auth.json` — no layer sits above them, so the provisioned
+/// files are its files. It saves them by renaming a new file over them
+/// (its trust in a folder, a model picked, a sign-in): its home is a folder
+/// of the run with copies of both, its other state linked into the volume.
+/// `models.json` (a catalog cache it renames into place), `web.json` and
+/// `web.log` (rotated by a rename), its lock and its id last the run.
 const FREEHAND_CONTAINER: ContainerState = ContainerState {
-    vars: &[("FREEHAND_HOME", "")],
+    vars: &[],
     links: &[],
     file_links: &[],
     layers: &[
-        ("~/.freehand/config.json", Layer::Bound("config.json")),
-        ("~/.freehand/auth.json", Layer::Bound("auth.json")),
+        ("~/.freehand/config.json", Layer::Copied("config.json")),
+        ("~/.freehand/auth.json", Layer::Copied("auth.json")),
     ],
     seed: &[],
+    run_home: Some(RunHome {
+        var: "FREEHAND_HOME",
+        kept: &[
+            ("sessions", true),
+            // Beside `sessions`: a session is moved between the two.
+            ("trash", true),
+            ("workspaces", true),
+            ("worktrees", true),
+            ("trace", true),
+            ("mcp", true),
+            ("skills", true),
+            ("commands", true),
+            ("copilot-sdk", true),
+            ("history", false),
+            ("workbench.sqlite3", false),
+            ("AGENTS.md", false),
+        ],
+        trust: Some(TrustCarry { file: "config.json", key: "projects", values: &["trusted", "untrusted"] }),
+    }),
+};
+
+/// Pi: `PI_CODING_AGENT_DIR`; its providers only from its own `models.json`
+/// and its servers from `mcp.json` — no layer sits above them, so the
+/// provisioned files are its files. It saves them in place (a model picked
+/// in `settings.json`, a server turned off in `mcp.json`), so each is a copy
+/// of the run, read-write; its lock beside each is made in the volume.
+const PI_CONTAINER: ContainerState = ContainerState {
+    vars: &[("PI_CODING_AGENT_DIR", "")],
+    links: &[],
+    file_links: &[],
+    layers: &[
+        ("~/.pi/agent/models.json", Layer::Copied("models.json")),
+        ("~/.pi/agent/settings.json", Layer::Copied("settings.json")),
+        ("~/.pi/agent/mcp.json", Layer::Copied("mcp.json")),
+    ],
+    seed: &[],
+    run_home: None,
 };
 
 /// Aider: no variable moves its state — `~/.aider` and the developer's own
@@ -592,6 +711,7 @@ const AIDER_CONTAINER: ContainerState = ContainerState {
         ("~/.aider.model.metadata.json", Layer::Settings { var: "AIDER_MODEL_METADATA_FILE", defaults: None }),
     ],
     seed: &[],
+    run_home: None,
 };
 
 /// Built-in per-agent profiles. Derived from the clients Streamscope provisions
@@ -900,6 +1020,47 @@ pub const AGENTS: &[AgentProfile] = &[
         container: Some(&FREEHAND_CONTAINER),
     },
     AgentProfile {
+        // Pi: its agent folder holds its settings, providers, servers,
+        // sessions, the fd and ripgrep it downloads (`bin/`) and, installed by
+        // its own installer, the program itself (`install/`, with its Node in
+        // `~/.local/share/pi-node`). A project's `.pi/` is read once the
+        // developer trusts the project.
+        names: &["pi"],
+        state_dirs: &["~/.pi/agent"],
+        env: &[],
+        engine: None,
+        config_dir_env: None,
+        npm_package: Some("@earendil-works/pi-coding-agent"),
+        windows_config: &[WindowsConfig { var: "PI_CODING_AGENT_DIR", value: "~/.pi/agent", granted: "" }],
+        windows_args: &[],
+        windows_seed: &[],
+        windows_skills: None,
+        runs_commands: &[
+            // A key or header given as `!command` runs it; so does an MCP
+            // server's command.
+            RunsCommands { path: "~/.pi/agent/models.json", keys: PI_MODELS },
+            // A stored credential's key resolves as `apiKey` does.
+            RunsCommands { path: "~/.pi/agent/auth.json", keys: &[] },
+            // The projects whose own settings and extensions it loads.
+            RunsCommands { path: "~/.pi/agent/trust.json", keys: &[] },
+            // The packages it loads extensions from, installed by npm or git.
+            RunsCommands { path: "~/.pi/agent/npm/", keys: &[] },
+            RunsCommands { path: "~/.pi/agent/git/", keys: &[] },
+            RunsCommands { path: "./.pi/npm/", keys: &[] },
+            RunsCommands { path: "./.pi/git/", keys: &[] },
+            RunsCommands { path: "~/.pi/agent/mcp.json", keys: &[&["mcpServers"]] },
+            RunsCommands { path: "./.pi/mcp.json", keys: &[&["mcpServers"]] },
+            RunsCommands { path: "~/.pi/agent/settings.json", keys: PI_SETTINGS },
+            RunsCommands { path: "./.pi/settings.json", keys: PI_SETTINGS },
+            RunsCommands { path: "~/.pi/agent/extensions/", keys: &[] },
+            RunsCommands { path: "./.pi/extensions/", keys: &[] },
+            // The fd and ripgrep it runs, and the program itself.
+            RunsCommands { path: "~/.pi/agent/bin/", keys: &[] },
+            RunsCommands { path: "~/.pi/agent/install/", keys: &[] },
+        ],
+        container: Some(&PI_CONTAINER),
+    },
+    AgentProfile {
         names: &["vibe"],
         state_dirs: &["~/.vibe", "~/.config/vibe", "~/.cache/vibe"],
         env: &[],
@@ -1079,6 +1240,9 @@ pub const USER_TOOL_READ: &[&str] = &[
     "~/.local/share/fnm/node-versions/*/installation/lib",
     "~/.n/bin",
     "~/.n/lib",
+    // The Node Pi's installer puts beside it (its launcher puts it first on
+    // `PATH`).
+    "~/.local/share/pi-node",
     "~/.pyenv",
     "~/.local/pipx",
     "~/.rbenv",
@@ -1260,7 +1424,11 @@ mod tests {
     fn the_container_rows_are_well_formed() {
         for agent in AGENTS {
             let Some(row) = agent.container else { continue };
-            assert!(!row.vars.is_empty() || !row.links.is_empty() || !row.file_links.is_empty(), "{:?} moves no state", agent.names);
+            assert!(
+                !row.vars.is_empty() || !row.links.is_empty() || !row.file_links.is_empty() || row.run_home.is_some(),
+                "{:?} moves no state",
+                agent.names
+            );
             for (var, under) in row.vars {
                 assert!(!var.is_empty() && var.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_' || ch.is_ascii_digit()), "{var}");
                 assert!(under.is_empty() || plain_under(under), "{under}");
@@ -1286,6 +1454,9 @@ mod tests {
                         }
                     }
                     Layer::Bound(at) => assert!(plain_under(at), "{at}"),
+                    // In a run home, a file of its own folder (the client
+                    // renames into the folder it is in).
+                    Layer::Copied(at) => assert!(plain_under(at) && (row.run_home.is_none() || !at.contains('/')), "{at}"),
                     Layer::Vars { prefix, rest, lines } => {
                         assert!(lines.is_none_or(|k| !k.is_empty()), "{lines:?}");
                         assert!(prefix.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_'), "{prefix}");
@@ -1296,6 +1467,21 @@ mod tests {
             }
             for (file, key) in row.seed {
                 assert!(plain_under(file) && !key.is_empty(), "{file}");
+            }
+            if let Some(home) = row.run_home {
+                assert!(home.var.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_'), "{}", home.var);
+                // The run home is where the variable points: never the volume too.
+                assert!(row.vars.iter().all(|(v, _)| *v != home.var), "{}", home.var);
+                let copied: Vec<&str> = row.layers.iter().filter_map(|(_, l)| if let Layer::Copied(at) = l { Some(*at) } else { None }).collect();
+                assert!(!copied.is_empty(), "a run home holds its copies");
+                for (entry, _) in home.kept {
+                    // One name, and never a copy: a copy kept would put the key in the volume.
+                    assert!(!entry.is_empty() && !entry.contains('/') && entry != &".." && entry != &".", "{entry}");
+                    assert!(!copied.contains(entry), "{entry}");
+                }
+                if let Some(trust) = home.trust {
+                    assert!(copied.contains(&trust.file) && !trust.key.is_empty() && !trust.values.is_empty(), "{}", trust.file);
+                }
             }
         }
     }
@@ -1320,6 +1506,7 @@ mod tests {
             include_str!("../../../../seeds/client_profiles/curl-generic.json"),
             include_str!("../../../../seeds/client_profiles/cursor.json"),
             include_str!("../../../../seeds/client_profiles/freehand.json"),
+            include_str!("../../../../seeds/client_profiles/pi.json"),
             include_str!("../../../../seeds/client_profiles/gemini-cli.json"),
             include_str!("../../../../seeds/client_profiles/goose.json"),
             include_str!("../../../../seeds/client_profiles/open-code-review.json"),

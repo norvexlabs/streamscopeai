@@ -1292,6 +1292,10 @@ let y = 2;
         ("You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.", Some("freehand")),
         // A generic coding-agent opening is not FreeHand's.
         ("You are a coding agent.", None),
+        // Pi: the opening of its system prompt.
+        ("You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.", Some("pi")),
+        // A generic coding-assistant opening is not Pi's.
+        ("You are a coding assistant.", None),
         ("You are opencode, an interactive CLI tool that helps users with software engineering tasks.", Some("opencode")),
         ("You are OpenCode, a coding agent that helps users with software engineering tasks.", Some("opencode")),
         ("You are OpenCode, an interactive general AI agent running on a user's computer.", Some("opencode")),
@@ -1309,6 +1313,10 @@ let y = 2;
         ("open-code-review/1.13.9", Some("open-code-review")),
         ("opencode/latest/2.2.5/cli", Some("opencode")),
         ("freehand/0.1.3", Some("freehand")),
+        // Pi's own User-Agent names no app: `pi/` is in every `…api/` token
+        // (`billing-api/1.4`), so Pi is recognised by its system prompt.
+        ("pi/1.8.0 (linux; node/v22.19.0; x64)", None),
+        ("billing-api/1.4", None),
         ("Go-http-client/1.1", None),
         // FreeHand's Anthropic path: the SDK's own User-Agent, which no app owns.
         ("Anthropic/Python 1.17.0", None),

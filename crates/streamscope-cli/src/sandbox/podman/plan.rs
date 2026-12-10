@@ -52,6 +52,9 @@ pub struct RunFacts {
     pub sock_dir: PathBuf,
     /// Single files mounted read-only: `(host path, container path)`.
     pub files: Vec<(PathBuf, String)>,
+    /// Copies in the run dir a client saves, files or folders, mounted
+    /// read-write after the read-only files: `(host path, container path)`.
+    pub writable: Vec<(PathBuf, String)>,
     /// The agent's home: a named volume and where it is mounted.
     pub home_volume: String,
     pub home: String,
@@ -146,6 +149,11 @@ pub fn run_argv(f: &RunFacts) -> Vec<String> {
     for (host, container) in &f.files {
         a.push(volume(host, container, ":ro"));
     }
+    // The copies a client saves (never the developer's own files: each is
+    // the run's, gone with it).
+    for (host, container) in &f.writable {
+        a.push(volume(host, container, ""));
+    }
     if let Some(engine) = &f.engine_volume {
         a.push("--privileged".into());
         a.push("--device=/dev/fuse".into());
@@ -168,10 +176,16 @@ pub struct ExecFacts {
     pub gid: u32,
     pub project: PathBuf,
     pub workspace: String,
+    /// Where the command starts: the container's folder for the developer's
+    /// current one, as a run's client starts there.
+    pub cwd: String,
     pub home_volume: String,
     pub home: String,
     /// `(volume, mount point)`: every client's state volume of the project.
     pub state_volumes: Vec<(String, String)>,
+    /// The variables a run gives those clients, moving their state into
+    /// their volumes.
+    pub env: Vec<(String, String)>,
     pub tty: bool,
     /// The project's limits, as a run is held to them.
     pub limits: super::config::Limits,
@@ -180,7 +194,8 @@ pub struct ExecFacts {
 }
 
 /// The argv after `podman` for `ssai sandbox exec`: the command run directly
-/// as the agent's own user (no init, no guard), in its home, with no network,
+/// as the agent's own user (no init, no guard), where a run's client starts
+/// (`cwd`), its home its own, with no network,
 /// the project's limits, the project read-only, and none of a run's sockets,
 /// run dir, engine or settings (its environment, provisioned files). As the
 /// agent's user — the container's root only where the agent is root, which
@@ -216,7 +231,10 @@ pub fn exec_argv(f: &ExecFacts) -> Vec<String> {
         a.push(format!("--volume={volume}:{at}"));
     }
     a.push(format!("--env=HOME={}", f.home));
-    a.push(format!("--workdir={}", f.home));
+    for (k, v) in &f.env {
+        a.push(format!("--env={k}={v}"));
+    }
+    a.push(format!("--workdir={}", f.cwd));
     // The program as the entrypoint, so the image's own entrypoint never
     // wraps it — as a JSON array of one, which podman never splits again.
     let (program, args) = f.command.split_first().map_or(("", &[][..]), |(p, a)| (p.as_str(), a));
@@ -255,9 +273,11 @@ mod tests {
             gid: 1001,
             project: "/home/dev/app".into(),
             workspace: "/workspaces/app".into(),
+            cwd: "/workspaces/app/src".into(),
             home_volume: "ssai-home-k-h".into(),
             home: "/home/vscode".into(),
             state_volumes: vec![("ssai-state-k-opencode".into(), "/ssai-state/opencode".into())],
+            env: vec![("CODEX_HOME".into(), "/ssai-state/codex".into())],
             tty: false,
             limits: Limits { pids: 512, memory: Some("2g".into()), cpus: None },
             command: vec!["ls".into(), "-la".into(), "--".into(), "-x".into()],
@@ -276,7 +296,8 @@ mod tests {
             "--volume=ssai-home-k-h:/home/vscode",
             "--volume=ssai-state-k-opencode:/ssai-state/opencode",
             "--env=HOME=/home/vscode",
-            "--workdir=/home/vscode",
+            "--workdir=/workspaces/app/src",
+            "--env=CODEX_HOME=/ssai-state/codex",
             "--entrypoint=[\"ls\"]",
             "--pids-limit=512",
             "--memory=2g",
@@ -330,6 +351,7 @@ mod tests {
             run_dir: "/run/user/1000/ssai/r1".into(),
             sock_dir: "/run/user/1000/ssai/r1s".into(),
             files: vec![("/home/dev/.codex/config.toml".into(), "/home/vscode/.codex/config.toml".into())],
+            writable: vec![],
             home_volume: "ssai-home-x".into(),
             home: "/home/vscode".into(),
             state_volumes: vec![],

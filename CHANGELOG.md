@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.21]
+
+### Changed
+
+- Built with Stowage 0.62.0. The OpenTofu package uses the Stowage provider 0.16.0 (install it as
+  the Operator Guide says) and the VM module 0.3.0: on vSphere (checked offline only) `power = "off"`
+  shuts the VM's guest down and keeps its disk, and a refreshing apply brings the VM back to `power`.
+- **BREAKING** (vSphere): a box first made from an earlier release is refused until `power_ctl_path`
+  is given: an `ssai-stow` of 2026.12.21 or later on the machine running OpenTofu (Operator Guide).
+
+## [2026.12.20]
+
+### Added
+
+- Pi is a supported client. `ssai provision` and the portal Quickstart configure it for Chat
+  Completions (the default, which works with every model), OpenAI Responses, Anthropic Messages or
+  Gemini, with the gateway's MCP servers and your local ones: `~/.pi/agent/models.json` lists every
+  model your key reaches under one gateway provider, beside your own providers, `settings.json`
+  makes the gateway's model the default, and `mcp.json` holds the servers, which Pi's model calls by
+  their own names. Its traffic is recognised as Pi by its system prompt. `ssai run` runs it in every
+  sandbox, and gives it the ripgrep and fd its search tools would otherwise download from GitHub.
+  Every tool's container-sandbox layer now carries fd beside ripgrep and uv: a project prepared
+  before notes that its layer lacks a pinned tool until `ssai sandbox prepare` adds it.
+
+### Fixed
+
+- `ssai sandbox exec` starts its command as `ssai run` starts a tool: in the current folder, each
+  tool's state where its runs keep it, and on Windows with git trusting the project and your `PATH`
+  (`--client <tool>` gives the command the folders that tool's run is given by default). Before, it
+  started in the sandbox's home folder, so a tool keeping its sessions per project
+  (`opencode session list`) found none of the project's. A file there is now named from the home: `%USERPROFILE%\…` on Windows, `~/…` through
+  `sh -c` in the container sandbox.
+- A session's title could keep a stray `</context>` from FreeHand's opening context when that
+  context held another tool's reminder block: the whole context is now left out of the title.
+- A client recognised by its system prompt went unrecognised on the OpenAI Responses API when it
+  sent that prompt as a leading system or developer message rather than as `instructions` (both are
+  the same instruction to the model): such a request is now recognised by that message.
+- FreeHand ran in the container sandbox only headless: an interactive session failed as soon as it
+  saved a setting, the first time it asked whether you trust the folder. It now saves in a copy of
+  its files that lasts the run, the key in them never stored with the project's state, and your own
+  trust answer for the project from your machine carries into the container.
+
 ## [2026.12.19]
 
 ### Added

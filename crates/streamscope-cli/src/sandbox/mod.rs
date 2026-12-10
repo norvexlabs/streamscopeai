@@ -711,11 +711,12 @@ pub fn podman_prepare(
 #[cfg(target_os = "linux")]
 pub fn podman_exec(
     root: &Path,
+    cwd: &Path,
     command: &str,
     default_image: Option<&streamscope_client_templates::sandbox_image::DefaultImage>,
     argv: Vec<String>,
 ) -> Result<i32> {
-    podman::exec(root, command, default_image, argv)
+    podman::exec(root, cwd, command, default_image, argv)
 }
 
 /// Which of the tools' state volumes a prune removes: none (the default),
@@ -1253,16 +1254,14 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     // engine) builds a policy that grants them.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     state_dirs::prepare_state_dirs(&spec)?;
-    // A client that downloads ripgrep on first use (OpenCode) is given the
-    // pinned one, last on its `PATH` and granted read and execute: its own
-    // download needs a host the network profile may not allow. Best effort.
-    let rg_dir = match tokio::task::block_in_place(|| pinned::ensure_native_rg(&spec.command)) {
-        Ok(dir) => dir,
-        Err(e) => {
-            crate::say!(warn, "{} runs without the sandbox's ripgrep ({e:#})", spec.command);
-            None
-        }
-    };
+    // A client that downloads ripgrep or fd on first use (OpenCode, Pi) is
+    // given the pinned ones, last on its `PATH` and granted read and execute:
+    // its own download needs a host the network profile may not allow. Best
+    // effort: a tool that could not be fetched is named and left out.
+    let (tool_dirs, missing) = tokio::task::block_in_place(|| pinned::ensure_native_tools(&spec.command));
+    for e in &missing {
+        crate::say!(warn, "{} runs without the sandbox's {e:#}", spec.command);
+    }
     // FreeBSD: a helper killed in raw mode must not leave the terminal so.
     #[cfg(target_os = "freebsd")]
     let _terminal = freebsd::TerminalGuard::save();
@@ -1277,7 +1276,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
             point_at_ca_bundle(&mut spec, &path);
         }
         let mut dirs = windows::run::prepare(&mut spec)?;
-        dirs.tools.extend(rg_dir.iter().cloned());
+        dirs.tools.extend(tool_dirs.iter().cloned());
         // It may ask at the terminal and wait on another run's record lock
         // (a whole project's first grant): off the runtime's workers.
         let project = tokio::task::block_in_place(|| windows::run::grant(&spec, &ready.record.account_sid, &dirs))?;
@@ -1341,7 +1340,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     #[cfg(unix)]
     let mut signals = RunSignals::take()?;
     let mut env = sandbox_env(&spec, guard_port, &|k| inherited_value(&spec.cwd, k));
-    if let Some(dir) = &rg_dir {
+    for dir in &tool_dirs {
         let given = env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| std::ffi::OsString::from(v));
         let path = pinned::path_with_last(given.or_else(|| std::env::var_os("PATH")).as_deref(), dir)?;
         env.push(("PATH".to_string(), path.to_string_lossy().into_owned()));

@@ -207,7 +207,7 @@ What to know:
 - **Your settings are kept.** The CLI merges into the tool's existing config file: your themes,
   options and other providers stay, and a re-run updates only the entries the gateway manages.
 - **Supported tools**: Claude Code, Codex, Gemini CLI, OpenCode 2, Mistral Vibe, Qwen Code, Goose,
-  Zed, Cursor, Cline, Continue, Aider, Crush, Claude Desktop, Open Code Review, FreeHand, and the
+  Zed, Cursor, Cline, Continue, Aider, Crush, Claude Desktop, Open Code Review, FreeHand, Pi, and the
   curl/SDK snippets (printed to the terminal). Cursor is configured through its own UI: `provision` prints
   the steps instead of writing a file.
 
@@ -222,7 +222,7 @@ Decide first **where** `provision` writes:
 |---|---|---|
 | Writes | each tool's configuration in your home directory | the tool's project-local configuration in the project, tracked in its `./.streamscopeai/` folder |
 | Applies to | the tool wherever you start it | that project only |
-| Tools | every detected tool | only tools with a project-local configuration; a global-only tool (Codex, Continue, Crush, Goose, Qwen Code, Mistral Vibe, Open Code Review, FreeHand) is skipped unless you name it, and is then written globally |
+| Tools | every detected tool | only tools with a project-local configuration; a global-only tool (Codex, Continue, Crush, Goose, Qwen Code, Mistral Vibe, Open Code Review, FreeHand, Pi) is skipped unless you name it, and is then written globally |
 | Your key and git | a home directory that is a git repository gets the files in its `.git/info/exclude` | the files are added to the project's `.gitignore` |
 | `sync`, `status`, `forget`, `restore` | run anywhere outside a provisioned project | run from inside the project (`restore --global` reaches the home-directory runs) |
 | `ssai run` | confines the tool to the folder you start it in | confines the tool to the project, from any folder in it |
@@ -239,7 +239,7 @@ Decide first **where** `provision` writes:
 ### Picking a variant
 
 A tool that speaks both the OpenAI and the Anthropic protocol (OpenCode, Crush, Continue, Cline,
-Aider, Open Code Review, FreeHand) is provisioned with its **OpenAI-compatible** variant, which works with
+Aider, Open Code Review, FreeHand, Pi) is provisioned with its **OpenAI-compatible** variant, which works with
 every model:
 
 - **For Claude models** on a gateway provider, choose `anthropic`: extended thinking and prompt
@@ -279,6 +279,7 @@ offers.
   | Cline, Crush | `"disabled": true` on the server | their MCP settings file in your home: every project |
   | Mistral Vibe | `disabled = true` on the server | `~/.vibe/config.toml`: every project |
   | Codex | `enabled = false` on the server | `~/.codex/config.toml`: every project |
+  | Pi | `"enabled": false` on the server | `~/.pi/agent/mcp.json`: every project |
   | Goose | `enabled: false` on the extension | `~/.config/goose/config.yaml`: every project |
 
   Continue, Cursor, Claude Desktop, Open Code Review and FreeHand have no setting that keeps a server off: a
@@ -373,6 +374,7 @@ and `ssai run`.
 | Mistral Vibe | Home-directory configuration only. It stops at its first session under the Windows sandbox, and must already be in the image for the container sandbox. |
 | Open Code Review | Home-directory configuration only. `ssai run` turns its update check off. |
 | FreeHand | Home-directory configuration only (`~/.freehand`, or `$FREEHAND_HOME`): its key goes in `auth.json`, beside any sign-in or other key you keep there. Its model reaches MCP servers through its one `bash` tool, so the conversation shows a `bash` call while the MCP audit shows the server's call. It names each conversation with one small call to the same model, which appears as a session of its own. On Windows it runs only inside WSL2. In the container sandbox it must already be in the image. |
+| Pi | Home-directory configuration only (`~/.pi/agent`, or `$PI_CODING_AGENT_DIR`). `provision` finds Pi by its own installer or its npm package; installed through Volta, or a pnpm, mise or asdf shim before Pi's first start, name it (`--client pi`): the gateway is one provider in `models.json`, every model your key reaches listed under it and its key in `apiKey`, beside your own providers; `settings.json` makes the gateway's model the default. Its variants speak Chat Completions, Responses, Anthropic Messages or Gemini. MCP servers go in `mcp.json` with `exposure: deferred`, so the model calls each tool by its own name (`mcp__<server>__<tool>`) once its tool search loads it — Pi's own default would reach them only from scripts. Its find and grep tools need fd and ripgrep, which Pi downloads from GitHub when they are missing. |
 | Zed | Export `STREAMSCOPE_API_KEY` in your shell (or set it in the Agent Panel): Zed does not read the key from its `settings.json`. No MCP servers. |
 | Cursor | Configured through its own settings: `provision` prints the steps instead of writing a file. |
 | Cline | Its VS Code `settings.json` is edited in place, your comments kept. |
@@ -500,12 +502,14 @@ While the tool runs:
   it ends.
 - **Certificates and environment** — the gateway's certificate is made available inside the sandbox;
   add more with `--ca-file <path>`, or pass environment with `-e KEY=VALUE`.
-- **ripgrep for OpenCode** — OpenCode downloads ripgrep from GitHub the first time it searches,
-  which the run's network profile may not allow. `run` gives it ripgrep 15.1.0 instead: downloaded
-  once on your machine, checked against its published checksum, kept under `~/.cache/streamscopeai`,
-  readable and runnable by the run, and last on its `PATH`, so an `rg` of your own is found first.
-  When it cannot be downloaded, the run starts without it, says so, and tries again a day later.
-  FreeBSD has no published ripgrep build: `pkg install ripgrep` there.
+- **ripgrep and fd for OpenCode and Pi** — OpenCode downloads ripgrep, and Pi ripgrep and fd, from
+  GitHub the first time they search, which the run's network profile may not allow. `run` gives them
+  ripgrep 15.1.0 and fd 10.5.2 (10.3.0 on an Intel Mac, the release Pi takes there) instead: each
+  downloaded once on your machine, checked against its published checksum, kept under
+  `~/.cache/streamscopeai`, readable and runnable by the run, and last on its `PATH`, so an `rg` or
+  `fd` of your own is found first. One that cannot be downloaded is left out: the run starts without
+  it, says so, and tries again a day later. FreeBSD has no published build of either: `pkg install
+  ripgrep fd-find` there.
 
 The sandbox is **fail-closed**: if the machine cannot enforce it, `run` refuses rather than launch
 the tool unconfined. `--sandbox off` opts out deliberately. A client your administrator disabled is
@@ -609,17 +613,23 @@ Good to know:
 - Node-based tools do not read the Windows certificate store: with a private certificate authority,
   `setx NODE_EXTRA_CA_CERTS <root file>`.
 - What a tool keeps in its own folders (OpenCode's sessions database, a log) lives in the sandbox
-  account's profile, which your account may not open. `ssai sandbox exec -- <command>` runs a command
-  as the sandbox account, in its profile, with no input, and exits with the command's code; a
-  sandboxed run that starts or ends meanwhile ends it:
+  account's profile, which your account may not open. `ssai sandbox exec -- <command>` starts a
+  command as `ssai run` starts a tool: as the sandbox account, in the current folder, git trusting the
+  project, with your `PATH`, and with `--client <tool>` the folders a run of that tool is given by
+  default (where it keeps its files: Codex's `CODEX_HOME`, Claude Code's `CLAUDE_CONFIG_DIR`, …; for
+  Aider and Open Code Review that is `USERPROFILE` itself, then your profile) — so a tool finds what
+  its runs kept, its sessions of this project included. It takes no input, exits with the command's code, and grants nothing: outside
+  a project the account was granted (`ssai sandbox status` lists them) it starts in the account's
+  profile and says so. A sandboxed run that starts or ends meanwhile ends it:
 
   ```powershell
-  ssai sandbox exec -- cmd /c dir .local\share\opencode
-  ssai sandbox exec -- cmd /c del .local\share\opencode\opencode.db
+  ssai sandbox exec -- opencode session list
+  ssai sandbox exec --client codex -- cmd /c dir %CODEX_HOME%\sessions
+  ssai sandbox exec -- cmd /c dir %USERPROFILE%\.local\share\opencode
   ```
 
   A built-in of `cmd` (`dir`, `del`, `type`) runs through `cmd /c`; another program is found on the
-  account's `PATH` where you can see into its folders — otherwise give its full path. The output is
+  `PATH` a run gives (yours) where you can see into its folders — otherwise give its full path. The output is
   shown as the command writes it, as a plain `cmd /c` shows it. Close the tool first before you
   change its files.
 
@@ -737,7 +747,7 @@ could not do as asked, `! note:` something you may want to act on, `✗ error:` 
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
 | `ssai sandbox prepare <tool>` · `status` · `prune` | the container sandbox's images; `prepare` also updates the tool to its latest release ([The container sandbox](#the-container-sandbox-linux)) | `prune --project [<folder>]`, `--home`, `--engine`, `--state`, `--client <tool>` |
-| `ssai sandbox exec -- <command>` | runs one command as the sandbox runs your tools, to look at or tidy what they keep: as the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)), or in a tool's container sandbox ([What a tool keeps between runs](#what-a-tool-keeps-between-runs)) | `--client <tool>` (the container sandbox: required), `--host` |
+| `ssai sandbox exec -- <command>` | runs one command as the sandbox runs your tools, in the current folder as a run starts there, to look at or tidy what they keep: as the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)), or in a tool's container sandbox ([What a tool keeps between runs](#what-a-tool-keeps-between-runs)) | `--client <tool>` (the container sandbox: required; Windows: that tool's folders, as its run is given them), `--host` |
 | `ssai forget <tool>` | stops managing a tool, leaving its files as they are | |
 | `ssai restore` | puts back the files a provisioning or a sync changed | `--list`, `--run <timestamp>`, `--global`, `--yes` |
 | `ssai update` | updates `ssai` from the gateway | `--yes` |
@@ -857,7 +867,7 @@ works — modes and options** opens a short reference). The **Web wizard** tab i
 alternative:
 
 1. Pick your client: Claude Code, opencode, Cursor, Cline, Claude Desktop, Continue, Aider, Gemini
-   CLI, Codex, Mistral Vibe, Qwen Code, Goose, Zed, Open Code Review, FreeHand, or generic curl/SDK.
+   CLI, Codex, Mistral Vibe, Qwen Code, Goose, Zed, Open Code Review, FreeHand, Pi, or generic curl/SDK.
 2. The wizard mints a key bound to the chosen provider and renders a copy-paste config with the right
    base URL, model alias and flags.
 
@@ -1424,6 +1434,11 @@ update checks:
 - FreeHand sends no telemetry and checks for no update; its download of a public model catalog is
   switched off in its config. Its web workbench (`freehand web`) shows the icon of each site a reply
   links to, which your browser loads from Google — no setting turns that off.
+- Pi sends no telemetry (`enableAnalytics`, off by default, is written off). Started in its terminal
+  interface, it checks pi.dev for a newer release, refreshes its model catalog from pi.dev and asks
+  npm whether its packages have updates; a headless run (`pi -p`) does none of these. Only the
+  environment turns them off (`PI_OFFLINE=1`, or `pi --offline`), which no file the gateway writes
+  can set — and offline, Pi no longer downloads the fd and ripgrep its find and grep tools need.
 - Cline and Cursor have no such switch in the files the gateway writes.
 
 Your administrator turns one of these back on in that tool's client profile.
@@ -1674,7 +1689,8 @@ the file. `--sandbox learn` keeps the network to the gateway alone, whatever the
 - anything in `~/.local/bin` or `~/bin`;
 - Rust (`~/.cargo/bin`, `~/.rustup`), Go (`~/go/bin`), Bun and Deno;
 - the common version managers — nvm, fnm and n (each installed Node version's programs and
-  libraries), pyenv, pipx, rbenv, RVM;
+  libraries), pyenv, pipx, rbenv, RVM — and the Node.js Pi's installer puts in
+  `~/.local/share/pi-node`;
 - `/nix` and `/snap`;
 - the Python versions uv installed (unless that folder is a link);
 - the shared skills folder `~/.agents/skills`.
@@ -1686,7 +1702,7 @@ the file. `--sandbox learn` keeps the network to the gateway alone, whatever the
   that is a link (`run` names one it leaves out). They are created on a first run when npm or uv is
   installed. So an `npx` or `uvx` local MCP server, or the agent's own `npx` or `uv run`, works under
   any client — except an `npx` installed by Volta, whose folder only a Node-based tool may reach.
-- **A Node-based tool** (OpenCode, Claude Code, Gemini CLI, Qwen Code, Continue, Open Code Review) —
+- **A Node-based tool** (OpenCode, Claude Code, Gemini CLI, Qwen Code, Continue, Open Code Review, Pi) —
   where a global `npm install` does (each installed nvm or fnm version's programs, libraries and
   manual pages) and the package managers' caches, but never npm's configuration files (`~/.npmrc`,
   or the global one each Node version keeps), where a registry token is stored.
@@ -1701,8 +1717,9 @@ the file. `--sandbox learn` keeps the network to the gateway alone, whatever the
   stays read-only, even to a folder `--sandbox learn` recorded: the agent cannot replace the program
   you next run outside the sandbox, so an update Claude Code starts inside the sandbox fails —
   update it outside. A program kept in a folder its tool may write is not held: Claude Code's older
-  local install (`~/.claude/local`), OpenCode's own installer (`~/.opencode/bin`), a tool installed
-  with npm or uv in your home. Install those where the sandbox does not write, such as your package
+  local install (`~/.claude/local`), OpenCode's own installer (`~/.opencode/bin`), Pi's own
+  installer (`~/.pi/agent/install`, in the folder Pi keeps its state in — `run` names a change a run
+  made there), a tool installed with npm or uv in your home. Install those where the sandbox does not write, such as your package
   manager's system folders.
 
 **The temporary folder.** Each run gets its own under `~/.cache/streamscopeai/tmp` — or
@@ -2008,8 +2025,8 @@ The container is made of two layers:
 1. **Your project's image** — an image from a registry, one built from the project's dev container,
    or one you built on this machine. It holds your toolchain.
 2. **The tool layer** — added on top by `ssai`, on your machine, for every tool. It holds your
-   machine's certificate authorities, ripgrep (`rg`) and uv (`uv`, `uvx`); the tool (Claude Code,
-   Codex, Gemini CLI, Qwen Code, OpenCode, Continue, Crush or Open Code Review, at its latest
+   machine's certificate authorities, ripgrep (`rg`), fd (`fd`) and uv (`uv`, `uvx`); the tool (Claude
+   Code, Codex, Gemini CLI, Qwen Code, OpenCode, Continue, Crush, Open Code Review or Pi, at its latest
    release) with a Node.js runtime of the sandbox's own, so your image needs none; and, with
    `"docker": true`, a Docker engine when the image has none. Goose, Aider, Vibe and FreeHand must
    already be in your image.
@@ -2299,7 +2316,7 @@ ssai sandbox prepare <tool>
 ```
 
 - It installs the tool's **latest** release and rebuilds both layers. There is no version to choose.
-- It also takes your machine's current certificate authorities and the pinned ripgrep and uv
+- It also takes your machine's current certificate authorities and the pinned ripgrep, fd and uv
   again. A run warns when your machine's authorities changed since the last `prepare`.
 - A run never updates the tool on its own. An update the tool makes of itself inside the container
   does not last: the install is rebuilt.
@@ -2319,7 +2336,8 @@ tool, mounted at `/ssai-state/<tool>` (Continue's is `/ssai-state/cn`). It is ke
 - **The gateway's settings** reach the tool from a place it cannot change, above its own settings
   except where said below: the gateway's part of its provisioned configuration (its address, key,
   model and the MCP servers that file holds — nothing else of it; Continue's and Open Code Review's
-  whole file, below). The key is never written into the volume. Claude Code keeps
+  whole file, below). FreeHand and Pi instead get their whole files as copies they can change for
+  the run, which end with it (below). The key is never written into the volume. Claude Code keeps
   your MCP servers in its own state, so the `claude mcp add-json` commands the provisioning gives you
   are run once in a shell inside the sandbox, for each project — or provision Claude Code for
   the project, whose `.mcp.json` it reads there. So:
@@ -2345,9 +2363,19 @@ tool, mounted at `/ssai-state/<tool>` (Continue's is `/ssai-state/cn`). It is ke
   - Open Code Review: its provisioned configuration is mounted whole, read-only (its config file
     outranks every other setting) — `ocr config set` and `ocr provider` cannot save it;
     `ocr review --model <name>` picks another model for a run.
-  - FreeHand: its provisioned `config.json` and `auth.json` are mounted whole, read-only (it reads
-    its address and key from nowhere else), so it cannot save a setting there. Run it with `-p`: an
-    interactive session fails when it saves your answer to whether you trust the folder.
+  - FreeHand: it reads its address and key from nowhere but its own `config.json` and `auth.json`,
+    and saves them by replacing the file. Its home folder is therefore a folder of the run, private
+    to you and removed when the run ends, holding copies of both; its sessions, history, trash,
+    worktrees, traces, skills and commands are kept in its state as usual. What it saves in those two
+    files — a model you pick, a sign-in — lasts the run, and the key in them never reaches the
+    project's state. Whether you trust the project is your own answer from your machine: the folder
+    FreeHand asked about there (the repository the folder you start in belongs to, or that folder)
+    carries the same answer in the container; with no answer yet it asks, and that answer lasts the
+    run.
+  - Pi: it reads the gateway from nowhere but its own `models.json` and `mcp.json`, and saves its
+    settings in place. Each of its three provisioned files is a copy of the run, writable and
+    removed when the run ends: a model you pick or a server you turn off lasts the run, and the key
+    never reaches the project's state. Its sessions and trust decisions are kept in its state.
   - An image's own administrator settings for these tools give way: Codex's
     `/etc/codex/managed_config.toml`, Crush's `/etc/crush/crush.json` and Goose's
     `/etc/goose/config.yaml` are replaced for the run (and `run` says so), and Gemini CLI and Qwen Code
@@ -2365,16 +2393,21 @@ tool, mounted at `/ssai-state/<tool>` (Continue's is `/ssai-state/cn`). It is ke
 - **Removing it.** `ssai sandbox prune` keeps the tools' state; `--state` removes it too, and
   `--state --client <tool>` that tool's state alone, nothing else (with `--project`, this project's).
 - **Looking at it.** `ssai sandbox exec --client <tool> -- <command>` runs one command as the tool's
-  agent in the project's container sandbox, in its home: the tool's image and user, the agent's home
+  agent in the project's container sandbox, in the current folder as `ssai run` starts the tool there
+  (the project's own folder when you are outside it): the tool's image and user, the agent's home
   and every tool's state of the project mounted where a run mounts them, the project read-only, the
-  project's limits, and no network. It is a look at the files, not a run: none of the run's settings (the gateway's
-  environment, the provisioned files) are given, so start the tool itself with `ssai run`. It exits
+  project's limits, and no network. Each tool's state is where a run of it finds it (the variable its
+  run is given, such as `CODEX_HOME`, pointing into the tool's state), so a tool finds what its runs
+  kept there. It is a look at the files,
+  not a run: the gateway's settings and the provisioned files are not given, so to work with the tool
+  start it with `ssai run`. It exits
   with the command's code, and is refused before the tool's first sandboxed run in the project; an
   image a prune removed is built again first, as before a run:
 
   ```sh
   ssai sandbox exec --client opencode -- ls -la /ssai-state/opencode/share
-  ssai sandbox exec --client opencode -- tail -n 50 .local/share/opencode/log/dev.log
+  ssai sandbox exec --client opencode -- opencode session list
+  ssai sandbox exec --client opencode -- sh -c 'tail -n 50 ~/.local/share/opencode/log/dev.log'
   ```
 
   It runs as the agent's own user (as you, outside the container), so a run on the project at the
@@ -2481,18 +2514,20 @@ would read it from your environment, even the shell's `${env:-x}`), nor name a l
 
 **Workspace location.** A `workspaceFolder` on a system path of the container (`/etc`, `/run`, `/usr`
 and the like) or over the agent's home is refused, and so is a workspace, or an agent home, at or
-around `/opt/ssai-agent`, where the sandbox installs the tool.
+around `/opt/ssai-agent`, where the sandbox installs the tool — or at or around `/ssai-state` and
+`/ssai-run-home`, where it keeps the tools' state and FreeHand's files for the run.
 
 **The tool layer.** On the first run, `run` adds the tool to the image (Claude Code, Codex, Gemini
-CLI, Qwen Code, OpenCode, Continue, Crush and Open Code Review, at their latest release), with the
+CLI, Qwen Code, OpenCode, Continue, Crush, Open Code Review and Pi, at their latest release), with the
 Node.js runtime the tool runs on: a pinned release, downloaded once on your machine from nodejs.org
 and checked against its checksum, kept apart from the image's own `node`, which the project keeps
-using. Every tool's layer, Goose's, Aider's, Vibe's and FreeHand's included, also holds ripgrep 15.1.0 and uv
-(`uv`, `uvx` — the runner a Python MCP server is started with), pinned releases downloaded once on
-your machine from their GitHub releases and checked against their checksums, last on the agent's
-`PATH`: an image's own `rg` or `uv` is found first, and a `PATH` the project sets keeps them last.
-OpenCode, which otherwise downloads ripgrep on its first search, uses that one. On an ARM (aarch64)
-image built on musl (Alpine), whose ripgrep release needs glibc, the layer carries uv alone. A tool
+using. Every tool's layer, Goose's, Aider's, Vibe's and FreeHand's included, also holds ripgrep 15.1.0, fd
+10.5.2 and uv (`uv`, `uvx` — the runner a Python MCP server is started with), pinned releases downloaded
+once on your machine from their GitHub releases and checked against their checksums, last on the
+agent's `PATH`: an image's own `rg`, `fd` or `uv` is found first, and a `PATH` the project sets keeps
+them last. OpenCode and Pi, which otherwise download ripgrep (and Pi fd) on their first search, use
+those. On an ARM (aarch64) image built on musl (Alpine), whose ripgrep release needs glibc, the layer
+carries fd and uv alone. A tool
 that cannot be downloaded (GitHub out of reach) is left out of the layer, said, and tried again a
 day later; the run goes on without it. An image with no shell keeps its own certificate store: the
 run's own certificates are added when it starts, where the image lets them be.

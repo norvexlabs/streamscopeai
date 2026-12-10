@@ -1,6 +1,5 @@
 # vSphere's inventory and location variables (the operator gives them: the descriptor names no
-# vSphere root), and the box's address. The VM runs while it exists: vSphere's power state cannot be planned, so
-# power = "off" is refused at plan.
+# vSphere root), the box's address, and the installer its power is changed with.
 
 variable "location" {
   description = "The location variable (the descriptor's location_var): the datastore the VM's disk and seed ISO go on."
@@ -47,4 +46,10 @@ variable "dns" {
 variable "address" {
   description = "The VM's static IPv4 address with its prefix, out of every DHCP pool (192.0.2.10/24)."
   type        = string
+}
+
+variable "power_ctl_path" {
+  description = "The installer the VM's power is changed with on this machine (ssai-stow of 2026.12.21 or later, `~` expanded), when the box's seed gives none that can: see the VM module's README (modules/vm, vSphere). null: the seed's."
+  type        = string
+  default     = null
 }

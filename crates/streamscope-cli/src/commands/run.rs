@@ -778,6 +778,15 @@ fn root_of_scope(scope: ManifestScope, cwd: impl FnOnce() -> Result<PathBuf>) ->
     }
 }
 
+/// The current folder, real (a link or a short name followed), as a run
+/// starts its client there: where `ssai sandbox exec` starts its command.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn current_folder() -> Result<PathBuf> {
+    std::env::current_dir()
+        .context("the current folder can't be read — `cd` into a real folder")
+        .and_then(resolve_real_root)
+}
+
 /// Read the current working directory, attaching the same actionable hint the
 /// resolve-real-root call sites use. `std::env::current_dir()` fails when the
 /// shell's cwd has been deleted/renamed underneath the process — surface that
