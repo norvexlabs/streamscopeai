@@ -27,7 +27,7 @@ variable "dns" {
 }
 
 variable "insecure" {
-  description = "The host's certificate is self-signed."
+  description = "The host's certificate is self-signed (TrueNAS's provider and the box's steps; the stop before a destroy reads TRUENAS_INSECURE_SKIP_VERIFY from the environment)."
   type        = bool
   default     = false
 }

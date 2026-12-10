@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.22]
+
+### Changed
+
+- Built with Stowage 0.62.1. The OpenTofu package uses the Stowage provider 0.17.0 (install it as
+  the Operator Guide says) and the VM module 0.4.0: on vSphere the VM's power goes through vCenter's
+  API (7.0 Update 2 or later) whatever release the box runs, and on TrueNAS the VM is stopped before
+  a destroy through TrueNAS's API, with no installer on the machine running OpenTofu.
+- The database image takes the current rebuild of the official PostgreSQL 18.7 Alpine 3.24 image,
+  carrying the fixed OpenSSL and libxml2.
+- **BREAKING** (OpenTofu): on vSphere, `power_ctl_path` is gone (remove it from your variables) and
+  `VSPHERE_*` must be exported wherever OpenTofu runs, as every plan reads the VM's power (the
+  first apply brings a VM powered by hand in vCenter back to `power`); on TrueNAS, a self-signed
+  host needs `TRUENAS_INSECURE_SKIP_VERIFY=1` (or `TRUENAS_CA_CERT`) exported beside `insecure`, and
+  the first apply after the update must run on its own, with no restore or removal in it.
+
 ## [2026.12.21]
 
 ### Changed

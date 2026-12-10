@@ -47,7 +47,7 @@ images:
       - { path: artifacts/cli/ssai-windows-x86_64.exe, required: true }
   admin-ui:   { context: ., dockerfile: admin-ui/Dockerfile }
   provision:  { context: ., dockerfile: deploy/docker/Dockerfile.provision, inputs: [deploy/docker/Dockerfile.provision, deploy/docker/provision.sh, LICENSE, NOTICE] }
-  postgres:   { ref: "postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71" }
+  postgres:   { ref: "postgres:18.7-alpine3.24@sha256:7cfc08c81cabfd5aa1c0d7673bbabb76e87ec891e799f33cfe3ebc40e1f9e00e" }
 
 audit: { fail_on: high, fixable_only: true, allow: audit-allow.yaml }
 
@@ -253,4 +253,4 @@ shapes:
 opentofu:
   dir: deploy/opentofu
   modules:
-    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:608189dd8e24e5fb0983d3f5a276b5a8b4e2e36fd04aa34f720dd2fb12ae9212
+    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:6f166ac8f239920421b04f9c0357c6dac463996bf15d39590f43dcb5c15a3255

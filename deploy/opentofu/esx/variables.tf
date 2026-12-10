@@ -48,8 +48,3 @@ variable "address" {
   type        = string
 }
 
-variable "power_ctl_path" {
-  description = "The installer the VM's power is changed with on this machine (ssai-stow of 2026.12.21 or later, `~` expanded), when the box's seed gives none that can: see the VM module's README (modules/vm, vSphere). null: the seed's."
-  type        = string
-  default     = null
-}

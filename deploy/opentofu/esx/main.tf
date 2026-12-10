@@ -5,10 +5,9 @@ module "box" {
   source = "../modules/vm/modules/vsphere"
 
   # This call's address in the root: every address in the box starts with it.
-  self_address   = "module.box"
-  make           = var.make
-  power          = var.power
-  power_ctl_path = var.power_ctl_path
+  self_address = "module.box"
+  make         = var.make
+  power        = var.power
 
   name       = var.slug
   hostname   = var.slug

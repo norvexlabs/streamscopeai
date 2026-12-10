@@ -533,12 +533,13 @@ among that provider's examples (`examples/guides/<platform>-vm` in
 `norvexlabs/terraform-provider-stowage`): copy it into your root, give it your platform's
 credentials and `tofu apply`. `tofu destroy` removes what it made; its state is your root's alone.
 
-On TrueNAS the example runs three steps through the installer where the platform's own provider
-has none yet: `ssai-stow vm truenas import-image` (writes the disk image into a zvol), `vm truenas
-seed` (uploads the seed ISO) and `vm truenas stop` (stops the VM before its devices are deleted).
-They read the host from `TRUENAS_URL` (or `TRUENAS_ENDPOINT`, the provider's WebSocket URL) and the
-key from `TRUENAS_API_KEY` — from the environment only, never a file — with `TRUENAS_CA_CERT` (a CA
-file) or `TRUENAS_INSECURE_SKIP_VERIFY=1` for a self-signed host, and are safe to run again.
+On TrueNAS the example runs two steps through the installer where the platform's own provider
+has none yet: `ssai-stow vm truenas import-image` (writes the disk image into a zvol) and `vm
+truenas seed` (uploads the seed ISO); the Stowage provider stops the VM before its devices are
+deleted. All three read the host from `TRUENAS_URL` (or `TRUENAS_ENDPOINT`, the provider's WebSocket
+URL) and the key from `TRUENAS_API_KEY` — from the environment only, never a file — with
+`TRUENAS_CA_CERT` (a CA file) or `TRUENAS_INSECURE_SKIP_VERIFY=1` for a self-signed host, and are
+safe to run again.
 
 **The VM's SSH host key.** The commands that reach the VM over SSH from your workstation (`vm
 host-key`) take its key as one known_hosts line, `--known-hosts-line LINE`: the seed's
@@ -627,9 +628,12 @@ keys the backups are encrypted to, required) and optionally `destination`, `keep
 raised; `user` is the VM's SSH user (default `ops`).
 
 The platform's account comes from the environment only, never a file: `TRUENAS_ENDPOINT` and
-`TRUENAS_API_KEY` (and `insecure = true` for a self-signed host); `SCW_ACCESS_KEY` and
+`TRUENAS_API_KEY` (and, for a self-signed host, both `insecure = true` and
+`TRUENAS_INSECURE_SKIP_VERIFY=1` or `TRUENAS_CA_CERT`, which the VM's stop before a destroy
+reads); `SCW_ACCESS_KEY` and
 `SCW_SECRET_KEY`; `VSPHERE_SERVER`, `VSPHERE_USER`, `VSPHERE_PASSWORD` (and
-`VSPHERE_ALLOW_UNVERIFIED_SSL` for a self-signed certificate).
+`VSPHERE_ALLOW_UNVERIFIED_SSL` for a self-signed certificate), exported wherever you run OpenTofu:
+every plan reads the VM's power from vCenter.
 
 Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
 -backend-config=…`, or put another backend in an override file beside it (`backend_override.tf`).
@@ -637,13 +641,18 @@ Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
 `TF_ENCRYPTION`, enforced for the state and the plan): it holds the VM's one-time SSH host key
 and every input.
 
-The roots use the Stowage provider (`norvexlabs/stowage` 0.16.0), which no public OpenTofu
-registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.16.0)
-take your platform's zip, `terraform-provider-stowage_0.16.0_SHA256SUMS` and its `.sig`; check the
+The roots use the Stowage provider (`norvexlabs/stowage` 0.17.0), which no public OpenTofu
+registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.17.0)
+take your platform's zip, `terraform-provider-stowage_0.17.0_SHA256SUMS` and its `.sig`; check the
 signature with Norvex Labs' GPG key (`keys/norvexlabs-gpg-public.asc` in that repository,
 fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip with `sha256sum --ignore-missing -c` (on macOS `shasum -a 256 --ignore-missing -c`), then unzip it into
-`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.16.0/<os>_<arch>/`. Each root's
+`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.17.0/<os>_<arch>/`. Each root's
 `.terraform.lock.hcl` holds that release's checksums for Linux and macOS, amd64 and arm64.
+
+**Moving a TrueNAS box to this package.** After you update the root, apply its first plan by
+itself, with no restore and no removal in it: it replaces the step that stops the VM before a destroy
+without running it, and the VM stays up. Until that apply records the new stop, nothing stops the VM
+before its devices are deleted, and TrueNAS refuses to delete a running VM's devices.
 
 `installers` names the VM's first release only: a new digest there changes nothing, as the VM is
 never made again. To upgrade, set `release_version = "<version>"` and apply: the VM's installer
@@ -663,10 +672,9 @@ to your VM's install.
 On vSphere (checked offline only, not yet applied on a live vCenter), `power = "off"` shuts the VM's
 guest down and keeps its disk, and a refreshing apply brings the VM back to `power` whichever way it
 was changed in vCenter; a change of the VM while it is off boots it, and the same apply shuts it
-down again, so change it while it runs. The power is changed by an `ssai-stow` of 2026.12.21 or
-later run on the machine you apply from: a box whose seed gives none for that machine (first made
-from an earlier release, or applied from a machine without a cache directory) is refused until
-`power_ctl_path` is given, and an older installer there fails the apply. The root keeps the module's
+down again, so change it while it runs. The Stowage provider changes the power through vCenter's
+API (vCenter 7.0 Update 2 or later), whatever release the box runs; the first apply after moving
+a box to this package brings the VM back to `power` if it was changed in vCenter. The root keeps the module's
 defaults for the shutdown's timeout. The VM module's README in the package (`modules/vm/README.md`,
 vSphere) has the details, the account's privileges and the ESXi host's port included.
 
