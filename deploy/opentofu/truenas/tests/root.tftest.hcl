@@ -21,8 +21,8 @@ mock_provider "stowage" {
   mock_resource "stowage_vm_seed" {
     defaults = {
       short_name       = "ssai"
-      version          = "2026.12.10"
-      known_hosts_line = "vm-seed-host-key ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIICzc36zJxWVdRkJrpBjULCBDeG4RTNgtmKaq46v67n+"
+      version          = "2026.12.24"
+      known_hosts_line = "vm-seed-host-key ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBDApwGRCT33yofMRQYClsnWevBPPI9KN+lmccAwu9m+lXdSS44joh/m3beqd9cZS1rqm3B/w624lPRxFBgtGSohajTnkfetmmLIViaDWKrRda9xVHMLOHBuRcdbjRA6zDA=="
       ctl_path         = "/nonexistent/ssai-stow"
       user_data        = "#cloud-config\n"
       meta_data        = "instance-id: ssai\n"

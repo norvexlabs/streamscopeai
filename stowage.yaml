@@ -8,7 +8,7 @@ name: streamscopeai                       # repositories streamscopeai-<key>
 short_name: ssai                          # the installer ssai-stow
 
 stowage:
-  requires: ">=0.26 <1"                   # exact runtime pinned in stowage.lock
+  requires: ">=0.64 <1"                   # exact runtime pinned in stowage.lock
 
 version:
   source: { provider: changelog, file: CHANGELOG.md }
@@ -29,8 +29,8 @@ registry:
 
 signing:
   provider: cosign-key
-  key: env://STREAMSCOPE_SIGNING_KEY
-  public_keys: [keys/release-2026.pub, keys/release-2027-p384.pub]
+  keys: [env://STREAMSCOPE_SIGNING_KEY]
+  public_keys: [keys/release-2027-p384.pub]
 
 images:
   proxy:      { context: ., dockerfile: docker/Dockerfile.proxy }
@@ -253,4 +253,4 @@ shapes:
 opentofu:
   dir: deploy/opentofu
   modules:
-    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:6f166ac8f239920421b04f9c0357c6dac463996bf15d39590f43dcb5c15a3255
+    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:7ab370dae1aba4655da0ee4307c19f04cd07847ec31b1d9662c699f6ad20543c

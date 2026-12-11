@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.24]
+
+### Changed
+
+- Built with Stowage 0.64.0 (Go 1.27.5 security fixes in the installer, the front and the backup
+  runner). The OpenTofu package uses the Stowage provider 0.18.0 (install it as the Operator Guide
+  says) and the VM module 0.5.0.
+- Releases are signed with the P-384 release key (`release-2027-p384.pub`) alone; the P-256 key is
+  no longer trusted. Check a release's signature with that key and `--signature-digest-algorithm
+  sha384`, as the Operator Guide shows.
+- The VM is pinned by its ECDSA P-384 SSH host key and serves no P-256 one. The default
+  `--ssh-key` is a P-384 `~/.ssh/id_ecdsa.pub`, then `id_ed25519.pub`, then `id_rsa.pub`: a VM made
+  with `id_ed25519.pub` by the old default, by an operator who now also holds a P-384
+  `id_ecdsa.pub`, is reached with `--ssh-key ~/.ssh/id_ed25519.pub`.
+- The installer and `ssai-stow status` warn of a P-256 CA in the certificate chain the front serves
+  (Windows distrusts such roots from 2027-02-23, Chrome and Edge refuse such chains from
+  2027-03-15), and backups and secret exports warn when every recipient is a classic age key.
+- **BREAKING**:
+  - An install on a release before 2026.12.10 trusts only the retired key: it upgrades first to a
+    release from 2026.12.10 to 2026.12.23, then to this one. A site without internet exports and
+    imports that intermediate release with that release's own installer. From this release on, an
+    earlier one, signed with the retired key alone, can no longer be named (`upgrade --version`,
+    `audit --version`, an OpenTofu `release_version`); the VM's and Kubernetes' `rollback` still work.
+  - `vm seed --json` and `vm host-key --json` list the host keys as `host_keys`;
+    `known_hosts_line`, `fingerprint`, `public_key` and their `_p384` fields are gone, and the
+    installer's machine-readable documents are format 2. A VM pinned to a P-256 SSH host key (a
+    `known_hosts` line from a scan) moves its pin to the P-384 key before this upgrade, as the
+    Operator Guide says; an ed25519 pin keeps working.
+  - OpenTofu: move the root to this package (provider 0.18.0), or a stack tool reading it to a
+    version that reads format 2, before a box upgrades to this release: an earlier provider
+    refuses the box's status after the upgrade. `release_public_key_files` names
+    `release-2027-p384.pub`. A VM is made or restored only from 2026.12.24 or later, and a backup
+    restores only onto its own release: upgrade the box and take a backup on this release before
+    you rely on a restore with this package.
+
 ## [2026.12.23]
 
 ### Changed

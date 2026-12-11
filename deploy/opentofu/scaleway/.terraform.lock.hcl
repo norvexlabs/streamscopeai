@@ -2,13 +2,13 @@
 # Manual edits may be lost in future updates.
 
 provider "registry.opentofu.org/norvexlabs/stowage" {
-  version     = "0.17.0"
-  constraints = "0.17.0, ~> 0.17.0"
+  version     = "0.18.0"
+  constraints = "0.18.0, ~> 0.18.0"
   hashes = [
-    "h1:4s5zGQR1JUr26PYKIGfbKe6YdEqUsOA/VJrF4ViasRw=",
-    "h1:HqmkQWZkyIRwsL8kErDmLBeL4xhio2bM6tKhce2kLCU=",
-    "h1:It3PtK7r8ZL9nM33bcg/NcRL/wrqXva+QV4sAtA7Q4o=",
-    "h1:qFCTD+s5e5TudpIjAlPbSmoQNKwI+xDJy61frpDO8Wo=",
+    "h1:KwUshbefd8DRINTEjOeuwobW7N/iPzQ4n31NrEuXEW8=",
+    "h1:ef7UN9ecekC6ax9hYHgLNrFP7eqzFkzQbK1kVu7wC5k=",
+    "h1:t4Ljoh+I4mr4UhtHPvI8BKxnIXqp8sl9hCQOovyavj0=",
+    "h1:z8XJHy6op67tO8Hu7+OBBBgHhGXvp3qm3Q8meUfr9Jg=",
   ]
 }
 

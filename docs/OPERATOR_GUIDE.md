@@ -255,7 +255,7 @@ ssh -t <user>@<vm> sudo ssai-stow install             # asks for what is still d
 | `--platform P` | The target platform (above). |
 | `--out DIR` | Where the disk and the seed are written (default: the current directory). |
 | `--hostname H` | The VM's host name (default `streamscopeai`). |
-| `--user U` / `--ssh-key FILE` | The administrator and their SSH public key (default your user name and `~/.ssh/id_ed25519.pub`, `id_ecdsa.pub` or `id_rsa.pub`). The administrator has passwordless `sudo`. The VM allows 4 authentication tries: keep the private key beside the `.pub`, which `vm create` then connects with alone, or an SSH agent holding at most 4 keys. |
+| `--user U` / `--ssh-key FILE` | The administrator and their SSH public key (default your user name and `~/.ssh/id_ecdsa.pub` when it is a P-384 key, then `id_ed25519.pub`, then `id_rsa.pub`; a P-256 `id_ecdsa.pub`, what `ssh-keygen -t ecdsa` makes without `-b 384`, is passed over and named. A VM made with `id_ed25519.pub` by the earlier default, by an operator who now also holds a P-384 `id_ecdsa.pub`, is reached with `--ssh-key ~/.ssh/id_ed25519.pub`). The administrator has passwordless `sudo`. The VM allows 4 authentication tries: keep the private key beside the `.pub`, which `vm create` then connects with alone, or an SSH agent holding at most 4 keys. |
 | `--network dhcp\|static` `--address A/P` `--gateway G` `--dns D,…` | The install-time network (IPv4). Change it later without reinstalling — see *Changing the network settings*. |
 | `--ipv6` [`--address6 A/P` [`--gateway6 G`]] | Turn IPv6 on: the VM takes its addresses from router advertisements (and DHCPv6 with `--network dhcp`), plus an optional static IPv6 address beside them and its gateway (`--gateway6` needs `--address6`). Without `--ipv6` the VM has no IPv6 at all. |
 | `--ssh-allow CIDR,…` | The sources SSH accepts (IPv4 or IPv6). Leave out the address you reach the VM from and you lock yourself out. Without it, a VM on AWS, Azure or Google Cloud accepts SSH from your workstation's public address alone (`0.0.0.0/0,::/0` accepts every source); on the other platforms, from every source. |
@@ -340,7 +340,9 @@ through the UI — continue in the [Admin Guide](ADMIN_GUIDE.md).
   The file is encrypted to the age public keys you name (1 to 16, repeat `--recipient`); no private
   key is needed on the VM. Prefer **post-quantum** keys (`age-keygen -pq`, `age1pq1…`; age 1.3 or
   later): whoever keeps a copy of a file encrypted to a classic `age1…` key can open it once quantum
-  computers break X25519. A list must not mix the two kinds, which is refused when given: to move,
+  computers break X25519. A list of classic keys alone is warned about, never refused, by `secrets
+  export`, by `backup config` and `backup status`, and in the log of every backup encrypted to it. A
+  list must not mix the two kinds, which is refused when given: to move,
   replace every recipient at once, and keep the old private key to decrypt the exports written
   before. Keep the export **off the VM**, beside the age private key that decrypts it — it is what
   lets a rebuilt VM read the data a backup restores (see *Recovery playbook*). From 2026.12.15 on it
@@ -428,6 +430,14 @@ step-ca, or another public one); `--acme-ca-root FILE` gives the PEM root that d
 chains to, when the host would not trust it otherwise. Docker installs and the VM's install re-run
 take both, and a re-run keeps them; `--acme-ca none` goes back to Let's Encrypt, and a move to
 `byo` or `internal` drops them.
+
+**No P-256 CA in the chain.** Windows stops trusting roots with a P-256 key on 2027-02-23, and
+Chrome, Edge and WebView2 refuse a chain holding a P-256 CA from 2027-03-15 — the `ssai` CLI on
+Windows follows the same decision. The installer and `ssai-stow status` (`ca_warnings` in `status
+--json`) warn of such a CA in the chain the front serves, and in the CAs you give it; the front
+serves on either way. The fix: a certificate from a P-384 CA for `byo`, an
+ACME directory whose chain is P-384 for `--acme-ca` (Let's Encrypt's ECDSA chain is), or, for an
+`internal` root made by a release before 2026.12.10, a new install not made from its export.
 
 Every HTTPS route sends `Strict-Transport-Security`, except with `internal`, where a pin would make
 the self-signed warning impossible to click through. With `byo` and a **private** CA, make sure every
@@ -542,12 +552,17 @@ URL) and the key from `TRUENAS_API_KEY` — from the environment only, never a f
 safe to run again.
 
 **The VM's SSH host key.** The commands that reach the VM over SSH from your workstation (`vm
-host-key`) take its key as one known_hosts line, `--known-hosts-line LINE`: the seed's
-`known_hosts_line` until the first install retires that one-time key, then the line `vm host-key
---json` prints. The VM also serves an ECDSA P-384 host key (CNSA 1.0) beside its ed25519 one: `vm
-host-key --json` gives it as `known_hosts_line_p384` and `fingerprint_p384`, for an SSH client held
-to P-384. Pinning it is your choice; an ed25519 pin keeps working. Your own SSH key may be ECDSA
-P-384 or RSA-3072 as well (`--ssh-key`).
+host-key`) take its key as one known_hosts line, `--known-hosts-line LINE`: the seed's one-time
+key until the first install retires it, then the VM's own. Both are ECDSA P-384 (CNSA 1.0): `vm seed
+--json` and `vm host-key --json` list them as `host_keys` (each with `type`, `public_key`,
+`known_hosts_line` and `fingerprint`, the P-384 key first), and `vm host-key` prints the P-384 line.
+The VM serves no P-256 host key: a VM pinned to one (a `known_hosts` line written from a scan) is
+moved before its upgrade to 2026.12.24 or later — take its P-384 line from `vm host-key --json` of
+the release it runs (`known_hosts_line_p384`) or from its console (`cat
+/etc/ssh/ssh_host_ecdsa384_key.pub`, the address put before the key), `ssh-keygen -R <address>`,
+add that line, then upgrade (a VM on a release before 2026.12.10 upgrades first to one from
+2026.12.10 to 2026.12.23, which serves the P-384 key). A pin on its ed25519 key keeps working through the upgrade; move it to
+the P-384 line afterwards. Your own SSH key may be ECDSA P-384 or RSA-3072 as well (`--ssh-key`).
 
 **A VM created by an installer of release 2026.11.65 or earlier with `vm create --create
 opentofu`** keeps running and upgrading as any other VM; only its creation state is left behind, in
@@ -570,17 +585,8 @@ VM per deployment fits:
 | `modules/streamscopeai/` | the install's settings alone (TLS mode, names, inputs), for a root of your own |
 | `stowage-deploy.yaml` | the descriptor a stack tool reads to run the TrueNAS and Scaleway roots |
 
-The release keys, current and next: save each block as its own file (the root's
-`release_public_key_files` and `cosign --key` read them as files). `release-2026.pub`:
-
-```text
------BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAWOvkWVYYgjUEoiXDTL65sPinzO7
-sJh3PAi+w4ftHnaj+/J3Qz1ASIou3p/ZXMqc3FyFxHXivL0m/JjVifpEmA==
------END PUBLIC KEY-----
-```
-
-`release-2027-p384.pub`:
+The release key: save the block as its own file (the root's `release_public_key_files` and
+`cosign --key` read it as a file). `release-2027-p384.pub`:
 
 ```text
 -----BEGIN PUBLIC KEY-----
@@ -592,12 +598,11 @@ MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEvK8AXBh2xqXJlnvHNmUeSgVfCAfKAOo9
 
 On the machine you apply from: OpenTofu 1.11 or later, `xorriso` on TrueNAS and vSphere (the VM's
 seed is built there), and `cosign` and `oras` for this check. Check the package's signature, then
-unpack it (`cosign` and `oras` are the Sigstore and ORAS tools; the zip is the package's one layer). A release is signed with one of the keys above:
-`release-2026.pub` for now, `release-2027-p384.pub` once releases move to it (its CHANGELOG says
-so):
+unpack it (`cosign` and `oras` are the Sigstore and ORAS tools; the zip is the package's one layer).
+The key is on P-384, so `cosign verify` is told to check SHA-384:
 
 ```bash
-cosign verify --key release-2026.pub --insecure-ignore-tlog=true \
+cosign verify --key release-2027-p384.pub --signature-digest-algorithm sha384 --insecure-ignore-tlog=true \
   ghcr.io/norvexlabs/streamscopeai-opentofu:v<version>     # prints the digest it verified
 oras pull -o package ghcr.io/norvexlabs/streamscopeai-opentofu@sha256:<that digest>
 unzip package/*.zip -d streamscopeai-opentofu
@@ -611,8 +616,8 @@ Every root needs the same few values:
 | `tls` | `acme`, `dns-cloudflare` or `internal` (required) |
 | `dns_zone` | names each route `<route>.<slug>.<dns_zone>` (`console`, `api`, `gateway`, `metrics-api`, `metrics-gateway`); or give `domains`, route → name |
 | `cloudflare_api_token` | with `dns-cloudflare` only (ignored otherwise), on every plan: a plan without it is refused; give it as `TF_VAR_cloudflare_api_token`, never in a file |
-| `installers` | `{ streamscopeai = "ghcr.io/norvexlabs/streamscopeai-installer@sha256:…" }`, the release by digest (`oras resolve ghcr.io/norvexlabs/streamscopeai-installer:v<version>` prints it; the provider checks its signature against the keys) |
-| `release_public_key_files` | the release keys above, as files: the package carries none, so you decide what it trusts |
+| `installers` | `{ streamscopeai = "ghcr.io/norvexlabs/streamscopeai-installer@sha256:…" }`, the release by digest, 2026.12.24 or later (`oras resolve ghcr.io/norvexlabs/streamscopeai-installer:v<version>` prints it; the provider checks its signature against the key) |
+| `release_public_key_files` | the release key above, as a file: the package carries none, so you decide what it trusts |
 | `ssh_sources` | the CIDRs the VM's SSH answers (required) |
 | `ssh_key_file` | your SSH private key, its `.pub` beside it (default `~/.ssh/id_ed25519`; ECDSA P-384 or RSA-3072 too) |
 | `slug`, `location` (the pool, the zone or the datastore) and the platform's own | where the VM goes (required). TrueNAS: `parent_dataset`, `attach` (the bridge), `address`, `gateway`, `dns`. Scaleway: `instance_type`, and `image_id` or `bucket`, as no Scaleway image is published. vSphere: `datacenter`, `esxi_host`, `network`, `address`, `gateway`, `dns` |
@@ -641,12 +646,12 @@ Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
 `TF_ENCRYPTION`, enforced for the state and the plan): it holds the VM's one-time SSH host key
 and every input.
 
-The roots use the Stowage provider (`norvexlabs/stowage` 0.17.0), which no public OpenTofu
-registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.17.0)
-take your platform's zip, `terraform-provider-stowage_0.17.0_SHA256SUMS` and its `.sig`; check the
+The roots use the Stowage provider (`norvexlabs/stowage` 0.18.0), which no public OpenTofu
+registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.18.0)
+take your platform's zip, `terraform-provider-stowage_0.18.0_SHA256SUMS` and its `.sig`; check the
 signature with Norvex Labs' GPG key (`keys/norvexlabs-gpg-public.asc` in that repository,
 fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip with `sha256sum --ignore-missing -c` (on macOS `shasum -a 256 --ignore-missing -c`), then unzip it into
-`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.17.0/<os>_<arch>/`. Each root's
+`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.18.0/<os>_<arch>/`. Each root's
 `.terraform.lock.hcl` holds that release's checksums for Linux and macOS, amd64 and arm64.
 
 **Moving a TrueNAS box to this package.** After you update the root, apply its first plan by
@@ -659,7 +664,16 @@ Move the root to this package first; if it already did, move it now (that first 
 and then destroy or restore.
 
 `installers` names the VM's first release only: a new digest there changes nothing until a restore makes
-the VM again. To upgrade, set `release_version = "<version>"` and apply: the VM's installer
+the VM again. This package makes or restores a VM only from 2026.12.24 or later, and a backup
+restores only onto the release it was taken on: upgrade the box to 2026.12.24 or later and take a
+backup there before you rely on a restore (a box lost while on an earlier release is restored with
+that release's package and the keys its Operator Guide names). Move the root to this package
+before the box upgrades to 2026.12.24: an earlier package's provider refuses the box's status after
+that upgrade. From 2026.12.24 on, a release before it (signed with the retired P-256 key) can no longer
+be named — not as `release_version`, nor by `ssai-stow upgrade --version` or `audit --version`; the
+VM's own `rollback` still goes back. The root pins the VM by its P-384 SSH host key; a root moved from an earlier package,
+which pinned the ed25519 key, moves to the P-384 one at its next apply with a change, with nothing
+to do. To upgrade, set `release_version = "<version>"` and apply: the VM's installer
 upgrades it in place. The token reaches the install when
 `secret_inputs_version` changes: set it (`1`) at create, and raise it after you rotate the token. `deletion_protection` (default `true`) refuses a destroy:
 set it to `false` and apply before `tofu destroy`.
