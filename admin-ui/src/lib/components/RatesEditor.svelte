@@ -25,6 +25,7 @@
   import { formatPrice } from '#lib/formatters.js';
   import {
     RATE_UNIT_GROUPS,
+    RATE_MODIFIERS,
     isTiered,
     formatThreshold,
     ratesAreEmpty,
@@ -67,6 +68,7 @@
     form.currency = resolved?.currency || form.currency || 'USD';
     form.units = {};
     form.tiers = {};
+    form.modifiers = { ...(resolved?.modifiers ?? {}) };
     for (const [unit, rate] of Object.entries(resolved?.units ?? {})) {
       if (isTiered(rate)) form.tiers[unit] = rate;
       else form.units[unit] = rate;
@@ -211,6 +213,41 @@
       </div>
     </div>
   {/each}
+
+  <div>
+    <h5 class="text-[10px] font-medium text-(--text-secondary) uppercase tracking-wider mb-2">
+      Token price multipliers
+      <HelpTooltip
+        body="What the provider charges, as a multiple of every token price above, for a request it reports serving under the condition. Multipliers stack with each other and with the cache prices. A request served under a condition with no multiplier here is billed at the standard price, as a floor, and flagged as not fully priced."
+      />
+    </h5>
+    <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+      {#each RATE_MODIFIERS as modifier (modifier.key)}
+        {@const inherited = resolved?.modifiers?.[modifier.key]}
+        <div class="text-xs text-(--text-secondary)">
+          <label class="block" for="{idPrefix}-{modifier.key}">{modifier.label}</label>
+          {#if form.overriding}
+            <NumberInput
+              id="{idPrefix}-{modifier.key}"
+              class="mt-1"
+              step="any"
+              min="0"
+              bind:value={form.modifiers[modifier.key]}
+              placeholder="None"
+            />
+          {:else}
+            <NumberInput
+              id="{idPrefix}-{modifier.key}"
+              class="mt-1"
+              disabled
+              value={undefined}
+              placeholder={inherited === undefined ? 'None' : `×${inherited}`}
+            />
+          {/if}
+        </div>
+      {/each}
+    </div>
+  </div>
 
   {#if form.overriding && !priced}
     <p class="flex items-start gap-1.5 text-[10px] text-(--warning-text)">

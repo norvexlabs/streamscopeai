@@ -1547,6 +1547,7 @@ pub(crate) mod tests {
                 engine_metrics: false,
                 adaptive_concurrency: false,
                 adaptive_itl_target: Default::default(),
+                engine_since: None,
             }],
         );
         resp.upstream_endpoints.read_credentials.insert(

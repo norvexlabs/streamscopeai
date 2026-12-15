@@ -459,6 +459,9 @@ pub fn usage_of(usage: &Value) -> super::domain::Usage {
         audio_prompt_tokens: if mistral_grammar { None } else { detail("prompt_tokens_details", "audio_tokens") },
         audio_completion_tokens: detail("completion_tokens_details", "audio_tokens"),
         audio_prompt_seconds: audio_seconds,
+        web_search_requests: None,
+        price_conditions: Default::default(),
+        other_calls: Vec::new(),
         total_tokens: count(usage.get("total_tokens")).unwrap_or(prompt.saturating_add(completion)),
     }
 }

@@ -2067,7 +2067,7 @@ impl ResponsesResponseBuilder {
                 // Usage may still follow — see `pending_completed`. The open
                 // item closes with the response, so a delta an upstream sends
                 // after its finish still lands in it.
-                self.pending_completed = Some(responses_incomplete_reason(finish_reason.as_ref()).map(Incomplete::Reason));
+                self.pending_completed = Some(responses_incomplete(finish_reason.as_ref()));
             }
             // An error after the answer's finish (`response.completed`
             // waiting for the usage) leaves a whole answer: the response is
@@ -2254,14 +2254,7 @@ impl ResponsesResponseBuilder {
             "output": output,
             "usage": usage_json
         });
-        match incomplete {
-            Some(Incomplete::Reason(reason)) => stamp_responses_status(&mut response, Some(reason)),
-            Some(Incomplete::CutShort) => {
-                response["status"] = Value::from("incomplete");
-                response["incomplete_details"] = Value::Null;
-            }
-            None => stamp_responses_status(&mut response, None),
-        }
+        stamp_responses_status(&mut response, incomplete);
         // The spec closes a response that stopped short with its own event,
         // `response.incomplete`; a client dispatches on the event type.
         let event = if incomplete.is_some() { "response.incomplete" } else { "response.completed" };
@@ -2471,7 +2464,7 @@ pub fn chat_completions_to_responses_response(
         "usage": usage_json
     });
     let finish = finish_reason.map(FinishReason::normalize);
-    stamp_responses_status(&mut response, responses_incomplete_reason(finish.as_ref()));
+    stamp_responses_status(&mut response, responses_incomplete(finish.as_ref()));
     response
 }
 
@@ -2479,11 +2472,17 @@ pub fn chat_completions_to_responses_response(
 /// `incomplete_details: {reason}` the spec pairs with it when the upstream
 /// stopped short — `max_output_tokens` at the output cap, `content_filter`
 /// when a filter cut it — else `completed`.
-fn stamp_responses_status(response: &mut Value, incomplete: Option<&str>) {
+fn stamp_responses_status(response: &mut Value, incomplete: Option<Incomplete>) {
     match incomplete {
-        Some(reason) => {
+        Some(Incomplete::Reason(reason)) => {
             response["status"] = Value::from("incomplete");
             response["incomplete_details"] = serde_json::json!({"reason": reason});
+        }
+        // Stopped short for a reason the spec has no word for: incomplete,
+        // and no reason claimed.
+        Some(Incomplete::CutShort) => {
+            response["status"] = Value::from("incomplete");
+            response["incomplete_details"] = Value::Null;
         }
         None => response["status"] = Value::from("completed"),
     }
@@ -2496,7 +2495,9 @@ fn stamp_responses_status(response: &mut Value, incomplete: Option<&str>) {
 /// reads `stop` (Chat has no word for it).
 fn chat_finish(finish: Option<FinishReason>, has_tool_calls: bool) -> &'static str {
     match finish {
-        Some(FinishReason::Length) => "length",
+        // A paused turn was cut short: Chat's word for an answer that stopped
+        // before it was done, which the client may continue.
+        Some(FinishReason::Length | FinishReason::Paused) => "length",
         Some(FinishReason::ToolCalls) => "tool_calls",
         Some(FinishReason::ContentFilter) => "content_filter",
         _ if has_tool_calls => "tool_calls",
@@ -2517,6 +2518,10 @@ pub(crate) fn anthropic_stop_reason(finish: &FinishReason) -> &'static str {
         FinishReason::Stop | FinishReason::ContentFilter | FinishReason::Error => "end_turn",
         FinishReason::Length => "max_tokens",
         FinishReason::ToolCalls => "tool_use",
+        // Only an Anthropic upstream pauses a turn, and a pass-through keeps
+        // its own word (`compaction` too); a rendered one says "send the turn
+        // back to continue", which `pause_turn` does.
+        FinishReason::Paused => "pause_turn",
     }
 }
 
@@ -2544,6 +2549,9 @@ fn settle_withheld(finish: &FinishReason, gave_calls: bool, withheld: &crate::pi
 pub(crate) fn anthropic_stop_for(finish: Option<&FinishReason>, wrote_calls: bool) -> &'static str {
     match finish {
         Some(FinishReason::Length) => "max_tokens",
+        // A paused turn is continued, whatever it wrote: a server tool's
+        // call is the upstream's own, never one for the client to run.
+        Some(FinishReason::Paused) => "pause_turn",
         // A filtered or failed turn (Gemini `MALFORMED_FUNCTION_CALL`, an
         // aborted generation) is no call to run, whatever it wrote.
         Some(FinishReason::ContentFilter | FinishReason::Error) => "end_turn",
@@ -2578,18 +2586,23 @@ pub(crate) fn gemini_finish_reason(finish: &FinishReason, native: Option<&str>) 
         FinishReason::Stop | FinishReason::ToolCalls => "STOP",
         FinishReason::Length => "MAX_TOKENS",
         FinishReason::ContentFilter => "SAFETY",
-        FinishReason::Error => "OTHER",
+        // Gemini has no paused finish: `OTHER`, its unknown reason, rather
+        // than a token limit or a natural stop it was not.
+        FinishReason::Error | FinishReason::Paused => "OTHER",
     }
     .to_string()
 }
 
 /// Why a turn stopped short, in the Responses spec's words — the one mapping
 /// every translation onto Responses reads, streaming or not, over the stop
-/// `FinishReason::normalize` settled from the vendor's own spelling.
-fn responses_incomplete_reason(finish: Option<&FinishReason>) -> Option<&'static str> {
+/// `FinishReason::normalize` settled from the vendor's own spelling. A paused
+/// turn is incomplete but states no reason: the spec's two
+/// (`max_output_tokens`, `content_filter`) would each claim what did not happen.
+fn responses_incomplete(finish: Option<&FinishReason>) -> Option<Incomplete> {
     match finish {
-        Some(FinishReason::Length) => Some("max_output_tokens"),
-        Some(FinishReason::ContentFilter) => Some("content_filter"),
+        Some(FinishReason::Length) => Some(Incomplete::Reason("max_output_tokens")),
+        Some(FinishReason::ContentFilter) => Some(Incomplete::Reason("content_filter")),
+        Some(FinishReason::Paused) => Some(Incomplete::CutShort),
         _ => None,
     }
 }
@@ -4231,7 +4244,7 @@ pub fn gemini_response_to_responses(
         }
     });
     let finish = gemini_answer_finish(response_json).map(|(_, finish)| finish);
-    stamp_responses_status(&mut response, responses_incomplete_reason(finish.as_ref()));
+    stamp_responses_status(&mut response, responses_incomplete(finish.as_ref()));
     CacheUsage::from_gemini(response_json).apply_responses(&mut response["usage"]);
     response
 }
@@ -4597,7 +4610,7 @@ pub fn anthropic_to_responses_response(
         }
     });
     let finish = stop_reason.map(FinishReason::normalize);
-    stamp_responses_status(&mut response, responses_incomplete_reason(finish.as_ref()));
+    stamp_responses_status(&mut response, responses_incomplete(finish.as_ref()));
     cache.apply_responses(&mut response["usage"]);
     response
 }
@@ -5261,6 +5274,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         // Done
@@ -6156,6 +6172,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         let message_delta = events.iter().find(|e| e.contains("message_delta")).unwrap();
@@ -6188,6 +6207,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         builder.process_event(&DomainEvent::Done {
@@ -6227,6 +6249,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         // Second usage: completion only (prompt=0 should NOT overwrite)
@@ -6241,6 +6266,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         assert_eq!(builder.input_tokens, 500, "prompt_tokens should be preserved");
@@ -6272,6 +6300,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         builder.process_event(&DomainEvent::Done {
@@ -6359,6 +6390,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         // Done
@@ -6983,6 +7017,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         assert_eq!(events.len(), 1);
@@ -7018,6 +7055,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
 
         assert_eq!(events.len(), 1);
@@ -7362,6 +7402,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
         assert_eq!(out.len(), 2, "expected one tool-call chunk + one final chunk");
         let tc_chunk = &out[0];
@@ -7373,6 +7416,35 @@ mod tests {
         let final_chunk = &out[1];
         assert!(final_chunk.contains("finishReason"), "final chunk: {final_chunk}");
         assert!(final_chunk.contains("usageMetadata"), "final chunk: {final_chunk}");
+    }
+
+    /// An Anthropic paused turn (`pause_turn`, `compaction`) reaches each
+    /// other client as a turn that stopped before it was done, never a
+    /// natural stop nor a failure: Chat `length`, Responses `incomplete` with
+    /// no reason (its two would each claim what did not happen), Gemini
+    /// `OTHER`. A rendered Anthropic stop says "continue" (`pause_turn`).
+    #[test]
+    fn a_paused_turn_is_stated_as_unfinished_on_every_target() {
+        for stop in ["pause_turn", "compaction"] {
+            let body = serde_json::json!({
+                "content": [{"type": "text", "text": "Searching."}], "stop_reason": stop,
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            });
+            let chat = anthropic_to_chat_completions(&body, "m");
+            assert_eq!(chat["choices"][0]["finish_reason"], "length", "{stop}: {chat}");
+            let responses = anthropic_to_responses_response(&body, "m", "abc12345");
+            assert_eq!(responses["status"], "incomplete", "{stop}: {responses}");
+            assert!(responses["incomplete_details"].is_null(), "{stop}: {responses}");
+            let gemini = anthropic_to_gemini_response(&body);
+            assert_eq!(gemini["candidates"][0]["finishReason"], "OTHER", "{stop}: {gemini}");
+        }
+        assert_eq!(anthropic_stop_reason(&FinishReason::Paused), "pause_turn");
+        assert_eq!(anthropic_stop_for(Some(&FinishReason::Paused), true), "pause_turn");
+        // Controls: a natural stop is whole on every target.
+        let stop = serde_json::json!({"content": [{"type": "text", "text": "Done."}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1}});
+        assert_eq!(anthropic_to_chat_completions(&stop, "m")["choices"][0]["finish_reason"], "stop");
+        assert_eq!(anthropic_to_responses_response(&stop, "m", "abc12345")["status"], "completed");
     }
 
     /// A stop in another protocol's words reaches an Anthropic or Gemini
@@ -7418,6 +7490,9 @@ mod tests {
                 audio_prompt_tokens: None,
                 audio_completion_tokens: None,
                 audio_prompt_seconds: None,
+                web_search_requests: None,
+                price_conditions: Default::default(),
+                other_calls: Vec::new(),
             }));
             let last = out.last().expect("a final chunk");
             assert!(last.contains(&format!("\"finishReason\":\"{gemini}\"")), "{finish}: {last}");
@@ -7431,6 +7506,7 @@ mod tests {
             ("tool_use", "STOP"),
             ("refusal", "SAFETY"),
             ("pause_turn", "OTHER"),
+            ("compaction", "OTHER"),
         ] {
             let body = serde_json::json!({
                 "content": [{"type": "text", "text": "hi"}], "stop_reason": stop,
@@ -7459,6 +7535,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
         assert!(out.last().unwrap().contains("\"finishReason\":\"RECITATION\""), "{out:?}");
         // …but a word the settled reason no longer agrees with is not: a
@@ -7494,6 +7573,9 @@ mod tests {
                 audio_prompt_tokens: None,
                 audio_completion_tokens: None,
                 audio_prompt_seconds: None,
+                web_search_requests: None,
+                price_conditions: Default::default(),
+                other_calls: Vec::new(),
             })));
             let joined = out.join("");
             assert!(joined.contains(&format!("\"stop_reason\":\"{anthropic}\"")), "{finish:?}: {joined}");
@@ -7548,6 +7630,9 @@ mod tests {
                 audio_prompt_tokens: None,
                 audio_completion_tokens: None,
                 audio_prompt_seconds: None,
+                web_search_requests: None,
+                price_conditions: Default::default(),
+                other_calls: Vec::new(),
             }));
             let last = out.last().unwrap();
             match expect {
@@ -7639,6 +7724,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
         let final_chunk = out
             .iter()

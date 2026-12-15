@@ -597,6 +597,31 @@ pub(crate) fn assign_response_blocks(
     BlockAssignment { rebuilt, of_call }
 }
 
+/// The response-phase block record each stored call of an answer carries, by
+/// [`assign_response_blocks`]: one entry per `ToolUse` of `blocks` (the
+/// answer's stored calls, decoded), in order. The tool inventory and per-rule
+/// activity read an answer's calls through it, so a call policy stopped is the
+/// same call for both and for the conversation view.
+pub(crate) fn stored_call_records(
+    blocks: &[streamscope_core::api::domain_request::DomainContentBlock],
+    records: &[streamscope_core::proxy::content::BlockedToolInfo],
+) -> Vec<Option<usize>> {
+    let kept: Vec<(&str, &str, Value)> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            streamscope_core::api::domain_request::DomainContentBlock::ToolUse { id, name, input, input_raw, .. } => {
+                Some((id.as_str(), name.as_str(), tool_call_arguments(input, input_raw.as_ref())))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut of_call = assign_response_blocks(&kept, records).of_call;
+    // The rebuilt calls are records whose call the row does not hold: no stored
+    // call carries them.
+    of_call.truncate(kept.len());
+    of_call
+}
+
 /// Rebuild the `{role:"assistant", content|tool_calls|thinking}` raw shape
 /// from the stored response columns so the RAW toggle shows exactly what
 /// was persisted.
@@ -635,7 +660,7 @@ fn append_message_events(
     let role_str = match &msg.role {
         DomainRole::User => "user",
         DomainRole::Assistant => "assistant",
-        DomainRole::System => "system",
+        DomainRole::System { .. } => "system",
         DomainRole::Tool { .. } => "tool",
     };
 

@@ -404,6 +404,11 @@
   @layer components {
     :where(.ss) {
       font-size: 0.875rem;
+      /* The drawn control and list are plain elements, which inherit what a
+         native <select> does not: an enclosing caption style (an `uppercase
+         tracking-wider` label) must not reach the values shown. */
+      text-transform: none;
+      letter-spacing: normal;
     }
   }
   .ss-control {

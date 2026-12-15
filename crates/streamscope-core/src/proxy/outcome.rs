@@ -196,7 +196,9 @@ impl Reason {
             .into_iter()
             .find(|r| r.as_str() == *reason)
             .map_or(Self::Unclassified, Self::of_gate_refusal),
-            AppError::BadRequest(_) => Self::BadRequest,
+            // The gateway's own request memory was full: it is saturated.
+            AppError::RequestMemoryBusy { .. } => Self::GatewaySaturated,
+            AppError::BadRequest(_) | AppError::PayloadTooLarge { .. } | AppError::UnsupportedFeature { .. } => Self::BadRequest,
             AppError::ModelNotFound(_) => Self::ModelNotFound,
             AppError::Upstream { .. } | AppError::UpstreamUnreadable { .. } => Self::UpstreamError,
             AppError::UpstreamUnreachable { kind: "timeout", .. } => Self::UpstreamTimeout,

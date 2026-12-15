@@ -1142,6 +1142,8 @@ fn parse_test_context(
                             .unwrap_or(false),
                         kind: t.get("kind").and_then(|v| v.as_str()).map(|s| s.to_string()),
                         config_json: t.get("config_json").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                        // A playground's tools are read from no request.
+                        origin: None,
                     })
                 })
                 .collect()

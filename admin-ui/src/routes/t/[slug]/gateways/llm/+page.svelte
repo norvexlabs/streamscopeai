@@ -1,6 +1,7 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages, orphanedRoutes } from '#lib/api-helpers.js';
+  import { REASONING_EFFORTS, isReasoningEffort } from '#lib/reasoningEffort.js';
   import { catalogPatch } from '#lib/catalog-patch.js';
   import type { ModelResponse, ServerResponse, ModelSyncResponse, DiscoveredModel, RemovedModelInfo, CatalogEntry, DownstreamProvider, DownstreamRoute } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -817,7 +818,6 @@
   const csvToArr = (s: string): string[] => s.split(',').map((t) => t.trim()).filter(Boolean);
   const arrToCsv = (v: unknown): string => (Array.isArray(v) ? v.map((x) => String(x)).join(', ') : '');
   const numOr = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined);
-  const strOr = (v: unknown): string => (typeof v === 'string' ? v : '');
 
   // Populate the structured fields from a stored settings fragment; anything not
   // mapped to a known field is left in the Advanced raw editor (lossless).
@@ -882,8 +882,12 @@
         const r = take('reasoning');
         if (r && typeof r === 'object') {
           const rr = { ...(r as Record<string, unknown>) };
-          pReasoning = strOr(rr.effort);
-          delete rr.effort;
+          // Only an effort the picker lists moves into it; any other value
+          // stays in Advanced, where it is shown and kept as written.
+          if (isReasoningEffort(rr.effort)) {
+            pReasoning = rr.effort;
+            delete rr.effort;
+          }
           // Surface any sibling reasoning keys (e.g. `summary`) in Advanced so
           // they round-trip; deep-merged back under `reasoning` on save.
           if (Object.keys(rr).length) rest.reasoning = rr;
@@ -897,7 +901,13 @@
         pFreqPenalty = numOr(take('frequency_penalty'));
         pPresPenalty = numOr(take('presence_penalty'));
         pStop = arrToCsv(take('stop'));
-        pReasoning = strOr(take('reasoning_effort'));
+        // Only an effort the picker lists moves into it; any other value stays
+        // in Advanced, where it is shown and kept as written.
+        const effort = rest.reasoning_effort;
+        if (isReasoningEffort(effort)) {
+          pReasoning = effort;
+          delete rest.reasoning_effort;
+        }
       }
     }
 
@@ -1078,6 +1088,13 @@
     savingRoute = true;
     routeError = '';
     if (!reassign) routeConflictMsg = '';
+    // A route points at a model: an edit never saves without one (the edit's
+    // PATCH would read an absent model as "unchanged" and keep the old one).
+    if (!routeModel) {
+      routeError = 'Pick a server and a model.';
+      savingRoute = false;
+      return;
+    }
     try {
       const parseTags = (s: string): string[] =>
         s.split(',').map((t) => t.trim()).filter((t) => t.length > 0);
@@ -2253,7 +2270,7 @@
                                 {#if route.auto_synced}
                                   <span class="text-[9px] text-(--tag-blue-text)" title="Auto-synced from upstream">S</span>
                                 {/if}
-                                {#if route.disabled_reason === 'upstream_model_deleted'}
+                                {#if route.disabled_reason === 'upstream_model_deleted' || route.model_id === null}
                                   <span class="inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--error-bg) text-(--error)" title="The upstream model was deleted — this route is orphaned. Delete it or repoint it to another model.">orphaned</span>
                                 {:else if route.disabled_reason === 'upstream_model_vanished'}
                                   <span class="inline-flex px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--tag-orange-bg) text-(--tag-orange-text)" title="The upstream model vanished from the provider — this route is re-enabled automatically if it returns.">unavailable</span>
@@ -3039,7 +3056,13 @@
         <p class="-mt-2 text-xs text-(--text-secondary)">An exact match — no wildcard.</p>
       {/if}
       <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">{routeIsOverride ? 'Send it to' : 'Server'}
-        <SelectInput bind:value={routeServerId} class="mt-1">
+        <SelectInput bind:value={routeServerId} class="mt-1"
+          onchange={() => {
+            // A model belongs to one server: a pick on another one goes.
+            if (routeModel && allModels.find((m) => m.id === routeModel)?.server_id !== routeServerId) {
+              routeModel = ''; routePresetId = ''; routePresets = [];
+            }
+          }}>
           <option value="">-- Select server --</option>
           {#each routeDestinationServers as s}
             {@const sPi = getProviderIcon(s.provider)}
@@ -3048,10 +3071,10 @@
         </SelectInput>
       </label>
       <label class="block text-xs text-(--text-secondary) uppercase tracking-wider">Model
-        <SelectInput bind:value={routeModel} class="mt-1"
+        <SelectInput bind:value={routeModel} class="mt-1" disabled={!routeServerId}
           onchange={() => { routePresetId = ''; routePresets = []; if (routeModel) void loadRoutePresets(routeModel); }}>
           <option value="">-- Select model --</option>
-          {#each allModels.filter(m => !routeServerId || m.server_id === routeServerId) as m}
+          {#each allModels.filter(m => m.server_id === routeServerId) as m}
             <option value={m.id}>{m.upstream_model}</option>
           {/each}
         </SelectInput>
@@ -3224,9 +3247,9 @@
               <FormField label="Reasoning effort" for="preset-effort">
                 <SelectInput id="preset-effort" bind:value={pReasoning}>
                   <option value="">Inherit / passthrough</option>
-                  <option value="low">Low</option>
-                  <option value="medium">Medium</option>
-                  <option value="high">High</option>
+                  {#each REASONING_EFFORTS as effort (effort)}
+                    <option value={effort}>{effort}</option>
+                  {/each}
                 </SelectInput>
               </FormField>
             {/if}

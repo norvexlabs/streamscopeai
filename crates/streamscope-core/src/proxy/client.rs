@@ -9,7 +9,7 @@ use streamscope_mcp_auth::egress::Surface;
 use streamscope_mcp_auth::ssrf::{check_url_for, Egress, SsrfError};
 use std::time::Duration;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use bytes::Bytes;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
@@ -23,6 +23,77 @@ use crate::settings::core_settings;
 /// One constant because a request that omits it is refused, and a split value
 /// would leave one surface pinned to a revision the others have moved off.
 pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+
+/// The Anthropic headers that select where a client's OWN credential is
+/// billed — its user profile and its workspace. Sent only when the forward
+/// carries the client's credential (BYOK `/fwd`, a pass-through): with the
+/// gateway's stored key, either would let a caller choose the operator's
+/// workspace.
+const CLIENT_ACCOUNT_HEADERS: &[&str] = &["anthropic-user-profile-id", "anthropic-workspace-id"];
+
+/// The betas a client's `anthropic-beta` asks for, one entry each (the header
+/// is a comma-separated list, and may be repeated).
+pub fn requested_betas(original_headers: &HeaderMap) -> Vec<String> {
+    original_headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// What a translation leaves of the client's `anthropic-beta`, for its row's
+/// `not_carried`: one entry naming every beta, when the upstream does not
+/// speak the Messages API — an Anthropic upstream is sent them all, native or
+/// translated ([`anthropic_model_headers`]). None when the client asked for
+/// none. An Anthropic upstream is always reached on the default transport
+/// (`UpstreamTransport::allows_format` refuses the Messages API on every
+/// other), so a forward to one always sends them.
+pub fn betas_not_carried(original_headers: &HeaderMap, upstream_version: ApiVersion) -> Option<String> {
+    let betas = requested_betas(original_headers);
+    (upstream_version != ApiVersion::AnthropicMessages && !betas.is_empty())
+        .then(|| format!("anthropic-beta {}", betas.join(", ")))
+}
+
+/// The headers that decide what an Anthropic-protocol upstream does with a
+/// request, in the order they are sent: the revision — always the gateway's
+/// ([`ANTHROPIC_API_VERSION`]), native too, since the gateway reads the answer
+/// (usage, tool calls, stop reasons) in that revision's shapes — then every `anthropic-beta` the client sent,
+/// as sent — a beta can be header-only (a longer context window), so a
+/// translated request carries them too. The one derivation of them: the
+/// forward sends them ([`anthropic_headers`]) and the response cache keys on
+/// them, so an answer is never served for a request its upstream would have
+/// read otherwise.
+pub fn anthropic_model_headers(original_headers: &HeaderMap) -> Vec<(&'static str, HeaderValue)> {
+    std::iter::once(("anthropic-version", HeaderValue::from_static(ANTHROPIC_API_VERSION)))
+        .chain(original_headers.get_all("anthropic-beta").iter().map(|beta| ("anthropic-beta", beta.clone())))
+        .collect()
+}
+
+/// The headers an Anthropic-protocol request carries beside its credential:
+/// [`anthropic_model_headers`], and, when the forward carries the client's own
+/// credential, its account headers ([`CLIENT_ACCOUNT_HEADERS`]) — which name
+/// whose account is billed, not what the model does.
+fn anthropic_headers(
+    mut req: reqwest::RequestBuilder,
+    original_headers: &HeaderMap,
+    forwards_client_credential: bool,
+) -> reqwest::RequestBuilder {
+    for (name, value) in anthropic_model_headers(original_headers) {
+        req = req.header(name, value);
+    }
+    if forwards_client_credential {
+        for name in CLIENT_ACCOUNT_HEADERS {
+            if let Some(value) = original_headers.get(*name) {
+                req = req.header(*name, value);
+            }
+        }
+    }
+    req
+}
 
 /// Client request headers every forward copies upstream. An ALLOWlist, so
 /// gateway-internal identity (x-app-id, x-session-id, the inline-path
@@ -428,10 +499,7 @@ impl UpstreamClient {
                         // API key — forward as x-api-key
                         req = req.header("x-api-key", credential);
                     }
-                    req = req.header("anthropic-version", ANTHROPIC_API_VERSION);
-                    if let Some(beta) = original_headers.get("anthropic-beta") {
-                        req = req.header("anthropic-beta", beta);
-                    }
+                    req = anthropic_headers(req, original_headers, true);
                 }
                 ApiVersion::GoogleGemini => {
                     if is_bearer {
@@ -447,12 +515,7 @@ impl UpstreamClient {
         } else {
             match api_version {
                 ApiVersion::AnthropicMessages => {
-                    req = req
-                        .header("x-api-key", endpoint.api_key)
-                        .header("anthropic-version", ANTHROPIC_API_VERSION);
-                    if let Some(beta) = original_headers.get("anthropic-beta") {
-                        req = req.header("anthropic-beta", beta);
-                    }
+                    req = anthropic_headers(req.header("x-api-key", endpoint.api_key), original_headers, false);
                 }
                 ApiVersion::GoogleGemini => {
                     req = req.header("x-goog-api-key", endpoint.api_key);
@@ -868,6 +931,61 @@ mod tests {
         let head = heads.recv().await.unwrap();
         assert!(head.contains("x-vllm-priority: 20"), "the gateway's value is missing:\n{head}");
         assert!(!head.contains("-100"), "the client's value travelled:\n{head}");
+    }
+
+    /// The client's betas go to an Anthropic upstream as sent (a beta can be
+    /// header-only); its revision never, the
+    /// gateway's being the one it reads answers in. They are named as
+    /// not carried only where the upstream is not Anthropic. The account
+    /// headers go only with the client's own credential.
+    #[tokio::test]
+    async fn anthropic_headers_follow_the_route_and_the_credential() {
+        let (url, mut heads) = capture_heads().await;
+        let client = UpstreamClient::new().unwrap();
+        let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", "2026-10-21".parse().unwrap());
+        headers.insert("anthropic-beta", "fast-mode-2026-02-01, compact-2026-01-12".parse().unwrap());
+        headers.append("anthropic-beta", "context-1m-2025-08-07".parse().unwrap());
+        headers.insert("anthropic-workspace-id", "wrkspc_1".parse().unwrap());
+        headers.insert("anthropic-user-profile-id", "prof_1".parse().unwrap());
+        let own = crate::proxy::ForwardAuthContext { header_name: "x-api-key".into(), header_value: "client-key".into() };
+        let send = |byok: Option<crate::proxy::ForwardAuthContext>| {
+            let (client, headers) = (&client, &headers);
+            async move {
+                client
+                    .forward(endpoint, Bytes::from_static(b"{}"), headers, ApiVersion::AnthropicMessages, None, byok.as_ref(), None, false, &[])
+                    .await
+            }
+        };
+
+        send(None).await.unwrap();
+        let stored = heads.recv().await.unwrap();
+        // The revision is the gateway's whatever the client names: its
+        // readers (usage, tool calls, stop reasons) are written for that one.
+        assert!(stored.contains(&format!("anthropic-version: {ANTHROPIC_API_VERSION}")), "{stored}");
+        assert!(!stored.contains("2026-10-21"), "{stored}");
+        assert!(stored.contains("anthropic-beta: fast-mode-2026-02-01, compact-2026-01-12"), "{stored}");
+        assert!(stored.contains("anthropic-beta: context-1m-2025-08-07"), "{stored}");
+        // The gateway's stored key: the caller does not choose its workspace.
+        assert!(!stored.contains("anthropic-workspace-id") && !stored.contains("anthropic-user-profile-id"), "{stored}");
+
+        send(Some(own)).await.unwrap();
+        let byok = heads.recv().await.unwrap();
+        assert!(byok.contains("anthropic-workspace-id: wrkspc_1") && byok.contains("anthropic-user-profile-id: prof_1"), "{byok}");
+
+        // A client that sends no revision gets the gateway's.
+        let bare = HeaderMap::new();
+        client.forward(endpoint, Bytes::from_static(b"{}"), &bare, ApiVersion::AnthropicMessages, None, None, None, false, &[]).await.unwrap();
+        assert!(heads.recv().await.unwrap().contains(&format!("anthropic-version: {ANTHROPIC_API_VERSION}")));
+
+        // One entry per request, naming every beta, only where the upstream is not Anthropic.
+        assert_eq!(
+            betas_not_carried(&headers, ApiVersion::ChatCompletions).as_deref(),
+            Some("anthropic-beta fast-mode-2026-02-01, compact-2026-01-12, context-1m-2025-08-07")
+        );
+        assert!(betas_not_carried(&headers, ApiVersion::AnthropicMessages).is_none());
+        assert!(betas_not_carried(&HeaderMap::new(), ApiVersion::GoogleGemini).is_none());
     }
 
     /// No forward path carries an engine control header a client set, while

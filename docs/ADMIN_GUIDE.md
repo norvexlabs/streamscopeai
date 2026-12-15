@@ -142,6 +142,30 @@ settings on every request: Claude Opus 5.5, Fable 5.1 and Mythos 5.1 are sent a 
 as "may call" over the same tools, and the models that accept only default sampling are sent none
 — both listed there too.
 
+**Anthropic Messages clients.** On a route to an Anthropic upstream the client's own
+`anthropic-beta` headers are sent as the client wrote them, and a
+mid-conversation system message keeps its own settings (a per-message effort, a turn-scoped
+message) wherever the gateway re-sends the conversation itself, for example while it runs a web
+tool for the client. Every request to Anthropic is sent the API revision the gateway reads answers
+in (`2023-06-01`), whatever revision the client names, with the client's betas as sent. When a request goes to a provider that does not speak
+the Messages API, the **Protocol Translated** chip names the client's betas, which have no meaning
+there. The user-profile and
+workspace headers (`anthropic-user-profile-id`, `anthropic-workspace-id`) are sent only where the
+client's own Anthropic credential is (a bring-your-own-key route or a pass-through), never with a
+credential you store. A request using a **message thread** (`thread`) is refused with 400
+`unsupported_feature`: a thread leaves the conversation with the provider, where policy, audit and
+failover cannot read it — the client sends the whole conversation instead. So is a request asking
+the provider to connect to a remote MCP server itself (`mcp_servers`, an `mcp_toolset` tool), whose
+tools would run outside the workspace's MCP access and tool policy: connect the server through the
+gateway's MCP endpoint instead. A toolset declaration (a tool without a name, such as a computer or
+browser toolset) is refused too: it offers tools your tool policy cannot see by name. The same holds for a tool a mid-conversation system message adds by its full definition, and such a message may not add a provider-run server tool (web search, code execution), nor a tool your policy has the gateway run in its place — declare the tool with the request's tools and add it by name. A tool your policy blocks is taken out wherever the request names
+it — its declaration and any mid-conversation system message adding or naming it — so the model is
+never offered it. A turn the provider
+**paused** (Anthropic's `pause_turn` after a run of server-tool steps, or `compaction`) is recorded
+as **Paused**, neither an error nor a completed answer; a client of another protocol is told the
+answer stopped before it was done (Chat Completions `length`, Responses `incomplete`, Gemini
+`OTHER`), and a paused answer is never cached.
+
 You configure all of this from the **admin console**; changes propagate to the live gateway within
 about a second. The console never sees plaintext provider credentials.
 
@@ -651,11 +675,19 @@ as they are).
      which models only that endpoint serves, and would therefore be retired.
    - The **Endpoints** tab shows each replica's state: *Healthy*, *Breaker open* (on how many
      gateways, since when, and why), *Trial request* (every gateway that took it out is sending it
-     one request, whose answer puts it back in rotation), *Discovery failed*, or *Disabled*. A
+     one request, whose answer puts it back in rotation), *Engine not answering* (still in rotation,
+     but a gateway that reads the engine's metrics for a queue bound or a learned in-flight limit
+     no longer hears it — it is restarting or unreachable; seen even while no request goes
+     there), *Discovery failed*, or *Disabled*. A
      bring-your-own-key pass-through server's one endpoint reads the same way, from the requests
      passed through to it. The server list shows
-     "+N endpoints" and whether the server is *Degraded* (some replicas out of rotation) or *Down*
-     (all of them). An audit entry records which endpoint answered the request (administrators only).
+     "+N endpoints" and whether the server is *Degraded* (some replicas out of rotation, or an
+     engine not answering) or *Down* (all of them out of rotation). The gateways take a replica out of
+     rotation only after requests to it get no answer at all; an engine that answers with an error
+     keeps its place, and one that gets no request is never taken out — a queue bound or a
+     learned limit (the server's QoS tab), which has the gateways read the engine, is what shows
+     it gone before a request does. An engine read only for its charts shows as *Silent* on the
+     server's dashboard instead: its metrics may be refused while it serves. An audit entry records which endpoint answered the request (administrators only).
    - **View dashboard** on the server's page opens its load, latency and scheduling
      (Dashboard → **Servers**, § 9): this page is where the server is configured, that one is where
      it is watched.
@@ -795,7 +827,14 @@ as they are).
 
    A price list is a set of rates — one per thing the provider charges for (input tokens, output
    tokens, cached tokens, characters of text-to-speech input, generated images, seconds of audio or
-   video) — together with the currency they are quoted in. **You override the whole list or none of it.** That is deliberate: a price
+   video, web searches the provider's own search tool runs) — together with the currency they are
+   quoted in, and its **token price multipliers**: what the provider charges, as a multiple of every
+   token price (input, output, cache writes and reads), for a request it reports serving in **fast
+   mode** or with **US-only inference**. The multipliers stack with each other and with the cache
+   prices, and are applied only when the provider's answer says the request was served that way —
+   asking for fast mode and being served at standard speed bills the standard price. A request
+   served under a condition its list has no multiplier for is billed at the standard price, as a
+   floor, and flagged as not fully priced. **You override the whole list or none of it.** That is deliberate: a price
    list is quoted by one provider in one currency, so taking half of it from the catalog and half
    from your own entry would mix rates that were never meant to be combined. An empty list means
    "this model has no price", which is not the same as free — requests against it record a cost of
@@ -833,7 +872,9 @@ as they are).
    - **You delete a model or a whole upstream** → any custom route to it is kept, disabled, and
      flagged **"orphaned"** (shown in the route list) for you to clean up or repoint — never
      cascade-deleted. The delete tells you how many routes in which downstreams were orphaned.
-   Disabled and orphaned routes don't serve traffic; delete a flagged route to clean it up.
+   Disabled and orphaned routes don't serve traffic. Delete a flagged route to clean it up, or
+   repoint it (**Edit** → another server and model): its flag goes, and it serves again once you
+   switch it on.
 3. **(Optional) Aliases & presets** — map friendly aliases (e.g. `claude-opus-4-8` →
    whatever upstream model) and pick the invocation preset for each. Pricing is set on the
    **model** (empty = inherit from the catalog), not the route.
@@ -1556,7 +1597,11 @@ A workspace is where access, budget, and key issuance come together.
      fixed limit — not its capacity. An endpoint's own limit wins over the server's, which is the default
      for every endpoint without one. When the engines differ (another GPU, other engine
      settings), the probe says so and suggests a limit per endpoint, each with **Use it**,
-     rather than holding every engine to the smallest one's batch.
+     rather than holding every engine to the smallest one's batch. **Relearn engines**, after the
+     engines change model or settings, makes the gateways forget the in-flight limits they learned
+     and the probe read the peak from that moment on; changing an endpoint's URL does the same for
+     that endpoint. An engine swapped in place at the same URL keeps the old engine's peak until you
+     press it (or until that peak is a week old). The load history is kept.
    - **Restricting a target to some classes** (route editor → *Allowed classes*) keeps, for
      example, Background traffic off an expensive fallback provider when your own pool is full. A
      target that names no class accepts all of them.
@@ -2819,7 +2864,7 @@ admin-console only (read-only accounts see them too).
   The Overview's attention tiles include **Upstream health**: red while an LLM server can serve
   nothing (every gateway that sends to it has taken every enabled replica out of rotation — a
   gateway that has not sent to the server in the last ten minutes has no say), amber while one is
-  degraded (some gateway has some replica out, and the rest carry the traffic), requests were refused for
+  degraded (some gateway has some replica out, or does not hear an engine its bound reads, and the rest carry the traffic), requests were refused for
   want of capacity in the Overview's period (a refusal a fallback then absorbed included), or an engine whose
   queue bound depends on its metrics has stopped reporting (an engine read only for its charts shows
   as *Silent* on its server's page instead); it opens the server that is down, or the Servers view. A
@@ -2851,7 +2896,8 @@ admin-console only (read-only accounts see them too).
   gateways apply to each endpoint — its own, or the server's default, and the label says which —
   and a learned limit is drawn dashed instead. The running card marks the engine-queue bound and
   where each engine queues — **queueing from N running**, the most it ran while it still kept
-  requests waiting in the period. That is what the engine sustained, not its capacity: an engine
+  requests waiting in the period — the engine there now, from the last **Relearn engines** (or URL
+  change) on. That is what the engine sustained, not its capacity: an engine
   queues on its token budget per step as well as on its memory or its batch cap.
   Where the in-flight limit is learned, **Learned limit: what it did** counts,
   per step, how often the gateways raised it, stepped it down for a token latency above the target,

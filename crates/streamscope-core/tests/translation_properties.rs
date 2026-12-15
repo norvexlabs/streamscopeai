@@ -63,8 +63,8 @@ fn role_strategy() -> impl Strategy<Value = DomainRole> {
         // occur at this vector length.
         Just(DomainRole::User),
         Just(DomainRole::Assistant),
-        Just(DomainRole::System),
-        Just(DomainRole::System),
+        Just(DomainRole::system()),
+        Just(DomainRole::system()),
         "[a-z]{1,6}".prop_map(|id| DomainRole::Tool {
             tool_call_id: id,
             is_error: None,
@@ -157,7 +157,7 @@ fn message_content_text(c: &MessageContent) -> String {
 fn expected_folded(dr: &DomainRequest) -> Vec<String> {
     dr.messages
         .iter()
-        .filter(|m| matches!(m.role, DomainRole::System))
+        .filter(|m| matches!(m.role, DomainRole::System { .. }))
         .map(|m| block_text(&m.content))
         .filter(|t| !t.is_empty())
         .collect()

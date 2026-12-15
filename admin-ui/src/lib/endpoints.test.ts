@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { breakerTitle, cellGlyph, endpointStatus, fleetOrder, isOutOfRotation, isOffPassthrough, moveEndpoint, removalSummary, sentOf, serverHealthReason, upstreamAttention } from './endpoints';
 
-const healthy = { status: 'healthy' as const, down_gateways: 0, trial_gateways: 0, down_since: null, reason: null };
-const down = { status: 'breaker_open' as const, down_gateways: 1, trial_gateways: 0, down_since: '2026-09-19T10:00:00Z', reason: 'connect refused' };
+const healthy = { status: 'healthy' as const, down_gateways: 0, trial_gateways: 0, down_since: null, reason: null, silent_gateways: 0 };
+const down = { status: 'breaker_open' as const, down_gateways: 1, trial_gateways: 0, down_since: '2026-09-19T10:00:00Z', reason: 'connect refused', silent_gateways: 0 };
+const silent = { ...healthy, status: 'engine_silent' as const, silent_gateways: 1 };
 
 describe('endpointStatus', () => {
   it('is healthy when enabled, unbroken and discovered', () => {
@@ -15,6 +16,14 @@ describe('endpointStatus', () => {
     expect(endpointStatus({ enabled: false, health: down, last_discovery: failed })).toBe('disabled');
     expect(endpointStatus({ enabled: true, health: down, last_discovery: failed })).toBe('breaker_open');
     expect(endpointStatus({ enabled: true, health: healthy, last_discovery: failed })).toBe('discovery_failed');
+  });
+
+  it('ranks a silent engine under a breaker and over a failed discovery', () => {
+    const failed = { ok: false, reason: 'HTTP 404' };
+    expect(endpointStatus({ enabled: true, health: silent, last_discovery: failed })).toBe('engine_silent');
+    expect(endpointStatus({ enabled: true, health: silent, last_discovery: null })).toBe('engine_silent');
+    expect(endpointStatus({ enabled: false, health: silent, last_discovery: null })).toBe('disabled');
+    expect(isOutOfRotation('engine_silent')).toBe(false);
   });
 
   it('reads a trial only when every gateway holding it out is trying one', () => {
@@ -155,12 +164,14 @@ describe('isOffPassthrough', () => {
 
 describe('serverHealthReason', () => {
   it('says why a server is down — out everywhere, or nothing to route to', () => {
-    expect(serverHealthReason({ health: 'down', endpoints_down: 2 })).toMatch(/every gateway that routes to it/);
+    expect(serverHealthReason({ health: 'down', endpoints_down: 2, engines_silent: 0 })).toMatch(/every gateway that routes to it/);
   });
 
   it('counts what degrades a server, and explains nothing on a healthy one', () => {
-    expect(serverHealthReason({ health: 'degraded', endpoints_down: 1 })).toMatch(/^1 endpoint out of rotation/);
-    expect(serverHealthReason({ health: 'healthy', endpoints_down: 0 })).toBeNull();
+    expect(serverHealthReason({ health: 'degraded', endpoints_down: 1, engines_silent: 0 })).toMatch(/^1 endpoint out of rotation/);
+    expect(serverHealthReason({ health: 'degraded', endpoints_down: 0, engines_silent: 2 })).toMatch(/^2 engines not answering/);
+    expect(serverHealthReason({ health: 'degraded', endpoints_down: 1, engines_silent: 1 })).toMatch(/rotation .*; 1 engine not answering/);
+    expect(serverHealthReason({ health: 'healthy', endpoints_down: 0, engines_silent: 0 })).toBeNull();
   });
 });
 

@@ -320,9 +320,10 @@ pub struct EndpointLoadSeries {
     #[serde(flatten)]
     pub gauges: EndpointGaugeSeries,
     /// The most the engine was seen running while it kept a queue of its own,
-    /// over the period. Not a capacity: an engine queues on its token budget
-    /// per step as well as on its memory or batch cap. `null` when it did not
-    /// queue in the period.
+    /// over the period — the engine there now: from the endpoint's Relearn or
+    /// URL-change stamp on. Not a
+    /// capacity: an engine queues on its token budget per step as well as on
+    /// its memory or batch cap. `null` when it did not queue then.
     pub engine_queueing_at: Option<i64>,
     /// Derived from the engine's own cumulative counters: the change between
     /// consecutive readings of one gateway replica (a fall is an engine
@@ -542,25 +543,19 @@ fn db_error(what: &'static str) -> impl FnOnce(sqlx::Error) -> ApiError {
 /// nothing rather than an old reading as live: every figure on a card
 /// describes the same, current beat. `server` narrows to one server.
 pub(crate) async fn latest_load(db: &mut TenantConn, server: Option<Uuid>) -> Result<Vec<LoadRow>, ApiError> {
-    let live = crate::routes::upstream_endpoints::connected_within_secs();
-    sqlx::query_as::<_, LoadRow>(
+    sqlx::query_as::<_, LoadRow>(sqlx::AssertSqlSafe(format!(
         "SELECT l.server_id, l.endpoint_id, l.edge_instance_id, l.sampled_at, l.in_flight, \
                 l.server_held, l.engine_read, l.engine_waiting, l.engine_running, l.engine_kv_usage, \
                 l.engine_age_ms, l.engine_kv_capacity_tokens, l.engine_ranks, COALESCE(e.max_in_flight, s.max_in_flight) AS max_in_flight, \
                 COALESCE(e.waiting_threshold, s.waiting_threshold) AS waiting_threshold, l.gated, \
                 l.server_held_by_class, l.adaptive_limit, l.adaptive_state, l.adaptive_low_load_itl_us \
-         FROM upstream_load_samples l \
-         JOIN edge_instances i ON i.id = l.edge_instance_id AND i.state_beat_id = l.beat_id \
+         FROM {} \
          LEFT JOIN upstream_server_endpoints e ON e.id = l.endpoint_id \
          LEFT JOIN upstream_servers s ON s.id = l.server_id \
-         WHERE l.tenant_id = $1 AND l.sampled_at >= now() - make_interval(secs => $2) \
-           AND i.state_written_at >= now() - make_interval(secs => $2) \
-           AND i.state_written_at >= i.epoch_started_at \
-           AND i.last_seen_at >= now() - make_interval(secs => $2) \
-           AND ($3::uuid IS NULL OR l.server_id = $3)",
-    )
+         WHERE l.tenant_id = $1 AND ($2::uuid IS NULL OR l.server_id = $2)",
+        crate::routes::upstream_endpoints::live_beats_sql()
+    )))
     .bind(db.tenant_uuid())
-    .bind(live as f64)
     .bind(server)
     .fetch_all(db.conn())
     .await
@@ -1159,7 +1154,7 @@ async fn settled_until(db: &mut TenantConn, server_id: Uuid, now: DateTime<Utc>)
 /// heartbeat-long buckets latency jitter puts two beats in one bucket and none
 /// in the next — an empty bucket that would read as idle. Two heartbeats hold
 /// at least one beat of every connected replica.
-fn recent_bucket_secs() -> i64 {
+pub(crate) fn recent_bucket_secs() -> i64 {
     let beat = crate::settings::admin_settings().edge_heartbeat_interval_secs.clamp(1, 300);
     i64::try_from(beat * 2).unwrap_or(60)
 }
@@ -1244,6 +1239,9 @@ fn recent_bucket_axis(start: DateTime<Utc>, end: DateTime<Utc>, secs: i64) -> Ve
 /// describe one engine every replica reads: never summed, highest reading /
 /// mean of readings. Held requests are read per class by
 /// [`class_held_history`].
+/// The samples [`load_history`] reads: the server's, in the page's window.
+const HISTORY_SAMPLES: &str = "l.tenant_id = $1 AND l.server_id = $2 AND l.sampled_at >= $3 AND l.sampled_at < $4";
+
 async fn load_history(
     db: &mut TenantConn,
     server_id: Uuid,
@@ -1252,7 +1250,7 @@ async fn load_history(
     grain: LoadGrain,
     index: &HashMap<DateTime<Utc>, usize>,
 ) -> Result<LoadHistory, ApiError> {
-    use crate::routes::upstream_endpoints::QUEUEING_RUNNING_SQL;
+    use crate::routes::upstream_endpoints::{queueing_running_sql, CURRENT_ENGINE_CTE};
     let tenant_id = db.tenant_uuid();
     let window = grain.fleet_window_sql("l.sampled_at");
     // Each sample's bucket is its OWN: a window that straddles a bucket's
@@ -1264,7 +1262,7 @@ async fn load_history(
     // a mean is over the beats' instants — evenly spaced, so unbiased. Held
     // requests are read per class by `class_held_history`.
     let sql = format!(
-        "WITH per_replica AS ( \
+        "WITH {current_engine}, per_replica AS ( \
              SELECT {bucket} AS bucket, {window} AS w, l.endpoint_id, l.edge_instance_id, \
                     MAX(l.in_flight_peak) FILTER (WHERE l.gated)::float8 AS in_flight, \
                     AVG(l.in_flight) FILTER (WHERE l.gated)::float8 AS in_flight_mean, \
@@ -1275,9 +1273,10 @@ async fn load_history(
                     AVG(l.engine_running)::float8 AS running_mean, \
                     MAX(COALESCE(l.engine_kv_usage_peak, l.engine_kv_usage))::float8 AS kv, \
                     AVG(l.engine_kv_usage)::float8 AS kv_mean, \
-                    ({QUEUEING_RUNNING_SQL})::float8 AS queueing_at \
+                    ({queueing})::float8 AS queueing_at \
              FROM upstream_load_samples l \
-             WHERE l.tenant_id = $1 AND l.server_id = $2 AND l.sampled_at >= $3 AND l.sampled_at < $4 \
+             LEFT JOIN ce ON ce.endpoint_id = l.endpoint_id \
+             WHERE {HISTORY_SAMPLES} \
              GROUP BY 1, 2, 3, 4 \
          ), per_window AS ( \
              SELECT bucket, w, endpoint_id, \
@@ -1294,7 +1293,9 @@ async fn load_history(
                 MAX(waiting)::float8 AS waiting, AVG(waiting_mean)::float8 AS waiting_mean, \
                 MAX(running)::float8 AS running, AVG(running_mean)::float8 AS running_mean, \
                 MAX(kv)::float8 AS kv, AVG(kv_mean)::float8 AS kv_mean, MAX(queueing_at)::float8 AS queueing_at \
-         FROM per_window GROUP BY 1, 2"
+         FROM per_window GROUP BY 1, 2",
+        current_engine = CURRENT_ENGINE_CTE,
+        queueing = queueing_running_sql(),
     );
     let rows = sqlx::query_as::<_, LoadBucket>(sqlx::AssertSqlSafe(&*sql))
         .bind(tenant_id)
@@ -1333,7 +1334,7 @@ async fn load_history(
 }
 
 /// What [`load_history`] reads: each endpoint's gauge series, and each
-/// endpoint's [`QUEUEING_RUNNING_SQL`](crate::routes::upstream_endpoints::QUEUEING_RUNNING_SQL)
+/// endpoint's [`queueing_running_sql`](crate::routes::upstream_endpoints::queueing_running_sql)
 /// over the whole window (absent where it was never seen queueing).
 struct LoadHistory {
     series: Vec<EndpointGaugeSeries>,

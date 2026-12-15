@@ -295,6 +295,13 @@ def gateway_alerts():
             description="{{ $value | humanize }} entries were refused at the map's limit in 15 minutes "
                         "(MCP_SESSION_MAX_ENTRIES): calls still succeed, some slower."),
         rule_alert(
+            "StreamscopeRequestMemoryRefusals",
+            "sum by (job, instance, reason) (increase(streamscope_proxy_request_memory_refusals_total[15m])) > 5",
+            severity="warning", anchor="streamscoperequestmemoryrefusals",
+            summary="Requests refused for memory on {{ $labels.instance }} ({{ $labels.reason }})",
+            description="{{ $value | humanize }} requests were refused in 15 minutes because the request memory "
+                        "budget was busy (429) or smaller than the body (413)."),
+        rule_alert(
             "StreamscopeWebFetchMemoryRefusals",
             "sum by (job, instance, reason) (increase(streamscope_proxy_web_fetch_memory_refusals_total[15m])) > 5",
             severity="warning", anchor="streamscopewebfetchmemoryrefusals",

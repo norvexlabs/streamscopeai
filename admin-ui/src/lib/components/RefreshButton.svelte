@@ -9,12 +9,16 @@
   //    left ("auto · 42m"). It follows the viewer across the plane's views
   //    until switched off or run out, and holds on an editing page — never a
   //    timed reload around a save — where it cannot be switched on.
+  // A refresh asked for by hand (↻ or R) spins the ↻ icon until the page's
+  // loads have settled (`refreshCycle.loadsSettled`), for at least
+  // `SPIN_MIN_MS` so a fast reload is still seen, and at most `SPIN_MAX_MS`;
+  // a view with no page loader spins for the minimum alone.
   // A tick never lands while the viewer is editing — a modal dialog open, or
   // focus in a field being typed into: a reload under an edit would reset it. The tick
   // stays due and lands at the first clock tick after. R does nothing while a
   // modal dialog is open, for the same reason. `refreshCycle.autoRefreshing` publishes the
   // state, for the views that poll on their own.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import Icon from '#lib/components/Icon.svelte';
   import { refreshCycle } from '#lib/refreshCycle.svelte.js';
   import {
@@ -117,6 +121,33 @@
     if (auto) auto = { ...auto, lastRefreshAt: Date.now() };
   }
 
+  const SPIN_MIN_MS = 500;
+  const SPIN_MAX_MS = 15_000;
+  /** The refresh sequence a manual refresh is waiting on; null when none. */
+  let spinFor = $state<number | null>(null);
+  let spinMin = $state(false);
+  let spinTimers: ReturnType<typeof setTimeout>[] = [];
+  const spinning = $derived(spinMin || (spinFor !== null && refreshCycle.loadsSettled.refresh < spinFor));
+
+  function clearSpin() {
+    for (const t of spinTimers) clearTimeout(t);
+    spinTimers = [];
+  }
+
+  /** A refresh the viewer asked for: refresh, and show it working. */
+  async function refreshNow() {
+    bump();
+    clearSpin();
+    const seq = refreshCycle.sequence;
+    spinFor = seq;
+    spinMin = true;
+    spinTimers.push(setTimeout(() => (spinMin = false), SPIN_MIN_MS));
+    spinTimers.push(setTimeout(() => { if (spinFor === seq) spinFor = null; }, SPIN_MAX_MS));
+    // The loaders start on the effect flush: none running then, nothing to wait on.
+    await tick();
+    if (spinFor === seq && !refreshCycle.loadsInFlight) spinFor = null;
+  }
+
   function stopClock() {
     if (clock !== null) clearInterval(clock);
     clock = null;
@@ -186,11 +217,12 @@
     if (keyTarget(e.target) || modalOpen()) return;
     e.preventDefault();
     if (e.shiftKey) toggle();
-    else bump();
+    else void refreshNow();
   }
 
   onDestroy(() => {
     stopClock();
+    clearSpin();
     refreshCycle.autoRefreshing = false;
   });
 
@@ -202,13 +234,14 @@
 
 <div class="inline-flex items-center rounded-lg bg-(--bg-primary) border border-(--border)">
   <button
-    onclick={bump}
+    onclick={() => void refreshNow()}
     data-refresh
     aria-label={label}
+    aria-busy={spinning}
     {title}
-    class="px-2 py-1.5 rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors"
+    class="px-2 py-1.5 rounded-lg text-(--text-secondary) hover:text-(--text-primary) transition-colors {autoRefresh ? 'rounded-r-none border-r border-(--border)' : ''}"
   >
-    <Icon name="refresh" size="sm" tone="neutral" />
+    <Icon name="refresh" size="sm" tone="neutral" class={spinning ? 'animate-spin' : ''} />
   </button>
   {#if autoRefresh}
     <button
@@ -218,7 +251,7 @@
       aria-disabled={!auto && !live}
       title={auto ? (!live ? autoRefresh.heldHereTitle : held ? autoRefresh.pausedTitle : autoRefresh.stopLabel) : live ? autoRefresh.startLabel : autoRefresh.manualTitle}
       aria-label={autoRefresh.name}
-      class="inline-flex items-center gap-1.5 pr-2 py-1.5 text-[10px] font-medium font-mono transition-colors {auto
+      class="inline-flex items-center gap-1.5 px-2 py-1.5 rounded-r-lg text-[10px] font-medium font-mono transition-colors {auto
         ? 'text-(--text-secondary) hover:text-(--text-primary)'
         : live
           ? 'text-(--text-tertiary) hover:text-(--text-secondary)'

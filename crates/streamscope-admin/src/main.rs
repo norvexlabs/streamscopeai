@@ -476,6 +476,7 @@ async fn advance_cors_origins(
         routes::upstream_endpoints::reorder_endpoints,
         routes::upstream_endpoints::discover_endpoint,
         routes::upstream_endpoints::probe_engine,
+        routes::upstream_endpoints::relearn_server,
         routes::upstream_endpoints::get_membership,
         // Models
         routes::upstreams::create_server_models,

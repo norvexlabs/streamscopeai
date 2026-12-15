@@ -1913,9 +1913,10 @@ let y = 2;
         );
 
         for (provider, model, lo, hi) in [
-            ("anthropic", "claude-sonnet-4-5", 1.0, 10.0),
-            ("openai", "gpt-4o", 1.0, 10.0),
-            ("openai", "gpt-4o-mini", 0.01, 1.0),
+            // The generator's PRICE_ANCHORS: kept in step with them.
+            ("anthropic", "claude-sonnet-4-6", 1.0, 10.0),
+            ("openai", "gpt-5.4", 1.0, 10.0),
+            ("openai", "gpt-5.4-mini", 0.01, 1.0),
         ] {
             let anchor = entries
                 .iter()

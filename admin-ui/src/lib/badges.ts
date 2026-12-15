@@ -931,6 +931,9 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
         refusal: 'the response is the model\'s refusal, which the cache does not store',
         error_status: 'the request ended in an error',
         incomplete_response: 'the response was cut short (client disconnect or stream timeout)',
+        paused_turn: 'the upstream paused the turn before it was done, to be continued by the client',
+        several_calls:
+          'the upstream made the answer in several calls (a context compaction first), which a replay could not reproduce',
         zero_completion: 'the upstream returned no completion tokens',
         empty_response: 'the response had no text content',
         unrenderable_response:

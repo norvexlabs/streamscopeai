@@ -113,6 +113,7 @@ async fn run() -> anyhow::Result<()> {
 
     tracing::info!(version = streamscope_core::VERSION, "starting streamscopeai");
     streamscope_core::runtime::log_sizing(streamscope_core::runtime::Role::DataPlane);
+    streamscope_core::proxy::request_memory::log_at_start();
 
     // Require encryption key at startup — fail fast if not set.
     streamscope_core::crypto::require_encryption_key()
@@ -784,6 +785,7 @@ async fn metrics_handler(
         &mut buf,
         &stats::UpstreamGauges::read(&m.app.dispatch_gate, &m.app.tenant_registry.load(), &m.app.circuit_breaker),
     );
+    stats::render_request_memory_prometheus(&mut buf);
     stats::render_web_prometheus(&mut buf);
     let detector = &m.app.session_detector;
     let (cumulative, reported, authoritative) = m.app.usage.counter_counts();

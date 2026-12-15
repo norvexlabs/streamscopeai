@@ -1458,6 +1458,15 @@ pub async fn update_route(
                client_context_window = CASE WHEN jsonb_exists($9::jsonb, 'client_context_window')
                    THEN $7 ELSE client_context_window END,
                enabled = COALESCE($8, enabled),
+               -- `disabled_reason` says what the gateway did about the route's
+               -- MODEL (deleted, vanished): pointing the route at another model
+               -- ends it. Whether the route serves stays the operator's switch.
+               -- Only a repoint clears it: a vanished model's mark is what
+               -- reinstates the route when the model returns. The SET reads the
+               -- row as it was.
+               disabled_reason = CASE
+                   WHEN $4 IS NOT NULL AND $4 IS DISTINCT FROM model_id THEN NULL
+                   ELSE disabled_reason END,
                -- $9 is a jsonb patch naming each tri-state field the request set
                -- (preset_id, cache_preset_id, client_context_window): absent ⇒
                -- unchanged; key with a value ⇒ set; key with JSON null ⇒ reset.

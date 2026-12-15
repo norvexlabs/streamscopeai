@@ -23,6 +23,11 @@ class RefreshCycle {
 	 *  after a refresh). */
 	loadsSettled = $state.raw<{ refresh: number }>({ refresh: 0 });
 
+	/** A page load is running (owned by `usePeriodicLoad`): what tells
+	 *  <RefreshButton> a refresh has loads to wait for. A view with no page
+	 *  loader leaves it false. */
+	loadsInFlight = $state(false);
+
 	readonly #listeners = new Set<() => void>();
 
 	/** A refresh: moves the sequence, then calls every listener, in order. */

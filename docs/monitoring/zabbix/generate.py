@@ -717,6 +717,12 @@ def proxy_sections(t):
         Graph("Time to first token p95 by provider", [(t.discovered_percentiles(ttft, (95,), by="provider")[95], ODD)]),
         one(t, "Active streams", t.gauge("streamscope_proxy_active_streams")),
         rates_by(t, "Client HTTP protocol", "streamscope_proxy_http_requests_total", "proto"),
+        one(t, "Request memory held (of budget)",
+            t.of_ceiling("request_memory_share", "Request memory of budget",
+                         "streamscope_proxy_request_memory_held_bytes", "streamscope_proxy_request_memory_limit_bytes",
+                         category="request_lifecycle"), ALERT),
+        rates_by(t, "Requests refused for memory", "streamscope_proxy_request_memory_refusals_total", "reason",
+                 bars=True),
         rates_by(t, "Tokens by type", tok, "token_type", w=36),
         rates_by(t, "Tokens by provider", tok, "provider", w=36),
     ]
@@ -1194,6 +1200,13 @@ def proxy_triggers(t):
                   anchor="streamscopemcpsessioncapdrops", scope="capacity",
                   description="Entries were refused at the map's limit in the last 15 minutes (MCP_SESSION_MAX_ENTRIES): "
                               "calls still succeed, some slower.")
+    refusals = "streamscope_proxy_request_memory_refusals_total"
+    for r in t.cat.label_values(t.svc, refusals, "reason"):
+        t.trigger("StreamscopeRequestMemoryRefusals", f"Requests refused for memory ({r})",
+                  f"avg({t.ref(t.rate(refusals, ('reason', '=', r)))},15m)*900>5", priority="WARNING",
+                  anchor="streamscoperequestmemoryrefusals", scope="capacity",
+                  description="More than 5 requests were refused in 15 minutes because the request memory budget "
+                              "was busy (429) or smaller than the body (413).")
     refusals = "streamscope_proxy_web_fetch_memory_refusals_total"
     for r in t.cat.label_values(t.svc, refusals, "reason"):
         t.trigger("StreamscopeWebFetchMemoryRefusals", f"Web fetches refused for memory ({r})",

@@ -16,7 +16,7 @@
 //! populating it where the provider reports it, and seeding a rate.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How a unit's stored rate relates to one unit of it.
 ///
@@ -86,6 +86,10 @@ pub enum Unit {
     AudioSecond,
     /// Seconds of video, on the video endpoints.
     VideoSecond,
+    /// Web searches a provider's own search tool ran for the request
+    /// (Anthropic `usage.server_tool_use.web_search_requests`), billed per
+    /// search beside the tokens its results add.
+    WebSearchRequest,
 }
 
 /// A unit carved out of a larger count, and what it costs when the provider
@@ -106,7 +110,7 @@ impl Unit {
     /// for something nothing counts would sit in the map forever contributing
     /// nothing, and a unit emitted on every request whether or not the provider
     /// charges for it would badge every model as unpriced.
-    pub const ALL: [Unit; 11] = [
+    pub const ALL: [Unit; 12] = [
         Unit::InputToken,
         Unit::OutputToken,
         Unit::CacheWriteToken,
@@ -118,6 +122,7 @@ impl Unit {
         Unit::ImageOutput,
         Unit::AudioSecond,
         Unit::VideoSecond,
+        Unit::WebSearchRequest,
     ];
 
     /// Stable key used by the seed, the database and the API. Never rename one:
@@ -135,6 +140,7 @@ impl Unit {
             Unit::ImageOutput => "image_output",
             Unit::AudioSecond => "audio_second",
             Unit::VideoSecond => "video_second",
+            Unit::WebSearchRequest => "web_search_request",
         }
     }
 
@@ -159,8 +165,25 @@ impl Unit {
             // every TTS vendor quotes them), so this is a text unit by scale
             // even though it is not a token.
             | Unit::InputCharacter => Scale::PerMillion,
-            Unit::ImageOutput | Unit::AudioSecond | Unit::VideoSecond => Scale::PerUnit,
+            Unit::ImageOutput | Unit::AudioSecond | Unit::VideoSecond | Unit::WebSearchRequest => Scale::PerUnit,
         }
+    }
+
+    /// Whether the unit is a token count — what a [`Modifier`] multiplies
+    /// (a provider's "all token pricing categories": input, output, cache
+    /// writes and reads). Per-unit charges (a search, an image, a second) and
+    /// characters are priced as published, whatever the conditions.
+    pub const fn is_token(self) -> bool {
+        matches!(
+            self,
+            Unit::InputToken
+                | Unit::OutputToken
+                | Unit::CacheWriteToken
+                | Unit::CacheWrite1hToken
+                | Unit::CacheReadToken
+                | Unit::AudioInputToken
+                | Unit::AudioOutputToken
+        )
     }
 
     /// The count this unit is reported inside, if any.
@@ -215,6 +238,53 @@ impl<'de> Deserialize<'de> for Unit {
         let key = String::deserialize(d)?;
         Unit::from_wire(&key)
             .ok_or_else(|| serde::de::Error::custom(format!("unknown pricing unit {key}")))
+    }
+}
+
+/// A condition a provider reports it served a request under that multiplies
+/// its token prices — a premium on the same tokens, not a unit of its own.
+///
+/// A closed vocabulary, measured like a [`Unit`] (from the provider's own
+/// answer, never from what the request asked for: a request may ask for fast
+/// mode and be served at standard speed) and priced like one (a per-model
+/// multiplier in [`Rates::modifiers`], data from the seed). Multipliers stack
+/// with each other and with the cache prices, as the provider states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Modifier {
+    /// Served in fast mode (Anthropic `usage.speed: "fast"`).
+    SpeedFast,
+    /// Served on US-only infrastructure (Anthropic `usage.inference_geo: "us"`).
+    InferenceGeoUs,
+}
+
+impl Modifier {
+    /// Every modifier, in declaration order.
+    pub const ALL: [Modifier; 2] = [Modifier::SpeedFast, Modifier::InferenceGeoUs];
+
+    /// Stable key used by the seed, the database and the API. Never rename one.
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Modifier::SpeedFast => "speed_fast",
+            Modifier::InferenceGeoUs => "inference_geo_us",
+        }
+    }
+
+    /// Parse a wire key; an unrecognised one is `None` (dropped by a reader).
+    pub fn from_wire(key: &str) -> Option<Modifier> {
+        Modifier::ALL.into_iter().find(|m| m.wire() == key)
+    }
+}
+
+impl Serialize for Modifier {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.wire())
+    }
+}
+
+impl<'de> Deserialize<'de> for Modifier {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(d)?;
+        Modifier::from_wire(&key).ok_or_else(|| serde::de::Error::custom(format!("unknown price modifier {key}")))
     }
 }
 
@@ -331,18 +401,46 @@ impl<'de> Deserialize<'de> for Currency {
     }
 }
 
-/// What one request consumed, as the provider counted it.
+/// What one request consumed, as the provider counted it, and the
+/// conditions it reports it served the request under.
 ///
 /// Counts are stored exactly as reported, which means a parent count still
 /// contains its partitions; [`Rates::cost`] is what subtracts them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Units(BTreeMap<Unit, u64>);
+pub struct Units {
+    counts: BTreeMap<Unit, u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    conditions: BTreeSet<Modifier>,
+    /// Calls the provider billed within the request beside this one, each
+    /// priced on its own (its own long-context step): not part of `counts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    calls: Vec<Units>,
+}
 
 impl Units {
     /// An empty measurement.
     pub fn new() -> Self {
-        Units(BTreeMap::new())
+        Units { counts: BTreeMap::new(), conditions: BTreeSet::new(), calls: Vec::new() }
+    }
+
+    /// Builder: another call the provider billed within the request, priced
+    /// on its own ([`Rates::cost`]).
+    #[must_use]
+    pub fn with_call(mut self, call: Units) -> Self {
+        self.calls.push(call);
+        self
+    }
+
+    /// Builder: the provider served the request under `modifier`.
+    #[must_use]
+    pub fn under(mut self, modifier: Modifier) -> Self {
+        self.conditions.insert(modifier);
+        self
+    }
+
+    /// The conditions the request was served under.
+    pub fn conditions(&self) -> impl Iterator<Item = Modifier> + '_ {
+        self.conditions.iter().copied()
     }
 
     /// Record `count` of `unit`, adding to anything already recorded. A zero
@@ -352,7 +450,7 @@ impl Units {
         if count == 0 {
             return;
         }
-        *self.0.entry(unit).or_insert(0) += count;
+        *self.counts.entry(unit).or_insert(0) += count;
     }
 
     /// Builder form of [`Units::add`].
@@ -362,19 +460,20 @@ impl Units {
         self
     }
 
-    /// The count reported for `unit`, or zero.
+    /// The count reported for `unit` across every call, or zero.
     pub fn get(&self, unit: Unit) -> u64 {
-        self.0.get(&unit).copied().unwrap_or(0)
+        self.counts.get(&unit).copied().unwrap_or(0) + self.calls.iter().map(|c| c.get(unit)).sum::<u64>()
     }
 
-    /// Whether nothing was measured.
+    /// Whether nothing was measured. A condition alone is no consumption.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.counts.is_empty() && self.calls.iter().all(Units::is_empty)
     }
 
     /// Every measured unit and its count, in unit declaration order.
+    /// The main call's counts (not its separate calls').
     pub fn iter(&self) -> impl Iterator<Item = (Unit, u64)> + '_ {
-        self.0.iter().map(|(u, n)| (*u, *n))
+        self.counts.iter().map(|(u, n)| (*u, *n))
     }
 }
 
@@ -398,6 +497,17 @@ pub struct Rates {
     #[serde(default)]
     #[schema(value_type = String, example = "USD")]
     pub currency: Currency,
+    /// The multiple of every token price (input, output, cache writes and
+    /// reads) the provider charges a request served under each condition
+    /// ([`Modifier`]: fast mode `speed_fast`, US-only inference
+    /// `inference_geo_us`). A condition the request was served under with no
+    /// multiplier here bills its tokens at the standard price, a floor,
+    /// and names it (`Cost::unpriced_conditions`): the request is badged
+    /// unpriced. Keys are modifier
+    /// wire names; an unrecognised one is dropped.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_modifier_map")]
+    #[schema(value_type = std::collections::BTreeMap<String, f64>)]
+    pub modifiers: BTreeMap<Modifier, f64>,
     /// Every unit is free, deliberately: the client funded the call on its own
     /// provider account, or the gateway served the answer from its cache.
     /// Not persisted — it is a property of the request, not of the model.
@@ -416,6 +526,13 @@ fn deserialize_rate_map<'de, D: Deserializer<'de>>(
         .into_iter()
         .filter_map(|(k, v)| Unit::from_wire(&k).map(|u| (u, v)))
         .collect())
+}
+
+/// Tolerate a modifier map written by a newer admin: an entry naming a
+/// modifier this build does not know is dropped, as an unknown unit is.
+fn deserialize_modifier_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Modifier, f64>, D::Error> {
+    let raw = BTreeMap::<String, f64>::deserialize(d)?;
+    Ok(raw.into_iter().filter_map(|(k, v)| Modifier::from_wire(&k).map(|m| (m, v))).collect())
 }
 
 /// Per-unit decomposition of one charge, keyed by billing unit.
@@ -462,12 +579,16 @@ pub struct Cost {
     /// Units the request consumed that carried no price, directly or through a
     /// partition parent. Non-empty means the total is a floor, not a figure.
     pub unpriced: Vec<Unit>,
+    /// Conditions the request was served under with no multiplier on file:
+    /// its token lines are billed at the standard price, a floor of what the
+    /// provider charged. Non-empty means the total is a floor, not a figure.
+    pub unpriced_conditions: Vec<Modifier>,
 }
 
 impl Cost {
     /// Whether every unit the request consumed carried a price.
     pub fn is_known(&self) -> bool {
-        self.unpriced.is_empty()
+        self.unpriced.is_empty() && self.unpriced_conditions.is_empty()
     }
 
     /// Restate the cost in another currency using an operator-configured rate.
@@ -492,6 +613,7 @@ impl Cost {
                 })
                 .collect(),
             unpriced: self.unpriced.clone(),
+            unpriced_conditions: self.unpriced_conditions.clone(),
         })
     }
 }
@@ -504,6 +626,7 @@ impl Rates {
         Rates {
             units: BTreeMap::new(),
             currency: Currency::USD,
+            modifiers: BTreeMap::new(),
             zero_rated: false,
         }
     }
@@ -515,6 +638,7 @@ impl Rates {
         Rates {
             units: BTreeMap::new(),
             currency: Currency::USD,
+            modifiers: BTreeMap::new(),
             zero_rated: true,
         }
     }
@@ -524,6 +648,7 @@ impl Rates {
         Rates {
             units,
             currency,
+            modifiers: BTreeMap::new(),
             zero_rated: false,
         }
     }
@@ -578,6 +703,7 @@ impl Rates {
                     })
                     .collect(),
                 unpriced: source.unpriced.clone(),
+                unpriced_conditions: source.unpriced_conditions.clone(),
             }),
             fx_rate: fx_rate.unwrap_or(1.0),
             source,
@@ -596,30 +722,78 @@ impl Rates {
                 currency: self.currency,
                 lines: BTreeMap::new(),
                 unpriced: Vec::new(),
+                unpriced_conditions: Vec::new(),
             };
         }
 
-        // Tiering is on the request's prompt size as the provider saw it, so
+        // Every call the request made is priced on its own, then summed: a
+        // call's long-context step is decided by its own prompt.
+        units.calls.iter().fold(self.call_cost(units), |mut total, call| {
+            let cost = self.cost(call);
+            total.amount += cost.amount;
+            for (unit, line) in cost.lines {
+                let at = total.lines.entry(unit).or_insert(BilledUnit { count: 0, cost: 0.0 });
+                at.count += line.count;
+                at.cost += line.cost;
+            }
+            for unit in cost.unpriced {
+                if !total.unpriced.contains(&unit) {
+                    total.unpriced.push(unit);
+                }
+            }
+            for condition in cost.unpriced_conditions {
+                if !total.unpriced_conditions.contains(&condition) {
+                    total.unpriced_conditions.push(condition);
+                }
+            }
+            total
+        })
+    }
+
+    /// One call's price: [`Self::cost`] without the calls beside it.
+    fn call_cost(&self, units: &Units) -> Cost {
+        let own = |unit: Unit| units.counts.get(&unit).copied().unwrap_or(0);
+        // Tiering is on the call's prompt size as the provider saw it, so
         // the basis is the raw count, before partitions are taken out.
-        let basis = units.get(Unit::InputToken);
+        let basis = own(Unit::InputToken);
+        // The multiple of every token price under the call's conditions. A
+        // condition with no multiplier on file adds none: its tokens are
+        // billed at the standard price — a floor, never nothing (a client can
+        // state a condition, and a nothing would charge no budget) — and the
+        // condition is named (`Cost::unpriced_conditions`).
+        let mut unpriced_conditions = Vec::new();
+        let token_multiplier: f64 = units
+            .conditions()
+            .map(|m| match self.modifiers.get(&m) {
+                Some(factor) => *factor,
+                None => {
+                    unpriced_conditions.push(m);
+                    1.0
+                }
+            })
+            .product();
 
         let mut amount = 0.0;
         let mut lines = BTreeMap::new();
         let mut unpriced = Vec::new();
         for unit in Unit::ALL {
-            let reported = units.get(unit);
+            let reported = own(unit);
             // A parent is charged only for what is left once its children are
             // removed; a child whose parent under-reports cannot go negative.
             let children: u64 = Unit::ALL
                 .into_iter()
                 .filter(|c| c.partition().is_some_and(|p| p.parent == unit))
-                .map(|c| units.get(c))
+                .map(own)
                 .sum();
             let billable = reported.saturating_sub(children);
             if billable == 0 {
                 continue;
             }
-            match self.rate_for(unit, basis) {
+            let rate = match (self.rate_for(unit, basis), unit.is_token()) {
+                (Some(rate), true) => Some(rate * token_multiplier),
+                (rate, _) => rate,
+            };
+            match rate {
                 Some(rate) => {
                     let cost = (billable as f64 / unit.scale().divisor()) * rate;
                     amount += cost;
@@ -640,6 +814,7 @@ impl Rates {
             currency: self.currency,
             lines,
             unpriced,
+            unpriced_conditions,
         }
     }
 }
@@ -700,6 +875,7 @@ impl Billing {
             currency: c,
             lines: BTreeMap::new(),
             unpriced: Vec::new(),
+            unpriced_conditions: Vec::new(),
         };
         Billing {
             source: nothing(self.source.currency),
@@ -716,6 +892,7 @@ impl Billing {
             currency: accounting,
             lines: BTreeMap::new(),
             unpriced: Vec::new(),
+            unpriced_conditions: Vec::new(),
         };
         Billing {
             source: nothing(),
@@ -1415,5 +1592,98 @@ mod tests {
         assert!(json.contains("\"input_token\":100"), "{json}");
         assert!(json.contains("\"cache_read_token\":40"), "{json}");
         assert_eq!(serde_json::from_str::<Units>(&json).unwrap(), u);
+    }
+
+    /// A condition the provider served the request under multiplies every
+    /// token price — input, output, cache writes and reads — and never a
+    /// per-unit charge (a web search); two conditions stack. A request with
+    /// no condition is billed at the standard prices (the control).
+    #[test]
+    fn a_price_modifier_multiplies_every_token_price_and_nothing_else() {
+        let mut r = rates(&[
+            (Unit::InputToken, 4.0),
+            (Unit::OutputToken, 20.0),
+            (Unit::CacheReadToken, 0.2),
+            (Unit::WebSearchRequest, 0.01),
+        ]);
+        r.modifiers = [(Modifier::SpeedFast, 2.0), (Modifier::InferenceGeoUs, 1.1)].into_iter().collect();
+        let measured = Units::new()
+            .with(Unit::InputToken, 1_000_000)
+            .with(Unit::CacheReadToken, 500_000)
+            .with(Unit::CacheWrite1hToken, 100_000)
+            .with(Unit::OutputToken, 100_000)
+            .with(Unit::WebSearchRequest, 3);
+        // Standard: 0.4×4 + 0.5×0.2 + 0.1×(4×2.0 fallback) + 0.1×20 + 3×0.01.
+        let standard = 0.4 * 4.0 + 0.5 * 0.2 + 0.1 * 8.0 + 0.1 * 20.0;
+        let searches = 3.0 * 0.01;
+        let plain = r.cost(&measured);
+        assert!((plain.amount - (standard + searches)).abs() < 1e-9, "{}", plain.amount);
+        let fast = r.cost(&measured.clone().under(Modifier::SpeedFast));
+        assert!((fast.amount - (standard * 2.0 + searches)).abs() < 1e-9, "{}", fast.amount);
+        assert!((fast.lines[&Unit::WebSearchRequest].cost - searches).abs() < 1e-12);
+        let both = r.cost(&measured.clone().under(Modifier::SpeedFast).under(Modifier::InferenceGeoUs));
+        assert!((both.amount - (standard * 2.0 * 1.1 + searches)).abs() < 1e-9, "{}", both.amount);
+        assert!(both.is_known());
+    }
+
+    /// A condition with no multiplier on file bills the standard token price —
+    /// a floor, never nothing (a client can state the condition, and nothing
+    /// would charge no budget) — and names the condition, so the request is
+    /// badged unpriced. A per-unit charge is billed as published.
+    #[test]
+    fn a_condition_with_no_multiplier_bills_the_standard_price_as_a_floor() {
+        let r = rates(&[(Unit::InputToken, 4.0), (Unit::OutputToken, 20.0), (Unit::WebSearchRequest, 0.01)]);
+        let measured = Units::new()
+            .with(Unit::InputToken, 1_000)
+            .with(Unit::OutputToken, 1_000)
+            .with(Unit::WebSearchRequest, 2)
+            .under(Modifier::InferenceGeoUs);
+        let cost = r.cost(&measured);
+        assert!((cost.amount - (0.004 + 0.02 + 0.02)).abs() < 1e-12, "{}", cost.amount);
+        assert!(cost.unpriced.is_empty());
+        assert_eq!(cost.unpriced_conditions, [Modifier::InferenceGeoUs]);
+        assert!(!cost.is_known());
+        // Control: unconditioned, the same rates price everything, known.
+        assert!(r.cost(&Units::new().with(Unit::InputToken, 1_000)).is_known());
+        // A condition alone is no consumption.
+        assert!(Units::new().under(Modifier::SpeedFast).is_empty());
+    }
+
+    /// A rate map's multipliers travel by wire key; one a newer build wrote is
+    /// dropped, never refused.
+    #[test]
+    fn a_rate_maps_modifiers_round_trip_by_wire_key() {
+        let json = serde_json::json!({"currency": "USD", "units": {"input_token": 4, "web_search_request": 0.01},
+            "modifiers": {"speed_fast": 2.0, "inference_geo_us": 1.1, "priority_tier": 1.5}});
+        let parsed: Rates = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.modifiers, [(Modifier::SpeedFast, 2.0), (Modifier::InferenceGeoUs, 1.1)].into_iter().collect());
+        assert_eq!(parsed.units.get(&Unit::WebSearchRequest), Some(&Rate::Flat(0.01)));
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(back["modifiers"], serde_json::json!({"speed_fast": 2.0, "inference_geo_us": 1.1}));
+        // A map with none states none.
+        let plain: Rates = serde_json::from_value(serde_json::json!({"currency": "USD", "units": {}})).unwrap();
+        assert!(serde_json::to_value(&plain).unwrap().get("modifiers").is_none());
+    }
+
+    /// Each call a request made is priced on its own prompt: a compaction
+    /// call and the message call each below a 200K step bill at the base rate
+    /// though together they are above it; a call above it bills at the step,
+    /// and only that call. The lines still sum the calls.
+    #[test]
+    fn each_call_is_tiered_on_its_own_prompt() {
+        let tiered = Rate::Tiered { rate: 1.0, tiers: vec![Tier { above: 200_000, rate: 2.0 }] };
+        let r = Rates::from_units(BTreeMap::from([(Unit::InputToken, tiered)]), Currency::USD);
+        let call = |prompt: u64| Units::new().with(Unit::InputToken, prompt);
+        let both_under = call(150_000).with_call(call(180_000));
+        let cost = r.cost(&both_under);
+        assert!((cost.amount - 0.33).abs() < 1e-9, "{}", cost.amount);
+        assert_eq!(cost.lines[&Unit::InputToken].count, 330_000);
+        assert_eq!(both_under.get(Unit::InputToken), 330_000);
+        // Boundary: at the step is under it, one past is above — that call alone.
+        assert!((r.cost(&call(150_000).with_call(call(200_000))).amount - 0.35).abs() < 1e-9);
+        let one_over = r.cost(&call(150_000).with_call(call(200_001)));
+        assert!((one_over.amount - (0.15 + 0.400_002)).abs() < 1e-9, "{}", one_over.amount);
+        // Control: one call of the same total is above the step.
+        assert!((r.cost(&call(330_000)).amount - 0.66).abs() < 1e-9);
     }
 }

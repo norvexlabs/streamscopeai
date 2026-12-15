@@ -178,7 +178,28 @@ fn buckets(user: &UserContext) -> Vec<(UsageScopeKind, Uuid, &RateLimitConfig)> 
 /// checked bucket's counter of that surface — never another surface's.
 pub fn check_rate_limit(user: &UserContext, usage: &UsageTracker, surface: RateSurface) -> Result<(), AppError> {
     let now_ms = crate::usage::now_ms();
+    for scope in rate_limited_scopes(user, usage, surface, now_ms)? {
+        usage.accrue(scope, UsageWindowKind::Minute, now_ms, 1);
+    }
+    Ok(())
+}
 
+/// [`check_rate_limit`]'s refusal without its increment: a request the
+/// surface does not count (a token count beside its model requests) is still
+/// refused while the key is over its limit, so the gateway reads no body for
+/// a caller it would refuse.
+pub fn refuse_over_rate_limit(user: &UserContext, usage: &UsageTracker, surface: RateSurface) -> Result<(), AppError> {
+    rate_limited_scopes(user, usage, surface, crate::usage::now_ms()).map(drop)
+}
+
+/// The buckets a request on `surface` counts in, or the refusal of the first
+/// one at its cap.
+fn rate_limited_scopes(
+    user: &UserContext,
+    usage: &UsageTracker,
+    surface: RateSurface,
+    now_ms: u64,
+) -> Result<Vec<UsageScope>, AppError> {
     // Check all buckets first so a rejected request doesn't inflate the
     // buckets that were under their limit.
     let mut pending = Vec::new();
@@ -203,10 +224,7 @@ pub fn check_rate_limit(user: &UserContext, usage: &UsageTracker, surface: RateS
         }
         pending.push(scope);
     }
-    for scope in pending {
-        usage.accrue(scope, UsageWindowKind::Minute, now_ms, 1);
-    }
-    Ok(())
+    Ok(pending)
 }
 
 /// Approximate TPM check (token accrual happens post-response in
@@ -445,6 +463,21 @@ mod tests {
         u.key_id = Some(key_id);
         u.key_budget = Some(kb);
         u
+    }
+
+    #[test]
+    fn a_refusal_without_increment_refuses_at_the_cap_and_counts_nothing() {
+        let usage = UsageTracker::new();
+        let u = ctx(Uuid::from_u128(1), Uuid::from_u128(2), rpm(2), None);
+        // Under the cap it passes, any number of times, counting nothing.
+        for _ in 0..5 {
+            assert!(refuse_over_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
+        }
+        assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
+        assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
+        // At the cap it refuses, as the counting check does.
+        assert_matches!(refuse_over_rate_limit(&u, &usage, RateSurface::Llm), Err(AppError::RateLimited { .. }));
+        assert_matches!(check_rate_limit(&u, &usage, RateSurface::Llm), Err(AppError::RateLimited { .. }));
     }
 
     #[test]

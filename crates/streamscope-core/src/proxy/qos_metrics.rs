@@ -543,6 +543,7 @@ fn endpoint_bounds(registry: &Registry) -> std::collections::HashMap<Uuid, super
                     adaptive: e.adaptive_concurrency,
                     itl_target: e.adaptive_itl_target,
                     url: e.url.clone(),
+                    engine_since: e.engine_since,
                     engine_read: e.engine_read(),
                 });
             }
@@ -857,7 +858,10 @@ pub fn load_report(gate: &DispatchGate, registry: &Registry) -> Vec<EndpointLoad
                     server_held_by_class: by_class
                         .get_or_insert_with(|| classes_held(held_by_class.get(server_id), class_peak.get(server_id)))
                         .clone(),
-                    engine_read: e.engine_read(),
+                    // Read, and asked at its place now: an engine not yet
+                    // asked there is not reported as read, so its missing
+                    // reading is never taken for silence.
+                    engine_read: e.engine_read() && snapshot.asked.contains(&e.id),
                     engine: snapshot.engine.get(&e.id).map(|(load, age)| EngineGauges {
                         waiting: load.waiting,
                         running: load.running,
@@ -965,7 +969,7 @@ pub async fn poll_once(
         let placement = match reading {
             Ok(load) => gate.record_read(target.id, &target.url, load),
             Err(failure) => {
-                let placement = gate.placement(target.id, &target.url);
+                let placement = gate.record_failure(target.id, &target.url);
                 if placement == super::dispatch_gate::Placement::Here {
                     failures.insert(target.id, failure);
                 }
@@ -1311,6 +1315,7 @@ mod tests {
             engine_metrics,
             adaptive_concurrency: false,
             adaptive_itl_target: Default::default(),
+            engine_since: None,
         };
         let (fresh, quiet, unread) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let mut cfg = crate::config::TenantConfig::default();
@@ -1969,6 +1974,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
                     engine_metrics: false,
                     adaptive_concurrency: false,
                     adaptive_itl_target: Default::default(),
+                    engine_since: None,
                 }],
             );
             Registry::new(std::collections::HashMap::from([(tenant, Arc::new(cfg))]))
@@ -2051,6 +2057,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
                 engine_metrics,
                 adaptive_concurrency: false,
                 adaptive_itl_target: Default::default(),
+                engine_since: None,
             }
         };
         let tenant = crate::config::TenantId(Uuid::new_v4());
@@ -2148,6 +2155,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
             engine_metrics: false,
             adaptive_concurrency: false,
             adaptive_itl_target: Default::default(),
+            engine_since: None,
         };
         let tenant = crate::config::TenantId(Uuid::new_v4());
         let (server_a, server_b) = (Uuid::new_v4(), Uuid::new_v4());
@@ -2207,6 +2215,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
                 engine_metrics: false,
                 adaptive_concurrency: false,
                 adaptive_itl_target: Default::default(),
+                engine_since: None,
             }
         };
         let (busy, read, ungated) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -2323,6 +2332,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
             engine_metrics: false,
             adaptive_concurrency: false,
             adaptive_itl_target: Default::default(),
+            engine_since: None,
         };
         let (my_ep, their_ep, ungated) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         cfg.endpoints.servers.insert(mine, vec![gated(my_ep)]);
@@ -2366,6 +2376,7 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
             engine_metrics,
             adaptive_concurrency: false,
             adaptive_itl_target: Default::default(),
+            engine_since: None,
         };
         let (watched, unwatched) = (Uuid::new_v4(), Uuid::new_v4());
         let server = Uuid::new_v4();

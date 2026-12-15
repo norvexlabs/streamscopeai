@@ -99,7 +99,11 @@ pub struct CoreSettings {
     pub control_plane_cpu_reserve: usize,
 
     // -- Request limits --
-    /// Max HTTP request body size (bytes). Env: `MAX_BODY_SIZE_BYTES`.
+    /// Max HTTP request body size (bytes). Env: `MAX_BODY_SIZE_BYTES`; a larger
+    /// body is refused with 413. The default covers the largest requests coding
+    /// agents send while bounding the copies a request holds in flight; a
+    /// provider takes larger ones (Anthropic Messages: 128 MB), which an
+    /// operator with the memory for them raises it to.
     pub max_body_size: usize,
     /// Max upstream LLM *response* body buffered into memory (bytes) — a
     /// defense-in-depth cap so a hostile/buggy upstream can't OOM the shared
@@ -158,6 +162,11 @@ pub struct CoreSettings {
     /// together — their bodies and the extraction of each
     /// ([`crate::web::fetch_memory`]). Env: `WEB_FETCH_MEMORY_MIB`.
     pub web_fetch_memory_mib: u64,
+    /// The memory, in MiB, a gateway's request bodies in flight may hold
+    /// together, each counted at what its handling holds
+    /// ([`crate::proxy::request_memory`]); `None` sizes it from the process's
+    /// memory limit. Env: `REQUEST_MEMORY_MIB`.
+    pub request_memory_mib: Option<u64>,
     /// Origin of the Staan search API the Web tool's Staan backend calls (and
     /// sends the tenant's key to). Not per tenant: a tenant cannot redirect
     /// its key. Env: `WEB_SEARCH_STAAN_URL`.
@@ -188,7 +197,7 @@ impl Default for CoreSettings {
         Self {
             worker_threads: 0,
             control_plane_cpu_reserve: 0,
-            max_body_size: 10 * 1024 * 1024,
+            max_body_size: 32 * 1024 * 1024,
             max_upstream_body_size: 64 * 1024 * 1024,
             request_body_deadline: Duration::from_secs(120),
             media_request_body_deadline: Duration::from_secs(600),
@@ -206,6 +215,7 @@ impl Default for CoreSettings {
             edge_blob_max_mb: 32,
             web_fetch_timeout: Duration::from_secs(30),
             web_fetch_memory_mib: 96,
+            request_memory_mib: None,
             web_search_staan_url: crate::web::providers::staan::DEFAULT_BASE.to_string(),
             trusted_proxy_hops: 1,
             loaded_overrides: HashMap::new(),
@@ -301,6 +311,19 @@ impl CoreSettings {
         parse_setting!("EDGE_BLOB_MAX_MB", cfg.edge_blob_max_mb);
         parse_setting!("WEB_FETCH_TIMEOUT_SECS", cfg.web_fetch_timeout, secs);
         parse_setting!("WEB_FETCH_MEMORY_MIB", cfg.web_fetch_memory_mib);
+        // Blank or absent: sized from the memory limit. A value that does not
+        // parse keeps that, said in the log.
+        if let Some(raw) = resolve_setting(&overrides, "REQUEST_MEMORY_MIB").filter(|v| !v.trim().is_empty()) {
+            match raw.trim().parse::<u64>() {
+                Ok(mib) => {
+                    cfg.request_memory_mib = Some(mib);
+                    if overrides.contains_key("REQUEST_MEMORY_MIB") {
+                        loaded.insert("REQUEST_MEMORY_MIB".to_string(), raw);
+                    }
+                }
+                Err(_) => tracing::warn!("ignoring unparseable REQUEST_MEMORY_MIB={raw:?}"),
+            }
+        }
         // An absolute http(s) URL. Anything else is kept as given, so every
         // Staan search fails as a configuration error rather than sending the
         // keys to the public default the operator meant to route around — said
@@ -389,6 +412,7 @@ impl CoreSettings {
                 self.web_fetch_timeout.as_secs().to_string(),
             ),
             ("WEB_FETCH_MEMORY_MIB".to_string(), self.web_fetch_memory_mib.to_string()),
+            ("REQUEST_MEMORY_MIB".to_string(), self.request_memory_mib.map_or_else(String::new, |mib| mib.to_string())),
             ("WEB_SEARCH_STAAN_URL".to_string(), self.web_search_staan_url.clone()),
             ("TRUSTED_PROXY_HOPS".to_string(), self.trusted_proxy_hops.to_string()),
         ])

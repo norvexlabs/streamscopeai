@@ -156,6 +156,11 @@ pub struct RhaiTool {
     pub kind: Option<String>,
     /// A hosted tool's configuration, as JSON; `None` for a function.
     pub config_json: Option<String>,
+    /// The index of the request's own tool this one was read from — what a
+    /// rebuilt tool list restores the members a script cannot see from (a
+    /// breakpoint, a toolset's configuration). `None` for a tool the script
+    /// made. A copy the script makes carries its source's.
+    pub origin: Option<usize>,
 }
 
 impl RhaiTool {
@@ -180,6 +185,9 @@ impl RhaiTool {
         );
         for (key, value) in [("kind", &self.kind), ("config_json", &self.config_json)] {
             map.insert(key.into(), value.as_ref().map_or(Dynamic::UNIT, |s| s.clone().into()));
+        }
+        if let Some(origin) = self.origin.and_then(|o| rhai::INT::try_from(o).ok()) {
+            map.insert("origin".into(), origin.into());
         }
         Dynamic::from_map(map)
     }
@@ -215,6 +223,7 @@ impl RhaiTool {
                 .unwrap_or(false),
             kind: map.get("kind").filter(|v| !v.is_unit()).and_then(|v| v.clone().into_string().ok()),
             config_json: map.get("config_json").filter(|v| !v.is_unit()).and_then(|v| v.clone().into_string().ok()),
+            origin: map.get("origin").and_then(|v| v.as_int().ok()).and_then(|o| usize::try_from(o).ok()),
         })
     }
 }
@@ -858,7 +867,8 @@ fn project(
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(i, t)| {
             // A Responses hosted tool: its wire type and configuration are its
             // identity (see `RhaiTool`), read the way `openai_tool_to_rhai`
             // reads them off the wire.
@@ -874,6 +884,7 @@ fn project(
                 is_gateway_substituted: substituted_tool_names.contains(&t.name),
                 kind: hosted.map(|(k, _)| k.clone()),
                 config_json: hosted.and_then(|(_, extra)| serde_json::to_string(extra).ok()),
+                origin: Some(i),
             }
         })
         .collect();
@@ -1712,7 +1723,7 @@ fn domain_msg_to_rhai(dm: &DomainMessage) -> RhaiMessage {
     let role = match &dm.role {
         DomainRole::User => "user",
         DomainRole::Assistant => "assistant",
-        DomainRole::System => "system",
+        DomainRole::System { .. } => "system",
         DomainRole::Tool { .. } => "tool",
     };
     // A tool result's text blocks read as one text, as every walk sends a
@@ -1837,7 +1848,7 @@ fn build_anthropic_from_group(group: &RhaiGroup<'_>) -> AnthropicMessage {
         } => {
             let mut blocks: Vec<ContentBlock> = tool_msgs
                 .iter()
-                .map(|m| ContentBlock::ToolResult {
+                .map(|m| ContentBlock::ToolResult { extra: Default::default(),
                     tool_use_id: m.tool_call_id.clone().unwrap_or_default(),
                     content: if m.content.is_empty() {
                         None
@@ -1848,7 +1859,6 @@ fn build_anthropic_from_group(group: &RhaiGroup<'_>) -> AnthropicMessage {
                     },
                     is_error: None,
                     cache_control: None,
-                    extra: Default::default(),
                 })
                 .collect();
             if let Some(tm) = text_msg {
@@ -1858,19 +1868,16 @@ fn build_anthropic_from_group(group: &RhaiGroup<'_>) -> AnthropicMessage {
                     extra: BTreeMap::new(),
                 });
             }
-            AnthropicMessage {
-                role: "user".to_string(),
-                content: AnthropicContent::Blocks(blocks),
-            }
+            AnthropicMessage::new("user", AnthropicContent::Blocks(blocks))
         }
-        RhaiGroup::Single(rm) if rm.tool_calls.is_empty() => AnthropicMessage {
+        RhaiGroup::Single(rm) if rm.tool_calls.is_empty() => AnthropicMessage { extra: Default::default(),
             role: rm.role.clone(),
             content: AnthropicContent::Text(rm.content.clone()),
         },
         RhaiGroup::Single(rm) => {
             let text = (!rm.content.is_empty())
                 .then(|| ContentBlock::Text { text: rm.content.clone(), cache_control: None, extra: BTreeMap::new() });
-            AnthropicMessage {
+            AnthropicMessage { extra: Default::default(),
                 role: rm.role.clone(),
                 content: AnthropicContent::Blocks(
                     text.into_iter().chain(rhai_tool_calls_to_anthropic_blocks(&rm.tool_calls)).collect(),
@@ -2356,9 +2363,19 @@ fn turn_holds_unseen(req: &ApiRequest, items: &[usize]) -> bool {
         // `citations`, a call's `caller`, a tool result's `toolset_name`, an
         // image's `transformations`, a file reference's context): what a
         // translation names (`anthropic_history_parts`), a rebuild drops.
-        ApiRequest::AnthropicMessages(r) => {
-            r.messages.get(item).is_some_and(|m| !crate::api::domain_request::anthropic_history_parts(m).is_empty())
-        }
+        // A system message's own members (`output_config`, `clear_at`) are
+        // not unseen: a rebuilt system message keeps them (`write_messages`),
+        // and one rebuilt as another role names them there.
+        ApiRequest::AnthropicMessages(r) => r.messages.get(item).is_some_and(|m| {
+            let blocks_only;
+            let read = if m.role == "system" {
+                blocks_only = crate::api::messages::AnthropicMessage::new(m.role.clone(), m.content.clone());
+                &blocks_only
+            } else {
+                m
+            };
+            !crate::api::domain_request::anthropic_history_parts(read).is_empty()
+        }),
         // A function response's other members, a text part's signature.
         ApiRequest::GoogleGemini(r) => r.contents.get(item).is_some_and(|c| {
             c.parts.iter().any(|p| match p {
@@ -2564,12 +2581,51 @@ fn write_messages(req: &mut ApiRequest, script: &[RhaiMessage], changes: &mut Ve
         }
         ApiRequest::AnthropicMessages(msg) => {
             let original = std::mem::take(&mut msg.messages);
+            // A rebuilt message the script read from a system message keeps
+            // that message's own members (`output_config`, `clear_at`) while
+            // it stays a system message; rebuilt as another role, the members
+            // have nowhere to go and the message is named.
+            let source_members = |m: &RhaiMessage| -> BTreeMap<String, serde_json::Value> {
+                script
+                    .iter()
+                    .position(|s| std::ptr::eq(s, m))
+                    .and_then(|i| sources[i])
+                    .and_then(|o| original.get(places[o].pieces[0].0))
+                    .filter(|source| source.role == "system")
+                    .map(|source| source.extra.clone())
+                    .unwrap_or_default()
+            };
+            // A system message no script message maps back to (the script
+            // dropped it, or rewrote it beyond recognition) takes its own
+            // members with it: named.
+            let claimed: std::collections::HashSet<usize> = sources.iter().flatten().copied().collect();
+            if (0..places.len()).any(|o| {
+                !claimed.contains(&o)
+                    && original
+                        .get(places[o].pieces[0].0)
+                        .is_some_and(|source| source.role == "system" && !source.extra.is_empty())
+            }) {
+                changes.push("system_message_members_not_applied".to_string());
+            }
             for piece in out {
                 match piece {
                     Out::Item(item) => msg.messages.push(original[item].clone()),
-                    Out::New(run) => msg
-                        .messages
-                        .extend(group_rhai_for_anthropic(&script[run]).iter().map(build_anthropic_from_group)),
+                    Out::New(run) => {
+                        for (i, m) in script.iter().enumerate().take(run.end).skip(run.start) {
+                            if m.role != "system" && !source_members(m).is_empty() {
+                                changes.push(format!("message_{i}_not_applied"));
+                            }
+                        }
+                        msg.messages.extend(group_rhai_for_anthropic(&script[run]).iter().map(|group| {
+                            let mut built = build_anthropic_from_group(group);
+                            if let RhaiGroup::Single(m) = group
+                                && m.role == "system"
+                            {
+                                built.extra = source_members(m);
+                            }
+                            built
+                        }));
+                    }
                 }
             }
         }
@@ -2814,6 +2870,7 @@ fn openai_tool_to_rhai(t: &Tool) -> RhaiTool {
             .or_else(|| field("parameters"))
             .and_then(|p| serde_json::to_string(p).ok()),
         is_gateway_substituted: false,
+        origin: None,
     }
 }
 
@@ -2969,7 +3026,7 @@ fn apply_gemini_tool_changes(
                         .parameters
                         .as_ref()
                         .and_then(|p| serde_json::to_string(p).ok()),
-                    is_gateway_substituted: false, kind: None, config_json: None,
+                    is_gateway_substituted: false, kind: None, config_json: None, origin: None,
                 })
                 .collect()
         })
@@ -3099,44 +3156,64 @@ pub fn apply_to_api_request(
 
 
             if changed.tools {
-                // A tool edit forces a full rebuild of the list; index the prior
-                // tools by name so per-tool fields the RhaiTool round-trip can't
-                // carry — the `cache_control` breakpoint and the server-tool `type`
-                // in `extra` — are restored on tools the script left unchanged.
-                // Without this, editing one tool strips cache breakpoints off the
-                // others (cache miss) and drops a server tool's `type` (corruption).
-                let prior_tools: HashMap<String, AnthropicTool> = msg
-                    .tools
-                    .as_ref()
-                    .map(|tools| tools.iter().map(|t| (t.name.clone(), t.clone())).collect())
-                    .unwrap_or_default();
+                // A tool edit forces a full rebuild of the list. Each tool the
+                // script read carries the index of the request's own entry it
+                // came from (`RhaiTool::origin`), and is rebuilt from that
+                // entry: the members the round trip cannot carry — the
+                // `cache_control` breakpoint, `extra` (a server tool's `type`, a
+                // toolset's configuration) and a toolset's empty name — come
+                // back on the tool they belong to, whatever the script removed
+                // or reordered. A tool the script made has none, and so has a
+                // copy: one entry's members go back on one tool only — the one
+                // still under the entry's name, else the first claiming it —
+                // since a second breakpoint or server tool `type` is a new
+                // declaration the API may refuse (at most four breakpoints).
+                let prior_tools: Vec<AnthropicTool> = msg.tools.clone().unwrap_or_default();
+                let mut owner: HashMap<usize, usize> = HashMap::new();
+                for (i, t) in ctx.tools.iter().enumerate() {
+                    let Some(o) = t.origin.filter(|&o| o < prior_tools.len()) else { continue };
+                    let keeps_name = t.name == prior_tools[o].label();
+                    match owner.get(&o) {
+                        Some(&held) if !keeps_name || ctx.tools[held].name == prior_tools[o].label() => {}
+                        _ => {
+                            owner.insert(o, i);
+                        }
+                    }
+                }
+                let owns = |t: &RhaiTool| {
+                    t.origin
+                        .and_then(|o| owner.get(&o).map(|&i| (o, i)))
+                        .filter(|&(_, i)| std::ptr::eq(t, &ctx.tools[i]))
+                        .map(|(o, _)| o)
+                };
 
                 apply_tool_changes(
                     &ctx.tools,
                     &mut msg.tools,
-                    |t| AnthropicTool {
-                        name: t.name.clone(),
-                        description: t.description.clone(),
-                        input_schema: t
-                            .parameters_json
-                            .as_ref()
-                            .and_then(|p| serde_json::from_str(p).ok()),
-                        cache_control: prior_tools
-                            .get(&t.name)
-                            .and_then(|o| o.cache_control.clone()),
-                        extra: prior_tools
-                            .get(&t.name)
-                            .map(|o| o.extra.clone())
-                            .unwrap_or_default(),
+                    |t| {
+                        let prior = owns(t).and_then(|i| prior_tools.get(i));
+                        AnthropicTool {
+                            name: match prior {
+                                Some(o) if o.name.is_empty() => String::new(),
+                                _ => t.name.clone(),
+                            },
+                            description: t.description.clone(),
+                            input_schema: t
+                                .parameters_json
+                                .as_ref()
+                                .and_then(|p| serde_json::from_str(p).ok()),
+                            cache_control: prior.and_then(|o| o.cache_control.clone()),
+                            extra: prior.map(|o| o.extra.clone()).unwrap_or_default(),
+                        }
                     },
                     |t| RhaiTool {
-                        name: t.name.clone(),
+                        name: t.label().to_string(),
                         description: t.description.clone(),
                         parameters_json: t
                             .input_schema
                             .as_ref()
                             .and_then(|p| serde_json::to_string(p).ok()),
-                        is_gateway_substituted: false, kind: None, config_json: None,
+                        is_gateway_substituted: false, kind: None, config_json: None, origin: None,
                     },
                     &mut changes,
                 );
@@ -4469,7 +4546,7 @@ mod tests {
             name: "web_search".to_string(),
             description: Some("Search".to_string()),
             parameters_json: Some(r#"{"type":"object"}"#.to_string()),
-            is_gateway_substituted: true, kind: None, config_json: None,
+            is_gateway_substituted: true, kind: None, config_json: None, origin: None,
         };
         let dyn_val = tool.to_dynamic();
         let parsed = RhaiTool::from_dynamic(&dyn_val).expect("from_dynamic round-trip");
@@ -4481,7 +4558,7 @@ mod tests {
             name: "weather".to_string(),
             description: None,
             parameters_json: None,
-            is_gateway_substituted: false, kind: None, config_json: None,
+            is_gateway_substituted: false, kind: None, config_json: None, origin: None,
         };
         let parsed_plain =
             RhaiTool::from_dynamic(&plain.to_dynamic()).expect("from_dynamic round-trip");
@@ -4577,7 +4654,7 @@ mod tests {
                 name: "search".to_string(),
                 description: Some("Search tool".to_string()),
                 parameters_json: None,
-                is_gateway_substituted: false, kind: None, config_json: None,
+                is_gateway_substituted: false, kind: None, config_json: None, origin: None,
             }],
             model: "gpt-4o".to_string(),
             user_id: "user-123".to_string(),
@@ -4669,6 +4746,134 @@ mod tests {
         } else {
             panic!("expected AnthropicMessages");
         }
+    }
+
+    /// A script resizing the conversation rebuilds it from its messages: a
+    /// system message it kept keeps its own members (`clear_at`).
+    #[test]
+    fn a_resized_anthropic_conversation_keeps_a_messages_members() {
+        let body = Bytes::from(serde_json::json!({"model": "m", "max_tokens": 16, "messages": [
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [{"type": "text", "text": "In French."}], "clear_at": "next_user_message"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"},
+        ]}).to_string());
+        let mut req = ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &body).unwrap();
+        let mut ctx = from_api_request(&req, &test_user(), None, None, None, false, &no_subs());
+        ctx.messages.pop();
+        let changes = apply_to_api_request(&ctx, &mut req, edited(true));
+        assert!(changes.contains(&"messages".to_string()), "{changes:?}");
+        let wire: Value = serde_json::from_slice(&req.serialize().unwrap()).unwrap();
+        assert_eq!(wire["messages"].as_array().unwrap().len(), 3, "{wire}");
+        assert_eq!(wire["messages"][1]["clear_at"], "next_user_message", "{wire}");
+
+        // An effort-only system message has no text a script sees: a resize
+        // keeps it where it was.
+        let body = Bytes::from(serde_json::json!({"model": "m", "max_tokens": 16, "messages": [
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [], "output_config": {"effort": "low"}},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"},
+        ]}).to_string());
+        let mut req = ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &body).unwrap();
+        let mut ctx = from_api_request(&req, &test_user(), None, None, None, false, &no_subs());
+        ctx.messages.pop();
+        apply_to_api_request(&ctx, &mut req, edited(true));
+        let wire: Value = serde_json::from_slice(&req.serialize().unwrap()).unwrap();
+        assert_eq!(
+            wire["messages"],
+            serde_json::json!([
+                {"role": "user", "content": "a"},
+                {"role": "system", "content": [], "output_config": {"effort": "low"}},
+                {"role": "assistant", "content": "b"},
+            ]),
+        );
+    }
+
+    /// A script that resizes the conversation and edits a system message
+    /// rebuilds that message: it keeps its own members (`clear_at`) with the
+    /// edited text. Rebuilt as another role, the members have no place, and
+    /// the message is named as not applied.
+    #[test]
+    fn a_rebuilt_system_message_keeps_its_members_or_is_named() {
+        let body = Bytes::from(serde_json::json!({"model": "m", "max_tokens": 16, "messages": [
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": [{"type": "text", "text": "In French."}], "clear_at": "next_user_message"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"},
+        ]}).to_string());
+        let run = |role: &str| {
+            let mut req = ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &body).unwrap();
+            let mut ctx = from_api_request(&req, &test_user(), None, None, None, false, &no_subs());
+            ctx.messages.pop();
+            ctx.messages[1].content = "In German.".to_string();
+            ctx.messages[1].role = role.to_string();
+            let changes = apply_to_api_request(&ctx, &mut req, edited(true));
+            (serde_json::from_slice::<Value>(&req.serialize().unwrap()).unwrap(), changes)
+        };
+        let (wire, changes) = run("system");
+        assert_eq!(wire["messages"][1]["role"], "system", "{wire}");
+        assert!(wire["messages"][1].to_string().contains("In German."), "{wire}");
+        assert_eq!(wire["messages"][1]["clear_at"], "next_user_message", "{wire} {changes:?}");
+        assert!(!changes.iter().any(|c| c.ends_with("_not_applied")), "{changes:?}");
+        let (wire, changes) = run("user");
+        assert!(wire["messages"][1].get("clear_at").is_none(), "{wire}");
+        assert!(
+            changes.iter().any(|c| c == "message_1_not_applied" || c == "system_message_members_not_applied"),
+            "{changes:?}"
+        );
+    }
+
+    /// A script's tool edit rebuilds the tool list: a toolset, declared without
+    /// a name, goes back without one, its configuration kept, each toolset
+    /// its own — two `mcp_toolset`s, which a script sees under one label,
+    /// included.
+    #[test]
+    fn an_anthropic_tool_edit_keeps_the_toolsets_as_declared() {
+        let tools = serde_json::json!([
+            {"type": "computer_toolset_20260801", "configs": {"zoom": {"enabled": false}}},
+            {"type": "browser_toolset_20260801"},
+            {"name": "Read", "description": "Read a file.", "input_schema": {"type": "object"}},
+            {"type": "mcp_toolset", "mcp_server_name": "calendar"},
+            {"type": "mcp_toolset", "mcp_server_name": "mail", "default_config": {"enabled": false}},
+        ]);
+        let body = Bytes::from(serde_json::json!({"model": "m", "max_tokens": 16, "tools": tools, "messages": [{"role": "user", "content": "a"}]}).to_string());
+        let mut req = ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &body).unwrap();
+        let mut ctx = from_api_request(&req, &test_user(), None, None, None, false, &no_subs());
+        let read = ctx.tools.iter_mut().find(|t| t.name == "Read").unwrap();
+        read.description = Some("Read one file.".into());
+        let changes = apply_to_api_request(&ctx, &mut req, edited(false));
+        assert!(changes.contains(&"tools".to_string()), "{changes:?}");
+        let wire: Value = serde_json::from_slice(&req.serialize().unwrap()).unwrap();
+        assert_eq!(wire["tools"][0], tools[0]);
+        assert_eq!(wire["tools"][1], tools[1]);
+        assert_eq!(wire["tools"][2]["description"], "Read one file.");
+        // Two toolsets of one type: each keeps its own configuration.
+        assert_eq!(wire["tools"][3], tools[3]);
+        assert_eq!(wire["tools"][4], tools[4]);
+
+        // The script removes the first of the two: the one left keeps its own.
+        let edit = |change: &dyn Fn(&mut Vec<RhaiTool>)| {
+            let mut req = ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &body).unwrap();
+            let mut ctx = from_api_request(&req, &test_user(), None, None, None, false, &no_subs());
+            change(&mut ctx.tools);
+            apply_to_api_request(&ctx, &mut req, edited(false));
+            serde_json::from_slice::<Value>(&req.serialize().unwrap()).unwrap()["tools"].clone()
+        };
+        let removed = edit(&|tools| {
+            tools.remove(3);
+        });
+        assert_eq!(removed.as_array().unwrap().len(), 4);
+        assert_eq!(removed[3], tools[4], "{removed}");
+        // Reordered: each goes back with its own entry.
+        let reordered = edit(&|tools| tools.reverse());
+        let expected: Vec<Value> = tools.as_array().unwrap().iter().rev().cloned().collect();
+        assert_eq!(reordered, Value::Array(expected));
+        // A tool the script made takes nothing from any entry.
+        let added = edit(&|tools| {
+            tools.push(RhaiTool { name: "mcp_toolset".into(), parameters_json: Some(r#"{"type":"object"}"#.into()), ..Default::default() })
+        });
+        assert_eq!(added[5], serde_json::json!({"name": "mcp_toolset", "input_schema": {"type": "object"}}), "{added}");
     }
 
     #[test]
@@ -4948,7 +5153,7 @@ mod tests {
     fn sync_anthropic_same_count_updates_text_preserves_tool_result() {
         use crate::api::messages::*;
         let mut native = vec![
-            AnthropicMessage {
+            AnthropicMessage { extra: Default::default(),
                 role: "assistant".to_string(),
                 content: AnthropicContent::Blocks(vec![
                     ContentBlock::Text {
@@ -4966,16 +5171,16 @@ mod tests {
                 ]),
             },
             AnthropicMessage {
+                extra: Default::default(),
                 role: "user".to_string(),
                 content: AnthropicContent::Blocks(vec![
-                    ContentBlock::ToolResult {
+                    ContentBlock::ToolResult { extra: Default::default(),
                         tool_use_id: "c1".to_string(),
                         content: Some(ToolResultContent::Text(
                             "user@email.com found".to_string(),
                         )),
                         is_error: Some(false),
                         cache_control: None,
-                        extra: Default::default(),
                     },
                     ContentBlock::Text {
                         text: "Tell me about user@email.com".to_string(),
@@ -5046,10 +5251,11 @@ mod tests {
         use crate::api::messages::*;
         let mut native = vec![
             AnthropicMessage {
+                extra: Default::default(),
                 role: "user".to_string(),
                 content: AnthropicContent::Text("start".to_string()),
             },
-            AnthropicMessage {
+            AnthropicMessage { extra: Default::default(),
                 role: "assistant".to_string(),
                 content: AnthropicContent::Blocks(vec![ContentBlock::ToolUse {
                     id: "c1".to_string(),
@@ -5060,14 +5266,14 @@ mod tests {
                 }]),
             },
             AnthropicMessage {
+                extra: Default::default(),
                 role: "user".to_string(),
                 content: AnthropicContent::Blocks(vec![
-                    ContentBlock::ToolResult {
+                    ContentBlock::ToolResult { extra: Default::default(),
                         tool_use_id: "c1".to_string(),
                         content: Some(ToolResultContent::Text("output".to_string())),
                         is_error: None,
                         cache_control: None,
-                        extra: Default::default(),
                     },
                     ContentBlock::Text {
                         text: "ok what next?".to_string(),
@@ -5077,10 +5283,12 @@ mod tests {
                 ]),
             },
             AnthropicMessage {
+                extra: Default::default(),
                 role: "assistant".to_string(),
                 content: AnthropicContent::Text("done".to_string()),
             },
             AnthropicMessage {
+                extra: Default::default(),
                 role: "user".to_string(),
                 content: AnthropicContent::Text("thanks".to_string()),
             },
@@ -5573,7 +5781,7 @@ mod tests {
             name: "get_weather".to_string(),
             description: Some("Get weather".to_string()),
             parameters_json: Some(r#"{"type":"object","properties":{"city":{"type":"string"}}}"#.to_string()),
-            is_gateway_substituted: false, kind: None, config_json: None,
+            is_gateway_substituted: false, kind: None, config_json: None, origin: None,
         }];
         let mut changes = Vec::new();
         apply_gemini_tool_changes(&rhai_tools, &mut tools, &mut changes);
@@ -5615,8 +5823,8 @@ mod tests {
             ]),
         }]);
         let rhai_tools = vec![
-            RhaiTool { name: "f1".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None },
-            RhaiTool { name: "f2".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None },
+            RhaiTool { name: "f1".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None },
+            RhaiTool { name: "f2".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None },
         ];
         let mut changes = Vec::new();
         apply_gemini_tool_changes(&rhai_tools, &mut tools, &mut changes);
@@ -5669,10 +5877,10 @@ mod tests {
     #[test]
     fn anthropic_tool_call_mutation_preserves_thinking() {
         // Build an Anthropic assistant message with thinking + tool_use.
-        let mut msgs = vec![AnthropicMessage {
+        let mut msgs = vec![AnthropicMessage { extra: Default::default(),
             role: "assistant".to_string(),
             content: AnthropicContent::Blocks(vec![
-                ContentBlock::Thinking {
+                ContentBlock::Thinking { extra: Default::default(),
                     thinking: "reasoning".to_string(),
                     signature: None,
                 },
@@ -5774,7 +5982,7 @@ mod tests {
                 },
             ]),
         }]);
-        let rhai_tools = vec![RhaiTool { name: "f1".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None }];
+        let rhai_tools = vec![RhaiTool { name: "f1".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None }];
         let mut changes = Vec::new();
         apply_gemini_tool_changes(&rhai_tools, &mut tools, &mut changes);
         // No change recorded when the round-tripped Rhai projection matches
@@ -5801,7 +6009,7 @@ mod tests {
             name: "f1".to_string(),
             description: Some("orig [xp-tool]".to_string()),
             parameters_json: None,
-            is_gateway_substituted: false, kind: None, config_json: None,
+            is_gateway_substituted: false, kind: None, config_json: None, origin: None,
         }];
         let mut changes = Vec::new();
         apply_gemini_tool_changes(&rhai_tools, &mut tools, &mut changes);
@@ -5826,7 +6034,7 @@ mod tests {
             name: "f1".to_string(),
             description: Some("orig [xp-tool]".to_string()),
             parameters_json: None,
-            is_gateway_substituted: false, kind: None, config_json: None,
+            is_gateway_substituted: false, kind: None, config_json: None, origin: None,
         }];
         let mut changes = Vec::new();
         apply_tool_changes(
@@ -5853,7 +6061,7 @@ mod tests {
                     parameters_json: func
                         .and_then(|f| f.parameters.as_ref())
                         .and_then(|p| serde_json::to_string(p).ok()),
-                    is_gateway_substituted: false, kind: None, config_json: None,
+                    is_gateway_substituted: false, kind: None, config_json: None, origin: None,
                 }
             },
             &mut changes,
@@ -5978,6 +6186,34 @@ mod tests {
         let sent = script_edit(crate::api::sse::ApiVersion::ChatCompletions, body, |ctx| ctx.tools.reverse());
         assert_eq!(sent["tools"][0], function, "{sent}");
         assert_eq!(sent["tools"][1], custom, "{sent}");
+    }
+
+    /// An Anthropic tool's members the script cannot see (its breakpoint) go
+    /// back on one tool only: a copy the script makes gets none, wherever it
+    /// lands, and a tool the script only renamed keeps them.
+    #[test]
+    fn a_copied_anthropic_tool_does_not_take_its_sources_breakpoint() {
+        let body = serde_json::json!({"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "shell", "input_schema": {"type": "object"}, "cache_control": {"type": "ephemeral"}}]});
+        let sent = script_edit(crate::api::sse::ApiVersion::AnthropicMessages, body.clone(), |ctx| {
+            let mut copy = ctx.tools[0].clone();
+            copy.name = "shell_copy".to_string();
+            ctx.tools.insert(0, copy.clone());
+            copy.name = "shell_copy_2".to_string();
+            ctx.tools.push(copy);
+        });
+        let tools = sent["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3, "{sent}");
+        assert_eq!(tools[1]["name"], "shell");
+        assert_eq!(tools[1]["cache_control"], serde_json::json!({"type": "ephemeral"}), "{sent}");
+        assert!(tools[0].get("cache_control").is_none(), "{sent}");
+        assert!(tools[2].get("cache_control").is_none(), "{sent}");
+        // The control: a rename alone keeps the breakpoint on the one tool.
+        let sent = script_edit(crate::api::sse::ApiVersion::AnthropicMessages, body, |ctx| {
+            ctx.tools[0].name = "run".to_string();
+        });
+        assert_eq!(sent["tools"][0]["name"], "run");
+        assert_eq!(sent["tools"][0]["cache_control"], serde_json::json!({"type": "ephemeral"}), "{sent}");
     }
 
     /// A hosted tool names no function, so every one is nameless to a script:

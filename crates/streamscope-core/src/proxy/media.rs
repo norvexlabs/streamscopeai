@@ -1351,10 +1351,9 @@ async fn media_handler_inner(
     }
 
     // --- Buffer request body ---
-    let body_bytes = match axum::body::to_bytes(body, MAX_MEDIA_BODY_SIZE).await {
+    let body_bytes = match crate::error::read_request_body(body, MAX_MEDIA_BODY_SIZE).await {
         Ok(b) => b,
-        Err(e) => {
-            let err = AppError::BadRequest(format!("failed to read media body: {e}"));
+        Err(err) => {
             send_media_error_audit(&state, &err_ctx, &err).await;
             state.proxy_stats.inc_errors();
             return Err(err);
@@ -2223,14 +2222,10 @@ async fn catchall_handler_inner(
         core_settings().max_body_size
     };
 
-    let body_bytes = match axum::body::to_bytes(body, max_body).await {
+    let body_bytes = match crate::error::read_request_body(body, max_body).await {
         Ok(b) => b,
-        Err(e) => {
-            // Over the size cap, or not received within the body deadline:
-            // the error names which.
-            let err = AppError::BadRequest(format!(
-                "could not read the request body (at most {max_body} bytes): {e}"
-            ));
+        // Over the size cap (413), or not received within the body deadline.
+        Err(err) => {
             send_catchall_error_audit(&state, &err_ctx, &err).await;
             state.proxy_stats.inc_errors();
             return Err(err);

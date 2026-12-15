@@ -1456,6 +1456,32 @@ be changed by setting the same value as an entry in both `adminApi.extraEnv` and
 higher value costs memory on both while a large file is in transit: keep it well under each
 service's memory limit.
 
+**Request size limit** (`MAX_BODY_SIZE_BYTES`, default 33554432 — 32 MiB, which covers the
+largest requests coding agents send). A larger request is refused with 413 before it is read
+further. Providers accept larger requests (Anthropic's Messages API takes up to 128 MB). Change it in
+**Settings → Advanced** (super-admin); it applies on the next restart.
+
+**Request memory** (`REQUEST_MEMORY_MIB`, unset by default). The gateway holds several copies of a
+model request while it handles it — up to about six times its size when it translates it to another
+provider's protocol — so the model requests (and token counts) a gateway handles at once share one
+memory budget: a request holds what it has sent while it uploads, six times its body once it is
+received, and three times while its answer streams. A request that would need more than is free is
+answered, once its upload is received, with 429 and `Retry-After: 1`, which coding agents and the
+providers' SDKs retry, rather than a burst of large requests taking the gateway past its memory
+limit. The budget bounds model request bodies only: MCP, A2A, media and pass-through requests keep
+their own size limits, and the response cache, the session detector, web fetches and the answers the
+gateway buffers have their own. Unset, the budget is 35 % of the gateway's memory limit, or 1 GiB
+when it has none (never below 64 MiB, a value set included): about 280 MB on a host at the minimum
+size (800 MB for the gateway), 360 MB on a Kubernetes replica at its default 1 GiB limit. Half the
+largest body the whole budget admits also caps the request size limit, so a request at the limit is
+served beside others rather than only on an idle gateway: just under 15 MiB on a gateway with 512 MB
+of memory, about 23 MiB on a host at the minimum size, just under 30 MiB on a 1 GiB replica (coding
+agents' requests stay under 12 MiB). The gateway logs the limit it applies when it starts. Raise the
+gateway's memory limit (or run more replicas) when requests are refused for memory (alert
+[StreamscopeRequestMemoryRefusals](#streamscoperequestmemoryrefusals)); set `REQUEST_MEMORY_MIB` in
+**Settings → Advanced** only to give the budget a share other than 35 %, within the memory limit; a
+gateway picks a change up when it restarts.
+
 **Response-cache capacity** (`RESPONSE_CACHE_MAX_MB`, unset by default: 15% of the gateway
 replica's memory limit, or 256 MB when it has none; `0` refuses every store;
 `RESPONSE_CACHE_MAX_ENTRIES_PER_TENANT`, default 2000). The response cache is in-memory on each
@@ -1575,8 +1601,9 @@ this gateway did not forward.
 **Dispatch wait.** `streamscope_proxy_dispatch_wait_seconds{outcome}` observes every request to a
 capacity-limited endpoint once, when the dispatch gate decided: `dispatched` with the time it was
 held (zero when a slot was free on arrival, so the share of the lowest bucket is the share that
-never waited), `refused` with the time to its refusal, whatever the reason
-(`streamscope_proxy_dispatch_refused_total{reason}` says which). A held request whose client left
+never waited), `refused` with the time it was held before its refusal, whatever the reason
+(`streamscope_proxy_dispatch_refused_total{reason}` says which; zero when refused on arrival, as a
+class refused rather than queued is). A held request whose client left
 first is not observed. A rising 95th percentile of `dispatched` is the queue in front of the models
 growing: give the endpoint more capacity, or raise its in-flight limit if the engine has room.
 
@@ -1868,6 +1895,13 @@ gateway.
 
 An MCP session map is full (`MCP_SESSION_MAX_ENTRIES`, see above): calls still succeed, some slower.
 Raise the limit in **Settings → System**; each gateway reads it when it restarts.
+
+##### StreamscopeRequestMemoryRefusals
+
+Requests are refused because the requests in flight hold the whole request memory budget (`busy`,
+answered 429 with `Retry-After`, which clients retry) or because a body alone needs more than the
+budget (`exceeded`, answered 413). See **Request memory** above: raise the gateway's memory limit or
+run more replicas; lower `MAX_BODY_SIZE_BYTES` if the large bodies are not wanted.
 
 ##### StreamscopeWebFetchMemoryRefusals
 

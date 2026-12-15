@@ -46,8 +46,27 @@ pub enum AppError {
     #[error("no capacity: {message}")]
     Saturated { message: String, reason: &'static str, retry_after_secs: u64 },
 
+    /// The request bodies this gateway is handling hold the whole of its
+    /// request memory budget ([`crate::proxy::request_memory`]), so this one
+    /// was not read. Answered like a capacity refusal: 429 with how long to
+    /// wait.
+    #[error("no capacity: the gateway is holding as much request data as its memory allows; retry shortly")]
+    RequestMemoryBusy { retry_after_secs: u64 },
+
     #[error("invalid request: {0}")]
     BadRequest(String),
+
+    /// The request body is larger than the gateway reads (`limit` bytes,
+    /// `MAX_BODY_SIZE_BYTES` or a route's own cap). Refused with 413, the
+    /// status every supported provider answers an oversized request with.
+    #[error("request body exceeds the gateway's limit of {limit} bytes")]
+    PayloadTooLarge { limit: usize },
+
+    /// The request asks for a provider feature the gateway refuses to carry
+    /// (`feature`, named in the message with what to do instead). Refused with
+    /// 400 `unsupported_feature`, never forwarded.
+    #[error("{feature} is not supported through this gateway: {remedy}")]
+    UnsupportedFeature { feature: &'static str, remedy: &'static str },
 
     /// An upstream answered with an error status. `model` is the alias the
     /// client asked for, attached by [`AppError::for_model`] once the request
@@ -207,7 +226,7 @@ impl IntoResponse for AppError {
         // A capacity refusal is the one error here that can say WHEN to come
         // back, and a client that retries immediately makes a busy pool worse.
         let retry_after = match &self {
-            AppError::Saturated { retry_after_secs, .. } => {
+            AppError::Saturated { retry_after_secs, .. } | AppError::RequestMemoryBusy { retry_after_secs } => {
                 axum::http::HeaderValue::from_str(&retry_after_secs.to_string()).ok()
             }
             _ => None,
@@ -277,13 +296,19 @@ impl AppError {
                 "budget_exceeded",
                 self.to_string(),
             ),
-            AppError::Saturated { .. } => (
+            AppError::Saturated { .. } | AppError::RequestMemoryBusy { .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "capacity_exceeded",
                 self.to_string(),
             ),
             AppError::BadRequest(_) => {
                 (StatusCode::BAD_REQUEST, "invalid_request", self.to_string())
+            }
+            AppError::PayloadTooLarge { .. } => {
+                (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", self.to_string())
+            }
+            AppError::UnsupportedFeature { .. } => {
+                (StatusCode::BAD_REQUEST, "unsupported_feature", self.to_string())
             }
             AppError::Upstream { status, body, model } => {
                 // The message keeps the status the upstream sent — or, for an
@@ -354,6 +379,29 @@ impl AppError {
             surface: self.limit_surface().map(|s| s.as_str()),
         }
     }
+}
+
+/// Read a request body of at most `limit` bytes: a larger one is
+/// [`AppError::PayloadTooLarge`] (413), any other failure to read it (a
+/// connection lost, the body deadline) [`AppError::BadRequest`]. A model
+/// request's body is read through
+/// [`crate::proxy::request_memory::read_request_body_held`] instead.
+pub async fn read_request_body(body: axum::body::Body, limit: usize) -> Result<bytes::Bytes, AppError> {
+    axum::body::to_bytes(body, limit).await.map_err(|e| body_read_error(e, limit))
+}
+
+/// What a failure to read a request body of at most `limit` bytes is: past a
+/// length limit, [`AppError::PayloadTooLarge`] (413); any other (a connection
+/// lost, the body deadline), [`AppError::BadRequest`].
+pub fn body_read_error(e: axum::Error, limit: usize) -> AppError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+    while let Some(s) = source {
+        if s.is::<http_body_util::LengthLimitError>() {
+            return AppError::PayloadTooLarge { limit };
+        }
+        source = s.source();
+    }
+    AppError::BadRequest(format!("failed to read body: {e}"))
 }
 
 /// Truncate a string to at most `max_bytes` on a valid UTF-8 char boundary.
@@ -509,7 +557,10 @@ impl AppError {
             AppError::Saturated { message, reason, .. } => {
                 (429, "capacity", format!("{reason}: {message}"))
             }
+            AppError::RequestMemoryBusy { .. } => (429, "capacity", format!("request_memory: {self}")),
             AppError::BadRequest(msg) => (400, "bad_request", truncate_error_detail(msg, 500)),
+            AppError::PayloadTooLarge { .. } => (413, "bad_request", self.to_string()),
+            AppError::UnsupportedFeature { .. } => (400, "bad_request", self.to_string()),
             AppError::Upstream { status, body, .. } => {
                 let detail = envelope::upstream_error_detail(body).unwrap_or_else(|| {
                     if (200..300).contains(status) {
@@ -557,6 +608,41 @@ impl AppError {
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
+
+    /// A body past the limit is refused with 413, its boundary on both sides;
+    /// a body that fails to arrive is still a 400.
+    #[tokio::test]
+    async fn an_oversized_body_is_a_413_and_a_failed_read_a_400() {
+        let body = |n: usize| axum::body::Body::from(vec![b'x'; n]);
+        assert_eq!(read_request_body(body(16), 16).await.unwrap().len(), 16);
+        let over = read_request_body(body(17), 16).await.unwrap_err();
+        assert!(matches!(over, AppError::PayloadTooLarge { limit: 16 }), "{over:?}");
+        let refused = over.client_error();
+        assert_eq!((refused.status, refused.kind), (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"));
+        assert_eq!(over.audit_error_info().0, 413);
+        let broken = axum::body::Body::from_stream(futures::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"x")),
+            Err(std::io::Error::other("reset")),
+        ]));
+        assert!(matches!(read_request_body(broken, 16).await, Err(AppError::BadRequest(_))));
+    }
+
+    /// A body the request memory budget had no room for is a capacity
+    /// refusal: 429 with Retry-After, audited as capacity under its own word,
+    /// and never a gate refusal.
+    #[test]
+    fn a_request_memory_refusal_is_a_429_with_retry_after() {
+        let busy = AppError::RequestMemoryBusy { retry_after_secs: 1 };
+        let refused = busy.client_error();
+        assert_eq!((refused.status, refused.kind), (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded"));
+        let (status, category, detail) = busy.audit_error_info();
+        assert_eq!((status, category), (429, "capacity"));
+        assert!(detail.starts_with("request_memory: "), "{detail}");
+        assert_eq!(busy.gate_refusal(), None);
+        let response = AppError::RequestMemoryBusy { retry_after_secs: 1 }.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+    }
 
     #[test]
     fn auth_missing_header_returns_401() {

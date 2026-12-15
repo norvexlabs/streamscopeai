@@ -3023,6 +3023,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/servers/{id}/actions/relearn": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Forget what was learned about the server's engines — they now run another
+         *     model or other settings: every endpoint of the server is stamped with a new
+         *     `engine_since`. The gateways drop each endpoint's learned in-flight limit
+         *     and start learning it again, and the engine probe and the server dashboard
+         *     read the engines' queueing peaks from the stamp on. The load history is
+         *     kept. A URL change stamps its endpoint the same way.
+         */
+        post: operations["relearn_server"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/servers/{id}/actions/sync": {
         parameters: {
             query?: never;
@@ -7657,7 +7681,7 @@ export interface components {
             error_category?: string | null;
             error_detail?: string | null;
             finish_reason: string;
-            /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error" */
+            /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error", "paused" */
             finish_reason_display: string;
             /** Format: double */
             fx_rate: number;
@@ -7841,7 +7865,7 @@ export interface components {
             error_category?: string | null;
             error_detail?: string | null;
             finish_reason: string;
-            /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error" */
+            /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error", "paused" */
             finish_reason_display: string;
             /** Format: double */
             fx_rate: number;
@@ -12124,6 +12148,11 @@ export interface components {
             down_since?: string | null;
             /** @description The most recent reason a breaker opened. */
             reason?: string | null;
+            /**
+             * Format: int64
+             * @description Connected gateways that read this endpoint's engine and do not hear it.
+             */
+            silent_gateways: number;
             status: components["schemas"]["EndpointHealthStatus"];
             /**
              * Format: int64
@@ -12136,7 +12165,7 @@ export interface components {
          * @description Runtime health of an endpoint as the connected gateways report it.
          * @enum {string}
          */
-        EndpointHealthStatus: "healthy" | "breaker_open";
+        EndpointHealthStatus: "healthy" | "breaker_open" | "engine_silent";
         /** @description The live load of one endpoint. */
         EndpointLive: {
             adaptive?: components["schemas"]["AdaptiveLive"] | null;
@@ -12245,9 +12274,10 @@ export interface components {
             /**
              * Format: int64
              * @description The most the engine was seen running while it kept a queue of its own,
-             *     over the period. Not a capacity: an engine queues on its token budget
-             *     per step as well as on its memory or batch cap. `null` when it did not
-             *     queue in the period.
+             *     over the period — the engine there now: from the endpoint's Relearn or
+             *     URL-change stamp on. Not a
+             *     capacity: an engine queues on its token budget per step as well as on
+             *     its memory or batch cap. `null` when it did not queue then.
              */
             engine_queueing_at?: number | null;
             engine_ttft_ms: (number | null)[];
@@ -12393,8 +12423,9 @@ export interface components {
             /**
              * Format: int64
              * @description The most this engine has run while requests waited behind it — seven
-             *     days of readings and this probe: what it sustained while queueing, not
-             *     a capacity. `null` until it has been seen queueing.
+             *     days of readings, from its endpoint's last Relearn or URL change on, and this probe:
+             *     what it sustained while queueing, not a capacity. `null` until it has
+             *     been seen queueing.
              */
             observed_peak_running?: number | null;
             /** @description Why not, in the terms an operator fixes. */
@@ -15250,7 +15281,7 @@ export interface components {
                 error_category?: string | null;
                 error_detail?: string | null;
                 finish_reason: string;
-                /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error" */
+                /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error", "paused" */
                 finish_reason_display: string;
                 /** Format: double */
                 fx_rate: number;
@@ -19372,6 +19403,19 @@ export interface components {
              */
             currency?: string;
             /**
+             * @description The multiple of every token price (input, output, cache writes and
+             *     reads) the provider charges a request served under each condition
+             *     ([`Modifier`]: fast mode `speed_fast`, US-only inference
+             *     `inference_geo_us`). A condition the request was served under with no
+             *     multiplier here bills its tokens at the standard price, a floor,
+             *     and names it (`Cost::unpriced_conditions`): the request is badged
+             *     unpriced. Keys are modifier
+             *     wire names; an unrecognised one is dropped.
+             */
+            modifiers?: {
+                [key: string]: number;
+            };
+            /**
              * @description Price per unit, in `currency`, at each unit's natural scale. Keys are
              *     pricing-unit wire names; an unrecognised one is dropped rather than
              *     rejected, so a rate map written by a newer build still loads.
@@ -20186,6 +20230,12 @@ export interface components {
              */
             engine_metrics: boolean;
             /**
+             * Format: int64
+             * @description Endpoints whose engine a connected gateway reads but does not hear: it
+             *     refused, did not answer, or answered without the gauges.
+             */
+            engines_silent: number;
+            /**
              * @description Whether the dispatch gate applies here: the server, or any enabled
              *     endpoint of it, declares an in-flight or a waiting-queue bound. Only a
              *     gated server has live load to report.
@@ -20469,6 +20519,12 @@ export interface components {
              *     with a waiting-queue bound is read whatever this says.
              */
             engine_metrics: boolean;
+            /**
+             * Format: int64
+             * @description Endpoints whose engine a connected gateway reads but does not hear: it
+             *     refused, did not answer, or answered without the gauges.
+             */
+            engines_silent: number;
             /**
              * @description Whether the dispatch gate applies here: the server, or any enabled
              *     endpoint of it, declares an in-flight or a waiting-queue bound. Only a
@@ -23625,6 +23681,12 @@ export interface components {
                  *     with a waiting-queue bound is read whatever this says.
                  */
                 engine_metrics: boolean;
+                /**
+                 * Format: int64
+                 * @description Endpoints whose engine a connected gateway reads but does not hear: it
+                 *     refused, did not answer, or answered without the gauges.
+                 */
+                engines_silent: number;
                 /**
                  * @description Whether the dispatch gate applies here: the server, or any enabled
                  *     endpoint of it, declares an in-flight or a waiting-queue bound. Only a
@@ -37870,6 +37932,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EngineProbeResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Server not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    relearn_server: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Server ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The server's engines are learned again from now */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
                 };
             };
             /** @description Unauthorized */

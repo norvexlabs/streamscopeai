@@ -516,9 +516,33 @@ pub async fn fetch(
     // wrapper drops the in-flight TCP connection if the substitution agent
     // loop's drop-guard fires mid-fetch.
     let cap = ctx.settings.fetch_max_bytes;
+    // Every redirect hop meets the filter chain before it is followed, so a
+    // host the chain excludes is never contacted; `hop_denied` keeps the
+    // refused hop's verdict for the audit row.
+    let hop_context = ctx.filter_context("fetch");
+    let hop_denied: std::sync::Mutex<Option<UrlVerdictRecord>> = std::sync::Mutex::new(None);
+    let hop_check = |hop: url::Url| {
+        let (chain, hop_context, hop_denied) = (&chain, &hop_context, &hop_denied);
+        futures::FutureExt::boxed(async move {
+            if chain.is_empty() {
+                return Ok(());
+            }
+            let Some((filter_id, reason)) = chain.denied_by(&hop, hop_context, false).await else {
+                return Ok(());
+            };
+            *hop_denied.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(UrlVerdictRecord {
+                url: hop.to_string(),
+                title: None,
+                verdict: "deny".into(),
+                filter_id: Some(filter_id),
+                reason: Some(reason.clone()),
+            });
+            Err(WebError::UrlFilterDenied { filter_id: filter_id.into(), reason, url: hop.to_string() })
+        })
+    };
     // Internal targets only as the platform's `web` egress list lists them —
     // web-fetch targets are end-user supplied, so this is never a tenant knob.
-    let fetch_fut = fetch_builtin(&req, cap);
+    let fetch_fut = fetch_builtin(&req, cap, &hop_check);
     let super::fetch::Fetch { result, raw_size, memory, refused } = match select_with_cancel(ctx, fetch_fut).await {
         Ok(fetched) => fetched,
         Err(e) => {
@@ -527,18 +551,23 @@ pub async fn fetch(
             record.request_args = request_args;
             record.error_category = Some(e.category().to_string());
             record.error_detail = Some(e.to_string());
-            // Record the URL we considered + its allow verdict (deny would
-            // have short-circuited above) so the audit row is never blank.
-            record.url_results = serde_json::to_value(&[UrlVerdictRecord {
+            // The URL a filter refused — a redirect hop, never followed — or
+            // else the URL asked for and its allow verdict (a deny would have
+            // short-circuited above), so the audit row is never blank.
+            let denied = hop_denied.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let verdict = denied.unwrap_or_else(|| UrlVerdictRecord {
                 url: req.url.clone(),
                 title: None,
                 verdict: "allow".into(),
                 filter_id: None,
                 reason: None,
-            }])
-            .ok();
+            });
+            record.url_results = serde_json::to_value(&[verdict]).ok();
             record.filter_chain = serde_json::to_value(&chain_ids).ok();
             match &e {
+                WebError::UrlFilterDenied { .. } => {
+                    record.badges.push(AuditBadge::WebUrlFiltered { count: 1 });
+                }
                 WebError::SsrfRefused(_) => {
                     record.badges.push(AuditBadge::WebSsrfRefused);
                 }
@@ -562,61 +591,8 @@ pub async fn fetch(
         }
     };
 
-    // A 3xx hop can land on a host the pre-fetch filter never saw — the
-    // domain-list check above ran only on `req.url`. Re-evaluate every URL the
-    // fetch actually traversed (each redirect hop + the final URL) so an
-    // allowed domain can't 302 into a denied / non-allowlisted one. The SSRF
-    // guard already re-vets each hop's resolved IP; this closes the policy
-    // side of the same redirect gap.
-    if !chain.is_empty() {
-        let mut hops: Vec<&str> =
-            result.redirect_chain.iter().map(String::as_str).collect();
-        hops.push(result.final_url.as_str());
-        for hop in hops {
-            // The initial URL already cleared the pre-fetch filter check.
-            if hop == req.url {
-                continue;
-            }
-            let Ok(parsed_hop) = url::Url::parse(hop) else {
-                continue;
-            };
-            if let Some((filter_id, reason)) =
-                chain.denied_by(&parsed_hop, &ctx.filter_context("fetch"), false).await
-            {
-                let err = WebError::UrlFilterDenied {
-                    filter_id: filter_id.into(),
-                    reason: reason.clone(),
-                    url: hop.to_string(),
-                };
-                let mut record = base_record(
-                    ctx,
-                    "fetch",
-                    &backend_code,
-                    &req.url,
-                    started.elapsed().as_millis() as u64,
-                );
-                record.error_category = Some(err.category().to_string());
-                record.error_detail = Some(err.to_string());
-                record.url_results = serde_json::to_value(&[UrlVerdictRecord {
-                    url: hop.to_string(),
-                    title: None,
-                    verdict: "deny".into(),
-                    filter_id: Some(filter_id),
-                    reason: Some(reason),
-                }])
-                .ok();
-                record.filter_chain = serde_json::to_value(&chain_ids).ok();
-                record.request_args = request_args.clone();
-                record.badges.push(AuditBadge::WebUrlFiltered { count: 1 });
-                emit(ctx, record).await;
-                return Err(err);
-            }
-        }
-    }
-
-    // The hops passed the filters: a page the gateway does not deliver (an
-    // error status, a type it does not read) is refused now, its status on
-    // the row.
+    // A page the gateway does not deliver (an error status, a type it does
+    // not read) is refused now, its status on the row.
     if let Some(err) = refused {
         let mut record =
             base_record(ctx, "fetch", &backend_code, &req.url, started.elapsed().as_millis() as u64);

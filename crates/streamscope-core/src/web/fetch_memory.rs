@@ -26,19 +26,14 @@
 //!   the page is extracted the share **shrinks** to the text kept
 //!   ([`Hold::shrink_to`]), and it is released when the [`Hold`] drops.
 //!
-//! A share is the body's length times [`FOOTPRINT_PER_BODY_BYTE`], counted in
-//! KiB. It is an estimate of what the process holds, not an allocator count:
-//! what it bounds is the sum of the fetches in flight, which nothing else does.
+//! A share is the body's length times [`FOOTPRINT_PER_BODY_BYTE`], held in a
+//! [`MemoryBudget`] of its own: request bodies have theirs
+//! ([`crate::proxy::request_memory`]), so a flood of one never refuses the
+//! other.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use crate::memory_budget::{self, MemoryBudget, Refused};
 
 use super::types::WebError;
-
-/// The budget is counted in units of this many bytes.
-const UNIT: u64 = 1024;
 
 /// What a process holds per byte of a body while it is read and extracted:
 /// the body, its decoded copy and parse tree during extraction (the measured
@@ -51,29 +46,12 @@ pub const MIN_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * FOOTPRINT_PER_BODY_BYTE;
 
 /// One process's budget for its in-flight fetches.
 #[derive(Debug)]
-pub struct FetchMemory {
-    units: Arc<Semaphore>,
-    total: u32,
-    /// Growths refused, cumulative: busy, exceeded.
-    refused: Arc<[AtomicU64; 2]>,
-}
+pub struct FetchMemory(MemoryBudget);
 
-/// A fetch's share of a [`FetchMemory`], released when dropped.
+/// A fetch's share of a [`FetchMemory`], released when dropped, with the
+/// largest body the whole budget admits (what a page too large is told).
 #[derive(Debug)]
-pub struct Hold {
-    units: Arc<Semaphore>,
-    total: u32,
-    permit: OwnedSemaphorePermit,
-    refused: Arc<[AtomicU64; 2]>,
-}
-
-const BUSY: usize = 0;
-const EXCEEDED: usize = 1;
-
-/// The units `bytes` of the budget take.
-fn units_for(bytes: u64) -> u64 {
-    bytes.div_ceil(UNIT)
-}
+pub struct Hold(memory_budget::Hold, u64);
 
 impl FetchMemory {
     /// A budget of `budget_bytes`, at least [`MIN_BUDGET_BYTES`].
@@ -83,24 +61,22 @@ impl FetchMemory {
 
     /// A budget of exactly `budget_bytes`, at least one unit.
     pub(crate) fn exactly(budget_bytes: u64) -> Self {
-        let max = u32::try_from(Semaphore::MAX_PERMITS).unwrap_or(u32::MAX);
-        let total = u32::try_from(units_for(budget_bytes).max(1)).unwrap_or(u32::MAX).min(max);
-        Self { units: Arc::new(Semaphore::new(total as usize)), total, refused: Arc::default() }
+        Self(MemoryBudget::exactly(budget_bytes))
     }
 
     /// The bytes of the budget the fetches in flight hold now.
     pub fn held_bytes(&self) -> u64 {
-        u64::from(self.total).saturating_sub(self.units.available_permits() as u64) * UNIT
+        self.0.held_bytes()
     }
 
     /// The whole budget, in bytes.
     pub fn limit_bytes(&self) -> u64 {
-        u64::from(self.total) * UNIT
+        self.0.limit_bytes()
     }
 
     /// Growths refused since the process started: `(busy, exceeded)`.
     pub fn refusals(&self) -> (u64, u64) {
-        (self.refused[BUSY].load(Ordering::Relaxed), self.refused[EXCEEDED].load(Ordering::Relaxed))
+        self.0.refusals()
     }
 
     /// The process's budget, sized by `WEB_FETCH_MEMORY_MIB`.
@@ -113,55 +89,33 @@ impl FetchMemory {
 
     /// The largest body the whole budget admits.
     pub fn largest_body(&self) -> u64 {
-        u64::from(self.total) * UNIT / FOOTPRINT_PER_BODY_BYTE
+        self.0.largest_body(FOOTPRINT_PER_BODY_BYTE)
     }
 
     /// A share of nothing yet, for one fetch.
     pub fn hold(&self) -> Hold {
-        // Zero permits are always free on a semaphore nothing closes.
-        let permit = match self.units.clone().try_acquire_many_owned(0) {
-            Ok(permit) => permit,
-            Err(_) => unreachable!("the fetch memory semaphore is never closed"),
-        };
-        Hold { units: self.units.clone(), total: self.total, permit, refused: self.refused.clone() }
+        Hold(self.0.hold(), self.largest_body())
     }
 }
 
 impl Hold {
     /// The units held.
     pub fn held(&self) -> u32 {
-        self.permit.num_permits() as u32
+        self.0.held()
     }
 
     /// Grow the share to what a body of `body_len` bytes needs, from what is
     /// free, without waiting.
     pub fn grow_to(&mut self, body_len: u64) -> Result<(), WebError> {
-        let want = units_for(body_len.saturating_mul(FOOTPRINT_PER_BODY_BYTE));
-        let held = u64::from(self.held());
-        if want <= held {
-            return Ok(());
-        }
-        if want > u64::from(self.total) {
-            self.refused[EXCEEDED].fetch_add(1, Ordering::Relaxed);
-            return Err(WebError::FetchMemoryExceeded { limit_bytes: u64::from(self.total) * UNIT / FOOTPRINT_PER_BODY_BYTE });
-        }
-        match self.units.clone().try_acquire_many_owned((want - held) as u32) {
-            Ok(more) => {
-                self.permit.merge(more);
-                Ok(())
-            }
-            Err(_) => {
-                self.refused[BUSY].fetch_add(1, Ordering::Relaxed);
-                Err(WebError::FetchMemoryBusy)
-            }
-        }
+        self.0.grow_to(body_len.saturating_mul(FOOTPRINT_PER_BODY_BYTE)).map_err(|refused| match refused {
+            Refused::Busy => WebError::FetchMemoryBusy,
+            Refused::Exceeded => WebError::FetchMemoryExceeded { limit_bytes: self.1 },
+        })
     }
 
     /// Shrink the share to `bytes` kept, releasing the rest; it never grows.
     pub fn shrink_to(&mut self, bytes: u64) {
-        let keep = units_for(bytes).min(u64::from(self.held())) as usize;
-        let excess = self.permit.num_permits() - keep;
-        drop(self.permit.split(excess));
+        self.0.shrink_to(bytes);
     }
 }
 

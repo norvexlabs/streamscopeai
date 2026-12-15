@@ -19,6 +19,12 @@ pub enum FinishReason {
     ToolCalls,
     ContentFilter,
     Error,
+    /// The upstream paused the turn before it was done and continues it once
+    /// the client sends the answer back as the next assistant turn: Anthropic's
+    /// `pause_turn` (a server-tool loop reached its iteration limit) and
+    /// `compaction` (paused after writing a compaction block). Not a failure
+    /// and not a whole answer.
+    Paused,
 }
 
 impl FinishReason {
@@ -43,16 +49,19 @@ impl FinishReason {
     pub fn normalize(raw: &str) -> Self {
         match raw {
             "stop" | "end_turn" | "stop_sequence" | "STOP" => Self::Stop,
-            // Mistral's `model_length` is a stop at the model's context limit:
-            // the output was cut short, exactly what `length` reports.
+            // Mistral's `model_length` and Anthropic's
+            // `model_context_window_exceeded` are a stop at the model's context
+            // limit: the output was cut short, exactly what `length` reports.
             // Gemini's `CONTINUATION`: the per-request token limit, resumable.
-            "length" | "model_length" | "max_tokens" | "MAX_TOKENS" | "CONTINUATION" => Self::Length,
+            "length" | "model_length" | "max_tokens" | "model_context_window_exceeded" | "MAX_TOKENS" | "CONTINUATION" => Self::Length,
             "tool_calls" | "tool_use" | "function_call" => Self::ToolCalls,
             // A stop made by a safety filter or classifier, in each vendor's
             // spelling: Chat `content_filter`, Anthropic `refusal`, Gemini's
             // safety family.
             "content_filter" | "safety" | "refusal" | "SAFETY" | "RECITATION" | "LANGUAGE" | "BLOCKLIST"
             | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" | "ESCALATION" => Self::ContentFilter,
+            // Anthropic's paused turns, continued by sending the answer back.
+            "pause_turn" | "compaction" => Self::Paused,
             _ => Self::Error,
         }
     }
@@ -81,6 +90,7 @@ impl FinishReason {
             Self::ToolCalls => "tool_call",
             Self::ContentFilter => "filtered",
             Self::Error => "error",
+            Self::Paused => "paused",
         }
     }
 }
@@ -620,6 +630,27 @@ pub struct Usage {
     /// Not part of `prompt_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_prompt_seconds: Option<u32>,
+    /// Web searches the upstream's own search tool ran (Anthropic
+    /// `usage.server_tool_use.web_search_requests`), billed per search beside
+    /// the tokens. Not part of any token count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search_requests: Option<u32>,
+    /// The conditions the upstream reports it served the request under that
+    /// multiply its token prices (Anthropic `usage.speed: "fast"`,
+    /// `usage.inference_geo: "us"`) — what it reports, never what the request
+    /// asked for.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub price_conditions: std::collections::BTreeSet<crate::pricing::Modifier>,
+    /// The request's other calls, each billed on its own — an Anthropic
+    /// compaction iteration, a substitution round (with its own compaction
+    /// calls) — each a single call with its own counts and conditions, none
+    /// with calls of its own. This usage's own fields are ONE call's (the
+    /// request's first); the request's counts are their sum ([`Self::total`]),
+    /// never stored apart, and every call is priced on its own
+    /// ([`Self::billed_units`]): a long-context step is decided by the call
+    /// that reached it, a fast-mode premium by the call served so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_calls: Vec<Usage>,
     /// Total tokens. Anthropic responses omit this field — `default` ensures
     /// deserialization succeeds and `total_tokens` is computed in `process_event`.
     #[serde(default)]
@@ -635,6 +666,59 @@ impl Usage {
     /// not a unit — every provider bills them at the output rate and reports
     /// them inside the completion count.
     pub fn billed_units(&self) -> crate::pricing::Units {
+        self.other_calls.iter().fold(self.one_call_units(), |units, call| units.with_call(call.one_call_units()))
+    }
+
+    /// Whether the usage reports anything at all — a count, a field the
+    /// provider stated, a condition, another call. An accumulator before its
+    /// first round reports nothing, and is no call.
+    pub fn reports_any(&self) -> bool {
+        self.prompt_tokens > 0
+            || self.completion_tokens > 0
+            || self.reasoning_tokens.is_some()
+            || self.cache_creation_tokens.is_some()
+            || self.cache_creation_1h_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.audio_prompt_tokens.is_some()
+            || self.audio_completion_tokens.is_some()
+            || self.audio_prompt_seconds.is_some()
+            || self.web_search_requests.is_some()
+            || !self.price_conditions.is_empty()
+            || !self.other_calls.is_empty()
+    }
+
+    /// The request's counts: every call's summed (this one's and each of
+    /// [`Self::other_calls`]). What the audit row, the budget and every rule
+    /// about the whole answer (a zero completion) read.
+    pub fn total(&self) -> Usage {
+        let add = |x: Option<u32>, y: Option<u32>| match (x, y) {
+            (Some(x), Some(y)) => Some(x.saturating_add(y)),
+            (Some(v), None) | (None, Some(v)) => Some(v),
+            (None, None) => None,
+        };
+        self.other_calls.iter().fold(Usage { other_calls: Vec::new(), ..self.clone() }, |sum, call| {
+            let prompt_tokens = sum.prompt_tokens.saturating_add(call.prompt_tokens);
+            let completion_tokens = sum.completion_tokens.saturating_add(call.completion_tokens);
+            Usage {
+                prompt_tokens,
+                completion_tokens,
+                reasoning_tokens: add(sum.reasoning_tokens, call.reasoning_tokens),
+                cache_creation_tokens: add(sum.cache_creation_tokens, call.cache_creation_tokens),
+                cache_creation_1h_tokens: add(sum.cache_creation_1h_tokens, call.cache_creation_1h_tokens),
+                cache_read_tokens: add(sum.cache_read_tokens, call.cache_read_tokens),
+                audio_prompt_tokens: add(sum.audio_prompt_tokens, call.audio_prompt_tokens),
+                audio_completion_tokens: add(sum.audio_completion_tokens, call.audio_completion_tokens),
+                audio_prompt_seconds: add(sum.audio_prompt_seconds, call.audio_prompt_seconds),
+                web_search_requests: add(sum.web_search_requests, call.web_search_requests),
+                price_conditions: sum.price_conditions.union(&call.price_conditions).copied().collect(),
+                other_calls: Vec::new(),
+                total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            }
+        })
+    }
+
+    /// One call's counts as billing units (see [`Self::billed_units`]).
+    fn one_call_units(&self) -> crate::pricing::Units {
         use crate::pricing::{Unit, Units};
         // The cache writes split by lifetime: each lifetime is its own unit,
         // carved out of the prompt count, so the 1-hour part is never billed
@@ -644,7 +728,7 @@ impl Usage {
         // never takes out of the prompt more than the prompt holds.
         let writes = self.cache_creation_tokens.unwrap_or(0);
         let hourly = self.cache_creation_1h_tokens.unwrap_or(0).min(writes);
-        Units::new()
+        let units = Units::new()
             .with(Unit::InputToken, u64::from(self.prompt_tokens))
             .with(Unit::OutputToken, u64::from(self.completion_tokens))
             .with(Unit::CacheWriteToken, u64::from(writes - hourly))
@@ -662,6 +746,8 @@ impl Usage {
                 u64::from(self.audio_completion_tokens.unwrap_or(0)),
             )
             .with(Unit::AudioSecond, u64::from(self.audio_prompt_seconds.unwrap_or(0)))
+            .with(Unit::WebSearchRequest, u64::from(self.web_search_requests.unwrap_or(0)));
+        self.price_conditions.iter().fold(units, |units, m| units.under(*m))
     }
 }
 
@@ -950,6 +1036,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         };
         let json = serde_json::to_value(&usage).unwrap();
         assert!(json.get("prompt_tokens").is_some());
@@ -966,7 +1055,13 @@ mod tests {
         assert_eq!(FinishReason::normalize("length"), FinishReason::Length);
         assert_eq!(FinishReason::normalize("max_tokens"), FinishReason::Length);
         assert_eq!(FinishReason::normalize("model_length"), FinishReason::Length);
+        // Anthropic's stop at the context window cut the output short.
+        assert_eq!(FinishReason::normalize("model_context_window_exceeded"), FinishReason::Length);
         assert_eq!(FinishReason::normalize("error"), FinishReason::Error);
+        // Anthropic's paused turns are neither a stop nor a failure.
+        assert_eq!(FinishReason::normalize("pause_turn"), FinishReason::Paused);
+        assert_eq!(FinishReason::normalize("compaction"), FinishReason::Paused);
+        assert!(!FinishReason::is_failure(Some(&FinishReason::Paused), Some("pause_turn")));
         assert_eq!(FinishReason::normalize("CONTINUATION"), FinishReason::Length);
         assert_eq!(FinishReason::normalize("ESCALATION"), FinishReason::ContentFilter);
         assert_eq!(FinishReason::normalize("tool_calls"), FinishReason::ToolCalls);

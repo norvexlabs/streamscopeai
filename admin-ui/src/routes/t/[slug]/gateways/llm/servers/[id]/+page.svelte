@@ -452,6 +452,23 @@
     gatewayReplicas = data.gateway_replicas;
   }
 
+  // Relearn: the engines now run another model or other settings. Every
+  // gateway forgets the learned limits and the probe reads from now on.
+  let relearning = $state(false);
+  async function relearn() {
+    relearning = true;
+    const { data, error } = await adminApi.POST('/api/v1/admin/servers/{id}/actions/relearn', {
+      params: { path: { id } },
+    });
+    relearning = false;
+    if (error || !data) {
+      toast.error('Could not relearn the engines', { body: extractError(error) });
+      return;
+    }
+    probe = null;
+    toast.success(data.message ?? 'The engines will be learned again');
+  }
+
   // --- Add endpoint ---------------------------------------------------------
   let addOpen = $state(false);
   let addUrl = $state('');
@@ -902,9 +919,11 @@
                         {status}
                         title={isOutOfRotation(status)
                           ? breakerTitle(e.health, formatTimeAgo(e.health.down_since))
-                          : status === 'discovery_failed'
-                            ? (e.last_discovery?.reason ?? undefined)
-                            : undefined}
+                          : status === 'engine_silent'
+                            ? `A gateway reading this engine's metrics no longer hears it (${e.health.silent_gateways} gateway${e.health.silent_gateways === 1 ? '' : 's'}) — restarting, or unreachable. It stays in rotation until requests to it get no answer.`
+                            : status === 'discovery_failed'
+                              ? (e.last_discovery?.reason ?? undefined)
+                              : undefined}
                       />
                     </td>
                     <td class="px-4 py-2">
@@ -1124,6 +1143,12 @@
                 {probing ? 'Probing…' : 'Probe engines'}
               </button>
               <span class="text-xs text-(--text-secondary)">Asks every endpoint for its metrics now, as the gateways do. Nothing is saved.</span>
+            </div>
+            <div class="flex items-center gap-3">
+              <button onclick={relearn} disabled={relearning} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-medium rounded-lg disabled:opacity-50" data-qos-relearn>
+                {relearning ? 'Relearning…' : 'Relearn engines'}
+              </button>
+              <span class="text-xs text-(--text-secondary)">After the engines change model or settings: the gateways forget the limits they learned, and the queueing peaks are read from now on. Changing an endpoint's URL does the same for it; the history is kept.</span>
             </div>
             {#if probe}
               <div class="overflow-x-auto">

@@ -32,7 +32,7 @@ use serde_json::Value;
 use self::chat::ChatCompletionsRequest;
 use self::gemini::GeminiRequest;
 use self::messages::MessagesRequest;
-use self::messages::{AnthropicContent, ContentBlock, ToolResultBlock, ToolResultContent};
+use self::messages::{AnthropicContent, AnthropicTool, ContentBlock, ToolResultBlock, ToolResultContent};
 use self::responses::ResponsesRequest;
 use self::sse::ApiVersion;
 use crate::error::AppError;
@@ -934,7 +934,7 @@ impl ApiRequest {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .map(|t| t.name.as_str())
+                .map(AnthropicTool::label)
                 .collect(),
             Self::GoogleGemini(req) => req
                 .tools
@@ -1007,7 +1007,7 @@ impl ApiRequest {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .map(|t| (t.name.clone(), t.server_type().map(String::from)))
+                .map(|t| (t.label().to_string(), t.server_type().map(String::from)))
                 .collect(),
             Self::GoogleGemini(req) => req
                 .tools
@@ -1211,7 +1211,7 @@ impl ApiRequest {
                 if let Some(tools) = &mut req.tools {
                     let mut i = 0;
                     while i < tools.len() {
-                        let name = tools[i].name.as_str();
+                        let name = tools[i].label();
                         if should_remove(name) {
                             removed.push(name.to_string());
                             if apply {
@@ -1489,7 +1489,7 @@ impl ApiRequest {
             Self::AnthropicMessages(req) => {
                 if let Some(tools) = &mut req.tools {
                     for tool in tools.iter_mut() {
-                        let original = tool.name.clone();
+                        let original = tool.label().to_string();
                         if let Some(replacement) = lookup(&original) {
                             let mut not_honoured = substitution_not_honoured(tool.server_type(), &tool.extra);
                             let limits = honoured_limits(tool.server_type(), &tool.extra);
@@ -2691,6 +2691,84 @@ mod tests {
 
     fn parsed(version: ApiVersion, body: serde_json::Value) -> ApiRequest {
         ApiRequest::parse(version, &Bytes::from(body.to_string())).unwrap()
+    }
+
+    /// Mid-conversation system messages, as the Messages API takes them and as
+    /// Claude Code sends them: at index 1, a system message setting the effort
+    /// (`output_config.effort`) — with its text blocks, or, after a compaction,
+    /// effort-only (empty `content`) — then later a text one. The forward
+    /// sends each message's members as the client wrote them: without
+    /// `output_config` the effort is lost, and the effort-only message is an
+    /// empty system message, which the API refuses.
+    #[test]
+    fn mid_conversation_system_messages_are_forwarded_as_sent() {
+        let text = |t: &str| serde_json::json!({"type": "text", "text": t});
+        let with_text = serde_json::json!([text("Skills: review."), text("Memory: none."), text("Env: linux."), text("Date: today.")]);
+        for content in [with_text, serde_json::json!([])] {
+            let messages = serde_json::json!([
+                {"role": "user", "content": "Summarize the session so far."},
+                {"role": "system", "content": content, "output_config": {"effort": "medium"}},
+                {"role": "assistant", "content": [text("The tests pass.")]},
+                {"role": "user", "content": [text("Continue.")]},
+                {"role": "system", "content": [text("The conversation was compacted.")]},
+            ]);
+            let req = parsed(
+                ApiVersion::AnthropicMessages,
+                serde_json::json!({"model": "m", "max_tokens": 16, "output_config": {"effort": "high"}, "messages": messages}),
+            );
+            let wire: serde_json::Value = serde_json::from_slice(&req.serialize().unwrap()).unwrap();
+            assert_eq!(wire["messages"], messages);
+            assert_eq!(wire["output_config"], serde_json::json!({"effort": "high"}));
+        }
+    }
+
+    /// Every member the Messages API defines goes out as the client wrote it,
+    /// on a toolset entry (which has no `name`), a text's `citations`, a
+    /// call's `caller` and `toolset_name`, a result's `status`, a document in
+    /// a result with its `title`, a thinking block, an image source, a system
+    /// block's `citations` — none dropped by the typed request. A toolset
+    /// entry parses (`MessagesRequest::unsupported` then refuses it by name).
+    #[test]
+    fn the_spec_members_of_tools_and_blocks_are_forwarded_as_sent() {
+        let body = serde_json::json!({
+            "model": "m", "max_tokens": 16,
+            "system": [{"type": "text", "text": "Be brief.", "citations": null}],
+            "tools": [
+                {"type": "computer_toolset_20260801", "configs": {"zoom": {"enabled": false}}},
+                {"type": "browser_toolset_20260801"},
+                {"type": "mcp_toolset", "mcp_server_name": "calendar", "default_config": {"enabled": true}},
+                {"name": "read_file", "input_schema": {"type": "object"}},
+            ],
+            "messages": [
+                {"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": "https://example.com/a.png", "detail": "high"}}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "t", "signature": "s", "future": 1},
+                    {"type": "text", "text": "Per the page.", "citations": [{"type": "web_search_result_location", "url": "https://example.com", "title": "E", "encrypted_index": "x", "cited_text": "c"}]},
+                    {"type": "tool_use", "id": "c1", "name": "click", "input": {}, "caller": {"type": "direct"}, "toolset_name": "computer"},
+                ]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "status": "running", "content": [
+                    {"type": "text", "text": "pending", "citations": null},
+                    {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "d"}, "title": "T", "context": "C"},
+                ]}]},
+            ],
+        });
+        let req = parsed(ApiVersion::AnthropicMessages, body.clone());
+        assert_eq!(req.tool_names(), ["computer_toolset_20260801", "browser_toolset_20260801", "mcp_toolset", "read_file"]);
+        let wire: serde_json::Value = serde_json::from_slice(&req.serialize().unwrap()).unwrap();
+        assert_eq!(wire, body);
+    }
+
+    /// A turn-scoped system message keeps its `clear_at` on the forward: sent
+    /// without it, the message would stay in force for every later turn.
+    #[test]
+    fn a_turn_scoped_system_message_keeps_its_clear_at() {
+        let messages = serde_json::json!([
+            {"role": "user", "content": "Review this diff."},
+            {"role": "system", "content": [{"type": "text", "text": "Answer in French for this turn."}], "clear_at": "next_user_message"},
+        ]);
+        let req = parsed(ApiVersion::AnthropicMessages, serde_json::json!({"model": "m", "max_tokens": 16, "messages": messages}));
+        let wire: serde_json::Value = serde_json::from_slice(&req.serialize().unwrap()).unwrap();
+        assert_eq!(wire["messages"], messages);
     }
 
     #[test]

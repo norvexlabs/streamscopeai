@@ -360,9 +360,7 @@ pub async fn analyze_handler(
     }
     crate::middleware::rate_limit::check_rate_limit(&ctx.user, &state.usage, crate::middleware::rate_limit::RateSurface::Llm)?;
 
-    let body_bytes = axum::body::to_bytes(body, core_settings().max_body_size)
-        .await
-        .map_err(|e| AppError::BadRequest(format!("failed to read body: {e}")))?;
+    let body_bytes = crate::error::read_request_body(body, core_settings().max_body_size).await?;
     let envelope: AnalyzeRequest = serde_json::from_slice(&body_bytes)
         .map_err(|e| AppError::BadRequest(format!("invalid analyze envelope: {e}")))?;
     if envelope.version != ANALYZE_CONTRACT_VERSION {
@@ -485,6 +483,7 @@ fn passthrough_meta_base(
         program_outcomes: Vec::new(),
         flags: TransformFlags::default(),
         content: None,
+        request_memory: None,
         request_started_at: Instant::now(),
         estimated_input_tokens: 0,
         upstream_server_id: None,

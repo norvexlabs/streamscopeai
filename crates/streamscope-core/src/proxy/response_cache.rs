@@ -456,16 +456,19 @@ const UNKEYED: &[&str] = &[
     "metadata",
 ];
 
-/// The request as the key reads it: its protocol, the `anthropic-beta` header
-/// (forwarded to an Anthropic upstream, where it changes what the model does),
-/// and its body as a same-protocol forward sends it, without [`UNKEYED`].
+/// The request as the key reads it: its protocol, the headers an Anthropic
+/// upstream is sent that decide what it does with the request
+/// (`client::anthropic_model_headers` — the revision and every beta, the
+/// forward's own derivation; none for any other upstream), and its body as a
+/// same-protocol forward sends it, without [`UNKEYED`].
 /// What the gateway models of a request is lossy — a member it does not model,
 /// where a message's text parts break — so the key reads the client's own
 /// request, and a difference anywhere in it is another request. The same
 /// request sent on two protocols is two entries.
 struct Keyed {
     protocol: u8,
-    beta: Option<String>,
+    /// The upstream's model headers, in the order they are sent.
+    sent_headers: Vec<(&'static str, axum::http::HeaderValue)>,
     body: serde_json::Value,
     /// The request's own values of the [`CALLER_ECHOED`] members the key left
     /// out — what a served answer must carry in place of its producer's.
@@ -474,7 +477,7 @@ struct Keyed {
 
 /// `None` when the body cannot be serialized: the request is then not cached
 /// at all, never keyed by a placeholder two requests would share.
-fn keyed(request: &ApiRequest, headers: &axum::http::HeaderMap) -> Option<Keyed> {
+fn keyed(request: &ApiRequest, sent_headers: Vec<(&'static str, axum::http::HeaderValue)>) -> Option<Keyed> {
     let protocol = match request {
         ApiRequest::ChatCompletions(_) => 1u8,
         ApiRequest::Responses(_) => 2,
@@ -491,8 +494,7 @@ fn keyed(request: &ApiRequest, headers: &axum::http::HeaderMap) -> Option<Keyed>
             caller.insert((*key).to_string(), value);
         }
     }
-    let beta = headers.get("anthropic-beta").map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-    Some(Keyed { protocol, beta, body, caller })
+    Some(Keyed { protocol, sent_headers, body, caller })
 }
 
 /// The [`UNKEYED`] members that name the CALLER — who asked and the caller's
@@ -523,7 +525,12 @@ fn restamp_caller(body: &mut serde_json::Value, caller: &serde_json::Map<String,
 
 fn hash_keyed(h: &mut Sha256, keyed: &Keyed) {
     h.update([keyed.protocol]);
-    hash_opt_str(h, keyed.beta.as_deref());
+    h.update((keyed.sent_headers.len() as u64).to_le_bytes());
+    for (name, value) in &keyed.sent_headers {
+        hash_str(h, name);
+        h.update((value.as_bytes().len() as u64).to_le_bytes());
+        h.update(value.as_bytes());
+    }
     hash_json(h, &keyed.body);
 }
 
@@ -897,7 +904,14 @@ pub fn request_context(
     // A target with no alias binding (BYOK pass-through) has no cache identity.
     let route_id = target.route_id?;
 
-    let Some(keyed) = keyed(request, headers) else {
+    // What the target's upstream is sent beside the body, as the forward
+    // derives it: an Anthropic upstream reads the revision and the betas.
+    let sent_headers = if target.upstream_api_version == crate::api::sse::ApiVersion::AnthropicMessages {
+        crate::proxy::client::anthropic_model_headers(headers)
+    } else {
+        Vec::new()
+    };
+    let Some(keyed) = keyed(request, sent_headers) else {
         tracing::warn!(route_id = %route_id, "response cache skipped: the request body could not be serialized for its key");
         return None;
     };
@@ -1707,13 +1721,13 @@ pub(crate) mod tests {
     /// The content half of the key for a request sent with no header the key
     /// reads — the hot path keys its headers too (`request_context`).
     pub(crate) fn content_hash(request: &ApiRequest) -> Option<[u8; 32]> {
-        Some(content_of(&keyed(request, &axum::http::HeaderMap::new())?))
+        Some(content_of(&keyed(request, Vec::new())?))
     }
 
     /// The semantic stage's prefix and query for a request sent with no header
     /// the key reads (see `semantic_of`).
     pub(crate) fn semantic_request(request: &ApiRequest, embedding_alias: &str) -> Option<SemanticRequest> {
-        semantic_of(request, keyed(request, &axum::http::HeaderMap::new())?, embedding_alias)
+        semantic_of(request, keyed(request, Vec::new())?, embedding_alias)
     }
 
     fn key(tenant: Uuid, partition: Uuid, route: Uuid, tag: u8) -> CacheKey {
@@ -1835,8 +1849,7 @@ pub(crate) mod tests {
             "prompt_cache_key": "conv-a", "user": "alice",
         }));
         let requester = ask(serde_json::json!({"metadata": {"account": "b-2"}, "safety_identifier": "user-b"}));
-        let headers = axum::http::HeaderMap::new();
-        let (a, b) = (keyed(&producer, &headers).unwrap(), keyed(&requester, &headers).unwrap());
+        let (a, b) = (keyed(&producer, Vec::new()).unwrap(), keyed(&requester, Vec::new()).unwrap());
         // Positive control: the two requests ARE one entry, so a hit is served.
         assert_eq!(content_of(&a), content_of(&b));
 
@@ -2431,7 +2444,7 @@ pub(crate) mod tests {
             "model": "m",
             "messages": [{"role": "user", "content": "hello"}],
         }));
-        assert!(!asks_for_multiple_answers(&keyed(&one, &axum::http::HeaderMap::new()).unwrap().body));
+        assert!(!asks_for_multiple_answers(&keyed(&one, Vec::new()).unwrap().body));
 
         // Read from the request, not the answer: a streaming store has no
         // body yet.
@@ -2440,7 +2453,7 @@ pub(crate) mod tests {
             "messages": [{"role": "user", "content": "hello"}],
             "n": 2,
         }));
-        assert!(asks_for_multiple_answers(&keyed(&many, &axum::http::HeaderMap::new()).unwrap().body));
+        assert!(asks_for_multiple_answers(&keyed(&many, Vec::new()).unwrap().body));
 
         let gemini_many = ApiRequest::GoogleGemini(crate::api::gemini::GeminiRequest {
             model: "m".into(),
@@ -2467,7 +2480,7 @@ pub(crate) mod tests {
             safety_settings: None,
             cached_content: None,
         });
-        assert!(asks_for_multiple_answers(&keyed(&gemini_many, &axum::http::HeaderMap::new()).unwrap().body));
+        assert!(asks_for_multiple_answers(&keyed(&gemini_many, Vec::new()).unwrap().body));
     }
 
     #[test]
@@ -2570,20 +2583,31 @@ pub(crate) mod tests {
         );
         assert_ne!(chat(serde_json::json!({"seed": 1})), chat(serde_json::json!({"seed": 2})));
         assert_ne!(chat(serde_json::json!({"store": true})), chat(serde_json::json!({"store": false})));
-        // The `anthropic-beta` header reaches an Anthropic upstream, so it keys.
+        // An Anthropic upstream's revision and betas key, read as the forward
+        // sends them (`anthropic_model_headers`): every beta, in order, and
+        // the gateway's revision.
         let request = domain_request(ApiVersion::AnthropicMessages, serde_json::json!({
             "model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": "q"}],
         }));
-        let with = |beta: Option<&str>| {
+        let with = |version: Option<&str>, betas: &[&str]| {
             let mut headers = axum::http::HeaderMap::new();
-            if let Some(b) = beta {
-                headers.insert("anthropic-beta", b.parse().unwrap());
+            if let Some(v) = version {
+                headers.insert("anthropic-version", v.parse().unwrap());
             }
-            content_of(&keyed(&request, &headers).unwrap())
+            for b in betas {
+                headers.append("anthropic-beta", b.parse().unwrap());
+            }
+            content_of(&keyed(&request, crate::proxy::client::anthropic_model_headers(&headers)).unwrap())
         };
-        assert_ne!(with(Some("context-1m-2025-08-07")), with(None));
-        assert_ne!(with(Some("context-1m-2025-08-07")), with(Some("output-128k-2025-02-19")));
-        assert_eq!(with(None), content_hash(&request).unwrap());
+        let one = with(Some("2023-06-01"), &["context-1m-2025-08-07"]);
+        assert_ne!(one, with(Some("2023-06-01"), &[]));
+        assert_ne!(one, with(Some("2023-06-01"), &["output-128k-2025-02-19"]));
+        // A second beta instance is read, not only the first.
+        assert_ne!(one, with(Some("2023-06-01"), &["context-1m-2025-08-07", "output-128k-2025-02-19"]));
+        // The client's revision is never sent, so it does not key.
+        assert_eq!(one, with(Some("2026-10-21"), &["context-1m-2025-08-07"]));
+        // Another upstream is sent neither.
+        assert_eq!(content_of(&keyed(&request, Vec::new()).unwrap()), content_hash(&request).unwrap());
     }
 
     /// The key reads the client's own request: the same conversation sent on

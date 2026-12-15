@@ -9,7 +9,7 @@ type Endpoint = components['schemas']['EndpointResponse'];
 type Cell = components['schemas']['MembershipCell'];
 type Removal = components['schemas']['EndpointRemovalResponse'];
 
-export type EndpointStatus = 'disabled' | 'breaker_open' | 'breaker_trial' | 'discovery_failed' | 'healthy';
+export type EndpointStatus = 'disabled' | 'breaker_open' | 'breaker_trial' | 'engine_silent' | 'discovery_failed' | 'healthy';
 
 /** One status per endpoint, the one an operator must act on first: taken out
  *  by an operator, then taken out by a gateway's breaker — still cooling on
@@ -21,6 +21,7 @@ export function endpointStatus(e: Pick<Endpoint, 'enabled' | 'health' | 'last_di
   if (e.health.status === 'breaker_open') {
     return e.health.trial_gateways >= e.health.down_gateways ? 'breaker_trial' : 'breaker_open';
   }
+  if (e.health.status === 'engine_silent') return 'engine_silent';
   if (e.last_discovery && !e.last_discovery.ok) return 'discovery_failed';
   return 'healthy';
 }
@@ -30,6 +31,7 @@ export const ENDPOINT_STATUS: Record<EndpointStatus, { label: string; icon: Icon
   healthy: { label: 'Healthy', icon: 'checkCircle', tone: 'success' },
   breaker_open: { label: 'Breaker open', icon: 'errorCircle', tone: 'error' },
   breaker_trial: { label: 'Trial request', icon: 'triangleAlert', tone: 'warning' },
+  engine_silent: { label: 'Engine not answering', icon: 'triangleAlert', tone: 'warning' },
   discovery_failed: { label: 'Discovery failed', icon: 'triangleAlert', tone: 'warning' },
   disabled: { label: 'Disabled', icon: 'blocked', tone: 'neutral' },
 };
@@ -65,12 +67,20 @@ export function isOffPassthrough(x: { byok: boolean; enabled: boolean }): boolea
 
 /** Why a server reads the way it does, for its chip's tooltip. `null` when
  *  there is nothing to explain. */
-export function serverHealthReason(s: { health: ServerHealth; endpoints_down: number }): string | null {
+export function serverHealthReason(s: { health: ServerHealth; endpoints_down: number; engines_silent: number }): string | null {
   switch (s.health) {
     case 'down':
       return 'Every enabled endpoint is out of rotation on every gateway that routes to it';
-    case 'degraded':
-      return `${s.endpoints_down} endpoint${s.endpoints_down === 1 ? '' : 's'} out of rotation on a connected gateway — the others carry the traffic`;
+    case 'degraded': {
+      const parts: string[] = [];
+      if (s.endpoints_down > 0) {
+        parts.push(`${s.endpoints_down} endpoint${s.endpoints_down === 1 ? '' : 's'} out of rotation on a connected gateway`);
+      }
+      if (s.engines_silent > 0) {
+        parts.push(`${s.engines_silent} engine${s.engines_silent === 1 ? '' : 's'} not answering the metrics read its bound depends on — restarting, or unreachable`);
+      }
+      return `${parts.join('; ')} — the others carry the traffic`;
+    }
     case 'disabled':
       return 'Turned off by an operator';
     case 'healthy':

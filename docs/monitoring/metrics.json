@@ -236,6 +236,53 @@
       "unit": "requests"
     },
     {
+      "canonical": "Envoy overload manager: overload.<resource>.pressure",
+      "category": "request_lifecycle",
+      "dashboard_omitted": null,
+      "help": "Memory the model request bodies being handled hold together (each body times what its handling holds, estimated), out of the request memory budget.",
+      "labels": [],
+      "name": "streamscope_proxy_request_memory_held_bytes",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "bytes"
+    },
+    {
+      "canonical": "Envoy overload manager: resource monitor max",
+      "category": "request_lifecycle",
+      "dashboard_omitted": null,
+      "help": "The budget the model request bodies being handled share (REQUEST_MEMORY_MIB, else a share of the memory limit).",
+      "labels": [],
+      "name": "streamscope_proxy_request_memory_limit_bytes",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "gauge",
+      "unit": "bytes"
+    },
+    {
+      "canonical": "Envoy overload manager: overload.<action>.active (requests refused)",
+      "category": "request_lifecycle",
+      "dashboard_omitted": null,
+      "help": "Requests refused for memory: busy (other requests hold the rest of the budget; answered 429 with Retry-After), exceeded (the body alone needs more than the whole budget; answered 413).",
+      "labels": [
+        {
+          "name": "reason",
+          "values": [
+            "busy",
+            "exceeded"
+          ]
+        }
+      ],
+      "name": "streamscope_proxy_request_memory_refusals_total",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "counter",
+      "unit": "requests"
+    },
+    {
       "canonical": "Envoy: downstream_rq_active",
       "category": "request_lifecycle",
       "dashboard_omitted": null,
@@ -466,7 +513,7 @@
       "canonical": "vLLM: vllm:request_queue_time_seconds",
       "category": "dispatch_gate",
       "dashboard_omitted": null,
-      "help": "Time a request to a capacity-limited endpoint spent at the dispatch gate, observed once when the gate decided, by outcome: dispatched (sent upstream; 0 when a slot was free on arrival) or refused (any refusal reason, dispatch_refused_total says which). A held request whose client left before the gate decided is not observed.",
+      "help": "Time a request to a capacity-limited endpoint spent at the dispatch gate, observed once when the gate decided, by outcome: dispatched (sent upstream; 0 when a slot was free on arrival) or refused (any refusal reason, dispatch_refused_total says which; 0 when refused on arrival). A held request whose client left before the gate decided is not observed.",
       "labels": [
         {
           "name": "outcome",

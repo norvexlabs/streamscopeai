@@ -69,6 +69,8 @@ function spendUnitLabel(unit: string): string {
       return m.spend_unit_audio_second();
     case 'video_second':
       return m.spend_unit_video_second();
+    case 'web_search_request':
+      return m.spend_unit_web_search_request();
     default:
       return unit;
   }

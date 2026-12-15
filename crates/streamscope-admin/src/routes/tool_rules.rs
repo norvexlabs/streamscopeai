@@ -1741,6 +1741,17 @@ async fn compute_rule_activity(
             row.response_tool_calls.as_ref(),
             None,
         );
+        // A call carrying a response-phase block record is credited to the
+        // record's rule by source 2, applied or not: its classification is not
+        // credited to that same rule again (another rule it classifies under
+        // still is). Records are assigned by the conversation view's own rule.
+        let records: Vec<streamscope_core::proxy::content::BlockedToolInfo> = row
+            .response_blocked_tools
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let recorded = crate::conversation::build::stored_call_records(&blocks, &records);
+        let mut call = 0usize;
         for block in blocks {
             let streamscope_core::api::domain_request::DomainContentBlock::ToolUse {
                 name,
@@ -1751,6 +1762,8 @@ async fn compute_rule_activity(
             else {
                 continue;
             };
+            let record = recorded.get(call).copied().flatten();
+            call += 1;
             if name.is_empty() {
                 continue;
             }
@@ -1773,6 +1786,9 @@ async fn compute_rule_activity(
             );
             // Synthetic "unknown" fallbacks have no rule id.
             let Some(rule_id) = result.id else { continue };
+            if record.is_some_and(|at| records[at].rule_id == rule_id) {
+                continue;
+            }
             bump(&mut buckets, rule_id, Some(name.clone()), row.timestamp);
         }
     }

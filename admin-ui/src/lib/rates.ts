@@ -73,8 +73,21 @@ export const RATE_UNIT_GROUPS: RateUnitGroup[] = [
       { key: 'image_output', label: 'Per image' },
       { key: 'audio_second', label: 'Per audio second' },
       { key: 'video_second', label: 'Per video second' },
+      { key: 'web_search_request', label: 'Per web search' },
     ],
   },
+];
+
+/**
+ * The conditions a provider reports serving a request under that multiply its
+ * token prices (input, output, cache writes and reads) — the keys inside
+ * `Rates.modifiers`. Keep in step with the pricing modifier vocabulary. A
+ * request served under a condition its price list has no multiplier for is
+ * billed at the standard price, as a floor, and flagged unpriced.
+ */
+export const RATE_MODIFIERS: RateUnit[] = [
+  { key: 'speed_fast', label: 'Fast mode' },
+  { key: 'inference_geo_us', label: 'US-only inference' },
 ];
 
 /** Flat list of every known unit, in group order. */
@@ -182,6 +195,10 @@ export interface RatesForm {
   units: Record<string, number | undefined>;
   /** Tiered rates carried through untouched unless explicitly flattened. */
   tiers: Record<string, TieredRate>;
+  /** Token-price multipliers by condition (`RATE_MODIFIERS`); `undefined` =
+   *  none on file, so a request served under it bills the standard price as a
+   *  floor and is flagged unpriced. */
+  modifiers: Record<string, number | undefined>;
 }
 
 /** Load an override into the editor. `null`/`undefined` = inheriting. */
@@ -194,6 +211,7 @@ export function ratesToForm(
     currency: rates?.currency || fallbackCurrency,
     units: {},
     tiers: {},
+    modifiers: { ...(rates?.modifiers ?? {}) },
   };
   for (const [unit, rate] of Object.entries(rates?.units ?? {})) {
     if (isTiered(rate)) form.tiers[unit] = rate;
@@ -217,7 +235,11 @@ export function formToRates(form: RatesForm): Rates | null {
     if (isPriced(value)) units[unit] = value;
   }
   for (const [unit, tiered] of Object.entries(form.tiers)) units[unit] = tiered;
-  return { currency: form.currency.toUpperCase() || 'USD', units };
+  const modifiers: Record<string, number> = {};
+  for (const [modifier, value] of Object.entries(form.modifiers)) {
+    if (isPriced(value)) modifiers[modifier] = value;
+  }
+  return { currency: form.currency.toUpperCase() || 'USD', units, modifiers };
 }
 
 /** Stable string for change detection — a save must send the price list only
@@ -233,5 +255,9 @@ export function ratesSignature(rates: Rates | null | undefined): string {
     )
     .sort()
     .join('|');
-  return `${(rates.currency ?? '').toUpperCase()}#${units}`;
+  const modifiers = Object.entries(rates.modifiers ?? {})
+    .map(([modifier, factor]) => `${modifier}=${factor}`)
+    .sort()
+    .join('|');
+  return `${(rates.currency ?? '').toUpperCase()}#${units}#${modifiers}`;
 }

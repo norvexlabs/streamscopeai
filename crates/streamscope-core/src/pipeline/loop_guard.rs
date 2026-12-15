@@ -299,7 +299,7 @@ fn recent_steps(request: &ApiRequest, budget: usize) -> (Vec<StepKey>, Cut) {
                     }
                     sent_back_digests(message, &mut sent_back);
                 }
-                DomainRole::System => {}
+                DomainRole::System { .. } => {}
             }
         }
     }

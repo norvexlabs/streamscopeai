@@ -99,6 +99,7 @@ export function usePeriodicLoad(
 		for (const id of mine) pageLoads.drop(id);
 		mine.clear();
 		waiting = [];
+		if (!pageLoads.busy(Date.now())) refreshCycle.loadsInFlight = false;
 	});
 	function served(task: () => Promise<void> | void): () => Promise<void> {
 		return async () => {
@@ -119,12 +120,16 @@ export function usePeriodicLoad(
 		// settled — a card must observe its new reading first. A load begun
 		// during that tick settles itself when it ends.
 		void tick().then(() => {
-			if (!pageLoads.busy(Date.now())) refreshCycle.loadsSettled = { refresh: settled };
+			if (!pageLoads.busy(Date.now())) {
+				refreshCycle.loadsInFlight = false;
+				refreshCycle.loadsSettled = { refresh: settled };
+			}
 		});
 	}
 	function trigger(task: () => Promise<void> | void, refresh: number, cause?: ReloadCause): void {
 		if (cause) trailingCause = trailingCause === 'scope' ? 'scope' : cause;
 		const id = pageLoads.begin(refresh, Date.now());
+		refreshCycle.loadsInFlight = true;
 		mine.add(id);
 		waiting.push(id);
 		void runExclusive(served(task));

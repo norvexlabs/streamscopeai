@@ -121,6 +121,9 @@ pub struct ServerResponse {
     /// Endpoints a connected gateway currently has out of rotation (breaker
     /// open).
     pub endpoints_down: i64,
+    /// Endpoints whose engine a connected gateway reads but does not hear: it
+    /// refused, did not answer, or answered without the gauges.
+    pub engines_silent: i64,
     /// Whether the server can serve traffic now, from the same counts.
     pub health: ServerHealth,
     /// Whether the dispatch gate applies here: the server, or any enabled
@@ -222,6 +225,8 @@ struct ServerRow {
     #[sqlx(default)]
     endpoints_out: Option<i64>,
     #[sqlx(default)]
+    engines_silent: Option<i64>,
+    #[sqlx(default)]
     gated: Option<bool>,
 }
 
@@ -305,11 +310,13 @@ impl From<ServerRow> for ServerResponse {
             last_auto_sync_status: row.last_auto_sync_status.and_then(AutoSyncStatus::from_stored),
             endpoint_count: row.endpoint_count.unwrap_or(0),
             endpoints_down: row.endpoints_down.unwrap_or(0),
+            engines_silent: row.engines_silent.unwrap_or(0),
             health: ServerHealth::of(
                 row.enabled,
                 row.endpoints_enabled.unwrap_or(0),
                 row.endpoints_down.unwrap_or(0),
                 row.endpoints_out.unwrap_or(0),
+                row.engines_silent.unwrap_or(0),
             ),
             gated: row.gated.unwrap_or(false),
             scheduling_dialect: if row.scheduling_dialect.is_empty() {
@@ -334,7 +341,8 @@ impl ServerResponse {
     fn into_created(mut self) -> Self {
         self.endpoint_count = 1;
         self.endpoints_down = 0;
-        self.health = ServerHealth::of(self.enabled, 1, 0, 0);
+        self.engines_silent = 0;
+        self.health = ServerHealth::of(self.enabled, 1, 0, 0, 0);
         self.gated = self.max_in_flight.is_some() || self.waiting_threshold.is_some() || self.adaptive_concurrency;
         self
     }
@@ -350,7 +358,7 @@ async fn with_endpoint_summary(
     mut resp: ServerResponse,
 ) -> Result<ServerResponse, ApiError> {
     #[allow(clippy::type_complexity)]
-    let (upstream_url, endpoint_count, endpoints_enabled, endpoints_down, endpoints_out, gated): (Option<String>, i64, i64, i64, i64, bool) =
+    let (upstream_url, endpoint_count, endpoints_enabled, endpoints_down, endpoints_out, engines_silent, gated): (Option<String>, i64, i64, i64, i64, i64, bool) =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {url} AS upstream_url, {} FROM upstream_servers s WHERE s.id = $1",
             endpoint_summary_columns(),
@@ -366,7 +374,8 @@ async fn with_endpoint_summary(
     resp.upstream_url = upstream_url;
     resp.endpoint_count = endpoint_count;
     resp.endpoints_down = endpoints_down;
-    resp.health = ServerHealth::of(resp.enabled, endpoints_enabled, endpoints_down, endpoints_out);
+    resp.engines_silent = engines_silent;
+    resp.health = ServerHealth::of(resp.enabled, endpoints_enabled, endpoints_down, endpoints_out, engines_silent);
     resp.gated = gated;
     Ok(resp)
 }
@@ -2427,6 +2436,9 @@ pub async fn create_server_models(
         return Err(ApiError::not_found("server not found", ApiErrorCode::ServerNotFound));
     };
 
+    for rates in req.models.iter().filter_map(|m| m.rates.as_ref()) {
+        super::catalog::validate_rates(rates)?;
+    }
     let tenant_id = db.tenant_uuid();
     // One transaction over the insert loop + mirror sync so a mid-sequence
     // failure rolls back fully — never a partial set of models with a
@@ -2762,6 +2774,9 @@ pub async fn update_model(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateModelRequest>,
 ) -> Result<Json<ModelResponse>, ApiError> {
+    if let Some(rates) = &req.rates {
+        super::catalog::validate_rates(rates)?;
+    }
     // Validate non-empty upstream_api_format values (empty string = clear to NULL/inherit).
     if let Some(fmt) = &req.upstream_api_format
         && !fmt.is_empty()

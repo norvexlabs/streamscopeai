@@ -275,6 +275,14 @@ groups:
           summary: "MCP {{ $labels.map }} map full on {{ $labels.instance }}"
           description: "{{ $value | humanize }} entries were refused at the map's limit in 15 minutes (MCP_SESSION_MAX_ENTRIES): calls still succeed, some slower."
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemcpsessioncapdrops"
+      - alert: "StreamscopeRequestMemoryRefusals"
+        expr: "sum by (job, instance, reason) (increase(streamscope_proxy_request_memory_refusals_total[15m])) > 5"
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "Requests refused for memory on {{ $labels.instance }} ({{ $labels.reason }})"
+          description: "{{ $value | humanize }} requests were refused in 15 minutes because the request memory budget was busy (429) or smaller than the body (413)."
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscoperequestmemoryrefusals"
       - alert: "StreamscopeWebFetchMemoryRefusals"
         expr: "sum by (job, instance, reason) (increase(streamscope_proxy_web_fetch_memory_refusals_total[15m])) > 5"
         labels:

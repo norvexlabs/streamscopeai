@@ -159,7 +159,7 @@ fn blocks_mut(m: &mut AnthropicMessage) -> &mut Vec<ContentBlock> {
 /// next message is not one.
 fn user_after(messages: &mut Vec<AnthropicMessage>, a: usize) -> usize {
     if messages.get(a + 1).is_none_or(|m| m.role != "user") {
-        messages.insert(a + 1, AnthropicMessage { role: "user".to_string(), content: AnthropicContent::Blocks(Vec::new()) });
+        messages.insert(a + 1, AnthropicMessage { extra: Default::default(), role: "user".to_string(), content: AnthropicContent::Blocks(Vec::new()) });
     }
     a + 1
 }
@@ -696,7 +696,7 @@ fn coalesce_assistant_runs(messages: &mut Vec<AnthropicMessage>) {
 fn results_first(blocks: Vec<ContentBlock>) -> AnthropicMessage {
     let (mut results, rest): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|b| matches!(b, ContentBlock::ToolResult { .. }));
     results.extend(rest);
-    AnthropicMessage { role: "user".to_string(), content: AnthropicContent::Blocks(results) }
+    AnthropicMessage { extra: Default::default(), role: "user".to_string(), content: AnthropicContent::Blocks(results) }
 }
 
 /// Rewrite `req`'s history as the module doc says. `key` is the process's
@@ -761,7 +761,7 @@ pub fn restore(
                         texts += 1;
                     }
                 }
-                messages.push(AnthropicMessage { role: m.role, content: AnthropicContent::Blocks(blocks) });
+                messages.push(AnthropicMessage { role: m.role, content: AnthropicContent::Blocks(blocks), extra: m.extra });
                 continue;
             }
             messages.push(results_first(head));
@@ -774,7 +774,7 @@ pub fn restore(
             carry = parts.pop().map(|(_, blocks)| blocks);
         }
         for (role, blocks) in parts {
-            messages.push(AnthropicMessage { role: role.to_string(), content: AnthropicContent::Blocks(blocks) });
+            messages.push(AnthropicMessage { extra: Default::default(), role: role.to_string(), content: AnthropicContent::Blocks(blocks) });
         }
     }
     if let Some(head) = carry {

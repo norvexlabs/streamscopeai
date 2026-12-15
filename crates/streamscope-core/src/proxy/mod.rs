@@ -24,6 +24,7 @@ pub mod json_merge;
 pub mod known_bodies;
 pub mod qos_dialect;
 pub mod qos_metrics;
+pub mod request_memory;
 pub mod media;
 pub mod minted_token;
 pub mod outcome;
@@ -404,6 +405,10 @@ pub struct RequestMeta {
     /// Internal flow-control flags from the request-phase transforms.
     pub flags: crate::pipeline::TransformFlags,
     pub content: Option<ContentMeta>,
+    /// The request body's share of the request memory
+    /// ([`request_memory`]): released when the last copy of the meta drops —
+    /// when the request's audit is done, the captured content with it.
+    pub request_memory: Option<Arc<crate::memory_budget::Hold>>,
     /// When the gateway started forwarding: the start of both latencies, so
     /// any hold for capacity counts in them (and in `queue_wait_ms`).
     pub request_started_at: std::time::Instant,
@@ -1222,18 +1227,23 @@ async fn proxy_handler_inner(
         }
     }
 
-    // 4. Buffer and parse request body
-    let body_bytes = match axum::body::to_bytes(body, core_settings().max_body_size).await {
+    // 4. Buffer and parse request body. Its share of the request memory rides
+    //    the request's meta, so it is held until the request's audit is done.
+    let body_limit = request_memory::body_limit(core_settings().max_body_size);
+    let (body_bytes, mut body_hold) = match request_memory::read_request_body_held(&headers, body, body_limit).await {
         Ok(b) => b,
-        Err(e) => {
-            let err = AppError::BadRequest(format!("failed to read body: {e}"));
+        Err(err) => {
             send_error_audit(&state, &err_ctx, &err).await;
             state.proxy_stats.inc_errors();
             return Err(err);
         }
     };
 
-    let mut api_request = match ApiRequest::parse(client_api_version, &body_bytes) {
+    let parsed = ApiRequest::parse(client_api_version, &body_bytes).and_then(|r| match &r {
+        ApiRequest::AnthropicMessages(m) => m.unsupported().map_or(Ok(r), Err),
+        _ => Ok(r),
+    });
+    let mut api_request = match parsed {
         Ok(r) => r,
         Err(e) => {
             send_error_audit(&state, &err_ctx, &e).await;
@@ -1687,6 +1697,7 @@ async fn proxy_handler_inner(
     let primary_domain = needs_translation.then(|| {
         let (domain, not_carried) = upstream_target.prepare_translation(&api_request);
         primary_not_carried = not_carried;
+        primary_not_carried.extend(client::betas_not_carried(&headers, upstream_api_version));
         domain
     });
     let (upstream_body, upstream_forward_version) = if cache_hit.is_some() {
@@ -1848,6 +1859,7 @@ async fn proxy_handler_inner(
             if client_api_version != target_api_version {
                 let (domain, not_carried) = target.prepare_translation(&retry_request);
                 attempt_not_carried = not_carried;
+                attempt_not_carried.extend(client::betas_not_carried(&headers, target_api_version));
                 match domain.translate_to(target_api_version, &target.model, target.chat_cap_field()) {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -1963,7 +1975,6 @@ async fn proxy_handler_inner(
         // An attempt begins here, at the gate: the one before it, if any, is
         // one the request moved on from.
         err_ctx.attempts.begin();
-        let asked_at = std::time::Instant::now();
         // The replica routing put first for this session's route, while it is
         // still one this attempt may use and the request has not already been
         // sent away from it once (it waited for it then); once it has failed
@@ -1993,7 +2004,7 @@ async fn proxy_handler_inner(
             .await
         {
             Ok(permit) => permit,
-            Err(refusal) => {
+            Err(dispatch_gate::Refused { reason: refusal, waited }) => {
                 // This ROUTE has no capacity to give. That is not the end of the
                 // request: an alias may have a fallback target precisely for
                 // this, and the route's own allowed-class list already decided
@@ -2011,9 +2022,10 @@ async fn proxy_handler_inner(
                 // what the caller spent, so it comes off the request's budget
                 // and lands on its row. Without this the next target would get
                 // the full class wait again — three saturated targets, three
-                // times the wait their class asked for.
-                // Read once, so the total and this pool's share of it agree.
-                pool_wait = asked_at.elapsed();
+                // times the wait their class asked for. It is the gate's own
+                // figure, as a dispatch's is: a request refused on arrival was
+                // never held, and reports no wait.
+                pool_wait = waited;
                 queue_wait += pool_wait;
                 err_ctx.qos_class_id = qos_class.as_ref().map(|c| c.id);
                 err_ctx.queue_wait_ms = queue_wait.as_millis() as u64;
@@ -2284,6 +2296,15 @@ async fn proxy_handler_inner(
     // stream, the body, which releases it the moment the client has the
     // whole answer.
     let serving = Some(Arc::new(serving));
+    // The attempts are over. Unless the substitution agent loop will send the
+    // request again (its intercept bindings), nothing re-encodes the body
+    // from here: its share shrinks to what the answer keeps.
+    if intercept_bindings.is_empty() {
+        request_memory::forwarded(&mut body_hold, body_bytes.len());
+    }
+    // The client's bytes are not read again: the parsed request and the
+    // captured content are what the answer keeps.
+    drop(body_bytes);
     let mut meta = RequestMeta {
         request_id,
         user_id: ctx.user.user_id,
@@ -2325,6 +2346,7 @@ async fn proxy_handler_inner(
         program_outcomes: std::mem::take(&mut program_outcomes),
         flags,
         content: content_meta,
+        request_memory: Some(Arc::new(body_hold)),
         request_started_at,
         estimated_input_tokens,
         upstream_server_id: actual_target.upstream_server_id.clone(),
@@ -2367,6 +2389,9 @@ async fn proxy_handler_inner(
     } else {
         None
     };
+    // The forwarded copy is sent: it is not held while the answer is awaited
+    // (the request memory counts what the answer keeps from here).
+    drop(upstream_body);
 
     let max_out = actual_target.max_output_tokens.unwrap_or(0) as u32;
 
@@ -2460,6 +2485,9 @@ async fn proxy_handler_inner(
     let api_request_for_pipeline = if needs_api_request {
         Some(api_request)
     } else {
+        // Freed now, not at the handler's return after the answer: the
+        // request memory no longer counts it.
+        drop(api_request);
         None
     };
 
@@ -2579,12 +2607,15 @@ pub async fn count_tokens_handler(
     // upstream credential, so both `sk-*` and `vk-*` keys are valid (the
     // `/fwd/.../count_tokens` wrapper injects an already-validated `vk-*` key).
     let bearer = auth::extract_api_token(&headers)?;
-    let _ctx = auth::authenticate(&bearer, &state.tenant_registry.load())?;
+    let ctx = auth::authenticate(&bearer, &state.tenant_registry.load())?;
+    // A caller over its model request rate never has the gateway read (and
+    // hold) its body. A token count is refused there but not counted: it is
+    // no model request.
+    crate::middleware::rate_limit::refuse_over_rate_limit(&ctx.user, &state.usage, crate::middleware::rate_limit::RateSurface::Llm)?;
 
-    // Read body
-    let body_bytes = axum::body::to_bytes(body, core_settings().max_body_size)
-        .await
-        .map_err(|e| AppError::BadRequest(format!("failed to read body: {e}")))?;
+    // Read body, holding its share of the request memory to the answer.
+    let body_limit = request_memory::body_limit(core_settings().max_body_size);
+    let (body_bytes, _request_memory) = request_memory::read_request_body_held(&headers, body, body_limit).await?;
 
     // Parse request and extract text content for better estimation
     let input_tokens = if let Ok(req) =
@@ -2605,7 +2636,7 @@ pub async fn count_tokens_handler(
         // Count tool definitions
         if let Some(tools) = &req.tools {
             for tool in tools {
-                char_count += tool.name.len();
+                char_count += tool.label().len();
                 if let Some(desc) = &tool.description {
                     char_count += desc.len();
                 }
@@ -3591,6 +3622,7 @@ pub(crate) mod tests {
             program_outcomes: Vec::new(),
             flags: crate::pipeline::TransformFlags::default(),
             content: None,
+            request_memory: None,
             request_started_at: std::time::Instant::now(),
             queue_wait_ms: 0,
             pool_wait_ms: 0,
@@ -3648,6 +3680,9 @@ pub(crate) mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         };
         state.finish_reason = Some(FinishReason::Stop);
         state.native_finish_reason = Some("stop".to_string());
@@ -3692,6 +3727,9 @@ pub(crate) mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         };
         state.finish_reason = Some(FinishReason::Stop);
 

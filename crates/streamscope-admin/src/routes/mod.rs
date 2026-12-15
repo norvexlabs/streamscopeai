@@ -2609,6 +2609,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         .route("/servers/{id}/endpoints/actions/reorder", post(upstream_endpoints::reorder_endpoints))
         .route("/servers/{id}/endpoints/actions/discover", post(upstream_endpoints::discover_endpoint))
         .route("/servers/{id}/actions/probe-engine", post(upstream_endpoints::probe_engine))
+        .route("/servers/{id}/actions/relearn", post(upstream_endpoints::relearn_server))
         .route("/servers/{id}/endpoints/{endpoint_id}", patch(upstream_endpoints::patch_endpoint).delete(upstream_endpoints::delete_endpoint))
         .route("/servers/{id}/membership", get(upstream_endpoints::get_membership))
         // Models

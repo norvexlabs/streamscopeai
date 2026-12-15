@@ -148,21 +148,10 @@ pub(crate) async fn tool_inventory_impl(
             .clone()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        let stopped: Vec<bool> = {
-            let kept: Vec<(&str, &str, serde_json::Value)> = blocks
-                .iter()
-                .filter_map(|b| match b {
-                    streamscope_core::api::domain_request::DomainContentBlock::ToolUse { id, name, input, input_raw, .. } => {
-                        Some((id.as_str(), name.as_str(), crate::conversation::build::tool_call_arguments(input, input_raw.as_ref())))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let assignment = crate::conversation::build::assign_response_blocks(&kept, &records);
-            (0..kept.len())
-                .map(|call| assignment.of_call[call].is_some_and(|at| !records[at].not_applied))
-                .collect()
-        };
+        let stopped: Vec<bool> = crate::conversation::build::stored_call_records(&blocks, &records)
+            .into_iter()
+            .map(|record| record.is_some_and(|at| !records[at].not_applied))
+            .collect();
         let mut call = 0usize;
         for block in blocks {
             let streamscope_core::api::domain_request::DomainContentBlock::ToolUse {
@@ -1172,7 +1161,7 @@ pub(crate) async fn cross_attention(
         "SELECT s.id, s.enabled, {} FROM upstream_servers s WHERE s.enabled",
         crate::routes::upstream_endpoints::server_health_columns_sql()
     );
-    let servers: Vec<(Uuid, bool, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*health_sql))
+    let servers: Vec<(Uuid, bool, i64, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*health_sql))
         .fetch_all(db.conn())
         .await
         .map_err(|e| {
@@ -1212,7 +1201,7 @@ pub(crate) async fn cross_attention(
         use crate::routes::upstream_endpoints::ServerHealth;
         let health: Vec<(Uuid, ServerHealth)> = servers
             .iter()
-            .map(|(id, enabled, endpoints, down, out)| (*id, ServerHealth::of(*enabled, *endpoints, *down, *out)))
+            .map(|(id, enabled, endpoints, down, out, silent)| (*id, ServerHealth::of(*enabled, *endpoints, *down, *out, *silent)))
             .collect();
         let down: Vec<Uuid> =
             health.iter().filter(|(_, h)| *h == ServerHealth::Down).map(|(id, _)| *id).collect();

@@ -9,6 +9,7 @@
 //! startup logging. The `streamscope_core::settings_catalog` is the single
 //! source of truth for every token, default, and description.
 
+use streamscope_core::memory_budget::{MemoryShare, memory_share_bytes};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -363,30 +364,11 @@ impl Default for ProxySettings {
     }
 }
 
-/// A cache's share of the process's memory: `percent` of the limit, never
-/// under `floor_mb`, and `no_limit_mb` when the process has no limit.
-struct MemoryShare {
-    percent: u64,
-    floor_mb: u64,
-    no_limit_mb: u64,
-}
-
 /// The response cache when `RESPONSE_CACHE_MAX_MB` is unset.
 const RESPONSE_CACHE_SHARE: MemoryShare = MemoryShare { percent: 15, floor_mb: 0, no_limit_mb: 256 };
 /// The session detector when `SESSION_DETECTOR_MAX_MB` is unset: the floor is
 /// room for well over 20 000 recorded turns of long agent sessions.
 const SESSION_DETECTOR_SHARE: MemoryShare = MemoryShare { percent: 10, floor_mb: 32, no_limit_mb: 256 };
-
-/// A byte ceiling: `explicit_mb` when set (its 0 means what the setting says),
-/// else the `share` of the process's memory `limit`.
-fn memory_share_bytes(explicit_mb: Option<u64>, limit: Option<u64>, share: &MemoryShare) -> u64 {
-    const MB: u64 = 1024 * 1024;
-    match (explicit_mb, limit) {
-        (Some(mb), _) => mb.saturating_mul(MB),
-        (None, Some(limit)) => (limit / 100 * share.percent).max(share.floor_mb * MB),
-        (None, None) => share.no_limit_mb * MB,
-    }
-}
 
 /// Treats an empty or whitespace-only environment value as absent.
 ///

@@ -161,7 +161,9 @@ maintainers write the changelog entry and set the version when they release.
 - Every outbound request to a URL a user or an upstream chose goes through the shared SSRF guard,
   and reaches a private address only when the platform's egress list for that kind of call lists it
   — a setting of the platform administrator, never an environment variable or a tenant's.
-- Every external call has a timeout, and every response body is read through the capped reader.
+- Every external call has a timeout, and every response body is read through the capped reader; every
+  model request body is read through the request memory reader, which holds its share of the
+  gateway's request memory budget until the request is answered.
 - Upstream and database errors are never returned to a client.
 - Code that applies a tool-policy block or rewrite reads the workspace's tool-policy mode beside its
   rules: in Observe it runs the same decision, sends the original on, and records the outcome as not

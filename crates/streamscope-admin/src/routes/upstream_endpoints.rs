@@ -144,7 +144,57 @@ pub(crate) fn server_health_columns_sql() -> String {
          (SELECT COUNT(*) FROM (SELECT r.endpoint_id FROM ({stands}) r WHERE r.server_id = s.id \
             GROUP BY r.endpoint_id \
             HAVING bool_and(r.out_of_rotation)) o) \
-           AS endpoints_out"
+           AS endpoints_out, \
+         (SELECT COUNT(DISTINCT q.endpoint_id) FROM ({silent}) q WHERE q.server_id = s.id) \
+           AS engines_silent",
+        silent = engines_silent_sql(),
+    )
+}
+
+/// The latest beat of every connected gateway: `upstream_load_samples l`
+/// inner-joined to its `edge_instances i`, every condition in the join, so a
+/// caller adds its own joins and WHERE after it. A beat is
+/// current while its gateway is connected and the beat is its latest, written
+/// in its current process epoch — so an engine reading shown as live is one
+/// a running gateway restated now. The one definition the live load
+/// (`server_analytics::latest_load`) and [`engines_silent_sql`] read; the
+/// only text spliced in is an integer.
+pub(crate) fn live_beats_sql() -> String {
+    let live = connected_within_secs();
+    format!(
+        "upstream_load_samples l \
+         JOIN edge_instances i ON i.id = l.edge_instance_id AND i.state_beat_id = l.beat_id \
+           AND l.sampled_at >= now() - make_interval(secs => {live}) \
+           AND i.state_written_at >= now() - make_interval(secs => {live}) \
+           AND i.state_written_at >= i.epoch_started_at \
+           AND i.last_seen_at >= now() - make_interval(secs => {live})"
+    )
+}
+
+/// Every enabled endpoint whose engine a connected gateway reads for a bound
+/// — a queue bound or a learned in-flight limit — but does not hear: its
+/// latest beat carries no engine reading (the engine refused, did not answer,
+/// or answered without the gauges). One row per (endpoint, gateway), with
+/// columns `endpoint_id`, `server_id`, `edge_instance_id`. The gateway reads
+/// its engines whether or not traffic flows, so this is the signal that sees
+/// an engine go away before a request does. An engine read only for the
+/// charts is not counted: its metrics may be refused (an auth proxy in front
+/// of `/metrics`) while it serves, and nothing it holds depends on them. A
+/// learned limit heard without the KV-cache gauge (`no_reading`) applies
+/// nothing either, and counts. A gateway reports an engine as read only once
+/// it has asked it where it is now, so one not asked yet (a gateway just
+/// started, a new URL, a Relearn) is never taken for silent. The same predicate, per beat, as the live
+/// load's silent engines (`summarize_live`), which the Overview reads.
+pub(crate) fn engines_silent_sql() -> String {
+    format!(
+        "SELECT l.endpoint_id, l.server_id, l.edge_instance_id FROM {} \
+         JOIN upstream_server_endpoints e ON e.id = l.endpoint_id \
+         JOIN upstream_servers sv ON sv.id = e.server_id \
+         WHERE e.enabled AND l.engine_read \
+           AND ((l.engine_waiting IS NULL \
+                 AND (l.adaptive_state IS NOT NULL OR COALESCE(e.waiting_threshold, sv.waiting_threshold) IS NOT NULL)) \
+                OR l.adaptive_state = 'no_reading')",
+        live_beats_sql()
     )
 }
 
@@ -155,8 +205,8 @@ pub(crate) fn server_health_columns_sql() -> String {
 pub enum ServerHealth {
     /// Every enabled endpoint is in rotation on every connected gateway.
     Healthy,
-    /// Some gateway has some endpoint out of rotation; the rest carry the
-    /// traffic.
+    /// Some gateway has some endpoint out of rotation, or reads an engine that
+    /// is not answering ([`engines_silent_sql`]); the rest carry the traffic.
     Degraded,
     /// No gateway can reach any enabled endpoint — every one is out of
     /// rotation on every gateway that routes to it: requests routed here fail
@@ -168,16 +218,18 @@ pub enum ServerHealth {
 
 impl ServerHealth {
     /// A server's health from its counts ([`server_health_columns_sql`]):
-    /// its enabled endpoints, those out of rotation on some gateway, and those
-    /// out on every gateway that routes to them. A server with no enabled
-    /// endpoint has no per-replica health to judge: it is not down on that
-    /// account.
-    pub fn of(enabled: bool, endpoints_enabled: i64, endpoints_down: i64, endpoints_out: i64) -> Self {
+    /// its enabled endpoints, those out of rotation on some gateway, those
+    /// out on every gateway that routes to them, and those whose engine a
+    /// gateway reads but does not hear. A server with no enabled endpoint has
+    /// no per-replica health to judge: it is not down on that account. A
+    /// silent engine only degrades: its metrics may be refused while it
+    /// serves — the breaker, on real requests, is what takes it out.
+    pub fn of(enabled: bool, endpoints_enabled: i64, endpoints_down: i64, endpoints_out: i64, engines_silent: i64) -> Self {
         if !enabled {
             Self::Disabled
         } else if endpoints_enabled > 0 && endpoints_out >= endpoints_enabled {
             Self::Down
-        } else if endpoints_down > 0 {
+        } else if endpoints_down > 0 || engines_silent > 0 {
             Self::Degraded
         } else {
             Self::Healthy
@@ -341,7 +393,7 @@ async fn reset_endpoint_url(
     url: &str,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE upstream_server_endpoints SET url = $2, listed = false, \
+        "UPDATE upstream_server_endpoints SET url = $2, listed = false, engine_since = now(), \
          last_discovery_at = NULL, last_discovery_status = NULL, last_answer_at = NULL WHERE id = $1",
     )
     .bind(endpoint_id)
@@ -423,12 +475,13 @@ pub(crate) async fn load_endpoint_table(
     /// id, server, url, weight, the two resolved capacity knobs, whether the
     /// server asks for its engines' metrics, whether it learns its limit, and
     /// that limit's token-latency target (its figure and mode).
-    type EndpointCapacityRow = (Uuid, Uuid, String, i32, Option<i32>, Option<i32>, bool, bool, Option<i32>, String);
+    type EndpointCapacityRow = (Uuid, Uuid, String, i32, Option<i32>, Option<i32>, bool, bool, Option<i32>, String, Option<i64>);
     let rows: Vec<EndpointCapacityRow> = sqlx::query_as(
         "SELECT e.id, e.server_id, e.url, e.weight, \
                 COALESCE(e.max_in_flight, s.max_in_flight), \
                 COALESCE(e.waiting_threshold, s.waiting_threshold), \
-                s.engine_metrics, s.adaptive_concurrency, s.adaptive_itl_target_ms, s.adaptive_itl_target_mode \
+                s.engine_metrics, s.adaptive_concurrency, s.adaptive_itl_target_ms, s.adaptive_itl_target_mode, \
+                EXTRACT(EPOCH FROM e.engine_since)::int8 \
          FROM upstream_server_endpoints e \
          JOIN upstream_servers s ON s.id = e.server_id \
          WHERE e.enabled AND s.enabled \
@@ -437,7 +490,7 @@ pub(crate) async fn load_endpoint_table(
     .fetch_all(&mut *conn)
     .await?;
     let mut table = EndpointTable::default();
-    for (id, server_id, url, weight, max_in_flight, waiting_threshold, engine_metrics, adaptive, itl_ms, itl_mode) in rows {
+    for (id, server_id, url, weight, max_in_flight, waiting_threshold, engine_metrics, adaptive, itl_ms, itl_mode, engine_since) in rows {
         table.servers.entry(server_id).or_default().push(EndpointConfig {
             id,
             url,
@@ -449,6 +502,7 @@ pub(crate) async fn load_endpoint_table(
             engine_metrics,
             adaptive_concurrency: adaptive,
             adaptive_itl_target: crate::routes::upstreams::itl_target_of(&itl_mode, itl_ms),
+            engine_since,
         });
     }
     let subsets: Vec<(Uuid, Option<Vec<Uuid>>)> = sqlx::query_as(
@@ -543,6 +597,9 @@ pub enum EndpointHealthStatus {
     Healthy,
     /// At least one connected gateway took the endpoint out of rotation.
     BreakerOpen,
+    /// In rotation, but a connected gateway reads its engine and does not
+    /// hear it ([`engines_silent_sql`]): it may be restarting.
+    EngineSilent,
 }
 
 /// The breaker state each connected gateway reported for an endpoint.
@@ -563,6 +620,8 @@ pub struct EndpointHealth {
     pub down_since: Option<chrono::DateTime<chrono::Utc>>,
     /// The most recent reason a breaker opened.
     pub reason: Option<String>,
+    /// Connected gateways that read this endpoint's engine and do not hear it.
+    pub silent_gateways: i64,
 }
 
 #[derive(Serialize, ToSchema, Clone, Debug)]
@@ -631,6 +690,7 @@ pub(crate) async fn endpoint_responses(
                 trial_gateways: 0,
                 down_since: None,
                 reason: None,
+                silent_gateways: 0,
             });
             EndpointResponse {
                 id: e.id,
@@ -661,8 +721,9 @@ pub(crate) async fn endpoint_responses(
 /// does not.
 const CURRENT_MISMATCH: &str = "(e.last_answer_at IS NULL OR x.last_seen_at >= e.last_answer_at)";
 
-/// Breaker reports per endpoint of a server, counting only gateways connected
-/// now and reports made since they connected (see [`EndpointHealth`]).
+/// Breaker reports and silent engines per endpoint of a server, counting only
+/// gateways connected now and reports made since they connected (see
+/// [`EndpointHealth`]). A breaker holding it out outranks a silent engine.
 async fn load_health(
     conn: &mut Scoped,
     server_id: Uuid,
@@ -675,9 +736,19 @@ async fn load_health(
         endpoints_out_of_rotation_sql()
     )))
     .bind(server_id)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(rows
+    let silent: HashMap<Uuid, i64> = sqlx::query_as::<_, (Uuid, i64)>(sqlx::AssertSqlSafe(format!(
+        "SELECT q.endpoint_id, COUNT(DISTINCT q.edge_instance_id) FROM ({}) q \
+         WHERE q.server_id = $1 GROUP BY q.endpoint_id",
+        engines_silent_sql()
+    )))
+    .bind(server_id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    let mut health: HashMap<Uuid, EndpointHealth> = rows
         .into_iter()
         .map(|(id, down, trial, since, reason)| {
             (
@@ -688,10 +759,22 @@ async fn load_health(
                     trial_gateways: trial,
                     down_since: since,
                     reason,
+                    silent_gateways: silent.get(&id).copied().unwrap_or(0),
                 },
             )
         })
-        .collect())
+        .collect();
+    for (id, gateways) in silent {
+        health.entry(id).or_insert(EndpointHealth {
+            status: EndpointHealthStatus::EngineSilent,
+            down_gateways: 0,
+            trial_gateways: 0,
+            down_since: None,
+            reason: None,
+            silent_gateways: gateways,
+        });
+    }
+    Ok(health)
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,6 +1315,54 @@ pub async fn reorder_endpoints(
     Ok(Json(ActionResponse::ok().with_message("Endpoints reordered")))
 }
 
+/// Forget what was learned about the server's engines — they now run another
+/// model or other settings: every endpoint of the server is stamped with a new
+/// `engine_since`. The gateways drop each endpoint's learned in-flight limit
+/// and start learning it again, and the engine probe and the server dashboard
+/// read the engines' queueing peaks from the stamp on. The load history is
+/// kept. A URL change stamps its endpoint the same way.
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/servers/{id}/actions/relearn",
+    tag = "Servers",
+    params(("id" = Uuid, Path, description = "Server ID")),
+    responses(
+        (status = 200, description = "The server's engines are learned again from now", body = ActionResponse),
+        (status = 404, description = "Server not found", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn relearn_server(
+    mut db: TenantConn,
+    axum::Extension(audit_sink): axum::Extension<crate::middleware::AuditDiffSink>,
+    Path(server_id): Path<Uuid>,
+) -> Result<Json<ActionResponse>, ApiError> {
+    server_facts(db.conn(), server_id).await?;
+    let mut tx = db.conn().begin().await.map_err(db_error("failed to stamp the server's engines"))?;
+    // The server row first, then its endpoints in primary order — the lock
+    // order every endpoint writer takes (`lock_server`).
+    load_endpoints_for_update(&mut tx, server_id).await.map_err(db_error("failed to stamp the server's engines"))?;
+    let stamped: Vec<(Uuid, Option<chrono::DateTime<chrono::Utc>>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "UPDATE upstream_server_endpoints SET engine_since = now() WHERE server_id = $1 \
+         RETURNING id, old.engine_since, new.engine_since",
+    )
+    .bind(server_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_error("failed to stamp the server's engines"))?;
+    tx.commit().await.map_err(db_error("failed to stamp the server's engines"))?;
+    audit_sink.set(
+        serde_json::json!({ "engine_since": stamped.iter().map(|(id, before, _)| (id.to_string(), before)).collect::<BTreeMap<_, _>>() }),
+        serde_json::json!({ "engine_since": stamped.iter().map(|(id, _, after)| (id.to_string(), after)).collect::<BTreeMap<_, _>>() }),
+    );
+    Ok(Json(ActionResponse::ok().with_message(format!(
+        "{} engine{} will be learned again",
+        stamped.len(),
+        if stamped.len() == 1 { "" } else { "s" }
+    ))))
+}
+
 #[derive(Deserialize, ToSchema)]
 pub struct DiscoverEndpointRequest {
     /// The URL to ask, with this server's credential.
@@ -1349,8 +1480,9 @@ pub struct EngineProbe {
     /// Tokens the engine's KV cache holds (blocks × block size), when it says.
     pub kv_capacity_tokens: Option<i64>,
     /// The most this engine has run while requests waited behind it — seven
-    /// days of readings and this probe: what it sustained while queueing, not
-    /// a capacity. `null` until it has been seen queueing.
+    /// days of readings, from its endpoint's last Relearn or URL change on, and this probe:
+    /// what it sustained while queueing, not a capacity. `null` until it has
+    /// been seen queueing.
     pub observed_peak_running: Option<i64>,
     /// This engine's own per-gateway in-flight limit: its peak divided by the
     /// gateway replicas — what to set on THIS endpoint when its engine differs
@@ -1383,18 +1515,52 @@ pub struct EngineProbeResponse {
 /// queued since its previous beat — never from the beat's separate running and
 /// waiting peaks, which may come from different readings; a beat stored
 /// before that peak falls back to its instant, when that instant queued. An aggregate over
-/// `upstream_load_samples l`. The ONE definition: the engine probe reads it
-/// here, the server dashboard inside its load-history scan.
-pub(crate) const QUEUEING_RUNNING_SQL: &str = "MAX(COALESCE(l.engine_running_queued_peak, \
-     CASE WHEN l.engine_waiting > 0 THEN l.engine_running END))";
+/// `upstream_load_samples l` joined to [`CURRENT_ENGINE_CTE`]'s `ce`: only
+/// the current engine's beats count, and for two heartbeats after it began a
+/// beat gives its instant alone — its peak spans the readings since the
+/// previous beat, which may be the previous engine's (a gateway that has not
+/// yet adopted a Relearn stamp). The ONE
+/// definition: the engine probe reads it here, the server dashboard inside
+/// its load-history scan. The only text spliced in is an integer.
+pub(crate) fn queueing_running_sql() -> String {
+    let settle = crate::routes::server_analytics::recent_bucket_secs();
+    format!(
+        "MAX(CASE \
+           WHEN ce.since IS NULL OR l.sampled_at >= ce.since + make_interval(secs => {settle}) \
+             THEN COALESCE(l.engine_running_queued_peak, CASE WHEN l.engine_waiting > 0 THEN l.engine_running END) \
+           WHEN l.sampled_at >= ce.since \
+             THEN CASE WHEN l.engine_waiting > 0 THEN l.engine_running END \
+         END)"
+    )
+}
 
-/// Per endpoint of a server, [`QUEUEING_RUNNING_SQL`] over the last 7 days.
-/// Absent for an engine never seen queueing.
+/// A CTE named `ce` — one row per endpoint of server `$2` in tenant `$1`
+/// with `endpoint_id` and `since`: when the engine behind the endpoint became
+/// the one it is now, as the administrator stated it — the endpoint's
+/// `engine_since` stamp (a URL change, the server's Relearn). Never inferred
+/// from the engine's counters: an endpoint may front several engines (a
+/// Service over pods), whose summed counts fall without any restart.
+pub(crate) const CURRENT_ENGINE_CTE: &str = "ce AS ( \
+     SELECT e.id AS endpoint_id, e.engine_since AS since FROM upstream_server_endpoints e \
+     WHERE e.tenant_id = $1 AND e.server_id = $2)";
+
+/// The samples [`observed_queueing_running`] reads: the last 7 days of the
+/// server's.
+const PROBE_SAMPLES: &str =
+    "l.tenant_id = $1 AND l.server_id = $2 AND l.sampled_at >= now() - INTERVAL '7 days'";
+
+/// Per endpoint of a server, [`queueing_running_sql`] over the last 7 days,
+/// of its current engine ([`CURRENT_ENGINE_CTE`]). Absent for an engine never
+/// seen queueing.
 pub(crate) async fn observed_queueing_running(db: &mut TenantConn, server_id: Uuid) -> Result<HashMap<Uuid, i32>, ApiError> {
     let sql = format!(
-        "SELECT l.endpoint_id, {QUEUEING_RUNNING_SQL} AS queueing_at FROM upstream_load_samples l \
-         WHERE l.tenant_id = $1 AND l.server_id = $2 AND l.sampled_at >= now() - INTERVAL '7 days' \
-         GROUP BY l.endpoint_id"
+        "WITH {} \
+         SELECT l.endpoint_id, {queueing} AS queueing_at FROM upstream_load_samples l \
+         LEFT JOIN ce ON ce.endpoint_id = l.endpoint_id \
+         WHERE {PROBE_SAMPLES} \
+         GROUP BY l.endpoint_id",
+        CURRENT_ENGINE_CTE,
+        queueing = queueing_running_sql(),
     );
     Ok(sqlx::query_as::<_, (Uuid, Option<i32>)>(sqlx::AssertSqlSafe(&*sql))
         .bind(db.tenant_uuid())
@@ -1770,22 +1936,22 @@ mod tests {
     fn a_server_is_down_only_when_every_enabled_endpoint_is_out_everywhere() {
         // The boundary on both sides: one endpoint short of all is degraded,
         // all of them out on every gateway is down.
-        assert_eq!(ServerHealth::of(true, 3, 3, 2), ServerHealth::Degraded);
-        assert_eq!(ServerHealth::of(true, 3, 3, 3), ServerHealth::Down);
-        assert_eq!(ServerHealth::of(true, 1, 1, 1), ServerHealth::Down);
+        assert_eq!(ServerHealth::of(true, 3, 3, 2, 0), ServerHealth::Degraded);
+        assert_eq!(ServerHealth::of(true, 3, 3, 3, 0), ServerHealth::Down);
+        assert_eq!(ServerHealth::of(true, 1, 1, 1, 0), ServerHealth::Down);
     }
 
     #[test]
     fn an_endpoint_out_on_one_gateway_only_degrades_the_server() {
         // One replica lost its path to the engine; the others still serve it.
-        assert_eq!(ServerHealth::of(true, 1, 1, 0), ServerHealth::Degraded);
-        assert_eq!(ServerHealth::of(true, 3, 1, 0), ServerHealth::Degraded);
+        assert_eq!(ServerHealth::of(true, 1, 1, 0, 0), ServerHealth::Degraded);
+        assert_eq!(ServerHealth::of(true, 3, 1, 0, 0), ServerHealth::Degraded);
     }
 
     #[test]
     fn a_server_with_nothing_out_of_rotation_is_healthy() {
-        assert_eq!(ServerHealth::of(true, 3, 0, 0), ServerHealth::Healthy);
-        assert_eq!(ServerHealth::of(true, 1, 0, 0), ServerHealth::Healthy);
+        assert_eq!(ServerHealth::of(true, 3, 0, 0, 0), ServerHealth::Healthy);
+        assert_eq!(ServerHealth::of(true, 1, 0, 0, 0), ServerHealth::Healthy);
     }
 
     #[test]
@@ -1793,14 +1959,28 @@ mod tests {
         // The last enabled endpoint cannot be disabled, so a server with none
         // has no endpoint rows at all: the gateways route to its own URL, and
         // nothing about any replica says it is down.
-        assert_eq!(ServerHealth::of(true, 0, 0, 0), ServerHealth::Healthy);
+        assert_eq!(ServerHealth::of(true, 0, 0, 0, 0), ServerHealth::Healthy);
         // The control: one enabled endpoint out everywhere is down.
-        assert_eq!(ServerHealth::of(true, 1, 1, 1), ServerHealth::Down);
+        assert_eq!(ServerHealth::of(true, 1, 1, 1, 0), ServerHealth::Down);
+    }
+
+    #[test]
+    fn a_silent_engine_degrades_a_server_and_never_takes_it_down() {
+        // One engine not answering its metrics on one gateway: degraded.
+        assert_eq!(ServerHealth::of(true, 2, 0, 0, 1), ServerHealth::Degraded);
+        // Every engine silent and nothing out of rotation: still only
+        // degraded — silence is a warning, the breaker decides down.
+        assert_eq!(ServerHealth::of(true, 2, 0, 0, 2), ServerHealth::Degraded);
+        // The control: no engine silent is healthy.
+        assert_eq!(ServerHealth::of(true, 2, 0, 0, 0), ServerHealth::Healthy);
+        // Down stays down whatever the engines say.
+        assert_eq!(ServerHealth::of(true, 2, 2, 2, 2), ServerHealth::Down);
+        assert_eq!(ServerHealth::of(false, 2, 0, 0, 2), ServerHealth::Disabled);
     }
 
     #[test]
     fn a_disabled_server_is_disabled_whatever_its_endpoints_report() {
-        assert_eq!(ServerHealth::of(false, 2, 2, 2), ServerHealth::Disabled);
-        assert_eq!(ServerHealth::of(false, 2, 0, 0), ServerHealth::Disabled);
+        assert_eq!(ServerHealth::of(false, 2, 2, 2, 0), ServerHealth::Disabled);
+        assert_eq!(ServerHealth::of(false, 2, 0, 0, 0), ServerHealth::Disabled);
     }
 }

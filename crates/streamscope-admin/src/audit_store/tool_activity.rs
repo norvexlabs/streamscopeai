@@ -108,7 +108,7 @@ pub(crate) async fn rule_activity_rows(
     let mut filters = AnalyticsFilterBuilder::new(2);
     filters.push_time_window(&["ct.timestamp"], time);
     if let Some(app) = app_id {
-        filters.push_eq_str("s.app_id", app);
+        filters.push_app_match("s.app_id", app);
     }
     if let Some(ws) = workspace_ids {
         filters.push_workspaces("s.workspace_id", ws);

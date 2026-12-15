@@ -30,6 +30,7 @@ export const FINISH_REASONS = [
   { value: 'tool_calls', label: m.browse_finish_tool_calls },
   { value: 'content_filter', label: m.browse_finish_content_filter },
   { value: 'error', label: m.browse_finish_error },
+  { value: 'paused', label: m.browse_finish_paused },
 ];
 
 export const ERROR_CATEGORIES = [

@@ -424,7 +424,7 @@ pub struct AuditLogEntry {
     pub cache_read_tokens: Option<i32>,
     pub finish_reason: String,
     pub native_finish_reason: Option<String>,
-    /// Human-readable label: "completed", "truncated", "tool_call", "filtered", "error"
+    /// Human-readable label: "completed", "truncated", "tool_call", "filtered", "error", "paused"
     #[sqlx(skip)]
     pub finish_reason_display: String,
     /// The row's total, in `cost_currency` — the tenant's accounting currency

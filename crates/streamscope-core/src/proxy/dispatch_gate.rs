@@ -65,6 +65,22 @@ pub enum GateRefusal {
     Superseded,
 }
 
+/// A refusal, and how long the gate held the request before it: zero for one
+/// refused on arrival — as a dispatch on arrival waited zero — so a request
+/// the gate never held reports no wait, however long the call took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub reason: GateRefusal,
+    pub waited: Duration,
+}
+
+impl Refused {
+    /// Refused on arrival: never held.
+    fn at_once(reason: GateRefusal) -> Self {
+        Self { reason, waited: Duration::ZERO }
+    }
+}
+
 impl GateRefusal {
     /// The word an audit row and an operator see.
     pub fn as_str(self) -> &'static str {
@@ -248,6 +264,11 @@ pub struct GateSnapshot {
     pub held: Vec<HeldCount>,
     /// Each endpoint whose in-flight limit is learned, and where it stands.
     pub adaptive: HashMap<Uuid, AdaptiveStatus>,
+    /// Endpoints whose engine has been asked — answered or failed — at the
+    /// place the configuration states for it now (its URL and engine stamp).
+    /// One not in it has not been asked there yet (a gateway just started, a
+    /// new URL, a Relearn): its missing reading is no silence.
+    pub asked: std::collections::HashSet<Uuid>,
     /// The highest each gauge reached since the previous report: filled only by
     /// [`DispatchGate::report_snapshot`], which also starts the next interval.
     pub peaks: GatePeaks,
@@ -370,6 +391,10 @@ pub struct EndpointBounds {
     pub itl_target: ItlTarget,
     /// Where the endpoint is: a learned window is about one machine.
     pub url: String,
+    /// When its engine became the one it is now, as the administrator stated
+    /// it (`EndpointConfig::engine_since`): a learned window is about one
+    /// engine, so another stamp is another engine, as another URL is.
+    pub engine_since: Option<i64>,
     /// Whether the metrics poller reads its engine
     /// (`EndpointConfig::engine_read`, the one definition).
     pub engine_read: bool,
@@ -663,16 +688,21 @@ struct Inner {
     /// The learned window of each endpoint that declares one; `limits` is then
     /// its ceiling.
     windows: HashMap<Uuid, AdaptiveWindow>,
-    /// The URL each window was learned against.
-    window_urls: HashMap<Uuid, String>,
+    /// The engine each window was learned against: its URL and stamp.
+    window_urls: HashMap<Uuid, (String, Option<i64>)>,
     /// Endpoints whose bounds the configuration last stated
-    /// (`adopt_configuration`), with the URL it stated for each and whether
-    /// their engine is read: their bounds are read from `limits` /
-    /// `thresholds`, never from a request.
-    configured: HashMap<Uuid, (String, bool)>,
+    /// (`adopt_configuration`), with the URL and engine stamp it stated for
+    /// each and whether their engine is read: their bounds are read from
+    /// `limits` / `thresholds`, never from a request.
+    configured: HashMap<Uuid, (String, Option<i64>, bool)>,
     /// Whether any configuration has been adopted: from then on a reading is
     /// recorded only for an endpoint, and a URL, the configuration states.
     adopted: bool,
+    /// [`GateSnapshot::asked`]: set by every read of where the configuration
+    /// places the endpoint, answered ([`DispatchGate::record_read`]) or failed
+    /// ([`DispatchGate::record_failure`]); cleared when the configuration
+    /// states the endpoint anew (`adopt_configuration`).
+    asked: std::collections::HashSet<Uuid>,
     /// Adaptive endpoints a request found full since their last reading — the
     /// only thing that lets a window grow.
     limited: std::collections::HashSet<Uuid>,
@@ -789,7 +819,21 @@ impl DispatchGate {
         placement
     }
 
+    /// A read the poller took from `url` that failed: no reading, but the
+    /// engine has been asked there ([`GateSnapshot::asked`]) — where the
+    /// configuration still places the endpoint. Returns the placement.
+    pub fn record_failure(&self, endpoint: Uuid, url: &str) -> Placement {
+        let mut inner = self.lock();
+        let placement = inner.placement(endpoint, url);
+        if placement == Placement::Here {
+            inner.asked.insert(endpoint);
+        }
+        placement
+    }
+
     fn record_locked(self: &Arc<Self>, inner: &mut Inner, endpoint: Uuid, load: EndpointLoad) {
+        // A reading is an answer: the engine has been asked where it is.
+        inner.asked.insert(endpoint);
         // A window whose readings had gone stale resumes from scratch: what it
         // last compared with is from before the silence.
         if !inner.fresh(endpoint)
@@ -869,8 +913,8 @@ impl DispatchGate {
     /// ceiling), the engine-queue bound, and the learned window. An endpoint
     /// whose limit is learned gets a window here, and starts learning from its
     /// engine before the first request; one whose limit no longer is, or whose
-    /// URL changed (another machine: what was learned is about the old one),
-    /// loses it. A switch of any kind therefore applies to whoever is already
+    /// URL or engine stamp changed (another machine or another engine: what was
+    /// learned is about the old one), loses it. A switch of any kind therefore applies to whoever is already
     /// queued. An endpoint the configuration dropped keeps what it was
     /// admitted under ([`Self::retain_endpoints`] decides when that goes).
     ///
@@ -878,8 +922,8 @@ impl DispatchGate {
     /// gate does not have: one whose engine is read and which it states for the
     /// first time, at another URL, or with its engine read where it was not; or
     /// one it gives a learned window. The caller reads those engines then rather
-    /// than at its next pass. An endpoint stated for the first time or at
-    /// another URL also loses its peaks and "found full" mark — about another
+    /// than at its next pass. An endpoint stated for the first time, at
+    /// another URL or with another engine stamp also loses its peaks and "found full" mark — about another
     /// machine, or from before it was dropped — and its reading too unless work
     /// is in flight or waiting on it: a reading is what holds its queue back,
     /// and forgetting it would release the whole queue to an engine never read
@@ -890,9 +934,14 @@ impl DispatchGate {
         let mut unread = std::collections::HashSet::new();
         for (id, b) in bounds {
             match inner.configured.get(id) {
-                Some((url, was_read)) if *url == b.url => {
+                Some((url, since, was_read)) if *url == b.url && *since == b.engine_since => {
                     if b.engine_read && !was_read {
                         unread.insert(*id);
+                    }
+                    // An engine no longer read has not been asked once it is
+                    // read again: its last answer may be any age by then.
+                    if !b.engine_read {
+                        inner.asked.remove(id);
                     }
                 }
                 _ => {
@@ -901,6 +950,7 @@ impl DispatchGate {
                     }
                     inner.peaks.engine.remove(id);
                     inner.limited.remove(id);
+                    inner.asked.remove(id);
                     if b.engine_read {
                         unread.insert(*id);
                     }
@@ -908,10 +958,13 @@ impl DispatchGate {
             }
         }
         inner.adopted = true;
-        inner.configured = bounds.iter().map(|(id, b)| (*id, (b.url.clone(), b.engine_read))).collect();
+        inner.configured =
+            bounds.iter().map(|(id, b)| (*id, (b.url.clone(), b.engine_since, b.engine_read))).collect();
+        let Inner { asked, configured, .. } = &mut *inner;
+        asked.retain(|id| configured.contains_key(id));
         let Inner { windows, window_urls, retired_decisions, .. } = &mut *inner;
         retain_windows(windows, retired_decisions, |id| {
-            bounds.get(id).is_none_or(|b| b.adaptive && window_urls.get(id) == Some(&b.url))
+            bounds.get(id).is_none_or(|b| b.adaptive && window_urls.get(id) == Some(&(b.url.clone(), b.engine_since)))
         });
         for (id, b) in bounds {
             if b.adaptive {
@@ -921,7 +974,7 @@ impl DispatchGate {
                         let mut window = AdaptiveWindow::new(b.max_in_flight);
                         window.set_latency_target(b.itl_target);
                         inner.windows.insert(*id, window);
-                        inner.window_urls.insert(*id, b.url.clone());
+                        inner.window_urls.insert(*id, (b.url.clone(), b.engine_since));
                         unread.insert(*id);
                     }
                 }
@@ -1025,19 +1078,19 @@ impl DispatchGate {
     /// The one place a decision's wait is observed: a dispatch with the time
     /// it was held (zero for one a slot took on arrival, as a queue-time
     /// histogram observes every request it scheduled), a refusal with the
-    /// time to it, whatever refused. A pool the gate does not manage decided
-    /// nothing and is not observed; a request whose caller is dropped while
-    /// held never comes back here, so its wait is not observed either.
+    /// time it was held before it (zero for one refused on arrival). A pool
+    /// the gate does not manage decided nothing and is not observed; a request
+    /// whose caller is dropped while held never comes back here, so its wait
+    /// is not observed either.
     pub async fn acquire(
         self: &Arc<Self>,
         req: GateRequest,
-    ) -> Result<GatePermit, GateRefusal> {
-        let started = Instant::now();
+    ) -> Result<GatePermit, Refused> {
         let decided = self.decide(req).await;
         match &decided {
             Ok(permit) if permit.gate.is_none() => {}
             Ok(permit) => self.wait[WaitOutcome::Dispatched as usize].record(permit.waited),
-            Err(_) => self.wait[WaitOutcome::Refused as usize].record(started.elapsed()),
+            Err(refused) => self.wait[WaitOutcome::Refused as usize].record(refused.waited),
         }
         decided
     }
@@ -1046,7 +1099,7 @@ impl DispatchGate {
     async fn decide(
         self: &Arc<Self>,
         req: GateRequest,
-    ) -> Result<GatePermit, GateRefusal> {
+    ) -> Result<GatePermit, Refused> {
         let gated: Vec<GateEndpoint> = req.endpoints.iter().copied().filter(|e| e.gated()).collect();
         if gated.is_empty() {
             // Nothing declares capacity: this pool is not gated, so the request
@@ -1118,7 +1171,7 @@ impl DispatchGate {
                 return Ok(self.permit(endpoint, &req, GateOutcome::Immediate, Duration::ZERO));
             }
             if picked.is_none() && !may_wait {
-                return Err(self.unwaited_refusal(inner.shutting_down));
+                return Err(Refused::at_once(self.unwaited_refusal(inner.shutting_down)));
             }
             // Two bounds, because one is not enough. The process-wide budget is
             // what stops the gateway holding more than it can afford; the
@@ -1195,7 +1248,7 @@ impl DispatchGate {
             }
             if !may_wait {
                 leave(&mut inner);
-                return Err(self.unwaited_refusal(inner.shutting_down));
+                return Err(Refused::at_once(self.unwaited_refusal(inner.shutting_down)));
             }
             // Measured again: the pump may have released others and freed the
             // budget it was full of.
@@ -1204,7 +1257,7 @@ impl DispatchGate {
                 self.overloaded_total.fetch_add(1, Ordering::Relaxed);
                 let Some((key, index)) = inner.least_important_waiter(&queue_key, pool_full, rank) else {
                     leave(&mut inner);
-                    return Err(GateRefusal::Overloaded);
+                    return Err(Refused::at_once(GateRefusal::Overloaded));
                 };
                 inner.give_way(&key, index, GateRefusal::Overloaded);
                 // Held now, it waits for its own engine as any held request
@@ -1248,6 +1301,8 @@ impl DispatchGate {
         // steady stream of more important work is never: its own deadline
         // went with the future.
         let mut queued = QueuedGuard { gate: self, seq, key, armed: true };
+        // Refused once held: the hold is the wait.
+        let held = |reason| Refused { reason, waited: started.elapsed() };
 
         // The deadline and a release can land at the same instant. Rather than
         // dropping the receiver on a timeout — which would let a slot be handed
@@ -1268,23 +1323,23 @@ impl DispatchGate {
                         Ok(self.permit(grant.claim(), &req, GateOutcome::Held, started.elapsed()))
                     }
                     // A more important request took its place.
-                    Ok(Err(refusal)) => Err(refusal),
+                    Ok(Err(refusal)) => Err(held(refusal)),
                     // The sender went away without sending: the gate is shutting down.
-                    Err(_) => Err(self.shutting_down()),
+                    Err(_) => Err(held(self.shutting_down())),
                 }
             },
             _ = tokio::time::sleep(ttl) => {
                 queued.armed = false;
                 if self.forget_waiter(&queued.key, seq) {
                     self.timeout_total.fetch_add(1, Ordering::Relaxed);
-                    return Err(GateRefusal::Timeout);
+                    return Err(held(GateRefusal::Timeout));
                 }
                 match rx.await {
                     Ok(Ok(grant)) => {
                         Ok(self.permit(grant.claim(), &req, GateOutcome::Held, started.elapsed()))
                     }
-                    Ok(Err(refusal)) => Err(refusal),
-                    Err(_) => Err(self.shutting_down()),
+                    Ok(Err(refusal)) => Err(held(refusal)),
+                    Err(_) => Err(held(self.shutting_down())),
                 }
             }
         }
@@ -1458,7 +1513,7 @@ impl Inner {
             return Placement::Here;
         }
         match self.configured.get(&endpoint) {
-            Some((at, _)) if at == url => Placement::Here,
+            Some((at, _, _)) if at == url => Placement::Here,
             Some(_) => Placement::Moved,
             None => Placement::Dropped,
         }
@@ -1540,6 +1595,7 @@ impl Inner {
                     )
                 })
                 .collect(),
+            asked: self.asked.clone(),
             peaks: GatePeaks::default(),
         }
     }
@@ -2075,7 +2131,7 @@ mod tests {
 
         // Held to its deadline with the slot still taken: refused.
         let refused = gate.acquire(GateRequest { ttl: Duration::from_millis(40), ..request(&[ep], user(), 0) }).await;
-        assert_eq!(refused.map(drop), Err(GateRefusal::Timeout));
+        assert_eq!(refused.map(drop).map_err(|r| r.reason), Err(GateRefusal::Timeout));
         let wait = gate.stats().wait;
         assert_eq!((count(&wait[0]), count(&wait[1])), (2, 1));
         assert!(wait[1].sum_us >= 40_000, "the refusal's wait is observed: {wait:?}");
@@ -2110,7 +2166,7 @@ mod tests {
         });
         // Refused at the re-send's arrival, not at its own deadline.
         let refused = tokio::time::timeout(Duration::from_millis(500), copy).await.expect("refused at once");
-        assert_eq!(refused.expect("task"), Err(GateRefusal::Superseded));
+        assert_eq!(refused.expect("task").map_err(|r| r.reason), Err(GateRefusal::Superseded));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(gate.stats().queue_depth, 2, "the copy's place is the re-send's, and nothing else moved");
         assert_eq!(gate.stats().superseded_total, 1);
@@ -2142,7 +2198,7 @@ mod tests {
             let gate = gate.clone();
             async move { gate.acquire(resend(&[ep], caller, 3, Duration::from_secs(5))).await }
         });
-        assert_eq!(copy.await.expect("task"), Err(GateRefusal::Superseded));
+        assert_eq!(copy.await.expect("task").map_err(|r| r.reason), Err(GateRefusal::Superseded));
         // Well past the copy's deadline: the re-send is its own waiter, not the copy's.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(gate.stats().queue_depth, 1);
@@ -2162,12 +2218,12 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         // The control: the pool is full, so another request of the same rank is refused.
-        assert_eq!(gate.acquire(request(&[ep], user(), 0)).await.map(drop), Err(GateRefusal::Overloaded));
+        assert_eq!(gate.acquire(request(&[ep], user(), 0)).await.map(drop).map_err(|r| r.reason), Err(GateRefusal::Overloaded));
         let again = tokio::spawn({
             let gate = gate.clone();
             async move { gate.acquire(resend(&[ep], caller, 5, Duration::from_secs(5))).await }
         });
-        assert_eq!(copy.await.expect("task"), Err(GateRefusal::Superseded));
+        assert_eq!(copy.await.expect("task").map_err(|r| r.reason), Err(GateRefusal::Superseded));
         drop(busy);
         assert!(again.await.expect("task").is_ok(), "the re-send was refused for the room its copy held");
     }
@@ -2234,7 +2290,7 @@ mod tests {
         for task in together.into_iter().chain([late]) {
             outcomes.push(task.await.expect("task"));
         }
-        assert_eq!(outcomes.iter().filter(|o| **o == Err(GateRefusal::Superseded)).count(), 1, "{outcomes:?}");
+        assert_eq!(outcomes.iter().filter(|o| o.as_ref().err().map(|r| r.reason) == Some(GateRefusal::Superseded)).count(), 1, "{outcomes:?}");
     }
 
     #[tokio::test]
@@ -2383,7 +2439,7 @@ mod tests {
         );
         for w in waiters {
             // Nothing frees the slot, so each gives up at its deadline.
-            assert_eq!(w.await.expect("task"), Err(GateRefusal::Timeout));
+            assert_eq!(w.await.expect("task").map_err(|r| r.reason), Err(GateRefusal::Timeout));
         }
     }
 
@@ -2414,8 +2470,30 @@ mod tests {
         let _busy = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
         let mut req = request(&[ep], user(), 20);
         req.sheddable = true;
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Shed);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Shed);
         assert_eq!(gate.stats().shed_total, 1);
+    }
+
+    /// A refusal says how long the gate held the request: none for one refused
+    /// on arrival, however long the call took — as a dispatch on arrival
+    /// waited none — and the hold for one refused after waiting (the control).
+    /// The proxy writes this figure on the row, and the server dashboard lists
+    /// as a waiter whoever's rows carry a wait.
+    #[tokio::test]
+    async fn a_refusal_reports_the_hold_before_it_and_none_when_refused_on_arrival() {
+        let gate = gate();
+        let ep = endpoint(1);
+        let _busy = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
+        let mut shed = request(&[ep], user(), 20);
+        shed.sheddable = true;
+        let refused = gate.acquire(shed).await.unwrap_err();
+        assert_eq!((refused.reason, refused.waited), (GateRefusal::Shed, Duration::ZERO));
+
+        let mut held = request(&[ep], user(), 0);
+        held.ttl = Duration::from_millis(30);
+        let refused = gate.acquire(held).await.unwrap_err();
+        assert_eq!(refused.reason, GateRefusal::Timeout);
+        assert!(refused.waited >= Duration::from_millis(30), "{:?}", refused.waited);
     }
 
     #[tokio::test]
@@ -2425,7 +2503,7 @@ mod tests {
         let _busy = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Timeout);
         // The waiter that gave up is gone from the queue, not left to be
         // handed a slot nobody is waiting on.
         assert_eq!(gate.stats().queue_depth, 0);
@@ -2461,7 +2539,7 @@ mod tests {
         assert_eq!(gate.stats().queue_depth, 1);
         // Nothing else frees a slot while that permit is held, so background
         // waits out its deadline.
-        assert_eq!(background.await.expect("task").unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(background.await.expect("task").unwrap_err().reason, GateRefusal::Timeout);
         drop(permit);
     }
 
@@ -2492,7 +2570,7 @@ mod tests {
 
         drop(heavy_running);
         let permit = light_wait.await.expect("task").expect("the light user goes first");
-        assert_eq!(heavy_wait.await.expect("task").unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(heavy_wait.await.expect("task").unwrap_err().reason, GateRefusal::Timeout);
         drop(permit);
         drop(light_running);
     }
@@ -2512,7 +2590,7 @@ mod tests {
         );
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Timeout);
 
         // The queue drains: the next request goes out with no wait.
         gate.record_load(
@@ -2540,7 +2618,7 @@ mod tests {
         );
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(20);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Timeout);
 
         // Nothing new arrives; the reading ages out and the in-flight count is
         // the only bound again.
@@ -2612,7 +2690,7 @@ mod tests {
         // The pool's one share is free: the next caller is held, not refused.
         let mut next = request(&[ep], user(), 0);
         next.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(next).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(next).await.unwrap_err().reason, GateRefusal::Timeout);
     }
 
 
@@ -2621,7 +2699,7 @@ mod tests {
         gate: &Arc<DispatchGate>,
         endpoints: &[GateEndpoint],
         rank: i32,
-    ) -> tokio::task::JoinHandle<Result<GatePermit, GateRefusal>> {
+    ) -> tokio::task::JoinHandle<Result<GatePermit, Refused>> {
         let (gate, endpoints) = (gate.clone(), endpoints.to_vec());
         tokio::spawn(async move {
             let mut req = request(&endpoints, user(), rank);
@@ -2648,7 +2726,7 @@ mod tests {
         endpoints: &[GateEndpoint],
         rank: i32,
         n: usize,
-    ) -> Vec<tokio::task::JoinHandle<Result<GatePermit, GateRefusal>>> {
+    ) -> Vec<tokio::task::JoinHandle<Result<GatePermit, Refused>>> {
         let before = gate.stats().queue_depth;
         let handles = (0..n).map(|_| spawn_acquire(gate, endpoints, rank)).collect::<Vec<_>>();
         until_held(gate, before + n as u64).await;
@@ -2674,12 +2752,12 @@ mod tests {
         // An equal or lesser class finds the pool full and is refused itself.
         let mut same = request(&[ep], user(), 20);
         same.ttl = Duration::from_secs(60);
-        assert_eq!(gate.acquire(same).await.unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(gate.acquire(same).await.unwrap_err().reason, GateRefusal::Overloaded);
         assert_eq!(gate.stats().queue_depth, 2, "nobody gave way to an equal");
 
         let interactive = spawn_acquire(&gate, &[ep], 0);
         let newest = background.pop().expect("two held");
-        assert_eq!(newest.await.expect("task").unwrap_err(), GateRefusal::Overloaded, "the newest gave way");
+        assert_eq!(newest.await.expect("task").unwrap_err().reason, GateRefusal::Overloaded, "the newest gave way");
         assert_eq!(gate.stats().queue_depth, 2);
 
         drop(busy);
@@ -2722,7 +2800,7 @@ mod tests {
 
         let _interactive = spawn_acquire(&gate, &[ep], 0);
         let newest_heavy = flood.pop().expect("two held");
-        assert_eq!(newest_heavy.await.expect("task").unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(newest_heavy.await.expect("task").unwrap_err().reason, GateRefusal::Overloaded);
         assert_eq!(gate.stats().queue_depth, 3, "the light user and the oldest heavy one wait on");
     }
 
@@ -2743,16 +2821,16 @@ mod tests {
         let mut background = hold(&gate, &[a], 20, 2).await;
         let mut elsewhere = request(&[b], user(), 0);
         elsewhere.ttl = Duration::from_secs(60);
-        assert_eq!(gate.acquire(elsewhere).await.unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(gate.acquire(elsewhere).await.unwrap_err().reason, GateRefusal::Overloaded);
         // An equal class on A takes nobody's place either.
         let mut equal = request(&[a], user(), 20);
         equal.ttl = Duration::from_secs(60);
-        assert_eq!(gate.acquire(equal).await.unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(gate.acquire(equal).await.unwrap_err().reason, GateRefusal::Overloaded);
         assert_eq!(gate.stats().queue_depth, 2);
 
         let _standard = spawn_acquire(&gate, &[a], 10);
         let newest = background.pop().expect("two held");
-        assert_eq!(newest.await.expect("task").unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(newest.await.expect("task").unwrap_err().reason, GateRefusal::Overloaded);
         assert_eq!(gate.stats().queue_depth, 2);
     }
 
@@ -2774,7 +2852,7 @@ mod tests {
         let mut standard = hold(&gate, &[a], 10, 2).await;
         let _interactive = spawn_acquire(&gate, &[a], 0);
         let newest = standard.pop().expect("two held");
-        assert_eq!(newest.await.expect("task").unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(newest.await.expect("task").unwrap_err().reason, GateRefusal::Overloaded);
         let held = gate.snapshot().held;
         let in_pool = |pool: Vec<Uuid>| held.iter().filter(|h| h.endpoints == pool).map(|h| h.count).sum::<u32>();
         let mut both = vec![a.id, b.id];
@@ -2798,7 +2876,7 @@ mod tests {
         let mut background = hold(&gate, &[a, b], 20, 2).await;
         let _interactive = spawn_acquire(&gate, &[a], 0);
         let newest = background.pop().expect("two held");
-        assert_eq!(newest.await.expect("task").unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(newest.await.expect("task").unwrap_err().reason, GateRefusal::Overloaded);
         assert_eq!(gate.stats().queue_depth, 2);
     }
 
@@ -3003,7 +3081,7 @@ mod tests {
         // Positive control: with no engine free it is refused.
         let mut req = request(&[a, b], user(), 0);
         req.ttl = Duration::from_millis(50);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Overloaded);
         elsewhere.abort();
     }
 
@@ -3027,7 +3105,7 @@ mod tests {
         let interactive = spawn_acquire(&gate, &[a, b], 0);
         until_held(&gate, 1).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(gate.acquire(sheddable(&[b, a])).await.unwrap_err(), GateRefusal::Shed);
+        assert_eq!(gate.acquire(sheddable(&[b, a])).await.unwrap_err().reason, GateRefusal::Shed);
         assert_eq!(gate.stats().queue_depth, 1, "the refused turn left nothing queued");
         // Positive control: a sheddable turn MORE important than the waiter
         // takes the engine it turned down, at once.
@@ -3360,7 +3438,7 @@ mod tests {
         // And now it is not empty any more, whatever the last reading said.
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Timeout);
 
         // A fresh reading replaces the estimate with what the engine says. Taken
         // the way the poller takes one: the mark is read at the same instant,
@@ -3405,11 +3483,11 @@ mod tests {
         // That pool has taken its share and refuses more...
         let mut more_of_the_same = request(&[hog], user(), 0);
         more_of_the_same.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(more_of_the_same).await.unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(gate.acquire(more_of_the_same).await.unwrap_err().reason, GateRefusal::Overloaded);
         // ...while the other pool can still hold one, which is the point.
         let mut elsewhere = request(&[other], user(), 0);
         elsewhere.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(elsewhere).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(elsewhere).await.unwrap_err().reason, GateRefusal::Timeout);
         let _ = held.await;
     }
 
@@ -3440,7 +3518,7 @@ mod tests {
         // same pool and has still taken it.
         let mut reversed = request(&[b, a], user(), 0);
         reversed.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(reversed).await.unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(gate.acquire(reversed).await.unwrap_err().reason, GateRefusal::Overloaded);
         let _ = held.await;
     }
 
@@ -3585,7 +3663,7 @@ mod tests {
         assert_eq!(gate.stats().queue_depth, 2);
 
         // The first deadline passes with the slot still held.
-        assert_eq!(impatient.await.expect("task").unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(impatient.await.expect("task").unwrap_err().reason, GateRefusal::Timeout);
         assert_eq!(gate.stats().queue_depth, 1, "the sibling is still queued");
 
         drop(busy);
@@ -3792,12 +3870,12 @@ mod tests {
         let mut shed = request(&[ep], refused, 20);
         shed.sheddable = true;
         shed.input_tokens = 10_000;
-        assert_eq!(gate.acquire(shed).await.unwrap_err(), GateRefusal::Shed);
+        assert_eq!(gate.acquire(shed).await.unwrap_err().reason, GateRefusal::Shed);
 
         let mut timed_out = request(&[ep], refused, 10);
         timed_out.input_tokens = 10_000;
         timed_out.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(timed_out).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(timed_out).await.unwrap_err().reason, GateRefusal::Timeout);
 
         assert_eq!(gate.lock().counters.get(&refused).map(|c| c.weighted), None);
         drop(busy);
@@ -3810,7 +3888,7 @@ mod tests {
         let busy = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Timeout);
         // The engine is still holding exactly the one request that is running.
         assert_eq!(gate.stats().in_flight, 1);
         drop(busy);
@@ -3832,7 +3910,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(30);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Overloaded);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Overloaded);
         let _ = held.await;
     }
 
@@ -3848,7 +3926,7 @@ mod tests {
         assert_eq!(permit.outcome, GateOutcome::Immediate);
         // ...but the next one, which would have to wait, is turned away at once.
         assert_eq!(
-            gate.acquire(request(&[ep], user(), 0)).await.unwrap_err(),
+            gate.acquire(request(&[ep], user(), 0)).await.unwrap_err().reason,
             GateRefusal::ShuttingDown
         );
         drop(permit);
@@ -3892,9 +3970,9 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         gate.begin_shutdown();
-        assert_eq!(held.await.expect("task").unwrap_err(), GateRefusal::ShuttingDown);
+        assert_eq!(held.await.expect("task").unwrap_err().reason, GateRefusal::ShuttingDown);
         assert_eq!(
-            gate.acquire(request(&[ep], user(), 0)).await.unwrap_err(),
+            gate.acquire(request(&[ep], user(), 0)).await.unwrap_err().reason,
             GateRefusal::ShuttingDown
         );
         // Both refusals are counted: the one cleared from the queue and the
@@ -4063,6 +4141,7 @@ mod tests {
             adaptive,
             itl_target: ItlTarget::Off,
             url: "http://engine".to_string(),
+            engine_since: None,
             engine_read: adaptive,
         }
     }
@@ -4142,6 +4221,7 @@ mod tests {
                     adaptive,
                     itl_target: ItlTarget::Off,
                     url: url.to_string(),
+                    engine_since: None,
                     engine_read: threshold.is_some() || adaptive,
                 },
             )])
@@ -4217,7 +4297,7 @@ mod tests {
         let permits = fill(&gate, ep, 6).await;
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(10);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Timeout, "the ceiling holds");
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Timeout, "the ceiling holds");
         drop(permits);
 
         // Heard: the window (four to start) is the limit, below the ceiling.
@@ -4225,7 +4305,7 @@ mod tests {
         let permits = fill(&gate, ep, 4).await;
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(10);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Timeout, "the window holds");
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Timeout, "the window holds");
         assert_eq!(gate.snapshot().adaptive[&ep.id].limit, Some(4));
 
         // The reading ages out: back to the ceiling, and the window is kept.
@@ -4378,6 +4458,66 @@ mod tests {
         assert_eq!((status.limit, status.state), (None, AdaptiveState::Starting));
     }
 
+    #[test]
+    fn an_engine_is_asked_once_read_or_failed_where_it_is_now() {
+        let gate = gate();
+        let id = Uuid::new_v4();
+        let at = |url: &str, since: Option<i64>| {
+            HashMap::from([(id, EndpointBounds { url: url.to_string(), engine_since: since, ..bounds(None, true) })])
+        };
+        gate.adopt_configuration(&at("http://a", None));
+        assert!(!gate.snapshot().asked.contains(&id), "not asked yet");
+        // A failed read where it is: asked.
+        assert_eq!(gate.record_failure(id, "http://a"), Placement::Here);
+        assert!(gate.snapshot().asked.contains(&id), "asked, and it failed");
+        // Restated as it was: still asked.
+        gate.adopt_configuration(&at("http://a", None));
+        assert!(gate.snapshot().asked.contains(&id));
+        // Stamped anew (Relearn): not asked there yet; a failed read of the
+        // old place says nothing.
+        gate.adopt_configuration(&at("http://a", Some(5)));
+        assert!(!gate.snapshot().asked.contains(&id), "relearned: not asked yet");
+        gate.adopt_configuration(&at("http://b", Some(5)));
+        assert_eq!(gate.record_failure(id, "http://a"), Placement::Moved);
+        assert!(!gate.snapshot().asked.contains(&id), "a read of where it was is no ask");
+        // An answer where it is now: asked.
+        assert_eq!(gate.record_read(id, "http://b", reading(0.1, 0.0)), Placement::Here);
+        assert!(gate.snapshot().asked.contains(&id));
+        // No longer read (its bound cleared), then read again: not asked yet.
+        let read = |engine_read: bool| {
+            HashMap::from([(id, EndpointBounds { url: "http://b".to_string(), engine_since: Some(5), engine_read, ..bounds(None, true) })])
+        };
+        gate.adopt_configuration(&read(false));
+        gate.adopt_configuration(&read(true));
+        assert!(!gate.snapshot().asked.contains(&id), "read again: not asked yet");
+        gate.record_failure(id, "http://b");
+        // Dropped from the configuration: forgotten.
+        gate.adopt_configuration(&HashMap::new());
+        assert!(!gate.snapshot().asked.contains(&id));
+    }
+
+    #[tokio::test]
+    async fn a_window_is_about_one_engine() {
+        let gate = gate();
+        let ep = adaptive(None);
+        let stamped = |since: Option<i64>| EndpointBounds { engine_since: since, ..bounds(None, true) };
+        gate.adopt_configuration(&[(ep.id, stamped(Some(100)))].into());
+        gate.record_load(ep.id, reading(0.1, 0.0));
+        let _permits = fill(&gate, ep, 4).await;
+        let mut req = request(&[ep], user(), 0);
+        req.ttl = Duration::from_millis(10);
+        let _ = gate.acquire(req).await;
+        gate.record_load(ep.id, reading(0.1, 0.0));
+        assert_eq!(gate.snapshot().adaptive[&ep.id].limit, Some(8), "learned on the first engine");
+        // The same stamp restated: the same engine, the window stands.
+        gate.adopt_configuration(&[(ep.id, stamped(Some(100)))].into());
+        assert_eq!(gate.snapshot().adaptive[&ep.id].limit, Some(8), "same engine");
+        // Stamped again at the same URL (Relearn): another engine.
+        gate.adopt_configuration(&[(ep.id, stamped(Some(200)))].into());
+        let status = gate.snapshot().adaptive[&ep.id];
+        assert_eq!((status.limit, status.state), (None, AdaptiveState::Starting));
+    }
+
     #[tokio::test]
     async fn a_queue_bound_the_configuration_cleared_stops_applying_to_whoever_waits() {
         let gate = gate();
@@ -4404,7 +4544,7 @@ mod tests {
         let _permits = fill(&gate, ep, 4).await;
         let mut req = request(&[ep], user(), 0);
         req.ttl = Duration::from_millis(10);
-        assert_eq!(gate.acquire(req).await.unwrap_err(), GateRefusal::Timeout);
+        assert_eq!(gate.acquire(req).await.unwrap_err().reason, GateRefusal::Timeout);
         assert!(gate.snapshot().held.is_empty(), "no queue is left for a waiter that is gone");
         // The refusal pressed the window once …
         gate.record_load(ep.id, reading(0.1, 0.0));

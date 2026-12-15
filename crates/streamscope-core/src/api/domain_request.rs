@@ -444,7 +444,17 @@ pub enum DomainRole {
     /// and the OpenAI Responses API both place such messages in-array; OpenAI's
     /// `developer` role collapses here too. Targets without an in-array system
     /// role (Anthropic, Gemini) fold this text into their system field.
-    System,
+    System {
+        /// The message's own members beside its role and content, as the
+        /// client wrote them — an Anthropic system message's `output_config`
+        /// (per-message effort) and `clear_at`. The domain does not model
+        /// them: the Anthropic walk re-rendering the client's own request
+        /// renders the message in place with them
+        /// ([`UpstreamFacts::rerenders_client_request`]); every other walk
+        /// folds its text into the system channel, and a translation names
+        /// each member as not carried (`anthropic_history_parts`).
+        members: BTreeMap<String, Value>,
+    },
     Tool {
         tool_call_id: String,
         is_error: Option<bool>,
@@ -452,6 +462,13 @@ pub enum DomainRole {
         /// `tool_result.cache_control`); its inner blocks carry theirs.
         cache_control: Option<CacheControl>,
     },
+}
+
+impl DomainRole {
+    /// An in-array system message with no member beyond its content.
+    pub fn system() -> Self {
+        Self::System { members: BTreeMap::new() }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
@@ -2095,6 +2112,9 @@ const EXTRA_PARTLY_MODELLED: &[(&str, &[&str])] = &[("output_config", &["effort"
 /// None for a key the domain models elsewhere and for a value that asks
 /// nothing; a partly modelled key is named by its other members.
 fn extra_not_carried(key: &str, value: &Value) -> Vec<String> {
+    if key == "anthropic_thinking" {
+        return anthropic_thinking_not_carried(value);
+    }
     if EXTRA_MODELLED.contains(&key) || asks_nothing(value) || is_wire_default(key, value) {
         return Vec::new();
     }
@@ -2142,6 +2162,28 @@ fn responses_sends_input_file(block: &DomainContentBlock) -> bool {
 /// list.
 fn object_list(value: Option<&Value>) -> Vec<Value> {
     value.and_then(Value::as_array).into_iter().flatten().filter(|v| v.is_object()).cloned().collect()
+}
+
+/// What of an Anthropic `thinking` the domain does not model, named on a
+/// translation: a type other than `enabled` / `adaptive` / `disabled` (the
+/// parser reads `between_tools` as no reasoning request), a `display` other
+/// than `summarized` / `omitted` (`updates`), and any other member
+/// (`block_binding`). The type's depth and `budget_tokens` are modelled.
+fn anthropic_thinking_not_carried(thinking: &Value) -> Vec<String> {
+    let Some(members) = thinking.as_object() else { return Vec::new() };
+    members
+        .iter()
+        .filter(|(k, v)| !asks_nothing(v) && k.as_str() != "budget_tokens")
+        .filter(|(k, v)| match k.as_str() {
+            "type" => !matches!(v.as_str(), Some("enabled" | "adaptive" | "disabled")),
+            "display" => !matches!(v.as_str(), Some("summarized" | "omitted")),
+            _ => true,
+        })
+        .map(|(k, v)| match v.as_str() {
+            Some(word) if matches!(k.as_str(), "type" | "display") => format!("parameter thinking.{k} {word}"),
+            _ => format!("parameter thinking.{k}"),
+        })
+        .collect()
 }
 
 fn extract_text_content(content: &MessageContent) -> String {
@@ -2231,7 +2273,7 @@ fn anthropic_tool_result_content(content: &Option<ToolResultContent>) -> Vec<Dom
                     citations: block_citations(extra),
                 },
                 ToolResultBlock::Image { source, cache_control, .. } => anthropic_image(source, cache_control),
-                ToolResultBlock::Document { source, title, context, citations, cache_control } => {
+                ToolResultBlock::Document { source, title, context, citations, cache_control, .. } => {
                     anthropic_document(source, title, context, citations, cache_control)
                 }
                 ToolResultBlock::Unknown(v) => {
@@ -2242,18 +2284,21 @@ fn anthropic_tool_result_content(content: &Option<ToolResultContent>) -> Vec<Dom
     }
 }
 
-/// The members of an Anthropic message's blocks the domain does not model —
-/// a text's `citations`, a call's `caller`, a tool result's `toolset_name`, an
-/// image's `transformations` — each as a [`DomainRequest::history_parts`]
-/// entry, so a walk that leaves them behind names them.
+/// The members of an Anthropic message and of its blocks the domain does not
+/// model — a system message's `output_config` (per-message effort) and
+/// `clear_at`, a text's `citations`, a call's `caller`, a tool result's
+/// `status` and `toolset_name`, an image's `transformations` — each as a
+/// [`DomainRequest::history_parts`] entry, so a walk that leaves them behind
+/// names them.
 pub(crate) fn anthropic_history_parts(msg: &AnthropicMessage) -> Vec<Value> {
-    let AnthropicContent::Blocks(blocks) = &msg.content else {
-        return Vec::new();
-    };
     let role = msg.role.as_str();
     let mut out = Vec::new();
     let mut members = |extra: &BTreeMap<String, Value>| {
         out.extend(extra.iter().filter(|(k, v)| member_is_lost(k, v)).map(|(k, _)| history_entry(role, k)));
+    };
+    members(&msg.extra);
+    let AnthropicContent::Blocks(blocks) = &msg.content else {
+        return out;
     };
     // A document by file reference is read as a file, which keeps no
     // context or citation settings; a content document's texts are read as
@@ -2273,17 +2318,33 @@ pub(crate) fn anthropic_history_parts(msg: &AnthropicMessage) -> Vec<Value> {
     let mut files = Vec::new();
     for block in blocks {
         match block {
-            ContentBlock::Text { extra, .. } | ContentBlock::ToolUse { extra, .. } | ContentBlock::Image { extra, .. } => {
+            ContentBlock::Text { extra, .. } | ContentBlock::ToolUse { extra, .. } | ContentBlock::Thinking { extra, .. } => {
                 members(extra)
             }
-            ContentBlock::Document { source, context, citations, .. } => files.extend(file_members(source, context, citations)),
+            // An image's or a document's source members beside its data (any
+            // the API adds) reach no other protocol: named like the block's.
+            ContentBlock::Image { source, extra, .. } => {
+                members(extra);
+                members(&source.extra);
+            }
+            ContentBlock::Document { source, context, citations, extra, .. } => {
+                members(extra);
+                members(&source.extra);
+                files.extend(file_members(source, context, citations))
+            }
             ContentBlock::ToolResult { content, extra, .. } => {
                 members(extra);
                 if let Some(ToolResultContent::Blocks(inner)) = content {
                     for b in inner {
                         match b {
-                            ToolResultBlock::Text { extra, .. } | ToolResultBlock::Image { extra, .. } => members(extra),
-                            ToolResultBlock::Document { source, context, citations, .. } => {
+                            ToolResultBlock::Text { extra, .. } => members(extra),
+                            ToolResultBlock::Image { source, extra, .. } => {
+                                members(extra);
+                                members(&source.extra);
+                            }
+                            ToolResultBlock::Document { source, context, citations, extra, .. } => {
+                                members(extra);
+                                members(&source.extra);
                                 files.extend(file_members(source, context, citations))
                             }
                             _ => {}
@@ -2291,21 +2352,29 @@ pub(crate) fn anthropic_history_parts(msg: &AnthropicMessage) -> Vec<Value> {
                     }
                 }
             }
-            _ => {}
+            ContentBlock::Unknown(_) => {}
         }
     }
     out.extend(files);
     out
 }
 
-/// Whether leaving out an Anthropic block's member `key` loses something: not
-/// when it asks nothing ([`asks_nothing`]), nor for a call's `caller` at the
-/// spec's default, `{"type": "direct"}` — the model called it, as every call
-/// on every other protocol is called; Anthropic states it on every call of an
-/// answer, so a client sends it back on every call. The one test of every
-/// reader of the blocks' `extra` maps.
+/// Whether leaving out an Anthropic message's or block's member `key` loses
+/// something: not when it asks nothing ([`asks_nothing`]), nor at the spec's
+/// default — a call's `caller: {"type": "direct"}` (the model called it, as
+/// every call on every other protocol is called; Anthropic states it on every
+/// call of an answer, so a client sends it back on every call), a tool
+/// result's `status: "completed"`, a system message's `clear_at: "never"` (a
+/// walk folds the message into the system channel, where it stays). The one
+/// test of every reader of the messages' and blocks' `extra` maps.
 pub(crate) fn member_is_lost(key: &str, value: &Value) -> bool {
-    !asks_nothing(value) && !(key == "caller" && value.get("type").and_then(Value::as_str) == Some("direct"))
+    !asks_nothing(value)
+        && !match key {
+            "caller" => value.get("type").and_then(Value::as_str) == Some("direct"),
+            "status" => value.as_str() == Some("completed"),
+            "clear_at" => value.as_str() == Some("never"),
+            _ => false,
+        }
 }
 
 /// The members of an Anthropic system prompt's blocks beside their text (a
@@ -2473,11 +2542,13 @@ fn domain_content_to_text(blocks: &[DomainContentBlock]) -> String {
 // ─── from_anthropic helpers ───
 
 fn convert_anthropic_message(msg: &AnthropicMessage, out: &mut Vec<DomainMessage>) {
+    // A system message keeps its own members (`DomainRole::System::members`).
+    let system = || DomainRole::System { members: msg.extra.clone() };
     match &msg.content {
         AnthropicContent::Text(text) => {
             let role = match msg.role.as_str() {
                 "assistant" => DomainRole::Assistant,
-                "system" => DomainRole::System,
+                "system" => system(),
                 _ => DomainRole::User,
             };
             out.push(DomainMessage {
@@ -2523,7 +2594,7 @@ fn convert_anthropic_message(msg: &AnthropicMessage, out: &mut Vec<DomainMessage
                         }
                         ContentBlock::Thinking {
                             thinking,
-                            signature,
+                            signature, ..
                         } => {
                             // The gateway's own placeholder, or an empty
                             // signature, seals nothing Anthropic would verify:
@@ -2585,7 +2656,7 @@ fn convert_anthropic_message(msg: &AnthropicMessage, out: &mut Vec<DomainMessage
                             title,
                             context,
                             citations,
-                            cache_control,
+                            cache_control, ..
                         } => user_content.push(anthropic_document(source, title, context, citations, cache_control)),
                         ContentBlock::Unknown(v) => {
                             let block = detect_synthetic_block(v)
@@ -2617,13 +2688,15 @@ fn convert_anthropic_message(msg: &AnthropicMessage, out: &mut Vec<DomainMessage
                         }
                     }
                 }
-                if !user_content.is_empty() {
+                // A system message that only sets members (Claude Code's
+                // effort-only message after a compaction: `content: []`)
+                // carries nothing else: kept, so the Anthropic walk
+                // re-rendering the client's request sends it back where it
+                // was; every other walk has no text of it to fold.
+                let members_only = msg.role == "system" && !msg.extra.is_empty();
+                if !user_content.is_empty() || members_only {
                     out.push(DomainMessage {
-                        role: if msg.role == "system" {
-                            DomainRole::System
-                        } else {
-                            DomainRole::User
-                        },
+                        role: if msg.role == "system" { system() } else { DomainRole::User },
                         content: user_content,
                     });
                 }
@@ -3095,7 +3168,7 @@ fn settle_responses_breakpoints(
         DomainContentBlock::Unknown { .. } => b.marker_breakpoint().is_some(),
         b => b.breakpoint().is_some() && !b.anthropic_leaves_out(in_tool),
     };
-    let counted = |m: &DomainMessage| !matches!(m.role, DomainRole::System);
+    let counted = |m: &DomainMessage| !matches!(m.role, DomainRole::System { .. });
     let in_tool = |m: &DomainMessage| matches!(m.role, DomainRole::Tool { .. });
     let total: usize = messages
         .iter()
@@ -3108,7 +3181,7 @@ fn settle_responses_breakpoints(
         let role = match message.role {
             DomainRole::User => "user",
             DomainRole::Assistant => "assistant",
-            DomainRole::System => "system",
+            DomainRole::System { .. } => "system",
             DomainRole::Tool { .. } => "tool",
         };
         for block in &mut message.content {
@@ -3323,7 +3396,7 @@ fn parse_responses_content_part(part: &Value) -> DomainContentBlock {
 fn message_role_to_domain(role: &str) -> DomainRole {
     match role {
         "assistant" => DomainRole::Assistant,
-        "system" | "developer" => DomainRole::System,
+        "system" | "developer" => DomainRole::system(),
         _ => DomainRole::User,
     }
 }
@@ -3837,7 +3910,7 @@ fn anthropic_conversation(items: &[AnthropicMessage]) -> Vec<DomainMessage> {
                             citations: block_citations(extra),
                         },
                         ContentBlock::Image { source, cache_control, .. } => anthropic_image(source, cache_control),
-                        ContentBlock::Document { source, title, context, citations, cache_control } => {
+                        ContentBlock::Document { source, title, context, citations, cache_control, .. } => {
                             anthropic_document(source, title, context, citations, cache_control)
                         }
                         ContentBlock::Unknown(v) => {
@@ -3915,7 +3988,7 @@ fn chat_conversation(items: &[Message]) -> ChatConversation {
                 system_prompt_parts.push(text);
             } else {
                 messages.push(DomainMessage {
-                    role: DomainRole::System,
+                    role: DomainRole::system(),
                     content: vec![DomainContentBlock::Text {
                         text,
                         cache_control: None,
@@ -5102,8 +5175,8 @@ fn tool_result_block_of(block: ContentBlock) -> ToolResultBlock {
     match block {
         ContentBlock::Text { text, cache_control, extra } => ToolResultBlock::Text { text, cache_control, extra },
         ContentBlock::Image { source, cache_control, extra } => ToolResultBlock::Image { source, cache_control, extra },
-        ContentBlock::Document { source, title, context, citations, cache_control } => {
-            ToolResultBlock::Document { source, title, context, citations, cache_control }
+        ContentBlock::Document { source, title, context, citations, cache_control, extra } => {
+            ToolResultBlock::Document { source, title, context, citations, cache_control, extra }
         }
         ContentBlock::Unknown(v) => ToolResultBlock::Unknown(v),
         other => ToolResultBlock::Unknown(serde_json::to_value(other).unwrap_or(Value::Null)),
@@ -5169,7 +5242,7 @@ fn domain_to_anthropic_user_blocks(blocks: &[DomainContentBlock]) -> Vec<Content
                 nested_content,
                 // Named where it is lost (`not_carried_to`).
                 detail: _,
-            } => Some(ContentBlock::Document {
+            } => Some(ContentBlock::Document { extra: Default::default(),
                 source: domain_to_doc_source(data, media_type, nested_content),
                 title: anthropic_document_title(title.as_deref()),
                 context: context.clone(),
@@ -5205,7 +5278,7 @@ fn domain_to_anthropic_user_blocks(blocks: &[DomainContentBlock]) -> Vec<Content
                 let is_image = media_type.as_deref().is_some_and(|m| m.starts_with("image/"));
                 if let Some(fid) = file_id {
                     // The Files API source is `{type, file_id}`: no media type.
-                    let source = ImageSource {
+                    let source = ImageSource { extra: Default::default(),
                         r#type: "file".to_string(),
                         media_type: String::new(),
                         data: String::new(),
@@ -5216,7 +5289,7 @@ fn domain_to_anthropic_user_blocks(blocks: &[DomainContentBlock]) -> Vec<Content
                     if is_image {
                         Some(ContentBlock::Image { source, cache_control: cache_control.clone(), extra: BTreeMap::new() })
                     } else {
-                        Some(ContentBlock::Document {
+                        Some(ContentBlock::Document { extra: Default::default(),
                             source,
                             title: anthropic_document_title(filename.as_deref()),
                             context: None,
@@ -5225,7 +5298,7 @@ fn domain_to_anthropic_user_blocks(blocks: &[DomainContentBlock]) -> Vec<Content
                         })
                     }
                 } else if let Some(u) = url {
-                    let source = ImageSource {
+                    let source = ImageSource { extra: Default::default(),
                         r#type: "url".to_string(),
                         media_type: String::new(),
                         data: String::new(),
@@ -5236,7 +5309,7 @@ fn domain_to_anthropic_user_blocks(blocks: &[DomainContentBlock]) -> Vec<Content
                     if is_image {
                         Some(ContentBlock::Image { source, cache_control: cache_control.clone(), extra: BTreeMap::new() })
                     } else {
-                        Some(ContentBlock::Document {
+                        Some(ContentBlock::Document { extra: Default::default(),
                             source,
                             title: anthropic_document_title(filename.as_deref()),
                             context: None,
@@ -5260,7 +5333,7 @@ fn domain_to_anthropic_user_blocks(blocks: &[DomainContentBlock]) -> Vec<Content
 /// Build an `ImageSource` from domain image data.
 fn domain_to_image_source(data: &str, media_type: &str) -> ImageSource {
     if media_type == "image/url" {
-        ImageSource {
+        ImageSource { extra: Default::default(),
             r#type: "url".to_string(),
             media_type: String::new(),
             data: String::new(),
@@ -5269,7 +5342,7 @@ fn domain_to_image_source(data: &str, media_type: &str) -> ImageSource {
             content: None,
         }
     } else {
-        ImageSource {
+        ImageSource { extra: Default::default(),
             r#type: "base64".to_string(),
             // Clients write `image/jpg`; Anthropic lists `image/jpeg` alone.
             media_type: if media_type == "image/jpg" { "image/jpeg" } else { media_type }.to_string(),
@@ -5286,7 +5359,7 @@ fn domain_to_doc_source(data: &str, media_type: &str, nested_content: &Option<Va
     if let Some(nc) = nested_content {
         // Nested content blocks — deserialize back to ContentBlock array
         let blocks: Option<Vec<ContentBlock>> = serde_json::from_value(nc.clone()).ok();
-        return ImageSource {
+        return ImageSource { extra: Default::default(),
             r#type: "content".to_string(),
             media_type: String::new(),
             data: String::new(),
@@ -5296,7 +5369,7 @@ fn domain_to_doc_source(data: &str, media_type: &str, nested_content: &Option<Va
         };
     }
     if media_type == "document/url" {
-        ImageSource {
+        ImageSource { extra: Default::default(),
             r#type: "url".to_string(),
             media_type: String::new(),
             data: String::new(),
@@ -5307,7 +5380,7 @@ fn domain_to_doc_source(data: &str, media_type: &str, nested_content: &Option<Va
     } else if media_type.starts_with("text/") {
         // Anthropic's `text` document source is defined with media type
         // `text/plain`, so every text flavour normalises onto it here.
-        ImageSource {
+        ImageSource { extra: Default::default(),
             r#type: "text".to_string(),
             media_type: "text/plain".to_string(),
             data: data.to_string(),
@@ -5317,7 +5390,7 @@ fn domain_to_doc_source(data: &str, media_type: &str, nested_content: &Option<Va
         }
     } else {
         // base64 (e.g. application/pdf)
-        ImageSource {
+        ImageSource { extra: Default::default(),
             r#type: "base64".to_string(),
             media_type: media_type.to_string(),
             data: data.to_string(),
@@ -5410,11 +5483,11 @@ fn domain_to_anthropic_assistant_blocks(blocks: &[DomainContentBlock], rerenders
             // unsealed ([`DomainRequest::final_assistant_turn_is_sealed`]). A
             // re-render of the client's own request keeps it as sent.
             DomainContentBlock::Thinking { thinking, signature, .. } => match b.signed_for(ApiVersion::AnthropicMessages) {
-                Some(verified) => Some(ContentBlock::Thinking {
+                Some(verified) => Some(ContentBlock::Thinking { extra: Default::default(),
                     thinking: thinking.clone(),
                     signature: Some(verified.to_string()),
                 }),
-                None if rerenders_client_request => Some(ContentBlock::Thinking {
+                None if rerenders_client_request => Some(ContentBlock::Thinking { extra: Default::default(),
                     thinking: thinking.clone(),
                     signature: signature.clone(),
                 }),
@@ -5443,6 +5516,10 @@ fn is_redacted_thinking(value: &Value) -> bool {
 /// A message of the Anthropic walk's conversation — see
 /// [`DomainRequest::anthropic_groups`]. Indices are into `messages`.
 enum AnthropicGroup {
+    /// An in-array system message rendered where the client put it — only on
+    /// a re-render of the client's own request
+    /// ([`UpstreamFacts::rerenders_client_request`]).
+    System(usize),
     User(usize),
     Assistant(usize),
     ToolResults { tools: std::ops::Range<usize>, user: Option<usize> },
@@ -5877,7 +5954,7 @@ impl DomainRequest {
         let last = self.messages.iter().rposition(|m| match m.role {
             DomainRole::User => !m.content.is_empty(),
             DomainRole::Tool { .. } => true,
-            DomainRole::System | DomainRole::Assistant => false,
+            DomainRole::System { .. } | DomainRole::Assistant => false,
         });
         let Some(start) = last.map(|l| l + 1) else {
             return usize::MAX;
@@ -6141,7 +6218,7 @@ impl DomainRequest {
         let in_messages = self.messages.iter().map(|m| {
             let blocks: usize = m.content.iter().map(DomainContentBlock::breakpoints).sum();
             match (&m.role, target) {
-                (DomainRole::System, ApiVersion::AnthropicMessages) => blocks,
+                (DomainRole::System { .. }, ApiVersion::AnthropicMessages) => blocks,
                 (role, ApiVersion::AnthropicMessages) => {
                     let in_tool_result = matches!(role, DomainRole::Tool { .. });
                     m.content.iter().filter(|b| b.breakpoint().is_some() && b.anthropic_leaves_out(in_tool_result)).count()
@@ -6209,6 +6286,21 @@ impl DomainRequest {
         out.extend(counted(
             std::iter::repeat_n(String::new(), self.breakpoints_not_carried(target)),
             |_| "prompt cache breakpoint".to_string(),
+        ));
+        // Every walk but a re-render to Anthropic, which sends the message in
+        // place (`AnthropicGroup::System`), folds an in-array system message
+        // into the system channel as its text (`in_array_system_text`): any
+        // other part of it — an Anthropic `tool_addition` / `tool_removal` —
+        // is named once per kind, with how many.
+        let folds_system_messages = !(target == ApiVersion::AnthropicMessages && self.upstream.rerenders_client_request);
+        out.extend(counted(
+            self.messages
+                .iter()
+                .filter(|m| folds_system_messages && matches!(m.role, DomainRole::System { .. }))
+                .flat_map(|m| &m.content)
+                .filter(|b| !matches!(b, DomainContentBlock::Text { .. }))
+                .map(|b| media_block_kind(b).to_string()),
+            |kind| format!("{kind} in a system message"),
         ));
         // Only Gemini signs a call, so every other walk leaves its signature
         // behind (`DomainContentBlock::ToolUse`).
@@ -6354,9 +6446,29 @@ impl DomainRequest {
                 && matches!(target, ApiVersion::ChatCompletions | ApiVersion::Responses)
         };
         out.extend(self.extra.iter().filter(|(k, _)| !carried(k)).flat_map(|(k, v)| extra_not_carried(k, v)));
-        // History parts no walk renders, named once per kind and role.
+        // History parts no walk renders, named once per kind and role — but
+        // for a system message's own members where the walk sends the message
+        // in place with them (a re-render to Anthropic, `AnthropicGroup::System`).
+        let members_in_place: std::collections::HashSet<&str> = if target == ApiVersion::AnthropicMessages && self.upstream.rerenders_client_request {
+            self.messages
+                .iter()
+                .filter_map(|m| match &m.role {
+                    DomainRole::System { members } => Some(members.keys().map(String::as_str)),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         out.extend(counted(
-            self.history_parts.iter().map(|entry| {
+            self.history_parts
+                .iter()
+                .filter(|entry| {
+                    !(entry.get("role").and_then(Value::as_str) == Some("system")
+                        && entry.get("kind").and_then(Value::as_str).is_some_and(|k| members_in_place.contains(k)))
+                })
+                .map(|entry| {
                 let role = entry.get("role").and_then(Value::as_str).unwrap_or("?");
                 format!(
                     "{} on {} {role} message",
@@ -6624,7 +6736,10 @@ impl DomainRequest {
 
     /// The domain's messages as the Anthropic walk groups them, one entry per
     /// message it can send: an in-array `System` message goes to the `system`
-    /// field instead, and a run of `Tool` messages together with the `User`
+    /// field instead — except on a re-render of the client's own request,
+    /// which sends it where the client put it, with its own members
+    /// (`DomainRole::System::members`: a per-message effort, a `clear_at`),
+    /// which the system field has no place for — and a run of `Tool` messages together with the `User`
     /// message right after it is ONE user message of `tool_result` blocks and
     /// the user's own. Read by the walk and by every rule about which turn a
     /// request continues ([`Self::final_assistant_turn_is_sealed`]), so the two
@@ -6635,7 +6750,12 @@ impl DomainRequest {
         let mut i = 0;
         while i < self.messages.len() {
             match &self.messages[i].role {
-                DomainRole::System => i += 1,
+                DomainRole::System { .. } => {
+                    if self.upstream.rerenders_client_request {
+                        groups.push(AnthropicGroup::System(i));
+                    }
+                    i += 1;
+                }
                 DomainRole::User => {
                     groups.push(AnthropicGroup::User(i));
                     i += 1;
@@ -6893,7 +7013,8 @@ impl DomainRequest {
             tools
                 .iter()
                 .map(|t| DomainTool {
-                    name: t.name.clone(),
+                    // A toolset, declared without a name, is called by its type.
+                    name: t.label().to_string(),
                     description: t.description.clone(),
                     parameters: t.input_schema.clone(),
                     cache_control: t.cache_control.clone(),
@@ -7298,7 +7419,7 @@ impl DomainRequest {
     fn in_array_system_text(&self) -> Vec<String> {
         self.messages
             .iter()
-            .filter(|m| matches!(m.role, DomainRole::System))
+            .filter(|m| matches!(m.role, DomainRole::System { .. }))
             .map(|m| domain_content_to_text(&m.content))
             .filter(|t| !t.is_empty())
             .collect()
@@ -7406,7 +7527,7 @@ impl DomainRequest {
                         });
                     }
                 }
-                DomainRole::System => {
+                DomainRole::System { .. } => {
                     // Already folded into the leading system message by
                     // `render_system_channel` — emitting it here as well would
                     // both duplicate the text and put a `system` message past
@@ -7689,7 +7810,7 @@ impl DomainRequest {
                         "content": content_val
                     }));
                 }
-                DomainRole::System => {
+                DomainRole::System { .. } => {
                     // Already folded into `instructions` by
                     // `render_system_channel`; see the comment there.
                 }
@@ -7972,11 +8093,29 @@ impl DomainRequest {
             ),
         });
 
-        // One Anthropic message per group of the walk's own grouping.
-        let system_extra = self.in_array_system_text();
+        // One Anthropic message per group of the walk's own grouping. A
+        // re-render sends the in-array system messages in place (their group),
+        // so it folds none.
+        let system_extra = if self.upstream.rerenders_client_request { Vec::new() } else { self.in_array_system_text() };
         let mut anthropic_messages = Vec::new();
         for group in self.anthropic_groups() {
             let (role, blocks) = match group {
+                AnthropicGroup::System(i) => {
+                    let message = &self.messages[i];
+                    let blocks = domain_to_anthropic_user_blocks(&self.user_content(&message.content, ApiVersion::AnthropicMessages));
+                    let members = match &message.role {
+                        DomainRole::System { members } => members.clone(),
+                        _ => BTreeMap::new(),
+                    };
+                    // An effort-only message (`content: []`) is sent as
+                    // written: its members are what it says.
+                    if !blocks.is_empty() || !members.is_empty() {
+                        let mut sent = AnthropicMessage::new("system", AnthropicContent::Blocks(blocks));
+                        sent.extra = members;
+                        anthropic_messages.push(sent);
+                    }
+                    continue;
+                }
                 AnthropicGroup::User(i) => ("user", domain_to_anthropic_user_blocks(&self.user_content(&self.messages[i].content, ApiVersion::AnthropicMessages))),
                 AnthropicGroup::Assistant(i) => {
                     ("assistant", domain_to_anthropic_assistant_blocks(&self.messages[i].content, self.upstream.rerenders_client_request))
@@ -8002,10 +8141,7 @@ impl DomainRequest {
                 }
             };
             if !blocks.is_empty() {
-                anthropic_messages.push(AnthropicMessage {
-                    role: role.to_string(),
-                    content: AnthropicContent::Blocks(blocks),
-                });
+                anthropic_messages.push(AnthropicMessage::new(role, AnthropicContent::Blocks(blocks)));
             }
         }
 
@@ -8051,7 +8187,9 @@ impl DomainRequest {
                         extra.insert("strict".to_string(), Value::Bool(true));
                     }
                     AnthropicTool {
-                        name: t.name.clone(),
+                        // An entry called by its type was declared without a
+                        // name (a toolset): it is sent without one.
+                        name: if t.server_type.as_deref() == Some(t.name.as_str()) { String::new() } else { t.name.clone() },
                         description: t.description.clone(),
                         // A server tool declares none; a client tool must.
                         input_schema: t.server_type.is_none().then(|| anthropic_input_schema(t.parameters.as_ref()).0),
@@ -8310,7 +8448,7 @@ impl DomainRequest {
         let mut i = 0;
         while i < self.messages.len() {
             match &self.messages[i].role {
-                DomainRole::System => {
+                DomainRole::System { .. } => {
                     // Collected up-front by `in_array_system_text`, folded into
                     // `systemInstruction` below.
                     i += 1;
@@ -8643,7 +8781,7 @@ impl DomainRequest {
                         let text = m.content.as_ref().map(extract_text_content).unwrap_or_default();
                         (!text.is_empty())
                             .then(|| DomainMessage {
-                                role: DomainRole::System,
+                                role: DomainRole::system(),
                                 content: vec![DomainContentBlock::Text { text, cache_control: None, citations: Vec::new() }],
                             })
                             .into_iter()
@@ -9628,7 +9766,7 @@ mod tests {
         }"#).unwrap();
         let dr = DomainRequest::from_anthropic(&req);
         assert_eq!(dr.messages.len(), 2);
-        assert_matches!(dr.messages[0].role, DomainRole::System);
+        assert_matches!(dr.messages[0].role, DomainRole::System { .. });
         assert_eq!(
             domain_content_to_text(&dr.messages[0].content),
             "Available skills: review-pr, commit"
@@ -9651,7 +9789,7 @@ mod tests {
         }"#).unwrap();
         let dr = DomainRequest::from_anthropic(&req);
         assert_eq!(dr.messages.len(), 2);
-        assert_matches!(dr.messages[0].role, DomainRole::System);
+        assert_matches!(dr.messages[0].role, DomainRole::System { .. });
         assert_eq!(domain_content_to_text(&dr.messages[0].content), "skill list");
     }
 
@@ -9668,8 +9806,8 @@ mod tests {
         }"#).unwrap();
         let dr = DomainRequest::from_responses(&req);
         assert_eq!(dr.messages.len(), 3);
-        assert_matches!(dr.messages[0].role, DomainRole::System);
-        assert_matches!(dr.messages[1].role, DomainRole::System);
+        assert_matches!(dr.messages[0].role, DomainRole::System { .. });
+        assert_matches!(dr.messages[1].role, DomainRole::System { .. });
         assert_matches!(dr.messages[2].role, DomainRole::User);
     }
 
@@ -9686,7 +9824,7 @@ mod tests {
             ]
         }"#).unwrap();
         let dr = DomainRequest::from_responses(&req);
-        assert_matches!(dr.messages[0].role, DomainRole::System);
+        assert_matches!(dr.messages[0].role, DomainRole::System { .. });
         assert_eq!(domain_content_to_text(&dr.messages[0].content), "raw sys");
         assert_matches!(dr.messages[1].role, DomainRole::User);
     }
@@ -9746,7 +9884,7 @@ mod tests {
             Some(DomainSystemPrompt::Text(t)) if t == "Base prompt.");
         assert_eq!(dr.messages.len(), 3);
         assert_matches!(dr.messages[0].role, DomainRole::User);
-        assert_matches!(dr.messages[1].role, DomainRole::System);
+        assert_matches!(dr.messages[1].role, DomainRole::System { .. });
         assert_eq!(domain_content_to_text(&dr.messages[1].content), "Mid-conversation note.");
         assert_matches!(dr.messages[2].role, DomainRole::User);
     }
@@ -9756,7 +9894,7 @@ mod tests {
         let dr = DomainRequest {
             messages: vec![
                 DomainMessage {
-                    role: DomainRole::System,
+                    role: DomainRole::system(),
                     content: vec![DomainContentBlock::Text {
                         text: "skill catalog".into(),
                         cache_control: None,
@@ -9787,7 +9925,7 @@ mod tests {
         // request already has.
         let dr = DomainRequest {
             messages: vec![DomainMessage {
-                role: DomainRole::System,
+                role: DomainRole::system(),
                 content: vec![DomainContentBlock::Text {
                     text: "skill catalog".into(),
                     cache_control: None,
@@ -10635,7 +10773,7 @@ mod tests {
             messages: vec![
                 text_msg(DomainRole::User, "first"),
                 text_msg(DomainRole::Assistant, "ok"),
-                text_msg(DomainRole::System, "Extra."),
+                text_msg(DomainRole::system(), "Extra."),
                 text_msg(DomainRole::User, "second"),
             ],
             ..empty_domain_request()
@@ -10658,7 +10796,7 @@ mod tests {
         let dr = DomainRequest {
             system_prompt: Some(DomainSystemPrompt::Text("Base.".into())),
             messages: vec![
-                text_msg(DomainRole::System, "Skills."),
+                text_msg(DomainRole::system(), "Skills."),
                 text_msg(DomainRole::User, "hi"),
             ],
             ..empty_domain_request()
@@ -10703,7 +10841,7 @@ mod tests {
                         citations: Vec::new(),
                     }],
                 },
-                text_msg(DomainRole::System, "note"),
+                text_msg(DomainRole::system(), "note"),
                 text_msg(DomainRole::User, "thanks"),
             ],
             ..empty_domain_request()
@@ -10727,7 +10865,7 @@ mod tests {
             system_prompt: Some(DomainSystemPrompt::Text("Base.".into())),
             messages: vec![
                 text_msg(DomainRole::User, "first"),
-                text_msg(DomainRole::System, "Extra."),
+                text_msg(DomainRole::system(), "Extra."),
             ],
             ..empty_domain_request()
         };
@@ -10752,7 +10890,7 @@ mod tests {
             system_prompt: Some(DomainSystemPrompt::Text("Base.".into())),
             messages: vec![
                 DomainMessage {
-                    role: DomainRole::System,
+                    role: DomainRole::system(),
                     content: vec![DomainContentBlock::Text {
                         text: "Extra.".into(),
                         cache_control: None,
@@ -10784,7 +10922,7 @@ mod tests {
     fn test_to_gemini_folds_system_message_into_system_instruction() {
         let dr = DomainRequest {
             messages: vec![DomainMessage {
-                role: DomainRole::System,
+                role: DomainRole::system(),
                 content: vec![DomainContentBlock::Text {
                     text: "Extra system.".into(),
                     cache_control: None,
@@ -17162,7 +17300,7 @@ mod tests {
             ..empty_domain_request()
         };
         let then_system = DomainRequest {
-            messages: vec![text_msg(DomainRole::User, "q"), assistant.clone(), text_msg(DomainRole::System, "s")],
+            messages: vec![text_msg(DomainRole::User, "q"), assistant.clone(), text_msg(DomainRole::system(), "s")],
             ..empty_domain_request()
         };
         let followed = DomainRequest {
@@ -17825,5 +17963,210 @@ mod tests {
         assert!(serde_json::to_string(&wire).unwrap().contains("here it is"), "{wire}");
         let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
         assert_eq!(chat["messages"][2]["role"], "tool", "{chat}");
+    }
+
+    // ── Anthropic message-level members and spec members, on a translation ──
+
+    /// Claude Code's request: at index 1 a system message setting the effort,
+    /// with its text blocks or (after a compaction) effort-only, then a text
+    /// system message. The per-message effort reaches no other protocol, so it
+    /// is named; the text folds into the system channel, and no walk sends an
+    /// empty system message.
+    #[test]
+    fn a_per_message_effort_is_named_and_never_an_empty_system_message() {
+        let text = |t: &str| serde_json::json!({"type": "text", "text": t});
+        for content in [serde_json::json!([text("Skills."), text("Memory."), text("Env."), text("Date.")]), serde_json::json!([])] {
+            let dr = DomainRequest::from_anthropic(&anthropic(serde_json::json!({"messages": [
+                {"role": "user", "content": "Summarize."},
+                {"role": "system", "content": content, "output_config": {"effort": "medium"}},
+                {"role": "assistant", "content": [text("Done.")]},
+                {"role": "user", "content": [text("Continue.")]},
+                {"role": "system", "content": [text("Compacted.")]},
+            ]})));
+            let folded = content.as_array().unwrap().len() == 4;
+            for target in [ApiVersion::ChatCompletions, ApiVersion::Responses, ApiVersion::GoogleGemini] {
+                assert_eq!(dr.not_carried_to(target, "m", true), ["output_config on a system message"], "{target:?}");
+            }
+            let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
+            let messages = chat["messages"].as_array().unwrap();
+            assert_eq!(messages.iter().filter(|m| m["role"] == "system").count(), 1, "{chat}");
+            let system = messages[0]["content"].as_str().unwrap();
+            assert!(system.contains("Compacted."), "{system}");
+            assert_eq!(system.contains("Skills."), folded, "{system}");
+            assert!(messages.iter().all(|m| m.get("output_config").is_none()), "{chat}");
+            let responses = serde_json::to_value(dr.to_responses()).unwrap();
+            assert!(responses["instructions"].as_str().unwrap().contains("Compacted."), "{responses}");
+            assert!(responses["input"].as_array().unwrap().iter().all(|i| i["role"] != "system"), "{responses}");
+            let gemini = serde_json::to_value(dr.to_gemini()).unwrap();
+            assert!(gemini["systemInstruction"].to_string().contains("Compacted."), "{gemini}");
+        }
+    }
+
+    /// A same-protocol re-render (a substitution round, the mixed-pending
+    /// splice) sends Claude Code's system messages back where the client put
+    /// them, with their own members: the per-message effort, a `clear_at`, an
+    /// effort-only message (`content: []`) — folded into `system`, each would
+    /// be lost without a word, and the effort-only one would vanish. The
+    /// gateway's appended turns follow them. A translation still folds.
+    #[test]
+    fn a_rerender_sends_system_messages_in_place_with_their_members() {
+        let text = |t: &str| serde_json::json!({"type": "text", "text": t});
+        for effort_content in [serde_json::json!([text("Skills.")]), serde_json::json!([])] {
+            let messages = serde_json::json!([
+                {"role": "user", "content": [text("Summarize.")]},
+                {"role": "system", "content": effort_content, "output_config": {"effort": "medium"}},
+                {"role": "assistant", "content": [text("Done.")]},
+                {"role": "user", "content": [text("Fetch the page.")]},
+                {"role": "system", "content": [text("Answer in French.")], "clear_at": "next_user_message"},
+            ]);
+            let mut dr = DomainRequest::from_anthropic(&anthropic(serde_json::json!({"system": "Be brief.", "messages": messages})));
+            dr.upstream.rerenders_client_request = true;
+            dr.append_assistant_tool_calls(None, &[RoundCall::unsigned("c1", "web_fetch", serde_json::json!({"url": "https://example.com"}))]);
+            dr.append_tool_results(&[("c1".to_string(), "page".to_string(), false)]);
+            let wire = serde_json::to_value(dr.to_anthropic()).unwrap();
+            let sent = wire["messages"].as_array().unwrap();
+            assert_eq!(&sent[..5], messages.as_array().unwrap().as_slice(), "{wire}");
+            assert_eq!(sent[5]["role"], "assistant", "{wire}");
+            assert_eq!(sent[6]["content"][0]["type"], "tool_result", "{wire}");
+            assert_eq!(wire["system"], "Be brief.", "{wire}");
+            let not_carried = dr.not_carried_to(ApiVersion::AnthropicMessages, "m", true);
+            assert!(not_carried.is_empty(), "{not_carried:?}");
+
+            // Control: a translation folds the text and sends no system message.
+            dr.upstream.rerenders_client_request = false;
+            let folded = serde_json::to_value(dr.to_anthropic()).unwrap();
+            assert!(folded["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"), "{folded}");
+            assert!(folded["system"].to_string().contains("Answer in French."), "{folded}");
+        }
+    }
+
+    /// A turn-scoped message folded into the system channel stays in force:
+    /// its `clear_at` is named. `"never"`, the default, asks nothing.
+    #[test]
+    fn a_turn_scoped_system_message_is_named_on_a_translation() {
+        let request = |clear_at: &str| {
+            DomainRequest::from_anthropic(&anthropic(serde_json::json!({"messages": [
+                {"role": "user", "content": "Review this."},
+                {"role": "system", "content": "Answer in French.", "clear_at": clear_at},
+            ]})))
+        };
+        assert_eq!(request("next_user_message").not_carried_to(ApiVersion::ChatCompletions, "m", true), ["clear_at on a system message"]);
+        assert!(request("never").not_carried_to(ApiVersion::ChatCompletions, "m", true).is_empty());
+    }
+
+    /// A system message's tool changes reach no other protocol: each is named
+    /// by its kind, its text still folds.
+    #[test]
+    fn a_system_messages_tool_blocks_are_named_on_a_translation() {
+        let dr = DomainRequest::from_anthropic(&anthropic(serde_json::json!({"messages": [
+            {"role": "user", "content": "Go."},
+            {"role": "system", "content": [
+                {"type": "text", "text": "Use the database now."},
+                {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {"name": "db_query", "input_schema": {"type": "object"}}}},
+                {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "get_weather"}},
+                {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "get_time"}},
+            ]},
+        ]})));
+        for target in [ApiVersion::ChatCompletions, ApiVersion::Responses, ApiVersion::GoogleGemini] {
+            assert_eq!(
+                dr.not_carried_to(target, "m", true),
+                ["tool_addition in a system message", "tool_removal in a system message (×2)"],
+                "{target:?}"
+            );
+        }
+        let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
+        assert!(chat["messages"][0]["content"].as_str().unwrap().contains("Use the database now."), "{chat}");
+    }
+
+    /// The toolsets, declared without a name, parse; on another protocol each
+    /// is a server tool it has no channel for.
+    #[test]
+    fn a_toolset_parses_and_is_named_on_a_translation() {
+        let dr = DomainRequest::from_anthropic(&anthropic(serde_json::json!({"tools": [
+            {"type": "computer_toolset_20260801", "configs": {"zoom": {"enabled": false}}},
+            {"type": "browser_toolset_20260801"},
+            {"type": "mcp_toolset", "mcp_server_name": "calendar"},
+            {"name": "read_file", "input_schema": {"type": "object"}},
+        ]})));
+        assert_eq!(
+            dr.not_carried_to(ApiVersion::ChatCompletions, "m", true),
+            ["server tool computer_toolset_20260801", "server tool browser_toolset_20260801", "server tool mcp_toolset"]
+        );
+        let chat = serde_json::to_value(dr.to_chat_completions()).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1, "{chat}");
+        // The Anthropic walk sends a toolset with no name, as declared.
+        let anthropic_tools = serde_json::to_value(dr.to_anthropic()).unwrap()["tools"].clone();
+        assert_eq!(anthropic_tools[0], serde_json::json!({"type": "computer_toolset_20260801"}));
+        assert_eq!(anthropic_tools[3]["name"], "read_file");
+    }
+
+    /// A call's `caller` and `toolset_name`, a running result's `status`, a
+    /// text's `citations` reach no other protocol: named. A direct caller and a
+    /// completed result ask nothing.
+    #[test]
+    fn a_blocks_spec_members_are_named_on_a_translation() {
+        let request = |caller: Value, status: &str| {
+            DomainRequest::from_anthropic(&anthropic(serde_json::json!({"messages": [
+                {"role": "user", "content": "Go."},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "Per the docs.", "citations": [{"type": "char_location", "cited_text": "x", "document_index": 0, "start_char_index": 0, "end_char_index": 1}]},
+                    {"type": "tool_use", "id": "c1", "name": "click", "input": {}, "caller": caller, "toolset_name": "computer"},
+                ]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok", "status": status}]},
+            ]})))
+        };
+        let named = request(serde_json::json!({"type": "code_execution_20260120", "tool_id": "srvtoolu_1"}), "running")
+            .not_carried_to(ApiVersion::ChatCompletions, "m", true);
+        for label in [
+            "citations on an assistant message",
+            "caller on an assistant message",
+            "toolset_name on an assistant message",
+            "status on a user message",
+        ] {
+            assert!(named.contains(&label.to_string()), "{label}: {named:?}");
+        }
+        let defaults = request(serde_json::json!({"type": "direct"}), "completed").not_carried_to(ApiVersion::ChatCompletions, "m", true);
+        assert!(!defaults.iter().any(|l| l.starts_with("caller") || l.starts_with("status")), "{defaults:?}");
+    }
+
+    /// An image's or a document's source members beside its data reach no
+    /// other protocol (Anthropic's image source defines none such as Chat's
+    /// `detail`, whose `auto`/`low`/`high`/`original` would be a guess): named,
+    /// at the top level and inside a tool result. A source with none names
+    /// nothing (the control).
+    #[test]
+    fn a_media_sources_members_are_named_on_a_translation() {
+        let image = |source_extra: Value| {
+            let mut source = serde_json::json!({"type": "url", "url": "https://example.com/a.png"});
+            source.as_object_mut().unwrap().extend(source_extra.as_object().unwrap().clone());
+            serde_json::json!({"type": "image", "source": source})
+        };
+        let named = |content: Value| {
+            DomainRequest::from_anthropic(&anthropic(serde_json::json!({"messages": [{"role": "user", "content": content}]})))
+                .not_carried_to(ApiVersion::ChatCompletions, "m", true)
+        };
+        assert!(named(serde_json::json!([image(serde_json::json!({"detail": "high"}))])).contains(&"detail on a user message".to_string()));
+        let in_result = serde_json::json!([{"type": "tool_result", "tool_use_id": "c1", "content": [
+            image(serde_json::json!({"crop": {"x": 1}})),
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "d", "pages": [1]}},
+        ]}]);
+        let names = named(in_result);
+        assert!(names.contains(&"crop on a user message".to_string()), "{names:?}");
+        assert!(names.contains(&"pages on a user message".to_string()), "{names:?}");
+        assert!(named(serde_json::json!([image(serde_json::json!({}))])).iter().all(|n| !n.ends_with("on a user message")));
+    }
+
+    /// `between_tools` and `display: "updates"` have no reading in the domain:
+    /// named on a translation; the modelled types and displays are not.
+    #[test]
+    fn an_unmodelled_thinking_is_named_on_a_translation() {
+        let named = |thinking: Value| {
+            DomainRequest::from_anthropic(&anthropic(serde_json::json!({"thinking": thinking})))
+                .not_carried_to(ApiVersion::ChatCompletions, "m", true)
+        };
+        assert_eq!(named(serde_json::json!({"type": "between_tools"})), ["parameter thinking.type between_tools"]);
+        assert_eq!(named(serde_json::json!({"type": "adaptive", "display": "updates"})), ["parameter thinking.display updates"]);
+        assert!(named(serde_json::json!({"type": "adaptive", "display": "omitted"})).is_empty());
+        assert!(named(serde_json::json!({"type": "enabled", "budget_tokens": 2048})).is_empty());
     }
 }

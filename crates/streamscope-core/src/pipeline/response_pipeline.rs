@@ -726,43 +726,27 @@ fn truncate_oldest_splice(
     true
 }
 
-/// Sum two `Usage` snapshots — used by the substitution agent loop to
-/// accumulate token counts across multiple upstream rounds. Each round's
-/// `Usage` event replaces `local_state.usage` (the per-round merge logic
-/// in `process_event` is replace-not-add); without an external accumulator
-/// only the final round's tokens land in audit/billing.
+/// The usage of a request that made the calls of `a`, then those of `b` (a
+/// substitution round after the rounds before it): `b`'s calls join `a`'s,
+/// each kept with its own counts and conditions — a fast round and a
+/// standard one are each priced as served. The request's counts are their
+/// sum ([`Usage::total`](crate::api::domain::Usage::total)).
 fn sum_usage(
     a: &crate::api::domain::Usage,
     b: &crate::api::domain::Usage,
 ) -> crate::api::domain::Usage {
-    // An absent count is "not reported", not zero, so a round that reports a
-    // sub-count must not have it erased by one that does not.
-    fn add(x: Option<u32>, y: Option<u32>) -> Option<u32> {
-        match (x, y) {
-            (Some(x), Some(y)) => Some(x.saturating_add(y)),
-            (Some(v), None) | (None, Some(v)) => Some(v),
-            (None, None) => None,
-        }
+    // A side that reported nothing — the accumulator before its first
+    // round — is no call.
+    if !a.reports_any() {
+        return b.clone();
     }
-    let prompt_tokens = a.prompt_tokens.saturating_add(b.prompt_tokens);
-    let completion_tokens = a.completion_tokens.saturating_add(b.completion_tokens);
-    crate::api::domain::Usage {
-        prompt_tokens,
-        completion_tokens,
-        reasoning_tokens: add(a.reasoning_tokens, b.reasoning_tokens),
-        cache_creation_tokens: add(a.cache_creation_tokens, b.cache_creation_tokens),
-        cache_creation_1h_tokens: add(a.cache_creation_1h_tokens, b.cache_creation_1h_tokens),
-        cache_read_tokens: add(a.cache_read_tokens, b.cache_read_tokens),
-        audio_prompt_tokens: add(a.audio_prompt_tokens, b.audio_prompt_tokens),
-        audio_completion_tokens: add(a.audio_completion_tokens, b.audio_completion_tokens),
-        audio_prompt_seconds: add(a.audio_prompt_seconds, b.audio_prompt_seconds),
-        // Derived from the summed `prompt + completion`, not a sum of the
-        // inputs' `total_tokens`. Some providers report a `total_tokens`
-        // that includes reasoning tokens; we stick to the billing-canonical
-        // `prompt + completion` so audit and per-tenant cost calculations
-        // stay consistent across providers.
-        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+    if !b.reports_any() {
+        return a.clone();
     }
+    let mut sum = a.clone();
+    sum.other_calls.push(crate::api::domain::Usage { other_calls: Vec::new(), ..b.clone() });
+    sum.other_calls.extend(b.other_calls.iter().cloned());
+    sum
 }
 
 // ─── Response Pipeline ──────────────────────────────────────────────────────
@@ -5036,15 +5020,7 @@ fn fold_cumulative_usage(state: &mut TransformState, cumulative: &mut Usage) {
 /// provider stated. The one fold, shared by every path that sums rounds, so
 /// they cannot disagree on a field.
 fn fold_earlier_rounds(state: &mut TransformState, earlier: &Usage) {
-    if earlier.prompt_tokens > 0
-        || earlier.completion_tokens > 0
-        || earlier.reasoning_tokens.is_some()
-        || earlier.cache_creation_tokens.is_some()
-        || earlier.cache_creation_1h_tokens.is_some()
-        || earlier.cache_read_tokens.is_some()
-    {
-        state.usage = sum_usage(earlier, &state.usage);
-    }
+    state.usage = sum_usage(earlier, &state.usage);
 }
 
 /// The fast path's output for one upstream frame and the domain events it
@@ -5539,7 +5515,7 @@ pub async fn finalize_audit(
     let total_cost = audit.cost;
     send_audit(&state.audit_tx, audit, &meta.request_id.to_string()).await;
 
-    let total_tokens = transform_state.usage.total_tokens;
+    let total_tokens = transform_state.usage.total().total_tokens;
     // Budget + TPM accrual are cheap in-memory increments on the fleet-counter
     // store — done inline; the cumulative is reported up on the next usage-sync
     // tick.
@@ -5733,7 +5709,9 @@ fn cached_events(entry: &crate::proxy::response_cache::CachedResponse) -> Vec<Do
     if !entry.text.is_empty() {
         events.push(DomainEvent::TextDelta(entry.text.clone()));
     }
-    events.push(DomainEvent::Usage(entry.usage.clone()));
+    // The request's counts (`Usage::total`): a stored answer that took
+    // several rounds states their sum, as its proxied row did.
+    events.push(DomainEvent::Usage(entry.usage.total()));
     events.push(DomainEvent::Done {
         finish_reason: entry.finish_reason.clone(),
         native_finish_reason: entry.native_finish_reason.clone(),
@@ -6170,7 +6148,7 @@ pub fn cache_store_payload(
     }
     // Zero completion tokens means the upstream never delivered a usable answer
     // (and would render as an error on the dashboard).
-    if ts.usage.completion_tokens == 0 {
+    if ts.usage.total().completion_tokens == 0 {
         return Err("zero_completion");
     }
     // The stored form carries assistant prose and reasoning only. A response
@@ -6192,6 +6170,19 @@ pub fn cache_store_payload(
     }
     if ts.image_generation_count > 0 {
         return Err("generated_media");
+    }
+    // A paused turn (Anthropic `pause_turn`, `compaction`) is not the whole
+    // answer, and the blocks it is continued from (a server tool's call, a
+    // compaction block) are not prose the stored form carries.
+    if matches!(ts.finish_reason, Some(FinishReason::Paused)) {
+        return Err("paused_turn");
+    }
+    // An answer the upstream made in several calls (a server-side compaction
+    // that went on to finish) reports each call's usage and holds a block
+    // (the compaction) the stored form cannot carry: a replay would state
+    // other usage than the answer did and drop that block.
+    if !ts.usage.other_calls.is_empty() {
+        return Err("several_calls");
     }
     if ts.accumulated_text.is_empty() {
         return Err("empty_response");
@@ -6230,7 +6221,7 @@ pub fn cache_store_payload(
                 &ts.accumulated_reasoning,
                 ts.finish_reason.as_ref(),
                 ts.native_finish_reason.as_deref(),
-                &ts.usage,
+                &ts.usage.total(),
                 upstream_model,
                 &meta.request_id,
             ),
@@ -6430,6 +6421,9 @@ pub fn extract_upstream_response(
                     audio_prompt_tokens: None,
                     audio_completion_tokens: None,
                     audio_prompt_seconds: None,
+                    web_search_requests: None,
+                    price_conditions: Default::default(),
+                    other_calls: Vec::new(),
                 }));
             }
             let status = crate::pipeline::translate::responses_answer_status(response_json);
@@ -6514,31 +6508,8 @@ pub fn extract_upstream_response(
             }
         }
         ApiVersion::AnthropicMessages => {
-            // Passthrough Anthropic: manually extract usage. Anthropic reports input_tokens
-            // as the non-cached portion (disjoint from cache_creation_input_tokens and
-            // cache_read_input_tokens); Domain Usage is inclusive, so sum the three.
             if let Some(usage_val) = response_json.get("usage") {
-                let input = usage_val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let completion = usage_val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let cache_creation = usage_val.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).map(|v| v as u32);
-                let cache_read = usage_val.get("cache_read_input_tokens").and_then(|v| v.as_u64()).map(|v| v as u32);
-                let cache_1h = usage_val
-                    .pointer("/cache_creation/ephemeral_1h_input_tokens")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32);
-                let prompt = input + cache_creation.unwrap_or(0) + cache_read.unwrap_or(0);
-                transform_state.process_event(&DomainEvent::Usage(Usage {
-                    prompt_tokens: prompt,
-                    completion_tokens: completion,
-                    reasoning_tokens: None,
-                    cache_creation_tokens: cache_creation,
-                    cache_creation_1h_tokens: cache_1h,
-                    cache_read_tokens: cache_read,
-                    total_tokens: prompt + completion,
-                    audio_prompt_tokens: None,
-                    audio_completion_tokens: None,
-                    audio_prompt_seconds: None,
-                }));
+                transform_state.process_event(&DomainEvent::Usage(crate::api::messages::usage_of(usage_val)));
             }
             // Extract stop_reason
             if let Some(reason) = response_json.get("stop_reason").and_then(|r| r.as_str()) {
@@ -6591,6 +6562,9 @@ pub fn extract_upstream_response(
                     audio_prompt_tokens: None,
                     audio_completion_tokens: None,
                     audio_prompt_seconds: None,
+                    web_search_requests: None,
+                    price_conditions: Default::default(),
+                    other_calls: Vec::new(),
                 }));
             }
             // The answer's finish — a blocked prompt's included — read as every
@@ -7349,11 +7323,11 @@ fn normalize_finish_reason_in_sse_event(event: &mut SseEvent, reason: &FinishRea
         // output-token `usage` rides this event and nothing else reports it.
         // Only rewrite when the settle actually CHANGED the claim. Anthropic's
         // vocabulary is wider than the domain's — `stop_sequence` normalizes to
-        // `Stop`, `refusal` to `ContentFilter`, `pause_turn` to the catch-all
-        // `Error` — so rewriting whenever a `stop_reason` is present would
-        // render every one of them as `end_turn`: ending a turn the upstream
-        // asked to continue, masking a refusal, and dropping a `stop_sequence`
-        // value the client reads. An unchanged claim leaves the frame alone.
+        // `Stop`, `refusal` to `ContentFilter`, `compaction` to `Paused` — so
+        // rewriting whenever a `stop_reason` is present would replace the
+        // upstream's own word: masking a refusal, turning a compaction pause
+        // into `pause_turn`, dropping a `stop_sequence` value the client reads.
+        // An unchanged claim leaves the frame alone.
         let already_agrees = json
             .get("delta")
             .and_then(|d| d.get("stop_reason"))
@@ -9317,7 +9291,9 @@ pub fn assemble_audit_record(
         .unwrap_or_else(|| "unknown".to_string());
 
     // Zero Completion Insurance: if completion_tokens == 0, charge nothing.
-    let zero_completion = state.usage.completion_tokens == 0;
+    // The request's counts: every call's (`Usage::total`).
+    let usage = state.usage.total();
+    let zero_completion = usage.completion_tokens == 0;
     let charged = if zero_completion {
         cost.zeroed()
     } else {
@@ -9439,11 +9415,11 @@ pub fn assemble_audit_record(
         provider: meta.provider.clone(),
         api_version: meta.api_version,
         stream: meta.is_streaming,
-        prompt_tokens: state.usage.prompt_tokens,
-        completion_tokens: state.usage.completion_tokens,
-        reasoning_tokens: state.usage.reasoning_tokens,
-        cache_creation_tokens: state.usage.cache_creation_tokens,
-        cache_read_tokens: state.usage.cache_read_tokens,
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        reasoning_tokens: usage.reasoning_tokens,
+        cache_creation_tokens: usage.cache_creation_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
         finish_reason,
         native_finish_reason: state.native_finish_reason.clone(),
         cost: final_cost,
@@ -9746,10 +9722,43 @@ fn answer_size_bytes(content: Option<&str>, tool_calls: Option<&serde_json::Valu
 
 #[cfg(test)]
 mod tests {
+    /// A stored answer that took several rounds is served with their summed
+    /// counts — what its proxied row stated — never the first round's alone.
+    #[test]
+    fn a_cache_hit_states_every_rounds_usage() {
+        use crate::api::domain::Usage;
+        use crate::proxy::response_cache::{CacheKey, ResponseCache, StoreRequest};
+        let round = |p: u32, c: u32| Usage { prompt_tokens: p, completion_tokens: c, total_tokens: p + c, ..Usage::default() };
+        let usage = super::sum_usage(&round(10_000, 100), &round(12_000, 200));
+        let streamed = super::cached_chat_completions_body("hi", "", None, None, &usage.total(), "m", &uuid::Uuid::nil());
+        assert_eq!(streamed["usage"]["prompt_tokens"], 22_000, "{streamed}");
+        let cache = ResponseCache::new(1 << 20, 8);
+        let key = CacheKey { tenant_id: uuid::Uuid::nil(), partition_id: uuid::Uuid::nil(), route_id: uuid::Uuid::nil(), identity: [1; 32], content: [1; 32] };
+        let stored = StoreRequest {
+            body: streamed,
+            protocol: crate::api::sse::ApiVersion::ChatCompletions,
+            upstream_model: "m".into(),
+            text: "hi".into(),
+            reasoning: String::new(),
+            finish_reason: None,
+            native_finish_reason: None,
+            usage,
+            ttl: std::time::Duration::from_secs(60),
+            semantic: None,
+        };
+        cache.store(key.clone(), stored, 1 << 20).expect("stored");
+        let entry = cache.get(&key, std::time::Duration::from_secs(60)).expect("stored");
+        let served = super::cached_events(&entry).into_iter().find_map(|e| match e {
+            DomainEvent::Usage(u) => Some(u),
+            _ => None,
+        });
+        assert_matches!(served, Some(u) if u.prompt_tokens == 22_000 && u.completion_tokens == 300 && u.other_calls.is_empty());
+    }
+
     mod answer_size_tests {
         use super::super::answer_size_bytes;
 
-        #[test]
+    #[test]
         fn no_answer_has_no_size() {
             assert_eq!(answer_size_bytes(None, None), None);
         }
@@ -9829,14 +9838,17 @@ mod tests {
         state.usage = Usage { prompt_tokens: 10_000, completion_tokens: 500, ..Usage::default() };
         let mut earlier = Usage { prompt_tokens: 60_000, completion_tokens: 500, ..Usage::default() };
         super::fold_cumulative_usage(&mut state, &mut earlier);
-        assert_eq!((state.usage.prompt_tokens, state.usage.completion_tokens), (70_000, 1_000));
+        let total = state.usage.total();
+        assert_eq!((total.prompt_tokens, total.completion_tokens), (70_000, 1_000));
         assert_eq!((earlier.prompt_tokens, earlier.completion_tokens), (0, 0), "taken");
         super::fold_cumulative_usage(&mut state, &mut earlier);
-        assert_eq!((state.usage.prompt_tokens, state.usage.completion_tokens), (70_000, 1_000), "folded once");
+        let total = state.usage.total();
+        assert_eq!((total.prompt_tokens, total.completion_tokens), (70_000, 1_000), "folded once");
         // A stated field alone is usage worth adding.
         let mut cached = Usage { cache_read_tokens: Some(4_000), ..Usage::default() };
         super::fold_cumulative_usage(&mut state, &mut cached);
-        assert_eq!(state.usage.cache_read_tokens.map(|t| t >= 4_000), Some(true), "{:?}", state.usage.cache_read_tokens);
+        let total = state.usage.total();
+        assert_eq!(total.cache_read_tokens.map(|t| t >= 4_000), Some(true), "{:?}", total.cache_read_tokens);
     }
 
     use std::assert_matches;
@@ -10281,12 +10293,32 @@ mod tests {
         use crate::api::domain::Usage;
         let mistral = Usage { prompt_tokens: 9, completion_tokens: 5, audio_prompt_seconds: Some(3), ..Default::default() };
         let openai = Usage { prompt_tokens: 100, completion_tokens: 5, audio_prompt_tokens: Some(30), ..Default::default() };
-        let both = super::sum_usage(&mistral, &mistral);
+        let both = super::sum_usage(&mistral, &mistral).total();
         assert_eq!((both.prompt_tokens, both.audio_prompt_seconds), (18, Some(6)));
-        let both = super::sum_usage(&openai, &openai);
+        let both = super::sum_usage(&openai, &openai).total();
         assert_eq!((both.prompt_tokens, both.audio_prompt_tokens), (200, Some(60)));
-        let one = super::sum_usage(&mistral, &Usage { prompt_tokens: 1, ..Default::default() });
+        let one = super::sum_usage(&mistral, &Usage { prompt_tokens: 1, ..Default::default() }).total();
         assert_eq!(one.audio_prompt_seconds, Some(3));
+    }
+
+    /// Each substitution round is priced as served: a fast round and a
+    /// standard one, summed, bill the fast premium on the fast round's tokens
+    /// alone. The request's counts are still the rounds' sum.
+    #[test]
+    fn each_round_is_priced_with_its_own_conditions() {
+        use crate::api::domain::Usage;
+        use crate::pricing::{Currency, Modifier, Rate, Rates, Unit};
+        let mut rates = Rates::from_units(std::collections::BTreeMap::from([(Unit::InputToken, Rate::Flat(1.0))]), Currency::USD);
+        rates.modifiers.insert(Modifier::SpeedFast, 2.0);
+        let fast = Usage { prompt_tokens: 1_000_000, price_conditions: [Modifier::SpeedFast].into_iter().collect(), ..Default::default() };
+        let standard = Usage { prompt_tokens: 1_000_000, ..Default::default() };
+        let both = super::sum_usage(&fast, &standard);
+        assert!((rates.cost(&both.billed_units()).amount - 3.0).abs() < 1e-9);
+        assert!((rates.cost(&super::sum_usage(&standard, &fast).billed_units()).amount - 3.0).abs() < 1e-9);
+        assert_eq!(both.total().prompt_tokens, 2_000_000);
+        // A compaction call of a round stays that round's.
+        let compacted = Usage { other_calls: vec![Usage { prompt_tokens: 10, ..Default::default() }], ..standard.clone() };
+        assert_eq!(super::sum_usage(&fast, &compacted).total().prompt_tokens, 2_000_010);
     }
 
     /// A Responses upstream's custom (freeform) tool call is recorded as a tool
@@ -12236,7 +12268,7 @@ mod tests {
             }
             drop(audit);
             let ts = shared.lock().await;
-            assert_eq!(ts.usage.prompt_tokens, 12);
+            assert_eq!(ts.usage.total().prompt_tokens, 12);
             assert_eq!(ts.pipeline_path, Some("fastpath"));
         }
 
@@ -12443,5 +12475,36 @@ mod tests {
         refused.answer_refusal = "no".to_string();
         assert_eq!(store(&refused, &streamed, None), Err("refusal"));
         assert_eq!(store(&refused, &whole, Some(&body)), Err("refusal"));
+    }
+
+    /// A paused turn (`pause_turn`, `compaction`) is half a turn, continued
+    /// from blocks the stored form cannot carry: never stored, nor is an
+    /// answer made in several upstream calls (a compaction that went on to
+    /// finish). The same single-call turn ending on a stop is (the control).
+    #[test]
+    fn a_paused_turn_is_never_stored() {
+        use super::cache_store_payload;
+        use crate::api::domain::FinishReason;
+        use crate::api::sse::ApiVersion;
+        use crate::pipeline::response::TransformState;
+        let meta = crate::proxy::tests::make_meta(vec![]);
+        let body = serde_json::json!({"type": "message", "role": "assistant", "content": [{"type": "text", "text": "Searching."}], "stop_reason": "pause_turn"});
+        let store_calls = |finish: FinishReason, other_calls: Vec<crate::api::domain::Usage>| {
+            let mut ts = TransformState::new(ApiVersion::AnthropicMessages);
+            ts.accumulated_text = "Searching.".to_string();
+            ts.usage.prompt_tokens = 3;
+            ts.usage.completion_tokens = 4;
+            ts.usage.other_calls = other_calls;
+            ts.finish_reason = Some(finish);
+            ts.answer_ended = true;
+            cache_store_payload(&ts, &meta, Some(&body), ApiVersion::AnthropicMessages, "m",
+                std::time::Duration::from_secs(60), None, false, false).map(|_| ())
+        };
+        let store = |finish: FinishReason| store_calls(finish, Vec::new());
+        assert_eq!(store(FinishReason::Paused), Err("paused_turn"));
+        assert_eq!(store(FinishReason::Stop), Ok(()));
+        // A compaction that went on to finish: two calls, ending on a stop.
+        let compaction = crate::api::domain::Usage { prompt_tokens: 180_000, completion_tokens: 900, ..Default::default() };
+        assert_eq!(store_calls(FinishReason::Stop, vec![compaction]), Err("several_calls"));
     }
 }

@@ -6828,9 +6828,33 @@ async fn handle_modern_subscriptions_listen(
         Ok(v) => v,
         Err(e) => {
             let (code, message) = answer_upstream_error(&e, auth.sign_ins_url.as_deref());
-            // Answered, not audited: the request's outcome is still told.
-            observe_answer(OutcomeCell::current().as_ref(), &request.method, answer_reason(Some(code)));
-            return error_response(StatusCode::OK, rpc_id, code.code, message);
+            let resp = error_response(StatusCode::OK, rpc_id, code.code, message.clone());
+            // Audited as `server/discover`'s failure is (the row reports the
+            // request's outcome too).
+            emit_audit(
+                state,
+                identity,
+                request_id,
+                slug,
+                Some(virtual_server.id),
+                None,
+                request.method.clone(),
+                None,
+                None,
+                None,
+                Some(code),
+                Some(message),
+                started,
+                Instant::now(),
+                request_bytes,
+                0,
+                user_agent,
+                None,
+                StatusCode::OK,
+                None,
+            )
+            .await;
+            return resp;
         }
     };
     // Open the gateway's own notification stream to every route FIRST — every

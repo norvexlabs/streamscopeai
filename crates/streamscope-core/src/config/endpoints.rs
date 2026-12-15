@@ -58,6 +58,12 @@ pub struct EndpointConfig {
     /// (its server's setting).
     #[serde(default)]
     pub adaptive_itl_target: crate::proxy::adaptive_concurrency::ItlTarget,
+    /// When the engine here became the one it is now (unix seconds), as the
+    /// administrator stated it — a URL change or the server's Relearn. A
+    /// changed stamp is another engine: what the gateway learned about the
+    /// previous one is dropped, as for another URL. `None` = never stamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_since: Option<i64>,
 }
 
 impl EndpointConfig {
@@ -211,6 +217,7 @@ mod tests {
             engine_metrics: false,
             adaptive_concurrency: false,
             adaptive_itl_target: Default::default(),
+            engine_since: None,
         }
     }
 

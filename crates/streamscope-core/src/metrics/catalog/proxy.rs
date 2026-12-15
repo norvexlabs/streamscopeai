@@ -86,6 +86,32 @@ pub const PROXY_HTTP_REQUESTS_TOTAL: Family = Family {
     canonical: "Envoy: downstream_cx_http1_total / downstream_cx_http2_total",
     ..P
 };
+pub const PROXY_REQUEST_MEMORY_HELD_BYTES: Family = Family {
+    name: "streamscope_proxy_request_memory_held_bytes",
+    unit: "bytes",
+    help: "Memory the model request bodies being handled hold together (each body times what its handling holds, estimated), out of the request memory budget.",
+    category: RequestLifecycle,
+    canonical: "Envoy overload manager: overload.<resource>.pressure",
+    ..P
+};
+pub const PROXY_REQUEST_MEMORY_LIMIT_BYTES: Family = Family {
+    name: "streamscope_proxy_request_memory_limit_bytes",
+    unit: "bytes",
+    help: "The budget the model request bodies being handled share (REQUEST_MEMORY_MIB, else a share of the memory limit).",
+    category: RequestLifecycle,
+    canonical: "Envoy overload manager: resource monitor max",
+    ..P
+};
+pub const PROXY_REQUEST_MEMORY_REFUSALS_TOTAL: Family = Family {
+    name: "streamscope_proxy_request_memory_refusals_total",
+    kind: Kind::Counter,
+    unit: "requests",
+    help: "Requests refused for memory: busy (other requests hold the rest of the budget; answered 429 with Retry-After), exceeded (the body alone needs more than the whole budget; answered 413).",
+    labels: &[Label { name: "reason", values: &["busy", "exceeded"] }],
+    category: RequestLifecycle,
+    canonical: "Envoy overload manager: overload.<action>.active (requests refused)",
+    ..P
+};
 pub const PROXY_ACTIVE_STREAMS: Family = Family {
     name: "streamscope_proxy_active_streams",
     unit: "streams",
@@ -220,7 +246,7 @@ pub const PROXY_DISPATCH_WAIT_SECONDS: Family = Family {
     name: "streamscope_proxy_dispatch_wait_seconds",
     kind: Kind::Histogram,
     unit: "seconds",
-    help: "Time a request to a capacity-limited endpoint spent at the dispatch gate, observed once when the gate decided, by outcome: dispatched (sent upstream; 0 when a slot was free on arrival) or refused (any refusal reason, dispatch_refused_total says which). A held request whose client left before the gate decided is not observed.",
+    help: "Time a request to a capacity-limited endpoint spent at the dispatch gate, observed once when the gate decided, by outcome: dispatched (sent upstream; 0 when a slot was free on arrival) or refused (any refusal reason, dispatch_refused_total says which; 0 when refused on arrival). A held request whose client left before the gate decided is not observed.",
     labels: &[Label { name: "outcome", values: &DISPATCH_WAIT_OUTCOMES }],
     category: DispatchGate,
     canonical: "vLLM: vllm:request_queue_time_seconds",
@@ -817,6 +843,9 @@ pub const PROXY_FAMILIES: &[Family] = &[
     PROXY_REQUESTS_TOTAL,
     PROXY_REQUEST_OUTCOMES_TOTAL,
     PROXY_HTTP_REQUESTS_TOTAL,
+    PROXY_REQUEST_MEMORY_HELD_BYTES,
+    PROXY_REQUEST_MEMORY_LIMIT_BYTES,
+    PROXY_REQUEST_MEMORY_REFUSALS_TOTAL,
     PROXY_ACTIVE_STREAMS,
     PROXY_OVERHEAD_SECONDS,
     PROXY_REQUEST_DURATION_SECONDS,

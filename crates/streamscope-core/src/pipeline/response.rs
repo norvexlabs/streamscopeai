@@ -577,6 +577,26 @@ impl TransformState {
                 if usage.audio_prompt_seconds.is_some() {
                     self.usage.audio_prompt_seconds = usage.audio_prompt_seconds;
                 }
+                if usage.web_search_requests.is_some() {
+                    self.usage.web_search_requests = usage.web_search_requests;
+                }
+                // A condition is stated once a frame states it (a stream's
+                // `message_start` or its last `message_delta`); a frame stating
+                // none clears none.
+                self.usage.price_conditions.extend(usage.price_conditions.iter().copied());
+                // The separate calls a frame reports are the request's (a
+                // stream's last `message_delta` states them whole).
+                if !usage.other_calls.is_empty() {
+                    self.usage.other_calls = usage.other_calls.clone();
+                }
+                // A condition is the request's (fast mode, US-only inference):
+                // every call of it was served under it, whichever frame
+                // stated it — a stream states it in `message_start`, its
+                // calls only in the last `message_delta`.
+                let conditions = self.usage.price_conditions.clone();
+                for call in &mut self.usage.other_calls {
+                    call.price_conditions.extend(conditions.iter().copied());
+                }
                 self.usage.total_tokens = self.usage.prompt_tokens + self.usage.completion_tokens;
             }
             DomainEvent::Done {
@@ -1198,6 +1218,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
         // Anthropic message_delta: completion only
         state.process_event(&DomainEvent::Usage(Usage {
@@ -1211,6 +1234,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
         assert_eq!(state.usage.prompt_tokens, 500);    // preserved, not overwritten to 0
         assert_eq!(state.usage.completion_tokens, 200); // updated
@@ -1233,6 +1259,9 @@ mod tests {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
         assert_eq!(state.usage.prompt_tokens, 1000);
         assert_eq!(state.usage.completion_tokens, 50);

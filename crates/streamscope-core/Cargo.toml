@@ -20,6 +20,7 @@ rustls = { workspace = true }
 # SSE codec
 tokio-util = { workspace = true }
 bytes = { workspace = true }
+http-body-util = "0.1"
 futures = { workspace = true }
 async-stream = { workspace = true }
 

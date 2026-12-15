@@ -3923,21 +3923,21 @@ mod tests {
 
         // Message WITHOUT cache_control
         let msg_no_cc = AnthropicMessage {
+            extra: Default::default(),
             role: "user".to_string(),
-            content: AnthropicContent::Blocks(vec![ContentBlock::Text {
+            content: AnthropicContent::Blocks(vec![ContentBlock::Text { extra: Default::default(),
                 text: "Hello".to_string(),
                 cache_control: None,
-                extra: Default::default(),
             }]),
         };
 
         // Same message WITH cache_control
         let msg_with_cc = AnthropicMessage {
+            extra: Default::default(),
             role: "user".to_string(),
-            content: AnthropicContent::Blocks(vec![ContentBlock::Text {
+            content: AnthropicContent::Blocks(vec![ContentBlock::Text { extra: Default::default(),
                 text: "Hello".to_string(),
                 cache_control: Some(CacheControl::ephemeral()),
-                extra: Default::default(),
             }]),
         };
 
@@ -4031,11 +4031,11 @@ mod tests {
 
         // Turn 1: user message with cache_control on it
         let msg1 = AnthropicMessage {
+            extra: Default::default(),
             role: "user".to_string(),
-            content: AnthropicContent::Blocks(vec![ContentBlock::Text {
+            content: AnthropicContent::Blocks(vec![ContentBlock::Text { extra: Default::default(),
                 text: "Hello".to_string(),
                 cache_control: Some(CacheControl::ephemeral()),
-                extra: Default::default(),
             }]),
         };
         let hashes1 = vec![LinkHash::of(&hash_anthropic_message(&msg1))];
@@ -4046,22 +4046,23 @@ mod tests {
 
         // Turn 2: same user message but cache_control moved to assistant message
         let msg1_no_cc = AnthropicMessage {
+            extra: Default::default(),
             role: "user".to_string(),
-            content: AnthropicContent::Blocks(vec![ContentBlock::Text {
+            content: AnthropicContent::Blocks(vec![ContentBlock::Text { extra: Default::default(),
                 text: "Hello".to_string(),
                 cache_control: None, // cache_control moved away
-                extra: Default::default(),
             }]),
         };
         let msg2_assistant = AnthropicMessage {
+            extra: Default::default(),
             role: "assistant".to_string(),
-            content: AnthropicContent::Blocks(vec![ContentBlock::Text {
+            content: AnthropicContent::Blocks(vec![ContentBlock::Text { extra: Default::default(),
                 text: "Hi there!".to_string(),
                 cache_control: Some(CacheControl::ephemeral()),
-                extra: Default::default(),
             }]),
         };
         let msg2_user = AnthropicMessage {
+            extra: Default::default(),
             role: "user".to_string(),
             content: AnthropicContent::Text("How are you?".to_string()),
         };
@@ -4344,26 +4345,25 @@ mod tests {
     fn hash_anthropic_message_ignores_system_reminder_block() {
         use crate::api::messages::{AnthropicMessage, AnthropicContent, ContentBlock};
         let with_reminder = AnthropicMessage {
+            extra: Default::default(),
             role: "user".to_string(),
             content: AnthropicContent::Blocks(vec![
-                ContentBlock::Text {
+                ContentBlock::Text { extra: Default::default(),
                     text: "<system-reminder>injected</system-reminder>".to_string(),
                     cache_control: None,
-                    extra: Default::default(),
                 },
-                ContentBlock::Text {
+                ContentBlock::Text { extra: Default::default(),
                     text: "real prompt".to_string(),
                     cache_control: None,
-                    extra: Default::default(),
                 },
             ]),
         };
         let without_reminder = AnthropicMessage {
+            extra: Default::default(),
             role: "user".to_string(),
-            content: AnthropicContent::Blocks(vec![ContentBlock::Text {
+            content: AnthropicContent::Blocks(vec![ContentBlock::Text { extra: Default::default(),
                 text: "real prompt".to_string(),
                 cache_control: None,
-                extra: Default::default(),
             }]),
         };
         assert_eq!(hash_anthropic_message(&with_reminder), hash_anthropic_message(&without_reminder));
@@ -4684,11 +4684,11 @@ mod tests {
     fn session_hashes_still_drop_available_deferred_tools_only_message() {
         use crate::api::messages::{AnthropicMessage, AnthropicContent, ContentBlock};
         let msg = AnthropicMessage {
+            extra: Default::default(),
             role: "user".to_string(),
-            content: AnthropicContent::Blocks(vec![ContentBlock::Text {
+            content: AnthropicContent::Blocks(vec![ContentBlock::Text { extra: Default::default(),
                 text: "<available-deferred-tools>…</available-deferred-tools>".to_string(),
                 cache_control: None,
-                extra: Default::default(),
             }]),
         };
         assert!(is_volatile_for_hashing(&msg));

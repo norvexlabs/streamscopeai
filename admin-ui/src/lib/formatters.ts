@@ -348,6 +348,7 @@ const FINISH_REASON_LABELS: Record<string, string> = {
   tool_calls: 'Tool Call',
   content_filter: 'Filtered',
   error: 'Error',
+  paused: 'Paused',
 };
 
 /** Map raw finish_reason to human-readable display label */
@@ -364,6 +365,7 @@ export function finishReasonColor(reason: string): string {
     case 'tool_calls': return 'var(--info-text)';
     case 'error': return 'var(--error)';
     case 'content_filter': return 'var(--tag-orange-text)';
+    case 'paused': return 'var(--info-text)';
     default: return 'var(--text-secondary)';
   }
 }

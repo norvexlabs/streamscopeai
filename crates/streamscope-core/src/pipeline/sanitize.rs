@@ -133,7 +133,8 @@ pub fn sanitize_tool_names(request: &mut ApiRequest) -> (usize, Vec<(String, Str
         ApiRequest::AnthropicMessages(req) => {
             // Tool definitions
             if let Some(tools) = &mut req.tools {
-                for tool in tools.iter_mut() {
+                // A toolset entry has no name to sanitize (`AnthropicTool::name`).
+                for tool in tools.iter_mut().filter(|t| !t.name.is_empty()) {
                     let (clean, changed) = sanitize_name(&tool.name);
                     if changed {
                         tracing::debug!(original = %tool.name, sanitized = %clean, "sanitized anthropic tool name");

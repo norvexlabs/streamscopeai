@@ -78,6 +78,10 @@ tests:
         values: "0x5 1+1x20"
       - series: "streamscope_proxy_mcp_session_cap_drops_total{job=\"gw\",instance=\"gw-2:9464\",map=\"sessions\"}"
         values: "0x25"
+      - series: "streamscope_proxy_request_memory_refusals_total{job=\"gw\",instance=\"gw-1:9464\",reason=\"busy\"}"
+        values: "0+1x30"
+      - series: "streamscope_proxy_request_memory_refusals_total{job=\"gw\",instance=\"gw-2:9464\",reason=\"busy\"}"
+        values: "0+0.2x30"
       - series: "streamscope_proxy_web_fetch_memory_refusals_total{job=\"gw\",instance=\"gw-1:9464\",reason=\"busy\"}"
         values: "0+1x30"
       - series: "streamscope_proxy_web_fetch_memory_refusals_total{job=\"gw\",instance=\"gw-2:9464\",reason=\"busy\"}"
@@ -220,6 +224,18 @@ tests:
               description: "15 entries were refused at the map's limit in 15 minutes (MCP_SESSION_MAX_ENTRIES): calls still succeed, some slower."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopemcpsessioncapdrops"
               summary: "MCP sessions map full on gw-1:9464"
+      - eval_time: 20m
+        alertname: StreamscopeRequestMemoryRefusals
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              reason: "busy"
+              severity: "warning"
+            exp_annotations:
+              description: "15 requests were refused in 15 minutes because the request memory budget was busy (429) or smaller than the body (413)."
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscoperequestmemoryrefusals"
+              summary: "Requests refused for memory on gw-1:9464 (busy)"
       - eval_time: 20m
         alertname: StreamscopeWebFetchMemoryRefusals
         exp_alerts:

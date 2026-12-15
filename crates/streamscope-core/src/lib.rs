@@ -45,6 +45,7 @@ pub mod guardrail;
 pub mod http_body;
 pub mod ids;
 pub mod log_throttle;
+pub mod memory_budget;
 pub mod mcp;
 pub mod metrics;
 pub mod middleware;

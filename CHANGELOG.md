@@ -5,6 +5,112 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.28]
+
+### Fixed
+
+- A route whose model was deleted or disappeared from its server loses its *orphaned* mark once it
+  is pointed at another model, and can be switched back on; it used to stay marked whatever was done
+  to it. Pointing it at another model leaves it off until you switch it on.
+- A model preset's reasoning effort lists every level the providers define (none, minimal, low,
+  medium, high, xhigh, max). An effort written in Advanced that the list does not hold stays in
+  Advanced, as written, instead of leaving the list blank.
+- The route editor lists models only once a server is chosen, and only that server's; changing the
+  server clears a model from another one.
+- Lists in the console's forms no longer show their values in capitals.
+
+### Changed
+
+- A server with a queue bound or a learned in-flight limit reads *Degraded*, and its endpoint *Engine
+  not answering*, while a gateway reading that engine's metrics no longer hears it — an engine
+  restarting, for one — even when no request goes there. A server is still *Down* only when its
+  replicas are out of rotation.
+- The refresh button turns until the page has reloaded; the R key does the same.
+
+### Added
+
+- **Relearn engines** on an LLM server's QoS tab, for engines that now run another model or other
+  settings: the gateways forget the in-flight limits they learned about them, and the engine probe's
+  suggestion and the dashboard's *queueing from N running* are read from then on. Changing an
+  endpoint's URL relearns that endpoint; the load history is kept.
+
+## [2026.12.27]
+
+### Fixed
+
+- A burst of large model requests can no longer run the gateway out of memory. The model request
+  bodies a gateway handles share one memory budget, sized from its memory limit (`REQUEST_MEMORY_MIB` sets it): a
+  request that would need more than is free is answered with 429 and `Retry-After`, which
+  coding agents and the providers' SDKs retry, instead of the gateway restarting and dropping every
+  request it was serving. Half the largest body the budget admits also caps the request size limit
+  (just under 15 MiB on a gateway with 512 MB of memory, 23 MiB on a 4 GB VM, 30 MiB on a Kubernetes
+  replica at its default 1 GiB), so a request at the limit is served beside others; the gateway logs the limit it applies when it
+  starts. The budget is charted on every dashboard, with an alert when requests are refused for it.
+
+### Changed
+
+- A token count from a key over its model requests-per-minute limit is refused with 429, as its model
+  requests are; token counts still do not count towards the limit.
+- The database image takes the newest PostgreSQL 18.7 rebuild.
+
+## [2026.12.26]
+
+### Fixed
+
+- Claude Code requests on an Anthropic route are forwarded as sent again. A mid-conversation system
+  message keeps its per-message effort and its turn scope, so a session continued after `/compact`
+  is no longer refused with `400 … system content must contain at least one block`. A text's
+  citations, a tool call's caller and toolset, a tool result's status and a document's title also
+  reach the provider again.
+- A turn Anthropic pauses (`pause_turn`, or a server-side compaction) is recorded as **Paused**,
+  not as an error. A client of another protocol is told the answer stopped before it was done. The
+  usage of every call the provider made for it is billed, and none of it is cached.
+- A tool your policy blocks is taken out wherever the request names it, mid-conversation system
+  messages included, so the model is never offered it. A system message naming a tool the gateway
+  renamed or replaced follows that tool, instead of leaving a name the provider refuses.
+
+### Added
+
+- Token prices can carry a multiplier for Anthropic's fast mode and US-only inference. A request
+  using a condition with no multiplier set is billed at the standard price and badged as unpriced.
+  Web searches the provider ran are billed per search where the model's rates price them.
+
+### Changed
+
+- **BREAKING**: requests the gateway cannot hold to your policy are refused with 400
+  `unsupported_feature` and a message naming them: a message thread (`thread`), a remote MCP server
+  the provider would connect to (`mcp_servers`, an `mcp_toolset` tool), a toolset declaration (a
+  tool without a name), and a server tool, a toolset or a tool your policy has the gateway run, when
+  a system message adds it by its full definition. Declare tools by name and connect MCP servers
+  through the gateway.
+- **BREAKING**: every request to Anthropic carries the API revision the gateway reads answers in
+  (`anthropic-version: 2023-06-01`), whatever revision the client names. The client's
+  `anthropic-beta` headers are sent as written; on a route to another provider they are named on
+  the **Protocol Translated** chip.
+- **BREAKING**: the default request body limit (`MAX_BODY_SIZE_BYTES`) is 32 MiB, up from 10 MiB, so
+  the largest coding-agent requests pass. A larger body is refused with 413 `payload_too_large`
+  instead of 400. The Operator Guide gives the memory to plan per request in flight.
+
+### Security
+
+- The gateway, admin API and `ssai` CLI build against ecdsa 0.17.1 (RUSTSEC-2026-0675). The flaw
+  is in P-521 signing, which Streamscope does not use; the update keeps the dependency audit clean.
+
+## [2026.12.25]
+
+### Fixed
+
+- The server dashboard no longer lists a user whose requests were refused on arrival (a class
+  refused rather than queued) among the users who waited longest: a request the gateway never held
+  records no wait, on its row and in the dispatch-wait metric's `refused` outcome.
+- The tool rules list's activity counts a call a rule stopped in an answer once, not twice, and its
+  App filter matches a piece of an app's id or name, as the Tools dashboard's does.
+- A modern MCP `subscriptions/listen` that fails because the server's upstream cannot be reached is
+  on the audit trail with its error, as every other MCP request is.
+- A web fetch checks each redirect against the Web tool's destination lists before following it,
+  so a host a list blocks is never contacted; a redirect to a scheme the fetcher does not read or to
+  the metadata address is refused before it is followed, with its own reason.
+
 ## [2026.12.24]
 
 ### Changed

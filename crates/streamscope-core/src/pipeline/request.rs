@@ -157,10 +157,11 @@ pub async fn transform_request(
         .copied()
         .filter(|r| matches!(r.action.kind(), ActionKind::Block))
         .collect();
-    // Observing: the tools a block would have removed. They stay declared, and
-    // nothing else takes them over — a substitution would hand the gateway a
-    // call that enforcing never lets the model make.
-    let mut observed_blocked: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The tools a block applies to but leaves offered — observing, every one
+    // it would have removed; enforcing, the deferred ones it withholds.
+    // Nothing else takes them over: a substitution or rewrite would hand the
+    // gateway a call that the block never lets the model make.
+    let mut blocked_but_declared: std::collections::HashSet<String> = std::collections::HashSet::new();
     if !blocking_def_rules.is_empty() {
         // Resolve tool_id once per name from the per-tenant field-profile
         // registry so the rule evaluator can match `target: "tool_id"`. Tools
@@ -192,20 +193,33 @@ pub async fn transform_request(
         // Each name's matching rule, recorded as the removal decides it, so the
         // notice and the audit below name the rule that removed it.
         let mut matched: std::collections::HashMap<String, &Rule> = std::collections::HashMap::new();
-        let would_block = |name: &str| match find_block_rule(name) {
-            Some(rule) => {
-                matched.insert(name.to_string(), rule);
-                true
-            }
-            None => false,
-        };
+        let would_block = |name: &str| find_block_rule(name).is_some();
         // Observing: the declarations stay; the names a block would remove are
         // only recorded.
-        let removed = if tool_enforcement.observes() {
-            request.tools_remove_would_take(would_block)
-        } else {
+        let enforce = !tool_enforcement.observes();
+        let mut removed = if enforce {
             request.remove_tools(would_block)
+        } else {
+            request.tools_remove_would_take(would_block)
         };
+        // An Anthropic system message may add a tool by value or name one by
+        // reference (`tool_addition` / `tool_removal`). A blocked tool is
+        // taken out of every one of them too, so the request names it
+        // nowhere and the model is never offered it — whatever order the
+        // client's changes came in, and whoever runs the tool (a server tool
+        // runs on the provider, before the gateway sees the answer).
+        if let ApiRequest::AnthropicMessages(req) = &mut *request {
+            for name in req.strip_system_tool_changes(would_block, enforce) {
+                if !removed.contains(&name) {
+                    removed.push(name);
+                }
+            }
+        }
+        for name in &removed {
+            if let Some(rule) = find_block_rule(name) {
+                matched.insert(name.clone(), rule);
+            }
+        }
         // A tool the client lists as deferred is not declared yet, so the
         // removal above cannot reach it: the notice names it too. Never in a
         // request that declares no tools, which offers the model nothing to
@@ -231,7 +245,7 @@ pub async fn transform_request(
                     continue;
                 };
                 badges.add_tool_block_not_applied(Phase::Request, name.clone());
-                observed_blocked.insert(name.clone());
+                blocked_but_declared.insert(name.clone());
                 blocked_tools.push(crate::proxy::content::BlockedToolInfo {
                     not_applied: true,
                     name: name.clone(),
@@ -244,6 +258,7 @@ pub async fn transform_request(
                 });
             }
         } else if !removed.is_empty() || !deferred.is_empty() {
+            blocked_but_declared.extend(deferred.iter().cloned());
             let mut notice =
                 "\n\n[Tool Policy] The following tools have been blocked by your administrator:"
                     .to_string();
@@ -383,13 +398,27 @@ pub async fn transform_request(
         let mut name_to_server_type: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         for (name, server_type) in &tool_defs {
-            if observed_blocked.contains(name) {
+            if blocked_but_declared.contains(name) {
                 continue;
             }
             if let Some(rule) = find_rewrite_rule(name, server_type.as_deref()) {
                 name_to_rule.insert(name.clone(), (rule, &rule.action));
                 name_to_server_type.insert(name.clone(), server_type.clone());
             }
+        }
+        // A tool a system message adds by value is not a declaration the
+        // substitution below can replace, nor one an intercept binds: a rule
+        // having the gateway run it is refused, never silently skipped
+        // (a server tool there is refused before, by `unsupported`).
+        if let ApiRequest::AnthropicMessages(req) = &*request
+            && req.system_tool_definitions().any(|d| {
+                d.get("name").and_then(serde_json::Value::as_str).is_some_and(|name| find_rewrite_rule(name, None).is_some())
+            })
+        {
+            return Err(AppError::UnsupportedFeature {
+                feature: "A tool the gateway runs for your policy, added in a system message by value (`tool_addition` with a `tool_definition`)",
+                remedy: "declare the tool in `tools` and add it by reference",
+            });
         }
 
         // First pass: SUBSTITUTE. Wholesale-replace the tool def via the wire
@@ -1033,7 +1062,11 @@ pub async fn transform_request(
         request.tool_definitions_with_server_type().into_iter().map(|(name, _)| name).collect();
     // A tool an observing policy would have removed is still offered: never withheld.
     let withheld_tools =
-        blocked_tools.iter().filter(|b| !b.not_applied && !declared.contains(&b.name)).cloned().collect();
+        blocked_tools
+            .iter()
+            .filter(|b| !b.not_applied && !declared.contains(&b.name))
+            .cloned()
+            .collect();
 
     Ok(TransformResult {
         badges,
@@ -3491,6 +3524,7 @@ mod tests {
         let mut looked_up = looked_up_web_fetch_request("Read");
         let ApiRequest::AnthropicMessages(req) = &mut looked_up else { unreachable!() };
         req.messages.push(crate::api::messages::AnthropicMessage {
+            extra: Default::default(),
             role: "system".into(),
             content: crate::api::messages::AnthropicContent::Text(
                 "The following deferred tools are now available via ToolSearch:\nWebFetch\n".into(),
@@ -3530,6 +3564,7 @@ mod tests {
         let mut declared_and_listed = looked_up_web_fetch_request("Read");
         let ApiRequest::AnthropicMessages(req) = &mut declared_and_listed else { unreachable!() };
         req.messages.push(crate::api::messages::AnthropicMessage {
+            extra: Default::default(),
             role: "system".into(),
             content: crate::api::messages::AnthropicContent::Text(
                 "The following deferred tools are now available via ToolSearch:\nWebFetch\n".into(),
@@ -3580,6 +3615,7 @@ mod tests {
         let mut declared_and_listed = looked_up_web_fetch_request("Read");
         let ApiRequest::AnthropicMessages(req) = &mut declared_and_listed else { unreachable!() };
         req.messages.push(crate::api::messages::AnthropicMessage {
+            extra: Default::default(),
             role: "system".into(),
             content: crate::api::messages::AnthropicContent::Text(
                 "The following deferred tools are now available via ToolSearch:\nWebFetch\n".into(),
@@ -3678,5 +3714,177 @@ mod tests {
         assert!(!wire.to_string().contains("secret=hunter2"), "{wire}");
         assert!(enforced.blocked_tools.iter().all(|b| !b.not_applied) && enforced.blocked_tools.len() == 1);
         assert!(enforced.redacted_tool_results.iter().all(|r| !r.not_applied) && enforced.redacted_tool_results.len() == 1);
+    }
+
+    /// A blocked tool a system message adds by value or names by reference is
+    /// stripped everywhere the request names it — its declaration and every
+    /// system-message change naming it, whatever their order or `clear_at` —
+    /// so the model is never offered it; the notice names it. A system
+    /// message left empty goes. Unblocked, nothing changes (the control).
+    #[tokio::test]
+    async fn a_blocked_tool_a_system_message_names_is_stripped_everywhere() {
+        let block = || web_fetch_rule(serde_json::json!({"kind": "block"}));
+        let read = serde_json::json!({"name": "Read", "input_schema": {"type": "object"}});
+        let web_fetch = serde_json::json!({"name": "WebFetch", "input_schema": {"type": "object"}});
+        let reference = serde_json::json!({"type": "tool_reference", "name": "WebFetch"});
+        let request = |system: Vec<serde_json::Value>, declared: serde_json::Value| {
+            let mut messages = vec![serde_json::json!({"role": "user", "content": "fetch https://example.com"})];
+            for (i, message) in system.into_iter().enumerate() {
+                if i > 0 {
+                    messages.push(serde_json::json!({"role": "assistant", "content": "ok"}));
+                    messages.push(serde_json::json!({"role": "user", "content": "go on"}));
+                }
+                messages.push(message);
+            }
+            let body = serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 1024, "tools": declared, "messages": messages});
+            ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &Bytes::from(body.to_string())).unwrap()
+        };
+        let change = |kind: &str, tool: &serde_json::Value| serde_json::json!({"role": "system", "content": [{"type": kind, "tool": tool}]});
+        let named_nowhere = |request: &ApiRequest| {
+            let wire = wire(request);
+            !wire["messages"].to_string().contains("WebFetch") && !wire["tools"].to_string().contains("WebFetch")
+        };
+        let defined = serde_json::json!({"type": "tool_definition", "definition": web_fetch});
+
+        let mut by_value = request(vec![change("tool_addition", &defined)], serde_json::json!([read]));
+        let result = transform_claude_code(&mut by_value, &[block()], &[]).await;
+        assert!(named_nowhere(&by_value), "{}", wire(&by_value));
+        assert_eq!(wire(&by_value)["messages"].as_array().unwrap().len(), 1, "the emptied system message goes");
+        assert!(wire(&by_value).to_string().contains("- WebFetch:"), "the notice names it");
+        assert!(result.blocked_tools.iter().any(|b| b.name == "WebFetch" && !b.not_applied));
+
+        // Referenced, then removed by the client, then named in a turn-scoped message.
+        let scoped = serde_json::json!({"role": "system", "clear_at": "next_user_message",
+            "content": [{"type": "tool_removal", "tool": reference}]});
+        let mut by_reference = request(
+            vec![change("tool_addition", &reference), change("tool_removal", &reference), scoped],
+            serde_json::json!([read, web_fetch]),
+        );
+        transform_claude_code(&mut by_reference, &[block()], &[]).await;
+        assert_eq!(by_reference.tool_names(), ["Read"]);
+        assert!(named_nowhere(&by_reference), "{}", wire(&by_reference));
+
+        // A server tool, declared and defined by value: stripped the same way,
+        // nothing left for the provider to run.
+        let server = serde_json::json!({"type": "web_fetch_20250910", "name": "WebFetch"});
+        let server_defined = serde_json::json!({"type": "tool_definition", "definition": server});
+        let mut provider_run = request(vec![change("tool_addition", &server_defined)], serde_json::json!([read, server]));
+        transform_claude_code(&mut provider_run, &[block()], &[]).await;
+        assert_eq!(provider_run.tool_names(), ["Read"]);
+        assert!(named_nowhere(&provider_run), "{}", wire(&provider_run));
+
+        // Control: with no block, the declarations and the changes stay.
+        let mut unblocked = request(vec![change("tool_addition", &reference)], serde_json::json!([read, web_fetch]));
+        assert!(transform_claude_code(&mut unblocked, &[], &[]).await.withheld_tools.is_empty());
+        assert_eq!(unblocked.tool_names(), ["Read", "WebFetch"]);
+        assert!(wire(&unblocked)["messages"].to_string().contains("WebFetch"));
+    }
+
+    /// Observing, a blocked tool a system message names is recorded as not
+    /// applied and the request goes on as sent.
+    #[tokio::test]
+    async fn an_observed_block_leaves_the_system_messages_as_sent() {
+        let body = serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 1024,
+            "tools": [{"type": "web_fetch_20250910", "name": "WebFetch"}],
+            "messages": [
+                {"role": "user", "content": "fetch https://example.com"},
+                {"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_reference", "name": "WebFetch"}}]},
+            ]});
+        let mut req = ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &Bytes::from(body.to_string())).unwrap();
+        let user = make_user_context_with_map(ModelMap::default());
+        let profiles = web_fetch_profiles();
+        let rules = [web_fetch_rule(serde_json::json!({"kind": "block"}))];
+        let result = transform_request(
+            &mut req, &user, &ScriptEngine::new(), &[], Some("claude-code"), None, None, false, true,
+            &rules, crate::config::tool_enforcement::ToolEnforcement::Observe, Some(&profiles), None, true, ScriptFailMode::Open,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wire(&req)["messages"], body["messages"]);
+        assert_eq!(req.tool_names(), ["WebFetch"]);
+        assert!(result.blocked_tools.iter().any(|b| b.name == "WebFetch" && b.not_applied));
+        assert!(result.withheld_tools.is_empty());
+    }
+
+    /// Enforcing, a blocked tool a system message names is never taken over
+    /// by a substitution: it is stripped, so no gateway replacement offers
+    /// what the block forbids. Without the block, the substitution applies
+    /// (the control).
+    #[tokio::test]
+    async fn a_blocked_named_tool_is_not_substituted() {
+        let substitute = || web_fetch_rule(serde_json::json!({
+            "kind": "substitute",
+            "with": {"name": "gateway_fetch", "description": "Gateway fetch.",
+                     "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
+            "intercept": {"type": "web_executor", "kind": "fetch"}
+        }));
+        let block = || {
+            let mut rule = web_fetch_rule(serde_json::json!({"kind": "block"}));
+            rule.id = "R-FETCH-BLOCK".to_string();
+            rule
+        };
+        let request = || {
+            let body = serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 1,
+                "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}, {"name": "Read", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "fetch https://example.com"},
+                    {"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_reference", "name": "WebFetch"}}]},
+                ]});
+            ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &Bytes::from(body.to_string())).unwrap()
+        };
+        let mut blocked = request();
+        let result = transform_claude_code(&mut blocked, &[block(), substitute()], &[]).await;
+        assert_eq!(blocked.tool_names(), ["Read"]);
+        assert!(result.intercept_bindings.is_empty(), "{:?}", result.intercept_bindings.len());
+
+        let mut substituted = request();
+        transform_claude_code(&mut substituted, &[substitute()], &[]).await;
+        assert!(substituted.tool_names().contains(&"gateway_fetch"), "{:?}", substituted.tool_names());
+        // The system message's reference follows the substitution: it names
+        // the tool as declared now, never a name the request no longer has.
+        assert_eq!(wire(&substituted)["messages"][1]["content"][0]["tool"]["name"], "gateway_fetch");
+    }
+
+    /// A tool a system message adds by value is no declaration a
+    /// substitution replaces or an intercept binds: a rule having the
+    /// gateway run it refuses the request by name, never skipping the rule.
+    /// The same tool without such a rule goes through (the control).
+    #[tokio::test]
+    async fn a_tool_added_by_value_that_a_rewrite_rule_matches_is_refused() {
+        let substitute = web_fetch_rule(serde_json::json!({
+            "kind": "substitute",
+            "with": {"name": "gateway_fetch", "description": "Gateway fetch.",
+                     "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
+            "intercept": {"type": "web_executor", "kind": "fetch"}
+        }));
+        let request = || {
+            let body = serde_json::json!({"model": "claude-opus-4-8", "max_tokens": 1,
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "fetch https://example.com"},
+                    {"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_definition",
+                        "definition": {"name": "WebFetch", "input_schema": {"type": "object"}}}}]},
+                ]});
+            ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &Bytes::from(body.to_string())).unwrap()
+        };
+        let user = make_user_context_with_map(ModelMap::default());
+        let engine = ScriptEngine::new();
+        let profiles = web_fetch_profiles();
+        let run = |rules: Vec<Rule>| {
+            let (user, engine, profiles) = (&user, &engine, &profiles);
+            async move {
+                let mut req = request();
+                transform_request(
+                    &mut req, user, engine, &[], Some("claude-code"), None, None, false, true,
+                    &rules, crate::config::tool_enforcement::ToolEnforcement::Enforce, Some(profiles), None, true, ScriptFailMode::Open,
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+        let refused = run(vec![substitute]).await.unwrap_err();
+        assert_eq!(refused.client_error().kind, "unsupported_feature");
+        assert!(refused.client_error().message.contains("by value"), "{}", refused.client_error().message);
+        assert!(run(Vec::new()).await.is_ok());
     }
 }

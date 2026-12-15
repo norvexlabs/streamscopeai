@@ -160,6 +160,7 @@ fn finish_reason_display(raw: &str) -> &'static str {
         "tool_calls" => "tool_call",
         "content_filter" => "filtered",
         "error" => "error",
+        "paused" => "paused",
         _ => "unknown",
     }
 }

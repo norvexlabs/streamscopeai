@@ -30,12 +30,23 @@ const CATALOG_SELECT_COLS: &str = r#"
 "#;
 
 /// Reject a price the gateway could never bill honestly, before it reaches the
-/// database. A negative rate credits the tenant on every request against the
+/// database — on every writer of a rate map (a catalog entry, a model's
+/// override). A negative rate credits the tenant on every request against the
 /// model, and a non-finite one poisons every total it is summed into — neither
-/// is recoverable once audit rows have been written against it.
-fn validate_rates(rates: &Rates) -> Result<(), ApiError> {
+/// is recoverable once audit rows have been written against it. A token price
+/// multiplier (`Rates::modifiers`) follows the same rule: `0` is accepted as a
+/// `0` rate is (the condition makes the tokens free), a negative or non-finite
+/// one is refused.
+pub(crate) fn validate_rates(rates: &Rates) -> Result<(), ApiError> {
     fn bad(r: f64) -> bool {
         !r.is_finite() || r < 0.0
+    }
+    if let Some((modifier, _)) = rates.modifiers.iter().find(|(_, factor)| bad(**factor)) {
+        return Err(ApiError::bad_request(format!(
+            "multiplier for {} must be a non-negative number",
+            modifier.wire()
+        ))
+        .code(ApiErrorCode::PriceNegative));
     }
     for (unit, rate) in &rates.units {
         let offending = match rate {
@@ -818,6 +829,23 @@ mod tests {
     fn a_non_finite_rate_is_rejected() {
         assert!(validate_rates(&rates_with(Unit::InputToken, Rate::Flat(f64::INFINITY))).is_err());
         assert!(validate_rates(&rates_with(Unit::InputToken, Rate::Flat(f64::NAN))).is_err());
+    }
+
+    /// A multiplier is held to a rate's bounds, both sides: 0 is accepted,
+    /// anything below or non-finite is refused.
+    #[test]
+    fn a_multiplier_below_zero_or_non_finite_is_rejected_and_zero_is_not() {
+        use streamscope_core::pricing::Modifier;
+        let with = |factor: f64| {
+            let mut rates = rates_with(Unit::InputToken, Rate::Flat(1.0));
+            rates.modifiers.insert(Modifier::SpeedFast, factor);
+            validate_rates(&rates)
+        };
+        assert!(with(0.0).is_ok());
+        assert!(with(2.0).is_ok());
+        assert_eq!(with(-0.1).expect_err("negative").code, ApiErrorCode::PriceNegative);
+        assert!(with(f64::NAN).is_err());
+        assert!(with(f64::INFINITY).is_err());
     }
 
     #[test]

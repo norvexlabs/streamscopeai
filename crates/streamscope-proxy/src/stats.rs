@@ -622,6 +622,15 @@ pub fn render_upstream_prometheus(buf: &mut PromBuf, g: &UpstreamGauges) {
     );
 }
 
+/// Append the request memory budget's series.
+pub fn render_request_memory_prometheus(buf: &mut PromBuf) {
+    let memory = streamscope_core::proxy::request_memory::RequestMemory::global();
+    gauge(buf, &c::PROXY_REQUEST_MEMORY_HELD_BYTES, memory.held_bytes());
+    gauge(buf, &c::PROXY_REQUEST_MEMORY_LIMIT_BYTES, memory.limit_bytes());
+    let (busy, exceeded) = memory.refusals();
+    labelled_values(buf, &c::PROXY_REQUEST_MEMORY_REFUSALS_TOTAL, "reason", &["busy", "exceeded"], &[busy, exceeded]);
+}
+
 /// Append the built-in web tools' series: the fetch memory budget and the
 /// extraction queue.
 pub fn render_web_prometheus(buf: &mut PromBuf) {

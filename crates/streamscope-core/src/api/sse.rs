@@ -1556,6 +1556,9 @@ fn parse_responses_event(event: &SseEvent, facts: &mut FrameFacts) -> Vec<Domain
                     audio_prompt_tokens: in_details.and_then(|d| d.audio_tokens),
                     audio_completion_tokens: out_details.and_then(|d| d.audio_tokens),
                     audio_prompt_seconds: None,
+                    web_search_requests: None,
+                    price_conditions: Default::default(),
+                    other_calls: Vec::new(),
                 }));
             }
             // Always emit Done
@@ -1592,6 +1595,9 @@ fn parse_responses_event(event: &SseEvent, facts: &mut FrameFacts) -> Vec<Domain
                         audio_prompt_tokens: in_details.and_then(|d| d.audio_tokens),
                         audio_completion_tokens: out_details.and_then(|d| d.audio_tokens),
                         audio_prompt_seconds: None,
+                        web_search_requests: None,
+                        price_conditions: Default::default(),
+                        other_calls: Vec::new(),
                     }));
                 }
             let finish = completed
@@ -1749,35 +1755,13 @@ struct AnthropicContentBlockDelta {
 #[derive(Deserialize)]
 struct AnthropicMessageDelta {
     delta: Option<AnthropicMessageDeltaInner>,
-    usage: Option<AnthropicUsageBlock>,
+    /// Read by [`crate::api::messages::usage_of`].
+    usage: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct AnthropicMessageDeltaInner {
     stop_reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct AnthropicUsageBlock {
-    input_tokens: Option<u32>,
-    output_tokens: Option<u32>,
-    cache_creation_input_tokens: Option<u32>,
-    cache_read_input_tokens: Option<u32>,
-    /// The cache writes by lifetime; they sum to `cache_creation_input_tokens`.
-    /// Read loosely: a shape this parser does not expect leaves the 1-hour
-    /// count unknown, never the whole frame unread.
-    cache_creation: Option<Value>,
-}
-
-impl AnthropicUsageBlock {
-    /// The cache writes made with a 1-hour lifetime, when reported.
-    fn cache_creation_1h_tokens(&self) -> Option<u32> {
-        self.cache_creation
-            .as_ref()?
-            .get("ephemeral_1h_input_tokens")?
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-    }
 }
 
 #[derive(Deserialize)]
@@ -1787,7 +1771,7 @@ struct AnthropicMessageStart {
 
 #[derive(Deserialize)]
 struct AnthropicMessageStartInner {
-    usage: Option<AnthropicUsageBlock>,
+    usage: Option<Value>,
 }
 
 // ── Gemini SSE parsing (stub — full implementation in Step 4) ──
@@ -1965,6 +1949,9 @@ fn parse_gemini_event(event: &SseEvent) -> Vec<DomainEvent> {
             audio_prompt_tokens: None,
             audio_completion_tokens: None,
             audio_prompt_seconds: None,
+            web_search_requests: None,
+            price_conditions: Default::default(),
+            other_calls: Vec::new(),
         }));
     }
 
@@ -2080,44 +2067,25 @@ fn parse_anthropic_sse_event(event: &SseEvent, facts: &mut FrameFacts) -> Vec<Do
                 }
             };
             let mut events = Vec::with_capacity(2);
-            if let Some(usage) = md.usage {
-                let output = usage.output_tokens.unwrap_or(0);
+            if let Some(raw) = &md.usage {
                 // Anthropic reports input_tokens as the non-cached portion, disjoint from
-                // cache_creation_input_tokens and cache_read_input_tokens. Domain Usage is
-                // inclusive, so sum when input_tokens is present. Leave 0 otherwise so the
-                // upstream usage-merge guard preserves the prompt_tokens set earlier in the stream.
-                if usage.input_tokens.is_none()
-                    && (usage.cache_creation_input_tokens.is_some()
-                        || usage.cache_read_input_tokens.is_some())
-                {
+                // the cache counts, and `usage_of` sums them only when input_tokens is
+                // present — else it states 0, so the usage merge keeps the prompt_tokens
+                // set earlier in the stream.
+                let has = |k: &str| raw.get(k).is_some_and(|v| !v.is_null());
+                if !has("input_tokens") && (has("cache_creation_input_tokens") || has("cache_read_input_tokens")) {
                     // Anomalous: cache stats arriving in message_delta without input_tokens.
                     // Real Anthropic streams put the full input breakdown in message_start;
                     // if this fires in prod the upstream protocol may have shifted and the
                     // inclusive sum from message_start may be missing this cache portion.
                     tracing::warn!(
-                        cache_creation = ?usage.cache_creation_input_tokens,
-                        cache_read = ?usage.cache_read_input_tokens,
+                        cache_creation = ?raw.get("cache_creation_input_tokens"),
+                        cache_read = ?raw.get("cache_read_input_tokens"),
                         "Anthropic message_delta carries cache stats without input_tokens — \
                          prompt_tokens will not be re-summed; possible under-bill"
                     );
                 }
-                let prompt = usage.input_tokens.map(|input| {
-                    input
-                        + usage.cache_creation_input_tokens.unwrap_or(0)
-                        + usage.cache_read_input_tokens.unwrap_or(0)
-                }).unwrap_or(0);
-                events.push(DomainEvent::Usage(Usage {
-                    prompt_tokens: prompt,
-                    completion_tokens: output,
-                    reasoning_tokens: None,
-                    cache_creation_tokens: usage.cache_creation_input_tokens,
-                    cache_creation_1h_tokens: usage.cache_creation_1h_tokens(),
-                    cache_read_tokens: usage.cache_read_input_tokens,
-                    total_tokens: prompt + output,
-                    audio_prompt_tokens: None,
-                    audio_completion_tokens: None,
-                    audio_prompt_seconds: None,
-                }));
+                events.push(DomainEvent::Usage(crate::api::messages::usage_of(raw)));
             }
             // The audit's `native_finish_reason` is the upstream's own word
             // (`refusal`, `pause_turn`, `stop_sequence`, …), never a spelling
@@ -2135,27 +2103,21 @@ fn parse_anthropic_sse_event(event: &SseEvent, facts: &mut FrameFacts) -> Vec<Do
                 Ok(m) => m,
                 Err(_) => return vec![],
             };
-            if let Some(msg) = ms.message
-                && let Some(usage) = msg.usage
-                && let Some(input) = usage.input_tokens
-                && input > 0
-            {
-                // Inclusive convention — see message_delta arm above.
-                let prompt = input
-                    + usage.cache_creation_input_tokens.unwrap_or(0)
-                    + usage.cache_read_input_tokens.unwrap_or(0);
-                return vec![DomainEvent::Usage(Usage {
-                    prompt_tokens: prompt,
-                    completion_tokens: 0,
-                    reasoning_tokens: None,
-                    cache_creation_tokens: usage.cache_creation_input_tokens,
-                    cache_creation_1h_tokens: usage.cache_creation_1h_tokens(),
-                    cache_read_tokens: usage.cache_read_input_tokens,
-                    total_tokens: prompt,
-                    audio_prompt_tokens: None,
-                    audio_completion_tokens: None,
-                    audio_prompt_seconds: None,
-                })];
+            // A prompt served wholly from the cache states `input_tokens: 0`:
+            // its cache counts are its prompt. Only a usage stating no prompt
+            // at all is left out.
+            if let Some(raw) = ms.message.and_then(|m| m.usage) {
+                let mut usage = crate::api::messages::usage_of(&raw);
+                // The output Anthropic states here is a placeholder (1) before
+                // anything was generated: the completion is `message_delta`'s.
+                // Read as one, a stream that dies before its `message_delta`
+                // would claim output it never delivered, and the zero
+                // completion and truncation rules would not see it.
+                usage.completion_tokens = 0;
+                usage.total_tokens = usage.prompt_tokens;
+                if usage.prompt_tokens > 0 {
+                    return vec![DomainEvent::Usage(usage)];
+                }
             }
             vec![]
         }
@@ -3339,7 +3301,8 @@ mod tests {
         for (word, reading) in [
             ("refusal", FinishReason::ContentFilter),
             ("stop_sequence", FinishReason::Stop),
-            ("pause_turn", FinishReason::Error),
+            ("pause_turn", FinishReason::Paused),
+            ("compaction", FinishReason::Paused),
         ] {
             let event = SseEvent {
                 event_type: Some("message_delta".to_string()),
@@ -3422,6 +3385,85 @@ mod tests {
             }
             other => panic!("expected Usage, got {other:?}"),
         }
+    }
+
+    /// A stream's final `message_delta` may state `iterations` without a
+    /// top-level `input_tokens`: the message call keeps the prompt its
+    /// `message_start` stated, and the compaction is a call of its own — never
+    /// a prompt of 0, never a subtraction. The request's prompt is the sum.
+    #[test]
+    fn a_streamed_compaction_keeps_the_message_calls_prompt() {
+        let frame = |event: &str, data: &str| SseEvent { event_type: Some(event.to_string()), data: data.to_string(), id: None };
+        let mut state = crate::pipeline::response::TransformState::new(ApiVersion::AnthropicMessages);
+        for event in parse_domain_event(&frame("message_start", r#"{"type":"message_start","message":{"usage":{"input_tokens":23000,"output_tokens":1}}}"#), ApiVersion::AnthropicMessages) {
+            state.process_event(&event);
+        }
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1000,"iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},{"type":"message","input_tokens":23000,"output_tokens":1000}]}}"#;
+        for event in parse_domain_event(&frame("message_delta", delta), ApiVersion::AnthropicMessages) {
+            state.process_event(&event);
+        }
+        assert_eq!((state.usage.prompt_tokens, state.usage.completion_tokens), (23000, 1000));
+        assert_eq!(state.usage.other_calls.len(), 1);
+        let total = state.usage.total();
+        assert_eq!((total.prompt_tokens, total.completion_tokens), (203_000, 4500));
+    }
+
+    /// A stream states its conditions in `message_start` and its calls only
+    /// in the last `message_delta`: the compaction call is served under the
+    /// request's conditions too, so it is priced as fast as the message call.
+    #[test]
+    fn a_streamed_compaction_is_priced_under_the_requests_conditions() {
+        let frame = |event: &str, data: &str| SseEvent { event_type: Some(event.to_string()), data: data.to_string(), id: None };
+        let mut state = crate::pipeline::response::TransformState::new(ApiVersion::AnthropicMessages);
+        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":23000,"output_tokens":1,"speed":"fast"}}}"#;
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1000,"iterations":[{"type":"compaction","input_tokens":180000,"output_tokens":3500},{"type":"message","input_tokens":23000,"output_tokens":1000}]}}"#;
+        for (event, data) in [("message_start", start), ("message_delta", delta)] {
+            for event in parse_domain_event(&frame(event, data), ApiVersion::AnthropicMessages) {
+                state.process_event(&event);
+            }
+        }
+        let fast = crate::pricing::Modifier::SpeedFast;
+        assert!(state.usage.price_conditions.contains(&fast));
+        assert_eq!(state.usage.other_calls.len(), 1);
+        assert!(state.usage.other_calls[0].price_conditions.contains(&fast), "{:?}", state.usage.other_calls[0].price_conditions);
+    }
+
+    /// `message_start` states `output_tokens: 1` before anything is generated:
+    /// its usage claims no completion, so a stream that ends there (an error,
+    /// no `message_delta`) is a zero completion. Its prompt, cache counts and
+    /// conditions stand.
+    #[test]
+    fn a_message_start_claims_no_completion() {
+        let event = SseEvent {
+            event_type: Some("message_start".to_string()),
+            data: r#"{"type":"message_start","message":{"usage":{"input_tokens":12,"output_tokens":1,"cache_read_input_tokens":3,"speed":"fast"}}}"#.to_string(),
+            id: None,
+        };
+        let usage = match &parse_domain_event(&event, ApiVersion::AnthropicMessages)[..] {
+            [DomainEvent::Usage(u)] => u.clone(),
+            other => panic!("expected one usage, got {other:?}"),
+        };
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens, usage.total_tokens), (15, 0, 15));
+        assert_eq!(usage.cache_read_tokens, Some(3));
+        assert!(usage.price_conditions.contains(&crate::pricing::Modifier::SpeedFast));
+        // The stream then fails before any `message_delta`: nothing was generated.
+        let mut state = crate::pipeline::response::TransformState::new(ApiVersion::AnthropicMessages);
+        state.process_event(&DomainEvent::Usage(usage));
+        state.process_event(&DomainEvent::Error { message: "overloaded".to_string(), code: None });
+        assert_eq!(state.usage.completion_tokens, 0);
+    }
+
+    /// A prompt served wholly from the cache states `input_tokens: 0`: its
+    /// cache counts are still its prompt.
+    #[test]
+    fn a_wholly_cached_message_start_reports_its_prompt() {
+        let event = SseEvent {
+            event_type: Some("message_start".to_string()),
+            data: r#"{"type":"message_start","message":{"usage":{"input_tokens":0,"cache_read_input_tokens":9000}}}"#.to_string(),
+            id: None,
+        };
+        let result = parse_domain_event(&event, ApiVersion::AnthropicMessages);
+        assert_matches!(&result[..], [DomainEvent::Usage(u)] if u.prompt_tokens == 9000 && u.cache_read_tokens == Some(9000));
     }
 
     #[test]

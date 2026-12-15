@@ -256,6 +256,8 @@
     generated_media: 'generated media',
     error_status: 'upstream errors',
     incomplete_response: 'incomplete responses',
+    paused_turn: 'paused turns',
+    several_calls: 'answers made in several calls',
     empty_response: 'empty responses',
     zero_completion: 'no completion',
     // Responses the cache had no room for — these ARE actionable.
