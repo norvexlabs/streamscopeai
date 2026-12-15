@@ -142,6 +142,7 @@ mod tests {
             local_mcp: Default::default(),
             mcp_disabled: Default::default(),
             usable_as_tool: false,
+            vendor_channels: Vec::new(),
             body: String::new(),
         }
     }

@@ -5,7 +5,11 @@
 //! does is `AUDIT_FAIL_MODE`'s ([`AuditSender::deliver`]): `closed` (the
 //! default) holds admission and waits, so no record is dropped in front of the
 //! outbox at the cost of throughput; `open` drops the record and counts it, so
-//! the gateway never slows down.
+//! the gateway does not wait for room. In both, a model request's record
+//! carries its request memory share until the outbox has stored its content
+//! ([`crate::proxy::request_memory`]): records waiting for a slow writer hold
+//! the budget, and new model requests are refused with 429 rather than taking
+//! the process past its memory limit.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -609,6 +613,14 @@ pub struct AuditRecord {
     /// reader.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub chat_media_summary: Option<Vec<ChatMediaSummaryEntry>>,
+    /// The request's share of the request memory
+    /// ([`crate::proxy::request_memory`]), carried from the record's hand-off
+    /// to the audit channel until the outbox has stored its content — the
+    /// writer then takes it out and drops it — or until the record is lost,
+    /// dropped with it. Never serialized; `None` for records no request body
+    /// charged.
+    #[serde(skip)]
+    pub request_memory: Option<crate::proxy::request_memory::SharedHold>,
 }
 
 /// The sha256 hex of a system prompt — its key in the central `system_prompts`
@@ -740,6 +752,7 @@ impl Default for AuditRecord {
             buffered_blobs: Vec::new(),
             tool_definitions_to_buffer: Vec::new(),
             chat_media_summary: None,
+            request_memory: None,
         }
     }
 }
@@ -1088,6 +1101,41 @@ mod tests {
         assert_eq!(rx.recv().await, Some(1));
         assert_eq!(waiting.await.unwrap(), Ok(Delivered::Sent));
         assert_eq!(rx.recv().await, Some(2));
+    }
+
+    /// A record carries its request's memory share through the audit
+    /// channel: held while it waits there (the positive control), given back
+    /// when its writer drops it, when failing open drops it on a full channel,
+    /// and when the channel is closed.
+    #[tokio::test]
+    async fn a_queued_record_holds_its_request_share_and_every_exit_gives_it_back() {
+        const KIB: u64 = 1024;
+        let budget = crate::memory_budget::MemoryBudget::exactly(1024 * KIB);
+        let record = |kib: u64| {
+            let mut hold = budget.hold();
+            hold.grow_to(kib * KIB).expect("room");
+            AuditRecord { request_memory: Some(crate::proxy::request_memory::shared(hold)), ..Default::default() }
+        };
+        let open = crate::settings::AuditFailMode::Open;
+        let (tx, mut rx) = counted_channel::<AuditRecord>(1);
+        assert_eq!(tx.deliver_as(open, record(300)).await.expect("room"), Delivered::Sent);
+        assert_eq!(budget.held_bytes(), 300 * KIB, "a queued record holds its share");
+        // A full channel's refusal hands the record back and failing open drops
+        // it (`deliver_as`); `try_send` is that refusal, without the process-wide
+        // drop count other tests read.
+        let full = tx.try_send(record(200));
+        std::assert_matches!(&full, Err(tokio::sync::mpsc::error::TrySendError::Full(_)), "the channel is full");
+        drop(full);
+        assert_eq!(budget.held_bytes(), 300 * KIB, "a record dropped on a full channel gives its share back");
+        let taken = rx.recv().await.expect("the queued record");
+        assert_eq!(budget.held_bytes(), 300 * KIB, "held by the writer until it lets go");
+        drop(taken);
+        assert_eq!(budget.held_bytes(), 0);
+        drop(rx);
+        let closed = tx.deliver_as(crate::settings::AuditFailMode::Closed, record(100)).await;
+        assert!(closed.is_err(), "the channel is closed");
+        drop(closed);
+        assert_eq!(budget.held_bytes(), 0, "a record a closed channel returns gives its share back with it");
     }
 
     #[test]

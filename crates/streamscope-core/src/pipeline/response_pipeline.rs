@@ -939,6 +939,9 @@ pub struct ResponsePipeline {
     /// What a substitution round's translation needs to know about the
     /// upstream that served this request (`UpstreamTarget::translation_facts`).
     pub upstream_facts: crate::api::domain_request::UpstreamFacts,
+    /// How the serving target was carried; decides which upstream response
+    /// headers reach the client ([`relay_upstream_headers`]).
+    pub upstream_transport: crate::config::upstream_transport::UpstreamTransport,
     // Translation params
     pub context_window: Option<i32>,
     pub max_output_tokens: u32,
@@ -1031,6 +1034,7 @@ impl ResponsePipeline {
         // Capture upstream headers before consuming the body stream.
         // These are forwarded to the client for protocol fidelity (especially Anthropic passthrough).
         let upstream_headers = upstream_response.headers().clone();
+        let upstream_transport = self.upstream_transport;
 
         // Build SSE framing from upstream byte stream. The byte stream is
         // boxed/pinned to erase the closure type so the substitution agent
@@ -2759,7 +2763,7 @@ impl ResponsePipeline {
 
         let mut headers = build_response_headers(&request_id, true)?;
         // Forward upstream protocol headers (especially important for Anthropic passthrough).
-        forward_upstream_headers(&upstream_headers, &mut headers);
+        relay_upstream_headers(&upstream_headers, &mut headers, upstream_transport, true);
         if let Some(status) = cache_status {
             headers.insert(CACHE_STATUS_HEADER, HeaderValue::from_static(status));
         }
@@ -2782,6 +2786,8 @@ impl ResponsePipeline {
     ) -> Result<Response, AppError> {
         let request_id = self.meta.request_id;
         let upstream_status = upstream_response.status();
+        // Read before the body consumes the response.
+        let upstream_headers = upstream_response.headers().clone();
 
         let mut body_bytes = match crate::http_body::read_body_capped(
             upstream_response,
@@ -4292,6 +4298,7 @@ impl ResponsePipeline {
         };
 
         let mut headers = build_response_headers(&request_id, false)?;
+        relay_upstream_headers(&upstream_headers, &mut headers, self.upstream_transport, false);
         if let Some(status) = self.cache_status {
             headers.insert(CACHE_STATUS_HEADER, HeaderValue::from_static(status));
         }
@@ -5447,11 +5454,23 @@ pub async fn finalize_audit(
                 let mut r = crate::proxy::content::strip_media_from_messages(&mut msgs, max_bytes, true);
                 if !r.summary.is_empty() {
                     // Media was replaced in the tree — the pre-serialised
-                    // strings no longer match. Carry the mutated tree instead;
-                    // the edge buffer serialises it via its fallback path.
+                    // strings no longer match. The mutated messages are
+                    // carried as strings again, one per message, still aligned
+                    // with the links: the record waits in the audit queue at
+                    // the request's share, and a tree of small blocks weighs
+                    // many times its JSON.
                     audit.message_blobs = std::mem::take(&mut r.blobs);
-                    audit.request_messages = Some(msgs);
-                    audit.request_messages_json = None;
+                    if let serde_json::Value::Array(all) = msgs {
+                        audit.request_messages_json = Some(
+                            all.iter()
+                                .map(|m| {
+                                    crate::proxy::known_bodies::CapturedMessage::Body(crate::memory_budget::exact_string(
+                                        serde_json::to_string(m).unwrap_or_default(),
+                                    ))
+                                })
+                                .collect(),
+                        );
+                    }
                 }
                 r
             } else {
@@ -5513,6 +5532,10 @@ pub async fn finalize_audit(
     // but contributes nothing to the budget; that is the same treatment a failed
     // request's input tokens already get.
     let total_cost = audit.cost;
+    // The record carries the request's share from here until the outbox has
+    // stored its content or it is lost: records waiting for the writer stay
+    // inside the request memory budget.
+    audit.request_memory = meta.request_memory.clone();
     send_audit(&state.audit_tx, audit, &meta.request_id.to_string()).await;
 
     let total_tokens = transform_state.usage.total().total_tokens;
@@ -6300,6 +6323,33 @@ pub fn build_response_headers(
             .map_err(|e| AppError::Internal(format!("invalid request-id header: {e}")))?,
     );
     Ok(headers)
+}
+
+/// Relay the upstream response headers the client is owed.
+///
+/// A sign-in backend's own row decides on both paths: exactly its
+/// `response_headers` (the client reads them back — e.g. a continuity token it
+/// echoes on its next request), nothing else. Any other transport relays
+/// [`forward_upstream_headers`] on a stream and nothing on a whole answer.
+/// Invariant to preserve: both are allowlists — `set-cookie` and every
+/// header not listed stay with the gateway.
+fn relay_upstream_headers(
+    upstream: &reqwest::header::HeaderMap,
+    dest: &mut HeaderMap,
+    transport: crate::config::upstream_transport::UpstreamTransport,
+    streaming: bool,
+) {
+    match transport.sign_in() {
+        Some(backend) => {
+            for (name, value) in upstream {
+                if backend.relays_response_header(name.as_str()) {
+                    dest.append(name.clone(), value.clone());
+                }
+            }
+        }
+        None if streaming => forward_upstream_headers(upstream, dest),
+        None => {}
+    }
 }
 
 /// Forward selected upstream response headers to the client.
@@ -9702,6 +9752,8 @@ pub fn assemble_audit_record(
         message_blobs: Vec::new(),
         buffered_blobs: Vec::new(),
         chat_media_summary: None,
+        // Set at the record's hand-off to the audit channel.
+        request_memory: None,
     };
     // Measured from the fields as recorded, before anything shrinks them.
     record.response_size_bytes = answer_size_bytes(record.response_content.as_deref(), record.response_tool_calls.as_ref());
@@ -12506,5 +12558,46 @@ mod tests {
         // A compaction that went on to finish: two calls, ending on a stop.
         let compaction = crate::api::domain::Usage { prompt_tokens: 180_000, completion_tokens: 900, ..Default::default() };
         assert_eq!(store_calls(FinishReason::Stop, vec![compaction]), Err("several_calls"));
+    }
+
+    /// A sign-in target's client is relayed exactly its backend's response
+    /// headers, on a stream and on a whole answer alike, and never
+    /// `set-cookie` or an unlisted header; any other transport keeps its own
+    /// rule (the stream's allowlist, nothing on a whole answer).
+    #[test]
+    fn a_sign_in_target_relays_exactly_its_backends_response_headers() {
+        use crate::config::upstream_transport::UpstreamTransport;
+        let mut upstream = reqwest::header::HeaderMap::new();
+        for (name, value) in [
+            ("x-codex-turn-state", "turn-8"),
+            ("x-codex-primary-used-percent", "95"),
+            ("x-codex-credits-balance", "12"),
+            ("x-reasoning-included", "true"),
+            ("openai-model", "gpt-5.5"),
+            ("openai-organization", "org-1"),
+            ("x-ratelimit-remaining-requests", "9"),
+            ("set-cookie", "__cf_bm=1"),
+            ("cf-ray", "abc"),
+        ] {
+            upstream.insert(name, value.parse().unwrap());
+        }
+        let relayed = |transport, streaming| {
+            let mut dest = axum::http::HeaderMap::new();
+            super::relay_upstream_headers(&upstream, &mut dest, transport, streaming);
+            let mut names: Vec<String> = dest.keys().map(|k| k.to_string()).collect();
+            names.sort();
+            names
+        };
+        for streaming in [true, false] {
+            assert_eq!(
+                relayed(UpstreamTransport::ChatgptCodex, streaming),
+                ["openai-model", "x-codex-credits-balance", "x-codex-primary-used-percent", "x-codex-turn-state", "x-reasoning-included"],
+                "streaming {streaming}"
+            );
+        }
+        let default_stream = relayed(UpstreamTransport::Default, true);
+        assert!(default_stream.contains(&"x-ratelimit-remaining-requests".to_string()), "{default_stream:?}");
+        assert!(!default_stream.contains(&"set-cookie".to_string()) && !default_stream.contains(&"x-codex-turn-state".to_string()));
+        assert!(relayed(UpstreamTransport::Default, false).is_empty());
     }
 }

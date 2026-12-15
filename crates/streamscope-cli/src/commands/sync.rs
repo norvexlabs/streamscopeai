@@ -289,6 +289,9 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
     }
     // The record as it now stands is what the writes below merge against.
     let ws = manifest.hosts.get(&entry_key).cloned().unwrap_or(ws);
+    // Each client's sign-in flag as the gateway answered it this run, applied
+    // to the record at the end ([`crate::state::ManagedClient::sign_in`]).
+    let mut sign_in_seen: Vec<(String, bool)> = Vec::new();
     let records = crate::state::FileRecords { ws: &ws, others: &others };
     // A client on a setup of MCP servers only, left with none, has nothing to
     // write: it is left alone below — no key settled, no config asked for.
@@ -571,6 +574,13 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
             == Some(bundle.bundle_etag.as_str())
             && ws.external_key_sha256 == external_sha
             && !key_changed;
+        // Whether each client is on a sign-in pass-through is read from this
+        // answer whatever else changed: a record written before the field
+        // existed, by an older ssai, must not keep `ssai run` from reaching the
+        // sign-in's renewal host just because the bundle did not move.
+        for cb in &bundle.clients {
+            sign_in_seen.push((cb.client_id.clone(), matches!(cb.placeholders.get("sign_in"), Some(streamscope_client_templates::Value::Bool(true)))));
+        }
         let mut to_write: Vec<&ClientPlan> = selected_here.clone();
         if unchanged {
             // Even unchanged gateway-side, a provisioned file that vanished
@@ -665,6 +675,11 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
 
     {
         let entry = manifest.hosts.entry(entry_key.clone()).or_default();
+        for (client_id, sign_in) in &sign_in_seen {
+            if let Some(c) = entry.clients.iter_mut().find(|c| &c.client_id == client_id) {
+                c.sign_in = *sign_in;
+            }
+        }
         if !proxy_origins.is_empty() {
             entry.proxy_origins = proxy_origins.into_iter().collect();
         }

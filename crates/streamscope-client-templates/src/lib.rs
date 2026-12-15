@@ -26,4 +26,5 @@ pub use render::{
 pub use types::{
     default_llm_template_index, composite_identity, keyed_entry_identity, scalar_identity, string_entry_identity, ClientProfile, ClientProfileTemplate, CompanionTemplate, companion_project_path,
     KeyDelivery, LocalMcpForm, McpAuthMode, McpDisabledForm, TemplateFormat, TemplateKind, STRING_ENTRIES,
+    bare_host_error, ChannelId, DirectHost, KnownDestination, VendorTraffic, VENDOR_URL_PREFIX,
 };

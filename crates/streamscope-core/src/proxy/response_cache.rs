@@ -900,6 +900,12 @@ pub fn request_context(
     if !config.cache.enabled {
         return None;
     }
+    // A sign-in target answers one subscriber's account: never looked up and
+    // never stored, whatever cache policy a route binds to it. The store side
+    // reads the same fact (`proxy_handler_inner`'s `cache_store`).
+    if target.transport.sign_in().is_some() {
+        return None;
+    }
     let policy = target.cache?;
     // A target with no alias binding (BYOK pass-through) has no cache identity.
     let route_id = target.route_id?;
@@ -3297,5 +3303,29 @@ pub(crate) mod tests {
             CacheShareScope::Tenant.partition_id(Some(ws), user),
             Uuid::nil()
         );
+    }
+
+    /// A sign-in target is never looked up (nor, therefore, stored), whatever
+    /// cache policy a route binds to it; the same target on the default
+    /// transport is (the positive control).
+    #[test]
+    fn a_sign_in_target_has_no_cache_context_even_on_a_cached_route() {
+        use crate::config::upstream_transport::UpstreamTransport;
+        let cache = ResponseCache::new(1 << 20, 10);
+        let mut config = crate::config::TenantConfig::default();
+        config.cache.enabled = true;
+        let mut target = crate::proxy::routing::test_replica_target(Uuid::nil(), Uuid::nil(), "http://upstream");
+        target.route_id = Some(Uuid::new_v4());
+        target.cache = CachePolicy::from_parts(Some("exact"), Some(60), None, None);
+        target.upstream_api_version = ApiVersion::Responses;
+        let request = domain_request(ApiVersion::Responses, serde_json::json!({"model": "m", "input": "hi"}));
+        let headers = axum::http::HeaderMap::new();
+        let context = |t: &crate::proxy::routing::UpstreamTarget| {
+            request_context(&cache, &config, t, &request, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), &headers, &[])
+                .is_some()
+        };
+        assert!(context(&target), "a cached route on the default transport has a context");
+        target.transport = UpstreamTransport::ChatgptCodex;
+        assert!(!context(&target), "a sign-in target has none");
     }
 }

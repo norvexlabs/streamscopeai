@@ -22,6 +22,7 @@
     patchNeedsProbe,
     serverPatch,
     transportOwnsUrl,
+    transportPassThroughOnly,
     urlRequired,
     type ProviderSeeds,
     type ServerForm,
@@ -773,7 +774,7 @@
 
             <FormField label="Transport" for="srv-transport">
               <SelectInput id="srv-transport" value={form.transport} disabled={savingSettings} onchange={(e) => pickTransport((e.currentTarget as HTMLSelectElement).value)}>
-                {#each UPSTREAM_TRANSPORTS as t (t.value)}<option value={t.value}>{t.label}</option>{/each}
+                {#each UPSTREAM_TRANSPORTS as t (t.value)}<option value={t.value} disabled={!srv.byok && transportPassThroughOnly(t.value)}>{t.label}</option>{/each}
               </SelectInput>
               <TransportHelp transport={form.transport} />
             </FormField>

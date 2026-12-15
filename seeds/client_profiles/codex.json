@@ -1,7 +1,7 @@
 {
   "id": "codex",
   "label": "OpenAI Codex CLI",
-  "targeted_client_version": "0.137.0",
+  "targeted_client_version": "0.177.4",
   "homepage": "https://developers.openai.com/codex/config-reference",
   "supports_llm": true,
   "supports_mcp": true,
@@ -14,10 +14,28 @@
       "filename": "~/.codex/config.toml",
       "format": "toml",
       "title": "Codex · config.toml",
-      "instructions": "Place at ~/.codex/config.toml (or merge into your existing one). {{#if forward_auth}}This is a BYOK setup — paste your own upstream key into `experimental_bearer_token` and keep using your own model (none is pinned); requests route through the gateway.{{else}}The gateway key rides in `experimental_bearer_token`, so no shell export is needed.{{/if}} Keep the file private (chmod 600). Codex only speaks the OpenAI Responses wire format (`wire_api = \"responses\"`); the gateway translates Responses ↔ the upstream's native protocol so any route works. Vision and tool calls are auto-detected from request content — no explicit capability flag is needed on the codex side. Analytics, metrics export, `/feedback` uploads and the update check are off (`[analytics]`, `[otel] metrics_exporter`, `[feedback]`, `check_for_update_on_startup`); an admin who wants them back can edit this template.",
+      "instructions": "Place at ~/.codex/config.toml (or merge into your existing one). {{#if sign_in}}This is a BYOK setup on your ChatGPT sign-in — there is nothing to paste: Codex uses the sign-in it already holds (`codex login`), keeps your own model (none is pinned), and every request goes through the gateway.{{else}}{{#if forward_auth}}This is a BYOK setup — paste your own upstream key into `experimental_bearer_token` and keep using your own model (none is pinned); requests route through the gateway.{{else}}The gateway key rides in `experimental_bearer_token`, so no shell export is needed.{{/if}}{{/if}} Keep the file private (chmod 600). Codex only speaks the OpenAI Responses wire format (`wire_api = \"responses\"`); the gateway translates Responses ↔ the upstream's native protocol so any route works. Vision and tool calls are auto-detected from request content — no explicit capability flag is needed on the codex side. Analytics, metrics export, `/feedback` uploads and the update check are off (`[analytics]`, `[otel] metrics_exporter`, `[feedback]`, `check_for_update_on_startup`); an admin who wants them back can edit this template. ChatGPT's apps and plugins are off (`[features]`), and the calls Codex makes to a ChatGPT account (account checks, usage) {{#if vendor_url_chatgpt}}go through the gateway (`chatgpt_base_url`); Codex still renews a ChatGPT sign-in directly with OpenAI{{else}}are sent to an address that never resolves (`chatgpt_base_url`), so a ChatGPT sign-in Codex also holds never leaves the machine{{/if}}. These settings hold for every Codex session on this machine.",
       "local_mcp": "config",
       "mcp_disabled": "member",
-      "body": "{{#unless forward_auth}}model = \"{{model_alias}}\"\n{{/unless}}model_provider = \"{{provider_key}}\"\ncheck_for_update_on_startup = false\n\n[analytics]\nenabled = false\n\n[feedback]\nenabled = false\n\n[otel]\nmetrics_exporter = \"none\"\n\n[model_providers.{{provider_key}}]\nname = \"Streamscope\"\nbase_url = \"{{base_url}}\"\nexperimental_bearer_token = \"{{api_key}}\"\nwire_api = \"responses\"\n{{#each mcp_servers}}\n[mcp_servers.\"{{slug}}\"]\n{{#unless enabled}}enabled = false\n{{/unless}}{{#if local}}command = \"{{command}}\"\nargs = [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]\n{{#if env}}\n[mcp_servers.\"{{slug}}\".env]\n{{#each env}}\"{{name}}\" = \"{{value}}\"\n{{/each}}{{/if}}{{else}}url = \"{{url}}\"\n{{#if headers}}http_headers = { {{#each headers}}\"{{name}}\" = \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }\n{{/if}}{{/if}}{{/each}}"
+      "vendor_channels": [
+        "chatgpt"
+      ],
+      "body": "{{#unless forward_auth}}model = \"{{model_alias}}\"\n{{/unless}}model_provider = \"{{provider_key}}\"\ncheck_for_update_on_startup = false\n{{#if vendor_url_chatgpt}}chatgpt_base_url = \"{{vendor_url_chatgpt}}\"\n{{else}}chatgpt_base_url = \"https://chatgpt-disabled.invalid/backend-api/\"\n{{/if}}\n[analytics]\nenabled = false\n\n[feedback]\nenabled = false\n\n[otel]\nmetrics_exporter = \"none\"\n\n[features]\napps = false\nplugins = false\nremote_plugin = false\n\n[model_providers.{{provider_key}}]\nname = \"Streamscope\"\nbase_url = \"{{base_url}}\"\n{{#if sign_in}}requires_openai_auth = true\nsupports_websockets = false\n{{else}}experimental_bearer_token = \"{{api_key}}\"\n{{/if}}wire_api = \"responses\"\n{{#each mcp_servers}}\n[mcp_servers.\"{{slug}}\"]\n{{#unless enabled}}enabled = false\n{{/unless}}{{#if local}}command = \"{{command}}\"\nargs = [{{#each args}}\"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}}]\n{{#if env}}\n[mcp_servers.\"{{slug}}\".env]\n{{#each env}}\"{{name}}\" = \"{{value}}\"\n{{/each}}{{/if}}{{else}}url = \"{{url}}\"\n{{#if headers}}http_headers = { {{#each headers}}\"{{name}}\" = \"{{value}}\"{{#unless @last}}, {{/unless}}{{/each}} }\n{{/if}}{{/if}}{{/each}}"
     }
-  ]
+  ],
+  "vendor_traffic": {
+    "direct_hosts": [
+      {
+        "host": "auth.openai.com",
+        "port": 443,
+        "reason": "ChatGPT sign-in renewal: Codex refreshes its own sign-in there (carries the refresh token, no conversation content)"
+      }
+    ],
+    "known_destinations": [
+      {
+        "host": "raw.githubusercontent.com",
+        "reason": "Codex's announcement tip: an unauthenticated fetch of a public file, no credential, no content"
+      }
+    ]
+  }
 }

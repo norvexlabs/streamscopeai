@@ -16,7 +16,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::db::tenant::{Scoped, TenantConn};
 use streamscope_core::config::model_map::Provider;
-use streamscope_core::config::upstream_transport::UpstreamTransport;
+use streamscope_core::config::upstream_transport::{SignInBackend, UpstreamTransport};
 use streamscope_core::pricing::{Currency, Rate, Rates, Unit};
 use streamscope_core::proxy::adaptive_concurrency::ItlTarget;
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
@@ -61,8 +61,10 @@ pub struct CreateServerRequest {
     /// OpenAI-compatible surface (`{url}/openai/v1/...`) with a Bedrock API key
     /// as the bearer token. `google_vertex` addresses Google Vertex AI from a
     /// project/location URL, with an access token minted from a service-account
-    /// JSON key supplied as `api_key`. Omitted = the provider seed's transport,
-    /// else `default`.
+    /// JSON key supplied as `api_key`. `chatgpt_codex` addresses the ChatGPT
+    /// backend Codex signs in to, on a ChatGPT host, carrying each client's own
+    /// ChatGPT sign-in: a `byok` server only, with no `api_key`, speaking
+    /// `responses`. Omitted = the provider seed's transport, else `default`.
     #[serde(default)]
     pub transport: Option<String>,
     /// Toggle autosync for this server (omitted = on). Autosync is the single
@@ -101,7 +103,7 @@ pub struct ServerResponse {
     /// canonical `/v1/chat/completions`).
     pub chat_endpoint_path: Option<String>,
     /// How requests are carried to this server: `default`, `azure_openai`,
-    /// `azure_openai_entra`, `aws_bedrock` or `google_vertex`.
+    /// `azure_openai_entra`, `aws_bedrock`, `google_vertex` or `chatgpt_codex`.
     pub transport: String,
     pub enabled: bool,
     /// A seed-shipped pass-through: it is switched on and off and repointed,
@@ -1418,6 +1420,35 @@ async fn apply_server_update(
                 clashing.join(", ")
             ))
             .code(ApiErrorCode::TransportInvalid));
+        }
+    }
+
+    // A sign-in transport carries each member's own sign-in to its vendor alone:
+    // a server switched onto one must hold no route — neither an override on
+    // its own pass-through (which would hand the sign-in to another server) nor
+    // a route of any provider to one of its models (which would send other
+    // clients' requests to one person's subscription). The route writes refuse
+    // both; this is the transport-switch door to the same rule.
+    if resolved_transport.pass_through_only() {
+        let routes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM downstream_routes r \
+             WHERE r.provider_id IN (SELECT dp.id FROM downstream_providers dp WHERE dp.upstream_server_id = $1 AND dp.byok) \
+                OR r.model_id IN (SELECT m.id FROM upstream_models m WHERE m.server_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(db.conn())
+        .await
+        .map_err(|e| {
+            tracing::error!("update server sign-in route count: {e}");
+            ApiError::internal("failed to update server")
+        })?;
+        if routes > 0 {
+            return Err(ApiError::bad_request(format!(
+                "This server has {routes} route(s) through its pass-through or to its models — delete them \
+                 before switching it to a {} transport, which carries each member's own sign-in to its vendor alone",
+                transport_label(resolved_transport)
+            ))
+            .code(ApiErrorCode::SignInRouteRefused));
         }
     }
 
@@ -3784,6 +3815,30 @@ fn resolve_transport(req: TransportRequest<'_>) -> Result<String, ApiError> {
             .code(ApiErrorCode::TransportInvalid)
         })?;
 
+    // A sign-in transport carries the CLIENT's own account login (a
+    // subscription, not an API key). Invariant: such a server is only ever a
+    // pass-through and never stores a credential — a stored sign-in would hand
+    // one person's subscription to every caller of the server.
+    if transport.pass_through_only() {
+        if !byok {
+            return Err(ApiError::bad_request(format!(
+                "A {} server carries each client's own sign-in, so it can only be a \
+                 pass-through (BYOK) server — a stored credential would share one \
+                 person's subscription with every caller.",
+                transport_label(transport)
+            ))
+            .code(ApiErrorCode::TransportInvalid));
+        }
+        if api_key.is_some_and(|k| !k.is_empty()) {
+            return Err(ApiError::bad_request(format!(
+                "A {} server stores no credential — each client sends its own sign-in. \
+                 Leave the credential empty.",
+                transport_label(transport)
+            ))
+            .code(ApiErrorCode::TransportInvalid));
+        }
+    }
+
     if transport.owns_url() {
         if !transport.allows_format(upstream_api_format) {
             return Err(transport_format_error(transport));
@@ -3913,6 +3968,7 @@ fn transport_label(transport: UpstreamTransport) -> &'static str {
         UpstreamTransport::AzureOpenAiEntra => "Microsoft Entra ID",
         UpstreamTransport::AwsBedrock => "Amazon Bedrock",
         UpstreamTransport::GoogleVertex => "Google Vertex AI",
+        UpstreamTransport::ChatgptCodex => "ChatGPT sign-in",
     }
 }
 
@@ -3928,6 +3984,7 @@ fn transport_url_example(transport: UpstreamTransport) -> &'static str {
         UpstreamTransport::GoogleVertex => {
             "https://us-central1-aiplatform.googleapis.com/v1/projects/YOUR-PROJECT/locations/us-central1"
         }
+        UpstreamTransport::ChatgptCodex => "https://chatgpt.com/backend-api/codex",
         UpstreamTransport::Default => "https://api.example.com",
     }
 }
@@ -3940,6 +3997,7 @@ fn transport_format_error(transport: UpstreamTransport) -> ApiError {
         }
         UpstreamTransport::AwsBedrock => "Chat Completions or Responses",
         UpstreamTransport::GoogleVertex => "Chat Completions or Gemini",
+        UpstreamTransport::ChatgptCodex => "Responses only",
         UpstreamTransport::Default => "any protocol",
     };
     ApiError::bad_request(format!(
@@ -3982,10 +4040,27 @@ fn validate_credential_document(
 
 /// Vertex addresses a model from a project/location base, so a base missing
 /// either would produce a URL that 404s with nothing on the page to explain it.
+///
+/// A sign-in transport's base must be an https URL on one of its backend's own
+/// hosts: the client's sign-in is forwarded there, so any other host would
+/// receive someone's account token. The proxy checks the same host set again
+/// at forward time.
 fn validate_transport_base_url(
     transport: UpstreamTransport,
     base: &str,
 ) -> Result<(), ApiError> {
+    if let Some(backend) = transport.sign_in() {
+        if backend.admits_url(base) {
+            return Ok(());
+        }
+        return Err(ApiError::bad_request(format!(
+            "A {} server's URL must be an https URL on {}, with no port or user name, e.g. {}",
+            transport_label(transport),
+            sign_in_hosts(backend),
+            transport_url_example(transport)
+        ))
+        .code(ApiErrorCode::TransportInvalid));
+    }
     if transport != UpstreamTransport::GoogleVertex {
         return Ok(());
     }
@@ -4002,6 +4077,18 @@ fn validate_transport_base_url(
         .code(ApiErrorCode::TransportInvalid));
     }
     Ok(())
+}
+
+/// A sign-in backend's hosts as an operator reads them: the exact hosts, then
+/// any host under each suffix.
+fn sign_in_hosts(backend: &SignInBackend) -> String {
+    let mut hosts: Vec<String> = backend.exact_hosts.iter().map(|h| (*h).to_string()).collect();
+    hosts.extend(backend.host_suffixes.iter().map(|s| format!("a host under {}", s.trim_start_matches('.'))));
+    match hosts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
 }
 
 /// The transport a server is stored with.
@@ -6330,7 +6417,8 @@ mod endpoint_path_tests {
 #[cfg(test)]
 mod transport_rule_tests {
     use super::{
-        credential_shape, probe_is_worth_making, validate_transport_base_url, CredentialShape,
+        credential_shape, probe_is_worth_making, resolve_transport, validate_transport_base_url,
+        CredentialShape, TransportRequest,
     };
     use streamscope_core::config::upstream_transport::UpstreamTransport;
 
@@ -6360,12 +6448,13 @@ mod transport_rule_tests {
         }
     }
 
-    /// Every other transport's base is its own business.
+    /// Every other transport's base is its own business — but a sign-in
+    /// transport's, which `a_sign_in_server_names_only_its_backends_hosts` holds.
     #[test]
     fn no_other_transport_constrains_its_base() {
         for t in UpstreamTransport::ALL
             .into_iter()
-            .filter(|t| *t != UpstreamTransport::GoogleVertex)
+            .filter(|t| *t != UpstreamTransport::GoogleVertex && !t.pass_through_only())
         {
             assert!(validate_transport_base_url(t, "https://anything.example").is_ok(), "{t}");
         }
@@ -6407,6 +6496,81 @@ mod transport_rule_tests {
         assert!(!probe_is_worth_making("perplexity", UpstreamTransport::Default));
         // …but a minting transport is still worth checking on such a provider.
         assert!(probe_is_worth_making("perplexity", UpstreamTransport::GoogleVertex));
+        // A sign-in server has no list to read and no credential of its own:
+        // nothing is ever checked against it.
+        assert!(!probe_is_worth_making("chatgpt", UpstreamTransport::ChatgptCodex));
+        assert!(!probe_is_worth_making("openai", UpstreamTransport::ChatgptCodex));
+    }
+
+    const CHATGPT_URL: &str = "https://chatgpt.com/backend-api/codex";
+
+    /// A ChatGPT sign-in server write: a pass-through with no credential, on
+    /// the backend's own host, speaking Responses. Each test varies one field.
+    fn sign_in_write<'a>(byok: bool, api_key: Option<&'a str>, url: &'a str) -> TransportRequest<'a> {
+        TransportRequest {
+            requested: Some("chatgpt_codex"),
+            provider: "chatgpt",
+            upstream_api_format: "responses",
+            chat_endpoint_path: None,
+            upstream_url: Some(url),
+            api_key,
+            byok,
+            existing: None,
+        }
+    }
+
+    /// A sign-in server is a pass-through or nothing: stored, it would share
+    /// one person's subscription with every caller.
+    #[test]
+    fn a_sign_in_server_must_be_a_pass_through() {
+        assert_eq!(resolve_transport(sign_in_write(true, None, CHATGPT_URL)).unwrap(), "chatgpt_codex");
+        assert!(resolve_transport(sign_in_write(false, None, CHATGPT_URL)).is_err());
+        assert!(resolve_transport(sign_in_write(false, Some("sk-x"), CHATGPT_URL)).is_err());
+    }
+
+    /// A pass-through sign-in server refuses a credential handed to it, rather
+    /// than storing or silently dropping it; an empty one is no credential.
+    #[test]
+    fn a_sign_in_server_stores_no_credential() {
+        assert!(resolve_transport(sign_in_write(true, Some("sk-x"), CHATGPT_URL)).is_err());
+        assert!(resolve_transport(sign_in_write(true, Some(""), CHATGPT_URL)).is_ok());
+        assert!(resolve_transport(sign_in_write(true, None, CHATGPT_URL)).is_ok());
+    }
+
+    /// The client's sign-in goes to the base URL's host, so only the backend's
+    /// own hosts are accepted — a regional one included, a look-alike not.
+    #[test]
+    fn a_sign_in_server_names_only_its_backends_hosts() {
+        // A port on a backend host reaches the same vendor, so it is accepted.
+        for good in [
+            CHATGPT_URL,
+            "https://gov.chatgpt.com/backend-api/codex",
+            "https://chat.openai.com/backend-api/codex",
+            "https://chatgpt.com:8443/backend-api/codex",
+        ] {
+            assert!(resolve_transport(sign_in_write(true, None, good)).is_ok(), "{good}");
+            assert!(validate_transport_base_url(UpstreamTransport::ChatgptCodex, good).is_ok(), "{good}");
+        }
+        for bad in [
+            "https://api.openai.com/v1",
+            "https://chatgpt.com.example/backend-api/codex",
+            "https://evilchatgpt.com/backend-api/codex",
+            "http://chatgpt.com/backend-api/codex",
+            "https://user@chatgpt.com/backend-api/codex",
+        ] {
+            assert!(resolve_transport(sign_in_write(true, None, bad)).is_err(), "{bad}");
+            assert!(validate_transport_base_url(UpstreamTransport::ChatgptCodex, bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The backend speaks Responses alone; any other protocol is refused, not
+    /// translated onto someone's subscription.
+    #[test]
+    fn a_sign_in_server_speaks_only_responses() {
+        for other in ["chat_completions", "anthropic_messages", "google_gemini"] {
+            let write = TransportRequest { upstream_api_format: other, ..sign_in_write(true, None, CHATGPT_URL) };
+            assert!(resolve_transport(write).is_err(), "{other}");
+        }
     }
 }
 

@@ -295,7 +295,139 @@ pub struct ClientProfileTemplate {
     /// wire when off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usable_as_tool: bool,
+    /// The vendor side channels this template points its client at on the
+    /// gateway — see [`ChannelId`]. Each one declared gets a
+    /// `{{vendor_url_<channel>}}` placeholder; a template that uses one must
+    /// declare it, and only a channel of the closed set can be declared
+    /// (checked when the profile is saved). Omitted from the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vendor_channels: Vec<ChannelId>,
     pub body: String,
+}
+
+/// A vendor side channel: the traffic a client sends to its own vendor beside
+/// its model calls (account checks, usage, settings), carried by the gateway
+/// at `/fwd/{key}/vendor/{channel}/…` under a closed allowlist. A closed set:
+/// the gateway serves exactly these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelId {
+    /// The ChatGPT backend Codex reaches at its `chatgpt_base_url`.
+    Chatgpt,
+}
+
+/// The prefix of a vendor channel's placeholder: `vendor_url_<channel>`.
+pub const VENDOR_URL_PREFIX: &str = "vendor_url_";
+
+impl ChannelId {
+    /// Every channel, in a fixed order.
+    pub const ALL: [Self; 1] = [Self::Chatgpt];
+
+    /// The wire spelling, also the channel's path segment on the gateway.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chatgpt => "chatgpt",
+        }
+    }
+
+    /// The channel spelled `name`, if it is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == name)
+    }
+
+    /// The placeholder a template writes the channel's URL with.
+    pub fn placeholder(self) -> String {
+        format!("{VENDOR_URL_PREFIX}{}", self.as_str())
+    }
+
+    /// The path the client appends its own calls to, under the channel's
+    /// mount: what the vendor's own base URL ends with (Codex's default
+    /// `chatgpt_base_url` is `https://chatgpt.com/backend-api/`).
+    pub fn client_base_path(self) -> &'static str {
+        match self {
+            Self::Chatgpt => "backend-api/",
+        }
+    }
+
+    /// The URL a client config names for this channel: the gateway key `key`
+    /// in the path, as in a BYOK `base_url` (`/fwd/{key}/…`), since the client
+    /// carries its own vendor credential in `Authorization`.
+    pub fn url(self, public_origin: &str, key: &str) -> String {
+        format!("{public_origin}/fwd/{key}/vendor/{}/{}", self.as_str(), self.client_base_path())
+    }
+}
+
+/// A host a client reaches directly, past the gateway, on purpose: its
+/// sign-in's own renewal, which carries the sign-in's refresh credential and
+/// never conversation content.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DirectHost {
+    /// A bare host name: no scheme, port, path or wildcard.
+    pub host: String,
+    pub port: u16,
+    /// Why the client reaches it, for the people reading the declaration.
+    pub reason: String,
+}
+
+/// A destination a client contacts that carries no credential and no content
+/// (a public file it fetches unauthenticated). Named so a capture of the
+/// client's traffic can account for it; never allowed by the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KnownDestination {
+    /// A bare host name: no scheme, port, path or wildcard.
+    pub host: String,
+    pub reason: String,
+}
+
+/// What a client sends past the gateway, declared once per client.
+///
+/// Compiled in, never admin-editable: the CLI reads it from the seeds it was
+/// built with (as it reads every other per-client sandbox fact), never from
+/// the gateway, and the `client_profiles` table does not store it — so an
+/// admin-saved profile carries none. `direct_hosts` is the sandbox's egress
+/// allowlist beside the gateway for this client, and a tenant administrator
+/// must not be able to widen it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VendorTraffic {
+    /// The hosts `ssai run` lets the client reach beside the gateway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_hosts: Vec<DirectHost>,
+    /// Destinations seen carrying nothing; not allowed by the sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_destinations: Vec<KnownDestination>,
+}
+
+impl VendorTraffic {
+    pub fn is_empty(&self) -> bool {
+        self.direct_hosts.is_empty() && self.known_destinations.is_empty()
+    }
+}
+
+/// Why `host` is not a bare host name — `None` when it is: lowercase ASCII
+/// letters, digits, `-` and `.`, dot-separated labels of 1 to 63 characters
+/// that neither start nor end with `-`, at least two labels, no trailing dot.
+pub fn bare_host_error(host: &str) -> Option<&'static str> {
+    if host.is_empty() || host.len() > 253 {
+        return Some("empty or longer than 253 characters");
+    }
+    if !host.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.') {
+        return Some("holds a character other than a-z, 0-9, `-` and `.` (a scheme, port, path or wildcard)");
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return Some("is a single label");
+    }
+    if labels.iter().any(|l| l.is_empty() || l.len() > 63 || l.starts_with('-') || l.ends_with('-')) {
+        return Some("has an empty, overlong or hyphen-edged label");
+    }
+    None
 }
 
 /// The `keyed_arrays` field naming an array of strings rather than objects:
@@ -425,6 +557,10 @@ pub struct ClientProfile {
     #[serde(default)]
     pub launch_command: Option<String>,
     pub templates: Vec<ClientProfileTemplate>,
+    /// What the client sends past the gateway — compiled in, not stored and
+    /// not admin-editable (see [`VendorTraffic`]). Omitted when empty.
+    #[serde(default, skip_serializing_if = "VendorTraffic::is_empty")]
+    pub vendor_traffic: VendorTraffic,
     /// Set by the loader (`true` when read from disk) and by the seed-sync
     /// (`false` when an admin overrides the profile on a tenant).
     #[serde(default)]

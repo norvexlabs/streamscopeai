@@ -261,8 +261,9 @@ async fn probe_one_target(
 ) -> (bool, String, Option<String>, Option<i32>, u32) {
     // Structural refusals, decided from row data alone — no network call, no
     // spend, and a far more actionable message than the 401/404 the call would
-    // produce.
-    if row.byok {
+    // produce. A sign-in transport is a pass-through whatever the alias
+    // resolved through: it holds no credential of its own to embed with.
+    if row.byok || UpstreamTransport::from_str_relaxed(&row.transport).pass_through_only() {
         return (
             false,
             "byok_passthrough".into(),

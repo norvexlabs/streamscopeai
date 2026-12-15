@@ -723,6 +723,9 @@ impl ClientProfileRow {
             supports_mcp: self.supports_mcp,
             launch_command: self.launch_command,
             templates: serde_json::from_value(self.templates)?,
+            // Not stored: compiled into the CLI from the seeds, never
+            // admin-editable (see `VendorTraffic`).
+            vendor_traffic: Default::default(),
             builtin: self.is_builtin,
         })
     }
@@ -782,7 +785,10 @@ fn validate_templates(profile: &ClientProfile) -> Result<(), ApiError> {
             | ProfileInvalid::LocalMcpValueRetyped { .. }
             | ProfileInvalid::LocalMcpOutsideProject { .. }
             | ProfileInvalid::McpDisabledUnwritten { .. }
-            | ProfileInvalid::McpDisabledUndeclared { .. } => ApiErrorCode::ClientProfileTemplateInvalid,
+            | ProfileInvalid::McpDisabledUndeclared { .. }
+            | ProfileInvalid::VendorChannelUnknown { .. }
+            | ProfileInvalid::VendorChannelUndeclared { .. }
+            | ProfileInvalid::VendorHostInvalid { .. } => ApiErrorCode::ClientProfileTemplateInvalid,
             ProfileInvalid::KeyUnreachable { .. }
             | ProfileInvalid::CompanionOutOfScope { .. }
             | ProfileInvalid::CompanionPathInvalid { .. } => {

@@ -75,10 +75,15 @@ Each image, the installer, the OS bundle and each disk of a release carries an S
 with the release's signing key. An image's SBOM also lists what is compiled into it — the Rust
 crates of each binary, the packages the console bundles — which no scan of the image itself finds.
 The admin API's image carries the `ssai` CLI for every platform the gateway serves, so its SBOM, its
-signature and the audit below cover the CLI your members download too. On your workstation, `ssai-stow audit [--version V] [--fail-on high]
+signature and the audit below cover the CLI your members download too. On your workstation, `ssai-stow audit [--version V] [--fail-on gate|high]
 [--json] [--db FILE]` checks those attestations and scans them for known vulnerabilities, printed by
-severity, each with the file its package was found in where the SBOM records it; a package found in
-two programs is two findings. `--db` gives the scanner's database to a machine that cannot fetch it.
+severity, each program's finding with the file it was found in; a package found in two programs is
+two findings, and an operating-system package is one. A Go finding whose vulnerable code the
+program does not link is shown `not affected`, from the release's signed VEX, and never counted. A
+finding the release's own gate accepted is shown `accepted until <date>: <reason>`: `--fail-on gate`
+applies that gate today (an expired acceptance counts again; a release before 2026.12.31 records no
+gate and is refused), while `--fail-on <severity>` counts accepted findings too. `--db` gives the
+scanner's database to a machine that cannot fetch it.
 `ssai-stow sbom export DIR [--version V]` writes the verified SBOMs as files for your own tools. Both read a mirror
 with `--registry` (and `--registry-ca`), and a mirror export carries the SBOMs and the scanner.
 
@@ -154,10 +159,15 @@ Kubernetes, 1 GB for each of its replicas). Held to 512 MB, the smallest any sha
 measured with 400 coding agents active at once (each sending model turns on a growing
 conversation, calling MCP tools behind one virtual server and searching and fetching the web, with
 a few seconds between steps), the gateway used about 300 MB and was still growing by about 4 MB per ten
-minutes at the end of a 15-minute hold. What 512 MB does
-not hold is a burst of large turns all in flight together — hundreds of agents each sending its
-next turn the instant the last one ends: for that load, raise the gateway's memory or run more
-gateway replicas. Web fetches are held to their own share of the gateway's memory (96 MiB by default,
+minutes at the end of a 15-minute hold. Developers' real sessions weigh more: measured with 250
+developers each replaying a recorded working day through their own coding agent (a median turn of
+about 117,000 input tokens, up to about 80 turns in flight at once), a 512 MB gateway answered
+nearly half the attempts with 429 for memory (agents retry; about 8 % of turns still went unanswered
+within a minute), while a gateway given 2 GB refused none and used at most about 600 MB. **For
+that many active developers, give the gateway at least 1 GB** — the recommended VM size gives it
+1.6 GB, a Kubernetes replica 1 GB. What 512 MB does not hold either is a burst of large turns all in
+flight together — hundreds of agents each sending its next turn the instant the last one ends: for
+that load, raise the gateway's memory or run more gateway replicas. Web fetches are held to their own share of the gateway's memory (96 MiB by default,
 `WEB_FETCH_MEMORY_MIB` in Settings → System, at least 16, a gateway picks a change up when it restarts): under a flood of large pages a fetch is answered
 "too many requests" rather than the gateway running out of memory. Measured with 64 callers fetching
 pages without pause through a 512 MB gateway, it peaked at about 220 MB with 8 MB pages and stayed
@@ -646,12 +656,12 @@ Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
 `TF_ENCRYPTION`, enforced for the state and the plan): it holds the VM's one-time SSH host key
 and every input.
 
-The roots use the Stowage provider (`norvexlabs/stowage` 0.18.0), which no public OpenTofu
-registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.18.0)
-take your platform's zip, `terraform-provider-stowage_0.18.0_SHA256SUMS` and its `.sig`; check the
+The roots use the Stowage provider (`norvexlabs/stowage` 0.20.0), which no public OpenTofu
+registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.20.0)
+take your platform's zip, `terraform-provider-stowage_0.20.0_SHA256SUMS` and its `.sig`; check the
 signature with Norvex Labs' GPG key (`keys/norvexlabs-gpg-public.asc` in that repository,
 fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip with `sha256sum --ignore-missing -c` (on macOS `shasum -a 256 --ignore-missing -c`), then unzip it into
-`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.18.0/<os>_<arch>/`. Each root's
+`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.20.0/<os>_<arch>/`. Each root's
 `.terraform.lock.hcl` holds that release's checksums for Linux and macOS, amd64 and arm64.
 
 **Moving a TrueNAS box to this package.** After you update the root, apply its first plan by
@@ -1465,17 +1475,19 @@ further. Providers accept larger requests (Anthropic's Messages API takes up to 
 model request while it handles it — up to about six times its size when it translates it to another
 provider's protocol — so the model requests (and token counts) a gateway handles at once share one
 memory budget: a request holds what it has sent while it uploads, six times its body once it is
-received, and three times while its answer streams. A request that would need more than is free is
-answered, once its upload is received, with 429 and `Retry-After: 1`, which coding agents and the
-providers' SDKs retry, rather than a burst of large requests taking the gateway past its memory
-limit. The budget bounds model request bodies only: MCP, A2A, media and pass-through requests keep
-their own size limits, and the response cache, the session detector, web fetches and the answers the
-gateway buffers have their own. Unset, the budget is 35 % of the gateway's memory limit, or 1 GiB
-when it has none (never below 64 MiB, a value set included): about 280 MB on a host at the minimum
-size (800 MB for the gateway), 360 MB on a Kubernetes replica at its default 1 GiB limit. Half the
-largest body the whole budget admits also caps the request size limit, so a request at the limit is
-served beside others rather than only on an idle gateway: just under 15 MiB on a gateway with 512 MB
-of memory, about 23 MiB on a host at the minimum size, just under 30 MiB on a 1 GiB replica (coding
+received, and three times while its answer streams and until the gateway has written the request's
+audit record to its audit buffer on disk. A request that would need
+more than is free is answered, once its upload is received, with 429 and `Retry-After: 1`, which
+coding agents and the providers' SDKs retry, rather than a burst of large requests taking the
+gateway past its memory limit, or records waiting for the audit buffer taking it there. The budget
+bounds model request bodies only: MCP, A2A, media and pass-through requests keep their own size
+limits, and the response cache, the session detector, web fetches and the answers the gateway
+buffers have their own. Unset, the budget is 35 % of the gateway's memory limit, or 1 GiB when it
+has none (never below 64 MiB, a value set included): about 280 MB on a host at the minimum size (800
+MB for the gateway), 360 MB on a Kubernetes replica at its default 1 GiB limit. Half the largest
+body the whole budget admits also caps the request size limit, so a request at the limit is served
+beside others rather than only on an idle gateway: just under 15 MiB on a gateway with 512 MB of
+memory, about 23 MiB on a host at the minimum size, just under 30 MiB on a 1 GiB replica (coding
 agents' requests stay under 12 MiB). The gateway logs the limit it applies when it starts. Raise the
 gateway's memory limit (or run more replicas) when requests are refused for memory (alert
 [StreamscopeRequestMemoryRefusals](#streamscoperequestmemoryrefusals)); set `REQUEST_MEMORY_MIB` in
@@ -1716,14 +1728,21 @@ decides what happens then (an unreadable value is read as `closed`):
   record is dropped in front of the buffer, and the gateway serves at the rate its audit trail
   takes in (`streamscope_proxy_audit_held_requests_total` counts the requests held). A gateway
   whose disk stops answering stops serving.
-- `open`: the gateway keeps serving at full speed and drops the records that find the queue full.
-  Each is counted in `streamscope_proxy_audit_dropped_records_total`, and an error is logged at
-  most once a minute.
+- `open`: the gateway never waits for room: it drops the records that find the queue full. Each
+  is counted in `streamscope_proxy_audit_dropped_records_total`, and an error is logged at most
+  once a minute.
+
+In both modes a model request's queued record counts in the gateway's request memory (see **Request
+memory**) until it is written to the buffer, so a queue of large requests' records is answered with
+429s (`StreamscopeRequestMemoryRefusals`) rather than taking the gateway past its memory limit. Under
+`open` too, a buffer that stops being written keeps the queued records' share until it is written
+again: until then, a model request needing more than the rest of the budget is answered 429 — every
+one, when the queued records hold it all.
 
 An event an MCP server sends on its own over a long-lived stream holds up no request, so in either
 mode one that finds the queue full is dropped and counted. The buffer itself is capped in either
 mode (`EDGE_OUTBOX_MAX_MB`; past it the oldest records go, see the database outage note). Set
-`open` where serving at full speed matters more than a complete audit trail; a rising held count
+`open` where serving without waiting matters more than a complete audit trail; a rising held count
 under `closed`, or drop count under `open`, says the gateway needs more CPU or another replica.
 
 **A gateway that cannot reach the console keeps serving** the configuration it last received. A
@@ -1898,15 +1917,29 @@ Raise the limit in **Settings → System**; each gateway reads it when it restar
 
 ##### StreamscopeRequestMemoryRefusals
 
-Requests are refused because the requests in flight hold the whole request memory budget (`busy`,
-answered 429 with `Retry-After`, which clients retry) or because a body alone needs more than the
-budget (`exceeded`, answered 413). See **Request memory** above: raise the gateway's memory limit or
-run more replicas; lower `MAX_BODY_SIZE_BYTES` if the large bodies are not wanted.
+Requests are refused because the requests in flight, and the audit records of answered requests
+still waiting to be written to the gateway's audit buffer, hold the whole request memory budget
+(`busy`, answered 429 with `Retry-After`, which clients retry) or because a body alone needs more
+than the budget (`exceeded`, answered 413). See **Request memory** above: raise the gateway's memory
+limit or run more replicas; refusals that come with held requests
+(`streamscope_proxy_audit_held_requests_total` rising, under `closed`) mean the gateway's disk
+writes its audit buffer too slowly for the load; lower `MAX_BODY_SIZE_BYTES` if the large bodies are
+not wanted.
 
 ##### StreamscopeWebFetchMemoryRefusals
 
 Built-in web fetches are refused because the fetch memory budget (`WEB_FETCH_MEMORY_MIB`) is busy
 (`busy`) or smaller than a page (`exceeded`). Raise the budget, within the gateway's memory limit.
+
+##### StreamscopeVendorChannelUnmatched
+
+A client signed in to its own vendor (Codex with a ChatGPT sign-in) sent the gateway's vendor side
+channel a call the gateway does not list. The gateway refused it with 403, so nothing reached the
+vendor, but the client may be missing something it expected: usually a new client release that
+calls its vendor for something new. The gateway's log names the path (`vendor channel: a call no
+rule lists was refused`, the key redacted) and the tenant. Nothing needs changing on the install;
+report the path and the client's version to the Streamscope AI project, which decides
+whether a future release relays, answers or keeps refusing it.
 
 ##### StreamscopeMemoryNearLimit
 

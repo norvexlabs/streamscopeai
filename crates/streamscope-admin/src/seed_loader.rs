@@ -1471,6 +1471,7 @@ let y = 2;
     fn provider_seed_consistency() {
         use std::collections::HashSet;
         use streamscope_core::config::model_map::Provider;
+        use streamscope_core::config::upstream_transport::UpstreamTransport;
 
         let rows = repo_seed_loader().load_providers();
         assert!(!rows.is_empty(), "provider seed is empty");
@@ -1492,6 +1493,9 @@ let y = 2;
         // Field constraints per row.
         const VALID_FORMATS: &[&str] =
             &["chat_completions", "responses", "anthropic_messages", "google_gemini"];
+        // Rows checked under each half of the transport rule below — neither
+        // half may hold vacuously.
+        let (mut sign_in_rows, mut deployment_rows) = (0, 0);
         for r in &rows {
             assert!(!r.label.is_empty(), "{}: empty label", r.provider);
             assert!(!r.icon.is_empty(), "{}: empty icon", r.provider);
@@ -1509,17 +1513,49 @@ let y = 2;
             // fixed URL to ship and cannot be a built-in pass-through. Both halves are
             // asserted because a transport rewrites exactly the address `default_url`
             // states: the pair would describe an endpoint the provider does not serve.
-            if r.default_transport.is_some() {
-                assert!(
-                    !r.byok_builtin,
-                    "{}: a provider carrying default_transport cannot be byok_builtin",
-                    r.provider
-                );
-                assert!(
-                    r.default_url.is_none(),
-                    "{}: a provider carrying default_transport must have null default_url",
-                    r.provider
-                );
+            //
+            // A sign-in transport is the opposite case: its backend is one vendor
+            // service at a known address, and a server on it may ONLY be a
+            // pass-through. Such a provider is a built-in pass-through, at a URL its
+            // backend admits, speaking the backend's protocol.
+            if let Some(name) = &r.default_transport {
+                let transport = UpstreamTransport::ALL
+                    .into_iter()
+                    .find(|t| t.as_str() == name)
+                    .unwrap_or_else(|| panic!("{}: unknown default_transport {name:?}", r.provider));
+                if let Some(backend) = transport.sign_in() {
+                    sign_in_rows += 1;
+                    assert!(
+                        r.byok_builtin,
+                        "{}: a provider on a sign-in transport must be byok_builtin",
+                        r.provider
+                    );
+                    let url = r.default_url.as_deref().unwrap_or_else(|| {
+                        panic!("{}: a provider on a sign-in transport needs its default_url", r.provider)
+                    });
+                    assert!(
+                        backend.admits_url(url),
+                        "{}: default_url {url} is not on the sign-in backend's hosts",
+                        r.provider
+                    );
+                    assert!(
+                        transport.allows_format(r.effective_byok_api_format()),
+                        "{}: a sign-in pass-through must speak its backend's protocol",
+                        r.provider
+                    );
+                } else {
+                    deployment_rows += 1;
+                    assert!(
+                        !r.byok_builtin,
+                        "{}: a provider carrying default_transport cannot be byok_builtin",
+                        r.provider
+                    );
+                    assert!(
+                        r.default_url.is_none(),
+                        "{}: a provider carrying default_transport must have null default_url",
+                        r.provider
+                    );
+                }
             }
             if r.byok_builtin {
                 assert!(r.default_url.is_some(), "{}: byok needs default_url", r.provider);
@@ -1539,6 +1575,9 @@ let y = 2;
                 );
             }
         }
+
+        assert!(sign_in_rows > 0, "no provider row exercises a sign-in transport");
+        assert!(deployment_rows > 0, "no provider row exercises a deployment transport");
 
         // BYOK keys must be unique: byok_display_name is the (tenant_id, name)
         // downstream upsert key (a dup silently skips the second provider's

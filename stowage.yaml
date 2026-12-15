@@ -8,7 +8,7 @@ name: streamscopeai                       # repositories streamscopeai-<key>
 short_name: ssai                          # the installer ssai-stow
 
 stowage:
-  requires: ">=0.64 <1"                   # exact runtime pinned in stowage.lock
+  requires: ">=0.67 <1"                   # exact runtime pinned in stowage.lock
 
 version:
   source: { provider: changelog, file: CHANGELOG.md }
@@ -236,7 +236,7 @@ shapes:
     guarded: [console, api]
   kairos:
     base: ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c
-    kairos_init: quay.io/kairos/kairos-init:v4.8.0@sha256:c2c46efef57e043e4573d9028f745989ea40fa1ab2b7c0925d244d231d7fb3fb
+    kairos_init: quay.io/kairos/kairos-init:v4.9.3@sha256:0fee48fe520f6ed5db04717765f72410830e331a3c0d83f79db8240dd75e0e21
     disk_formats: [raw, qcow2, ova, vhd, gce]
     cloud_publish: [aws, azure, gcp]
     # `vm create` sizes a VM at the recommendation and refuses one under the
@@ -253,4 +253,4 @@ shapes:
 opentofu:
   dir: deploy/opentofu
   modules:
-    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:7ab370dae1aba4655da0ee4307c19f04cd07847ec31b1d9662c699f6ad20543c
+    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:75836615bf75dd6d4f83fd96c18ab18d41d19d2468b231f6f84942ab047420c2

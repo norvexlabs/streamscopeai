@@ -309,6 +309,14 @@ def gateway_alerts():
             description="{{ $value | humanize }} web fetches were refused in 15 minutes because the fetch memory "
                         "budget (WEB_FETCH_MEMORY_MIB) was busy or too small for the page."),
         rule_alert(
+            "StreamscopeVendorChannelUnmatched",
+            'sum by (job, instance, channel) (increase(streamscope_proxy_vendor_channel_requests_total{outcome="unmatched"}[15m])) > 0',
+            severity="warning", anchor="streamscopevendorchannelunmatched",
+            summary="Unlisted {{ $labels.channel }} vendor calls on {{ $labels.instance }}",
+            description="{{ $value | humanize }} calls on the {{ $labels.channel }} vendor side channel named a path "
+                        "the gateway does not list, in 15 minutes: a client release calls its vendor for something "
+                        "new. They were refused (403)."),
+        rule_alert(
             "StreamscopeGatewayMemoryNearLimit",
             f"streamscope_proxy_memory_working_set_bytes / streamscope_proxy_memory_limit_bytes > {MEMORY_NEAR:g}",
             for_="10m", severity="warning", anchor="streamscopememorynearlimit",

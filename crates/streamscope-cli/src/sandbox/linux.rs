@@ -906,6 +906,7 @@ mod learn_tests {
         std::fs::write(home.join(".config/gh/hosts.yml"), "oauth_token: t").unwrap();
         let tool = |profile: &'static profiles::AgentProfile| crate::sandbox::ToolClient {
             client_id: profile.names[0].to_string(),
+            sign_in: false,
             profile,
             files: vec![],
             home_files: vec![],

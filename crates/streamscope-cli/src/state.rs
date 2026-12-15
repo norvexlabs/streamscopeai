@@ -1096,6 +1096,13 @@ pub struct ManagedClient {
     /// The LLM provider (gateway) or BYOK downstream (byok) this client's
     /// config renders against. `None` for MCP-only clients.
     pub provider_id: Option<uuid::Uuid>,
+    /// Whether that BYOK downstream carries the client's own vendor sign-in
+    /// (a sign-in pass-through): only then does `ssai run` let the client
+    /// reach its sign-in's renewal host directly. Absent (false) on a record
+    /// written before it existed; every `sync` sets it from the gateway's
+    /// answer, changed bundle or not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in: bool,
     /// Which key in the workspace `keys` pool this client embeds — a shared
     /// gateway `sk-` across gateway clients, or a per-downstream `vk-`.
     pub key_id: Option<uuid::Uuid>,

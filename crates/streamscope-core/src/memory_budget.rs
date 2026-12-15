@@ -160,6 +160,24 @@ impl Hold {
     }
 }
 
+/// The slack an allocation may keep past what it holds before
+/// [`exact_string`] and [`exact_bytes`] move it: an eighth.
+const SLACK_DIVISOR: usize = 8;
+
+/// `s` in an allocation of about its own length. A string grown by doubling (a
+/// serializer's writer) may occupy up to twice what it holds, and a budget
+/// counts what it holds: one kept, rather than used at once, is copied out —
+/// never shrunk in place, which an allocator may leave where it is when the
+/// block shrinks by less than half.
+pub fn exact_string(s: String) -> String {
+    if s.capacity() - s.len() > s.len() / SLACK_DIVISOR { String::from(s.as_str()) } else { s }
+}
+
+/// [`exact_string`] for bytes.
+pub fn exact_bytes(v: Vec<u8>) -> Vec<u8> {
+    if v.capacity() - v.len() > v.len() / SLACK_DIVISOR { v.as_slice().to_vec() } else { v }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +221,34 @@ mod tests {
         assert_eq!(a.held(), 0);
         drop(a);
         assert!(pool.hold().grow_to(100 * KIB).is_ok(), "everything given back");
+    }
+
+    #[test]
+    fn a_kept_string_or_buffer_occupies_about_its_length() {
+        let mut doubled = String::with_capacity(4096);
+        doubled.push_str(&"x".repeat(2100));
+        let exact = exact_string(doubled);
+        assert_eq!(exact.len(), 2100);
+        assert_eq!(exact.capacity(), 2100, "past an eighth of slack, the string is copied out");
+        // At an eighth of slack or under it, the string stays where it is.
+        let mut tight = String::with_capacity(2100 + 2100 / 8);
+        tight.push_str(&"y".repeat(2100));
+        let at = tight.as_ptr();
+        let kept = exact_string(tight);
+        assert_eq!((kept.as_ptr(), kept.capacity()), (at, 2100 + 2100 / 8), "not moved");
+        let mut over = String::with_capacity(2100 + 2100 / 8 + 1);
+        over.push_str(&"z".repeat(2100));
+        assert_eq!(exact_string(over).capacity(), 2100, "one byte past an eighth is moved");
+
+        let mut bytes = Vec::with_capacity(8192);
+        bytes.extend_from_slice(&[7u8; 3000]);
+        let bytes = exact_bytes(bytes);
+        assert_eq!((bytes.len(), bytes.capacity()), (3000, 3000));
+        assert!(bytes.iter().all(|&b| b == 7), "the bytes are kept");
+        let mut tight = Vec::with_capacity(3000);
+        tight.extend_from_slice(&[1u8; 3000]);
+        let at = tight.as_ptr();
+        let kept = exact_bytes(tight);
+        assert_eq!(kept.as_ptr(), at, "a tight buffer is not moved");
     }
 }

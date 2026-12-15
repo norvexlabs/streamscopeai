@@ -47,11 +47,22 @@ export function transportOwnsUrl(transport: string): boolean {
   return transport !== 'default';
 }
 
+/** Transports that carry a client's own sign-in (a subscription, not an API
+ *  key). Kept in step with the backend's `pass_through_only`, which refuses
+ *  such a server unless it is a pass-through: a stored credential would share
+ *  one person's subscription with every caller. */
+const PASS_THROUGH_ONLY_TRANSPORTS = new Set(['chatgpt_codex']);
+
+/** Whether a server on this transport may only be a keyless pass-through. */
+export function transportPassThroughOnly(transport: string | null | undefined): boolean {
+  return PASS_THROUGH_ONLY_TRANSPORTS.has(transport ?? 'default');
+}
+
 /** Whether a transport's endpoint publishes a model list the gateway can read
  *  at all. Kept in step with the backend's `publishes_model_list`, which is
  *  what refuses discovery and clamps auto-sync off at write time. Not exported:
  *  `canModelSync` is the whole question, and half of it is never the answer. */
-const NO_MODEL_LIST_TRANSPORTS = new Set(['google_vertex']);
+const NO_MODEL_LIST_TRANSPORTS = new Set(['google_vertex', 'chatgpt_codex']);
 
 function transportPublishesModelList(transport: string | null | undefined): boolean {
   return !NO_MODEL_LIST_TRANSPORTS.has(transport ?? 'default');
@@ -156,14 +167,18 @@ export function applyProvider(
  *  a transport never addresses the provider's own host — it addresses a
  *  resource, a region or a project. Without this the address stays non-empty,
  *  so `urlRequired` is satisfied by a value that cannot be right and the only
- *  objection left is the probe, which "Save anyway" exists to overrule. */
+ *  objection left is the probe, which "Save anyway" exists to overrule.
+ *
+ *  A provider whose own seed names this transport (the ChatGPT sign-in
+ *  backend) states its default FOR the transport, so that address is kept. */
 export function applyTransport(
   form: ServerForm,
   transport: string,
   seeds: ProviderSeeds = {},
 ): ServerForm {
   const ownsUrl = transportOwnsUrl(transport);
-  const providerDefault = seedFor(form.provider, seeds).url;
+  const seed = seedFor(form.provider, seeds);
+  const providerDefault = seed.transport === transport ? '' : seed.url;
   const stillProviderDefault = providerDefault !== '' && form.upstream_url.trim() === providerDefault;
   return {
     ...form,

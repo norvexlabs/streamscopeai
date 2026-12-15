@@ -137,7 +137,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
              widen it — drop `--network`"
         );
     }
-    let (destinations, network_label, local_profile) = run_destinations(choice, || {
+    let (mut destinations, network_label, local_profile) = run_destinations(choice, || {
         // Every tier reads the project's sandbox.json for a name, once —
         // unless `--network` names the profile, which a broken file then
         // does not refuse.
@@ -237,6 +237,17 @@ pub async fn run(args: RunArgs) -> Result<()> {
     }
     let tool_clients: Vec<sandbox::ToolClient> =
         std::mem::take(&mut resolved.tool_clients).into_iter().filter(|t| offered(&t.client_id)).collect();
+
+    // What the launched client and its tools reach directly, as their
+    // profiles declare (a sign-in's own renewal), beside the profile's
+    // destinations — on a run that applies a profile: a learn run reaches the
+    // gateway alone, and `off` applies nothing. A block still refuses one.
+    if !matches!(choice, SandboxChoice::Off | SandboxChoice::Learn) {
+        let own = sandbox::own_destinations(&command, resolved.sign_in, &tool_clients);
+        let own = streamscope_client_templates::destination::DestinationSet::parse(&own)
+            .map_err(|e| anyhow::anyhow!("the client's own direct hosts do not read as destinations: {e}"))?;
+        destinations.allow.extend(own);
+    }
 
     // Per-agent env quirks (keyring/warning toggles): the launched client's,
     // then each tool's, which the agent's child process inherits.
@@ -380,6 +391,9 @@ struct ResolvedClient {
     tool_clients: Vec<sandbox::ToolClient>,
     /// Those of them this ssai has no profile row for, by client id.
     unknown_tools: Vec<String>,
+    /// Whether it was provisioned on a sign-in pass-through
+    /// ([`ManagedClient::sign_in`]).
+    sign_in: bool,
 }
 
 /// Resolve `client` against the project manifest first, then the GLOBAL manifest.
@@ -446,6 +460,7 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
         let files = provisioned_files(managed, is_project.then_some(confine_root.as_path()));
         let (tool_clients, unknown_tools) = tool_clients_of(ws, managed, *is_project);
         return Ok(ResolvedClient {
+            sign_in: managed.sign_in,
             client_id: managed.client_id.clone(),
             command,
             proxy_origins: ws.proxy_origins.clone(),
@@ -683,6 +698,7 @@ fn tool_clients_of(ws: &WorkspaceManifest, launched: &ManagedClient, in_project:
         match profile {
             Some(profile) => tools.push(sandbox::ToolClient {
                 client_id: c.client_id.clone(),
+                sign_in: c.sign_in,
                 profile,
                 files: provisioned_files(c, None),
                 home_files: home_files_of(c),

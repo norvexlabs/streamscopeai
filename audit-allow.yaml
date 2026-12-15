@@ -1,416 +1,95 @@
 # Findings the release gate accepts for a while: the finding's id, the artifact it is in (an image
 # key, installer, os - a disk's findings are its bundle's), the package and, where it sits in one
-# binary, the file it is narrowed to, why, and the last day it holds. Each waits on an upstream
-# rebuild: when the rebuilt image or package is pinned, its entries go.
+# binary, the file it is narrowed to, why the flaw cannot be reached in the product, and the last
+# day it holds. A scanner matches a module or source package by version; each entry here names
+# the vulnerable code or component, and shows it absent from what ships or never run. An entry
+# goes when the upstream build that drops the match is pinned, and is re-checked by its expiry.
+# A Go finding the release's VEX shows not affected (its code not linked) needs no entry here.
 
-- id: GO-2025-4006
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2025-4007
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2025-4009
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2025-4013
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2025-4155
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4337
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4341
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4601
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4870
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4918
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4946
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4947
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4970
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4971
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4977
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4981
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-4986
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
 - id: GO-2026-5026
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "golang.org/x/net v0.55.0 in runc v1.5.3, the runc of Docker's latest containerd.io (2.4.2-4) for Ubuntu 26.04 and runc's latest release; no build with x/net 0.57.0 yet (checked 2026-11-26). The VM's engine runs only the stack's own images"
-  expires: 2027-02-01
-- id: GO-2026-5026
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-5037
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-5038
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-5972
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6088
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6089
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6090
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6603
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6604
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6605
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6607
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6608
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6609
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6610
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6611
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6612
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6613
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GO-2026-6617
-  artifact: postgres
-  package: stdlib
-  path: /usr/local/bin/gosu
-  reason: "the Go standard library in the official postgres image's gosu 1.20, built with go1.24.6. The deployment starts the server as its own user with every capability dropped, so gosu never runs"
-  expires: 2027-02-01
-- id: GHSA-mgcc-cww5-fp2q
-  artifact: os
-  package: github.com/go-jose/go-jose/v4
-  path: /usr/bin/containerd
-  reason: "go-jose in containerd 2.4.2, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
+  reason: "accepting ASCII-only Punycode labels, in golang.org/x/net/idna. runc 1.5.3, which Docker's latest containerd.io for Ubuntu 26.04 (2.4.3-1) ships, compiles only golang.org/x/net/bpf from x/net v0.55.0 (its vendor/modules.txt at v1.5.3), so the vulnerable code is not in it: the scanner matches the module version. Docker's binary is stripped, so a symbol scan cannot show this; the source does (checked 2026-12-15). runc 1.6.0 (x/net 0.63.0) drops the match"
   expires: 2027-02-01
 - id: GO-2026-5942
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "golang.org/x/net in runc, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6603
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd
-  reason: "golang.org/x/net in containerd, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6603
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd-shim-runc-v2
-  reason: "golang.org/x/net in containerd-shim-runc-v2, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6603
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/ctr
-  reason: "golang.org/x/net in ctr, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
+  reason: "a panic on an invalid SVCB or HTTPS record, in golang.org/x/net/dns/dnsmessage. runc 1.5.3, which Docker's latest containerd.io for Ubuntu 26.04 (2.4.3-1) ships, compiles only golang.org/x/net/bpf from x/net v0.55.0 (its vendor/modules.txt at v1.5.3), so the vulnerable code is not in it: the scanner matches the module version. Docker's binary is stripped, so a symbol scan cannot show this; the source does (checked 2026-12-15). runc 1.6.0 (x/net 0.63.0) drops the match"
   expires: 2027-02-01
 - id: GO-2026-6603
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "golang.org/x/net in runc, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6610
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd
-  reason: "golang.org/x/net in containerd, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6610
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd-shim-runc-v2
-  reason: "golang.org/x/net in containerd-shim-runc-v2, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6610
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/ctr
-  reason: "golang.org/x/net in ctr, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
+  reason: "HTTP/2 server memory exhaustion from trailers, in golang.org/x/net/http2. runc 1.5.3, which Docker's latest containerd.io for Ubuntu 26.04 (2.4.3-1) ships, compiles only golang.org/x/net/bpf from x/net v0.55.0 (its vendor/modules.txt at v1.5.3), so the vulnerable code is not in it: the scanner matches the module version. Docker's binary is stripped, so a symbol scan cannot show this; the source does (checked 2026-12-15). runc 1.6.0 (x/net 0.63.0) drops the match"
   expires: 2027-02-01
 - id: GO-2026-6610
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "golang.org/x/net in runc, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6611
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd
-  reason: "golang.org/x/net in containerd, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6611
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd-shim-runc-v2
-  reason: "golang.org/x/net in containerd-shim-runc-v2, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6611
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/ctr
-  reason: "golang.org/x/net in ctr, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
+  reason: "an HTTP/2 transport accepting malformed framing headers, in golang.org/x/net/http2. runc 1.5.3, which Docker's latest containerd.io for Ubuntu 26.04 (2.4.3-1) ships, compiles only golang.org/x/net/bpf from x/net v0.55.0 (its vendor/modules.txt at v1.5.3), so the vulnerable code is not in it: the scanner matches the module version. Docker's binary is stripped, so a symbol scan cannot show this; the source does (checked 2026-12-15). runc 1.6.0 (x/net 0.63.0) drops the match"
   expires: 2027-02-01
 - id: GO-2026-6611
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "golang.org/x/net in runc, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6612
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd
-  reason: "golang.org/x/net in containerd, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6612
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd-shim-runc-v2
-  reason: "golang.org/x/net in containerd-shim-runc-v2, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6612
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/ctr
-  reason: "golang.org/x/net in ctr, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
+  reason: "HTTP/2 CPU exhaustion from repeated window changes, in golang.org/x/net/http2. runc 1.5.3, which Docker's latest containerd.io for Ubuntu 26.04 (2.4.3-1) ships, compiles only golang.org/x/net/bpf from x/net v0.55.0 (its vendor/modules.txt at v1.5.3), so the vulnerable code is not in it: the scanner matches the module version. Docker's binary is stripped, so a symbol scan cannot show this; the source does (checked 2026-12-15). runc 1.6.0 (x/net 0.63.0) drops the match"
   expires: 2027-02-01
 - id: GO-2026-6612
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "golang.org/x/net in runc, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6617
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd
-  reason: "golang.org/x/net in containerd, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6617
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/containerd-shim-runc-v2
-  reason: "golang.org/x/net in containerd-shim-runc-v2, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6617
-  artifact: os
-  package: golang.org/x/net
-  path: /usr/bin/ctr
-  reason: "golang.org/x/net in ctr, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
+  reason: "a double flow-control refund on HTTP/2 server streams, in golang.org/x/net/http2. runc 1.5.3, which Docker's latest containerd.io for Ubuntu 26.04 (2.4.3-1) ships, compiles only golang.org/x/net/bpf from x/net v0.55.0 (its vendor/modules.txt at v1.5.3), so the vulnerable code is not in it: the scanner matches the module version. Docker's binary is stripped, so a symbol scan cannot show this; the source does (checked 2026-12-15). runc 1.6.0 (x/net 0.63.0) drops the match"
   expires: 2027-02-01
 - id: GO-2026-6617
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "golang.org/x/net in runc, Docker's latest package for Ubuntu 26.04; no release of it is built with the fix yet"
+  reason: "an HTTP/2 server crash from an HPACK encoder race, in golang.org/x/net/http2. runc 1.5.3, which Docker's latest containerd.io for Ubuntu 26.04 (2.4.3-1) ships, compiles only golang.org/x/net/bpf from x/net v0.55.0 (its vendor/modules.txt at v1.5.3), so the vulnerable code is not in it: the scanner matches the module version. Docker's binary is stripped, so a symbol scan cannot show this; the source does (checked 2026-12-15). runc 1.6.0 (x/net 0.63.0) drops the match"
   expires: 2027-02-01
 - id: GO-2026-6860
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/containerd
-  reason: "golang.org/x/net in containerd, Docker's latest package for Ubuntu 26.04 (containerd 2.4.2, x/net 0.58.0); quadratic time parsing hostile HTML, re-checked 2026-11-06: no release of it is built with the fix yet"
+  reason: "quadratic time parsing hostile HTML, in golang.org/x/net/html. containerd comes from containerd 2.4.3 (Docker's latest containerd.io for Ubuntu 26.04), which compiles x/net's bpf, http2, idna, proxy, trace and websocket packages but not html (its vendor/modules.txt at v2.4.3), so the vulnerable code is not in it: the scanner matches the module version (checked 2026-12-15). A containerd release on x/net 0.62.0 or later drops the match; its main branch has 0.63.0"
   expires: 2027-02-01
 - id: GO-2026-6860
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/containerd-shim-runc-v2
-  reason: "golang.org/x/net in containerd-shim-runc-v2, Docker's latest package for Ubuntu 26.04 (containerd 2.4.2, x/net 0.58.0); quadratic time parsing hostile HTML, re-checked 2026-11-06: no release of it is built with the fix yet"
+  reason: "quadratic time parsing hostile HTML, in golang.org/x/net/html. containerd-shim-runc-v2 comes from containerd 2.4.3 (Docker's latest containerd.io for Ubuntu 26.04), which compiles x/net's bpf, http2, idna, proxy, trace and websocket packages but not html (its vendor/modules.txt at v2.4.3), so the vulnerable code is not in it: the scanner matches the module version (checked 2026-12-15). A containerd release on x/net 0.62.0 or later drops the match; its main branch has 0.63.0"
   expires: 2027-02-01
 - id: GO-2026-6860
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/ctr
-  reason: "golang.org/x/net in ctr, Docker's latest package for Ubuntu 26.04 (containerd 2.4.2, x/net 0.58.0); quadratic time parsing hostile HTML, re-checked 2026-11-06: no release of it is built with the fix yet"
+  reason: "quadratic time parsing hostile HTML, in golang.org/x/net/html. ctr comes from containerd 2.4.3 (Docker's latest containerd.io for Ubuntu 26.04), which compiles x/net's bpf, http2, idna, proxy, trace and websocket packages but not html (its vendor/modules.txt at v2.4.3), so the vulnerable code is not in it: the scanner matches the module version (checked 2026-12-15). A containerd release on x/net 0.62.0 or later drops the match; its main branch has 0.63.0"
   expires: 2027-02-01
 - id: GO-2026-6860
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "golang.org/x/net in runc, Docker's latest package for Ubuntu 26.04 (runc 1.5.2, x/net 0.55.0); quadratic time parsing hostile HTML, re-checked 2026-11-06: no release of it is built with the fix yet"
+  reason: "quadratic time parsing hostile HTML, in golang.org/x/net/html. runc 1.5.3, which Docker's latest containerd.io for Ubuntu 26.04 (2.4.3-1) ships, compiles only golang.org/x/net/bpf from x/net v0.55.0 (its vendor/modules.txt at v1.5.3), so the vulnerable code is not in it: the scanner matches the module version. Docker's binary is stripped, so a symbol scan cannot show this; the source does (checked 2026-12-15). runc 1.6.0 (x/net 0.63.0) drops the match"
   expires: 2027-02-01
 - id: GO-2026-6860
   artifact: os
   package: golang.org/x/net
   path: /usr/libexec/docker/cli-plugins/docker-compose
-  reason: "golang.org/x/net in docker-compose, Docker's package for Ubuntu 26.04 (the latest Compose, 5.7.0, is still on x/net 0.60.0); quadratic time parsing hostile HTML, re-checked 2026-11-06: no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6865
-  artifact: os
-  package: github.com/klauspost/compress
-  path: /usr/bin/containerd
-  reason: "github.com/klauspost/compress in containerd, Docker's latest package for Ubuntu 26.04 (containerd 2.4.2, compress 1.20.0); a crafted zstd frame panics the reader; re-checked 2026-11-06: no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6865
-  artifact: os
-  package: github.com/klauspost/compress
-  path: /usr/bin/ctr
-  reason: "github.com/klauspost/compress in ctr, Docker's latest package for Ubuntu 26.04 (containerd 2.4.2, compress 1.20.0); a crafted zstd frame panics the reader; re-checked 2026-11-06: no release of it is built with the fix yet"
-  expires: 2027-02-01
-- id: GO-2026-6865
-  artifact: os
-  package: github.com/klauspost/compress
-  path: /usr/libexec/docker/cli-plugins/docker-compose
-  reason: "github.com/klauspost/compress in docker-compose, Docker's latest package for Ubuntu 26.04 (Compose 5.7.0, compress 1.20.0); a crafted zstd frame panics the reader; re-checked 2026-11-06: no release of it is built with the fix yet"
+  reason: "quadratic time parsing hostile HTML, in golang.org/x/net/html. Compose 5.8.1, Docker's latest for Ubuntu 26.04, does not compile golang.org/x/net/html (go list -deps of its command at v5.8.1), so the vulnerable code is not in it: the scanner matches the module version (checked 2026-12-15). A Compose release on x/net 0.62.0 or later drops the match"
   expires: 2027-02-01
 - id: CVE-2026-140044
   artifact: postgres
   package: busybox
-  reason: "BusyBox 1.37.0-r31 in the official postgres image; 1.37.0-r32 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, ac1095d3, carries r31; re-checked 2026-12-14). The database is reached only by the stack's own services, never published"
+  reason: "busybox-extras-openrc's service starting BusyBox httpd as root with / as its document root, serving the filesystem on port 80. The postgres image carries neither busybox-extras nor OpenRC nor any init script, and nothing in it starts httpd: the scanner matches the busybox source package. 1.37.0-r32 drops the match and is out, but the official image still carries r31 (the pinned and newest 18.7-alpine3.24 digest, ac1095d3; alpine:3.24 itself, 3.24.4, ships r31) until Alpine's next 3.24 point release (checked 2026-12-15). Without one by this entry's expiry, repin to the alpine3.25 build (1.38.0-r9 drops this match)"
   expires: 2027-02-08
 - id: CVE-2026-140044
   artifact: postgres
   package: busybox-binsh
-  reason: "BusyBox 1.37.0-r31 in the official postgres image; 1.37.0-r32 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, ac1095d3, carries r31; re-checked 2026-12-14). The database is reached only by the stack's own services, never published"
+  reason: "busybox-extras-openrc's service starting BusyBox httpd as root with / as its document root, serving the filesystem on port 80. The postgres image carries neither busybox-extras nor OpenRC nor any init script, and nothing in it starts httpd: the scanner matches the busybox source package. 1.37.0-r32 drops the match and is out, but the official image still carries r31 (the pinned and newest 18.7-alpine3.24 digest, ac1095d3; alpine:3.24 itself, 3.24.4, ships r31) until Alpine's next 3.24 point release (checked 2026-12-15). Without one by this entry's expiry, repin to the alpine3.25 build (1.38.0-r9 drops this match)"
   expires: 2027-02-08
 - id: CVE-2026-140044
   artifact: postgres
   package: ssl_client
-  reason: "BusyBox 1.37.0-r31 in the official postgres image; 1.37.0-r32 is out, not yet in the image (the pinned and newest 18.7-alpine3.24 digest, ac1095d3, carries r31; re-checked 2026-12-14). The database is reached only by the stack's own services, never published"
+  reason: "busybox-extras-openrc's service starting BusyBox httpd as root with / as its document root, serving the filesystem on port 80. The postgres image carries neither busybox-extras nor OpenRC nor any init script, and nothing in it starts httpd: the scanner matches the busybox source package. 1.37.0-r32 drops the match and is out, but the official image still carries r31 (the pinned and newest 18.7-alpine3.24 digest, ac1095d3; alpine:3.24 itself, 3.24.4, ships r31) until Alpine's next 3.24 point release (checked 2026-12-15). Without one by this entry's expiry, repin to the alpine3.25 build (1.38.0-r9 drops this match)"
   expires: 2027-02-08

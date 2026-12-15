@@ -579,7 +579,10 @@ impl OutboxV2 {
     /// buffered is kept. Returns the indexes in `records` of those the outbox
     /// holds: one dropped here (logged) is not among them. A transaction that
     /// fails loses its records only: the error carries the ones the others hold.
-    pub async fn enqueue(&self, tenant: uuid::Uuid, records: &[Enqueued], content: &Content) -> Result<Vec<usize>, EnqueueError> {
+    /// The content comes as its stored rows ([`content_row`]): a caller
+    /// holding many records' content makes each one's rows as it goes, never
+    /// every body's tree at once.
+    pub async fn enqueue(&self, tenant: uuid::Uuid, records: &[Enqueued], rows: Vec<ContentRow>) -> Result<Vec<usize>, EnqueueError> {
         let tenant_id = tenant;
         let tenant = tenant.to_string();
         let now = chrono::Utc::now().timestamp_millis();
@@ -587,7 +590,7 @@ impl OutboxV2 {
         // the inserts alone, not for the serializing and shrinking every other
         // write would wait behind.
         let mut bodies: Vec<(String, String, Vec<u8>)> = Vec::new();
-        for (r, body) in content_rows(content) {
+        for (r, body) in rows {
             let (kind, hash) = r.key();
             let Some(body) = fit_content(&r, body) else {
                 tracing::error!(
@@ -884,7 +887,8 @@ impl OutboxV2 {
             // part of the request.
             let first = shares.iter().all(|s: &PendingShare| s.ships.is_some());
             let lone_max = first.then_some(LONE_SHARE_MAX_BYTES);
-            if let Some(share) = self.assemble_tenant(&tenant, tenant_id, budget, lone_max, &uploads.held, may_start).await? {
+            let assembled = self.assemble_tenant(&tenant, tenant_id, budget, lone_max, &uploads.held, may_start).await?;
+            if let Some(share) = assembled {
                 // A blob going up by itself is no part of the request.
                 if share.ships.is_none() {
                     total += share_size(&share.share);
@@ -1040,7 +1044,8 @@ impl OutboxV2 {
                     Some(Ok(_)) => {}
                 }
                 self.delete_ids(&unreadable, false).await?;
-                let blob: Result<BlobContent, String> = match self.content_body(tenant, kind, hash).await? {
+                let stored = self.content_body(tenant, kind, hash).await?;
+                let blob: Result<BlobContent, String> = match stored {
                     Some(cbody) => read_stored(&cbody),
                     None => Err("gone".to_string()),
                 };
@@ -1124,7 +1129,8 @@ impl OutboxV2 {
                 };
                 // A content row that cannot be read back is dropped (logged);
                 // its records ship without it, as with one admin refused.
-                let read: Result<(), String> = match self.content_body(tenant, &kind, &hash).await? {
+                let stored = self.content_body(tenant, &kind, &hash).await?;
+                let read: Result<(), String> = match stored {
                     None => Err("gone".to_string()),
                     Some(cbody) => {
                         let read = match r {
@@ -1891,23 +1897,21 @@ fn shrink_json_to_fit(raw: &str, max_bytes: usize) -> Option<String> {
     (json.len() <= max_bytes).then_some(json)
 }
 
-/// The content rows of `content`, keyed, as stored.
-/// A body that does not serialize is left out (logged): its records name it
-/// unavailable, as they do one too large to buffer.
-fn content_rows(content: &Content) -> Vec<(ContentRef, Vec<u8>)> {
-    let rows = content.messages.iter().map(|m| (ContentRef::Message(m.hash.clone()), serde_json::to_vec(m)))
-        .chain(content.tool_definitions.iter().map(|t| (ContentRef::ToolDefinition(t.hash.clone()), serde_json::to_vec(t))))
-        .chain(content.system_prompts.iter().map(|p| (ContentRef::SystemPrompt(p.hash.clone()), serde_json::to_vec(p))))
-        .chain(content.blobs.iter().map(|b| (ContentRef::Blob(b.blob_ref()), serde_json::to_vec(b))));
-    rows.filter_map(|(r, body)| match body {
-        Ok(body) => Some((r, body)),
+/// A content body as the outbox stores it: its key and its bytes.
+pub(crate) type ContentRow = (ContentRef, Vec<u8>);
+
+/// `body` as the row the outbox stores under `key`, in an allocation of its
+/// own length. A body that does not serialize is left out (logged): its records
+/// name it unavailable, as they do one too large to buffer.
+pub(crate) fn content_row<T: serde::Serialize>(key: ContentRef, body: &T) -> Option<ContentRow> {
+    match serde_json::to_vec(body) {
+        Ok(bytes) => Some((key, streamscope_core::memory_budget::exact_bytes(bytes))),
         Err(e) => {
-            let (kind, hash) = r.key();
+            let (kind, hash) = key.key();
             tracing::error!(%kind, %hash, "content does not serialize — not buffered; its records ship without it: {e}");
             None
         }
-    })
-    .collect()
+    }
 }
 
 /// A share's size on the wire, as the request budget counts it.
@@ -1918,6 +1922,24 @@ fn share_size(share: &TenantShare) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows of `content`, each made as it is taken.
+    fn content_rows(content: Content) -> impl Iterator<Item = ContentRow> {
+        let Content { messages, tool_definitions, system_prompts, blobs } = content;
+        messages
+            .into_iter()
+            .filter_map(|m| content_row(ContentRef::Message(m.hash.clone()), &m))
+            .chain(tool_definitions.into_iter().filter_map(|d| content_row(ContentRef::ToolDefinition(d.hash.clone()), &d)))
+            .chain(system_prompts.into_iter().filter_map(|p| content_row(ContentRef::SystemPrompt(p.hash.clone()), &p)))
+            .chain(blobs.into_iter().filter_map(|b| content_row(ContentRef::Blob(b.blob_ref()), &b)))
+    }
+
+    impl OutboxV2 {
+        /// [`OutboxV2::enqueue`] of `content`'s rows.
+        async fn enqueue_content(&self, tenant: uuid::Uuid, records: &[Enqueued], content: Content) -> Result<Vec<usize>, EnqueueError> {
+            self.enqueue(tenant, records, content_rows(content).collect()).await
+        }
+    }
     use std::assert_matches;
     use streamscope_core::audit::McpAuditRecord;
     use streamscope_core::config::mcp::McpUserCredential;
@@ -1928,7 +1950,7 @@ mod tests {
     /// The keys a share's records name that it neither carries nor names
     /// unavailable: the bodies admin-api acked, left out.
     fn left_out(p: &PendingShare) -> Vec<ContentKey> {
-        let carried: BTreeSet<(String, String)> = content_rows(&p.share.content).into_iter().map(|(r, _)| r.key()).collect();
+        let carried: BTreeSet<(String, String)> = content_rows(p.share.content.clone()).map(|(r, _)| r.key()).collect();
         let unavailable: BTreeSet<(String, String)> = p.share.unavailable.iter().map(row_key).collect();
         let mut seen = BTreeSet::new();
         p.share
@@ -2067,12 +2089,12 @@ mod tests {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
         let content = Content { messages: vec![message("m1")], ..Default::default() };
-        o.enqueue(t, &[turn_naming(t, 1, vec![ContentRef::Message("m1".into())])], &content).await.unwrap();
-        o.enqueue(t, &[turn_naming(t, 1, vec![ContentRef::Message("m1".into())])], &content).await.unwrap();
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![ContentRef::Message("m1".into())])], content.clone()).await.unwrap();
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![ContentRef::Message("m1".into())])], content.clone()).await.unwrap();
         assert_eq!(o.pending().await.unwrap(), 1);
         assert_eq!(content_count(&o).await, 1);
         // Positive control: another key is another record.
-        o.enqueue(t, &[with(event(t, 2))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(event(t, 2))], Content::default()).await.unwrap();
         assert_eq!(o.pending().await.unwrap(), 2);
     }
 
@@ -2080,14 +2102,14 @@ mod tests {
     async fn a_share_carries_its_records_content_and_tenants_never_mix() {
         let o = outbox().await;
         let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        o.enqueue(
+        o.enqueue_content(
             a,
             &[turn_naming(a, 1, vec![ContentRef::Message("m1".into()), blob_ref("b1")])],
-            &Content { messages: vec![message("m1"), message("unused")], blobs: vec![blob("b1", 8)], ..Default::default() },
+            Content { messages: vec![message("m1"), message("unused")], blobs: vec![blob("b1", 8)], ..Default::default() },
         )
         .await
         .unwrap();
-        o.enqueue(b, &[turn_naming(b, 1, vec![ContentRef::Message("m2".into())])], &Content { messages: vec![message("m2")], ..Default::default() })
+        o.enqueue_content(b, &[turn_naming(b, 1, vec![ContentRef::Message("m2".into())])], Content { messages: vec![message("m2")], ..Default::default() })
             .await
             .unwrap();
         let shares = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap();
@@ -2107,10 +2129,10 @@ mod tests {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
         let content = Content { messages: vec![message("shared")], ..Default::default() };
-        o.enqueue(t, &[turn_naming(t, 1, vec![ContentRef::Message("shared".into())])], &content).await.unwrap();
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![ContentRef::Message("shared".into())])], content.clone()).await.unwrap();
         // The first share holds only the first record (a budget one record wide).
         let first = o.assemble_with(usize::MAX, 1, &Uploads::idle()).await.unwrap().remove(0);
-        o.enqueue(t, &[turn_naming(t, 2, vec![ContentRef::Message("shared".into())])], &content).await.unwrap();
+        o.enqueue_content(t, &[turn_naming(t, 2, vec![ContentRef::Message("shared".into())])], content.clone()).await.unwrap();
         assert_eq!(first.share.records.len(), 1);
         assert_eq!(o.apply(&first, &ShareOutcome::Committed).await.unwrap(), Applied::Deleted);
         assert_eq!(o.pending().await.unwrap(), 1);
@@ -2128,7 +2150,7 @@ mod tests {
     async fn retry_keeps_everything_and_rejected_drops_like_committed() {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[turn_naming(t, 1, vec![ContentRef::Message("m".into())])], &Content { messages: vec![message("m")], ..Default::default() })
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![ContentRef::Message("m".into())])], Content { messages: vec![message("m")], ..Default::default() })
             .await
             .unwrap();
         let share = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().remove(0);
@@ -2151,7 +2173,7 @@ mod tests {
         let o = outbox().await;
         let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         for t in [a, b] {
-            o.enqueue(t, &[turn_naming(t, 1, vec![ContentRef::Message("m".into())])], &Content { messages: vec![message("m")], ..Default::default() })
+            o.enqueue_content(t, &[turn_naming(t, 1, vec![ContentRef::Message("m".into())])], Content { messages: vec![message("m")], ..Default::default() })
                 .await
                 .unwrap();
         }
@@ -2171,7 +2193,7 @@ mod tests {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
         let limit = streamscope_edge_api::ingest::CONTENT_MAX_BYTES;
-        o.enqueue(t, &[turn_naming(t, 1, vec![blob_ref("huge"), blob_ref("fits")])], &Content {
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![blob_ref("huge"), blob_ref("fits")])], Content {
             blobs: vec![blob("huge", limit), blob("fits", 1024)],
             ..Default::default()
         })
@@ -2199,7 +2221,7 @@ mod tests {
             message: serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "x".repeat(limit)}),
             content_size: limit as i32,
         };
-        o.enqueue(t, &[turn_naming(t, 1, vec![ContentRef::Message("m".into())])], &Content {
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![ContentRef::Message("m".into())])], Content {
             messages: vec![big],
             ..Default::default()
         })
@@ -2236,7 +2258,7 @@ mod tests {
             content_size: limit as i32,
         };
         let refs = vec![ContentRef::Message("a".into()), ContentRef::Message("g".into())];
-        o.enqueue(t, &[turn_naming(t, 1, refs)], &Content { messages: vec![anthropic, gemini], ..Default::default() })
+        o.enqueue_content(t, &[turn_naming(t, 1, refs)], Content { messages: vec![anthropic, gemini], ..Default::default() })
             .await
             .unwrap();
         let messages = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().into_iter().flat_map(|s| s.share.content.messages).collect::<Vec<_>>();
@@ -2287,7 +2309,7 @@ mod tests {
         if let Record::McpAudit(r) = &mut large {
             r.error_detail = Some("e".repeat(limit));
         }
-        o.enqueue(
+        o.enqueue_content(
             t,
             &[
                 with(large),
@@ -2295,7 +2317,7 @@ mod tests {
                 with(mcp(2, serde_json::json!([1]))),
                 with(mcp(3, wide_params)),
             ],
-            &Content::default(),
+            Content::default(),
         )
         .await
         .unwrap();
@@ -2415,7 +2437,7 @@ mod tests {
         }))
         .unwrap();
         r.params = Some(streamscope_core::audit::mcp::JsonText::of(&params));
-        o.enqueue(t, &[with(Record::McpAudit(Box::new(r)))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(Record::McpAudit(Box::new(r)))], Content::default()).await.unwrap();
         let shares = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap();
         assert_eq!(shares.len(), 1, "read back, not dropped");
         assert_matches!(&shares[0].share.records[0], Record::McpAudit(r) if r.params.as_ref().map(|p| p.value()) == Some(params.clone()));
@@ -2431,10 +2453,10 @@ mod tests {
             message: serde_json::json!({"role": "user", "content": "y".repeat(each - 64)}),
             content_size: 1,
         };
-        o.enqueue(
+        o.enqueue_content(
             t,
             &[turn_naming(t, 1, vec![ContentRef::Message("a".into()), ContentRef::Message("b".into())])],
-            &Content { messages: vec![msg("a"), msg("b")], ..Default::default() },
+            Content { messages: vec![msg("a"), msg("b")], ..Default::default() },
         )
         .await
         .unwrap();
@@ -2449,8 +2471,8 @@ mod tests {
     async fn only_a_requests_first_share_may_pass_the_budget() {
         let o = outbox().await;
         let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        o.enqueue(a, &[with(event(a, 1))], &Content::default()).await.unwrap();
-        o.enqueue(b, &[with(event(b, 1))], &Content::default()).await.unwrap();
+        o.enqueue_content(a, &[with(event(a, 1))], Content::default()).await.unwrap();
+        o.enqueue_content(b, &[with(event(b, 1))], Content::default()).await.unwrap();
         let one = serde_json::to_vec(&event(a, 1)).unwrap().len();
         // Room for about one record: the first tenant's goes, the second waits.
         let shares = o.assemble_with(one + one / 2, usize::MAX, &Uploads::idle()).await.unwrap();
@@ -2462,7 +2484,7 @@ mod tests {
     async fn an_oversized_blob_travels_alone_first_and_is_then_named_not_carried() {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[turn_naming(t, 1, vec![blob_ref("big"), ContentRef::Message("m".into())])], &Content {
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![blob_ref("big"), ContentRef::Message("m".into())])], Content {
             messages: vec![message("m")],
             blobs: vec![blob("big", 4096)],
             ..Default::default()
@@ -2513,7 +2535,7 @@ mod tests {
         let t = uuid::Uuid::new_v4();
         // "kept" was buffered with the turn; "lost" never was (refused when
         // buffered, say): the record still names both.
-        o.enqueue(t, &[with(turn(t, 1, &["kept", "lost"]))], &Content {
+        o.enqueue_content(t, &[with(turn(t, 1, &["kept", "lost"]))], Content {
             messages: vec![message("kept")],
             ..Default::default()
         })
@@ -2524,13 +2546,13 @@ mod tests {
         assert_eq!(share.share.unavailable, vec![ContentKey::Message { hash: "lost".into() }]);
         assert!(left_out(&share).is_empty());
         // A body named twice in a share is accounted for once.
-        o.enqueue(t, &[with(turn(t, 2, &["lost"]))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(turn(t, 2, &["lost"]))], Content::default()).await.unwrap();
         let share = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().remove(0);
         assert_eq!(share.share.records.len(), 2);
         assert_eq!(share.share.unavailable, vec![ContentKey::Message { hash: "lost".into() }]);
         // Content buffered beside a turn that does not name it is not kept,
         // and the share carries only what its turns name.
-        o.enqueue(t, &[with(turn(t, 3, &[]))], &Content {
+        o.enqueue_content(t, &[with(turn(t, 3, &[]))], Content {
             messages: vec![message("unnamed")],
             ..Default::default()
         })
@@ -2545,7 +2567,7 @@ mod tests {
     async fn an_sse_event_needs_no_content_and_content_buffered_with_it_is_not_kept() {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[with(event(t, 1))], &Content { messages: vec![message("beside")], ..Default::default() })
+        o.enqueue_content(t, &[with(event(t, 1))], Content { messages: vec![message("beside")], ..Default::default() })
             .await
             .unwrap();
         assert_eq!(content_count(&o).await, 0, "an event names nothing, so nothing is kept");
@@ -2553,7 +2575,7 @@ mod tests {
         assert_eq!(share.share.records.len(), 1);
         assert!(share.share.content.is_empty() && left_out(&share).is_empty() && share.share.unavailable.is_empty());
         // Positive control: a turn naming the same body keeps it.
-        o.enqueue(t, &[turn_naming(t, 2, vec![ContentRef::Message("beside".into())])], &Content {
+        o.enqueue_content(t, &[turn_naming(t, 2, vec![ContentRef::Message("beside".into())])], Content {
             messages: vec![message("beside")],
             ..Default::default()
         })
@@ -2581,7 +2603,7 @@ mod tests {
             ..Default::default()
         }));
         assert_eq!(record.content_keys(), vec![ContentKey::from(big)], "named before it is stripped");
-        o.enqueue(t, &[with(record)], &Content { blobs: vec![blob("big", 4096)], ..Default::default() })
+        o.enqueue_content(t, &[with(record)], Content { blobs: vec![blob("big", 4096)], ..Default::default() })
             .await
             .unwrap();
         assert_eq!(content_count(&o).await, 0, "a blob the stored turn does not name is not kept");
@@ -2602,7 +2624,7 @@ mod tests {
         let path = dir.to_str().unwrap();
         let o = OutboxV2::open(path).await.unwrap();
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[with(event(t, 1))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(event(t, 1))], Content::default()).await.unwrap();
         let first = o.instance().await.unwrap();
         o.close().await;
         // Positive control: this build's store reopens with what it held.
@@ -2701,7 +2723,7 @@ mod tests {
             let named = hashes(r);
             let refs: Vec<&str> = named.iter().map(String::as_str).collect();
             // None of its bodies is held: each is named unavailable.
-            o.enqueue(t, &[with(turn(t, r, &refs))], &Content::default()).await.unwrap();
+            o.enqueue_content(t, &[with(turn(t, r, &refs))], Content::default()).await.unwrap();
         }
         let first = hashes(1);
         let body = serde_json::to_vec(&turn(t, 1, &first.iter().map(String::as_str).collect::<Vec<_>>())).unwrap().len();
@@ -2723,7 +2745,7 @@ mod tests {
             message: serde_json::json!({"role": "user", "content": "x".repeat(10 * 1024 * 1024)}),
             content_size: 1,
         };
-        o.enqueue(t, &[with(turn(t, 1, &["a", "b", "c"]))], &Content {
+        o.enqueue_content(t, &[with(turn(t, 1, &["a", "b", "c"]))], Content {
             messages: vec![big("a"), big("b"), big("c")],
             ..Default::default()
         })
@@ -2747,7 +2769,7 @@ mod tests {
         let Record::LlmAudit(mut r) = turn(t, 1, &[]) else { unreachable!() };
         r.system_prompt_hash = Some(hash.clone());
         let prompt = streamscope_edge_api::ingest::SystemPromptContent { hash: hash.clone(), prompt: "be brief".into(), content_size: 8 };
-        o.enqueue(t, &[with(Record::LlmAudit(r))], &Content {
+        o.enqueue_content(t, &[with(Record::LlmAudit(r))], Content {
             system_prompts: vec![prompt],
             ..Default::default()
         })
@@ -2762,7 +2784,7 @@ mod tests {
         // The next turn names it: admin-api acked it.
         let Record::LlmAudit(mut r) = turn(t, 2, &[]) else { unreachable!() };
         r.system_prompt_hash = Some(hash.clone());
-        o.enqueue(t, &[with(Record::LlmAudit(r))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(Record::LlmAudit(r))], Content::default()).await.unwrap();
         let share = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().remove(0);
         assert!(share.share.content.system_prompts.is_empty());
         assert_eq!(left_out(&share), vec![ContentKey::SystemPrompt { hash }]);
@@ -2772,7 +2794,7 @@ mod tests {
     async fn a_body_admin_asks_for_is_carried_again() {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[with(turn(t, 1, &["m"]))], &Content {
+        o.enqueue_content(t, &[with(turn(t, 1, &["m"]))], Content {
             messages: vec![message("m")],
             ..Default::default()
         })
@@ -2791,7 +2813,7 @@ mod tests {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
         let mb = 1024 * 1024;
-        o.enqueue(t, &[turn_naming(t, 1, vec![blob_ref("a"), blob_ref("b"), blob_ref("c")])], &Content {
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![blob_ref("a"), blob_ref("b"), blob_ref("c")])], Content {
             blobs: vec![blob("a", 13 * mb), blob("b", 12 * mb), blob("c", 11 * mb)],
             ..Default::default()
         })
@@ -2815,11 +2837,11 @@ mod tests {
         let (a, b, c) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let big = |t: uuid::Uuid, h: &str, seq| (vec![turn_naming(t, seq, vec![blob_ref(h)])], Content { blobs: vec![blob(h, 4096)], ..Default::default() });
         let (records, content) = big(a, "big-a", 1);
-        o.enqueue(a, &records, &content).await.unwrap();
-        o.enqueue(b, &[with(event(b, 1))], &Content::default()).await.unwrap();
+        o.enqueue_content(a, &records, content.clone()).await.unwrap();
+        o.enqueue_content(b, &[with(event(b, 1))], Content::default()).await.unwrap();
         let (records, content) = big(c, "big-c", 1);
-        o.enqueue(c, &records, &content).await.unwrap();
-        o.enqueue(a, &[with(event(a, 2))], &Content::default()).await.unwrap();
+        o.enqueue_content(c, &records, content.clone()).await.unwrap();
+        o.enqueue_content(a, &[with(event(a, 2))], Content::default()).await.unwrap();
         let budget = 2048;
         let shares = o.assemble_with(usize::MAX, budget, &Uploads::idle()).await.unwrap();
         let key = shares[0].upload_key().expect("a's blob goes up first");
@@ -2843,8 +2865,8 @@ mod tests {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
         let waiting: Vec<Enqueued> = (1..=1001).map(|i| turn_naming(t, i, vec![blob_ref("big")])).collect();
-        o.enqueue(t, &waiting, &Content { blobs: vec![blob("big", 4096)], ..Default::default() }).await.unwrap();
-        o.enqueue(t, &[with(event(t, 2000))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &waiting, Content { blobs: vec![blob("big", 4096)], ..Default::default() }).await.unwrap();
+        o.enqueue_content(t, &[with(event(t, 2000))], Content::default()).await.unwrap();
         let key = o.assemble_with(usize::MAX, 2048, &Uploads::idle()).await.unwrap()[0].upload_key().expect("the blob goes up");
         let held = Uploads { held: vec![key], may_start: false };
         let shares = o.assemble_with(usize::MAX, 2048, &held).await.unwrap();
@@ -2864,11 +2886,11 @@ mod tests {
     async fn a_blob_waiting_to_be_sent_again_holds_back_no_other_tenants_blob() {
         let o = outbox().await;
         let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        o.enqueue(a, &[turn_naming(a, 1, vec![blob_ref("big-a")])], &Content { blobs: vec![blob("big-a", 4096)], ..Default::default() })
+        o.enqueue_content(a, &[turn_naming(a, 1, vec![blob_ref("big-a")])], Content { blobs: vec![blob("big-a", 4096)], ..Default::default() })
             .await
             .unwrap();
-        o.enqueue(a, &[with(event(a, 2))], &Content::default()).await.unwrap();
-        o.enqueue(b, &[turn_naming(b, 1, vec![blob_ref("big-b")])], &Content { blobs: vec![blob("big-b", 4096)], ..Default::default() })
+        o.enqueue_content(a, &[with(event(a, 2))], Content::default()).await.unwrap();
+        o.enqueue_content(b, &[turn_naming(b, 1, vec![blob_ref("big-b")])], Content { blobs: vec![blob("big-b", 4096)], ..Default::default() })
             .await
             .unwrap();
         let a_key = o.assemble_with(usize::MAX, 2048, &Uploads::idle()).await.unwrap()[0].upload_key().unwrap();
@@ -2885,7 +2907,7 @@ mod tests {
         let o = outbox().await;
         let (a, c) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         for (t, h) in [(a, "big-a"), (c, "big-c")] {
-            o.enqueue(t, &[turn_naming(t, 1, vec![blob_ref(h)])], &Content { blobs: vec![blob(h, 4096)], ..Default::default() })
+            o.enqueue_content(t, &[turn_naming(t, 1, vec![blob_ref(h)])], Content { blobs: vec![blob(h, 4096)], ..Default::default() })
                 .await
                 .unwrap();
         }
@@ -2905,7 +2927,7 @@ mod tests {
     async fn a_refused_blob_is_dropped_and_its_record_ships_without_it() {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[turn_naming(t, 1, vec![blob_ref("big")])], &Content {
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![blob_ref("big")])], Content {
             blobs: vec![blob("big", 4096)],
             ..Default::default()
         })
@@ -2954,7 +2976,7 @@ mod tests {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
         let records: Vec<Enqueued> = (1..=10).map(|i| with(event(t, i))).collect();
-        o.enqueue(t, &records, &Content::default()).await.unwrap();
+        o.enqueue_content(t, &records, Content::default()).await.unwrap();
         let one = serde_json::to_vec(&event(t, 1)).unwrap().len();
         let shares = o.assemble_with(usize::MAX, one * 3, &Uploads::idle()).await.unwrap();
         assert_eq!(shares[0].share.records.len(), 3);
@@ -2979,11 +3001,11 @@ mod tests {
     async fn a_newer_rotation_survives_the_commit_of_an_older_one_in_flight() {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[with(rotation(t, "old", Some("2030-01-01T00:00:00Z")))], &Content::default())
+        o.enqueue_content(t, &[with(rotation(t, "old", Some("2030-01-01T00:00:00Z")))], Content::default())
             .await
             .unwrap();
         let in_flight = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().remove(0);
-        o.enqueue(t, &[with(rotation(t, "new", Some("2031-01-01T00:00:00Z")))], &Content::default())
+        o.enqueue_content(t, &[with(rotation(t, "new", Some("2031-01-01T00:00:00Z")))], Content::default())
             .await
             .unwrap();
         o.apply(&in_flight, &ShareOutcome::Committed).await.unwrap();
@@ -3006,10 +3028,10 @@ mod tests {
                 }
             }
         };
-        o.enqueue(t, &[with(rotation(t, "first", Some("2026-10-03T10:00:00Z")))], &Content::default()).await.unwrap();
-        o.enqueue(t, &[with(rotation(t, "older", Some("2026-10-03T09:00:00Z")))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(rotation(t, "first", Some("2026-10-03T10:00:00Z")))], Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(rotation(t, "older", Some("2026-10-03T09:00:00Z")))], Content::default()).await.unwrap();
         assert_eq!(token_of(&o).await, "first");
-        o.enqueue(t, &[with(rotation(t, "newer", Some("2026-10-03T11:00:00Z")))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(rotation(t, "newer", Some("2026-10-03T11:00:00Z")))], Content::default()).await.unwrap();
         assert_eq!(token_of(&o).await, "newer");
         assert_eq!(o.pending().await.unwrap(), 1);
     }
@@ -3022,7 +3044,7 @@ mod tests {
             let hash = format!("m{i}");
             let mut m = message(&hash);
             m.message = serde_json::json!({"content": "x".repeat(2000)});
-            o.enqueue(t, &[turn_naming(t, i, vec![ContentRef::Message(hash)])], &Content { messages: vec![m], ..Default::default() })
+            o.enqueue_content(t, &[turn_naming(t, i, vec![ContentRef::Message(hash)])], Content { messages: vec![m], ..Default::default() })
                 .await
                 .unwrap();
         }
@@ -3051,7 +3073,7 @@ mod tests {
         let hashes: Vec<String> = (1..=n).map(|i| format!("m{i}")).collect();
         let refs = hashes.iter().map(|h| h.as_str()).collect::<Vec<_>>();
         let content = Content { messages: hashes.iter().map(|h| message(h)).collect(), ..Default::default() };
-        o.enqueue(t, &[with(turn(t, n as u128, &refs))], &content).await.unwrap();
+        o.enqueue_content(t, &[with(turn(t, n as u128, &refs))], content.clone()).await.unwrap();
     }
 
     /// A stored key as the capture computes one: 64 hex digits.
@@ -3068,7 +3090,7 @@ mod tests {
         let (named, unnamed, late) = (hex_key(1), hex_key(2), hex_key(3));
         let content = Content { messages: vec![message(&named), message(&unnamed)], ..Default::default() };
         let first = turn(t, 1, &[named.as_str()]);
-        o.enqueue(t, &[with(first.clone())], &content).await.unwrap();
+        o.enqueue_content(t, &[with(first.clone())], content.clone()).await.unwrap();
         assert!(holds(t, &named), "committed with the record naming it");
         assert!(!holds(t, &unnamed), "a body no record of the call names is not kept");
         // The same record again (held under its natural key, kept as it was)
@@ -3076,7 +3098,7 @@ mod tests {
         let again = Content { messages: vec![message(&late)], ..Default::default() };
         let Record::LlmAudit(mut same) = first else { unreachable!() };
         same.message_hashes = Some(vec![named.clone(), late.clone()]);
-        o.enqueue(t, &[with(Record::LlmAudit(same))], &again).await.unwrap();
+        o.enqueue_content(t, &[with(Record::LlmAudit(same))], again.clone()).await.unwrap();
         assert!(!holds(t, &late), "a record already held brings no body");
         assert!(!holds(uuid::Uuid::new_v4(), &named), "known to its own tenant alone");
         // A tool set is known the same way, in its own store.
@@ -3084,7 +3106,7 @@ mod tests {
         let Record::LlmAudit(mut with_tools) = turn(t, 5, &[]) else { unreachable!() };
         with_tools.tools_available_hash = Some(tools.clone());
         let set = streamscope_edge_api::ingest::ToolDefinitionContent { hash: tools.clone(), definition: serde_json::json!([]), content_size: 2 };
-        o.enqueue(t, &[with(Record::LlmAudit(with_tools))], &Content { tool_definitions: vec![set], ..Default::default() })
+        o.enqueue_content(t, &[with(Record::LlmAudit(with_tools))], Content { tool_definitions: vec![set], ..Default::default() })
             .await
             .unwrap();
         assert!(streamscope_core::proxy::known_bodies::holds(t, Kind::ToolDefinition, &tools));
@@ -3100,14 +3122,14 @@ mod tests {
         // Named unavailable in a share: the edge holds neither a row nor an ack.
         let lost = hex_key(10);
         add(t, [(Kind::Message, lost.as_str())]);
-        o.enqueue(t, &[with(turn(t, 1, &[lost.as_str()]))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(turn(t, 1, &[lost.as_str()]))], Content::default()).await.unwrap();
         let share = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().remove(0);
         assert_eq!(share.share.unavailable, vec![ContentKey::Message { hash: lost.clone() }]);
         assert!(!holds(t, &lost));
         o.apply(&share, &ShareOutcome::Committed).await.unwrap();
         // Admin-api asks for one again: it holds it no longer.
         let purged = hex_key(11);
-        o.enqueue(t, &[with(turn(t, 2, &[purged.as_str()]))], &Content { messages: vec![message(&purged)], ..Default::default() })
+        o.enqueue_content(t, &[with(turn(t, 2, &[purged.as_str()]))], Content { messages: vec![message(&purged)], ..Default::default() })
             .await
             .unwrap();
         assert!(holds(t, &purged), "positive control: committed, so known");
@@ -3117,7 +3139,7 @@ mod tests {
         assert!(!holds(t, &purged));
         // The tenant is deleted: none of its bodies is held.
         let gone = hex_key(12);
-        o.enqueue(t, &[with(turn(t, 3, &[gone.as_str()]))], &Content { messages: vec![message(&gone)], ..Default::default() })
+        o.enqueue_content(t, &[with(turn(t, 3, &[gone.as_str()]))], Content { messages: vec![message(&gone)], ..Default::default() })
             .await
             .unwrap();
         assert!(holds(t, &gone));
@@ -3135,7 +3157,7 @@ mod tests {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
         let evicted = hex_key(20);
-        o.enqueue(t, &[with(turn(t, 1, &[evicted.as_str()]))], &Content { messages: vec![message(&evicted)], ..Default::default() })
+        o.enqueue_content(t, &[with(turn(t, 1, &[evicted.as_str()]))], Content { messages: vec![message(&evicted)], ..Default::default() })
             .await
             .unwrap();
         assert!(holds(t, &evicted), "known once buffered");
@@ -3211,7 +3233,7 @@ mod tests {
         let first = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().remove(0);
         o.apply(&first, &ShareOutcome::Committed).await.unwrap();
         // A later turn names the body without it: the outbox holds no row.
-        o.enqueue(t, &[with(turn(t, 2, &["m1"]))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(turn(t, 2, &["m1"]))], Content::default()).await.unwrap();
         let second = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().remove(0);
         assert_eq!(left_out(&second), vec![ContentKey::Message { hash: "m1".into() }], "acked: named, though no row holds it");
         let missing = vec![ContentKey::Message { hash: "m1".into() }];
@@ -3247,7 +3269,7 @@ mod tests {
             (0..20_000).map(|_| ("message".to_string(), format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()))).collect();
         o.ack(&t.to_string(), &keys).await.unwrap();
         for seq in 0..10 {
-            o.enqueue(t, &[with(event(t, seq))], &Content::default()).await.unwrap();
+            o.enqueue_content(t, &[with(event(t, seq))], Content::default()).await.unwrap();
         }
         let full = o.logical_size().await.unwrap();
         assert_eq!(o.enforce_cap(full).await.unwrap(), 0, "at the cap nothing is forgotten");
@@ -3287,14 +3309,14 @@ mod tests {
         use sqlx::Connection;
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[with(event(t, 1))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(event(t, 1))], Content::default()).await.unwrap();
         let quick = std::time::Duration::from_secs(2);
         // A read transaction left open on a reader.
         let mut reader = o.reads.acquire().await.unwrap();
         let mut read = reader.begin().await.unwrap();
         let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM records").fetch_one(&mut *read).await.unwrap();
         assert_eq!(n, 1);
-        tokio::time::timeout(quick, o.enqueue(t, &[with(event(t, 2))], &Content::default()))
+        tokio::time::timeout(quick, o.enqueue_content(t, &[with(event(t, 2))], Content::default()))
             .await
             .expect("a write is not held back by an open read")
             .unwrap();
@@ -3319,7 +3341,7 @@ mod tests {
         use sqlx::Connection;
         let o = std::sync::Arc::new(outbox().await);
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[with(event(t, 1))], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[with(event(t, 1))], Content::default()).await.unwrap();
         let share = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap().remove(0);
         let (holding, held) = tokio::sync::oneshot::channel();
         let long = {
@@ -3336,7 +3358,7 @@ mod tests {
         held.await.unwrap();
         let (next, none) = ([with(event(t, 2))], Content::default());
         let (enqueued, applied, swept, epoch) = tokio::join!(
-            o.enqueue(t, &next, &none),
+            o.enqueue_content(t, &next, none.clone()),
             o.apply(&share, &ShareOutcome::Committed),
             o.forget_stale_acks(),
             o.start_process(),
@@ -3357,7 +3379,7 @@ mod tests {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
         for seq in 1..=5 {
-            o.enqueue(t, &[with(event(t, seq))], &Content::default()).await.unwrap();
+            o.enqueue_content(t, &[with(event(t, seq))], Content::default()).await.unwrap();
         }
         let (len,): (i64,) = sqlx::query_as("SELECT length(body) FROM records WHERE id = 1").fetch_one(&o.reads).await.unwrap();
         sqlx::query("UPDATE records SET body = zeroblob(length(body)) WHERE id > 2")
@@ -3387,7 +3409,7 @@ mod tests {
             turn_naming(t, 1, vec![ContentRef::Message("only".into()), ContentRef::Message("shared".into())]),
             turn_naming(t, 2, vec![ContentRef::Message("shared".into())]),
         ];
-        o.enqueue(t, &records, &content).await.unwrap();
+        o.enqueue_content(t, &records, content.clone()).await.unwrap();
         sqlx::query("UPDATE records SET body = zeroblob(length(body)) WHERE id = 1")
             .execute(&mut *o.writer.acquire().await.unwrap())
             .await
@@ -3427,7 +3449,7 @@ mod tests {
         .execute(&mut *o.writer.acquire().await.unwrap())
         .await
         .unwrap();
-        let e = o.enqueue(t, &records, &Content::default()).await.expect_err("one transaction is refused");
+        let e = o.enqueue_content(t, &records, Content::default()).await.expect_err("one transaction is refused");
         assert_eq!((e.held, e.lost), (vec![0, 2, 3], 1), "the refused record alone is lost");
         assert_eq!(o.pending().await.unwrap(), 3);
     }
@@ -3446,7 +3468,7 @@ mod tests {
             turn_naming(t, 1, vec![ContentRef::Message("named".into())]),
             turn_naming(t, 2, vec![ContentRef::Message("orphan".into())]),
         ];
-        o.enqueue(t, &records, &content).await.unwrap();
+        o.enqueue_content(t, &records, content.clone()).await.unwrap();
         // The record alone deleted: its body is left with no record naming it.
         sqlx::query("DELETE FROM records WHERE id = 2").execute(&o.writer).await.unwrap();
         // A store not yet swept.
@@ -3465,7 +3487,7 @@ mod tests {
     async fn a_body_an_earlier_transaction_took_back_is_written_for_the_record_that_names_it() {
         let o = outbox().await;
         let t = uuid::Uuid::new_v4();
-        o.enqueue(t, &[turn_naming(t, 1, vec![])], &Content::default()).await.unwrap();
+        o.enqueue_content(t, &[turn_naming(t, 1, vec![])], Content::default()).await.unwrap();
         // Two records past one transaction together: each its own.
         let big = |seq: i64| {
             let mut e = turn_naming(t, seq, vec![ContentRef::Message("x".into())]);
@@ -3475,7 +3497,7 @@ mod tests {
             e
         };
         let content = Content { messages: vec![message("x")], ..Default::default() };
-        o.enqueue(t, &[big(1), big(2)], &content).await.unwrap();
+        o.enqueue_content(t, &[big(1), big(2)], content.clone()).await.unwrap();
         let left: Vec<(String,)> = sqlx::query_as("SELECT hash FROM content").fetch_all(&o.reads).await.unwrap();
         assert_eq!(left, vec![("x".to_string(),)], "the second record's body is held");
         let shares = o.assemble(usize::MAX, &Uploads::idle()).await.unwrap();

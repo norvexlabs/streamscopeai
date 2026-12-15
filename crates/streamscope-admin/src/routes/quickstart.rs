@@ -1393,6 +1393,9 @@ pub(crate) async fn populate_template_placeholders(
     let forward_auth = ctx.forward_auth;
 
     let needs_llm = template.kind.needs_llm();
+    // The transport of the sign-in pass-through the key is bound to, when it is
+    // one: the vendor channels of that backend are rendered for it alone.
+    let mut sign_in_transport: Option<streamscope_core::config::upstream_transport::UpstreamTransport> = None;
     // `kind = mcp` strictly requires at least one MCP server; `kind =
     // combined` accepts 0..N — its body wraps the MCP section in
     // `{{#if mcp_servers}}` so an empty list simply drops the block.
@@ -1483,8 +1486,8 @@ pub(crate) async fn populate_template_placeholders(
             // `<your-model-name>` model. Host-only templates drop the model/token
             // under `{{#unless forward_auth}}`; clients that need a model in their
             // config get the sentinel for the user to fill.
-            let provider: String = sqlx::query_scalar(
-                "SELECT s.provider FROM downstream_providers dp \
+            let server: Option<(String, String)> = sqlx::query_as(
+                "SELECT s.provider, s.transport FROM downstream_providers dp \
                  JOIN upstream_servers s ON s.id = dp.upstream_server_id WHERE dp.id = $1",
             )
             .bind(provider_id)
@@ -1493,8 +1496,13 @@ pub(crate) async fn populate_template_placeholders(
             .map_err(|e| {
                 tracing::error!("quickstart byok provider lookup: {e}");
                 ApiError::internal("internal error")
-            })?
-            .unwrap_or_else(|| "custom".to_string());
+            })?;
+            let (provider, transport) = match server {
+                Some((provider, transport)) => {
+                    (provider, streamscope_core::config::upstream_transport::UpstreamTransport::from_str_relaxed(&transport))
+                }
+                None => ("custom".to_string(), Default::default()),
+            };
             let synthetic = ResolvedRoute {
                 provider_id,
                 provider,
@@ -1539,6 +1547,12 @@ pub(crate) async fn populate_template_placeholders(
                 template.protocol.as_deref(),
                 forward_auth,
             );
+            // A sign-in backend carries the client's own sign-in: the config
+            // asks the client to send it, and writes no token to paste.
+            placeholders.insert("sign_in".into(), Value::Bool(transport.sign_in().is_some()));
+            if transport.sign_in().is_some() {
+                sign_in_transport = Some(transport);
+            }
         } else {
             // LLM BYOK requires a BYOK downstream (pass-through). A normal provider
             // with forward_auth is not supported — provision a BYOK provider, or
@@ -1573,6 +1587,25 @@ pub(crate) async fn populate_template_placeholders(
                 template.protocol.as_deref(),
                 forward_auth,
             );
+        }
+    }
+
+    // ----- Vendor channels -----
+    // Each channel the template declares, on the gateway's vendor surface with
+    // the key in the path (spliced like `base_url`'s) — only for a key bound to
+    // an enabled sign-in pass-through on that channel's backend, the one key
+    // the surface serves. Any other config leaves the placeholder unset, and
+    // the template points the client's vendor address where nothing answers.
+    if needs_llm && let Some(transport) = sign_in_transport {
+        for channel in &template.vendor_channels {
+            let channel_transport = match channel {
+                streamscope_client_templates::ChannelId::Chatgpt => {
+                    streamscope_core::config::upstream_transport::UpstreamTransport::ChatgptCodex
+                }
+            };
+            if channel_transport == transport {
+                placeholders.insert(channel.placeholder(), Value::String(channel.url(public_origin, API_KEY_PLACEHOLDER)));
+            }
         }
     }
 

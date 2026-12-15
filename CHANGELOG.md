@@ -5,6 +5,70 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.32]
+
+### Fixed
+
+- On macOS, the native sandbox no longer lets the agent read an SSH key in `~/.ssh` that is not
+  named `id_*` (a `deploy_key`, say): as on Linux and FreeBSD, it reads only `~/.ssh/config` and
+  `~/.ssh/known_hosts` there. Nor does it read the SSH keys local VM tools keep outside `~/.ssh`
+  (OrbStack, Lima, Colima, Vagrant's insecure key), nor a secret folder that is a link (`~/.ssh`
+  kept in a dotfiles folder) by its real path. Update `ssai` on every Mac.
+
+## [2026.12.31]
+
+### Changed
+
+- `ssai-stow audit` shows each finding the release's gate accepted as `accepted until <date>:
+  <reason>`, and `--fail-on gate` gives that gate's verdict today (an expired acceptance counts
+  again); a release before this one records no gate, so `--fail-on gate` refuses it. A Go finding
+  whose vulnerable code the program does not link is shown `not affected: code not linked`, from the
+  release's signed VEX, and an operating-system package is one finding rather than one per file.
+  SECURITY.md describes the check.
+- The VM appliance's SSH server offers AES-256 ciphers only: a client limited to AES-128 no longer
+  connects. Its journal keeps every service's lines when one service logs heavily. Its OS moves to
+  Kairos 4.9.3.
+- The OpenTofu package uses the Stowage provider 0.20.0 (install it as the Operator Guide says) and
+  VM module 0.7.0.
+
+## [2026.12.30]
+
+### Fixed
+
+- A burst of large model requests no longer takes a gateway past its memory limit while their audit
+  records wait to be written to its audit buffer: each record now counts in the request memory budget
+  until it is written, and the content it carries takes about half the memory it did. New model
+  requests are answered 429 with `Retry-After` while the queue drains, with `AUDIT_FAIL_MODE=open`
+  too.
+
+## [2026.12.29]
+
+### Added
+
+- Codex can use the developer's own ChatGPT sign-in through the gateway: a new built-in **ChatGPT
+  (Codex) Pass-through** provider, granted to a workspace like any BYOK provider. Provisioned on
+  it, Codex keeps its ChatGPT sign-in (nothing to paste) and every request goes through the
+  gateway, audited and under its policies. It serves Codex's Responses requests and its model list
+  only; any other request on it is refused, never translated. Its address may only be one of
+  ChatGPT's own hosts (a regional or government workspace sets its host there). ChatGPT has no
+  published API for this: a Codex release may change it, and availability depends on OpenAI.
+- On the ChatGPT pass-through, Codex's calls to the ChatGPT account (account checks, plan usage) go
+  through the gateway too; ChatGPT's apps, plugins and an organisation's managed Codex settings are
+  not available through it. Codex renews a ChatGPT sign-in directly with OpenAI. With `ssai run`
+  this is enforced; without it, it is what the configuration asks of Codex.
+- A new metric counts the gateway's answers to these calls, and an alert fires when a client asks
+  for a path the gateway does not know — a client release that added a new call.
+
+### Fixed
+
+- Codex no longer calls ChatGPT past the gateway. On a machine where Codex is also signed in with
+  ChatGPT, it sent that sign-in to ChatGPT whatever provider it used — for ChatGPT's apps, whose
+  tool calls never reached the gateway, for its plugins and for account settings. Codex configs not
+  on the ChatGPT pass-through now switch apps and plugins off and point those calls at an address
+  that never resolves; on such a machine, Codex run directly on a ChatGPT plan past the gateway no
+  longer works (`ssai restore` puts the previous configuration back). Run `ssai sync` (or provision
+  again) to update an existing Codex config.
+
 ## [2026.12.28]
 
 ### Fixed

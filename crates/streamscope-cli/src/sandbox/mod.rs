@@ -189,6 +189,9 @@ pub struct HomeFile {
 pub struct ToolClient {
     /// Its client id (`open-code-review`).
     pub client_id: String,
+    /// Whether it was provisioned on a sign-in pass-through: only then does
+    /// the run let it reach its sign-in's renewal host directly.
+    pub sign_in: bool,
     /// Its profile row: the state directories granted beside the launched
     /// client's, and its Windows column.
     pub profile: &'static profiles::AgentProfile,
@@ -496,13 +499,41 @@ fn refused_note(spec: &LaunchSpec, refused: &[guard::Refused]) -> Option<String>
     Some(format!("the sandbox blocked network access to {all} — {what}"))
 }
 
-/// The banner's account of the network profile, empty when the gateway
+/// The hosts the launched client and each of its tool clients reach
+/// directly, as their profiles declare (their sign-in's own renewal):
+/// `host:port` destination entries. `ssai run` adds them to the run's allowed
+/// destinations; a block in the network profile still refuses one.
+pub fn own_destinations(command: &str, sign_in: bool, tools: &[ToolClient]) -> Vec<String> {
+    let mut own: Vec<String> = Vec::new();
+    let launched = profiles::agent_for(command).filter(|_| sign_in);
+    for agent in launched.into_iter().chain(tools.iter().filter(|t| t.sign_in).map(|t| t.profile)) {
+        for host in profiles::direct_hosts(agent) {
+            if !own.contains(&host) {
+                own.push(host);
+            }
+        }
+    }
+    own
+}
+
+/// The banner's account of what the run reaches besides the gateway: the
+/// client's own direct hosts ([`own_destinations`], in the allowed set), and
+/// the network profile when it allows anything more. Empty when the gateway
 /// alone is reached.
 fn destinations_note(spec: &LaunchSpec) -> String {
-    if spec.destinations.is_empty() {
-        return String::new();
+    // The hosts a client may declare, named only where the run allows them
+    // (a client provisioned on a sign-in pass-through).
+    let allowed = spec.destinations.allow.canonical();
+    let own: Vec<String> =
+        own_destinations(&spec.command, true, &spec.tool_clients).into_iter().filter(|h| allowed.contains(h)).collect();
+    let mut note = String::new();
+    if !own.is_empty() {
+        note.push_str(&format!(", {} (the client's own sign-in)", own.join(", ")));
     }
-    format!(" and what {} allows", spec.network_label)
+    if spec.destinations.allow.len() > own.len() {
+        note.push_str(&format!(" and what {} allows", spec.network_label));
+    }
+    note
 }
 
 /// Launch `spec` under the resolved `tier`. Returns the client's exit code.
@@ -2176,6 +2207,29 @@ mod tests {
         assert_eq!(destinations_note(&spec), "", "blocks alone reach nothing more than the gateway");
         spec.destinations.allow = DestinationSet::parse(&["a.lan"]).unwrap();
         assert_eq!(destinations_note(&spec), " and what network profile 'dev' (local, inherits) allows");
+    }
+
+    /// A client declaring a direct host has it named apart from the network
+    /// profile: alone, the profile is not said to allow anything; with more
+    /// allowed, both are named.
+    #[test]
+    fn the_banner_names_the_clients_own_hosts_apart_from_the_profile() {
+        use streamscope_client_templates::destination::{DestinationSet, Policy};
+        let mut spec = spec_env(&[]);
+        spec.command = "codex".into();
+        spec.network_label = "the gateway-only network profile".into();
+        let own = own_destinations(&spec.command, true, &[]);
+        assert_eq!(own, vec!["auth.openai.com:443".to_string()]);
+        // A client not provisioned on a sign-in pass-through declares none.
+        assert!(own_destinations(&spec.command, false, &[]).is_empty());
+        spec.destinations = Policy { allow: DestinationSet::parse(&own).unwrap(), block: DestinationSet::default() };
+        assert_eq!(destinations_note(&spec), ", auth.openai.com:443 (the client's own sign-in)");
+        spec.network_label = "the workspace network profile".into();
+        spec.destinations.allow.extend(DestinationSet::parse(&["a.lan"]).unwrap());
+        assert_eq!(
+            destinations_note(&spec),
+            ", auth.openai.com:443 (the client's own sign-in) and what the workspace network profile allows"
+        );
     }
 
     #[test]

@@ -1268,16 +1268,8 @@ async fn media_handler_inner(
         AppError::BadRequest(format!("unknown media endpoint: {path}"))
     })?;
 
-    // Log path with key redacted for /fwd/ routes.
-    let log_path = if path.starts_with("/fwd/") {
-        if let Some(rest) = path.splitn(4, '/').nth(3) {
-            format!("/fwd/[redacted]/{rest}")
-        } else {
-            "/fwd/[redacted]".to_string()
-        }
-    } else {
-        path.clone()
-    };
+    // Log path with key redacted for /fwd/ routes (the one redactor).
+    let log_path = super::vendor_channel::redact_fwd_path(&path);
     tracing::info!(
         request_id = %request_id,
         path = %log_path,
@@ -2087,16 +2079,8 @@ async fn catchall_handler_inner(
         }
     };
 
-    // Log path with key redacted for /fwd/ routes.
-    let log_path = if path.starts_with("/fwd/") {
-        if let Some(rest) = path.splitn(4, '/').nth(3) {
-            format!("/fwd/[redacted]/{rest}")
-        } else {
-            "/fwd/[redacted]".to_string()
-        }
-    } else {
-        path.clone()
-    };
+    // Log path with key redacted for /fwd/ routes (the one redactor).
+    let log_path = super::vendor_channel::redact_fwd_path(&path);
     tracing::info!(
         request_id = %request_id,
         path = %log_path,
@@ -2286,6 +2270,12 @@ async fn catchall_handler_inner(
             },
         }
     };
+    // A sign-in pass-through serves model requests only: no forwarded path
+    // reaches it, whatever its route policy says.
+    let resolved = resolved.and_then(|r| match r.4.sign_in() {
+        Some(backend) => Err(super::client::sign_in_unserved(backend, &canonical_path)),
+        None => Ok(r),
+    });
     let (upstream_url, upstream_api_key, upstream_server_id, target_has_stored_cred, transport, endpoint_id) =
         match resolved {
             Ok(r) => r,

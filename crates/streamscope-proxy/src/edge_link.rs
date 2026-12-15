@@ -26,16 +26,17 @@ use streamscope_core::config::TenantRegistry;
 use streamscope_core::mcp::sse_events::McpSseEventRecord;
 use streamscope_core::proxy::health::EdgeHealthEvent;
 use streamscope_core::proxy::known_bodies::CapturedMessage;
+use streamscope_core::proxy::request_memory::SharedHold;
 use streamscope_core::usage::{UsageCounterKey, UsageCounterReport};
 use streamscope_core::web::{WebAuditForwarderTrait, WebAuditRecord};
 use streamscope_edge_api::ingest::{
-    BlobContent, Content, EdgeProxyStats, EdgeRuntimeReport, EndpointBeat, INGEST_REQUEST_MAX_BYTES,
+    BlobContent, EdgeProxyStats, EdgeRuntimeReport, EndpointBeat, INGEST_REQUEST_MAX_BYTES,
     IngestRequest, IngestResponse, InstanceState, MessageContent, OneShot, Record, ShareOutcome,
     SystemPromptContent, ToolDefinitionContent, UsageReport,
 };
 use streamscope_edge_api::sync::{Epoch, Event};
 
-use crate::outbox_v2::{Applied, Enqueued, OutboxV2, PendingShare, UploadKey, Uploads};
+use crate::outbox_v2::{Applied, ContentRef, ContentRow, Enqueued, OutboxV2, PendingShare, UploadKey, Uploads, content_row};
 use crate::settings::proxy_settings;
 use crate::sync_v2::SyncV2;
 
@@ -137,12 +138,12 @@ impl OutboxSink {
     /// outbox).
     async fn enqueue_groups(
         &self,
-        groups: impl IntoIterator<Item = (uuid::Uuid, Vec<Enqueued>, Content)>,
+        groups: impl IntoIterator<Item = (uuid::Uuid, Vec<Enqueued>, Vec<ContentRow>)>,
         mut held: impl FnMut(&Record),
     ) -> usize {
         let mut lost = 0;
-        for (tenant, records, content) in groups {
-            match self.outbox.enqueue(tenant, &records, &content).await {
+        for (tenant, records, rows) in groups {
+            match self.outbox.enqueue(tenant, &records, rows).await {
                 Ok(indexes) => {
                     lost += records.len() - indexes.len();
                     indexes.into_iter().for_each(|i| held(&records[i].record));
@@ -163,7 +164,7 @@ impl OutboxSink {
         for record in records {
             by_tenant.entry(record.tenant_id()).or_default().push(Enqueued { record });
         }
-        self.enqueue_groups(by_tenant.into_iter().map(|(t, r)| (t, r, Content::default())), held).await
+        self.enqueue_groups(by_tenant.into_iter().map(|(t, r)| (t, r, Vec::new())), held).await
     }
 
     /// Buffer a batch of MCP SSE events (the `Last-Event-ID` replay rows).
@@ -174,38 +175,46 @@ impl OutboxSink {
     }
 }
 
-/// One LLM audit record's content, moved out of the record: the record keeps
-/// only the hashes it names.
-fn take_content(record: &mut AuditRecord, content: &mut Content) {
+/// One LLM audit record's content, moved out of the record as the rows the
+/// outbox stores: the record keeps only the hashes it names. Each body is made
+/// into its row as soon as it is read back, its tree dropped before the next
+/// is read — a tree of small blocks weighs many times its JSON.
+fn take_content(record: &mut AuditRecord, rows: &mut Vec<ContentRow>) {
     // Prefer the messages captured at request time (each one's JSON, or the
     // stored key of one the content store holds); the `request_messages` tree
-    // only when the media-strip pass rebuilt it.
-    let messages: Option<Vec<CapturedMessage>> = record.request_messages_json.take().or_else(|| {
-        record
-            .request_messages
-            .as_ref()?
-            .as_array()
-            .map(|arr| arr.iter().map(|m| CapturedMessage::Body(serde_json::to_string(m).unwrap_or_default())).collect())
-    });
+    // only when the media-strip pass rebuilt it, taken one message at a time.
+    let captured = record.request_messages_json.take();
+    let tree = record.request_messages.take();
+    let messages: Option<Box<dyn Iterator<Item = CapturedMessage>>> = match (captured, tree) {
+        (Some(captured), _) => Some(Box::new(captured.into_iter())),
+        (None, Some(serde_json::Value::Array(all))) => Some(Box::new(
+            all.into_iter().map(|m| CapturedMessage::Body(serde_json::to_string(&m).unwrap_or_default())),
+        )),
+        (None, _) => None,
+    };
     // Each message is stored, and named by the turn, under the hash of the
     // stored bytes — never under its session-link hash, which leaves parts out
     // and so is shared by messages that differ. A message with no body to ship
     // is named by a key no stored body has (a stored key is 64 hex digits): it
     // reads as unavailable, never as another request's message. One the
     // content store holds is named by its stored key, its body not carried.
+    // Taken one at a time, aligned with the links: each message's JSON is
+    // dropped once read back, and its tree once its row is made.
+    let mut messages = messages;
     if let Some(links) = &record.link_hashes {
         let mut keys = Vec::with_capacity(links.len());
-        for (i, link) in links.iter().enumerate() {
-            match messages.as_ref().and_then(|all| all.get(i)) {
-                Some(CapturedMessage::Known { key }) => keys.push(key.clone()),
-                Some(CapturedMessage::Body(json)) => match serde_json::from_str::<serde_json::Value>(json) {
+        for link in links {
+            match messages.as_mut().and_then(Iterator::next) {
+                Some(CapturedMessage::Known { key }) => keys.push(key),
+                Some(CapturedMessage::Body(json)) => match serde_json::from_str::<serde_json::Value>(&json) {
                     Ok(message) => {
                         let (hash, size) = streamscope_core::proxy::content::stored_message_key(&message);
-                        content.messages.push(MessageContent {
+                        let body = MessageContent {
                             hash: hash.clone(),
                             message,
                             content_size: i32::try_from(size).unwrap_or(i32::MAX),
-                        });
+                        };
+                        rows.extend(content_row(ContentRef::Message(hash.clone()), &body));
                         keys.push(hash);
                     }
                     Err(e) => {
@@ -228,7 +237,7 @@ fn take_content(record: &mut AuditRecord, content: &mut Content) {
             media_type,
             data_base64: base64::engine::general_purpose::STANDARD.encode(data),
         };
-        content.blobs.push(b);
+        rows.extend(content_row(ContentRef::Blob(b.blob_ref()), &b));
     };
     let (request_blob, response_blob) = record
         .media_call
@@ -251,11 +260,12 @@ fn take_content(record: &mut AuditRecord, content: &mut Content) {
     for t in std::mem::take(&mut record.tool_definitions_to_buffer) {
         match serde_json::from_str::<serde_json::Value>(&t.definition_json) {
             Ok(definition) => {
-                content.tool_definitions.push(ToolDefinitionContent {
+                let body = ToolDefinitionContent {
                     hash: t.hash,
                     definition,
                     content_size: i32::try_from(t.content_size).unwrap_or(i32::MAX),
-                });
+                };
+                rows.extend(content_row(ContentRef::ToolDefinition(body.hash.clone()), &body));
             }
             Err(e) => tracing::error!(
                 request_id = %record.request_id, hash = %t.hash,
@@ -265,15 +275,14 @@ fn take_content(record: &mut AuditRecord, content: &mut Content) {
     }
     if let Some(prompt) = record.system_prompt.take().filter(|p| !p.is_empty()) {
         let hash = streamscope_core::audit::system_prompt_hash(&prompt);
-        content.system_prompts.push(SystemPromptContent {
+        let body = SystemPromptContent {
             hash: hash.clone(),
             content_size: i32::try_from(prompt.len()).unwrap_or(i32::MAX),
             prompt,
-        });
+        };
+        rows.extend(content_row(ContentRef::SystemPrompt(hash.clone()), &body));
         record.system_prompt_hash = Some(hash);
     }
-    // Content travels as content; the record keeps only what names it.
-    record.request_messages = None;
 }
 
 /// `(content_hash, blob_type, media_type)` of the first blob reference in a
@@ -297,10 +306,19 @@ impl AuditForwarderTrait for OutboxSink {
         mut records: Vec<AuditRecord>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize, anyhow::Error>> + Send + '_>> {
         Box::pin(async move {
-            let mut by_tenant: HashMap<uuid::Uuid, (Vec<Enqueued>, Content)> = HashMap::new();
+            // Each record's request memory share is taken out of it here
+            // (nothing the outbox keeps of a record carries one) and given back
+            // once its tenant's records and content are stored, or lost: the
+            // budget counts the content until then. Taking a share never waits,
+            // so this writer never does on the budget.
+            // A record's content comes out as its stored rows
+            // (`take_content`), so the batch holds rows, never trees.
+            type Group = (Vec<Enqueued>, Vec<ContentRow>, Vec<SharedHold>);
+            let mut by_tenant: HashMap<uuid::Uuid, Group> = HashMap::new();
             for mut record in records.drain(..) {
-                let (enqueued, content) = by_tenant.entry(record.tenant_id).or_default();
-                take_content(&mut record, content);
+                let (enqueued, rows, holds) = by_tenant.entry(record.tenant_id).or_default();
+                holds.extend(record.request_memory.take());
+                take_content(&mut record, rows);
                 enqueued.push(Enqueued { record: Record::LlmAudit(Box::new(record)) });
             }
             // Per record: what the outbox holds counts as buffered, and the
@@ -308,9 +326,11 @@ impl AuditForwarderTrait for OutboxSink {
             // answered lost, so the emission accounting closes and no loss is
             // reported for records another tenant's write kept.
             let mut held = 0u64;
-            let lost = self
-                .enqueue_groups(by_tenant.into_iter().map(|(t, (r, c))| (t, r, c)), |_| held += 1)
-                .await;
+            let mut lost = 0;
+            for (tenant, (records, rows, holds)) in by_tenant {
+                lost += self.enqueue_groups([(tenant, records, rows)], |_| held += 1).await;
+                drop(holds);
+            }
             self.buffered_llm.fetch_add(held, Ordering::Relaxed);
             Ok(lost)
         })
@@ -378,7 +398,7 @@ impl crate::mcp::oauth::RotationSink for OutboxSink {
             let (tenant, user, upstream) = (cred.tenant_id, cred.user_id, cred.upstream_server_id);
             let records = [Enqueued { record: Record::CredentialRotation(Box::new(cred)) }];
             // One the outbox drops (it cannot travel whole) is logged there.
-            if let Err(e) = self.outbox.enqueue(tenant, &records, &Content::default()).await {
+            if let Err(e) = self.outbox.enqueue(tenant, &records, Vec::new()).await {
                 tracing::error!(%tenant, %user, %upstream, "rotated MCP credential could not be buffered for admin-api: {e}");
             }
         })
@@ -1337,6 +1357,21 @@ fn reported_stats(s: crate::stats::StatsSnapshot) -> EdgeProxyStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use streamscope_edge_api::ingest::Content;
+
+    /// [`take_content`], its rows read back into the content they hold.
+    fn take_into(record: &mut AuditRecord, content: &mut Content) {
+        let mut rows = Vec::new();
+        take_content(record, &mut rows);
+        for (key, bytes) in rows {
+            match key {
+                ContentRef::Message(_) => content.messages.push(serde_json::from_slice(&bytes).unwrap()),
+                ContentRef::ToolDefinition(_) => content.tool_definitions.push(serde_json::from_slice(&bytes).unwrap()),
+                ContentRef::SystemPrompt(_) => content.system_prompts.push(serde_json::from_slice(&bytes).unwrap()),
+                ContentRef::Blob(_) => content.blobs.push(serde_json::from_slice(&bytes).unwrap()),
+            }
+        }
+    }
 
     /// Every audit-loss counter and cache outcome reaches the wire field
     /// named for it — a swap would show a loss as a hold, or misses as hits.
@@ -1397,6 +1432,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A forwarded LLM record's request memory share is given back once its
+    /// tenant's records are stored — and once they are lost too: a share
+    /// never outlives the content it counts.
+    #[tokio::test]
+    async fn a_forwarded_records_request_share_is_given_back_once_stored_or_lost() {
+        use sqlx::{Connection, Executor};
+        use streamscope_core::memory_budget::MemoryBudget;
+        let dir = std::env::temp_dir().join(format!("streamscope_sink_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outbox = Arc::new(OutboxV2::open(dir.to_str().unwrap()).await.unwrap());
+        let file = dir.join(crate::outbox_v2::store_file());
+        let (stored, refused) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", file.display())).await.unwrap();
+        conn.execute(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER refuse BEFORE INSERT ON records WHEN NEW.tenant_id = '{refused}' \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        )))
+        .await
+        .unwrap();
+        drop(conn);
+        const MIB: u64 = 1024 * 1024;
+        let budget = MemoryBudget::exactly(4 * MIB);
+        let record = |tenant: uuid::Uuid| {
+            let mut hold = budget.hold();
+            hold.grow_to(MIB).expect("room");
+            AuditRecord {
+                request_id: uuid::Uuid::new_v4(),
+                tenant_id: tenant,
+                request_memory: Some(streamscope_core::proxy::request_memory::shared(hold)),
+                ..Default::default()
+            }
+        };
+        let batch = vec![record(stored), record(refused)];
+        // Positive control: the records alone hold their shares.
+        assert_eq!(budget.held_bytes(), 2 * MIB, "a queued record keeps its request's share");
+        let sink = OutboxSink::new(outbox.clone());
+        let lost = AuditForwarderTrait::forward_batch(&sink, batch).await.unwrap();
+        assert_eq!(lost, 1, "the refused tenant's record is lost, the other stored");
+        assert_eq!(outbox.pending().await.unwrap(), 1);
+        assert_eq!(budget.held_bytes(), 0, "both shares given back: the stored one's and the lost one's");
+        drop(outbox);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What the edge carries for a turn is every body the record names
     /// (`Record::content_keys`, which admin-api checks), each under the key
     /// the record names it by — so a turn with all its bodies names none
@@ -1447,7 +1526,7 @@ mod tests {
             ..Default::default()
         };
         let mut content = Content::default();
-        take_content(&mut record, &mut content);
+        take_into(&mut record, &mut content);
         let prompt_hash = streamscope_core::audit::system_prompt_hash("be brief");
         assert_eq!(record.system_prompt, None, "the prompt travels as content");
         assert_eq!(record.system_prompt_hash.as_deref(), Some(prompt_hash.as_str()));
@@ -1463,7 +1542,7 @@ mod tests {
         // No prompt, or an empty one: nothing is carried or named.
         let mut empty = AuditRecord { system_prompt: Some(String::new()), ..Default::default() };
         let mut content = Content::default();
-        take_content(&mut empty, &mut content);
+        take_into(&mut empty, &mut content);
         assert!(content.is_empty());
         assert_eq!(empty.system_prompt_hash, None);
     }
@@ -1482,7 +1561,7 @@ mod tests {
             ..Default::default()
         };
         let mut content = Content::default();
-        take_content(&mut record, &mut content);
+        take_into(&mut record, &mut content);
         let new_key = streamscope_core::proxy::content::stored_message_key(&serde_json::from_str(body).unwrap()).0;
         assert_eq!(record.message_hashes, Some(vec!["k".repeat(64), new_key.clone()]));
         assert_eq!(content.messages.iter().map(|m| m.hash.clone()).collect::<Vec<_>>(), vec![new_key]);
@@ -1501,7 +1580,7 @@ mod tests {
                 ..Default::default()
             };
             let mut content = Content::default();
-            take_content(&mut record, &mut content);
+            take_into(&mut record, &mut content);
             (record.message_hashes.unwrap_or_default(), content.messages)
         };
         let prompt = |reminder: &str| serde_json::json!({"role": "user", "content": [
@@ -1535,7 +1614,7 @@ mod tests {
         // A message with no body to ship names a key no stored body has.
         let mut record = AuditRecord { link_hashes: Some(vec!["abc".into()]), ..Default::default() };
         let mut content = Content::default();
-        take_content(&mut record, &mut content);
+        take_into(&mut record, &mut content);
         assert_eq!(record.message_hashes, Some(vec!["unstored-abc".to_string()]));
         assert!(content.messages.is_empty());
     }

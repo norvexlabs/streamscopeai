@@ -1558,6 +1558,7 @@ mod tests {
             }],
             last_provisioned: chrono::Utc::now(),
             launch_command: None,
+            sign_in: false,
             usable_as_tool: false,
         });
         manifest.hosts.insert("https://gw#t".into(), ws);

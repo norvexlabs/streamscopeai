@@ -14,7 +14,7 @@ use bytes::Bytes;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 use crate::api::sse::ApiVersion;
-use crate::config::upstream_transport::UpstreamTransport;
+use crate::config::upstream_transport::{SignInBackend, UpstreamTransport};
 use crate::error::AppError;
 use crate::settings::core_settings;
 
@@ -212,8 +212,98 @@ impl UpstreamEndpoint<'_> {
                 let token = super::google_sa::access_token(self.api_key).await?;
                 Ok(Some(("authorization", format!("Bearer {token}"))))
             }
+            // A sign-in backend holds no stored credential (refused at write
+            // time): with no client credential to carry there is nothing to send.
+            UpstreamTransport::ChatgptCodex => Err(no_client_sign_in().into()),
         }
     }
+
+    /// Refuse, before any URL is built, a request a sign-in backend does not
+    /// take: a path outside its closed set (`model_path` false: the media and
+    /// forwarded paths, none of which it serves), or a request that carries no
+    /// client credential. Every other transport passes.
+    pub(crate) fn admit_sign_in(
+        &self,
+        path: &str,
+        model_path: bool,
+        auth_override: Option<&super::ForwardAuthContext>,
+    ) -> Result<(), AppError> {
+        let Some(backend) = self.transport.sign_in() else { return Ok(()) };
+        if !model_path || backend.vendor_path(path).is_none() {
+            return Err(sign_in_unserved(backend, path));
+        }
+        if auth_override.is_none() {
+            return Err(no_client_sign_in());
+        }
+        // The write path admits only the backend's hosts; checked again here so
+        // a row that reached the config any other way can never carry a sign-in
+        // off its vendor.
+        if !backend.admits_url(self.url) {
+            return Err(AppError::Unroutable {
+                reason: "a sign-in pass-through provider's address is not one of its vendor's hosts",
+                model: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The refusal for a path a sign-in backend does not serve, naming the path
+/// and the ones it does.
+pub(crate) fn sign_in_unserved(backend: &SignInBackend, path: &str) -> AppError {
+    let served: Vec<&str> = backend.paths.iter().map(|(canonical, _)| *canonical).collect();
+    AppError::BadRequest(format!(
+        "{path} is not served by a sign-in pass-through provider; it serves only {}",
+        served.join(", ")
+    ))
+}
+
+/// The refusal for a request to a sign-in backend that carries no credential
+/// of the client's own — the only credential such a backend is reached with.
+fn no_client_sign_in() -> AppError {
+    AppError::Unroutable {
+        reason: "a sign-in pass-through provider is reached only with the client's own sign-in, and this request carries none",
+        model: None,
+    }
+}
+
+/// The headers a sign-in backend reads beside the credential — whose account
+/// is used and the conversation's continuity — copied from the client's
+/// request only when the forward carries the client's own credential
+/// (`forwards_client_credential`) and only for a sign-in transport. Invariant
+/// to preserve: with a stored credential either would let a caller steer an
+/// account that is not theirs, and on any other transport they are not part
+/// of the wire.
+fn sign_in_headers(
+    mut req: reqwest::RequestBuilder,
+    original_headers: &HeaderMap,
+    transport: UpstreamTransport,
+    forwards_client_credential: bool,
+) -> reqwest::RequestBuilder {
+    let Some(backend) = transport.sign_in().filter(|_| forwards_client_credential) else {
+        return req;
+    };
+    for name in backend.account_headers.iter().chain(backend.continuity_headers) {
+        for value in original_headers.get_all(*name) {
+            req = req.header(*name, value);
+        }
+    }
+    req
+}
+
+/// Cap on a model list relayed from a sign-in backend. The catalogue is a few
+/// hundred kilobytes at most; past this it is not a model list.
+pub const SIGN_IN_MODEL_LIST_CAP: u64 = 4 * 1024 * 1024;
+
+/// Total time a relayed model list may take, connect to last byte.
+const SIGN_IN_MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A sign-in backend's model list, read whole and checked to be JSON.
+#[derive(Debug)]
+pub struct RelayedModelList {
+    pub status: u16,
+    pub content_type: Option<HeaderValue>,
+    pub body: Bytes,
 }
 
 /// The longest wait this gateway will spend INSIDE a request honouring an
@@ -418,6 +508,22 @@ impl UpstreamClient {
         core_settings().upstream_request_timeout
     }
 
+    /// The canonical path a model request in `api_version` is sent to. A
+    /// per-target override (`chat_endpoint_path`) reaches OpenAI-compatible
+    /// providers whose chat path differs from the canonical
+    /// `/v1/chat/completions` (e.g. Writer `/chat`, DeepInfra
+    /// `/chat/completions` with no `/v1`). Gemini names the model in its
+    /// address and has no canonical path; its spelling here is the one a
+    /// refusal names.
+    fn model_path(api_version: ApiVersion, endpoint_path: Option<&str>) -> &str {
+        match api_version {
+            ApiVersion::ChatCompletions => endpoint_path.unwrap_or("/v1/chat/completions"),
+            ApiVersion::Responses => "/v1/responses",
+            ApiVersion::AnthropicMessages => "/v1/messages",
+            ApiVersion::GoogleGemini => "/v1beta/models/{model}:generateContent",
+        }
+    }
+
     /// Forward a request to the upstream provider.
     ///
     /// When `auth_override` is `Some`, the client's original auth header is forwarded
@@ -435,24 +541,13 @@ impl UpstreamClient {
         is_streaming: bool,
         gateway_headers: &[(&'static str, String)],
     ) -> Result<reqwest::Response, AppError> {
+        endpoint.admit_sign_in(Self::model_path(api_version, endpoint_path), true, auth_override)?;
         let url = match api_version {
             ApiVersion::GoogleGemini => {
                 let model = upstream_model.unwrap_or("gemini-2.5-flash");
                 gemini_upstream_url(endpoint.transport, endpoint.url, model, is_streaming)
             }
-            _ => {
-                let path = match api_version {
-                    // A per-target override (`chat_endpoint_path`) reaches OpenAI-
-                    // compatible providers whose chat path differs from the
-                    // canonical `/v1/chat/completions` (e.g. Writer `/chat`,
-                    // DeepInfra `/chat/completions` with no `/v1`).
-                    ApiVersion::ChatCompletions => endpoint_path.unwrap_or("/v1/chat/completions"),
-                    ApiVersion::Responses => "/v1/responses",
-                    ApiVersion::AnthropicMessages => "/v1/messages",
-                    ApiVersion::GoogleGemini => unreachable!("handled in outer match arm"),
-                };
-                endpoint.url_for(path)
-            }
+            _ => endpoint.url_for(Self::model_path(api_version, endpoint_path)),
         };
 
         guard_literal(&url)?;
@@ -526,6 +621,8 @@ impl UpstreamClient {
             }
         }
 
+        req = sign_in_headers(req, original_headers, endpoint.transport, auth_override.is_some());
+
         // Forward select headers from the original request. This is an
         // allowlist: internal attribution/identity headers (x-app-id,
         // x-session-id, and the inline-path x-client-ip / x-authenticated-*)
@@ -577,6 +674,7 @@ impl UpstreamClient {
         content_type: &str,
         auth_override: Option<&super::ForwardAuthContext>,
     ) -> Result<reqwest::Response, AppError> {
+        endpoint.admit_sign_in(path, false, auth_override)?;
         let url = endpoint.url_for(path);
         guard_literal(&url)?;
 
@@ -658,6 +756,8 @@ impl UpstreamClient {
         max_retries: u32,
         auth_override: Option<&super::ForwardAuthContext>,
     ) -> Result<reqwest::Response, AppError> {
+        // A refusal is the same on every attempt: never retried.
+        endpoint.admit_sign_in(path, false, auth_override)?;
         let mut last_err = None;
         let mut retry_after: Option<Duration> = None;
         for attempt in 0..=max_retries {
@@ -712,6 +812,7 @@ impl UpstreamClient {
         content_type: &str,
         auth_override: Option<&super::ForwardAuthContext>,
     ) -> Result<reqwest::Response, AppError> {
+        endpoint.admit_sign_in(path, false, auth_override)?;
         let url = endpoint.url_for(path);
         guard_literal(&url)?;
 
@@ -769,6 +870,8 @@ impl UpstreamClient {
         max_retries: u32,
         auth_override: Option<&super::ForwardAuthContext>,
     ) -> Result<reqwest::Response, AppError> {
+        // A refusal is the same on every attempt: never retried.
+        endpoint.admit_sign_in(path, false, auth_override)?;
         let mut last_err = None;
         let mut retry_after: Option<Duration> = None;
         for attempt in 0..=max_retries {
@@ -825,6 +928,8 @@ impl UpstreamClient {
         is_streaming: bool,
         gateway_headers: &[(&'static str, String)],
     ) -> Result<reqwest::Response, AppError> {
+        // A refusal is the same on every attempt: never retried.
+        endpoint.admit_sign_in(Self::model_path(api_version, endpoint_path), true, auth_override)?;
         let mut last_err = None;
         // What the upstream asked us to wait, when it said so. An exponential
         // backoff that ignores `Retry-After` retries in milliseconds a request
@@ -844,7 +949,11 @@ impl UpstreamClient {
                     if resp.status().is_success() {
                         return Ok(resp);
                     }
-                    if !is_retryable_status(resp.status()) {
+                    // A sign-in backend's 429 is the member's own plan limit: the
+                    // gateway does not resend their sign-in into it.
+                    let plan_limit = resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        && endpoint.transport.sign_in().is_some();
+                    if !is_retryable_status(resp.status()) || plan_limit {
                         let status = resp.status().as_u16();
                         let err_body = read_error_body(resp).await;
                         return Err(AppError::upstream(status, err_body));
@@ -866,6 +975,69 @@ impl UpstreamClient {
             }
         }
         Err(last_err.unwrap_or_else(|| AppError::Internal("retry exhausted with no error".into())))
+    }
+
+    /// Relay a sign-in backend's own model list (`GET {base}/models`, its
+    /// vendor path for `/v1/models`) to the client that signed in to it: the
+    /// client's own credential and account headers, the client's query string
+    /// as sent, through the same egress-guarded client as every forward, with
+    /// a total timeout and a capped body.
+    ///
+    /// The answer is relayed only when it is a success carrying JSON; an
+    /// upstream refusal comes back as [`AppError::Upstream`] (the client is told
+    /// it in the gateway's grammar, never the upstream's bytes) and a success
+    /// that is not JSON as [`AppError::UpstreamUnreadable`].
+    pub async fn relay_model_list(
+        &self,
+        endpoint: UpstreamEndpoint<'_>,
+        original_headers: &HeaderMap,
+        query: Option<&str>,
+        auth_override: Option<&super::ForwardAuthContext>,
+    ) -> Result<RelayedModelList, AppError> {
+        const MODELS: &str = "/v1/models";
+        let backend = match endpoint.transport.sign_in() {
+            Some(backend) if backend.relays_model_list => backend,
+            Some(backend) => return Err(sign_in_unserved(backend, MODELS)),
+            None => return Err(AppError::Internal("a model list is relayed only from a sign-in backend".into())),
+        };
+        endpoint.admit_sign_in(MODELS, true, auth_override)?;
+        let url = sign_in_model_list_url(&endpoint, query);
+        guard_literal(&url)?;
+
+        let mut req = self.client()?.get(&url).header("accept", "application/json").timeout(SIGN_IN_MODEL_LIST_TIMEOUT);
+        if let Some((name, value)) = endpoint.credential_header(auth_override).await? {
+            req = req.header(name, value);
+        }
+        for name in backend.account_headers {
+            for value in original_headers.get_all(*name) {
+                req = req.header(*name, value);
+            }
+        }
+        let resp = req.send().await.map_err(|e| AppError::upstream_send_error(&e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(AppError::upstream(status.as_u16(), read_error_body(resp).await));
+        }
+        let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).cloned();
+        let body = crate::http_body::read_body_capped(resp, SIGN_IN_MODEL_LIST_CAP)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read a relayed model list: {e}")))?;
+        if serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_err() {
+            return Err(AppError::upstream_unreadable(status.as_u16(), &body));
+        }
+        Ok(RelayedModelList { status: status.as_u16(), content_type, body })
+    }
+}
+
+/// The URL a sign-in backend's model list is read at: the vendor path for
+/// `/v1/models` under the provider's base, with the client's query string as
+/// sent (the client names its version there, and the backend answers the
+/// catalogue for it).
+fn sign_in_model_list_url(endpoint: &UpstreamEndpoint<'_>, query: Option<&str>) -> String {
+    let url = endpoint.url_for("/v1/models");
+    match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("{url}?{q}"),
+        None => url,
     }
 }
 
@@ -1343,6 +1515,166 @@ mod tests {
         );
         assert!(!url.contains("evil:rawPredict:"), "':' must be encoded");
         assert!(url.ends_with(":generateContent"));
+    }
+
+    fn sign_in_endpoint(url: &str) -> UpstreamEndpoint<'_> {
+        UpstreamEndpoint { url, api_key: "", transport: UpstreamTransport::ChatgptCodex }
+    }
+
+    /// The client's headers a sign-in backend reads beside its own request.
+    fn sign_in_client_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("chatgpt-account-id", "acct-1".parse().unwrap());
+        headers.insert("x-openai-fedramp", "true".parse().unwrap());
+        headers.insert("x-codex-turn-state", "turn-7".parse().unwrap());
+        headers.insert("x-app-id", "codex".parse().unwrap());
+        headers.insert("originator", "codex_cli_rs".parse().unwrap());
+        headers.insert("x-codex-exclude-stream-fields", "delta.sequence_number".parse().unwrap());
+        headers
+    }
+
+    /// Account and continuity headers travel only beside the client's own
+    /// credential and only on a sign-in transport: the default transport, with
+    /// the client's credential or a stored one, carries none of them.
+    /// Gateway-internal identity (`x-app-id`) and unlisted client headers never
+    /// travel. Judged on the built request — a sign-in forward is admitted only
+    /// to its vendor's hosts, so the wire is the e2e's (`chatgpt.com` stands in
+    /// there).
+    #[test]
+    fn sign_in_headers_travel_only_with_the_clients_own_sign_in() {
+        let headers = sign_in_client_headers();
+        let built = |transport: UpstreamTransport, own: bool| {
+            let req = reqwest::Client::new().post("https://chatgpt.com/backend-api/codex/responses");
+            sign_in_headers(req, &headers, transport, own).build().expect("request").headers().clone()
+        };
+
+        let sent = built(UpstreamTransport::ChatgptCodex, true);
+        for (name, value) in [
+            ("chatgpt-account-id", "acct-1"),
+            ("x-openai-fedramp", "true"),
+            ("x-codex-turn-state", "turn-7"),
+            ("originator", "codex_cli_rs"),
+        ] {
+            assert_eq!(sent.get(name).and_then(|v| v.to_str().ok()), Some(value), "{name}");
+        }
+        // Gateway-internal identity never travels, nor a header that would make
+        // the backend leave fields out of the stream the gateway parses.
+        assert!(sent.get("x-app-id").is_none() && sent.get("x-codex-exclude-stream-fields").is_none(), "{sent:?}");
+
+        for (case, transport, own) in [
+            ("stored credential on a sign-in transport", UpstreamTransport::ChatgptCodex, false),
+            ("client credential on the default transport", UpstreamTransport::Default, true),
+            ("stored credential on the default transport", UpstreamTransport::Default, false),
+        ] {
+            let sent = built(transport, own);
+            for name in ["chatgpt-account-id", "x-openai-fedramp", "x-codex-turn-state", "originator"] {
+                assert!(sent.get(name).is_none(), "{case}: {name} travelled");
+            }
+        }
+    }
+
+    /// No client sign-in on a sign-in transport: refused before anything is
+    /// sent.
+    #[tokio::test]
+    async fn a_sign_in_forward_without_the_clients_sign_in_sends_nothing() {
+        let (url, mut heads) = capture_heads().await;
+        let client = UpstreamClient::new().unwrap();
+        let refused = client
+            .forward(sign_in_endpoint(&url), Bytes::from_static(b"{}"), &sign_in_client_headers(), ApiVersion::Responses, None, None, None, false, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, AppError::Unroutable { .. }), "{refused:?}");
+        assert!(heads.try_recv().is_err(), "a request left without the client's sign-in");
+    }
+
+    /// A sign-in backend is sent only the model paths it serves: every other
+    /// protocol's path, every media path and every forwarded path is refused by
+    /// name before anything is sent — and never retried. The served path
+    /// reaches it (the positive control).
+    #[tokio::test]
+    async fn a_sign_in_backend_is_sent_only_the_paths_it_serves() {
+        let (url, accepted) = hangs_up().await;
+        let client = UpstreamClient::new().unwrap();
+        let endpoint = sign_in_endpoint(&url);
+        let headers = HeaderMap::new();
+        let own = crate::proxy::ForwardAuthContext { header_name: "authorization".into(), header_value: "Bearer jwt-1".into() };
+        let named = |e: AppError, path: &str| match e {
+            AppError::BadRequest(m) => assert!(m.contains(path) && m.contains("/v1/responses"), "{m}"),
+            other => panic!("{path}: {other:?}"),
+        };
+
+        for (version, path) in [
+            (ApiVersion::ChatCompletions, "/v1/chat/completions"),
+            (ApiVersion::AnthropicMessages, "/v1/messages"),
+            (ApiVersion::GoogleGemini, "/v1beta/models/"),
+        ] {
+            let e = client
+                .forward_with_retry(endpoint, Bytes::from_static(b"{}"), &headers, version, None, 1, Some(&own), Some("m"), false, &[])
+                .await
+                .unwrap_err();
+            named(e, path);
+        }
+        let e = client
+            .forward_media_with_retry(endpoint, Bytes::from_static(b"{}"), &headers, "/v1/embeddings", "application/json", 1, Some(&own))
+            .await
+            .unwrap_err();
+        named(e, "/v1/embeddings");
+        // Served on the model path, never as a forwarded one.
+        let e = client
+            .forward_catchall_with_retry(endpoint, reqwest::Method::GET, Bytes::new(), &headers, "/v1/models", "application/json", 1, Some(&own))
+            .await
+            .unwrap_err();
+        named(e, "/v1/models");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused request reached the upstream");
+
+        // The served path is admitted on the backend's own host (the positive
+        // control) and refused, unsent, on any other — a loopback address here.
+        // The served path reaching the backend over the wire is the e2e's
+        // (`chatgpt.com` stands in there).
+        let vendor = sign_in_endpoint("https://chatgpt.com/backend-api/codex");
+        assert!(vendor.admit_sign_in("/v1/responses", true, Some(&own)).is_ok());
+        let e = client
+            .forward(endpoint, Bytes::from_static(b"{}"), &headers, ApiVersion::Responses, None, Some(&own), None, false, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(e, AppError::Unroutable { .. }), "{e:?}");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "a sign-in left its vendor's hosts");
+    }
+
+    /// A sign-in backend's model list is read at its vendor path with the
+    /// client's query as sent, its credential and account headers (not its
+    /// continuity ones), and relayed as the backend answered.
+    #[tokio::test]
+    async fn a_sign_in_model_list_is_relayed_from_the_vendor_path_with_the_query() {
+        assert_eq!(
+            sign_in_model_list_url(&sign_in_endpoint("https://chatgpt.com/backend-api/codex/"), Some("client_version=0.177.4")),
+            "https://chatgpt.com/backend-api/codex/models?client_version=0.177.4"
+        );
+        assert_eq!(
+            sign_in_model_list_url(&sign_in_endpoint("https://chatgpt.com/backend-api/codex"), Some("")),
+            "https://chatgpt.com/backend-api/codex/models"
+        );
+
+        let (url, mut heads) = capture_heads().await;
+        let client = UpstreamClient::new().unwrap();
+        let own = crate::proxy::ForwardAuthContext { header_name: "authorization".into(), header_value: "Bearer jwt-1".into() };
+        let headers = sign_in_client_headers();
+
+        // Admitted on the backend's own host only: a loopback address is
+        // refused before anything is sent. What reaches the backend over the
+        // wire (credential, account headers, no continuity ones) is the e2e's.
+        let vendor = sign_in_endpoint("https://chatgpt.com/backend-api/codex");
+        assert!(vendor.admit_sign_in("/v1/models", true, Some(&own)).is_ok());
+        assert!(matches!(
+            client.relay_model_list(sign_in_endpoint(&url), &headers, Some("client_version=0.177.4"), Some(&own)).await,
+            Err(AppError::Unroutable { .. })
+        ));
+
+        // Only a sign-in backend's list is relayed, and only with the client's sign-in.
+        let default = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+        assert!(client.relay_model_list(default, &headers, None, Some(&own)).await.is_err());
+        assert!(client.relay_model_list(vendor, &headers, None, None).await.is_err());
+        assert!(heads.try_recv().is_err(), "a refused list request reached the upstream");
     }
 }
 

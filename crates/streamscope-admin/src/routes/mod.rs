@@ -964,6 +964,12 @@ pub enum ApiErrorCode {
     /// A stored media blob was asked for a byte range it does not hold (416):
     /// the range starts past its end. Append-only.
     MediaRangeNotSatisfiable,
+    /// A route would join a sign-in pass-through (a server carrying each
+    /// client's own vendor sign-in) to another server: an override on the
+    /// pass-through would hand the member's sign-in to another server, and a
+    /// route of another provider would send other clients' requests onto one
+    /// person's subscription. Append-only.
+    SignInRouteRefused,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.

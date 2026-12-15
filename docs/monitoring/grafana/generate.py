@@ -359,6 +359,8 @@ def proxy_sections(cat):
               "Request memory held (of budget)"),
         counter(cat, P, "streamscope_proxy_request_memory_refusals_total", "Requests refused for memory",
                 label="reason", unit="reqps", bars=True),
+        counter(cat, P, "streamscope_proxy_vendor_channel_requests_total", "Vendor side-channel calls by outcome",
+                label="outcome", unit="reqps", bars=True),
         counter(cat, P, tok, "Tokens by type", label="token_type", unit="short"),
         ts("Tokens by provider", [tgt(f"sum by (provider) (rate({s(tok)}[{RI}]))", "{{provider}}")], unit="short",
            stack=True, description=cat.fam(P, tok)["help"]),

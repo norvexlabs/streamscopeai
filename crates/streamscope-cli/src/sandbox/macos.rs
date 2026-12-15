@@ -164,6 +164,37 @@ fn profile_with_ttys(
         })?;
         let path_str = path.to_string_lossy();
         push_deny_read(&mut p, &path_str);
+        // Seatbelt matches the path a read reaches: a secret folder that is a
+        // link (`~/.ssh` → a dotfiles folder) is denied where it really is too.
+        if let Some(real) = real_path(&path) {
+            push_deny_read(&mut p, &real.to_string_lossy());
+        }
+    }
+    // The shared read list's files inside a Seatbelt-only deny (`~/.ssh`'s
+    // config and known hosts), read again as on Linux. After every deny, since
+    // the last match wins; a file only, never a tree, and never one a shared
+    // deny names — at the path written and in its folder's real path, with
+    // each link below the home on the way (`~/.ssh` itself) readable so that
+    // it can be followed: the folder it leads to stays denied.
+    let home = crate::state::home_dir().ok();
+    for s in seatbelt_reallowed() {
+        let path = expand_tilde(s).with_context(|| format!("the native sandbox can't expand {s:?} (HOME may be unset)"))?;
+        push_allow_read_file(&mut p, &path);
+        // The folders on the way resolved, never the file: a link at the
+        // file's own name is followed to its target, which stays denied in
+        // `~/.ssh` (a `known_hosts` → `deploy_key` is not re-allowed).
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
+            && let Some(real_dir) = real_path(dir)
+        {
+            push_allow_read_file(&mut p, &real_dir.join(name));
+        }
+        if let Some(home) = &home {
+            for link in path.ancestors().skip(1).take_while(|a| a.starts_with(home) && a != home) {
+                if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    push_allow_read_file(&mut p, link);
+                }
+            }
+        }
     }
     let mut writes: Vec<String> = vec![
         spec.project_root.to_string_lossy().into_owned(),
@@ -283,6 +314,40 @@ fn push_deny_read(p: &mut String, path: &str) {
         "(deny file-read* (regex #\"^{}\"))\n",
         profiles::seatbelt_deny_regex(path)
     ));
+}
+
+/// The [`profiles::BASE_READ`] entries a [`profiles::SEATBELT_ONLY_DENY`] entry
+/// covers and no [`profiles::SECRET_DENY`] entry does, by string prefix as the
+/// deny clauses match.
+fn seatbelt_reallowed() -> impl Iterator<Item = &'static str> {
+    profiles::BASE_READ.iter().copied().filter(|r| {
+        profiles::SEATBELT_ONLY_DENY.iter().any(|d| r.starts_with(d))
+            && !profiles::SECRET_DENY.iter().any(|d| r.starts_with(d))
+    })
+}
+
+/// `(allow file-read* (literal …))` for one path: the file, or the link, alone.
+fn push_allow_read_file(p: &mut String, path: &Path) {
+    p.push_str(&format!("(allow file-read* (literal \"{}\"))\n", sbpl_escape(&path.to_string_lossy())));
+}
+
+/// `path` where a read really reaches it, when that differs: its longest
+/// existing ancestor with every link resolved, the rest appended as written
+/// (a name prefix such as `~/.ssh/id_`, or a `*` level, is never resolved).
+/// `None` when nothing on the way is a link, or nothing of it exists.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    let mut base = path;
+    let mut rest = Vec::new();
+    loop {
+        if !base.to_string_lossy().contains('*')
+            && let Ok(real) = std::fs::canonicalize(base)
+        {
+            let real = rest.iter().rev().fold(real, |acc: PathBuf, c: &&std::ffi::OsStr| acc.join(c));
+            return (real != path).then_some(real);
+        }
+        rest.push(base.file_name()?);
+        base = base.parent()?;
+    }
 }
 
 /// Emit `(allow file-write* …)` clauses covering both an exact file and a
@@ -432,6 +497,7 @@ mod tests {
         let mut spec = sample_spec();
         spec.tool_clients.push(crate::sandbox::ToolClient {
             client_id: "open-code-review".into(),
+            sign_in: false,
             profile: profiles::agent_for("open-code-review").unwrap(),
             files: vec![],
             home_files: vec![],
@@ -553,13 +619,98 @@ mod tests {
         );
     }
 
+    /// `~/.ssh` is denied whole, then its config and known hosts are read
+    /// again — after the deny, since the last match wins — and nothing else
+    /// in it is: a key not named `id_*` stays unreadable.
+    #[test]
+    fn only_the_ssh_config_and_known_hosts_are_read_in_ssh() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: serialized via ENV_LOCK.
+        unsafe { std::env::set_var("HOME", "/private/tmp/fake-home"); }
+        let prof = profile(&sample_spec(), &[12345], Path::new(SCRATCH), &ProjectGrants::default()).expect("profile builds with HOME set");
+        let deny = prof.find("(deny file-read* (subpath \"/private/tmp/fake-home/.ssh\"))").expect("~/.ssh denied whole");
+        for name in ["config", "known_hosts"] {
+            let allow = format!("(allow file-read* (literal \"/private/tmp/fake-home/.ssh/{name}\"))");
+            let at = prof.find(&allow).unwrap_or_else(|| panic!("{allow} missing; profile=\n{prof}"));
+            assert!(at > deny, "{allow} must follow the deny; profile=\n{prof}");
+        }
+        assert_eq!(prof.matches("(allow file-read* (literal \"/private/tmp/fake-home/.ssh").count(), 2, "{prof}");
+        assert!(!prof.contains("(allow file-read* (subpath \"/private/tmp/fake-home/.ssh"), "{prof}");
+        assert_eq!(seatbelt_reallowed().collect::<Vec<_>>(), ["~/.ssh/config", "~/.ssh/known_hosts"]);
+    }
+
+    /// A home whose `~/.ssh` links to a dotfiles folder: `real` (canonical).
+    fn linked_ssh_home(tag: &str) -> PathBuf {
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("ss-real-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("home/dot/ssh")).unwrap();
+        std::os::unix::fs::symlink("dot/ssh", base.join("home/.ssh")).unwrap();
+        base
+    }
+
+    #[test]
+    fn a_real_path_follows_a_link_and_keeps_the_rest_as_written() {
+        let base = linked_ssh_home("rp");
+        let home = base.join("home");
+        let real = home.join("dot/ssh");
+        assert_eq!(real_path(&home.join(".ssh/id_")), Some(real.join("id_")));
+        assert_eq!(real_path(&home.join(".ssh/x/*/y")), Some(real.join("x/*/y")));
+        // Nothing on the way is a link: nothing else to deny.
+        assert_eq!(real_path(&real.join("id_")), None);
+        assert_eq!(real_path(&home.join("absent/file")), None);
+        assert_eq!(real_path(Path::new("/")), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// `~/.ssh` a link: its real folder is denied too, and its config and
+    /// known hosts are read there, with the link itself readable to follow —
+    /// every allow after the deny it carves into.
+    #[test]
+    fn a_linked_ssh_folder_is_denied_where_it_really_is() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let base = linked_ssh_home("prof");
+        let home = base.join("home");
+        let real = home.join("dot/ssh");
+        // A known_hosts that is a link to a key beside it: never re-allowed.
+        std::fs::write(real.join("deploy_key"), "k").unwrap();
+        std::os::unix::fs::symlink("deploy_key", real.join("known_hosts")).unwrap();
+        // SAFETY: serialized via ENV_LOCK.
+        unsafe { std::env::set_var("HOME", &home); }
+        let prof = profile(&sample_spec(), &[12345], Path::new(SCRATCH), &ProjectGrants::default()).expect("profile builds");
+        let real_s = real.to_string_lossy();
+        let deny = prof.find(&format!("(deny file-read* (subpath \"{real_s}\"))")).unwrap_or_else(|| panic!("real folder not denied:\n{prof}"));
+        assert!(prof.contains(&format!("(deny file-read* (regex #\"^{}\"))", profiles::seatbelt_deny_regex(&format!("{real_s}/id_")))), "{prof}");
+        for allow in [
+            format!("(allow file-read* (literal \"{real_s}/config\"))"),
+            format!("(allow file-read* (literal \"{real_s}/known_hosts\"))"),
+            format!("(allow file-read* (literal \"{}\"))", home.join(".ssh").to_string_lossy()),
+        ] {
+            let at = prof.find(&allow).unwrap_or_else(|| panic!("{allow} missing:\n{prof}"));
+            assert!(at > deny, "{allow} must follow the deny:\n{prof}");
+        }
+        assert!(!prof.contains(&format!("(allow file-read* (subpath \"{real_s}")), "{prof}");
+        assert!(!prof.contains("deploy_key"), "a link's target is never re-allowed:\n{prof}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn profile_emits_secret_deny_clauses_when_home_is_set() {
         let _guard = ENV_LOCK.lock().unwrap();
         // SAFETY: serialized via ENV_LOCK.
         unsafe { std::env::set_var("HOME", "/private/tmp/fake-home"); }
         let prof = profile(&sample_spec(), &[12345], Path::new(SCRATCH), &ProjectGrants::default()).expect("profile builds with HOME set");
-        for tail in [".ssh/id_", ".gnupg", ".aws", ".config/gcloud", ".netrc", ".npmrc"] {
+        for tail in [
+            ".ssh/id_",
+            ".gnupg",
+            ".aws",
+            ".config/gcloud",
+            ".netrc",
+            ".npmrc",
+            ".orbstack/ssh",
+            ".lima/_config",
+            ".colima/_lima/_config",
+            ".vagrant.d/insecure_private_key",
+        ] {
             let expected = format!("/private/tmp/fake-home/{tail}");
             assert!(
                 prof.contains(&format!("(deny file-read* (literal \"{expected}\"))")),

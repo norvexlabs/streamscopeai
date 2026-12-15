@@ -367,7 +367,7 @@ and `ssai run`.
 | Gemini CLI | Trust the project folder in Gemini (or pass it `--skip-trust`) so it reads the project's `.gemini/.env`. Node.js 22.21 or newer. |
 | Qwen Code | Home-directory configuration only. Node.js 22.21 or newer. |
 | Continue | Home-directory configuration only (its editor extension and its CLI read one file). Node.js 22.21 or newer, or the CLI stops with "MCP server(s) failed to load". Its YAML configuration keeps your settings but not your comments. |
-| Codex | Home-directory configuration only. Under the Windows sandbox its own sandbox is turned off; the sandbox account confines it instead. |
+| Codex | Home-directory configuration only. On a BYOK provider for ChatGPT, Codex runs on your own ChatGPT sign-in through the gateway: sign in to Codex with ChatGPT as usual, there is nothing to paste ([What the configs turn off](#what-the-configs-turn-off) says what Codex then sends where). Under the Windows sandbox its own sandbox is turned off; the sandbox account confines it instead. |
 | Crush | Home-directory configuration only. |
 | Aider | Its YAML configuration keeps your settings but not your comments. Under the Windows sandbox it needs a git identity, global or the project's own (or `--no-git`). In the container sandbox it must already be in the image, and it needs a git identity, yours (which the sandbox gives it) or the project's own (or `--no-git`). No MCP servers. |
 | Goose | Home-directory configuration only; its YAML keeps your settings but not your comments. In the container sandbox it must already be in the image. |
@@ -1427,6 +1427,18 @@ update checks:
 
 - Claude Code, Codex, Gemini CLI, Qwen Code, Crush, Goose, Mistral Vibe, Aider and Zed: switched off
   in their configs.
+- Codex, when it also holds a ChatGPT sign-in, uses it beside your requests whatever provider it
+  runs on. Every Codex config switches ChatGPT's apps (connectors whose tool calls would not pass
+  the gateway) and plugins off. Provisioned on your organization's ChatGPT pass-through (BYOK with
+  your ChatGPT sign-in), the calls Codex makes to your ChatGPT account — account checks, your usage
+  — go through the gateway, and ChatGPT's file uploads and your organization's managed Codex
+  settings are not available there. Provisioned any other way, those calls go to an address that
+  never resolves, so a ChatGPT sign-in Codex also holds never leaves your machine — and Codex run
+  directly on a ChatGPT plan, past the gateway, does not work on that machine (`ssai restore` puts
+  your previous configuration back). On the ChatGPT pass-through, Codex renews your sign-in directly
+  with OpenAI's sign-in service. Under `ssai run` this is enforced: Codex reaches the gateway, and
+  OpenAI's sign-in service only when provisioned on the ChatGPT pass-through — nothing else. Without it, it is only configured: the settings hold for
+  every Codex session on the machine, and an edit to Codex's configuration can turn them back on.
 - Continue's command-line client sends no usage data of its own (its metrics go only to a collector
   you configure yourself).
 - Open Code Review sends none unless `OCR_ENABLE_TELEMETRY=1` is set; its npm launcher's check for a
@@ -1661,7 +1673,8 @@ the file. `--sandbox learn` keeps the network to the gateway alone, whatever the
 - `git` over SSH does too: `ssh` takes its connection from `ssai`, for every repository inside the
   run, a submodule's own `core.sshCommand` included. An ssh command of your own (`GIT_SSH_COMMAND`,
   `GIT_SSH` or git's `core.sshCommand` as the project sees it) is left as it is: route it yourself by
-  adding `-o ProxyCommand="ssai __connect %h %p"` to it.
+  adding `-o ProxyCommand="ssai __connect %h %p"` to it. The connection is routed, but the server
+  still wants a key the run can read: see [SSH from a sandboxed run](#ssh-from-a-sandboxed-run).
 - An allowed name that resolves to this machine's own addresses (loopback) is not reached through
   the guard: only an entry naming the address is.
 - A destination whose name does not resolve fails as unreachable, not as refused.
@@ -1677,10 +1690,57 @@ the file. `--sandbox learn` keeps the network to the gateway alone, whatever the
   profile. A connection to one of this computer's own network addresses counts as local and is not
   blocked.
 - **FreeBSD** — the tool's jail has a network of its own; the run's guard is its only way out.
-- **Container sandbox** — the container has no network: every TCP connection made in it — the
-  tool's, the Docker engine's pulls and those of the engine's own containers and builds — is taken
-  to the same guard, so plain commands work without a proxy setting. Only TCP and DNS leave
+- **Container sandbox** — the container has no network: everything leaves through the same guard.
+  With `"docker": true`, every TCP connection made in it — the tool's, the Docker engine's pulls and
+  those of the engine's own containers and builds — is taken to the guard, so plain commands work
+  without a proxy setting; without it, a tool reaches the guard only through the proxy settings it
+  is given (or `ssai __connect`). Only TCP and DNS leave
   ([Container sandbox reference](#container-sandbox-reference)).
+
+#### SSH from a sandboxed run
+
+`ssh` (and `scp`, `sftp`, `rsync` over SSH) reads no proxy setting, so a server is reached in three
+steps; what differs between the sandboxes is in each.
+
+1. **Allow the server's SSH port.** An allowed entry without ports is port 443 only, so name the
+   port, in one of your own profiles or in one your administrator offers:
+
+   ```json
+   { "https://gateway.example.com": {
+       "profiles": {
+         "ssh-servers": { "extends": "workspace", "allow": ["build.corp.example:22"] } } } }
+   ```
+
+   `ssai network check build.corp.example:22 --network ssh-servers` says whether it passes; run the
+   tool with `--network ssh-servers` (or make it your `default`).
+2. **Take the connection through the guard.** `git` over SSH is taken already. Any other `ssh` needs
+   `ssai __connect` as its proxy command, which works only inside `ssai run`:
+
+   ```bash
+   ssh -o ProxyCommand="ssai __connect %h %p" user@build.corp.example
+   ```
+
+   Give `ssai`'s full path where it is not on the tool's `PATH` (on Windows with forward slashes:
+   `C:/Users/you/AppData/Local/Programs/ssai/ssai.exe`), or write the line in a configuration file of
+   the run's own and pass it with `ssh -F <file>`. In the container sandbox, `ssai` is
+   `/run/ssai-bin/ssai`, and with `"docker": true` a plain `ssh` needs nothing. On Windows the sandbox
+   account has an SSH configuration of its own, kept between runs: a `ProxyCommand` written there
+   from inside a run (`%USERPROFILE%\.ssh\config` as the agent sees it) routes every later `ssh`.
+3. **Use a key the run can read, and a known host key.**
+   - **Linux, macOS, FreeBSD** — the run reads your `~/.ssh/config` and `~/.ssh/known_hosts`, never
+     changes them, and reads no key in `~/.ssh` nor your SSH agent. Connect to the server once
+     outside the sandbox, so its host key is in your `known_hosts`. For the key, keep one made for
+     this server where the run can read it (in the project, left out of git) and give it with `-i`,
+     the run's `-F` file or your own `GIT_SSH_COMMAND`: the agent can read that key, so authorize it
+     on the server for what the agent may do there. Without one, git over SSH connects and the server
+     refuses it.
+   - **Windows** — the agent runs as the sandbox account, which cannot use your keys: it may not read
+     them, and Windows' `ssh` refuses one it may read as too open. Make one inside a run (`ssh-keygen`): it stays in the
+     account's own `.ssh`, with its own known hosts, between runs. Authorize its public key on the
+     server.
+   - **Container sandbox** — your `~/.ssh` is not in the container. The container's home is kept
+     between runs, so a host key accepted inside a run (`-o StrictHostKeyChecking=accept-new`) is
+     still known in the next; the key, as on Linux, is one in the project.
 
 ### The native sandbox in depth
 

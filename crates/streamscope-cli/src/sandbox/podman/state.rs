@@ -1023,6 +1023,7 @@ mod tests {
                 .into_iter()
                 .map(|(id, home_files)| crate::sandbox::ToolClient {
                     client_id: id.into(),
+                    sign_in: false,
                     profile: agent_for(id).unwrap(),
                     files: vec![],
                     home_files,

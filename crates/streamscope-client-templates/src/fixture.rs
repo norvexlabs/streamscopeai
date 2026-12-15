@@ -12,7 +12,8 @@ use crate::render::{
     mcp_client_header_placeholder, mcp_header_item, mcp_local_server_item, Value, API_KEY_PLACEHOLDER, MCP_ITEM_ENABLED,
 };
 use crate::types::{
-    companion_project_path, ClientProfile, KeyDelivery, LocalMcpForm, McpDisabledForm, TemplateFormat, TemplateKind,
+    bare_host_error, companion_project_path, ChannelId, ClientProfile, KeyDelivery, LocalMcpForm, McpDisabledForm,
+    TemplateFormat, TemplateKind, VENDOR_URL_PREFIX,
 };
 use crate::RenderError;
 
@@ -64,6 +65,13 @@ pub fn validation_placeholders() -> BTreeMap<String, Value> {
     }
     phs.insert("slots_context_window".into(), Value::Int(200_000));
     phs.insert("slots_max_output_tokens".into(), Value::Int(50_000));
+    // Whether the bound pass-through's transport is a sign-in backend
+    // (`validate_profile` renders both values), and each vendor channel's URL
+    // (the minimal pass drops it).
+    phs.insert("sign_in".into(), Value::Bool(false));
+    for channel in ChannelId::ALL {
+        phs.insert(channel.placeholder(), Value::String(channel.url("https://gw.example.com", API_KEY_PLACEHOLDER)));
+    }
 
     // Seed a representative `routes` list so `{{#each routes}}…{{/each}}`
     // bodies actually iterate at validation time.
@@ -255,13 +263,16 @@ fn retyped_local_value(doc: &yaml_serde::Value) -> Option<&'static str> {
 }
 
 /// Drop the optional, server-omittable placeholders (`context_window`,
-/// `reasoning_effort`) from the top-level map AND every `routes` item, so the
+/// `reasoning_effort`, and the vendor channel URLs) from the top-level map AND every `routes` item, so the
 /// validation exercises the `{{#if …}}`-absent branch of each template — a
 /// self-hosted route resolves none of these, and a body that renders broken
 /// config when they're missing must fail at build time, not in the field.
 fn strip_optional_fields(phs: &mut BTreeMap<String, Value>) {
     for k in ["context_window", "slots_context_window", "slots_max_output_tokens", "reasoning_effort"] {
         phs.remove(k);
+    }
+    for channel in ChannelId::ALL {
+        phs.remove(&channel.placeholder());
     }
     if let Some(Value::List(routes)) = phs.get_mut("routes") {
         for item in routes.iter_mut() {
@@ -356,6 +367,21 @@ pub enum ProfileInvalid {
          there — declare mcp_disabled, or write nothing that reads `enabled`"
     )]
     McpDisabledUndeclared { title: String, scope: &'static str },
+    /// A template uses a vendor channel placeholder naming no channel the
+    /// gateway serves: it would render empty.
+    #[error(
+        "template '{title}' uses {{{{vendor_url_{channel}}}}}, and the gateway serves no vendor channel \"{channel}\""
+    )]
+    VendorChannelUnknown { title: String, channel: String },
+    /// A template uses a vendor channel it does not declare: the server hands
+    /// a template only the channels it declares, so it would render empty.
+    #[error(
+        "template '{title}' uses {{{{vendor_url_{channel}}}}} without declaring it — add \"{channel}\" to its vendor_channels"
+    )]
+    VendorChannelUndeclared { title: String, channel: String },
+    /// A host the profile's vendor traffic names is not a bare host name.
+    #[error("vendor traffic host '{host}' is invalid: {reason}")]
+    VendorHostInvalid { host: String, reason: &'static str },
 }
 
 /// What one template hands the user, observed on a real render rather than by
@@ -478,6 +504,59 @@ fn companion_project_path_error(path: &str) -> Option<&'static str> {
     None
 }
 
+/// The vendor channel names a template's text uses (`vendor_url_<name>`), in
+/// any spelling a placeholder can take (`{{ vendor_url_x }}`, `{{../vendor_url_x}}`):
+/// read from the source, since a renderer resolves an unknown name to nothing
+/// rather than failing. Body, instructions and every companion's text.
+fn vendor_channel_names(tmpl: &crate::types::ClientProfileTemplate) -> Vec<String> {
+    let texts = [tmpl.body.as_str(), tmpl.instructions.as_deref().unwrap_or_default()]
+        .into_iter()
+        .chain(tmpl.companions.iter().flat_map(|c| [c.body.as_str(), c.instructions.as_str(), c.title.as_str()]));
+    let mut names = Vec::new();
+    for text in texts {
+        let mut rest = text;
+        while let Some(at) = rest.find(VENDOR_URL_PREFIX) {
+            let after = &rest[at + VENDOR_URL_PREFIX.len()..];
+            let len = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+            names.push(after[..len].to_string());
+            rest = &after[len..];
+        }
+    }
+    names
+}
+
+/// The profile's vendor declarations hold: every vendor channel a template
+/// uses is one of the closed set and declared by that template (else the
+/// server would hand it no URL, and the client's side traffic would go
+/// wherever its default points), and every host the profile names is a bare
+/// host name with a port.
+fn vendor_declarations_error(profile: &ClientProfile) -> Result<(), ProfileInvalid> {
+    for tmpl in &profile.templates {
+        for name in vendor_channel_names(tmpl) {
+            match ChannelId::from_name(&name) {
+                None => return Err(ProfileInvalid::VendorChannelUnknown { title: tmpl.title.clone(), channel: name }),
+                Some(channel) if !tmpl.vendor_channels.contains(&channel) => {
+                    return Err(ProfileInvalid::VendorChannelUndeclared { title: tmpl.title.clone(), channel: name });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    let traffic = &profile.vendor_traffic;
+    let hosts = traffic
+        .direct_hosts
+        .iter()
+        .map(|d| (d.host.as_str(), Some(d.port)))
+        .chain(traffic.known_destinations.iter().map(|k| (k.host.as_str(), None)));
+    for (host, port) in hosts {
+        let reason = bare_host_error(host).or((port == Some(0)).then_some("has port 0"));
+        if let Some(reason) = reason {
+            return Err(ProfileInvalid::VendorHostInvalid { host: host.to_string(), reason });
+        }
+    }
+    Ok(())
+}
+
 /// Validate a profile: every template — body, instructions and companions —
 /// renders cleanly for its declared format, and every LLM-bearing template can
 /// actually put the gateway key in the user's hands.
@@ -505,6 +584,7 @@ fn companion_project_path_error(path: &str) -> Option<&'static str> {
 /// `base_url` (`/fwd/<sentinel>/v1`), so any body mentioning `{{base_url}}`
 /// would "deliver" trivially and the rule would be vacuous.
 pub fn validate_profile(profile: &ClientProfile) -> Result<(), ProfileInvalid> {
+    vendor_declarations_error(profile)?;
     // `None` until the first gateway pass fills it; later gateway passes AND
     // into it, so a template counts as delivering only where it delivers on
     // EVERY optional-field shape. A key reachable only under
@@ -515,11 +595,18 @@ pub fn validate_profile(profile: &ClientProfile) -> Result<(), ProfileInvalid> {
 
     // `project_scope` is a third axis: a body that is broken only in its
     // project-local branch must fail here, not on a user's `--local` run.
+    // `sign_in` is a fourth, under BYOK only (the server sets it only for a
+    // forward key bound to a sign-in backend): a body broken only in its
+    // sign-in branch must fail here too.
     let passes = [false, true].into_iter().flat_map(|f| {
-        [false, true].into_iter().flat_map(move |m| [false, true].map(|p| (f, m, p)))
+        [false, true].into_iter().flat_map(move |m| {
+            [false, true].into_iter().flat_map(move |p| [false, true].map(move |s| (f, m, p, s)))
+        })
     });
-    for (forward_auth, minimal, project_scope) in passes {
+    let passes = passes.filter(|&(forward_auth, _, _, sign_in)| forward_auth || !sign_in);
+    for (forward_auth, minimal, project_scope, sign_in) in passes {
         let mut phs = validation_placeholders();
+        phs.insert("sign_in".into(), Value::Bool(sign_in));
         if minimal {
             strip_optional_fields(&mut phs);
             // A key reached only through an MCP server's loop
@@ -874,6 +961,7 @@ mod tests {
             local_mcp: Default::default(),
             mcp_disabled: Default::default(),
             usable_as_tool: false,
+            vendor_channels: Vec::new(),
             body: body.into(),
         }
     }
@@ -887,6 +975,7 @@ mod tests {
             supports_mcp: false,
             launch_command: None,
             templates,
+            vendor_traffic: Default::default(),
             builtin: false,
         }
     }
@@ -1795,6 +1884,14 @@ mod tests {
                     ("/analytics/enabled", json!(false)),
                     ("/feedback/enabled", json!(false)),
                     ("/otel/metrics_exporter", json!("none")),
+                    // A ChatGPT sign-in on the machine is used for ChatGPT's
+                    // apps (an MCP server whose tool calls would skip the
+                    // gateway) and plugins whatever the model provider: off.
+                    // The rest of its ChatGPT calls go to `chatgpt_base_url`,
+                    // held below.
+                    ("/features/apps", json!(false)),
+                    ("/features/plugins", json!(false)),
+                    ("/features/remote_plugin", json!(false)),
                 ],
             ),
             (
@@ -1843,10 +1940,25 @@ mod tests {
         for (id, only_format, knobs) in rows {
             let profile = seed(id);
             for t in profile.templates.iter().filter(|t| only_format.is_none_or(|f| f == t.format)) {
-                for (forward_auth, project_scope) in [(false, false), (false, true), (true, false), (true, true)] {
+                for (forward_auth, project_scope, sign_in) in [
+                    (false, false, false),
+                    (false, true, false),
+                    (true, false, false),
+                    (true, true, false),
+                    (true, false, true),
+                    (true, true, true),
+                ] {
                     let mut phs = validation_placeholders();
                     phs.insert("forward_auth".into(), Value::Bool(forward_auth));
                     phs.insert(crate::render::PROJECT_SCOPE.into(), Value::Bool(project_scope));
+                    phs.insert("sign_in".into(), Value::Bool(sign_in));
+                    // As the server hands them: a vendor channel's URL only to a
+                    // key bound to a sign-in pass-through.
+                    if !sign_in {
+                        for channel in ChannelId::ALL {
+                            phs.remove(&channel.placeholder());
+                        }
+                    }
                     // Qwen Code's settings live in its settings.json companion.
                     let (format, body) = if id == "qwen-code" {
                         let companions = crate::companions::companion_files(t, &phs).expect("renders");
@@ -1859,12 +1971,129 @@ mod tests {
                     for (pointer, want) in knobs {
                         assert_eq!(doc.pointer(pointer), Some(want), "{id} · {}: {pointer} in\n{body}", t.title);
                     }
+                    if id == "codex" {
+                        assert!(t.vendor_channels.contains(&ChannelId::Chatgpt), "Codex declares its ChatGPT channel");
+                    }
+                    // Every channel the template declares points the client at
+                    // the gateway's surface for it on a sign-in key, and at an
+                    // address that never resolves (a reserved `.invalid` name,
+                    // RFC 6761) on any other: the client's vendor sign-in never
+                    // reaches its vendor past the gateway.
+                    for channel in &t.vendor_channels {
+                        let want = Some(match phs.get(&channel.placeholder()) {
+                            Some(Value::String(url)) => json!(url),
+                            Some(_) => panic!("a channel URL is a string"),
+                            None => json!("https://chatgpt-disabled.invalid/backend-api/"),
+                        });
+                        let pointer = match channel {
+                            ChannelId::Chatgpt => "/chatgpt_base_url",
+                        };
+                        assert_eq!(doc.pointer(pointer), want.as_ref(), "{id} · {}: {pointer} in\n{body}", t.title);
+                    }
                 }
                 checked += 1;
             }
         }
         // claude-code 4, gemini-cli 2, codex 1, crush 3, goose 1, vibe 1, zed 1, aider 3, qwen-code 1.
         assert_eq!(checked, 17, "a template was skipped or added without its row");
+    }
+
+    /// Codex's config per key mode. On a ChatGPT sign-in pass-through
+    /// (`sign_in`): Codex sends its own sign-in (`requires_openai_auth`), so
+    /// no bearer token and no model is written, and the provider is not named
+    /// "OpenAI" (that name inherits OpenAI-only behaviour). On an API-key
+    /// pass-through: the pasted bearer token, no `requires_openai_auth`. In
+    /// gateway mode, a model and the gateway key. A provisioned key is bound to
+    /// one pass-through, so no config names its provider's host.
+    #[test]
+    fn codex_writes_the_sign_in_the_pasted_key_or_the_gateway_key_by_mode() {
+        use serde_json::json;
+        let codex = seed("codex");
+        let t = &codex.templates[0];
+        let render = |forward_auth: bool, sign_in: bool| {
+            let mut phs = validation_placeholders();
+            phs.insert("forward_auth".into(), Value::Bool(forward_auth));
+            phs.insert("sign_in".into(), Value::Bool(sign_in));
+            if forward_auth {
+                phs.insert("api_key".into(), Value::String(crate::render::UPSTREAM_API_KEY_PLACEHOLDER.into()));
+            }
+            let body = crate::render::render(&t.body, t.format, &phs).expect("renders");
+            let doc = serde_json::to_value(body.parse::<toml::Table>().expect("toml")).unwrap();
+            let provider = doc["model_providers"]["streamscope_acme_anthropic"].clone();
+            (doc, provider)
+        };
+
+        let (doc, provider) = render(true, true);
+        assert_eq!(provider["requires_openai_auth"], json!(true));
+        assert_eq!(provider["supports_websockets"], json!(false));
+        assert!(provider.get("experimental_bearer_token").is_none(), "{provider}");
+        assert!(doc.get("model").is_none(), "{doc}");
+        // Load-bearing: a provider named "OpenAI" on the ChatGPT sign-in gets
+        // Codex's workspace routing, which can move its model calls to a
+        // regional ChatGPT host past the gateway.
+        assert_ne!(provider["name"], json!("OpenAI"));
+
+        let (doc, provider) = render(true, false);
+        assert_eq!(provider["experimental_bearer_token"], json!(crate::render::UPSTREAM_API_KEY_PLACEHOLDER));
+        assert!(provider.get("requires_openai_auth").is_none(), "{provider}");
+        assert!(doc.get("model").is_none(), "{doc}");
+
+        let (doc, provider) = render(false, false);
+        assert_eq!(provider["experimental_bearer_token"], json!(API_KEY_PLACEHOLDER));
+        assert!(provider.get("requires_openai_auth").is_none(), "{provider}");
+        assert_eq!(doc["model"], json!("claude-sonnet-4-5"));
+    }
+
+    /// A template using a vendor channel declares it, and only a channel of
+    /// the closed set can be used; the declared one (positive control) saves.
+    #[test]
+    fn a_template_uses_only_the_vendor_channels_it_declares() {
+        let body = "K={{api_key}}\n{{#if vendor_url_chatgpt}}URL={{vendor_url_chatgpt}}\n{{/if}}";
+        let mut declared = template(TemplateKind::Llm, body);
+        declared.vendor_channels = vec![ChannelId::Chatgpt];
+        validate_profile(&profile(vec![declared])).expect("a declared channel saves");
+
+        let undeclared = template(TemplateKind::Llm, body);
+        std::assert_matches!(
+            validate_profile(&profile(vec![undeclared])),
+            Err(ProfileInvalid::VendorChannelUndeclared { channel, .. }) if channel == "chatgpt"
+        );
+
+        // In the instructions, and spelled with spaces, alike.
+        let mut in_prose = template(TemplateKind::Llm, "K={{api_key}}\n");
+        in_prose.instructions = Some("Open {{ vendor_url_chatgpt }}.".into());
+        std::assert_matches!(
+            validate_profile(&profile(vec![in_prose])),
+            Err(ProfileInvalid::VendorChannelUndeclared { .. })
+        );
+
+        let mut unknown = template(TemplateKind::Llm, "K={{api_key}}\nURL={{vendor_url_gemini}}\n");
+        unknown.vendor_channels = vec![ChannelId::Chatgpt];
+        std::assert_matches!(
+            validate_profile(&profile(vec![unknown])),
+            Err(ProfileInvalid::VendorChannelUnknown { channel, .. }) if channel == "gemini"
+        );
+    }
+
+    /// A vendor-traffic host is a bare host name with a port; a URL, a port in
+    /// the name, a wildcard, an uppercase or single-label name, and port 0
+    /// are refused, and a bare name (positive control) saves.
+    #[test]
+    fn vendor_traffic_hosts_are_bare_host_names() {
+        use crate::types::{DirectHost, KnownDestination};
+        let with = |host: &str, port: u16| {
+            let mut p = profile(vec![template(TemplateKind::Llm, "K={{api_key}}\n")]);
+            p.vendor_traffic.direct_hosts = vec![DirectHost { host: host.into(), port, reason: "r".into() }];
+            p
+        };
+        validate_profile(&with("auth.openai.com", 443)).expect("a bare host saves");
+        for bad in ["https://auth.openai.com", "auth.openai.com:443", "*.openai.com", "Auth.openai.com", "localhost", "a..b", "-a.b", ""] {
+            std::assert_matches!(validate_profile(&with(bad, 443)), Err(ProfileInvalid::VendorHostInvalid { .. }), "{bad}");
+        }
+        std::assert_matches!(validate_profile(&with("auth.openai.com", 0)), Err(ProfileInvalid::VendorHostInvalid { .. }));
+        let mut known = profile(vec![template(TemplateKind::Llm, "K={{api_key}}\n")]);
+        known.vendor_traffic.known_destinations = vec![KnownDestination { host: "raw.github/x".into(), reason: "r".into() }];
+        std::assert_matches!(validate_profile(&known), Err(ProfileInvalid::VendorHostInvalid { .. }));
     }
 
     /// Codex, Qwen Code, Goose and Mistral Vibe each wire every gateway MCP

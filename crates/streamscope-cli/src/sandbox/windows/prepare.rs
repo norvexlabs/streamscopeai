@@ -939,6 +939,7 @@ mod tests {
         std::fs::write(&config, ocr_config("anthropic")).unwrap();
         spec.tool_clients.push(crate::sandbox::ToolClient {
             client_id: OCR_CLIENT_ID.into(),
+            sign_in: false,
             profile: agent_for(OCR_CLIENT_ID).unwrap(),
             files: vec![config.clone()],
             home_files: vec![],
@@ -1368,6 +1369,7 @@ mod tests {
         let (_, mut spec) = setup_in(&profile, "claude", &[]);
         spec.tool_clients.push(crate::sandbox::ToolClient {
             client_id: "opencode".into(),
+            sign_in: false,
             profile: agent_for("opencode").unwrap(),
             files: vec![],
             home_files: vec![],

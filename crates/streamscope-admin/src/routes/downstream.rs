@@ -17,6 +17,7 @@ use utoipa::ToSchema;
 use super::key_lifecycle::{DeletionResponse, DryRunQuery};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery, TotalPage};
 use crate::db::tenant::{Scoped, TenantConn};
+use streamscope_core::config::upstream_transport::UpstreamTransport;
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
 
 // ---------------------------------------------------------------------------
@@ -519,6 +520,86 @@ async fn fetch_route_by_id(
 /// privileges that ignore RLS, so a guessed UUID would otherwise let a route
 /// bind another tenant's cache preset. The explicit `tenant_id` predicate is
 /// the isolation check.
+/// The transports a route would join: the transport of the provider's
+/// pass-through server (`None` unless the provider is a pass-through), and the
+/// transport of the server holding the route's model.
+async fn route_transports(
+    conn: &mut Scoped,
+    provider_id: Uuid,
+    model_id: Uuid,
+) -> Result<(Option<UpstreamTransport>, Option<UpstreamTransport>), ApiError> {
+    let passthrough: Option<String> = sqlx::query_scalar(
+        "SELECT s.transport FROM downstream_providers dp \
+         JOIN upstream_servers s ON s.id = dp.upstream_server_id \
+         WHERE dp.id = $1 AND dp.byok",
+    )
+    .bind(provider_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("route check: read the provider's pass-through transport: {e}");
+        ApiError::internal("Failed to verify the route")
+    })?;
+    let target: Option<String> = sqlx::query_scalar(
+        "SELECT s.transport FROM upstream_models m JOIN upstream_servers s ON s.id = m.server_id WHERE m.id = $1",
+    )
+    .bind(model_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("route check: read the model's server transport: {e}");
+        ApiError::internal("Failed to verify the route")
+    })?;
+    Ok((
+        passthrough.map(|t| UpstreamTransport::from_str_relaxed(&t)),
+        target.map(|t| UpstreamTransport::from_str_relaxed(&t)),
+    ))
+}
+
+/// Why a route joining these transports is refused, if it is.
+///
+/// Invariant: a client's own vendor sign-in reaches only that vendor, and a
+/// sign-in backend carries only its own pass-through's clients. So a route
+/// is refused on a provider whose pass-through carries a sign-in (an
+/// override would hand the member's sign-in to another server), and a
+/// route to a model on a sign-in server is refused whatever its provider
+/// (other clients' requests would reach one person's subscription). An
+/// API-key pass-through keeps its overrides.
+fn sign_in_route_refusal(
+    passthrough: Option<UpstreamTransport>,
+    target: Option<UpstreamTransport>,
+) -> Option<ApiError> {
+    if passthrough.is_some_and(|t| t.pass_through_only()) {
+        return Some(
+            ApiError::bad_request(
+                "This pass-through carries each member's own sign-in, which may only reach its \
+                 vendor — a model override would hand it to another server.",
+            )
+            .code(ApiErrorCode::SignInRouteRefused),
+        );
+    }
+    if target.is_some_and(|t| t.pass_through_only()) {
+        return Some(
+            ApiError::bad_request(
+                "This model is on a sign-in pass-through server, which carries only its own \
+                 members' sign-ins — no route can point at it.",
+            )
+            .code(ApiErrorCode::SignInRouteRefused),
+        );
+    }
+    None
+}
+
+/// Refuse a route that would join a sign-in pass-through to another server
+/// ([`sign_in_route_refusal`]).
+async fn refuse_sign_in_route(conn: &mut Scoped, provider_id: Uuid, model_id: Uuid) -> Result<(), ApiError> {
+    let (passthrough, target) = route_transports(conn, provider_id, model_id).await?;
+    match sign_in_route_refusal(passthrough, target) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 async fn verify_cache_preset(
     conn: &mut Scoped,
     tenant_id: Uuid,
@@ -1087,6 +1168,7 @@ pub async fn create_route(
     if !model_exists {
         return Err(ApiError::bad_request("Invalid model ID").code(ApiErrorCode::ModelNotFound));
     }
+    refuse_sign_in_route(db.conn(), provider_id, req.model_id).await?;
 
     let tenant_id = db.tenant_uuid();
     // The bound preset must belong to the route's model.
@@ -1217,6 +1299,11 @@ pub async fn batch_create_routes(
     }
 
     let tenant_id = db.tenant_uuid();
+    // Checked for every route before any is written, so a refusal leaves the
+    // provider as it was.
+    for route_req in &req.routes {
+        refuse_sign_in_route(db.conn(), provider_id, route_req.model_id).await?;
+    }
     let mut results = Vec::new();
     for route_req in &req.routes {
         // Verify model exists.
@@ -1382,6 +1469,11 @@ pub async fn update_route(
                 tracing::error!("fetch route model/preset: {e}");
                 ApiError::internal("Failed to verify route")
             })?;
+    // Re-pointing a route is a new join; an edit that keeps its model (turning
+    // a route that predates the rule off, say) is not refused.
+    if let Some(mid) = req.model_id {
+        refuse_sign_in_route(db.conn(), provider_id, mid).await?;
+    }
     let effective_model_id = req.model_id.or(cur_model_id);
     let effective_preset_id = match req.preset_id {
         Some(inner) => inner,
@@ -2257,4 +2349,43 @@ pub async fn list_route_collisions(
     }
 
     Ok(Json(RouteCollisionsResponse { collisions }))
+}
+
+#[cfg(test)]
+mod sign_in_route_tests {
+    use super::{sign_in_route_refusal, ApiErrorCode};
+    use streamscope_core::config::upstream_transport::UpstreamTransport;
+
+    const SIGN_IN: UpstreamTransport = UpstreamTransport::ChatgptCodex;
+
+    /// An override on a sign-in pass-through is refused, whatever server it
+    /// would send the model to; an API-key pass-through keeps its overrides.
+    #[test]
+    fn an_override_on_a_sign_in_pass_through_is_refused() {
+        for target in UpstreamTransport::ALL {
+            let refusal = sign_in_route_refusal(Some(SIGN_IN), Some(target));
+            assert!(refusal.as_ref().is_some_and(|e| e.code == ApiErrorCode::SignInRouteRefused), "{target}");
+        }
+        for passthrough in UpstreamTransport::ALL.into_iter().filter(|t| !t.pass_through_only()) {
+            assert!(
+                sign_in_route_refusal(Some(passthrough), Some(UpstreamTransport::Default)).is_none(),
+                "{passthrough}"
+            );
+        }
+    }
+
+    /// No route of any provider — managed or pass-through — points at a model
+    /// on a sign-in server; every other target is allowed.
+    #[test]
+    fn a_route_to_a_sign_in_server_is_refused() {
+        for passthrough in [None, Some(UpstreamTransport::Default), Some(UpstreamTransport::AzureOpenAi)] {
+            let refusal = sign_in_route_refusal(passthrough, Some(SIGN_IN));
+            assert!(refusal.is_some_and(|e| e.code == ApiErrorCode::SignInRouteRefused), "{passthrough:?}");
+            for target in UpstreamTransport::ALL.into_iter().filter(|t| !t.pass_through_only()) {
+                assert!(sign_in_route_refusal(passthrough, Some(target)).is_none(), "{passthrough:?} → {target}");
+            }
+        }
+        // A model that does not exist is the existing check's to refuse.
+        assert!(sign_in_route_refusal(None, None).is_none());
+    }
 }

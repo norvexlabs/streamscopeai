@@ -23,20 +23,31 @@
 //!    `Retry-After` ([`AppError::RequestMemoryBusy`]) only once the client's
 //!    upload has been read to its end (kept nowhere), so the client reads the
 //!    answer instead of a reset connection.
-//! 3. **Forwarded, at [`FORWARDED_FOOTPRINT`]** ([`forwarded`]), once no
+//! 3. **Forwarded, at [`FORWARDED_FOOTPRINT`] plus [`PER_MESSAGE_BYTES`] a
+//!    message** ([`forwarded`]), never past what was admitted, once no
 //!    attempt can re-encode the body: what the captured content and the
 //!    pipeline's request still hold while the answer streams.
+//! 4. **Queued, still at [`FORWARDED_FOOTPRINT`]**: the request's audit record
+//!    carries the share ([`SharedHold`]) until the outbox has stored its
+//!    content or the record is lost, so records waiting for the writer stay
+//!    inside the budget and a writer behind the arrival rate turns into 429s
+//!    at admission, never into memory past the limit — in either
+//!    `AUDIT_FAIL_MODE`. Everything a record holds is derived from the body —
+//!    its strings at their own length, one entry and link hash a message — and
+//!    the forwarded share counts that, so it is not re-measured there.
+//!    The audit writer never takes budget, so draining cannot wait on it.
 //!
 //! Half the largest body the whole budget admits caps the body limit
 //! ([`body_limit`]), so a body at the limit is admitted beside others in
 //! flight, and one the budget could never admit is a 413 — never a 429 a
 //! client would retry for ever. The [`Hold`] drops with what it accounts for —
-//! the request's audit record, a token count's answer — on every path, a
-//! client gone included. Every read is after authentication and the per-key
+//! the request's audit record once stored or lost, a token count's answer —
+//! on every path, a client gone included. Content no request charged stays
+//! outside it: a buffered upstream answer, an out-of-band analysis record. Every read is after authentication and the per-key
 //! rate limit. MCP, A2A, media, the catch-all route and the out-of-band
 //! analysis read their bodies under their own per-request caps, outside it.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use bytes::{Bytes, BytesMut};
@@ -53,6 +64,12 @@ pub const FOOTPRINT_PER_BODY_BYTE: u64 = 6;
 /// What it still holds once the body is forwarded and no attempt can
 /// re-encode it: the captured content and the request the pipeline keeps.
 pub const FORWARDED_FOOTPRINT: u64 = 3;
+
+/// What a queued audit record holds per message beside the message's own
+/// bytes: its captured entry, its link hash and the allocations behind both,
+/// rounded up. Without it, a body of many tiny messages would hold several
+/// times its length in a record its share counts at three.
+pub const PER_MESSAGE_BYTES: u64 = 256;
 
 /// A frame shorter than this is copied into the body's buffer rather than kept
 /// as received: a frame is a slice of the connection's read buffer, so an
@@ -149,9 +166,25 @@ pub async fn read_request_body_held(
 }
 
 /// The request was forwarded and nothing will re-encode its body again: its
-/// share shrinks to [`FORWARDED_FOOTPRINT`] times the body. It never grows.
-pub fn forwarded(hold: &mut Hold, body_len: usize) {
-    hold.shrink_to((body_len as u64).saturating_mul(FORWARDED_FOOTPRINT));
+/// share shrinks to [`FORWARDED_FOOTPRINT`] times the body plus
+/// [`PER_MESSAGE_BYTES`] for each of its `messages`. It never grows.
+pub fn forwarded(hold: &mut Hold, body_len: usize, messages: usize) {
+    hold.shrink_to(forwarded_bytes(body_len, messages));
+}
+
+/// What a forwarded request of `body_len` bytes and `messages` messages holds.
+fn forwarded_bytes(body_len: usize, messages: usize) -> u64 {
+    (body_len as u64).saturating_mul(FORWARDED_FOOTPRINT).saturating_add((messages as u64).saturating_mul(PER_MESSAGE_BYTES))
+}
+
+/// A request's share once its meta exists: held by every copy of the meta (a
+/// stream's audit task keeps one) and by its audit record, and given back when
+/// the last of them drops.
+pub type SharedHold = Arc<Hold>;
+
+/// The share of a request about to be handed to the pipeline.
+pub fn shared(hold: Hold) -> SharedHold {
+    Arc::new(hold)
 }
 
 /// A body as it is read: large frames kept as received, runs of small ones
@@ -519,9 +552,16 @@ mod tests {
         let budget = budget_for_bodies(100 * KIB);
         let (body, mut hold) = read_held(&headers(None), chunked(1, 10 * 1024), 100 * KIB as usize, &budget, &reading_of(&budget)).await.expect("fits");
         assert_eq!(budget.held_bytes(), 10 * KIB * FOOTPRINT_PER_BODY_BYTE);
-        forwarded(&mut hold, body.len());
+        // Many messages hold more than three times the body: at most what
+        // was admitted (the floor past 6x is never grown into).
+        forwarded(&mut hold, body.len(), 1000);
+        assert_eq!(budget.held_bytes(), 10 * KIB * FOOTPRINT_PER_BODY_BYTE, "past the admitted share: kept, not grown");
+        // 40 messages: three times the body plus 256 B each, 10 KiB more.
+        forwarded(&mut hold, body.len(), 40);
+        assert_eq!(budget.held_bytes(), 10 * KIB * FORWARDED_FOOTPRINT + 40 * PER_MESSAGE_BYTES);
+        forwarded(&mut hold, body.len(), 0);
         assert_eq!(budget.held_bytes(), 10 * KIB * FORWARDED_FOOTPRINT);
-        forwarded(&mut hold, 2 * body.len());
+        forwarded(&mut hold, 2 * body.len(), 0);
         assert_eq!(budget.held_bytes(), 10 * KIB * FORWARDED_FOOTPRINT, "never grows");
     }
 }

@@ -10,6 +10,7 @@ import {
   seedFor,
   serverPatch,
   transportOwnsUrl,
+  transportPassThroughOnly,
   urlRequired,
   type ProviderSeeds,
   type ServerForm,
@@ -21,6 +22,7 @@ const seeds: ProviderSeeds = {
   novita: { url: 'https://api.novita.ai/v3/openai', apiFormat: 'chat_completions', chatEndpointPath: '/chat/completions', transport: 'default' },
   vllm: { url: '', apiFormat: 'chat_completions', chatEndpointPath: '', transport: 'default' },
   azure_openai: { url: '', apiFormat: 'chat_completions', chatEndpointPath: '', transport: 'azure_openai' },
+  chatgpt: { url: 'https://chatgpt.com/backend-api/codex', apiFormat: 'responses', chatEndpointPath: '', transport: 'chatgpt_codex' },
 };
 
 function form(over: Partial<ServerForm> = {}): ServerForm {
@@ -125,8 +127,28 @@ describe('applyTransport', () => {
 
   it('agrees with transportOwnsUrl', () => {
     expect(transportOwnsUrl('default')).toBe(false);
-    for (const t of ['azure_openai', 'azure_openai_entra', 'aws_bedrock', 'google_vertex']) {
+    for (const t of ['azure_openai', 'azure_openai_entra', 'aws_bedrock', 'google_vertex', 'chatgpt_codex']) {
       expect(transportOwnsUrl(t)).toBe(true);
+    }
+  });
+
+  it('keeps the address a provider states for its own transport, drops it for another', () => {
+    // The ChatGPT provider's default IS its sign-in backend's address…
+    const chatgpt = applyProvider(form({ upstream_url: '' }), 'chatgpt', seeds);
+    expect(chatgpt.transport).toBe('chatgpt_codex');
+    expect(chatgpt.upstream_url).toBe('https://chatgpt.com/backend-api/codex');
+    // …while OpenAI's default is not an Azure resource.
+    expect(applyTransport(form(), 'azure_openai', seeds).upstream_url).toBe('');
+    // And moving the ChatGPT address onto another owning transport drops it.
+    expect(applyTransport(chatgpt, 'azure_openai', seeds).upstream_url).toBe('');
+  });
+});
+
+describe('transportPassThroughOnly', () => {
+  it('holds for a sign-in transport and no other', () => {
+    expect(transportPassThroughOnly('chatgpt_codex')).toBe(true);
+    for (const t of ['default', 'azure_openai', 'azure_openai_entra', 'aws_bedrock', 'google_vertex', null, undefined]) {
+      expect(transportPassThroughOnly(t)).toBe(false);
     }
   });
 });
@@ -158,6 +180,9 @@ describe('canModelSync', () => {
     // …and neither is the transport half.
     expect(canModelSync({ provider: 'perplexity', transport: 'default' })).toBe(false);
     expect(canModelSync({ provider: 'perplexity', transport: 'google_vertex' })).toBe(false);
+    // A sign-in backend's catalogue is the client's own, never discovered.
+    expect(canModelSync({ provider: 'chatgpt', transport: 'chatgpt_codex' })).toBe(false);
+    expect(canModelSync({ provider: 'openai', transport: 'chatgpt_codex' })).toBe(false);
     // An absent transport is the default one.
     expect(canModelSync({ provider: 'openai' })).toBe(true);
   });

@@ -775,6 +775,8 @@ def proxy_sections(cat):
                          "streamscope_proxy_request_memory_limit_bytes", "Request memory held (of budget)"),
         counter_chart(cat, P, "streamscope_proxy_request_memory_refusals_total", "Requests refused for memory",
                       label="reason", series="bar_stacked"),
+        counter_chart(cat, P, "streamscope_proxy_vendor_channel_requests_total", "Vendor side-channel calls by outcome",
+                      label="outcome", series="bar_stacked"),
         counter_chart(cat, P, tok, "Tokens by type", label="token_type", w=24),
         xy("proxy/tokens/provider", "Tokens by provider", [rate(tok, "tokens")], query=exists(field(tok, "rate")),
            split=by_label(tok, "provider", "Provider", len(providers)), series="area_stacked", w=24,

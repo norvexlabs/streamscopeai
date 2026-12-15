@@ -603,7 +603,9 @@ as they are).
    **Transport** is how requests reach the server, which is separate from the protocol above (the
    protocol decides the request body; the transport decides the address and which header carries the
    credential). Almost every provider uses **Standard (bearer token)**; the exceptions are the
-   cloud platforms — see *Azure OpenAI*, *Amazon Bedrock* and *Google Vertex AI* just below. With **Auto-sync**
+   cloud platforms — see *Azure OpenAI*, *Amazon Bedrock* and *Google Vertex AI* just below — and
+   *ChatGPT sign-in (BYOK only)*, which only the ChatGPT (Codex) pass-through uses (see *BYOK
+   pass-through providers*). With **Auto-sync**
    on (the default), the server is reachability-checked, its models are discovered, and its
    **mirror downstream provider** appears right away — no separate sync needed. (Perplexity
    publishes no model-listing endpoint, so sync is hidden for it; add its models manually.)
@@ -1144,8 +1146,8 @@ Every tenant ships built-in **BYOK** (bring-your-own-key) providers for the majo
 — **Anthropic**, **OpenAI**, **Google Gemini**, plus the common OpenAI-compatible providers (Groq,
 Together, Fireworks, DeepSeek, Mistral, OpenRouter, NVIDIA, xAI, Cerebras, SambaNova, Moonshot,
 Hyperbolic, Baseten, Cohere, DeepInfra, Novita, Zhipu (GLM), Writer, Perplexity, Hugging Face,
-SiliconFlow, Llama, Nebius, Scaleway, GitHub Models, Inference.net, Chutes) — each listed as
-**`<Provider> Pass-through`**, with **no stored key**. Every pass-through provider, built-in or your
+SiliconFlow, Llama, Nebius, Scaleway, GitHub Models, Inference.net, Chutes) and the ChatGPT
+sign-in used by Codex — each listed as **`<Provider> Pass-through`**, with **no stored key**. Every pass-through provider, built-in or your
 own, lives on the LLM gateway's **Pass-through** tab — the **Downstream** and **Upstream** tabs list
 only the providers and servers that hold your keys. Each card there shows the provider's on/off
 switch, its endpoint and API format, the workspaces it is **granted to** (each a link to that
@@ -1186,6 +1188,27 @@ turn it off, or un-grant it from the workspaces that hold it.
   server stays managed or BYOK for its lifetime (edit it and the mode is shown but read-only); to
   switch, delete and recreate. BYOK providers are badged **BYOK** wherever they appear (the
   Pass-through tab, a workspace's grants, and BYOK keys).
+- **ChatGPT (Codex) Pass-through.** Lets members run Codex **signed in with their own ChatGPT
+  account** through the gateway: each request carries the member's own ChatGPT sign-in to ChatGPT's
+  backend, audited and screened like any pass-through request.
+  - **Pass-through only.** Its transport, *ChatGPT sign-in (BYOK only)*, is refused on a server
+    holding a key, and a key typed for it is refused: a stored sign-in would share one person's
+    subscription with every caller. Choose it only for a **BYOK pass-through** server.
+  - **ChatGPT's hosts only.** Its address must be an `https` URL on `chatgpt.com`,
+    `chat.openai.com` or a host under `chatgpt.com`, with no port — the default is
+    `https://chatgpt.com/backend-api/codex`. A workspace on a regional or government ChatGPT host
+    sets the server's address to that host; any other host is refused, since it would receive the
+    member's sign-in.
+  - **Responses only, never translated.** It serves the Responses protocol of the client that signed
+    in; another client protocol is not translated onto it. It has one endpoint and no model
+    discovery.
+  - **No overrides, no routes to it.** **Override a model** is refused on this pass-through — it
+    would hand the member's sign-in to another server — and no route of another provider can point
+    at a model on its server.
+  - **Cost, as for every BYOK pass-through.** Its turns are recorded with the tokens ChatGPT
+    reports, at zero cost to the organisation: the member's own ChatGPT plan pays.
+  - **Availability depends on ChatGPT.** The backend has no published API; a change on ChatGPT's
+    side can stop it working until Streamscope is updated.
 - **Forwarded paths.** A card's **Forwarded paths** section (on every downstream provider, not
   only pass-throughs) lists extra API paths forwarded as-is, without analysis or filtering.
 - **How members use it.** Once granted, a member picks the BYOK provider in the portal **quickstart**

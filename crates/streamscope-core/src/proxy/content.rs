@@ -1469,10 +1469,13 @@ fn chat_system_prompt(messages: &[Message]) -> Option<String> {
 /// every message. Serialization of a just-deserialized message is infallible
 /// in practice; a failing element stores `"null"` so index alignment with the
 /// message hashes is preserved (a visible placeholder, never a silent drop).
+/// Each string is kept in an allocation of its own length
+/// ([`crate::memory_budget::exact_string`]): the audit record holds them until
+/// the outbox stores them, inside the request's share, which counts lengths.
 fn pre_serialize<T: serde::Serialize>(items: &[T]) -> Vec<String> {
     items
         .iter()
-        .map(|m| serde_json::to_string(m).unwrap_or_else(|_| "null".to_string()))
+        .map(|m| crate::memory_budget::exact_string(serde_json::to_string(m).unwrap_or_else(|_| "null".to_string())))
         .collect()
 }
 

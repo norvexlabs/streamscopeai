@@ -614,7 +614,7 @@ fn same_host(host: &str) -> String {
 
 /// The pass-throughs whose endpoint is `origin_host`, in any spelling of it —
 /// the one host match every credential decision reads.
-fn passthroughs_for_host<'a>(
+pub(crate) fn passthroughs_for_host<'a>(
     set: &'a [crate::config::model_map::ByokPassthrough],
     origin_host: &str,
 ) -> impl Iterator<Item = &'a crate::config::model_map::ByokPassthrough> {
@@ -668,9 +668,38 @@ impl<'a> CredentialScope<'a> {
         Self { user, owners }
     }
 
-    /// May a keyless target on `downstream_provider_id` receive the credential?
-    pub(crate) fn admits_keyless(&self, downstream_provider_id: Option<&str>) -> bool {
+    /// May a keyless target on `downstream_provider_id`, carried by
+    /// `transport`, receive the credential?
+    ///
+    /// A credential issued by a sign-in pass-through (an owner whose transport
+    /// carries a sign-in backend) is one person's vendor sign-in: it reaches
+    /// ONLY a target carried by that same backend — never a keyless override
+    /// route on that provider pointing at an operator's server, and never a
+    /// keyless target on any other provider.
+    pub(crate) fn admits_keyless(
+        &self,
+        downstream_provider_id: Option<&str>,
+        transport: crate::config::upstream_transport::UpstreamTransport,
+    ) -> bool {
         let Some(owners) = &self.owners else { return true };
+        // One backend per sign-in transport, so "the same backend" is the
+        // same transport.
+        let mut issuers = self
+            .user
+            .byok_passthrough
+            .iter()
+            .filter(|pt| owners.contains(&pt.downstream_provider_id.as_str()) && pt.transport.sign_in().is_some())
+            .map(|pt| pt.transport)
+            .peekable();
+        if issuers.peek().is_some() {
+            return issuers.any(|issuer| issuer == transport);
+        }
+        // The credential's owner is not singled out (several pass-throughs, no
+        // host named, the protocol ambiguous) and the key holds a sign-in one:
+        // the credential may be that sign-in, so no keyless target receives it.
+        if owners.is_empty() && self.user.byok_passthrough.iter().any(|pt| pt.transport.sign_in().is_some()) {
+            return false;
+        }
         let Some(d) = downstream_provider_id else { return true };
         let is_passthrough = self.user.byok_passthrough.iter().any(|pt| pt.downstream_provider_id == d);
         !is_passthrough || owners.contains(&d)
@@ -678,15 +707,22 @@ impl<'a> CredentialScope<'a> {
 
     /// May `m` serve this request?
     pub(crate) fn admits(&self, m: &UpstreamModel) -> bool {
-        m.has_credential || self.admits_keyless(m.downstream_provider_id.as_deref())
+        m.has_credential || self.admits_keyless(m.downstream_provider_id.as_deref(), m.transport)
     }
 
     /// May a forwarded path addressed to the provider `downstream_provider_id`
     /// be served? Only a pass-through can be refused, and a pass-through's
     /// forwarded paths always reach its own keyless endpoint
-    /// ([`forwarded_path_target`]), so this is the keyless question itself.
+    /// ([`forwarded_path_target`]), so this is the keyless question itself,
+    /// asked for that endpoint's transport.
     pub(crate) fn admits_forwarded_path(&self, downstream_provider_id: &str) -> bool {
-        self.admits_keyless(Some(downstream_provider_id))
+        let transport = self
+            .user
+            .byok_passthrough
+            .iter()
+            .find(|pt| pt.downstream_provider_id == downstream_provider_id)
+            .map_or_else(Default::default, |pt| pt.transport);
+        self.admits_keyless(Some(downstream_provider_id), transport)
     }
 }
 
@@ -805,12 +841,64 @@ pub fn resolve_all_upstreams(
     if models.is_empty() {
         // BYOK pass-through fallback (curated routes above always win).
         if let Some(pt) = select_byok_passthrough(&user.byok_passthrough, protocol, origin_host) {
-            return Ok(vec![build_passthrough_target(pt, model)]);
+            return settle_sign_in(vec![build_passthrough_target(pt, model)], Some(protocol));
         }
         return Err(AppError::ModelNotFound(model.to_string()));
     }
 
-    collect_targets(models, user, credentials, endpoints, lb_counters, affinity)
+    settle_sign_in(collect_targets(models, user, credentials, endpoints, lb_counters, affinity)?, Some(protocol))
+}
+
+/// Settle a resolved target list against the sign-in backends in it
+/// ([`UpstreamTransport::sign_in`]), reading each backend's row.
+///
+/// A sign-in target serves only a request in its backend's own protocol and is
+/// never a translation target — `protocol` `None` (the media path) is served
+/// by none — so a target that cannot serve the request is removed, and when
+/// that leaves nothing the request is refused naming the provider and the
+/// protocol it takes. A sign-in target is reached alone: nothing fails over or
+/// spills to it from another target, and it fails over or spills to nothing —
+/// the client's sign-in names one account at one vendor.
+///
+/// [`UpstreamTransport::sign_in`]: crate::config::upstream_transport::UpstreamTransport::sign_in
+pub(crate) fn settle_sign_in(
+    mut targets: Vec<UpstreamTarget>,
+    protocol: Option<ApiVersion>,
+) -> Result<Vec<UpstreamTarget>, AppError> {
+    let refused = targets.iter().find(|t| !sign_in_serves(t, protocol)).map(|t| sign_in_protocol_refusal(t, protocol));
+    targets.retain(|t| sign_in_serves(t, protocol));
+    let Some(first) = targets.first() else {
+        return match refused {
+            Some(e) => Err(e),
+            None => Ok(targets),
+        };
+    };
+    if first.transport.sign_in().is_some() {
+        targets.truncate(1);
+    } else {
+        targets.retain(|t| t.transport.sign_in().is_none());
+    }
+    Ok(targets)
+}
+
+/// Whether `target` may serve a request in `protocol`: always for a target
+/// that is not a sign-in backend, only in the backend's own protocol for one.
+fn sign_in_serves(target: &UpstreamTarget, protocol: Option<ApiVersion>) -> bool {
+    target
+        .transport
+        .sign_in()
+        .is_none_or(|backend| protocol.is_some_and(|p| p.as_str() == backend.protocol))
+}
+
+/// The refusal for a request a sign-in target cannot serve in its protocol.
+fn sign_in_protocol_refusal(target: &UpstreamTarget, protocol: Option<ApiVersion>) -> AppError {
+    let accepts = target.transport.sign_in().map_or("", |backend| backend.protocol);
+    let asked = protocol.map_or("media", |p| p.as_str());
+    AppError::BadRequest(format!(
+        "the provider {provider} is reached with the client's own sign-in and accepts only {accepts} requests; \
+         a {asked} request is never translated onto it",
+        provider = target.provider
+    ))
 }
 
 /// The alias's route targets `scope` admits, in retry order. When none is left
@@ -974,15 +1062,17 @@ pub fn resolve_all_upstreams_by_model(
     };
     let models = admitted_route_targets(user, model, affinity, lb_counters, &scope);
 
+    // Every caller here is a media or embedding call, which no sign-in
+    // backend serves.
     if models.is_empty() {
         // BYOK pass-through fallback (media path); curated routes above win.
         if let Some(pt) = select_byok_passthrough(&user.byok_passthrough, protocol, origin_host) {
-            return Ok(vec![build_passthrough_target(pt, model)]);
+            return settle_sign_in(vec![build_passthrough_target(pt, model)], None);
         }
         return Err(AppError::ModelNotFound(model.to_string()));
     }
 
-    collect_targets(models, user, credentials, endpoints, lb_counters, affinity)
+    settle_sign_in(collect_targets(models, user, credentials, endpoints, lb_counters, affinity)?, None)
 }
 
 /// Pick the API version the proxy will speak to the upstream, given the
@@ -2246,5 +2336,164 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].model, "model-a");
         assert_eq!(targets[0].url, UPSTREAM);
+    }
+
+    /// A pass-through carried by a sign-in backend, on its own downstream.
+    fn sign_in_pt() -> ByokPassthrough {
+        let mut pt = byok_pt("openai", "https://chatgpt.com/backend-api/codex", "responses");
+        pt.transport = crate::config::upstream_transport::UpstreamTransport::ChatgptCodex;
+        pt.downstream_provider_id = "dp-chatgpt".to_string();
+        pt
+    }
+
+    fn sign_in_user(map: ModelMap) -> UserContext {
+        let mut user = make_user_context(map);
+        user.byok_passthrough = vec![sign_in_pt()];
+        user.forward_auth = true;
+        user
+    }
+
+    /// A sign-in pass-through serves a request in its backend's protocol, as
+    /// the one target with no cache identity; a request in any other protocol,
+    /// and the media path, are refused by name — never translated onto it.
+    #[tokio::test]
+    async fn a_sign_in_pass_through_serves_its_own_protocol_only() {
+        use crate::api::sse::ApiVersion::*;
+        let user = sign_in_user(ModelMap::default());
+        let (cache, lb) = (make_cache(), make_lb_counters());
+        let table = crate::config::endpoints::EndpointTable::default();
+        let request = make_request("gpt-5.5");
+        let resolve = |p| resolve_all_upstreams(&request, &user, &cache, &lb, None, p, None, &table);
+
+        let t = resolve(Responses).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].transport, crate::config::upstream_transport::UpstreamTransport::ChatgptCodex);
+        assert!(t[0].passthrough && t[0].route_id.is_none() && t[0].cache.is_none());
+        for p in [ChatCompletions, AnthropicMessages, GoogleGemini] {
+            let AppError::BadRequest(m) = resolve(p).unwrap_err() else { panic!("{p:?}: not a named refusal") };
+            assert!(m.contains("openai") && m.contains("accepts only responses") && m.contains(p.as_str()), "{p:?}: {m}");
+        }
+        let AppError::BadRequest(m) =
+            resolve_all_upstreams_by_model("gpt-image-1", &user, &cache, &lb, None, Responses, None, &table, true).unwrap_err()
+        else {
+            panic!("the media path is not refused by name")
+        };
+        assert!(m.contains("a media request"), "{m}");
+    }
+
+    /// A sign-in target is reached alone: no replica spill, no failover to or
+    /// from it, and one that cannot serve the protocol leaves the rest.
+    #[test]
+    fn a_sign_in_target_is_never_a_failover_and_never_fails_over() {
+        use crate::api::sse::ApiVersion::*;
+        let plain = test_replica_target(uuid::Uuid::nil(), uuid::Uuid::nil(), "http://a");
+        let mut sign = test_replica_target(uuid::Uuid::nil(), uuid::Uuid::nil(), "https://chatgpt.com/backend-api/codex");
+        sign.transport = crate::config::upstream_transport::UpstreamTransport::ChatgptCodex;
+        let mut replica = sign.clone();
+        replica.endpoint_id = Some(uuid::Uuid::new_v4());
+        let urls = |t: Vec<UpstreamTarget>| t.into_iter().map(|t| t.url).collect::<Vec<_>>();
+
+        let alone = settle_sign_in(vec![sign.clone(), replica, plain.clone()], Some(Responses)).unwrap();
+        assert_eq!(urls(alone), ["https://chatgpt.com/backend-api/codex"]);
+        assert_eq!(urls(settle_sign_in(vec![plain.clone(), sign.clone()], Some(Responses)).unwrap()), ["http://a"]);
+        assert_eq!(urls(settle_sign_in(vec![sign.clone(), plain.clone()], Some(ChatCompletions)).unwrap()), ["http://a"]);
+        assert_matches!(settle_sign_in(vec![sign], Some(ChatCompletions)), Err(AppError::BadRequest(_)));
+        // Positive control: a list without a sign-in target is untouched.
+        assert_eq!(urls(settle_sign_in(vec![plain.clone(), plain], None).unwrap()), ["http://a", "http://a"]);
+    }
+
+    /// A key holding a sign-in pass-through beside another one speaking the
+    /// same protocol, with no host named, cannot tie the credential to an
+    /// owner: no keyless target receives it, since it may be the sign-in. The
+    /// same key naming the other provider's host is its positive control.
+    #[test]
+    fn an_unattributed_credential_on_a_key_holding_a_sign_in_reaches_no_keyless_target() {
+        use crate::api::sse::ApiVersion::*;
+        use crate::config::upstream_transport::UpstreamTransport;
+        let mut openai = byok_pt("openai", "https://api.openai.com", "responses");
+        openai.downstream_provider_id = "dp-openai".to_string();
+        let mut user = sign_in_user(ModelMap::default());
+        user.byok_passthrough.push(openai);
+        let unattributed = CredentialScope::of(&user, Some(Responses), None);
+        for target in [Some("dp-operator"), None, Some("dp-openai")] {
+            assert!(!unattributed.admits_keyless(target, UpstreamTransport::Default), "{target:?}");
+        }
+        let named = CredentialScope::of(&user, Some(Responses), Some("api.openai.com"));
+        assert!(named.admits_keyless(Some("dp-operator"), UpstreamTransport::Default));
+        assert!(!named.admits_keyless(Some("dp-chatgpt"), UpstreamTransport::Default));
+    }
+
+    /// A model list is relayed to a sign-in backend only when the request's
+    /// credential belongs to it beyond doubt — the request names its host, or
+    /// the key holds that pass-through alone. A key holding several that names
+    /// none is answered from the gateway's own list, whatever the listing's
+    /// grammar, so another provider's key never reaches the sign-in backend.
+    #[test]
+    fn a_model_list_is_relayed_only_for_a_request_that_belongs_to_the_sign_in() {
+        let mut groq = byok_pt("groq", "https://api.groq.com/openai", "chat_completions");
+        groq.downstream_provider_id = "dp-groq".to_string();
+        let mut user = sign_in_user(ModelMap::default());
+        let none = axum::http::HeaderMap::new();
+        let mut named = axum::http::HeaderMap::new();
+        named.insert("x-origin-host", axum::http::HeaderValue::from_static("chatgpt.com"));
+        let source = |user: &UserContext, h: &axum::http::HeaderMap| {
+            crate::proxy::sign_in_model_list_source(user, h).unwrap().map(|pt| pt.downstream_provider_id.clone())
+        };
+
+        // The sign-in pass-through alone: relayed, named or not.
+        assert_eq!(source(&user, &none).as_deref(), Some("dp-chatgpt"));
+        assert_eq!(source(&user, &named).as_deref(), Some("dp-chatgpt"));
+        // Beside another pass-through: only when the request names it.
+        user.byok_passthrough.push(groq.clone());
+        assert_eq!(source(&user, &none), None);
+        assert_eq!(source(&user, &named).as_deref(), Some("dp-chatgpt"));
+        let mut other = axum::http::HeaderMap::new();
+        other.insert("x-origin-host", axum::http::HeaderValue::from_static("api.groq.com"));
+        assert_eq!(source(&user, &other), None);
+        // A key holding no sign-in pass-through: never relayed.
+        user.byok_passthrough = vec![groq];
+        assert_eq!(source(&user, &none), None);
+    }
+
+    /// A credential forwarded for a sign-in pass-through reaches only a target
+    /// carried by the same backend: never a keyless override on its provider,
+    /// never a keyless operator target elsewhere. An API-key pass-through's
+    /// keyless override is still admitted (the other side of the rule).
+    #[tokio::test]
+    async fn a_sign_in_credential_reaches_only_its_own_backend() {
+        use crate::api::sse::ApiVersion::*;
+        use crate::config::upstream_transport::UpstreamTransport;
+        let api_key = two_passthroughs_and_a_keyless_override();
+        let over = api_key.model_map.mappings["shared-model"][0].clone();
+        assert!(CredentialScope::of(&api_key, Some(ChatCompletions), Some("api.openai.com")).admits(&over));
+
+        let mut own_over = over.clone();
+        own_over.downstream_provider_id = Some("dp-chatgpt".to_string());
+        let mut map = ModelMap::default();
+        map.mappings.insert("shared-model".to_string(), vec![own_over.clone()]);
+        let user = sign_in_user(map);
+        let scope = CredentialScope::of(&user, Some(Responses), None);
+        assert!(!scope.admits(&own_over), "a keyless override on the sign-in provider");
+        let mut elsewhere = own_over.clone();
+        elsewhere.downstream_provider_id = Some("dp-operator".to_string());
+        assert!(!scope.admits(&elsewhere), "a keyless operator target on another provider");
+        let mut unattributed = own_over.clone();
+        unattributed.downstream_provider_id = None;
+        assert!(!scope.admits(&unattributed), "a keyless target on no provider");
+        // Positive controls: a target carried by the same backend, and a target
+        // holding its own credential (the client's is not forwarded to it).
+        let mut same = own_over.clone();
+        same.transport = UpstreamTransport::ChatgptCodex;
+        assert!(scope.admits(&same));
+        let mut stored = own_over.clone();
+        stored.has_credential = true;
+        assert!(scope.admits(&stored));
+
+        // Resolution: the refused override leaves the pass-through itself.
+        let (cache, lb) = (make_cache(), make_lb_counters());
+        let t = resolve_all_upstreams(&make_request("shared-model"), &user, &cache, &lb, None, Responses, None, &served(&["http://on-prem:8000"]))
+            .unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].url, "https://chatgpt.com/backend-api/codex");
     }
 }

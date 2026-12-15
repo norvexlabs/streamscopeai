@@ -723,6 +723,8 @@ def proxy_sections(t):
                          category="request_lifecycle"), ALERT),
         rates_by(t, "Requests refused for memory", "streamscope_proxy_request_memory_refusals_total", "reason",
                  bars=True),
+        rates_by(t, "Vendor side-channel calls by outcome", "streamscope_proxy_vendor_channel_requests_total",
+                 "outcome", bars=True),
         rates_by(t, "Tokens by type", tok, "token_type", w=36),
         rates_by(t, "Tokens by provider", tok, "provider", w=36),
     ]
@@ -1214,6 +1216,14 @@ def proxy_triggers(t):
                   anchor="streamscopewebfetchmemoryrefusals", scope="capacity",
                   description="More than 5 web fetches were refused in 15 minutes because the fetch memory budget "
                               "(WEB_FETCH_MEMORY_MIB) was busy or too small for the page.")
+    vendor = "streamscope_proxy_vendor_channel_requests_total"
+    for ch in t.cat.label_values(t.svc, vendor, "channel"):
+        t.trigger("StreamscopeVendorChannelUnmatched", f"Unlisted {ch} vendor calls",
+                  f"max({t.ref(t.rate(vendor, ('channel', '=', ch), ('outcome', '=', 'unmatched')))},15m)>0",
+                  priority="WARNING", anchor="streamscopevendorchannelunmatched", scope="security",
+                  description="Calls on the vendor side channel named a path the gateway does not list, in the last "
+                              "15 minutes: a client release calls its vendor for something new. They were refused "
+                              "(403).")
 
 
 def admin_triggers(t):

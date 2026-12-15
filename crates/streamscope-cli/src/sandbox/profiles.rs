@@ -1180,8 +1180,10 @@ pub const TOOLCHAINS: &[ToolchainProfile] = &[
 /// Shared read-only allowlist beyond the runtime base — git + SCM CLI config a
 /// coding agent commonly needs (NOT credentials; secrets are denied below).
 /// Read by the Linux backend when it builds the Landlock ruleset; the macOS
-/// Seatbelt profile is generated from its own clauses.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+/// Seatbelt profile reads everything else already, and re-allows the entries
+/// that lie under a [`SEATBELT_ONLY_DENY`] entry (`~/.ssh`'s config and
+/// known hosts), so both systems read the same files there.
+#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")), allow(dead_code))]
 pub const BASE_READ: &[&str] = &[
     "~/.gitconfig",
     "~/.config/git",
@@ -1270,6 +1272,13 @@ pub const SECRET_DENY: &[&str] = &[
     "~/.config/pnpm/rc", // pnpm's global config, where `pnpm config set --global` stores a registry token
     "~/.config/configstore", // CLI state store (firebase-tools keeps its refresh token here)
     "~/.config/gh/hosts.yml", // the GitHub CLI's OAuth token; egress is gateway-only, so gh can't use it
+    // SSH keys that local VM tools keep outside `~/.ssh`, each opening their
+    // machines: OrbStack's, Lima's and Colima's (Lima inside), and Vagrant's
+    // insecure key (prefix: the file and the newer `insecure_private_keys/`).
+    "~/.orbstack/ssh",
+    "~/.lima/_config",
+    "~/.colima/_lima/_config",
+    "~/.vagrant.d/insecure_private_key",
     // `npm config set --location=global` writes `<node prefix>/etc/npmrc`, which
     // is per installed version under a version manager, and `~/.n/etc/npmrc` for
     // `n` (whose prefix is its root). Linux grants a managed version only its
@@ -1291,8 +1300,16 @@ pub const SECRET_DENY: &[&str] = &[
 /// through its entire directory, and a Homebrew prefix holds the `node` binary
 /// itself. On Linux the npm config inside those trees stays readable, which is
 /// documented in the admin guide.
+///
+/// `~/.ssh` is here whole: Landlock grants nothing of it but the [`BASE_READ`]
+/// entries, while Seatbelt's broad read would leave every key not named `id_*`
+/// readable (a `deploy_key`, a `github`). Seatbelt re-allows those
+/// [`BASE_READ`] entries after the denies, so the two systems read the same
+/// files there. A link at one of those names is checked at its target, which
+/// stays denied when it lies in `~/.ssh`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const SEATBELT_ONLY_DENY: &[&str] = &[
+    "~/.ssh",
     "~/.volta/tools/image/node/*/etc/npmrc",
     "/opt/homebrew/etc/npmrc",
     "/usr/local/etc/npmrc",
@@ -1329,6 +1346,66 @@ pub fn seatbelt_deny_regex(path: &str) -> String {
 /// Look up the agent profile for a launch command or client id.
 pub fn agent_for(name: &str) -> Option<&'static AgentProfile> {
     AGENTS.iter().find(|p| p.names.contains(&name))
+}
+
+/// Every client profile seed, compiled in: the per-client facts the sandbox
+/// takes from the profiles themselves rather than restating them here (each
+/// client's own direct hosts, [`direct_hosts`]). Compiled in, never read from
+/// the gateway, so a tenant administrator cannot change what a run reaches
+/// through them. Kept in sync with `seeds/client_profiles/` (a test counts
+/// the files).
+pub const CLIENT_SEEDS: &[&str] = &[
+    include_str!("../../../../seeds/client_profiles/aider.json"),
+    include_str!("../../../../seeds/client_profiles/claude-code.json"),
+    include_str!("../../../../seeds/client_profiles/claude-desktop.json"),
+    include_str!("../../../../seeds/client_profiles/cline.json"),
+    include_str!("../../../../seeds/client_profiles/codex.json"),
+    include_str!("../../../../seeds/client_profiles/continue.json"),
+    include_str!("../../../../seeds/client_profiles/crush.json"),
+    include_str!("../../../../seeds/client_profiles/curl-generic.json"),
+    include_str!("../../../../seeds/client_profiles/cursor.json"),
+    include_str!("../../../../seeds/client_profiles/freehand.json"),
+    include_str!("../../../../seeds/client_profiles/pi.json"),
+    include_str!("../../../../seeds/client_profiles/gemini-cli.json"),
+    include_str!("../../../../seeds/client_profiles/goose.json"),
+    include_str!("../../../../seeds/client_profiles/open-code-review.json"),
+    include_str!("../../../../seeds/client_profiles/opencode.json"),
+    include_str!("../../../../seeds/client_profiles/qwen-code.json"),
+    include_str!("../../../../seeds/client_profiles/vibe.json"),
+    include_str!("../../../../seeds/client_profiles/zed.json"),
+];
+
+/// The `vendor_traffic` of each seed, by the names its client is launched or
+/// known by (`launch_command`, `id`). A seed that does not read is skipped —
+/// the test below reads every one, so that is never a shipped build.
+static SEED_VENDOR_TRAFFIC: std::sync::LazyLock<Vec<(Vec<String>, streamscope_client_templates::VendorTraffic)>> =
+    std::sync::LazyLock::new(|| {
+        #[derive(serde::Deserialize)]
+        struct Seed {
+            id: String,
+            #[serde(default)]
+            launch_command: Option<String>,
+            #[serde(default)]
+            vendor_traffic: streamscope_client_templates::VendorTraffic,
+        }
+        CLIENT_SEEDS
+            .iter()
+            .filter_map(|text| serde_json::from_str::<Seed>(text).ok())
+            .filter(|seed| !seed.vendor_traffic.direct_hosts.is_empty())
+            .map(|seed| (seed.launch_command.into_iter().chain([seed.id]).collect(), seed.vendor_traffic))
+            .collect()
+    });
+
+/// The hosts `agent` reaches directly, beside the gateway, as its profile
+/// declares them (`vendor_traffic.direct_hosts`, e.g. its sign-in's own
+/// renewal): `host:port` destination entries a run of it allows. Empty for a
+/// client that declares none.
+pub fn direct_hosts(agent: &AgentProfile) -> Vec<String> {
+    SEED_VENDOR_TRAFFIC
+        .iter()
+        .filter(|(names, _)| names.iter().any(|n| agent.names.contains(&n.as_str())))
+        .flat_map(|(_, traffic)| traffic.direct_hosts.iter().map(|d| format!("{}:{}", d.host, d.port)))
+        .collect()
 }
 
 
@@ -1486,41 +1563,34 @@ mod tests {
         }
     }
 
+    /// A client's own direct hosts come from its profile seed, each a
+    /// destination entry the guard reads: Codex reaches its sign-in's renewal
+    /// and nothing else; a client declaring none (Claude Code) gets none.
+    /// Every seed reads, so none is skipped.
+    #[test]
+    fn a_clients_direct_hosts_are_its_profiles() {
+        for text in CLIENT_SEEDS {
+            serde_json::from_str::<streamscope_client_templates::ClientProfile>(text).expect("a seed reads");
+        }
+        let codex = agent_for("codex").unwrap();
+        assert_eq!(direct_hosts(codex), vec!["auth.openai.com:443".to_string()]);
+        streamscope_client_templates::destination::DestinationSet::parse(&direct_hosts(codex)).expect("destination entries");
+        assert!(direct_hosts(agent_for("claude").unwrap()).is_empty());
+    }
+
     /// The layers name every home file a client with a row is provisioned
     /// with, its templates' and their companions' alike: a file without one
     /// would reach the container no more, and the client would run without
     /// the gateway's settings.
     #[test]
     fn every_home_file_of_a_client_with_a_container_row_has_a_layer() {
-        // Compiled in, so the test runs where the tree is not (a FreeBSD or
-        // Windows test host). Keep in sync with `seeds/client_profiles/`
-        // (locked by the count below).
-        const SEEDS: &[&str] = &[
-            include_str!("../../../../seeds/client_profiles/aider.json"),
-            include_str!("../../../../seeds/client_profiles/claude-code.json"),
-            include_str!("../../../../seeds/client_profiles/claude-desktop.json"),
-            include_str!("../../../../seeds/client_profiles/cline.json"),
-            include_str!("../../../../seeds/client_profiles/codex.json"),
-            include_str!("../../../../seeds/client_profiles/continue.json"),
-            include_str!("../../../../seeds/client_profiles/crush.json"),
-            include_str!("../../../../seeds/client_profiles/curl-generic.json"),
-            include_str!("../../../../seeds/client_profiles/cursor.json"),
-            include_str!("../../../../seeds/client_profiles/freehand.json"),
-            include_str!("../../../../seeds/client_profiles/pi.json"),
-            include_str!("../../../../seeds/client_profiles/gemini-cli.json"),
-            include_str!("../../../../seeds/client_profiles/goose.json"),
-            include_str!("../../../../seeds/client_profiles/open-code-review.json"),
-            include_str!("../../../../seeds/client_profiles/opencode.json"),
-            include_str!("../../../../seeds/client_profiles/qwen-code.json"),
-            include_str!("../../../../seeds/client_profiles/vibe.json"),
-            include_str!("../../../../seeds/client_profiles/zed.json"),
-        ];
+        // Kept in sync with `seeds/client_profiles/` by the count below.
         let on_disk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seeds/client_profiles");
         if let Ok(dir) = std::fs::read_dir(&on_disk) {
-            assert_eq!(dir.filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "json"))).count(), SEEDS.len(), "a seed is missing from SEEDS");
+            assert_eq!(dir.filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "json"))).count(), CLIENT_SEEDS.len(), "a seed is missing from CLIENT_SEEDS");
         }
         let mut checked = 0;
-        for text in SEEDS {
+        for text in CLIENT_SEEDS {
             let seed: serde_json::Value = serde_json::from_str(text).unwrap();
             let named = |k: &str| seed[k].as_str().and_then(agent_for);
             let Some(agent) = named("launch_command").or_else(|| named("id")) else { continue };

@@ -31,6 +31,7 @@ pub mod outcome;
 pub mod response_cache;
 pub mod routing;
 pub mod session_detector;
+pub mod vendor_channel;
 
 /// Truncate `s` to at most `max_chars` UTF-8 characters. When truncation occurs,
 /// appends the Unicode ellipsis `…` (U+2026) as a surface marker so operators /
@@ -406,9 +407,10 @@ pub struct RequestMeta {
     pub flags: crate::pipeline::TransformFlags,
     pub content: Option<ContentMeta>,
     /// The request body's share of the request memory
-    /// ([`request_memory`]): released when the last copy of the meta drops —
-    /// when the request's audit is done, the captured content with it.
-    pub request_memory: Option<Arc<crate::memory_budget::Hold>>,
+    /// ([`request_memory`]): held by every copy of the meta and, from when its
+    /// audit record is handed to the audit channel, by the record, until the
+    /// outbox has stored the record's content or the record is lost.
+    pub request_memory: Option<request_memory::SharedHold>,
     /// When the gateway started forwarding: the start of both latencies, so
     /// any hold for capacity counts in them (and in `queue_wait_ms`).
     pub request_started_at: std::time::Instant,
@@ -1122,17 +1124,8 @@ async fn proxy_handler_inner(
         state.proxy_stats.inc_http11();
     }
 
-    // Log path with key redacted for /fwd/ routes.
-    let log_path = if path.starts_with("/fwd/") {
-        // /fwd/{key}/v1/... → /fwd/[redacted]/v1/...
-        if let Some(rest) = path.splitn(4, '/').nth(3) {
-            format!("/fwd/[redacted]/{rest}")
-        } else {
-            "/fwd/[redacted]".to_string()
-        }
-    } else {
-        path.clone()
-    };
+    // Log path with key redacted for /fwd/ routes (the one redactor).
+    let log_path = vendor_channel::redact_fwd_path(&path);
     tracing::info!(path = %log_path, "proxy_handler invoked");
 
     // 3. Detect client API version from path (needed for error audit records)
@@ -2300,7 +2293,8 @@ async fn proxy_handler_inner(
     // request again (its intercept bindings), nothing re-encodes the body
     // from here: its share shrinks to what the answer keeps.
     if intercept_bindings.is_empty() {
-        request_memory::forwarded(&mut body_hold, body_bytes.len());
+        let messages = content_meta.as_ref().map_or(0, |c| c.link_hashes.len());
+        request_memory::forwarded(&mut body_hold, body_bytes.len(), messages);
     }
     // The client's bytes are not read again: the parsed request and the
     // captured content are what the answer keeps.
@@ -2346,7 +2340,7 @@ async fn proxy_handler_inner(
         program_outcomes: std::mem::take(&mut program_outcomes),
         flags,
         content: content_meta,
-        request_memory: Some(Arc::new(body_hold)),
+        request_memory: Some(request_memory::shared(body_hold)),
         request_started_at,
         estimated_input_tokens,
         upstream_server_id: actual_target.upstream_server_id.clone(),
@@ -2502,6 +2496,7 @@ async fn proxy_handler_inner(
         answer_prefix_echo,
         upstream_chat_cap_field: actual_target.chat_cap_field(),
         upstream_facts: actual_target.translation_facts(),
+        upstream_transport: actual_target.transport,
         context_window: actual_target.context_window,
         max_output_tokens: max_out,
         client_context_window: actual_target.client_context_window,
@@ -2520,7 +2515,9 @@ async fn proxy_handler_inner(
             .map(|c| if c.bypass { "bypass" } else { "miss" }),
         cache_store: cache_ctx
             .as_ref()
-            .filter(|c| c.should_store() && !failed_over)
+            // A sign-in target's answer is one subscriber's: never stored,
+            // whatever the route's cache policy says.
+            .filter(|c| c.should_store() && !failed_over && actual_target.transport.sign_in().is_none())
             .map(|c| crate::pipeline::response_pipeline::CacheStoreTarget {
                 key: c.key.clone(),
                 ttl: c.policy.ttl(),
@@ -2727,6 +2724,41 @@ pub async fn render_model_list_errors(
     crate::error::envelope::render_as(grammar, next.run(req).await)
 }
 
+/// The grammars a call reading a `/v1/models` list in `grammar` could be
+/// made in. The OpenAI shape is read by Chat Completions and Responses clients
+/// alike, so it lists what a call in either grammar could reach.
+fn model_list_callers(grammar: ApiVersion) -> &'static [ApiVersion] {
+    match grammar {
+        ApiVersion::AnthropicMessages => &[ApiVersion::AnthropicMessages],
+        _ => &[ApiVersion::ChatCompletions, ApiVersion::Responses],
+    }
+}
+
+/// The pass-through whose sign-in backend answers this key's `/v1/models`
+/// itself, if any: the entry the request's call would select
+/// ([`routing::select_byok_passthrough`] from the origin host and each grammar
+/// reading the list), when its backend relays its own model list and speaks
+/// that grammar.
+fn sign_in_model_list_source<'u>(
+    user: &'u auth::UserContext,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<&'u crate::config::model_map::ByokPassthrough>, AppError> {
+    // The request's credential is relayed to the sign-in backend only when it
+    // belongs to it beyond doubt: the request names that pass-through's host,
+    // or the key holds that one pass-through alone. Never inferred from the
+    // listing's grammar — a key holding several pass-throughs and naming none
+    // is answered from the gateway's own list, so another provider's key is
+    // never sent to a sign-in backend.
+    let origin_host = routing::origin_host(headers, user)?;
+    let set = &user.byok_passthrough;
+    let owner = match origin_host {
+        Some(host) => routing::passthroughs_for_host(set, host).next(),
+        None if set.len() == 1 => set.first(),
+        None => None,
+    };
+    Ok(owner.filter(|pt| pt.transport.sign_in().is_some_and(|backend| backend.relays_model_list)))
+}
+
 /// Models endpoint — returns available model aliases for the authenticated user.
 /// OpenAI-compatible format for client discovery.
 pub async fn models_handler(
@@ -2746,13 +2778,7 @@ pub async fn models_handler(
     let mut models: Vec<serde_json::Value> = Vec::new();
 
     let grammar = model_list_grammar(&headers);
-    // The OpenAI shape is read by Chat Completions and Responses clients alike,
-    // so it lists what a call in either grammar could reach.
-    let callers: &[ApiVersion] = match grammar {
-        ApiVersion::AnthropicMessages => &[ApiVersion::AnthropicMessages],
-        _ => &[ApiVersion::ChatCompletions, ApiVersion::Responses],
-    };
-    let entries = resolved_entries(&ctx.user, callers, &headers)?;
+    let entries = resolved_entries(&ctx.user, model_list_callers(grammar), &headers)?;
 
     if grammar == ApiVersion::AnthropicMessages {
         let response = serde_json::json!({
@@ -3131,16 +3157,47 @@ pub async fn fwd_count_tokens_handler(
 
 /// BYOK forward-auth models handler — authenticates from path key.
 ///
-/// Replaces the request's auth header with the path key before delegating,
-/// since the original header contains the client's upstream credential.
+/// When the pass-through this request's call would reach is a sign-in backend
+/// that publishes its own catalogue ([`sign_in_model_list_source`]), the list
+/// is that backend's, relayed with the client's own credential
+/// ([`client::UpstreamClient::relay_model_list`]): the client reads it in the
+/// backend's shape. Otherwise the request's auth header is replaced with the
+/// path key — the original holds the client's upstream credential — and the
+/// gateway's own list answers.
 pub async fn fwd_models_handler(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(key): axum::extract::Path<String>,
     req: Request<Body>,
 ) -> Result<Response, AppError> {
-    let _user = auth::authenticate_forward(&key, &state.tenant_registry.load())?;
+    let ctx = auth::authenticate_forward(&key, &state.tenant_registry.load())?;
+    if let Some(pt) = sign_in_model_list_source(&ctx.user, req.headers())? {
+        // No credential of the client's own: the relay refuses it by name.
+        let fwd_auth = extract_forward_auth_context(req.headers(), None).ok();
+        let relayed = state
+            .http_client
+            .relay_model_list(
+                client::UpstreamEndpoint { url: &pt.upstream_url, api_key: "", transport: pt.transport },
+                req.headers(),
+                req.uri().query(),
+                fwd_auth.as_ref(),
+            )
+            .await?;
+        return Ok(relayed_model_list_response(relayed));
+    }
     let req = inject_path_key_as_auth(req, &key);
     models_handler(State(state), req).await
+}
+
+/// The client's answer for a relayed model list: the backend's status and
+/// body, typed JSON — the body was checked to be JSON, so a content type the
+/// backend did not state as JSON is not repeated.
+fn relayed_model_list_response(relayed: client::RelayedModelList) -> Response {
+    let status = StatusCode::from_u16(relayed.status).unwrap_or(StatusCode::OK);
+    let content_type = relayed
+        .content_type
+        .filter(|v| v.to_str().is_ok_and(|t| t.trim_start().to_ascii_lowercase().starts_with("application/json")))
+        .unwrap_or_else(|| axum::http::HeaderValue::from_static("application/json"));
+    (status, [(axum::http::header::CONTENT_TYPE, content_type)], relayed.body).into_response()
 }
 
 /// Replace the request's auth header with the path key so downstream handlers

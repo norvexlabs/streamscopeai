@@ -1613,11 +1613,16 @@ pub async fn probe_engine(
     // Presented the way the gateways present it: the server's own credential,
     // as a bearer token, on the default transport only — a cloud transport
     // signs per request and fronts no engine publishing these gauges.
-    let credential = if UpstreamTransport::from_str_relaxed(&facts.transport) == UpstreamTransport::Default {
+    let transport = UpstreamTransport::from_str_relaxed(&facts.transport);
+    let credential = if transport == UpstreamTransport::Default {
         super::upstreams::decrypt_server_key(facts.encrypted_key.clone())?
     } else {
         None
     };
+    // A sign-in backend is a vendor's own service, reached only with a
+    // client's sign-in: it fronts no engine, and nothing is sent to it but
+    // that client's own requests.
+    let sign_in = transport.pass_through_only();
     let client = super::upstreams::upstream_probe_client().map_err(|e| {
         tracing::error!("build engine-probe client: {e}");
         ApiError::bad_gateway("The gateway could not build an HTTPS client for the engine probe.")
@@ -1648,6 +1653,10 @@ pub async fn probe_engine(
             };
             if refused {
                 probe.reason = Some("is internal and not on the platform's llm egress list".to_string());
+                return probe;
+            }
+            if sign_in {
+                probe.reason = Some("is a vendor sign-in service, which publishes no engine gauges".to_string());
                 return probe;
             }
             let mut request = client.get(&metrics_url).timeout(timeout);
@@ -1917,6 +1926,35 @@ pub async fn get_membership(
 #[cfg(test)]
 mod tests {
     use super::suggested_max_in_flight;
+
+    use super::{refuse_unless_replicable, ServerFacts};
+    use streamscope_core::config::upstream_transport::UpstreamTransport;
+
+    fn facts(transport: UpstreamTransport, byok: bool) -> ServerFacts {
+        ServerFacts {
+            provider: "openai".to_string(),
+            upstream_api_format: "responses".to_string(),
+            chat_endpoint_path: None,
+            transport: transport.as_str().to_string(),
+            encrypted_key: None,
+            byok,
+            auto_sync_enabled: false,
+            enabled: true,
+        }
+    }
+
+    /// Only a managed default-transport server takes a second endpoint; a
+    /// sign-in backend has exactly one, whichever way the row reads.
+    #[test]
+    fn only_a_managed_default_server_has_replicas() {
+        assert!(refuse_unless_replicable(&facts(UpstreamTransport::Default, false)).is_ok());
+        assert!(refuse_unless_replicable(&facts(UpstreamTransport::Default, true)).is_err());
+        for t in UpstreamTransport::ALL.into_iter().filter(|t| *t != UpstreamTransport::Default) {
+            assert!(refuse_unless_replicable(&facts(t, false)).is_err(), "{t}");
+            assert!(refuse_unless_replicable(&facts(t, true)).is_err(), "{t}");
+        }
+        assert!(refuse_unless_replicable(&facts(UpstreamTransport::ChatgptCodex, true)).is_err());
+    }
 
     #[test]
     fn the_suggested_limit_splits_the_engines_peak_between_the_gateways() {

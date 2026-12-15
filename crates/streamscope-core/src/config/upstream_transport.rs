@@ -50,6 +50,116 @@ const VERTEX_OPENAI_SEGMENT: &str = "/endpoints/openapi";
 /// dialect of their own — a protocol concern, not a carrier one.
 const VERTEX_GEMINI_PUBLISHER: &str = "google";
 
+/// A vendor backend a client reaches with its OWN sign-in (a subscription or
+/// account login, not an API key), carried by the gateway as a pass-through.
+///
+/// One row per backend; the proxy reads the row at the few points where such a
+/// backend differs from an API endpoint (the URL, the headers relayed each way,
+/// the model list, the write-time refusal of a stored credential), so a second
+/// vendor is a second row, not a second code path. What a row can express is
+/// "the same wire at a different address, with account headers": a backend that
+/// wraps the body in an envelope of its own is outside it.
+///
+/// Invariants to preserve: a sign-in backend is a pass-through ONLY — a stored
+/// credential on it would share one person's subscription with every caller —
+/// and it is reached natively, never as a translation target, so another
+/// client's request is never billed to someone's subscription.
+#[derive(Debug)]
+pub struct SignInBackend {
+    /// The protocol a client speaks to it ([`ApiVersion::as_str`] spelling); a
+    /// request in any other protocol is refused, never translated onto it.
+    ///
+    /// [`ApiVersion::as_str`]: crate::api::sse::ApiVersion::as_str
+    pub protocol: &'static str,
+    /// The canonical paths it serves, each with the vendor path it maps to
+    /// under the provider's base URL. Every other canonical path is refused.
+    pub paths: &'static [(&'static str, &'static str)],
+    /// The hosts its base URL may name, exactly …
+    pub exact_hosts: &'static [&'static str],
+    /// … or by a dot-anchored suffix (regional and government hosts).
+    pub host_suffixes: &'static [&'static str],
+    /// Client request headers naming WHOSE account is used, forwarded beside
+    /// the client's own credential and never otherwise.
+    pub account_headers: &'static [&'static str],
+    /// Client request headers the backend reads beside the body — the
+    /// client's identity, its session and the conversation's continuity —
+    /// forwarded beside the client's own credential and never otherwise. A
+    /// header that changes the SHAPE of the answer (fields left out of the
+    /// stream) is never one: the gateway parses the answer.
+    pub continuity_headers: &'static [&'static str],
+    /// Upstream response headers relayed to the client, by exact name …
+    pub response_headers: &'static [&'static str],
+    /// … or by prefix (a header family the client discovers by name).
+    pub response_header_prefixes: &'static [&'static str],
+    /// Whether `GET /models` is relayed from the backend (its own catalogue
+    /// shape, which the client reads) instead of answered from the gateway's
+    /// list.
+    pub relays_model_list: bool,
+}
+
+impl SignInBackend {
+    /// Whether the upstream response header `name` (lowercase) is relayed to
+    /// the client.
+    pub fn relays_response_header(&self, name: &str) -> bool {
+        self.response_headers.contains(&name) || self.response_header_prefixes.iter().any(|p| name.starts_with(p))
+    }
+
+    /// The vendor path a canonical path maps to, or `None` when the backend
+    /// does not serve it.
+    pub fn vendor_path(&self, canonical: &str) -> Option<&'static str> {
+        self.paths.iter().find(|(c, _)| *c == canonical).map(|(_, v)| *v)
+    }
+
+    /// Whether `host` is one of the backend's hosts. Exact or dot-anchored
+    /// suffix match on the lowercased host, so `chatgpt.com.example` and
+    /// `evilchatgpt.com` are not.
+    pub fn admits_host(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.exact_hosts.contains(&host.as_str())
+            || self.host_suffixes.iter().any(|suffix| host.ends_with(suffix) && host.len() > suffix.len())
+    }
+
+    /// Whether `url` is an https URL on one of the backend's hosts, with no
+    /// credentials in it — the only base URL a provider on this backend may
+    /// hold. The host is what keeps a sign-in on its vendor; a port on that
+    /// host reaches the same vendor, so it is not restricted.
+    pub fn admits_url(&self, url: &str) -> bool {
+        url::Url::parse(url).is_ok_and(|u| {
+            u.scheme() == "https"
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.host_str().is_some_and(|h| self.admits_host(h))
+        })
+    }
+}
+
+/// The ChatGPT backend Codex reaches with a ChatGPT sign-in. Its shape is
+/// read from the Codex source (no public reference exists): Responses at
+/// `{base}/responses`, Codex's model catalogue at `{base}/models`; the sign-in
+/// names its workspace in `chatgpt-account-id` (and FedRAMP accounts add
+/// `x-openai-fedramp`); `x-codex-turn-state` is set by the backend on a
+/// response and echoed by the client on its next request; the client's
+/// identity and session (`originator`, `session-id`, `thread-id`,
+/// `x-openai-subagent`) travel as Codex sends them (`core/src/client.rs`,
+/// `codex-api/src/endpoint/responses.rs`), but not the headers that make the
+/// backend leave fields out of its stream (`x-codex-exclude*`,
+/// `x-openai-internal-codex-responses-lite`), since the gateway parses it. The
+/// backend's rate-limit state comes back in the `x-codex-` header families
+/// (`codex-api/src/rate_limits.rs`), its model and reasoning flags in
+/// `openai-model` / `x-reasoning-included` (`codex-api/src/sse/responses.rs`).
+/// Hosts: the set the client itself treats as ChatGPT's, minus staging.
+pub const CHATGPT_CODEX: SignInBackend = SignInBackend {
+    protocol: "responses",
+    paths: &[("/v1/responses", "/responses"), ("/v1/models", "/models")],
+    exact_hosts: &["chatgpt.com", "chat.openai.com"],
+    host_suffixes: &[".chatgpt.com"],
+    account_headers: &["chatgpt-account-id", "x-openai-fedramp"],
+    continuity_headers: &["x-codex-turn-state", "originator", "session-id", "thread-id", "x-openai-subagent"],
+    response_headers: &["x-reasoning-included", "openai-model"],
+    response_header_prefixes: &["x-codex-"],
+    relays_model_list: true,
+};
+
 /// How the gateway carries a request to one upstream server.
 ///
 /// The serde spellings are pinned explicitly rather than derived: the same
@@ -85,6 +195,10 @@ pub enum UpstreamTransport {
     /// access token minted from a stored service-account key.
     #[serde(rename = "google_vertex")]
     GoogleVertex,
+    /// The ChatGPT backend Codex signs in to ([`CHATGPT_CODEX`]): a
+    /// pass-through only, reached with the client's own ChatGPT sign-in.
+    #[serde(rename = "chatgpt_codex")]
+    ChatgptCodex,
 }
 
 impl UpstreamTransport {
@@ -100,6 +214,7 @@ impl UpstreamTransport {
             "azure_openai_entra" => Self::AzureOpenAiEntra,
             "aws_bedrock" => Self::AwsBedrock,
             "google_vertex" => Self::GoogleVertex,
+            "chatgpt_codex" => Self::ChatgptCodex,
             other => {
                 tracing::warn!(
                     transport = other,
@@ -118,17 +233,37 @@ impl UpstreamTransport {
             Self::AzureOpenAiEntra => "azure_openai_entra",
             Self::AwsBedrock => "aws_bedrock",
             Self::GoogleVertex => "google_vertex",
+            Self::ChatgptCodex => "chatgpt_codex",
         }
     }
 
     /// Every transport an operator may choose, in menu order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Default,
         Self::AzureOpenAi,
         Self::AzureOpenAiEntra,
         Self::AwsBedrock,
         Self::GoogleVertex,
+        Self::ChatgptCodex,
     ];
+
+    /// The sign-in backend this transport carries, for the transports that
+    /// carry one. Every behaviour such a backend has that an API endpoint does
+    /// not is read from the returned row.
+    pub fn sign_in(&self) -> Option<&'static SignInBackend> {
+        match self {
+            Self::ChatgptCodex => Some(&CHATGPT_CODEX),
+            Self::Default | Self::AzureOpenAi | Self::AzureOpenAiEntra | Self::AwsBedrock | Self::GoogleVertex => {
+                None
+            }
+        }
+    }
+
+    /// Whether a server on this transport may only be a pass-through: it holds
+    /// no stored credential and carries the client's own.
+    pub fn pass_through_only(&self) -> bool {
+        self.sign_in().is_some()
+    }
 
     /// Whether this transport addresses the Azure Foundry v1 surface.
     pub fn is_azure(&self) -> bool {
@@ -155,7 +290,9 @@ impl UpstreamTransport {
     /// cannot check and one auto-sync must not run against, so this single
     /// answer gates all three rather than each site guessing.
     pub fn publishes_model_list(&self) -> bool {
-        !matches!(self, Self::GoogleVertex)
+        // A sign-in backend's catalogue is the client's own shape, relayed to
+        // the client ([`SignInBackend::relays_model_list`]), never discovered.
+        !matches!(self, Self::GoogleVertex | Self::ChatgptCodex)
     }
 
     /// Whether the stored credential is a JSON document the gateway mints
@@ -200,6 +337,7 @@ impl UpstreamTransport {
             // the body and `model` taken out of it — a protocol concern, not a
             // carrier one — so it is not offered here.
             Self::GoogleVertex => matches!(upstream_api_format, "chat_completions" | "google_gemini"),
+            Self::ChatgptCodex => upstream_api_format == CHATGPT_CODEX.protocol,
         }
     }
 
@@ -218,6 +356,13 @@ impl UpstreamTransport {
             Self::GoogleVertex => match canonical.strip_prefix("/v1/") {
                 Some(rest) => Cow::Owned(format!("{VERTEX_OPENAI_SEGMENT}/{rest}")),
                 None => Cow::Owned(format!("{VERTEX_OPENAI_SEGMENT}{canonical}")),
+            },
+            // A path the backend does not serve keeps its canonical spelling;
+            // the forward refuses it before a URL is built
+            // ([`SignInBackend::vendor_path`]).
+            Self::ChatgptCodex => match CHATGPT_CODEX.vendor_path(canonical) {
+                Some(vendor) => Cow::Borrowed(vendor),
+                None => Cow::Borrowed(canonical),
             },
         }
     }
@@ -241,7 +386,7 @@ impl UpstreamTransport {
                 let base = trim_base(base, &BEDROCK_BASE_SUFFIXES);
                 format!("{base}{BEDROCK_PREFIX}{canonical_path}")
             }
-            Self::GoogleVertex => {
+            Self::GoogleVertex | Self::ChatgptCodex => {
                 let base = base.trim_end_matches('/');
                 format!("{base}{}", self.upstream_path(canonical_path))
             }
@@ -271,7 +416,7 @@ impl UpstreamTransport {
             // transports refuse this protocol where it is set, so they never
             // reach here; concatenating verbatim keeps the default path's
             // long-standing behaviour byte-identical.
-            Self::Default | Self::AzureOpenAi | Self::AzureOpenAiEntra | Self::AwsBedrock => {
+            Self::Default | Self::AzureOpenAi | Self::AzureOpenAiEntra | Self::AwsBedrock | Self::ChatgptCodex => {
                 format!("{base}/v1beta/models/{encoded_model}:{action}{query}")
             }
         }
@@ -296,6 +441,9 @@ impl UpstreamTransport {
             // protocol-decided one, which would otherwise send the whole
             // service-account document in an `x-goog-api-key` header.
             Self::GoogleVertex => Some("authorization"),
+            // A sign-in is a bearer token; the client's own value is carried as
+            // sent.
+            Self::ChatgptCodex => Some("authorization"),
         }
     }
 }
@@ -479,6 +627,57 @@ mod tests {
         );
     }
 
+    /// The ChatGPT backend serves Responses and the model catalogue under its
+    /// base, without the canonical `/v1`; nothing else is mapped, so a path it
+    /// does not serve is caught by `vendor_path` before any URL is built.
+    #[test]
+    fn chatgpt_codex_maps_its_two_paths_and_no_other() {
+        let t = UpstreamTransport::ChatgptCodex;
+        let base = "https://chatgpt.com/backend-api/codex";
+        assert_eq!(t.upstream_url(base, "/v1/responses"), format!("{base}/responses"));
+        assert_eq!(t.upstream_url(&format!("{base}/"), "/v1/responses"), format!("{base}/responses"));
+        assert_eq!(t.upstream_url(base, "/v1/models"), format!("{base}/models"));
+        for unserved in ["/v1/chat/completions", "/v1/messages", "/v1/embeddings", "/v1/files", "/v1/responses/compact"] {
+            assert_eq!(CHATGPT_CODEX.vendor_path(unserved), None, "{unserved}");
+        }
+        assert_eq!(CHATGPT_CODEX.vendor_path("/v1/responses"), Some("/responses"));
+    }
+
+    /// The host set admits the backend's own hosts in any case and with a
+    /// trailing dot, and a dot-anchored subdomain — and nothing that merely
+    /// contains or extends one of them.
+    #[test]
+    fn chatgpt_codex_admits_its_hosts_and_no_lookalike() {
+        let b = &CHATGPT_CODEX;
+        for host in ["chatgpt.com", "ChatGPT.com", "chatgpt.com.", "gov.chatgpt.com", "eu.chatgpt.com", "chat.openai.com"] {
+            assert!(b.admits_host(host), "{host}");
+        }
+        for host in [
+            "chatgpt.com.example",
+            "evilchatgpt.com",
+            ".chatgpt.com",
+            "chatgpt-staging.com",
+            "openai.com",
+            "api.openai.com",
+            "chat.openai.com.example",
+            "",
+        ] {
+            assert!(!b.admits_host(host), "{host}");
+        }
+        assert!(b.admits_url("https://chatgpt.com/backend-api/codex"));
+        assert!(b.admits_url("https://gov.chatgpt.com/backend-api/codex"));
+        assert!(b.admits_url("https://chatgpt.com:8443/backend-api/codex"));
+        for url in [
+            "http://chatgpt.com/backend-api/codex",
+            "https://user:pw@chatgpt.com/backend-api/codex",
+            "https://chatgpt.com.example/backend-api/codex",
+            "https://api.openai.com/v1",
+            "not a url",
+        ] {
+            assert!(!b.admits_url(url), "{url}");
+        }
+    }
+
     #[test]
     fn wire_spellings_round_trip() {
         for t in UpstreamTransport::ALL {
@@ -506,6 +705,7 @@ mod tests {
         // surface, which is precisely what the protocol default already sends.
         assert_eq!(UpstreamTransport::AwsBedrock.raw_credential_header(), None);
         assert_eq!(UpstreamTransport::GoogleVertex.raw_credential_header(), Some("authorization"));
+        assert_eq!(UpstreamTransport::ChatgptCodex.raw_credential_header(), Some("authorization"));
 
         assert!(!UpstreamTransport::Default.owns_url());
         for t in UpstreamTransport::ALL.into_iter().filter(|t| *t != UpstreamTransport::Default) {
@@ -515,9 +715,10 @@ mod tests {
         for t in UpstreamTransport::ALL {
             assert_eq!(
                 t.publishes_model_list(),
-                t != UpstreamTransport::GoogleVertex,
+                !matches!(t, UpstreamTransport::GoogleVertex | UpstreamTransport::ChatgptCodex),
                 "{t}"
             );
+            assert_eq!(t.pass_through_only(), t == UpstreamTransport::ChatgptCodex, "{t}");
             assert_eq!(
                 t.credential_is_document(),
                 matches!(t, UpstreamTransport::AzureOpenAiEntra | UpstreamTransport::GoogleVertex),
@@ -550,6 +751,7 @@ mod tests {
             allowed(UpstreamTransport::GoogleVertex),
             ["chat_completions", "google_gemini"]
         );
+        assert_eq!(allowed(UpstreamTransport::ChatgptCodex), ["responses"]);
         // An unknown protocol is never carried by a transport that names its set.
         for t in UpstreamTransport::ALL.into_iter().filter(|t| *t != UpstreamTransport::Default) {
             assert!(!t.allows_format("converse"), "{t}");

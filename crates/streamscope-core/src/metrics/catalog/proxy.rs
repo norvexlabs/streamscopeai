@@ -112,6 +112,25 @@ pub const PROXY_REQUEST_MEMORY_REFUSALS_TOTAL: Family = Family {
     canonical: "Envoy overload manager: overload.<action>.active (requests refused)",
     ..P
 };
+/// The vendor side channels a client's own sign-in reaches through the gateway
+/// (`proxy::vendor_channel::CHANNELS`, same order).
+pub const VENDOR_CHANNELS: [&str; 1] = ["chatgpt"];
+/// How a vendor channel request ended (`proxy::vendor_channel::Outcome`, same
+/// order).
+pub const VENDOR_CHANNEL_OUTCOMES: [&str; 5] = ["forwarded", "stubbed", "refused", "unmatched", "upstream_error"];
+pub const PROXY_VENDOR_CHANNEL_REQUESTS_TOTAL: Family = Family {
+    name: "streamscope_proxy_vendor_channel_requests_total",
+    kind: Kind::Counter,
+    unit: "requests",
+    help: "Requests a client's own vendor sign-in sent to the vendor side channel instead of the vendor, by channel and outcome: forwarded (a listed call relayed to the vendor and answered), stubbed (answered by the gateway itself), refused (a call the gateway lists as refused, an unusable key or a malformed request; answered 403 or 400), unmatched (a call the gateway does not list; answered 403 — a client release calling its vendor for something new), upstream_error (the vendor failed or refused a relayed call).",
+    labels: &[
+        Label { name: "channel", values: &VENDOR_CHANNELS },
+        Label { name: "outcome", values: &VENDOR_CHANNEL_OUTCOMES },
+    ],
+    category: RequestLifecycle,
+    canonical: "Envoy: cluster.<name>.upstream_rq_total, with RBAC's denied counts (rbac.denied)",
+    ..P
+};
 pub const PROXY_ACTIVE_STREAMS: Family = Family {
     name: "streamscope_proxy_active_streams",
     unit: "streams",
@@ -846,6 +865,7 @@ pub const PROXY_FAMILIES: &[Family] = &[
     PROXY_REQUEST_MEMORY_HELD_BYTES,
     PROXY_REQUEST_MEMORY_LIMIT_BYTES,
     PROXY_REQUEST_MEMORY_REFUSALS_TOTAL,
+    PROXY_VENDOR_CHANNEL_REQUESTS_TOTAL,
     PROXY_ACTIVE_STREAMS,
     PROXY_OVERHEAD_SECONDS,
     PROXY_REQUEST_DURATION_SECONDS,

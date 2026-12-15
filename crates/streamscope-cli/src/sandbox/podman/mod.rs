@@ -1634,6 +1634,7 @@ mod tests {
         let mut with = spec(vec![]);
         with.tool_clients.push(crate::sandbox::ToolClient {
             client_id: "open-code-review".into(),
+            sign_in: false,
             profile: crate::sandbox::profiles::agent_for("open-code-review").unwrap(),
             files: vec![config.clone()],
             home_files: vec![home_file(config.clone())],

@@ -483,7 +483,12 @@ async fn the_query_parameter_is_read_as_a_credential_on_the_gemini_surface_only(
 /// onward. That makes its fence load-bearing in the same way the catch-all's is: a
 /// `/fwd/…` route that skipped the key check would be an open relay to the
 /// upstream. The whole family — the LLM protocols, Gemini, media, the catch-all,
-/// and the MCP mount — is refused when the path key resolves to nothing.
+/// the MCP mount and the vendor side channels — is refused when the path key
+/// resolves to nothing.
+///
+/// The vendor side channels refuse with 403, not 401: there the client's own
+/// vendor credential rides `Authorization`, and a 401 would make it re-run its
+/// sign-in renewal against the vendor.
 #[tokio::test]
 async fn the_byok_forward_surface_is_fenced() {
     let rig = rig();
@@ -498,6 +503,9 @@ async fn the_byok_forward_surface_is_fenced() {
         // The BYOK catch-all — an unmatched /fwd/{key}/v1/* path.
         "/fwd/sk-does-not-exist/v1/some/unmatched/passthrough",
         "/fwd/sk-does-not-exist/mcp/web",
+        // A vendor side channel — a forwarded path and a stubbed one.
+        "/fwd/sk-does-not-exist/vendor/chatgpt/backend-api/wham/usage",
+        "/fwd/sk-does-not-exist/vendor/chatgpt/backend-api/ps/plugins/installed",
     ] {
         let resp = rig
             .app
@@ -505,11 +513,19 @@ async fn the_byok_forward_surface_is_fenced() {
             .oneshot(json_post(uri, None))
             .await
             .expect("router responds");
-        assert_eq!(
-            resp.status(),
-            StatusCode::UNAUTHORIZED,
-            "{uri} must not forward on an unresolvable key"
-        );
+        let vendor = uri.contains("/vendor/");
+        let expected = if vendor { StatusCode::FORBIDDEN } else { StatusCode::UNAUTHORIZED };
+        assert_eq!(resp.status(), expected, "{uri} must not forward on an unresolvable key");
+        if vendor {
+            // The refusal is the key's, not the path's: the key is checked first.
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("error body is JSON");
+            assert_eq!(
+                parsed["error"]["message"].as_str(),
+                Some("this gateway key cannot use the vendor channel"),
+                "{uri}"
+            );
+        }
     }
 }
 
@@ -1065,8 +1081,65 @@ fn publish_mcp_tenant(rig: &TestRig) {
     for (key, forward_auth) in [("sk-route", false), ("vk-pass", true)] {
         cfg.keys.insert(streamscope_core::auth::virtual_key::key_digest(key), Arc::new(user(forward_auth)));
     }
+    // A forward key bound to a ChatGPT sign-in pass-through (the vendor
+    // channel serves this key alone).
+    let mut signin = user(true);
+    signin.byok_passthrough = vec![streamscope_core::config::model_map::ByokPassthrough {
+        provider: "chatgpt".into(),
+        upstream_url: "https://chatgpt.com/backend-api/codex".into(),
+        upstream_api_format: Some("responses".into()),
+        chat_endpoint_path: None,
+        transport: streamscope_core::config::upstream_transport::UpstreamTransport::ChatgptCodex,
+        downstream_provider_id: uuid::Uuid::new_v4().to_string(),
+    }];
+    cfg.keys.insert(streamscope_core::auth::virtual_key::key_digest("vk-signin"), Arc::new(signin));
     let registry = Registry::new(std::collections::HashMap::from([(TenantId(tenant), Arc::new(cfg))]));
     streamscope_core::config::publish(&rig.state.tenant_registry, registry);
+}
+
+/// The vendor side channel serves only a forward key bound to an enabled
+/// sign-in pass-through on its backend, and refuses with 403, never 401: for
+/// that key a stubbed path is answered, an unlisted one refused as unlisted, a
+/// listed one refused as listed, and a forwarded call with no vendor credential
+/// refused before anything leaves; a gateway key, a forward key bound to no
+/// such pass-through, and an unknown key are refused whatever the path.
+#[tokio::test]
+async fn the_vendor_channel_serves_only_a_sign_in_key_and_never_answers_401() {
+    let rig = rig();
+    publish_mcp_tenant(&rig);
+    let get = |uri: String| Request::builder().method("GET").uri(uri).body(Body::empty()).expect("well-formed request");
+    let base = |key: &str| format!("/fwd/{key}/vendor/chatgpt/backend-api");
+    async fn answer(rig: &TestRig, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let resp = rig.app.clone().oneshot(req).await.expect("router responds");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("read body");
+        (status, serde_json::from_slice(&bytes).expect("a JSON body"))
+    }
+    let key = "vk-signin";
+    let (status, body) = answer(&rig, get(format!("{}/ps/plugins/installed", base(key)))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["plugins"], serde_json::json!([]));
+    let (status, body) = answer(&rig, get(format!("{}/ps/apps/batch", base(key)))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["message"].as_str(), Some("the gateway does not list this vendor call"));
+    let (status, body) = answer(&rig, get(format!("{}/ps/mcp", base(key)))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["message"].as_str(), Some("the gateway does not relay this vendor call"));
+    let (status, body) = answer(&rig, get(format!("{}/wham/usage", base(key)))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["message"].as_str(), Some("the request carries no vendor credential"));
+
+    for (key, message) in [
+        ("sk-route", "this gateway key cannot use the vendor channel"),
+        ("sk-unknown", "this gateway key cannot use the vendor channel"),
+        ("vk-pass", "no pass-through of this key for this vendor serves the request"),
+    ] {
+        for path in ["ps/plugins/installed", "wham/usage", "ps/mcp"] {
+            let (status, body) = answer(&rig, get(format!("{}/{path}", base(key)))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{key} {path}");
+            assert_eq!(body["error"]["message"].as_str(), Some(message), "{key} {path}");
+        }
+    }
 }
 
 /// A JSON POST to `uri`, with `key` as its bearer when given.

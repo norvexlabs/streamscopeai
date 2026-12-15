@@ -20,6 +20,7 @@
     providerPublishesModelList,
     seedFor,
     transportOwnsUrl,
+    transportPassThroughOnly,
     urlRequired,
     type ProviderSeeds,
     type ServerForm,
@@ -288,7 +289,7 @@
       {/if}
       <FormField label="Transport" for="wiz-transport">
         <SelectInput id="wiz-transport" value={form.transport} onchange={(e) => pickTransport((e.currentTarget as HTMLSelectElement).value)}>
-          {#each UPSTREAM_TRANSPORTS as t (t.value)}<option value={t.value}>{t.label}</option>{/each}
+          {#each UPSTREAM_TRANSPORTS as t (t.value)}<option value={t.value} disabled={!byok && transportPassThroughOnly(t.value)}>{t.label}</option>{/each}
         </SelectInput>
         <TransportHelp transport={form.transport} />
       </FormField>

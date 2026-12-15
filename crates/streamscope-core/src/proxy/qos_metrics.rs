@@ -2435,16 +2435,16 @@ vllm:cache_config_info{block_size=\"16\",cache_dtype=\"auto\",num_gpu_blocks=\"2
     fn a_cloud_transports_credential_is_never_replayed_onto_a_metrics_read() {
         // Azure, Bedrock and Vertex sign or mint per request from a stored
         // document; a static header built out of one is not that credential,
-        // and none of them publishes these gauges anyway.
+        // and none of them publishes these gauges anyway. A sign-in backend
+        // holds no credential of its own at all. Every non-default transport,
+        // so one added later is covered.
         let mut cfg = crate::config::TenantConfig::default();
         let server = Uuid::new_v4();
         server_with_credential(&mut cfg, server);
-        for transport in [
-            crate::config::upstream_transport::UpstreamTransport::AzureOpenAi,
-            crate::config::upstream_transport::UpstreamTransport::AzureOpenAiEntra,
-            crate::config::upstream_transport::UpstreamTransport::AwsBedrock,
-            crate::config::upstream_transport::UpstreamTransport::GoogleVertex,
-        ] {
+        for transport in crate::config::upstream_transport::UpstreamTransport::ALL
+            .into_iter()
+            .filter(|t| *t != crate::config::upstream_transport::UpstreamTransport::Default)
+        {
             for c in cfg.endpoints.read_credentials.values_mut() {
                 c.transport = transport;
             }

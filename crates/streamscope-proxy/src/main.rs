@@ -786,6 +786,7 @@ async fn metrics_handler(
         &stats::UpstreamGauges::read(&m.app.dispatch_gate, &m.app.tenant_registry.load(), &m.app.circuit_breaker),
     );
     stats::render_request_memory_prometheus(&mut buf);
+    proxy::vendor_channel::render_prometheus(&mut buf);
     stats::render_web_prometheus(&mut buf);
     let detector = &m.app.session_detector;
     let (cumulative, reported, authoritative) = m.app.usage.counter_counts();
@@ -1021,6 +1022,13 @@ fn canonical_fwd_endpoint(tail: &str) -> Option<String> {
     if t == "mcp" || t.starts_with("mcp/") {
         return None;
     }
+    // Vendor side channels (`/fwd/{key}/vendor/{channel}/…`) are matched by
+    // their own closed allowlist on the path as sent; a vendor path ending in
+    // a known verb (`…/responses`, `…/models`) must never be rewritten into a
+    // proxy handler.
+    if t == "vendor" || t.starts_with("vendor/") {
+        return None;
+    }
     // Gemini keeps its whole `v1beta/models/{model}:verb` shape (variable segment);
     // anchor on a `/` boundary. The bare `…/v1beta/models` ListModels endpoint is
     // Gemini-format, so leave it untouched rather than fold it into the OpenAI list.
@@ -1231,6 +1239,12 @@ fn build_app(
         .route_layer(hold())
         .route_layer(observe(outcome::Surface::Llm))
         .merge(media_routes)
+        // Vendor side channels: a client's own vendor sign-in reaches its
+        // vendor's side calls (quota, account checks, plugin catalogues)
+        // through a closed allowlist. Any method — the rules decide, and every
+        // refusal is a 403, never a 401. No audit hold or body deadline: no
+        // body is read and no audit record is written.
+        .route("/fwd/{key}/vendor/{channel}/{*path}", any(proxy::vendor_channel::vendor_channel_handler))
         .route("/health", get(proxy::health_check))
         .route("/ready", get(proxy::readiness_check))
         .with_state(state.clone());
@@ -1416,6 +1430,9 @@ mod tests {
         assert_eq!(canonical_fwd_path("/fwd/vk-x/mcp/models"), None);
         assert_eq!(canonical_fwd_path("/fwd/vk-x/mcp/messages"), None);
         assert_eq!(canonical_fwd_path("/fwd/vk-x/mcp/chat/completions"), None);
+        // Vendor side-channel paths ending in a known verb are never rewritten.
+        assert_eq!(canonical_fwd_path("/fwd/vk-x/vendor/chatgpt/backend-api/codex/responses"), None);
+        assert_eq!(canonical_fwd_path("/fwd/vk-x/vendor/chatgpt/backend-api/models"), None);
         // Gemini ListModels is Gemini-format — not the OpenAI /v1/models list.
         assert_eq!(canonical_fwd_path("/fwd/vk-x/v1beta/models"), None);
         assert_eq!(canonical_fwd_path("/fwd/vk-x/base/v1beta/models"), None);

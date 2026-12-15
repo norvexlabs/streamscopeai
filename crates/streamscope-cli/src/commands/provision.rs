@@ -1370,6 +1370,9 @@ pub(crate) fn provision_one(
         // returns (it owns the per-group context); these are placeholders.
         mode: "gateway".to_string(),
         provider_id: None,
+        // The server says whether the bound downstream is a sign-in
+        // pass-through; every other config has no sign-in to renew.
+        sign_in: matches!(cb.placeholders.get("sign_in"), Some(Value::Bool(true))),
         key_id: None,
         mcp_server_ids: Vec::new(),
         // Each written local server's entries, by slug; the orchestrator
@@ -3994,6 +3997,7 @@ mod scope_split_tests {
             local_mcp: Default::default(),
             mcp_disabled: Default::default(),
             usable_as_tool: false,
+            vendor_channels: Vec::new(),
             body: String::new(),
         }
     }
@@ -5151,6 +5155,7 @@ mod splice_tests {
             local_mcp: Default::default(),
             mcp_disabled: Default::default(),
             usable_as_tool: false,
+            vendor_channels: Vec::new(),
             body: String::new(),
         }
     }
@@ -5377,6 +5382,7 @@ mod group_tests {
                 files: vec![],
                 last_provisioned: chrono::Utc::now(),
                 launch_command: None,
+                sign_in: false,
                 usable_as_tool: false,
             }],
             ..Default::default()

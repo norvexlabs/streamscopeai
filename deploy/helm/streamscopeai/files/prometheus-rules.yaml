@@ -291,6 +291,14 @@ groups:
           summary: "Web fetches refused for memory on {{ $labels.instance }} ({{ $labels.reason }})"
           description: "{{ $value | humanize }} web fetches were refused in 15 minutes because the fetch memory budget (WEB_FETCH_MEMORY_MIB) was busy or too small for the page."
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopewebfetchmemoryrefusals"
+      - alert: "StreamscopeVendorChannelUnmatched"
+        expr: "sum by (job, instance, channel) (increase(streamscope_proxy_vendor_channel_requests_total{outcome=\"unmatched\"}[15m])) > 0"
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "Unlisted {{ $labels.channel }} vendor calls on {{ $labels.instance }}"
+          description: "{{ $value | humanize }} calls on the {{ $labels.channel }} vendor side channel named a path the gateway does not list, in 15 minutes: a client release calls its vendor for something new. They were refused (403)."
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopevendorchannelunmatched"
       - alert: "StreamscopeGatewayMemoryNearLimit"
         expr: "streamscope_proxy_memory_working_set_bytes / streamscope_proxy_memory_limit_bytes > 0.9"
         for: "10m"

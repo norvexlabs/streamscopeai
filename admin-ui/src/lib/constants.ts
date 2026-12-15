@@ -21,6 +21,7 @@ export const UPSTREAM_TRANSPORTS = [
   { value: 'azure_openai_entra', label: 'Azure OpenAI — Microsoft Entra ID' },
   { value: 'aws_bedrock', label: 'Amazon Bedrock — API key' },
   { value: 'google_vertex', label: 'Google Vertex AI — service account' },
+  { value: 'chatgpt_codex', label: 'ChatGPT sign-in (BYOK only)' },
 ];
 
 // Labels are message functions: the browse views render on the portal too.

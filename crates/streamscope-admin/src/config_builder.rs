@@ -207,6 +207,16 @@ pub async fn build_tenant_body(
     .fetch_all(&mut *conn)
     .await?;
     let model_mappings = bake_known_non_reasoners(model_mappings);
+    // The route writes refuse a route to a sign-in pass-through server; one
+    // stored before that rule is left out of every model map below, and named
+    // here so nothing is dropped silently.
+    for m in model_mappings.iter().filter(|m| m.transport.pass_through_only()) {
+        tracing::warn!(
+            route_id = %m.id,
+            tenant_id = %m.tenant_id,
+            "route points at a sign-in pass-through server and is not sent to the gateways — delete or re-point it"
+        );
+    }
 
     // Group routes by downstream provider_id for per-key model_map building.
     // We need provider_id→route mapping. Re-query to get provider_id per route.
@@ -483,6 +493,14 @@ pub async fn build_tenant_body(
     let build_model_map = |routes: &[&EdgeModelMapping]| -> ModelMap {
         let mut model_map = ModelMap::default();
         for m in routes {
+            // A sign-in backend is reached only by its own pass-through, with
+            // the client's own sign-in. Invariant: it is never a route's
+            // target — a route would carry other clients' requests (translated,
+            // or keyless) onto one person's subscription. Each such route is
+            // named once where the routes are read.
+            if m.transport.pass_through_only() {
+                continue;
+            }
             let model = if m.upstream_model.is_empty() {
                 m.alias.clone()
             } else {
@@ -572,10 +590,22 @@ pub async fn build_tenant_body(
                         Some(dp) => {
                             match byok_downstream_info.get(&dp).filter(|_| granted.contains(&dp)) {
                                 Some(pt) => {
-                                    let routes: Vec<&EdgeModelMapping> = routes_by_provider
+                                    let mut routes: Vec<&EdgeModelMapping> = routes_by_provider
                                         .get(&dp.to_string())
                                         .cloned()
                                         .unwrap_or_default();
+                                    // A sign-in pass-through carries no override:
+                                    // one would hand the member's sign-in to another
+                                    // server. The writes refuse them; one that
+                                    // predates the rule is left out here, logged.
+                                    if pt.transport.sign_in().is_some() && !routes.is_empty() {
+                                        tracing::warn!(
+                                            downstream_provider_id = %dp,
+                                            routes = routes.len(),
+                                            "override routes on a sign-in pass-through are not served"
+                                        );
+                                        routes.clear();
+                                    }
                                     (vec![dp], mcp_ids, build_model_map(&routes), vec![pt.clone()])
                                 }
                                 // Bound to a pass-through that is off → no LLM

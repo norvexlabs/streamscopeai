@@ -25,6 +25,12 @@
     <code>https://LOCATION-aiplatform.googleapis.com/v1/projects/PROJECT/locations/LOCATION</code> as the URL.
     Paste the service-account JSON key as the credential; the gateway exchanges it for an access token.
     Vertex publishes no model list the gateway can read, so add models by name.
+  {:else if transport === 'chatgpt_codex'}
+    ChatGPT's own backend, reached with each client's own ChatGPT sign-in (Codex signed in with ChatGPT).
+    Pass-through (BYOK) only: no credential is stored, since one would share a person's subscription with
+    every caller. The URL must be on a ChatGPT host (<code>https://chatgpt.com/backend-api/codex</code>, or a
+    regional or government workspace's own <code>chatgpt.com</code> host); it speaks Responses only and
+    publishes no model list the gateway reads.
   {:else}
     Standard endpoints take the canonical <code>/v1/…</code> paths with a bearer token.
   {/if}

@@ -283,6 +283,36 @@
       "unit": "requests"
     },
     {
+      "canonical": "Envoy: cluster.<name>.upstream_rq_total, with RBAC's denied counts (rbac.denied)",
+      "category": "request_lifecycle",
+      "dashboard_omitted": null,
+      "help": "Requests a client's own vendor sign-in sent to the vendor side channel instead of the vendor, by channel and outcome: forwarded (a listed call relayed to the vendor and answered), stubbed (answered by the gateway itself), refused (a call the gateway lists as refused, an unusable key or a malformed request; answered 403 or 400), unmatched (a call the gateway does not list; answered 403 — a client release calling its vendor for something new), upstream_error (the vendor failed or refused a relayed call).",
+      "labels": [
+        {
+          "name": "channel",
+          "values": [
+            "chatgpt"
+          ]
+        },
+        {
+          "name": "outcome",
+          "values": [
+            "forwarded",
+            "stubbed",
+            "refused",
+            "unmatched",
+            "upstream_error"
+          ]
+        }
+      ],
+      "name": "streamscope_proxy_vendor_channel_requests_total",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "counter",
+      "unit": "requests"
+    },
+    {
       "canonical": "Envoy: downstream_rq_active",
       "category": "request_lifecycle",
       "dashboard_omitted": null,
