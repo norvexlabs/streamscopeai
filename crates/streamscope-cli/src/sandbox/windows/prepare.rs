@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use super::config_copy::Copied;
 use super::grants::{RunDirs, refused_root};
 use crate::sandbox::LaunchSpec;
-use crate::sandbox::profiles::AgentProfile;
+use crate::sandbox::profiles::{AgentProfile, WindowsConfig};
 use crate::sandbox::protect;
 
 /// What the host tells the setup.
@@ -42,13 +43,21 @@ pub struct Host<'a> {
     /// The folder the account's global git configuration holding that
     /// identity is placed in; `None`: none is.
     pub git_global: Option<&'a Path>,
+    /// The folder the copies of configuration folders are kept in
+    /// ([`copies_dir`]); `None`: not known, and a client handed a copy is
+    /// refused.
+    pub copies: Option<&'a Path>,
 }
 
 /// Adjust `spec` for the sandbox account and return what it must be granted:
 /// - each configuration variable of `agent`'s Windows column is set to its
 ///   value among the developer's folders, ahead of the run's own variables,
 ///   so a `--env` naming another value wins; the entry's folder under that
-///   value (created when absent) is the one granted and seeded;
+///   value (created when absent) is the one granted and seeded, its
+///   withheld folders (created when absent) denied. An entry kept as a copy
+///   names the copy instead, a `--env` naming the developer's folder too
+///   ([`config_folder`]): the copy is granted, and refreshed by the run
+///   ([`RunDirs::copies`]);
 /// - the seed: each `(file, key)` in the first of those folders gets `key`
 ///   set to `true` when absent;
 /// - the column's arguments go before the client's own;
@@ -75,34 +84,44 @@ pub fn prepare(spec: &mut LaunchSpec, agent: Option<&AgentProfile>, host: &Host)
     let mut dirs = RunDirs::default();
     if let Some(agent) = agent {
         let mut defaults: Vec<(String, String)> = Vec::new();
+        let mut overridden: Vec<(String, String)> = Vec::new();
         for c in agent.windows_config {
             let var = c.var;
-            let value = match last(&spec.env, var) {
-                Some(given) => {
-                    let given = PathBuf::from(given);
-                    if !given.is_absolute() {
-                        bail!("{var}={} must name an absolute folder under the Windows sandbox", given.display());
-                    }
-                    given
+            let given = last(&spec.env, var).map(PathBuf::from);
+            if let Some(given) = given.as_deref().filter(|g| !g.is_absolute()) {
+                bail!("{var}={} must name an absolute folder under the Windows sandbox", given.display());
+            }
+            let Some(at) = config_folder(c, given.as_deref(), host.profile, host.appdata, host.copies) else {
+                if c.copy.is_some() && host.copies.is_none() {
+                    bail!("{var}: the sandbox has no folder for its copy of {} on this computer", c.value);
                 }
-                None => {
-                    let Some(value) = anchored(c.value, host) else {
-                        bail!("{var}: the folder {} is not known on this computer", c.value);
-                    };
-                    defaults.push((var.to_string(), value.to_string_lossy().into_owned()));
-                    value
-                }
+                bail!("{var}: the folder {} is not known on this computer", c.value);
             };
-            let folder = in_folder(&value, c.granted);
+            let named = (var.to_string(), at.value.to_string_lossy().into_owned());
+            match &given {
+                None => defaults.push(named),
+                // A run naming the developer's folder is handed the copy.
+                Some(g) if g != &at.value => overridden.push(named),
+                Some(_) => {}
+            }
+            let folder = in_folder(&at.value, c.granted);
             // Refused before anything is created or seeded there, as the
             // grant would refuse it.
             if let Some(why) = refused_root(&folder.to_string_lossy(), &host.profile.to_string_lossy()) {
                 bail!("the Windows sandbox refuses the client's folder {}: {why}", folder.display());
             }
+            if at.copy_of.is_some() {
+                super::config_copy::forget_if_absent(&folder);
+            }
             std::fs::create_dir_all(&folder).with_context(|| format!("create {}", folder.display()))?;
+            if let (Some(source), Some(table)) = (at.copy_of, c.copy) {
+                dirs.copies.push(Copied { source: in_folder(&source, c.granted), copy: folder.clone(), table, tool: false });
+            }
+            withhold(c, &folder, &mut dirs)?;
             dirs.state.push(folder);
         }
         spec.env.splice(0..0, defaults);
+        spec.env.extend(overridden);
         if let Some(first) = dirs.state.first() {
             for (file, key) in agent.windows_seed {
                 seed(&first.join(file), key)?;
@@ -202,21 +221,43 @@ const OCR_ENDPOINT_VARS: [&str; 4] = ["OCR_LLM_URL", "OCR_LLM_TOKEN", "OCR_LLM_M
 fn reach_tools(spec: &mut LaunchSpec, host: &Host, dirs: &mut RunDirs) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut carried: Vec<(String, String)> = Vec::new();
+    let mut handed: Vec<(String, String)> = Vec::new();
     for tool in &spec.tool_clients {
         let column = tool.profile.windows_config;
-        let shared: Option<Vec<PathBuf>> = (!column.is_empty())
+        // Where the tool's own run would point each variable ([`config_folder`]).
+        let shared: Option<Vec<(&WindowsConfig, ConfigFolder)>> = (!column.is_empty())
             .then(|| {
                 column
                     .iter()
                     .map(|c| {
-                        let own = anchored(c.value, host)?;
+                        // The tool's own folder, named as its own run would
+                        // be handed it: the developer's folder of an entry
+                        // kept as a copy is the copy, as for the client.
                         let run = PathBuf::from(last(&spec.env, c.var)?);
-                        same_folder(&run, &own).then(|| in_folder(&own, c.granted))
+                        let at = config_folder(c, Some(&run), host.profile, host.appdata, host.copies)?;
+                        let own = config_folder(c, None, host.profile, host.appdata, host.copies)?;
+                        (at.copy_of.is_some() || same_folder(&run, &own.value)).then_some((c, own))
                     })
                     .collect()
             })
             .flatten();
-        if let Some(folders) = shared {
+        let shared = shared.map(|entries| {
+            let mut copies = Vec::new();
+            let folders: Vec<(&WindowsConfig, PathBuf)> = entries
+                .into_iter()
+                .map(|(c, at)| {
+                    let folder = in_folder(&at.value, c.granted);
+                    if let (Some(source), Some(table)) = (at.copy_of, c.copy) {
+                        super::config_copy::forget_if_absent(&folder);
+                        copies.push(Copied { source: in_folder(&source, c.granted), copy: folder.clone(), table, tool: true });
+                    }
+                    (c, folder)
+                })
+                .collect::<Vec<_>>();
+            (folders, copies)
+        });
+        if let Some((entries, copies)) = shared {
+            let folders: Vec<PathBuf> = entries.iter().map(|(_, f)| f.clone()).collect();
             // A tool the grant would refuse is left out, never the run.
             let profile = host.profile.to_string_lossy();
             if let Some((folder, why)) =
@@ -232,9 +273,24 @@ fn reach_tools(spec: &mut LaunchSpec, host: &Host, dirs: &mut RunDirs) -> Result
                 crate::ui::warn("", format_args!("{} is not given its folder {}: {e}", tool.client_id, folder.display()));
                 continue;
             }
+            // A tool's withheld folders are withheld as in its own run.
+            if let Some((folder, e)) = entries.iter().find_map(|(c, f)| withhold(c, f, dirs).err().map(|e| (f, e))) {
+                crate::ui::warn("", format_args!("{} is not given its folder {}: {e:#}", tool.client_id, folder.display()));
+                continue;
+            }
             for folder in folders {
                 if !dirs.state.contains(&folder) {
                     dirs.state.push(folder);
+                }
+            }
+            for copied in copies {
+                // The variable the run set to the developer's folder names
+                // the copy, as the tool's own run would.
+                if let Some((c, _)) = entries.iter().find(|(_, f)| *f == copied.copy) {
+                    handed.push((c.var.to_string(), copied.copy.to_string_lossy().into_owned()));
+                }
+                if !dirs.copies.iter().any(|c| c.copy == copied.copy) {
+                    dirs.copies.push(copied);
                 }
             }
             files.extend(tool.files.iter().cloned());
@@ -264,8 +320,10 @@ fn reach_tools(spec: &mut LaunchSpec, host: &Host, dirs: &mut RunDirs) -> Result
             ),
         }
     }
-    // Ahead of the run's own variables, as a column's defaults are.
+    // Ahead of the run's own variables, as a column's defaults are; a copy
+    // handed in place of a folder the run named, after them (the last wins).
     spec.env.splice(0..0, carried);
+    spec.env.extend(handed);
     Ok(files)
 }
 
@@ -363,13 +421,9 @@ fn last<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
     env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
 
-/// A value of the profile table's Windows column: `~` or `~/…` in the
-/// profile, `%APPDATA%/…` in the roaming folder (`None` when it is not known).
-fn anchored(value: &str, host: &Host) -> Option<PathBuf> {
-    anchored_in(value, host.profile, host.appdata)
-}
-
-/// [`anchored`] from the developer's `profile` and `%APPDATA%`.
+/// A value of the profile table's Windows column, from the developer's
+/// `profile` and `%APPDATA%`: `~` or `~/…` in the profile, `%APPDATA%/…` in
+/// the roaming folder (`None` when it is not known).
 fn anchored_in(value: &str, profile: &Path, appdata: Option<&Path>) -> Option<PathBuf> {
     if let Some(rest) = value.strip_prefix("%APPDATA%/") {
         return appdata.map(|base| in_folder(base, rest));
@@ -379,16 +433,113 @@ fn anchored_in(value: &str, profile: &Path, appdata: Option<&Path>) -> Option<Pa
 
 /// The configuration variables of `agent`'s Windows column as a run sets them
 /// when it names none ([`prepare`]): each at its value among the developer's
-/// folders. Nothing is created, seeded or granted — `ssai sandbox exec`
-/// reaches what a run of the client granted; a value not known on this
-/// computer is left out.
+/// folders, or at its copy ([`config_folder`]). Nothing is created, seeded,
+/// refreshed or granted — `ssai sandbox exec` reaches what a run of the
+/// client granted; a value not known on this computer is left out.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn config_vars(agent: &AgentProfile, profile: &Path, appdata: Option<&Path>) -> Vec<(String, String)> {
+pub(super) fn config_vars(agent: &AgentProfile, profile: &Path, appdata: Option<&Path>, copies: Option<&Path>) -> Vec<(String, String)> {
     agent
         .windows_config
         .iter()
-        .filter_map(|c| anchored_in(c.value, profile, appdata).map(|v| (c.var.to_string(), v.to_string_lossy().into_owned())))
+        .filter_map(|c| {
+            config_folder(c, None, profile, appdata, copies).map(|at| (c.var.to_string(), at.value.to_string_lossy().into_owned()))
+        })
         .collect()
+}
+
+/// Where a run points a column entry's variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfigFolder {
+    /// The variable's value.
+    pub value: PathBuf,
+    /// `Some`: `value` is the copy of this folder of the developer's.
+    pub copy_of: Option<PathBuf>,
+}
+
+/// The folder a run points the variable of the column entry `c` at, `given`
+/// the run's own value of it: an entry kept as a copy names its copy in
+/// `copies` unless `given` names another folder than the developer's;
+/// otherwise `given`, else the entry's value among the developer's folders.
+/// `None`: the folder is not known on this computer. The one place the
+/// copy's path is made: the run ([`prepare`]) and `ssai sandbox exec`
+/// ([`config_vars`]) read it here.
+pub(crate) fn config_folder(
+    c: &WindowsConfig,
+    given: Option<&Path>,
+    profile: &Path,
+    appdata: Option<&Path>,
+    copies: Option<&Path>,
+) -> Option<ConfigFolder> {
+    let own = anchored_in(c.value, profile, appdata);
+    // The developer's folder however it is spelled (a junction, a short
+    // name): compared by its real path too.
+    let real = |p: &Path| dunce::canonicalize(p).ok();
+    let is_own = |g: &Path| {
+        own.as_deref().is_some_and(|o| {
+            same_folder(g, o)
+                || match (real(g), real(o)) {
+                    (Some(rg), Some(ro)) => same_folder(&rg, &ro),
+                    (Some(rg), None) => same_folder(&rg, o),
+                    _ => false,
+                }
+        })
+    };
+    if let Some(table) = c.copy
+        && given.is_none_or(is_own)
+    {
+        return Some(ConfigFolder { value: copies?.join(table.folder), copy_of: Some(own?) });
+    }
+    match given {
+        Some(g) => Some(ConfigFolder { value: g.to_path_buf(), copy_of: None }),
+        None => own.map(|value| ConfigFolder { value, copy_of: None }),
+    }
+}
+
+/// The folder the copies of configuration folders are kept in: the CLI's
+/// own, in the developer's profile ([`crate::state::config_dir`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn copies_dir() -> Result<PathBuf> {
+    // By its real path, as the profile is spelled: the grant tells a folder
+    // in the profile by its path.
+    let dir = crate::state::config_dir()?.join("sandbox");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    dunce::canonicalize(&dir).with_context(|| format!("resolve {}", dir.display()))
+}
+
+/// Make each of `c`'s withheld folders under `folder` a real folder of the
+/// developer's — one that is a link (left by an agent of an earlier run, or
+/// made by hand) is replaced, never followed — and add it to the folders
+/// the account is denied whole.
+fn withhold(c: &WindowsConfig, folder: &Path, dirs: &mut RunDirs) -> Result<()> {
+    for w in c.withheld {
+        let withheld = in_folder(folder, w);
+        if let Ok(meta) = std::fs::symlink_metadata(&withheld)
+            && is_reparse_point(&meta)
+        {
+            // The link itself, never what it leads to.
+            std::fs::remove_dir(&withheld)
+                .or_else(|_| std::fs::remove_file(&withheld))
+                .with_context(|| format!("remove the link {}", withheld.display()))?;
+        }
+        std::fs::create_dir_all(&withheld).with_context(|| format!("create {}", withheld.display()))?;
+        if !dirs.withheld.contains(&withheld) {
+            dirs.withheld.push(withheld);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `meta` is a link of any kind: on Windows any reparse point.
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// `rel` (`/`-separated) under `base`.
@@ -649,7 +800,7 @@ mod tests {
         let profile = Path::new(r"C:\Users\dev");
         let appdata = Path::new(r"C:\Users\dev\AppData\Roaming");
         let of = |name: &str, appdata: Option<&Path>| {
-            config_vars(crate::sandbox::profiles::agent_for(name).expect("known"), profile, appdata)
+            config_vars(crate::sandbox::profiles::agent_for(name).expect("known"), profile, appdata, None)
         };
         assert_eq!(of("codex", Some(appdata)), [("CODEX_HOME".to_string(), profile.join(".codex").to_string_lossy().into_owned())]);
         assert_eq!(
@@ -703,7 +854,8 @@ mod tests {
 
     fn run(spec: &mut LaunchSpec, profile: &Path) -> RunDirs {
         let agent = agent_for(&spec.command);
-        prepare(spec, agent, &Host { profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None }).unwrap()
+        let copies = profile.join("ssai-sandbox");
+        prepare(spec, agent, &Host { profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: Some(&copies) }).unwrap()
     }
 
     fn json(path: &Path) -> serde_json::Value {
@@ -740,7 +892,7 @@ mod tests {
             std::fs::create_dir_all(root.parent().unwrap()).unwrap();
             std::fs::write(&root, "pem").unwrap();
             adjust(&mut spec);
-            let host = Host { profile: &profile, appdata: None, node_ca: Some(&root), own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None };
+            let host = Host { profile: &profile, appdata: None, node_ca: Some(&root), own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None };
             let dirs = prepare(&mut spec, None, &host).unwrap();
             let carried = last(&spec.env, "NODE_EXTRA_CA_CERTS").map(str::to_string);
             let granted = dirs.files.contains(&root);
@@ -789,14 +941,14 @@ mod tests {
     fn goose_gets_its_root_in_the_roaming_folder() {
         let (profile, mut spec) = setup("goose", "goose", &[]);
         let appdata = profile.join("Roaming");
-        let dirs = prepare(&mut spec, agent_for("goose"), &Host { profile: &profile, appdata: Some(&appdata), node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None })
+        let dirs = prepare(&mut spec, agent_for("goose"), &Host { profile: &profile, appdata: Some(&appdata), node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None })
             .unwrap();
         let root = appdata.join("Block").join("goose");
         assert_eq!(spec.env[0], ("GOOSE_PATH_ROOT".to_string(), root.to_string_lossy().into_owned()));
         assert_eq!(dirs.state, vec![root.clone()]);
         assert!(root.is_dir());
         let (profile2, mut spec) = setup("goose-noappdata", "goose", &[]);
-        let err = prepare(&mut spec, agent_for("goose"), &Host { profile: &profile2, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None })
+        let err = prepare(&mut spec, agent_for("goose"), &Host { profile: &profile2, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None })
             .unwrap_err();
         assert!(err.to_string().contains("GOOSE_PATH_ROOT"), "{err}");
         for dir in [profile, profile2] {
@@ -853,7 +1005,7 @@ mod tests {
         assert!(!profile.join(".claude").exists());
         // A relative folder is refused, by name.
         let (profile2, mut spec) = setup("userenv-rel", "claude", &[("claude_config_dir", "cfg")]);
-        let err = prepare(&mut spec, agent_for("claude"), &Host { profile: &profile2, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None })
+        let err = prepare(&mut spec, agent_for("claude"), &Host { profile: &profile2, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None })
             .unwrap_err();
         assert!(err.to_string().contains("CLAUDE_CONFIG_DIR"), "{err}");
         for dir in [profile, profile2, mine.parent().unwrap().to_path_buf()] {
@@ -867,7 +1019,7 @@ mod tests {
     fn a_refused_config_folder_is_never_seeded() {
         let (profile, mut spec) = setup("refused-cfg", "claude", &[]);
         spec.env.push(("CLAUDE_CONFIG_DIR".into(), profile.to_string_lossy().into_owned()));
-        let err = prepare(&mut spec, agent_for("claude"), &Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None })
+        let err = prepare(&mut spec, agent_for("claude"), &Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None })
             .unwrap_err();
         assert!(err.to_string().contains("refuses the client's folder"), "{err}");
         assert!(!profile.join(".claude.json").exists(), "the profile was seeded before the refusal");
@@ -884,26 +1036,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&profile);
     }
 
-    /// OpenCode is pointed at the folder provision writes its configuration
-    /// into, by its own variable, and that folder alone is granted; in a
-    /// project the run's own value (the project's folder) wins.
+    /// OpenCode is pointed, by its own variable, at the copy of the folder
+    /// provision writes its configuration into, and the copy alone is
+    /// granted — its source never; a run naming that folder is handed the
+    /// copy too. In a project the run's own value (the project's folder) wins.
     #[test]
-    fn opencode_reads_the_developers_config_folder_and_only_its_own_is_granted() {
+    fn opencode_reads_a_copy_of_the_developers_config_folder_and_only_the_copy_is_granted() {
+        let var = |spec: &LaunchSpec| spec.env.iter().filter(|(k, _)| k == "OPENCODE_CONFIG_DIR").map(|(_, v)| v.clone()).collect::<Vec<_>>();
         let (profile, mut spec) = setup("opencode", "opencode", &[]);
         let dirs = run(&mut spec, &profile);
         let config = profile.join(".config").join("opencode");
-        assert_eq!(spec.env[0], ("OPENCODE_CONFIG_DIR".to_string(), config.to_string_lossy().into_owned()));
-        assert_eq!(dirs.state, vec![config.clone()]);
-        assert!(config.is_dir());
+        let copy = profile.join("ssai-sandbox").join("opencode-config");
+        assert_eq!(spec.env[0], ("OPENCODE_CONFIG_DIR".to_string(), copy.to_string_lossy().into_owned()));
+        assert_eq!(dirs.state, vec![copy.clone()]);
+        assert!(copy.is_dir());
+        assert!(!config.exists(), "the developer's folder is neither created nor granted");
+        let table = agent_for("opencode").unwrap().windows_config[0].copy.unwrap();
+        assert_eq!(dirs.copies, [Copied { source: config.clone(), copy: copy.clone(), table, tool: false }]);
+        // Planned, not filled: only a run's refresh fills it, under the run
+        // lock (`config_copy::filled`).
+        assert!(!crate::sandbox::windows::config_copy::filled(&copy));
+        // The developer's folder named by the run, spelled in another case:
+        // the copy, as the run's last value.
+        let shouted = config.to_string_lossy().to_uppercase();
+        let (_, mut named) = setup_in(&profile, "opencode", &[("OPENCODE_CONFIG_DIR", shouted.as_str())]);
+        let dirs = run(&mut named, &profile);
+        assert_eq!(var(&named).last().unwrap(), &copy.to_string_lossy().into_owned());
+        assert_eq!(dirs.state, vec![copy.clone()]);
+        let (_, mut named) = setup_in(&profile, "opencode", &[("OPENCODE_CONFIG_DIR", &config.to_string_lossy())]);
+        let dirs = run(&mut named, &profile);
+        assert_eq!(var(&named).last().unwrap(), &copy.to_string_lossy().into_owned());
+        assert_eq!(dirs.state, vec![copy.clone()]);
+        assert_eq!(dirs.copies.len(), 1);
         let _ = std::fs::remove_dir_all(&profile);
 
+        // Positive control: another folder named by the run is that folder,
+        // granted as it is, no copy made.
         let (profile, mut spec) = setup("opencode-project", "opencode", &[]);
         let project = profile.join("project").join(".opencode");
         spec.env.push(("OPENCODE_CONFIG_DIR".into(), project.to_string_lossy().into_owned()));
         let dirs = run(&mut spec, &profile);
-        assert_eq!(dirs.state, vec![project]);
-        assert_eq!(spec.env.iter().filter(|(k, _)| k == "OPENCODE_CONFIG_DIR").count(), 1);
+        assert_eq!(dirs.state, vec![project.clone()]);
+        assert!(dirs.copies.is_empty());
+        assert_eq!(var(&spec), [project.to_string_lossy().into_owned()]);
+        assert!(!profile.join("ssai-sandbox").exists());
         let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// A client's withheld folders are made and denied; no other client has any.
+    #[test]
+    fn claudes_ide_folder_is_withheld() {
+        let (profile, mut spec) = setup("withheld", "claude", &[]);
+        let dirs = run(&mut spec, &profile);
+        let ide = profile.join(".claude").join("ide");
+        assert!(ide.is_dir());
+        assert_eq!(dirs.withheld, [ide]);
+        let (profile2, mut spec) = setup("withheld-codex", "codex", &[]);
+        assert!(run(&mut spec, &profile2).withheld.is_empty());
+        let _ = std::fs::remove_dir_all(&profile);
+        let _ = std::fs::remove_dir_all(&profile2);
+    }
+
+    /// Without a folder for the copy, a client handed one is refused;
+    /// another is not.
+    #[test]
+    fn a_copy_with_no_folder_to_keep_it_is_refused() {
+        let (profile, mut spec) = setup("nocopies", "opencode", &[]);
+        let host = Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None };
+        let err = prepare(&mut spec, agent_for("opencode"), &host).unwrap_err();
+        assert!(format!("{err:#}").contains("no folder for its copy"), "{err:#}");
+        let (_, mut spec) = setup_in(&profile, "claude", &[]);
+        assert!(prepare(&mut spec, agent_for("claude"), &host).is_ok());
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// The run, `ssai sandbox exec` and the end-of-run report name the same
+    /// copy; a run naming another folder has none to report.
+    #[test]
+    fn the_copy_is_one_folder_for_the_run_and_exec() {
+        let profile = Path::new(r"C:\Users\dev");
+        let copies = Path::new(r"C:\Users\dev\AppData\Local\streamscopeai\config\sandbox");
+        let opencode = agent_for("opencode").unwrap();
+        let copy = copies.join("opencode-config");
+        assert_eq!(
+            config_vars(opencode, profile, None, Some(copies)),
+            [("OPENCODE_CONFIG_DIR".to_string(), copy.to_string_lossy().into_owned())]
+        );
+        // Unknown: left out of exec's variables.
+        assert!(config_vars(opencode, profile, None, None).is_empty());
     }
 
     /// A client that reads no variable but the home: `USERPROFILE` is the
@@ -945,6 +1165,65 @@ mod tests {
             home_files: vec![],
         });
         (profile, spec, config)
+    }
+
+    /// The developer's folder reached through a link (a dotfiles checkout)
+    /// and named by its real path is still the developer's: handed the copy.
+    #[cfg(unix)]
+    #[test]
+    fn the_developers_folder_named_by_its_real_path_is_handed_the_copy() {
+        let base = std::env::temp_dir().join(format!("ssai-cf-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (profile, dotfiles, copies) = (base.join("home"), base.join("dotfiles"), base.join("copies"));
+        std::fs::create_dir_all(dotfiles.join("opencode")).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(&dotfiles, profile.join(".config")).unwrap();
+        let c = &agent_for("opencode").unwrap().windows_config[0];
+        let real = dunce::canonicalize(dotfiles.join("opencode")).unwrap();
+        let at = config_folder(c, Some(&real), &profile, None, Some(&copies)).unwrap();
+        assert_eq!(at.value, copies.join("opencode-config"));
+        assert!(at.copy_of.is_some());
+        // Positive control: an unrelated folder is that folder.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let at = config_folder(c, Some(&other), &profile, None, Some(&copies)).unwrap();
+        assert_eq!((at.value, at.copy_of), (other, None));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// OpenCode run as a tool, its variable naming the developer's folder: it
+    /// is handed the copy, as its own run would be — the variable rewritten
+    /// to the copy, the copy granted, the developer's folder never.
+    #[test]
+    fn a_tool_kept_as_a_copy_is_handed_the_copy() {
+        let tool = |spec: &mut LaunchSpec| {
+            spec.tool_clients.push(crate::sandbox::ToolClient {
+                client_id: "opencode".into(),
+                sign_in: false,
+                profile: agent_for("opencode").unwrap(),
+                files: vec![],
+                home_files: vec![],
+            })
+        };
+        let (profile, _) = setup("tool-oc-probe", "claude", &[]);
+        let config = profile.join(".config").join("opencode");
+        let copy = profile.join("ssai-sandbox").join("opencode-config");
+        let named = config.to_string_lossy().into_owned();
+        let (_, mut spec) = setup_in(&profile, "claude", &[("OPENCODE_CONFIG_DIR", named.as_str())]);
+        tool(&mut spec);
+        let dirs = run(&mut spec, &profile);
+        assert_eq!(last(&spec.env, "OPENCODE_CONFIG_DIR"), Some(copy.to_string_lossy().as_ref()), "{:?}", spec.env);
+        assert!(dirs.state.contains(&copy) && !dirs.state.contains(&config), "{:?}", dirs.state);
+        assert_eq!(dirs.copies.iter().map(|c| c.copy.as_path()).collect::<Vec<_>>(), [copy.as_path()]);
+        assert!(dirs.copies[0].tool, "a tool's copy never refuses the run");
+        // Positive control: the tool's variable naming another folder is
+        // neither rewritten nor handed a copy.
+        let (_, mut spec) = setup_in(&profile, "claude", &[("OPENCODE_CONFIG_DIR", r"C:\elsewhere\oc")]);
+        tool(&mut spec);
+        let dirs = run(&mut spec, &profile);
+        assert!(dirs.copies.is_empty(), "{:?}", dirs.copies);
+        assert_ne!(last(&spec.env, "OPENCODE_CONFIG_DIR"), Some(copy.to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// Under a client whose run already reads the developer's profile as its
@@ -1074,7 +1353,7 @@ mod tests {
         std::fs::write(aider.join("pyvenv.cfg"), format!("home = {}\nversion = 3.12\n", python.display())).unwrap();
         std::fs::write(pipx.join("pyvenv.cfg"), "home = C:\\Program Files\\Python312\n").unwrap();
         let program = bin.join("aider.exe");
-        let host = Host { profile: &profile, appdata: Some(&appdata), node_ca: None, own_dir: None, program: Some(&program), private: &|_| false, git_identity: &[], git_global: None };
+        let host = Host { profile: &profile, appdata: Some(&appdata), node_ca: None, own_dir: None, program: Some(&program), private: &|_| false, git_identity: &[], git_global: None, copies: None };
         let dirs = prepare(&mut spec, agent_for("aider"), &host).unwrap();
         assert_eq!(dirs.tools, vec![bin.clone(), aider.clone(), python.clone(), pipx.clone()]);
         // A `home` without the interpreter in it is not granted.
@@ -1119,7 +1398,7 @@ mod tests {
         assert_eq!(last(&spec.env, "GIT_CONFIG_COUNT"), Some("2"));
         // Not a count: refused.
         let (profile3, mut spec) = setup("gitbad", "opencode", &[("GIT_CONFIG_COUNT", "x")]);
-        let err = prepare(&mut spec, None, &Host { profile: &profile3, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None }).unwrap_err();
+        let err = prepare(&mut spec, None, &Host { profile: &profile3, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None }).unwrap_err();
         assert!(err.to_string().contains("GIT_CONFIG_COUNT"), "{err}");
         for dir in [profile, profile2, profile3] {
             let _ = std::fs::remove_dir_all(dir);
@@ -1138,6 +1417,7 @@ mod tests {
             private: &|_| false,
             git_identity: identity,
             git_global: Some(dir),
+            copies: Some(profile),
         };
         let leak = |p: PathBuf| -> &'static Path { Box::leak(p.into_boxed_path()) };
         let identity: &'static [(&'static str, String)] = Box::leak(Box::new(identity));
@@ -1252,7 +1532,7 @@ mod tests {
         std::fs::write(&away, "{}").unwrap();
         spec.ca_files = vec![ca.clone()];
         spec.client_files = vec![project.clone(), home.clone(), away.clone(), ca.clone(), profile.join("gone.json")];
-        let dirs = prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None }).unwrap();
+        let dirs = prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None }).unwrap();
         assert_eq!(dirs.files, vec![ca, project, home.clone()]);
         // A project outside the profile: its
         // provisioned file is the developer's to grant; a CA file beside it
@@ -1264,7 +1544,7 @@ mod tests {
         spec.project_root = outside_project;
         spec.ca_files = vec![away.clone()];
         spec.client_files = vec![in_project.clone(), home.clone(), away];
-        let dirs = prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None }).unwrap();
+        let dirs = prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: None, program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None }).unwrap();
         assert_eq!(dirs.files, vec![in_project, home]);
         let _ = std::fs::remove_dir_all(&profile);
         let _ = std::fs::remove_dir_all(&outside);
@@ -1285,13 +1565,13 @@ mod tests {
         let own = profile.join("ssai");
         let program = bin.join("opencode.cmd");
         std::fs::write(&program, "").unwrap();
-        let dirs = prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: Some(&own), program: Some(&program), private: &|_| false, git_identity: &[], git_global: None })
+        let dirs = prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: Some(&own), program: Some(&program), private: &|_| false, git_identity: &[], git_global: None, copies: None })
             .unwrap();
         assert_eq!(dirs.tools, vec![own.clone(), bin.clone()]);
         assert_eq!(dirs.files, vec![ca]);
         // Outside the profile: neither.
         let dirs =
-            prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: Some(&outside), program: None, private: &|_| false, git_identity: &[], git_global: None }).unwrap();
+            prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: Some(&outside), program: None, private: &|_| false, git_identity: &[], git_global: None, copies: None }).unwrap();
         assert!(dirs.tools.is_empty());
         // Under a private root (no other account reads it): both, as in the
         // profile.
@@ -1299,7 +1579,7 @@ mod tests {
         spec.ca_files = vec![outside_ca.clone()];
         let private = |p: &Path| p.starts_with(&outside);
         let dirs =
-            prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: Some(&outside), program: None, private: &private, git_identity: &[], git_global: None }).unwrap();
+            prepare(&mut spec, None, &Host { profile: &profile, appdata: None, node_ca: None, own_dir: Some(&outside), program: None, private: &private, git_identity: &[], git_global: None, copies: None }).unwrap();
         assert_eq!(dirs.tools, vec![outside.clone()]);
         assert_eq!(dirs.files, vec![dunce::canonicalize(&outside_ca).unwrap()]);
         for dir in [profile, outside] {

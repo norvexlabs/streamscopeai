@@ -37,28 +37,46 @@ same key (see the Operator Guide, "The release's OpenTofu package").
 
 ## Check a release yourself
 
-With Docker, and nothing installed:
+With Docker, and nothing installed, from any directory:
 
 ```bash
 docker run --rm ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
 sh streamscopeai.sh audit                                          # the latest release
 sh streamscopeai.sh audit --version <version> --fail-on gate       # a given release; exit 1 where our release gate would refuse it
+sh streamscopeai.sh audit --os                                     # the VM appliance's operating system
 ```
 
-It verifies each SBOM's signature, then scans every image, the OS bundle and the installer against
-today's vulnerability database. Each line is one finding: severity, artifact, advisory, package
-(and, for a program, the file it was found in), then the version that fixes it or `no fix`. The last
-lines sum it up: **fixable** findings have a fixed upstream version; **no fix** ones have no fixed
-version upstream yet, most of them in the Ubuntu kernel of the VM appliance.
+It verifies each SBOM's signature, scans every image and the installer against today's
+vulnerability database, and starts with its answer:
 
-A Go finding whose vulnerable code the program does not link is shown `not affected: code not
-linked`, from the release's signed VEX, and never counted. Every other high or critical finding
-with a fix is either removed before release or accepted in [`audit-allow.yaml`](audit-allow.yaml),
-which names the flaw, why it cannot be reached in the product, and the date the acceptance ends.
-The release records the gate it passed, so the audit shows each accepted finding as `accepted until
-<date>: <reason>`. `--fail-on gate` applies that same gate today (an expired acceptance counts
+- **`OK: nothing needs your attention.`**
+- **`N findings need your attention.`** A finding needs it when it is high or critical, a fixed
+  version exists upstream, and the release neither removed it nor explains it (below). Each
+  artifact with such a finding gets a block: whose it is (one of our images, one built by our
+  installer, Stowage, or the VM's operating system), what fixes it, then one line per package with
+  the version that fixes it. On a release already published, this usually means an advisory came
+  out after the release; the next release fixes it or explains it.
+
+Every other artifact gets one line, and the rest is only counted: lower findings with a fix,
+findings we accepted, findings that do not affect the program, findings no fix has been published
+for yet (no one can update past those today), and findings whose maintainer declines a fix. A
+finding no one has given a severity to yet reads `not rated yet`. `--all` prints every finding.
+
+The VM appliance's operating system (its OS bundle and disks) runs only on the VM, so it is audited
+on its own with `--os`. Most of its findings are in the Linux kernel and have no fix published yet.
+
+A Go finding whose vulnerable code the program does not link is judged not affected, from the
+release's signed VEX, and never needs your attention. Every other high or critical finding with a
+fix is either removed before release or accepted in [`audit-allow.yaml`](audit-allow.yaml), which
+names the flaw, why it cannot be reached in the product, and the date the acceptance ends. The
+release records the gate it passed, and one line says whether that gate was applied and whether the
+release passes it today. `--fail-on gate` exits 1 where it does not (an expired acceptance counts
 again); `--fail-on <severity>` applies your own level and counts accepted findings too. An older
 release records no gate, and `--fail-on gate` refuses it (exit 3).
+
+For a scanner or dashboard of your own, `sh streamscopeai.sh sbom export <dir>` writes each
+artifact's verified SBOM (SPDX) and VEX (OpenVEX), which `grype --vex` and `trivy --vex` apply;
+`sbom export --help` shows how.
 
 ## Scope
 

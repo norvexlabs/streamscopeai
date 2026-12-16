@@ -281,6 +281,15 @@ pub fn uninstall() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).context("remove the sandbox setup record"),
     }
+    // The copies of configuration folders runs were handed (OpenCode's holds
+    // the provisioned gateway key), with their marks: nothing uses them now.
+    if let Ok(copies) = super::prepare::copies_dir() {
+        match std::fs::remove_dir_all(&copies) {
+            Ok(()) => println!("  removed the sandbox's copies of configuration folders ({})", copies.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => crate::ui::warn("", format_args!("{} is left: {e} — remove it yourself", copies.display())),
+        }
+    }
     crate::ui::success_out("", "The Windows sandbox is removed.");
     Ok(())
 }

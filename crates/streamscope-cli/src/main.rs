@@ -577,9 +577,13 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
 /// returns.
 fn finish(result: anyhow::Result<()>) -> ! {
     if let Err(e) = result {
-        eprintln!("{} {e:#}", ui::error_mark());
-        if let Some(hint) = api::untrusted_certificate_hint(&e) {
-            ui::note("", hint);
+        match api::guidance(&e) {
+            // What to do first, in plain words; the full cause after it.
+            Some(simple) => {
+                eprintln!("{} {simple}", ui::error_mark());
+                ui::details(&e);
+            }
+            None => eprintln!("{} {e:#}", ui::error_mark()),
         }
         let refused = e.chain().find_map(|c| c.downcast_ref::<UpgradeRequired>());
         if let Some(refused) = refused

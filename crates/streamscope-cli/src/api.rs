@@ -626,9 +626,48 @@ fn tls_error<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls:
     None
 }
 
+/// The plain first line `main` prints for a failure whose cause the CLI
+/// knows, saying what to do; the error's own chain follows it as the
+/// details. `None` for any other failure, whose own message is the line.
+/// Each class is decided on a typed error in the chain, never on its text.
+pub fn guidance(e: &anyhow::Error) -> Option<String> {
+    untrusted_certificate_hint(e).or_else(|| unreachable_hint(e)).or_else(|| match error_code(e) {
+        Some(TENANT_NOT_FOUND | TENANT_INACTIVE) => Some(
+            "this gateway does not know this organization, or it is no longer active — check the portal \
+             address (copy it from your portal's Quickstart page: https://<host>/portal/t/<organization>), or ask \
+             your administrator"
+                .to_string(),
+        ),
+        _ => None,
+    })
+}
+
+/// The gateway's refusal of an organization it does not hold.
+const TENANT_NOT_FOUND: &str = "tenant_not_found";
+/// The gateway's refusal of an organization that is no longer active.
+const TENANT_INACTIVE: &str = "tenant_inactive";
+
+/// When `e` is a request that never connected to its server (the name does
+/// not resolve, the connection is refused or timed out), which server and
+/// what to check. A server that answered, however badly or slowly, is not one.
+fn unreachable_hint(e: &anyhow::Error) -> Option<String> {
+    // A refused certificate is a server that answered: its handshake failed,
+    // and the details say why. reqwest reports it as a connect error too.
+    if e.chain().any(|c| tls_error(c).is_some()) {
+        return None;
+    }
+    // A connect error only (a connect timeout is one): a timeout after the
+    // connection was made is a server that answered, slowly.
+    let req = e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()).filter(|r| r.is_connect())?;
+    let origin = req.url().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| "the gateway".to_string());
+    Some(format!(
+        "no answer from {origin} — check the address, and that this computer can reach it (network, VPN or proxy)"
+    ))
+}
+
 /// When `e` is a refused TLS certificate, what to do about it: the gateway
 /// whose certificate it was, and how its root comes to be trusted here.
-pub fn untrusted_certificate_hint(e: &anyhow::Error) -> Option<String> {
+fn untrusted_certificate_hint(e: &anyhow::Error) -> Option<String> {
     // An unknown issuer only: an expired or misnamed certificate is not one
     // a captured root would make trusted.
     let unknown_issuer = e.chain().any(|c| {
@@ -904,18 +943,20 @@ async fn decode_oauth_response<T: serde::de::DeserializeOwned>(
     if status.is_success() {
         return serde_json::from_slice(&bytes).context("unexpected response shape from gateway");
     }
-    let detail = serde_json::from_slice::<OauthErrorEnvelope>(&bytes)
+    let envelope = serde_json::from_slice::<OauthErrorEnvelope>(&bytes).ok();
+    let code = envelope.as_ref().map(|e| e.error.clone());
+    let detail = envelope
         .map(|e| match e.error_description {
             Some(d) => format!("{d} ({})", e.error),
             None => e.error,
         })
-        .unwrap_or_else(|_| format!("HTTP {status}"));
+        .unwrap_or_else(|| format!("HTTP {status}"));
     if status == reqwest::StatusCode::UNAUTHORIZED {
         bail!(AuthRequired(format!(
             "gateway rejected the session ({detail}) — run: ssai login <portal-url>"
         )));
     }
-    Err(anyhow!("gateway error: {detail}"))
+    Err(GatewayError { code, detail }.into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -977,6 +1018,79 @@ mod refusal_tests {
         let e = decode_response::<serde_json::Value>(answer(403, body)).await.unwrap_err();
         assert!(refused(&e).is_none());
         assert_eq!(error_code(&e), Some("permission_denied"));
+    }
+
+    #[tokio::test]
+    async fn an_oauth_refusal_keeps_its_code_and_an_unknown_organization_is_explained() {
+        let body = r#"{"error":"tenant_not_found","error_description":"tenant not found"}"#;
+        let e = decode_oauth_response::<serde_json::Value>(answer(404, body)).await.unwrap_err();
+        assert_eq!(error_code(&e), Some("tenant_not_found"));
+        assert_eq!(format!("{e:#}"), "gateway error: tenant not found (tenant_not_found)", "the details are as before");
+        assert!(guidance(&e).is_some_and(|g| g.contains("does not know this organization") && g.contains("administrator")), "{e:#}");
+        let body = r#"{"error":"tenant_inactive","error_description":"tenant inactive"}"#;
+        let e = decode_oauth_response::<serde_json::Value>(answer(404, body)).await.unwrap_err();
+        assert!(guidance(&e).is_some_and(|g| g.contains("no longer active")), "{e:#}");
+        // Positive control: another OAuth code is typed too, with no guidance.
+        let body = r#"{"error":"invalid_grant"}"#;
+        let e = decode_oauth_response::<serde_json::Value>(answer(400, body)).await.unwrap_err();
+        assert_eq!(error_code(&e), Some("invalid_grant"));
+        assert_eq!(guidance(&e), None);
+        // A body that is not the envelope carries no code.
+        let e = decode_oauth_response::<serde_json::Value>(answer(502, "<html>")).await.unwrap_err();
+        assert_eq!(error_code(&e), None);
+        assert_eq!(format!("{e:#}"), "gateway error: HTTP 502 Bad Gateway");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_gives_no_answer_is_named_with_what_to_check() {
+        // A port nothing listens on: bound, then released.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let sent = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/x")).send().await;
+        let e = anyhow::Error::new(sent.unwrap_err()).context("GET the metadata");
+        let g = guidance(&e).expect("a refused connection is explained");
+        assert!(g.starts_with(&format!("no answer from http://127.0.0.1:{port} — check the address")), "{g}");
+        // A server that answered is not unreachable, nor is an error with no request in it.
+        let e = decode_response::<serde_json::Value>(answer(500, "oops")).await.unwrap_err();
+        assert_eq!(guidance(&e), None, "{e:#}");
+        assert_eq!(guidance(&anyhow::anyhow!("something else")), None);
+        // A server that accepts the connection and then says nothing: the
+        // request times out after connecting — slow, not unreachable.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = silent.accept().await {
+                held.push(s);
+            }
+        });
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(300)).build().unwrap();
+        let e = anyhow::Error::new(client.get(format!("http://127.0.0.1:{port}/x")).send().await.unwrap_err());
+        assert!(e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)), "{e:#}");
+        assert_eq!(guidance(&e), None, "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_certificate_other_than_an_unknown_issuer_is_never_no_answer() {
+        // A server that speaks plain TCP, not TLS: the handshake fails after
+        // the connection was made — reqwest calls it a connect error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            // Each socket is kept open after the write: closed at once, the
+            // connection may be reset (Windows) before the client reads the
+            // bytes its handshake refuses.
+            let mut held = Vec::new();
+            while let Ok((mut s, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\nnot tls").await;
+                held.push(s);
+            }
+        });
+        let sent = http_client().unwrap().get(format!("https://127.0.0.1:{port}/x")).send().await;
+        let e = anyhow::Error::new(sent.unwrap_err());
+        assert!(e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect)), "{e:#}");
+        assert!(e.chain().any(|c| tls_error(c).is_some()), "the positive control: a TLS error is in the chain: {e:#}");
+        assert_eq!(guidance(&e), None, "{e:#}");
     }
 }
 

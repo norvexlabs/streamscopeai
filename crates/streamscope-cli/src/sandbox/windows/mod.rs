@@ -6,6 +6,7 @@
 
 pub mod account;
 pub mod cmdline;
+pub mod config_copy;
 pub mod frame;
 #[cfg(windows)]
 pub mod acl;

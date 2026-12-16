@@ -460,8 +460,9 @@ fn refused_note(spec: &LaunchSpec, refused: &[guard::Refused]) -> Option<String>
             let mut parts = Vec::new();
             if !open.is_empty() {
                 parts.push(format!(
-                    "to reach {}, add it to the `allow` of your profile '{name}' in {}",
+                    "to reach {}, add {} to the `allow` of your profile '{name}' in {}",
                     open.join(", "),
+                    if open.len() == 1 { "it" } else { "them" },
                     crate::commands::network::FILE
                 ));
             }
@@ -482,9 +483,11 @@ fn refused_note(spec: &LaunchSpec, refused: &[guard::Refused]) -> Option<String>
         }
         None => {
             let local = quoted(RefusedWhy::LocalOnly);
-            let mut what = "use a network profile that allows them (`ssai network list`), or ask your administrator to \
-                            add what the project needs to an allowed destination list"
-                .to_string();
+            let them = if refused.len() == 1 { "it" } else { "them" };
+            let mut what = format!(
+                "use a network profile that allows {them} (`ssai network list`), or ask your administrator to add what \
+                 the project needs to an allowed destination list"
+            );
             if !local.is_empty() {
                 what.push_str(&format!(
                     "; {} resolved to a local address, which a name never reaches: only an entry for that address \
@@ -1058,6 +1061,10 @@ struct RunGrants {
     /// Windows: the account the run signs in as.
     #[cfg(windows)]
     account: std::sync::Arc<windows::launch::Account>,
+    /// Windows: the copies of configuration folders the run grants, each
+    /// with what it held as the client started.
+    #[cfg(windows)]
+    copies: Vec<(windows::config_copy::Copied, Option<windows::config_copy::Fingerprint>)>,
     /// FreeBSD: the run whose jail its processes start in.
     #[cfg(target_os = "freebsd")]
     run: String,
@@ -1299,7 +1306,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     // Windows: the sandbox account, checked; the run adjusted for it; the
     // account granted this project and what the client needs.
     #[cfg(windows)]
-    let (account_sid, owner_sid, account, project) = {
+    let (account_sid, owner_sid, account, project, copies) = {
         let ready = windows::setup::probe().map_err(anyhow::Error::msg)?;
         // Written before `prepare`, which grants the account every CA file.
         if let Some(pem) = spec.ca_bundle.take() {
@@ -1316,7 +1323,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
             sid: ready.record.account_sid.clone(),
             password: ready.password,
         };
-        (ready.record.account_sid, ready.record.owner_sid, std::sync::Arc::new(account), project)
+        (ready.record.account_sid, ready.record.owner_sid, std::sync::Arc::new(account), project, dirs.copies)
     };
     // Windows: what the account left running or scheduled (a run killed
     // before its own cleanup) is ended before this one starts — only when no
@@ -1324,14 +1331,33 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     // the account.
     #[cfg(windows)]
     let hold = {
-        let (hold, alone) = windows::leftovers::RunHold::open(&crate::state::config_dir()?.join("sandbox-run.lock"))
+        let (hold, alone) = windows::leftovers::RunHold::open(&windows::leftovers::run_lock()?)
             .context("open the sandbox's run lock")?;
+        // The copies are refreshed only once no process of the account is
+        // left: alone, and the cleanup ended everything.
+        let clean = alone && windows::leftovers::end(account.clone(), account_sid.clone(), "before the run").await;
+        // Alone, the copies are refreshed while the lock is held exclusively
+        // (no process of the account reads them); not alone, the lock is
+        // first held shared — waiting out a run refreshing them — and only
+        // then is whether each is filled read.
         if alone {
-            windows::leftovers::end(account.clone(), account_sid.clone(), "before the run").await;
+            tokio::task::block_in_place(|| windows_refresh_copies(&copies, true, clean))?;
         }
         tokio::task::block_in_place(|| hold.share(alone)).context("hold the sandbox's run lock")?;
+        if !alone {
+            tokio::task::block_in_place(|| windows_refresh_copies(&copies, false, false))?;
+        }
         hold
     };
+    // What each copy holds as the client starts, to tell at the end
+    // whether the run changed it.
+    #[cfg(windows)]
+    let copies: Vec<(windows::config_copy::Copied, Option<windows::config_copy::Fingerprint>)> = tokio::task::block_in_place(|| {
+        copies.into_iter().map(|c| {
+            let print = windows::config_copy::fingerprint(&c.copy, c.table.generated);
+            (c, print)
+        }).collect()
+    });
     // The run's private temp dir, shared by all its confined commands and
     // removed when this function returns, however it returns. Windows needs
     // none: the account's own temp folder is no one else's.
@@ -1401,6 +1427,8 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
         project,
         #[cfg(windows)]
         account,
+        #[cfg(windows)]
+        copies,
     };
 
     #[cfg(target_os = "linux")]
@@ -1576,6 +1604,21 @@ async fn windows_after_run(
     owner_sid: &str,
     hold: &windows::leftovers::RunHold,
 ) {
+    // A copy is never copied back: what the run changed in it is said.
+    for (copied, before) in &grants.copies {
+        let after = tokio::task::block_in_place(|| windows::config_copy::fingerprint(&copied.copy, copied.table.generated));
+        if windows::config_copy::changed(before, &after) {
+            crate::say!(
+                note,
+                "changes made in a sandboxed run to {}'s configuration (`{}`, …) are not kept — to keep them, \
+                 run `ssai provision` or edit the files in {} (the run changed its copy, {})",
+                spec.command,
+                copied.table.writer,
+                copied.source.display(),
+                copied.copy.display()
+            );
+        }
+    }
     // While another run is live its agent is still writing: both wait for
     // the last run to end.
     if !hold.last() {
@@ -1589,6 +1632,100 @@ async fn windows_after_run(
             }
         }
     });
+}
+
+/// Refresh each of `copies` from the developer's folder when `clean` — the
+/// run is `alone` and no process of the account is left
+/// ([`windows::config_copy::refresh`]): only then can nothing change the copy
+/// under the refresh, which writes and deletes by path, as the developer.
+/// Whether a copy is filled is read here, under the run lock. A run that
+/// cannot refresh uses each filled copy as it is (said, when it is alone);
+/// it is refused on a copy not filled, as it is when a refresh leaves one
+/// not filled: the client would start without its configuration.
+#[cfg(windows)]
+fn windows_refresh_copies(copies: &[windows::config_copy::Copied], alone: bool, clean: bool) -> Result<()> {
+    use windows::config_copy::{filled, mark_filled, refresh};
+    if !clean {
+        for c in copies {
+            // A tool's copy not filled leaves the tool without its
+            // configuration, never the run: it is said, and the run goes on.
+            if c.tool && !filled(&c.copy) {
+                crate::ui::warn(
+                    "",
+                    format_args!(
+                        "the tool's copy of {} is not made yet (a run started while no other sandboxed run is open \
+                         makes it) — the tool starts without its configuration this run",
+                        c.source.display()
+                    ),
+                );
+                continue;
+            }
+            if filled(&c.copy) {
+                if alone {
+                    crate::ui::warn(
+                        "",
+                        format_args!(
+                            "the sandbox's copy of {} is not updated this run: the account's leftovers named above \
+                             still run",
+                            c.source.display()
+                        ),
+                    );
+                }
+                continue;
+            }
+            if alone {
+                bail!(
+                    "the sandbox's copy of {} cannot be made while the sandbox account's leftovers (named above) \
+                     still run — sign out of Windows and back in, then run again",
+                    c.source.display()
+                );
+            }
+            bail!(
+                "the sandbox's copy of {} is made by a run started while no other sandboxed run is open — close \
+                 the others, then run again",
+                c.source.display()
+            );
+        }
+        return Ok(());
+    }
+    for c in copies {
+        let mut why = None;
+        match refresh(&c.source, &c.copy, c.table.without, c.table.generated) {
+            Ok(done) => {
+                if !done.links.is_empty() {
+                    crate::say!(
+                        note,
+                        "links in {} are not followed into the sandbox's copy: {}",
+                        c.source.display(),
+                        done.links.iter().map(|l| l.display().to_string()).collect::<Vec<_>>().join(", ")
+                    );
+                }
+                if done.failed.is_empty() {
+                    if let Err(e) = mark_filled(&c.copy) {
+                        why = Some(format!("its mark could not be written: {e}"));
+                    }
+                } else {
+                    why = Some(done.failed.iter().map(|(p, e)| format!("{} ({e})", p.display())).collect::<Vec<_>>().join(", "));
+                }
+            }
+            Err(e) => why = Some(e.to_string()),
+        }
+        let Some(why) = why else { continue };
+        // A copy filled before keeps serving; one never filled cannot (a
+        // tool's leaves the tool without its configuration, never the run).
+        if !filled(&c.copy) && !c.tool {
+            bail!(
+                "the sandbox's copy of {} could not be made: {why} — the client would start without its \
+                 configuration; fix what is named, then run again",
+                c.source.display()
+            );
+        }
+        crate::ui::warn(
+            "",
+            format_args!("the sandbox's copy of {} is not fully up to date ({why}) — the run uses it as it is", c.source.display()),
+        );
+    }
+    Ok(())
 }
 
 /// Whether a client's exit was the user stopping it — Ctrl-C (exit 130, or
@@ -2241,10 +2378,15 @@ mod tests {
         let refused = vec![at("github.com:22", Unlisted), at("[2001:db8::1]:443", Unlisted), at("pastebin.com:443", Blocked)];
         let line = refused_note(&spec, &refused).unwrap();
         assert!(line.contains("ssai network list") && !line.contains("network.json"), "{line}");
+        assert!(line.contains("a network profile that allows them "), "several destinations: {line}");
+        let line = refused_note(&spec, &[at("github.com:22", Unlisted)]).unwrap();
+        assert!(line.contains("a network profile that allows it "), "one destination: {line}");
         spec.local_profile = Some("dev".into());
         let line = refused_note(&spec, &refused).unwrap();
-        assert!(line.contains(r#"to reach "github.com:22", "[2001:db8::1]:443", add it to the `allow` of your profile 'dev' in network.json"#), "{line}");
+        assert!(line.contains(r#"to reach "github.com:22", "[2001:db8::1]:443", add them to the `allow` of your profile 'dev' in network.json"#), "{line}");
         assert!(line.contains(r#"a block refused "pastebin.com:443" — an allow does not undo it"#), "{line}");
+        let line = refused_note(&spec, &[at("github.com:22", Unlisted)]).unwrap();
+        assert!(line.contains(r#"to reach "github.com:22", add it to the `allow`"#), "{line}");
         let line = refused_note(&spec, &[at("pastebin.com:443", Blocked)]).unwrap();
         assert!(!line.contains("add it"), "a block alone suggests no allow: {line}");
         let line = refused_note(&spec, &[at("dev.example:8080", LocalOnly)]).unwrap();

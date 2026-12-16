@@ -76,15 +76,22 @@ with the release's signing key. An image's SBOM also lists what is compiled into
 crates of each binary, the packages the console bundles — which no scan of the image itself finds.
 The admin API's image carries the `ssai` CLI for every platform the gateway serves, so its SBOM, its
 signature and the audit below cover the CLI your members download too. On your workstation, `ssai-stow audit [--version V] [--fail-on gate|high]
-[--json] [--db FILE]` checks those attestations and scans them for known vulnerabilities, printed by
-severity, each program's finding with the file it was found in; a package found in two programs is
-two findings, and an operating-system package is one. A Go finding whose vulnerable code the
-program does not link is shown `not affected`, from the release's signed VEX, and never counted. A
-finding the release's own gate accepted is shown `accepted until <date>: <reason>`: `--fail-on gate`
-applies that gate today (an expired acceptance counts again; a release before 2026.12.31 records no
-gate and is refused), while `--fail-on <severity>` counts accepted findings too. `--db` gives the
-scanner's database to a machine that cannot fetch it.
-`ssai-stow sbom export DIR [--version V]` writes the verified SBOMs as files for your own tools. Both read a mirror
+[--os] [--all | --json] [--db FILE]` checks those attestations and scans them for known
+vulnerabilities. It starts with its answer: `OK: nothing needs your attention.`, or how many findings
+need it — high or critical, with a fixed version upstream, neither accepted by the release's gate nor
+judged not affected — in a block per artifact naming whose it is and what fixes it, one line per
+package. Every other artifact gets one line, and `--all` lists every finding. A Go finding whose
+vulnerable code the program does not link is judged not affected, from the release's signed VEX. A
+finding the release's own gate accepted is counted as accepted (`--all` shows `accepted until <date>:
+<reason>`), and one line says whether that gate was applied and passes today: `--fail-on gate` exits 1
+where it does not (an expired acceptance counts
+again; a release before 2026.12.31 records no gate and is refused), while `--fail-on <severity>`
+counts accepted findings too. The audit covers the images and the installer, what a Docker host, a
+cluster and your workstation run; the VM appliance's operating system (its OS bundle and disks) is
+audited on its own with `--os`. `--db` gives the scanner's database to a machine that cannot fetch
+it.
+`ssai-stow sbom export DIR [--version V]` writes the verified SBOMs (SPDX) and VEX (OpenVEX) as files
+for your own tools (`grype --vex`, `trivy --vex`). Both read a mirror
 with `--registry` (and `--registry-ca`), and a mirror export carries the SBOMs and the scanner.
 
 ### Sites without internet

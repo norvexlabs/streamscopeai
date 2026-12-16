@@ -283,6 +283,10 @@ const GLOBAL_STATE: &[&str] = &[
     "sandbox-profile.json",
     "update-check.json",
     "sandbox-run.lock",
+    // The Windows sandbox's copies of configuration folders (OpenCode's
+    // holds the provisioned gateway key) and the agent's git identity.
+    "sandbox/",
+    "sandbox-git/",
 ];
 /// What it writes in a project's.
 const PROJECT_STATE: &[&str] = &["manifest.json", "manifest.json.old", "backups/"];

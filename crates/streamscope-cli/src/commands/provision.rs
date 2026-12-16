@@ -3096,7 +3096,11 @@ fn variant_hint(
         return None;
     }
     let switch: Vec<String> = others.iter().map(|n| format!("--template {client_id}={n}")).collect();
-    Some(format!("  {}: {} (switch: {})", client_id, chosen.title, switch.join(" | ")))
+    Some(format!(
+        "  {client_id}: {} variant — for another protocol, provision again with {}",
+        chosen.title,
+        switch.join(" or ")
+    ))
 }
 
 /// Point each plan without a `--template` override at the template its client
@@ -4152,11 +4156,11 @@ mod scope_split_tests {
         let t = variants();
         let hint = variant_hint("x", &t, &t[0]).expect("several LLM variants → a hint");
         assert!(hint.contains(&t[0].title), "{hint}");
-        assert!(hint.ends_with("(switch: --template x=anthropic)"), "{hint}");
+        assert!(hint.ends_with("provision again with --template x=anthropic"), "{hint}");
         // From the other side the OpenAI-compatible one is offered, never the
         // chosen protocol's own OAuth sibling.
         let back = variant_hint("x", &t, &t[2]).expect("a hint");
-        assert!(back.ends_with("(switch: --template x=chat)"), "{back}");
+        assert!(back.ends_with("provision again with --template x=chat"), "{back}");
         // No protocol choice to make → no line: one protocol plus its OAuth
         // sibling (claude-code's shape), a print-only alternative, MCP-only.
         assert!(variant_hint("x", &t[2..4], &t[2]).is_none());

@@ -61,6 +61,12 @@ pub enum Kind {
     DenyFile,
     /// Deny: remove or rename a held folder (its contents stay writable).
     DenyNode,
+    /// Deny: list, read, run, create, change, remove or re-permission
+    /// anything in a withheld tree, or the tree — secrets of the
+    /// developer's own programs inside a granted folder. Its attributes stay
+    /// readable and `SYNCHRONIZE` stays out of the deny, so a client that
+    /// looks for the folder finds it, and is refused only what is in it.
+    DenyAll,
 }
 
 // File access rights (winnt.h).
@@ -77,6 +83,8 @@ const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
 const DELETE: u32 = 0x1_0000;
 const READ_CONTROL: u32 = 0x2_0000;
+const WRITE_DAC: u32 = 0x4_0000;
+const WRITE_OWNER: u32 = 0x8_0000;
 const SYNCHRONIZE: u32 = 0x10_0000;
 // Inheritance flags (winnt.h ACE flags).
 pub const OBJECT_INHERIT: u32 = 0x1;
@@ -98,18 +106,32 @@ impl Kind {
             }
             Kind::DenyFile => FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE,
             Kind::DenyNode => DELETE,
+            Kind::DenyAll => {
+                FILE_READ_DATA
+                    | FILE_WRITE_DATA
+                    | FILE_APPEND_DATA
+                    | FILE_READ_EA
+                    | FILE_WRITE_EA
+                    | FILE_EXECUTE
+                    | FILE_DELETE_CHILD
+                    | FILE_WRITE_ATTRIBUTES
+                    | DELETE
+                    | READ_CONTROL
+                    | WRITE_DAC
+                    | WRITE_OWNER
+            }
         }
     }
 
     pub fn is_deny(self) -> bool {
-        matches!(self, Kind::DenyTree | Kind::DenyFile | Kind::DenyNode)
+        matches!(self, Kind::DenyTree | Kind::DenyFile | Kind::DenyNode | Kind::DenyAll)
     }
 
     /// The inheritance flags: a folder grant and a held tree reach
     /// everything in them; the rest is the object alone.
     pub fn inheritance(self) -> u32 {
         match self {
-            Kind::Modify | Kind::ReadExecute | Kind::DenyTree => OBJECT_INHERIT | CONTAINER_INHERIT,
+            Kind::Modify | Kind::ReadExecute | Kind::DenyTree | Kind::DenyAll => OBJECT_INHERIT | CONTAINER_INHERIT,
             Kind::ReadFile | Kind::OpenFolder | Kind::ListFolder | Kind::DenyFile | Kind::DenyNode => 0,
         }
     }
@@ -134,6 +156,12 @@ pub struct RunDirs {
     /// account's git identity, and the files it was provisioned with, which
     /// hold its gateway key.
     pub files: Vec<PathBuf>,
+    /// Folders inside a state folder the account is denied whole
+    /// ([`Kind::DenyAll`]).
+    pub withheld: Vec<PathBuf>,
+    /// The state folders that are copies of a developer's folder, refreshed
+    /// by a run alone ([`super::config_copy`]).
+    pub copies: Vec<super::config_copy::Copied>,
 }
 
 /// The folders of `walled` (each with an access list that inherits nothing,
@@ -188,6 +216,9 @@ pub fn plan(root: &Path, project: &ProjectGrants, dirs: &RunDirs, profile: &Path
             push(dir, Trustee::OwnerRights, Kind::Modify);
         }
         reached.push(dir);
+    }
+    for dir in &dirs.withheld {
+        push(dir, Trustee::Account, Kind::DenyAll);
     }
     for dir in &dirs.tools {
         push(dir, Trustee::Account, Kind::ReadExecute);
@@ -364,6 +395,17 @@ mod tests {
         assert_eq!(Kind::ListFolder.mask(), 0x10_0081);
         assert_eq!(Kind::ListFolder.mask() & (FILE_READ_EA | FILE_EXECUTE | READ_CONTROL), 0);
         assert_eq!(Kind::ListFolder.inheritance(), 0, "never reaches what the folder holds");
+        // A withheld tree: nothing in it is listed, read or changed, its
+        // access list included; the folder still opens and its attributes
+        // read, everywhere below it.
+        let all = Kind::DenyAll;
+        assert!(all.is_deny());
+        for right in [FILE_LIST_DIRECTORY, FILE_READ_EA, FILE_EXECUTE, READ_CONTROL, WRITE_DAC, WRITE_OWNER, DELETE] {
+            assert_eq!(all.mask() & right, right, "{right:#x}");
+        }
+        assert_eq!(all.mask() & Kind::Modify.mask() & !(SYNCHRONIZE | FILE_READ_ATTRIBUTES), Kind::Modify.mask() & !(SYNCHRONIZE | FILE_READ_ATTRIBUTES));
+        assert_eq!(all.mask() & (SYNCHRONIZE | FILE_READ_ATTRIBUTES), 0);
+        assert_eq!(all.inheritance(), OBJECT_INHERIT | CONTAINER_INHERIT);
     }
 
     #[test]
@@ -390,6 +432,8 @@ mod tests {
             state: vec![PathBuf::from("/Users/dev/.claude")],
             tools: vec![PathBuf::from("/Users/dev/AppData/Roaming/npm")],
             files: vec![PathBuf::from("/Users/dev/AppData/Local/streamscopeai/ca/bundle.pem")],
+            withheld: vec![PathBuf::from("/Users/dev/.claude/ide")],
+            copies: vec![],
         };
         let aces = plan(root, &project, &dirs, profile, &[]);
         let has = |p: &str, t, k| aces.contains(&Ace { path: PathBuf::from(p), trustee: t, kind: k });
@@ -398,6 +442,9 @@ mod tests {
         assert!(has("/Users/dev/src/app", Trustee::Account, Kind::DenyNode));
         assert!(has("/Users/dev/.claude", Trustee::Account, Kind::Modify));
         assert!(has("/Users/dev/.claude", Trustee::OwnerRights, Kind::Modify));
+        // A withheld folder in it is denied whole, and granted nothing.
+        assert!(has("/Users/dev/.claude/ide", Trustee::Account, Kind::DenyAll));
+        assert_eq!(aces.iter().filter(|a| a.path == Path::new("/Users/dev/.claude/ide")).count(), 1, "{aces:?}");
         // Outside the profile no `OWNER RIGHTS` entry: it would take the
         // developer's own right to change access there.
         let outside = plan(Path::new("/data/app"), &ProjectGrants::default(), &RunDirs::default(), profile, &[]);

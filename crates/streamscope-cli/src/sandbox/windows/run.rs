@@ -45,6 +45,7 @@ pub fn prepare(spec: &mut LaunchSpec) -> Result<RunDirs> {
     let git_identity = crate::sandbox::git_identity::developer(&spec.project_root);
     // Not essential to the run: without a config folder, no identity.
     let git_global = crate::state::config_dir().ok().map(|d| d.join("sandbox-git"));
+    let copies = prepare::copies_dir().ok();
     let host = prepare::Host {
         profile: &profile,
         appdata: appdata.as_deref(),
@@ -54,6 +55,7 @@ pub fn prepare(spec: &mut LaunchSpec) -> Result<RunDirs> {
         private: &private,
         git_identity: &git_identity,
         git_global: git_global.as_deref(),
+        copies: copies.as_deref(),
     };
     prepare::prepare(spec, agent, &host)
 }
@@ -140,7 +142,7 @@ pub(super) enum Consent<'a> {
 
 /// The developer's profile folder as the project root is spelled: real
 /// (a junction or a short name followed), since the root is.
-pub(super) fn profile_dir() -> Result<PathBuf> {
+pub(crate) fn profile_dir() -> Result<PathBuf> {
     let profile = crate::state::home_dir()?;
     Ok(dunce::canonicalize(&profile).unwrap_or(profile))
 }

@@ -326,6 +326,38 @@ pub struct WindowsConfig {
     /// that keeps its config there).
     pub value: &'static str,
     pub granted: &'static str,
+    /// The folder at `value` holds what the account must never read or
+    /// change, beside what the client needs: `var` names a copy of it
+    /// instead ([`ConfigCopy`]), unless the run names another folder.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "the Windows column, for the run as the sandbox account"))]
+    pub copy: Option<&'static ConfigCopy>,
+    /// Folders under the granted one (`/`-separated) the account is denied
+    /// reading, listing and changing: secrets of the developer's own
+    /// programs kept in the client's folder. Created when absent, so the
+    /// deny is in place before anything is written there.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "the Windows column, for the run as the sandbox account"))]
+    pub withheld: &'static [&'static str],
+}
+
+/// The copy a Windows run hands the sandbox account in place of a
+/// configuration folder ([`WindowsConfig::copy`]): one per developer, kept
+/// among the CLI's own state, refreshed from the folder by a run alone and
+/// never copied back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "the Windows column, for the run as the sandbox account"))]
+pub struct ConfigCopy {
+    /// The copy's folder name.
+    pub folder: &'static str,
+    /// File names never copied, at any depth (`*` stands for any run of
+    /// characters; compared without case).
+    pub without: &'static [&'static str],
+    /// A command that writes the configuration, named when a run changed
+    /// the copy.
+    pub writer: &'static str,
+    /// Top-level names the client writes into its folder itself (installed
+    /// dependencies): a refresh keeps them when the developer's folder
+    /// lacks them, and a run writing them is no change to report.
+    pub generated: &'static [&'static str],
 }
 
 /// How to run an engine-backed client confined: a private engine per run,
@@ -739,7 +771,10 @@ pub const AGENTS: &[AgentProfile] = &[
         npm_package: Some("@anthropic-ai/claude-code"),
         // Under its own folder, Claude Code keeps `.claude.json` there too,
         // apart from the developer's: the onboarding is seeded done.
-        windows_config: &[WindowsConfig { var: "CLAUDE_CONFIG_DIR", value: "~/.claude", granted: "" }],
+        // `ide` holds the lock files of the IDE extensions' local servers,
+        // each with the token that server takes: the developer's, never the
+        // account's.
+        windows_config: &[WindowsConfig { var: "CLAUDE_CONFIG_DIR", value: "~/.claude", granted: "", copy: None, withheld: &["ide"] }],
         windows_args: &[],
         windows_seed: &[(".claude.json", "hasCompletedOnboarding")],
         windows_skills: None,
@@ -770,7 +805,7 @@ pub const AGENTS: &[AgentProfile] = &[
         engine: None,
         config_dir_env: None,
         npm_package: Some("@openai/codex"),
-        windows_config: &[WindowsConfig { var: "CODEX_HOME", value: "~/.codex", granted: "" }],
+        windows_config: &[WindowsConfig { var: "CODEX_HOME", value: "~/.codex", granted: "", copy: None, withheld: &[] }],
         // Codex's own Windows sandbox cannot run inside the sandbox
         // account (it needs an administrator, and its secrets are tied to
         // one identity): off, the account confines it. Unquoted, so a
@@ -794,7 +829,7 @@ pub const AGENTS: &[AgentProfile] = &[
         config_dir_env: None,
         npm_package: Some("@google/gemini-cli"),
         // Gemini CLI takes the variable for the home it keeps `.gemini` in.
-        windows_config: &[WindowsConfig { var: "GEMINI_CLI_HOME", value: "~", granted: ".gemini" }],
+        windows_config: &[WindowsConfig { var: "GEMINI_CLI_HOME", value: "~", granted: ".gemini", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -816,7 +851,7 @@ pub const AGENTS: &[AgentProfile] = &[
         config_dir_env: None,
         npm_package: Some("@qwen-code/qwen-code"),
         // Qwen Code takes the variable for its `.qwen` folder itself.
-        windows_config: &[WindowsConfig { var: "QWEN_HOME", value: "~/.qwen", granted: "" }],
+        windows_config: &[WindowsConfig { var: "QWEN_HOME", value: "~/.qwen", granted: "", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -848,8 +883,27 @@ pub const AGENTS: &[AgentProfile] = &[
         // provision writes (`~/.config/opencode`): it reaches no program the
         // agent starts, as `XDG_CONFIG_HOME` would. In a project the run sets
         // it to the project's folder instead (`config_dir_env`). Its data,
-        // state and cache stay the account's own.
-        windows_config: &[WindowsConfig { var: "OPENCODE_CONFIG_DIR", value: "~/.config/opencode", granted: "" }],
+        // state and cache stay the account's own. The folder also holds the
+        // credentials of the developer's own OpenCode background service
+        // (`service*.json`), which runs as the developer: the account is
+        // handed a copy without them.
+        windows_config: &[WindowsConfig {
+            var: "OPENCODE_CONFIG_DIR",
+            value: "~/.config/opencode",
+            granted: "",
+            // The background service's files, with their backups, editor
+            // swap files and temporary copies (`service.json~`,
+            // `.service.json.swp`): each can hold the service's password.
+            // What OpenCode installs into the folder itself: the names of its
+            // own `.gitignore` there.
+            copy: Some(&ConfigCopy {
+                folder: "opencode-config",
+                without: &["*service*.json*"],
+                writer: "opencode mcp add",
+                generated: &["node_modules", "package.json", "bun.lock", ".gitignore"],
+            }),
+            withheld: &[],
+        }],
         windows_args: &[],
         windows_seed: &[],
         // OpenCode finds `~/.agents/skills` from the account's own home, not
@@ -893,7 +947,7 @@ pub const AGENTS: &[AgentProfile] = &[
         npm_package: None,
         // Goose keeps its config, data and state under `<root>/config`,
         // `/data` and `/state`; on Windows the root is `%APPDATA%\Block\goose`.
-        windows_config: &[WindowsConfig { var: "GOOSE_PATH_ROOT", value: "%APPDATA%/Block/goose", granted: "" }],
+        windows_config: &[WindowsConfig { var: "GOOSE_PATH_ROOT", value: "%APPDATA%/Block/goose", granted: "", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -918,7 +972,7 @@ pub const AGENTS: &[AgentProfile] = &[
         npm_package: Some("@alibaba-group/open-code-review"),
         // Open Code Review reads only the home Windows names in `USERPROFILE`:
         // pointed at the developer's profile, `.opencodereview` granted.
-        windows_config: &[WindowsConfig { var: "USERPROFILE", value: "~", granted: ".opencodereview" }],
+        windows_config: &[WindowsConfig { var: "USERPROFILE", value: "~", granted: ".opencodereview", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -935,7 +989,7 @@ pub const AGENTS: &[AgentProfile] = &[
         // Aider reads `.aider.conf.yml` in the home Windows names in
         // `USERPROFILE` (the file is granted as a provisioned file) and keeps its
         // caches in `.aider` there.
-        windows_config: &[WindowsConfig { var: "USERPROFILE", value: "~", granted: ".aider" }],
+        windows_config: &[WindowsConfig { var: "USERPROFILE", value: "~", granted: ".aider", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -959,7 +1013,7 @@ pub const AGENTS: &[AgentProfile] = &[
         engine: None,
         config_dir_env: None,
         npm_package: Some("@continuedev/cli"),
-        windows_config: &[WindowsConfig { var: "CONTINUE_GLOBAL_DIR", value: "~/.continue", granted: "" }],
+        windows_config: &[WindowsConfig { var: "CONTINUE_GLOBAL_DIR", value: "~/.continue", granted: "", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -980,7 +1034,7 @@ pub const AGENTS: &[AgentProfile] = &[
         config_dir_env: None,
         npm_package: Some("@charmland/crush"),
         // Crush's data stays in the account's own `%LOCALAPPDATA%\crush`.
-        windows_config: &[WindowsConfig { var: "CRUSH_GLOBAL_CONFIG", value: "~/.config/crush", granted: "" }],
+        windows_config: &[WindowsConfig { var: "CRUSH_GLOBAL_CONFIG", value: "~/.config/crush", granted: "", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -1004,7 +1058,7 @@ pub const AGENTS: &[AgentProfile] = &[
         engine: None,
         config_dir_env: None,
         npm_package: None,
-        windows_config: &[WindowsConfig { var: "FREEHAND_HOME", value: "~/.freehand", granted: "" }],
+        windows_config: &[WindowsConfig { var: "FREEHAND_HOME", value: "~/.freehand", granted: "", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -1031,7 +1085,7 @@ pub const AGENTS: &[AgentProfile] = &[
         engine: None,
         config_dir_env: None,
         npm_package: Some("@earendil-works/pi-coding-agent"),
-        windows_config: &[WindowsConfig { var: "PI_CODING_AGENT_DIR", value: "~/.pi/agent", granted: "" }],
+        windows_config: &[WindowsConfig { var: "PI_CODING_AGENT_DIR", value: "~/.pi/agent", granted: "", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
@@ -1067,7 +1121,7 @@ pub const AGENTS: &[AgentProfile] = &[
         engine: None,
         config_dir_env: None,
         npm_package: None,
-        windows_config: &[WindowsConfig { var: "VIBE_HOME", value: "~/.vibe", granted: "" }],
+        windows_config: &[WindowsConfig { var: "VIBE_HOME", value: "~/.vibe", granted: "", copy: None, withheld: &[] }],
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,

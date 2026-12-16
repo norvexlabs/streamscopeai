@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.34]
+
+### Fixed
+
+- On Windows, a sandboxed agent can no longer reach the password of your own OpenCode background
+  service, nor the keys of Claude Code's editor extensions. With a global provisioning, the sandbox
+  now gets a copy of your OpenCode configuration folder without the service's files; changes made
+  inside a sandboxed run to OpenCode's configuration are not kept, and the first sandboxed OpenCode
+  run on a computer must start while no other sandboxed run is open. Claude Code's `ide` folder is
+  no longer readable by the sandbox, so Claude Code in the sandbox does not connect to your editor.
+  Update `ssai` on every Windows computer; on one that ran OpenCode sandboxed, run
+  `ssai sandbox revoke --all` once after updating, then change your OpenCode service's password
+  (`opencode service set password`).
+
+### Changed
+
+- `ssai-stow audit` gives its answer first, `OK: nothing needs your attention.` or what does and
+  who fixes it, with one line per artifact. The VM appliance's operating system is audited on its
+  own with `--os`, and `--all` lists every finding. `sbom export` also writes each artifact's VEX
+  (OpenVEX) for grype or Trivy. Running the audit from a folder that holds a checkout of the source
+  no longer stops on its `.env` (Stowage 0.69.0).
+
+## [2026.12.33]
+
+### Changed
+
+- The Portal Guide is rewritten for people new to Streamscope, in plain English: how the gateway
+  works, a ten-minute walk-through from sign-in to a sandboxed session, then each step in detail.
+  Every sandbox is described the same way, side by side, and a new section explains how programs in
+  a sandbox reach the network (proxy settings, `ssai __connect`, SSH), with examples. Its examples
+  come from real runs. It now says that on Linux and FreeBSD a program in the sandbox cannot look up
+  names itself, and states two Windows limits: the sandbox can reach services listening on the
+  computer, and with a global OpenCode provisioning an agent can read your own OpenCode service's
+  password — on Windows, provision OpenCode for the project until a release closes this.
+- `ssai` errors lead with what to do when the cause is known — the gateway cannot be reached, the
+  organization is unknown or no longer active, the gateway's certificate is not trusted — and the
+  full error follows on a `details:` line. `ssai provision` names the variant it writes in plain
+  words, and the warning after a sandboxed run says "it" when one destination was refused.
+
 ## [2026.12.32]
 
 ### Fixed

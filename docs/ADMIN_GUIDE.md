@@ -3358,7 +3358,8 @@ it reaches it — nor can the tool reach its model.
 
 Once a workspace has a provider and a user has a portal password (or OIDC access), point
 them at the console host's root, `/` (or `/portal/login/{slug}`), and hand them the
-**[Portal Guide](PORTAL_GUIDE.md)**. It walks a member from the portal's **Quickstart** page through
+**[Portal Guide](PORTAL_GUIDE.md)**. It starts with how Streamscope works and a ten-minute
+walk-through for someone new to it, then takes a member from the portal's **Quickstart** page through
 installing the `ssai` CLI, provisioning their tools and running them in the sandbox, then through the
 portal itself — their Home, keys, MCP sign-ins and activity — and a manager through running their
 team. What they are offered there is yours to decide, elsewhere in this guide:
@@ -3371,7 +3372,7 @@ team. What they are offered there is yours to decide, elsewhere in this guide:
   Sessions** ([9b](#9b-clients--clients-page));
 - making the signed Windows `ssai.exe` trusted across your computers (Group Policy or Intune) — the
   certificate, its thumbprint and the steps are in the Portal Guide's
-  [Install the `ssai` CLI](PORTAL_GUIDE.md#2-install-the-ssai-cli).
+  [The Windows CLI's signature](PORTAL_GUIDE.md#the-windows-clis-signature).
 
 #### What a client sees when a request is refused
 

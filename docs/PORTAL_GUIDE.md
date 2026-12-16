@@ -1,31 +1,40 @@
 # Portal Guide
 
-How to **use Streamscope as a member of a team**: sign in to your organization's portal, install the
-`ssai` command-line tool, set your AI tools up to go through the gateway, run them in the sandbox, and
-follow what they do.
+This guide is for the **people who use Streamscope** in a team: developers, analysts, and anyone
+who uses AI tools at work. It explains how to sign in to your organization's portal, how to set up
+your AI tools with the `ssai` command-line tool, how to run them safely in a sandbox, and how to see
+what they did.
 
-The guide follows the path most people take: the portal's **Quickstart** page hands you the CLI, the
-CLI sets up your tools, and the portal is where you come back to see your activity, connect your own
-accounts to MCP servers and — as a workspace manager — run your team. Details you need only in
-particular setups are gathered at the end, under [Advanced topics](#advanced-topics).
+**How to read this guide.**
 
-What is around you is configured by others: your organization's administrators set up the
-providers, workspaces, policies and what the portal offers you ([Admin Guide](ADMIN_GUIDE.md)), and
-the infrastructure is run by its operators ([Operator Guide](OPERATOR_GUIDE.md)). This guide covers
-what you do yourself.
+- **New to Streamscope?** Read [How Streamscope works](#how-streamscope-works), then follow
+  [Quick start: your first session](#quick-start-your-first-session). It takes about ten minutes.
+- **Sections 1 to 13** explain each step and each portal page in more detail. Read them when you
+  need them.
+- **[Advanced topics](#advanced-topics)** are for special setups. Each one starts with a short
+  explanation of the idea and an example, then gives the details.
+
+Other people set up what is around you. Your organization's **administrators** choose the AI
+providers, the workspaces, the rules and what the portal offers you
+([Admin Guide](ADMIN_GUIDE.md)). **Operators** run the servers ([Operator Guide](OPERATOR_GUIDE.md)).
+This guide covers only what you do yourself.
+
+The examples in this guide use the gateway `https://ai.example.com`, the organization `acme`, the
+user `dana@example.com` and the model `team-model`. Your names are different. The command output
+shown comes from real runs, with those names put in.
 
 ## Contents
 
-- [Before you start](#before-you-start) — [your workspace](#your-workspace),
-  [your workspace's manager](#your-workspaces-manager)
+- [How Streamscope works](#how-streamscope-works) — [words used in this guide](#words-used-in-this-guide)
+- [Quick start: your first session](#quick-start-your-first-session)
 - [1. Sign in to the portal](#1-sign-in-to-the-portal)
 - [2. Install the `ssai` CLI](#2-install-the-ssai-cli)
 - [3. Log in from the terminal](#3-log-in-from-the-terminal)
 - [4. Provision your tools](#4-provision-your-tools) — [global or project](#global-or-project-provisioning),
-  [per-client notes](#per-client-notes)
-- [5. Run an agent in the sandbox](#5-run-an-agent-in-the-sandbox) — [what each platform needs](#what-each-platform-needs),
-  [network sandboxing](#network-sandboxing), [natively](#the-native-sandbox),
-  [on Windows](#the-windows-sandbox), [on FreeBSD](#the-freebsd-sandbox)
+  [variants](#picking-a-variant), [MCP servers](#mcp-servers)
+- [5. Run an agent in the sandbox](#5-run-an-agent-in-the-sandbox) — [the sandboxes side by side](#the-sandboxes-side-by-side),
+  [what each platform needs](#what-each-platform-needs), [network](#network-sandboxing),
+  [native sandbox](#the-native-sandbox), [Windows](#the-windows-sandbox), [FreeBSD](#the-freebsd-sandbox)
 - [6. Keep your setup current](#6-keep-your-setup-current) — [command reference](#command-reference)
 - [7. Home — your dashboard](#7-home--your-dashboard)
 - [8. Connect your accounts to MCP servers](#8-connect-your-accounts-to-mcp-servers)
@@ -34,374 +43,451 @@ what you do yourself.
 - [11. Run your team (workspace managers)](#11-run-your-team-workspace-managers)
 - [12. CI and pipelines](#12-ci-and-pipelines)
 - [13. Troubleshooting](#13-troubleshooting)
-- [Advanced topics](#advanced-topics) — [private certificate](#a-gateway-with-a-private-certificate),
-  [FreeBSD clients](#ai-clients-on-freebsd), [provisioning in depth](#provisioning-in-depth),
-  [OpenCode](#opencode-and-your-home-directory-config), [native sandbox in depth](#the-native-sandbox-in-depth),
-  [Windows sandbox in depth](#the-windows-sandbox-in-depth),
+- [Advanced topics](#advanced-topics) — [how programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network),
+  [SSH](#ssh-from-a-sandboxed-run), [network profiles](#network-profiles-in-depth),
+  [private certificate](#a-gateway-with-a-private-certificate), [per-client notes](#per-client-notes),
   [the container sandbox](#the-container-sandbox-linux)
 
-## Before you start
+## How Streamscope works
 
-Three things come from your administrator:
+Streamscope is a **gateway**. It sits between your AI tools and the AI providers (OpenAI, Anthropic,
+Google, a model your company runs, …):
 
-- **The portal's address** — the console host's root, `/`, or `…/portal/login/<organization>`.
-- **An account** — a password your administrator set (one password covers every place you sign in),
-  or your organization's single sign-on, which creates your account on its first sign-in.
-- **A workspace** — a new account joins no workspace on its own. Until an administrator adds you to
-  one (or your single-sign-on groups do), the portal tells you that you are not a member of any
-  workspace yet, and you cannot mint a key.
+```
+  your AI tool                 Streamscope gateway                 AI provider
+ (Claude Code,   ──request──►  checks your key,        ──request──►  (OpenAI, Anthropic,
+  OpenCode, …)   ◄─answer───   applies your team's     ◄─answer───   Google, …)
+                               rules, records the
+                               request and its cost
+```
 
-**Keys.** A key is the credential your tools send in place of a provider's:
+Your tool sends its requests to the gateway instead of directly to the provider. The gateway:
 
-- an `sk-` key uses the credentials the gateway holds for the provider;
-- a `vk-` (BYOK) key forwards your own provider credential.
+- checks the **key** your tool sends, and finds your **workspace** (your team);
+- sends the request to a model your workspace may use, and translates between protocols when needed
+  (for example, Claude Code can use a model that speaks the OpenAI protocol);
+- applies your team's limits and rules;
+- records the request, the answer and the cost, so you can see them later in the portal.
 
-The gateway keeps only a hash of a key, so a key is shown once, when it is made.
+Three things help you use it:
 
-### Your workspace
+1. **The portal** — a web site. You sign in, make keys, connect accounts, and see your activity.
+2. **The `ssai` command-line tool** — it writes the gateway settings into each AI tool on your
+   computer, so you do not copy settings by hand.
+3. **The sandbox** — `ssai run` starts an AI tool in a closed space. In the sandbox the agent can
+   change only your project, and it can reach only the gateway and the network destinations your
+   team allows.
 
-A **workspace** is your team's unit of access, budget and keys inside your organization. Every key
-belongs to exactly one workspace and reaches what that workspace allows. Your administrator decides,
-per workspace:
+### Words used in this guide
 
-- **What its keys reach** — the model providers, the MCP servers and the A2A agents it is granted,
-  each separately: a workspace can reach models and no MCP server. A change reaches every existing
-  key within seconds; a provider taken away does not revoke your key, which simply stops reaching it.
-- **Its limits** — see below.
-- **Whether members see one another's activity** — off by default: you see only your own sessions
-  and requests. A workspace that shares shows a **Me / Team** switch on the activity pages, and then
-  every member sees the full text of the others' requests and responses there.
-- **What your tools may do** — its tool policy, the clients the portal and the CLI offer, and what
-  the sandbox may reach ([Network sandboxing](#network-sandboxing)).
+| Word | Meaning |
+|---|---|
+| **Organization** | Your company or group on the gateway. Its name is in the portal address (`…/portal/t/acme`). |
+| **Workspace** | Your team inside the organization. It decides which models and MCP servers you can use, your limits, and what the sandbox may reach. You can belong to several. |
+| **Key** | A secret your AI tool sends instead of a provider's key. An `sk-` key uses the provider accounts of the gateway. A `vk-` key (BYOK, "bring your own key") sends your own provider key through the gateway. The gateway keeps only a hash of a key, so it shows a key only once. |
+| **Provision** | To write the gateway settings and a key into an AI tool's configuration file. `ssai provision` does this. |
+| **Agent** | An AI tool that acts by itself: it reads files, runs commands and changes code (Claude Code, OpenCode, Codex, …). |
+| **Sandbox** | A closed space for an agent: it can change only the project and reach only allowed destinations. |
+| **Network profile** | The list of destinations a sandboxed agent may reach, besides the gateway. |
+| **MCP server** | A service that gives an agent extra tools (for example, a GitHub or a web-search tool). The gateway can offer MCP servers to your workspace. |
+| **Session** | One conversation of an AI tool, with all its requests. |
+| **Manager** | A workspace member who can also make keys for teammates and set their limits. |
 
-**Limits.** Four can apply to each request, and the tightest wins:
+## Quick start: your first session
 
-- the organisation's ceiling;
-- the workspace **pool** every member shares;
-- your own **member** limit (the workspace's default for each member, or an exception set for you);
-- a key's own budget.
+This walk-through takes you from nothing to a sandboxed agent whose work you can see in the portal.
+It uses Linux or macOS. Windows uses the same commands, with the differences named in each step.
 
-Rates are counted per surface (models, MCP, A2A); budgets run over the UTC day or a 30-day period. A
-refused request names the limit that refused it (`bucket`: `organisation`, `workspace`, `member` or
-`key`), and Home's **My limits** shows each one with what you have used
-([section 7](#7-home--your-dashboard)).
+**Before you start**, you need three things from your administrator:
 
-You can belong to several workspaces: each has its own limits and usage for you, and the portal
-header's workspace picker sets the one you work in. Leaving a workspace (an administrator removes
-you) revokes your keys in it; they stay listed as revoked, so past requests still name them.
+- the **portal address** (for example `https://ai.example.com`);
+- an **account**: a password, or your company's single sign-on (SSO);
+- a **workspace**: an administrator must add you to one. Without a workspace you cannot make a key.
 
-### Your workspace's manager
+**Step 1 — Sign in to the portal.** Open the portal address in your browser and sign in. You see
+**Home**. Open **Set up → Quickstart**: it shows the next commands, already filled in for your
+portal.
 
-A workspace has **members** and may have **managers**, both named by your administrator. A member
-mints and revokes their own keys and sees their own usage. A **manager** is a member with team
-controls — still an end user, never an administrator — who, for that workspace only:
+**Step 2 — Install `ssai`.**
 
-- mints and revokes keys for any member (optionally with a budget on the key);
-- sees the roster with each member's usage and limits;
-- gives a plain member an exception to the member limit;
-- runs the workspace's automation accounts ([section 11](#11-run-your-team-workspace-managers)).
+```console
+$ curl -fsSL https://ai.example.com/api/v1/cli/install.sh | sh
+Downloading ssai v2026.12.32 (linux-x86_64) from https://ai.example.com ...
+Installed /home/dana/.local/bin/ssai (v2026.12.32)
+Next: ssai login <your portal URL>
+```
 
-Who to ask:
+On Windows, in PowerShell: `irm https://ai.example.com/api/v1/cli/install.ps1 | iex`.
 
-- **your manager** — a key with a budget, an exception to your limit, or an automation key for a
-  pipeline ([section 12](#12-ci-and-pipelines));
-- **your administrator** — joining a workspace, a provider or MCP server the workspace does not
-  reach, the pool or the member default, a destination the sandbox refuses, or becoming a manager.
+**Step 3 — Log in from the terminal.** `ssai login` opens your browser on an approval page. Check
+the machine name and click **Approve**. On a machine with no browser (an SSH session, for example),
+use `--device`: open the address on any device and type the code.
+
+```console
+$ ssai login --device https://ai.example.com/portal/t/acme
+On any device, open:
+
+  https://ai.example.com/portal/t/acme/cli/device
+
+and enter the code:    LCHK-VZRX
+✓ Logged in to https://ai.example.com (organization acme) as dana@example.com.
+Next: ssai provision
+```
+
+**Step 4 — Set up your tools.** `ssai provision` finds the AI tools installed on your computer and
+writes the gateway settings into each one. Here it sets up Claude Code and OpenCode:
+
+```console
+$ ssai provision --client claude-code --client opencode
+  opencode: OpenCode (OpenAI-compatible) variant — for another protocol, provision again with --template opencode=anthropic
+
+✓ Claude Code provisioned → ~/.claude/settings.json
+  Run:       claude
+  Sandboxed: ssai run claude-code
+  default model: team-model
+
+✓ OpenCode provisioned → ~/.config/opencode/opencode.json
+  Run:       opencode
+  Sandboxed: ssai run opencode
+  default model: team-model
+
+✓ Done. Your tools now talk to the gateway — try one, then check usage in the portal.
+```
+
+Without `--client`, `provision` asks which tools to set up, and which workspace to use when you have
+several. Your own settings in those files are kept.
+
+**Step 5 — Run the agent in the sandbox.** Go to your project folder and start the tool with
+`ssai run`. The first line says what the sandbox allows:
+
+```console
+$ cd ~/projects/my-app
+$ ssai run claude-code
+ssai: sandbox on — claude can change files only in /home/dana/projects/my-app and reach only https://ai.example.com and what the workspace network profile allows
+```
+
+Work with the agent as usual. When you close it, the sandbox closes too.
+
+**Step 6 — See your work in the portal.** Open **Activity → Sessions**. Your session is there, with
+each request, its model, its tokens and its cost. Click it to read the conversation.
+
+**Check your setup** at any time with `ssai status`:
+
+```console
+$ ssai status
+https://ai.example.com (organization acme)
+  logged in as dana@example.com — access token valid 59m
+  gateway sk- key: opencode (3049f4f2-084b-4fc3-aafc-84ee084df1df)
+  gateway sk- key: claude-code (55d5457c-260f-442d-ac13-5d7f35e464fc)
+  claude-code [gateway] (provisioned 2026-12-16 06:59 UTC)
+    ~/.claude/settings.json — ok
+  opencode [gateway] (provisioned 2026-12-16 06:59 UTC)
+    ~/.config/opencode/opencode.json — ok
+```
+
+That is all most people need. The next sections explain each step in more detail.
 
 ## 1. Sign in to the portal
 
-Open the portal's address. With a single organization it goes straight to its sign-in page; with
-several it asks which one, and remembers it in that browser. Sign in with your email and password,
-or with **Sign in with SSO**. You land on **Home** ([section 7](#7-home--your-dashboard)).
+Open the portal address. If the gateway has one organization, you go straight to its sign-in page.
+If it has several, the page asks which one, and your browser remembers the answer. Sign in with your
+email and password, or with **Sign in with SSO**. You arrive on **Home**
+([section 7](#7-home--your-dashboard)).
 
-- Portal pages live under `…/portal/t/<organization>/…`, so bookmark a page from the address bar.
-- Each organization keeps its own session: you can be signed in to several organizations at once in
-  the same browser, one per window. Signing out ends only the organization you signed out of.
+- A new account joins no workspace by itself. Until an administrator adds you to a workspace (or
+  your SSO groups do), the portal says that you are not a member of any workspace yet, and you
+  cannot make a key.
+- Portal pages are under `…/portal/t/<organization>/…`. You can bookmark any page.
+- Each organization has its own session. You can be signed in to several organizations in the same
+  browser, one per window. **Sign out** ends only the organization you sign out of.
 - The portal needs a current browser: Chrome or Edge 111+, Safari 16.4+ or Firefox 128+.
 
-To set up your tools, open **Set up → Quickstart**. It opens on **Set up via CLI**: the commands of
-the next three sections, filled in for your portal. The **Web wizard** tab is the copy-paste
+To set up your tools, open **Set up → Quickstart**. Its **Set up via CLI** tab shows the commands
+of sections 2 to 4, filled in for your portal. The **Web wizard** tab is the copy-and-paste
 alternative ([section 9](#the-web-wizard)).
 
 ## 2. Install the `ssai` CLI
 
-The `ssai` command-line tool automates the whole Quickstart flow: instead of copy-pasting a snippet
-per tool, it writes each AI client's configuration directly. The gateway itself serves the CLI, the
-same version as the gateway and part of its signed release (your operator's software bill of
-materials lists what each build is made of), and the installers and `ssai update` verify each
-download against the checksum the gateway publishes:
+**What it is.** `ssai` writes the gateway settings into each AI tool for you, and starts tools in
+the sandbox. The gateway itself serves `ssai`. It is the same version as the gateway and part of its
+signed release. The installers and `ssai update` check each download against the checksum the
+gateway publishes. (Your operator's software bill of materials lists what each build contains.)
+
+It runs on:
 
 - Linux x86_64;
 - Windows x86_64;
 - FreeBSD amd64, 14.4 and newer;
-- macOS Apple Silicon, when your gateway ships a macOS build.
+- macOS on Apple silicon, when your gateway ships a macOS build.
 
-The Quickstart page's **Set up via CLI** tab shows these commands pre-filled for your portal:
+**Install it.** The Quickstart page shows these commands with your portal address:
 
 ```bash
 curl -fsSL https://<portal-host>/api/v1/cli/install.sh | sh   # installs to ~/.local/bin
-ssai login https://<portal-host>/portal/t/<org>   # any portal URL works — opens your browser
-ssai provision                                     # detects installed tools, mints one workspace key, writes configs
 ```
 
-On Windows, install from PowerShell (Windows PowerShell 5.1 or PowerShell 7) instead; the rest is
-the same:
+On Windows, in PowerShell (Windows PowerShell 5.1 or PowerShell 7):
 
 ```powershell
-irm https://<portal-host>/api/v1/cli/install.ps1 | iex   # installs to %LOCALAPPDATA%\Programs\ssai, adds it to your PATH
+irm https://<portal-host>/api/v1/cli/install.ps1 | iex   # installs to %LOCALAPPDATA%\Programs\ssai and adds it to your PATH
 ```
 
-Before you install:
+**Before you install, check these cases:**
 
-- **FreeBSD** — a fresh system has neither `curl` nor `sudo` (the installer uses `sudo` only to add a
-  private gateway root to the system trust store): `pkg install curl sudo` first. Most AI clients
-  publish no FreeBSD build: see [AI clients on FreeBSD](#ai-clients-on-freebsd).
-- **A gateway with a private or self-signed certificate** — the installer must first trust it:
-  see [A gateway with a private certificate](#a-gateway-with-a-private-certificate).
-- **Windows** — `ssai.exe` is signed by **Norvex Labs** with a self-signed certificate, so Windows
-  reports it as untrusted until your organization deploys that certificate
+- **FreeBSD** — a new system has no `curl` and no `sudo` (the installer uses `sudo` only to add a
+  private gateway certificate to the system's trusted list). Run `pkg install curl sudo` first. Most
+  AI tools have no FreeBSD build: see [AI clients on FreeBSD](#ai-clients-on-freebsd).
+- **A gateway with a private or self-signed certificate** — the installer must trust it first: see
+  [A gateway with a private certificate](#a-gateway-with-a-private-certificate).
+- **Windows** — `ssai.exe` is signed by **Norvex Labs** with a self-signed certificate. Windows
+  says it is not trusted until your organization installs that certificate
   ([The Windows CLI's signature](#the-windows-clis-signature)). Where the CLI keeps its files on
   Windows: [The CLI on Windows](#the-cli-on-windows).
 
 ## 3. Log in from the terminal
 
-`ssai login` sends you through the same sign-in the portal uses (password or SSO) plus a one-click
-device approval; the CLI never sees your password.
+**What it is.** `ssai login` connects this computer to your account. It uses the same sign-in as the
+portal (password or SSO), plus one click to approve the computer. The CLI never sees your password.
 
-- **No browser on this machine** (an SSH session, a remote box): use `ssai login --device` — the CLI
-  also falls back to it on its own. It shows a short `XXXX-XXXX` code and a portal link: open the
-  link on any device, sign in, check the code matches, and approve. The terminal completes the login
-  by itself within a few seconds.
-- **No URL given**: `ssai login` asks for one, and refuses an address that names no organization.
+```bash
+ssai login https://<portal-host>/portal/t/<org>   # any portal address works; it opens your browser
+```
 
-The CLI's questions are interactive: arrow keys move, space toggles, Enter answers. **Esc or Ctrl+C
-cancels the command before it writes any tool config, mints a key, or restores a file.** How the
-questions behave in a script: [The CLI's questions in a terminal and in scripts](#the-clis-questions-in-a-terminal-and-in-scripts).
+- **No browser on this computer** (an SSH session, a remote machine): use `ssai login --device`.
+  The CLI also uses it by itself when it cannot open a browser. It shows a short code `XXXX-XXXX`
+  and a portal address. Open the address on any device, sign in, check that the code is the same,
+  and approve. The terminal finishes the login by itself within a few seconds.
+- **No address given**: `ssai login` asks for one. It refuses an address with no organization in it.
+
+**Answering the CLI's questions.** The arrow keys move, the space bar selects, Enter answers.
+**Esc or Ctrl+C stops the command before it writes any tool configuration, makes a key or restores a
+file.** In a script, the questions work differently:
+[The CLI's questions in a terminal and in scripts](#the-clis-questions-in-a-terminal-and-in-scripts).
 
 ### The approval page
 
-`ssai login` opens the portal on **Authorize Streamscope CLI**, naming the machine that asks. It
-says what the CLI can do — mint gateway keys in your workspaces and read the client-config catalog —
-and what it cannot: manage teams, budgets, or anything in the admin console. **Approve** or **Deny**.
+`ssai login` opens the portal on **Authorize Streamscope CLI**. The page names the computer that
+asks. It says what the CLI can do: make gateway keys in your workspaces and read the list of tool
+configurations. It also says what the CLI cannot do: manage teams or budgets, or use the admin
+console. Click **Approve** or **Deny**.
 
 With `ssai login --device`, the portal's **Approve a device** page first asks for the code your
-terminal shows: approve only if the code matches. An approved device signs in within a few seconds;
-a denied one stops at its next poll, with nothing granted. Revoke a device at any time with
-`ssai logout` on it ([section 6](#6-keep-your-setup-current)).
+terminal shows. Approve only if the code is the same. An approved device signs in within a few
+seconds. A denied device stops at its next check, with nothing given. To take back a computer's
+access, run `ssai logout` on it ([section 6](#6-keep-your-setup-current)).
 
 ## 4. Provision your tools
 
+**What it is.** To *provision* a tool is to write the gateway's address, a key and the model names
+into that tool's own configuration file. After that, the tool sends its requests to the gateway.
+
 `ssai provision`:
 
-1. asks which workspace to bill to, then offers only **that workspace's** providers;
-2. shows the tools it detected and asks which to provision, in a single multiple choice;
-3. writes each tool's configuration, then prints, per tool, the file it wrote and the command to
-   start it (e.g. `Run: claude`). `--verbose` prints the full per-tool setup notes.
+1. asks which workspace to use (when you have several), then offers only **that workspace's**
+   providers;
+2. shows the tools it found on this computer and asks which ones to set up;
+3. writes each tool's configuration, then prints the file it wrote and the command that starts the
+   tool (for example `Run: claude`). `--verbose` prints each tool's full setup notes.
 
-What to know:
+Good to know:
 
-- **Each tool gets its own gateway key**, named after the tool (`opencode`, `claude-code`, …,
-  `-byok` appended for a BYOK provider), so usage and audit show which tool made each request. The
-  same tool reuses its key in every project on this machine; a revoked one is replaced by the next
-  `provision` or `sync`.
-- **Your settings are kept.** The CLI merges into the tool's existing config file: your themes,
-  options and other providers stay, and a re-run updates only the entries the gateway manages.
+- **Each tool gets its own key**, named after the tool (`opencode`, `claude-code`, …; with `-byok`
+  added for a BYOK provider). Your usage and the records then show which tool made each request.
+  The same tool uses the same key in every project on this computer. If someone revokes the key,
+  the next `provision` or `sync` makes a new one.
+- **Your settings are kept.** The CLI merges its entries into the tool's existing file. Your themes,
+  options and other providers stay. Running it again changes only the gateway's entries.
 - **Supported tools**: Claude Code, Codex, Gemini CLI, OpenCode 2, Mistral Vibe, Qwen Code, Goose,
-  Zed, Cursor, Cline, Continue, Aider, Crush, Claude Desktop, Open Code Review, FreeHand, Pi, and the
-  curl/SDK snippets (printed to the terminal). Cursor is configured through its own UI: `provision` prints
-  the steps instead of writing a file.
+  Zed, Cursor, Cline, Continue, Aider, Crush, Claude Desktop, Open Code Review, FreeHand, Pi, and
+  curl/SDK examples (printed in the terminal). Cursor is set up in its own settings: `provision`
+  prints the steps instead of writing a file.
+- **See before you write**: `ssai provision --dry-run` shows what it would do and writes nothing.
 
-How a tool counts as installed, how merging treats comments and lists, and what each tool is given:
-[Provisioning in depth](#provisioning-in-depth).
+Notes for each tool: [Per-client notes](#per-client-notes). How the CLI finds tools and merges
+files: [Provisioning in depth](#provisioning-in-depth).
 
 ### Global or project provisioning
 
-Decide first **where** `provision` writes:
+**What it is.** `provision` can write the settings for your whole computer (**global**, the
+default) or for one project only (**project**, with `--local` or `--dir <path>`).
 
 | | Global (the default) | Project (`--local`, or `--dir <path>`) |
 |---|---|---|
-| Writes | each tool's configuration in your home directory | the tool's project-local configuration in the project, tracked in its `./.streamscopeai/` folder |
-| Applies to | the tool wherever you start it | that project only |
-| Tools | every detected tool | only tools with a project-local configuration; a global-only tool (Codex, Continue, Crush, Goose, Qwen Code, Mistral Vibe, Open Code Review, FreeHand, Pi) is skipped unless you name it, and is then written globally |
-| Your key and git | a home directory that is a git repository gets the files in its `.git/info/exclude` | the files are added to the project's `.gitignore` |
-| `sync`, `status`, `forget`, `restore` | run anywhere outside a provisioned project | run from inside the project (`restore --global` reaches the home-directory runs) |
-| `ssai run` | confines the tool to the folder you start it in | confines the tool to the project, from any folder in it |
+| Writes | each tool's configuration in your home folder | the tool's project configuration, inside the project, recorded in its `./.streamscopeai/` folder |
+| Applies to | the tool, wherever you start it | this project only |
+| Tools | every tool found | only tools that have a project configuration. A global-only tool (Codex, Continue, Crush, Goose, Qwen Code, Mistral Vibe, Open Code Review, FreeHand, Pi) is skipped, unless you name it: it is then written globally |
+| Your key and git | if your home folder is a git repository, the files are added to its `.git/info/exclude` | the files are added to the project's `.gitignore` |
+| `sync`, `status`, `forget`, `restore` | run them outside a provisioned project | run them inside the project (`restore --global` reaches the global runs) |
+| `ssai run` | keeps the tool in the folder you start it in | keeps the tool in the project, from any folder in it |
 | Claude Code's MCP servers | printed as `claude mcp add-json` commands to run once; no local MCP server | written into `./.mcp.json`, local MCP servers included |
 
-- Choose a project provisioning for a project with a setup of its own — and on Windows for Claude
-  Code, whose home-directory MCP servers the sandbox account does not see
+- Choose a project provisioning for a project with its own setup. On Windows, also choose it for
+  Claude Code: the sandbox account does not see Claude Code's global MCP servers
   ([The Windows sandbox](#the-windows-sandbox)).
-- `ssai run` looks for the tool in the project's provisioning first, then in your home directory's,
-  so a tool provisioned globally runs from any folder.
-- Inside a project that has a `./.streamscopeai/` folder, the project is picked on its own;
-  `ssai provision --global` forces the home directory.
+- `ssai run` looks for the tool in the project's provisioning first, then in the global one. So a
+  tool provisioned globally runs from any folder.
+- Inside a project that has a `./.streamscopeai/` folder, `provision` uses the project by itself.
+  `ssai provision --global` forces the home folder.
 
 ### Picking a variant
 
+**What it is.** Some tools can speak more than one protocol to the gateway. A *variant* is one way of
+writing the tool's configuration: for one protocol, or for MCP servers only.
+
 A tool that speaks both the OpenAI and the Anthropic protocol (OpenCode, Crush, Continue, Cline,
-Aider, Open Code Review, FreeHand, Pi) is provisioned with its **OpenAI-compatible** variant, which works with
-every model:
+Aider, Open Code Review, FreeHand, Pi) gets its **OpenAI-compatible** variant. It works with every
+model. `provision` says which variant it wrote, and how to choose another:
+
+```console
+  opencode: OpenCode (OpenAI-compatible) variant — for another protocol, provision again with --template opencode=anthropic
+```
 
 - **For Claude models** on a gateway provider, choose `anthropic`: extended thinking and prompt
-  caching then pass through unchanged.
-- **On a BYOK provider** the tool gets the variant speaking that provider's own protocol, when it
-  has one, since a credential a vendor issues for its own protocol works on nothing else.
+  caching then work without change.
+- **On a BYOK provider**, the tool gets the variant that speaks that provider's own protocol, when
+  it has one. A key a vendor gives you for its own protocol works nowhere else.
 
-Pick with `--template <tool>=<variant>` — `chat`, `responses`, `anthropic` or `gemini` for the
-protocol, `mcp` for an MCP-only config, `instructions` for UI-setup notes, and an `-oauth` suffix for
-the variant whose MCP servers sign in by OAuth (e.g. `--template opencode=anthropic`,
-`--template claude-code=anthropic-oauth`). A tool keeps
-its variant until you pass another ([Variants in depth](#variants-in-depth)).
+Choose with `--template <tool>=<variant>`: `chat`, `responses`, `anthropic` or `gemini` for the
+protocol; `mcp` for MCP servers only; `instructions` for setup notes; and `-oauth` at the end for
+the variant whose MCP servers sign in with OAuth. Examples: `--template opencode=anthropic`,
+`--template claude-code=anthropic-oauth`. A tool keeps its variant until you choose another
+([Variants in depth](#variants-in-depth)).
 
 ### MCP servers
 
-When a tool can use MCP (every one except Aider, Zed and the curl/SDK snippets), `provision`
-proposes the MCP virtual servers your workspace can reach — the same choice the Quickstart page
-offers.
+**What it is.** An MCP server gives an agent extra tools. The gateway can offer MCP servers to your
+workspace. When a tool can use MCP (all tools except Aider, Zed and the curl/SDK examples),
+`provision` offers the servers your workspace can use. The Quickstart page offers the same choice.
 
-- **Choose** in the list, or with `--mcp <slug>` (repeatable), `--all-mcp` or `--no-mcp`. With
-  `--yes` (or in CI) and none of those flags, no MCP server is wired.
+- **Choose** in the list, or with `--mcp <slug>` (you can repeat it), `--all-mcp` or `--no-mcp`.
+  With `--yes` (or in CI) and none of these options, no MCP server is written.
 - **On or off.** A server can be written *off*: the tool lists it, and you turn it on in the tool
-  itself when you need it. After the list, `provision` asks which of the servers you picked are
-  written off; on the command line, `--mcp-disabled <slug>` (repeatable) selects a server and writes
-  it off, beside the ones `--mcp` / `--all-mcp` name. Once you turn a server on or off in the tool's
-  config file, a later `sync` or `provision` keeps your choice and names what it kept — while the
-  server itself is still in that file as `ssai` wrote it. A config file you delete, or reset to a
-  version without the server, is written again as provisioned: the server comes back off. Where each
-  tool keeps that state:
+  when you need it. After the list, `provision` asks which servers to write off. On the command line,
+  `--mcp-disabled <slug>` selects a server and writes it off. If you later turn a server on or off
+  in the tool, the next `sync` or `provision` keeps your choice. Where each tool keeps this, and
+  what to know per tool: [MCP servers in depth](#mcp-servers-in-depth).
+- **A server marked *connect first*** signs in with your own account (OAuth). It is written into your
+  configuration, and it starts to work when you connect your account under **Portal → Sign-ins**
+  ([section 8](#8-connect-your-accounts-to-mcp-servers)). You do not need to run anything again.
+- **A server the tool's setup cannot reach** is left out, with a warning that names the tool and the
+  server. For example, an OAuth setup cannot reach a server that needs your tool's own
+  `Authorization` header. A pass-through key reaches only a server that uses nothing but what your
+  tool sends. The Quickstart page shows the same warnings.
 
-  | Tool | A server written off | Where |
-  |---|---|---|
-  | Claude Code | listed in `disabledMcpjsonServers` in `.claude/settings.json` (still defined in the project's `.mcp.json`): off in every session, `claude -p` and Agent SDK runs included; take it out of the list to turn it on — Claude Code then asks you to approve it | in a project only; outside one the server is written on, with a warning |
-  | Gemini CLI | listed in `mcp.excluded` | the settings file written (`.gemini/settings.json` in a project) |
-  | Qwen Code | listed in `mcp.excluded` (added to a project's own list, never replaced by it) | `~/.qwen/settings.json`: every project |
-  | OpenCode | `"disabled": true` on the server | the config written (`.opencode/opencode.json` in a project) |
-  | Cline, Crush | `"disabled": true` on the server | their MCP settings file in your home: every project |
-  | Mistral Vibe | `disabled = true` on the server | `~/.vibe/config.toml`: every project |
-  | Codex | `enabled = false` on the server | `~/.codex/config.toml`: every project |
-  | Pi | `"enabled": false` on the server | `~/.pi/agent/mcp.json`: every project |
-  | Goose | `enabled: false` on the extension | `~/.config/goose/config.yaml`: every project |
-
-  Continue, Cursor, Claude Desktop, Open Code Review and FreeHand have no setting that keeps a server off: a
-  server you ask for off is written on, with a warning naming the tool and the server.
-
-  - **Claude Code**: a server in `disabledMcpjsonServers` is refused in every mode, headless runs
-    included, and the `/mcp` panel cannot turn it on: take it out of the list in
-    `.claude/settings.json`. `ssai` keeps it out on later runs while the server is still in the
-    project's `.mcp.json` as `ssai` wrote it. Once out of the list, a `claude -p` run, an Agent SDK
-    session, or a session in `bypassPermissions` mode with `skipDangerousModePermissionPrompt` set
-    loads it without asking; an interactive session asks you to approve it first.
-  - **Gemini CLI**: a project's `mcp.excluded` *replaces* the one in `~/.gemini/settings.json`, it
-    is not added to it. So a server you hold off in your home settings is on in a project that has a
-    list of its own, and the reverse; `provision` warns, naming the servers, when the other settings
-    file already holds such a list. And `gemini mcp enable` refuses a server `mcp.excluded` names:
-    turning one on means taking it out of the list in the settings file by hand.
-  - **Starting over**: while `ssai` keeps a choice you made in the tool, naming the server again
-    (`--mcp-disabled <slug>`, or `--mcp <slug>`) does not change it — the run names what it kept. To
-    have the server written as you ask again, provision the tool with `--no-mcp` (which takes its
-    servers out), then with the flags you want.
-- **A server tagged *connect first*** uses per-user OAuth: it is written into your config, and starts
-  working the moment you link your account under **Portal → Sign-ins** (nothing to re-run).
-- **A server the tool's setup cannot reach** is left out, with a warning naming the tool and the
-  server: a sign-in (OAuth) setup cannot reach a server that takes your client's own
-  `Authorization` header, and a pass-through key reaches only a server that carries nothing but
-  what your client sends. The portal Quickstart shows the same warnings for the same choice.
-
-**Local MCP servers** are servers your administrator hands your workspace for your own machine to
-start. `provision` proposes them with the command line each runs (`--local-mcp <slug>` selects one,
-`--local-mcp-disabled <slug>` selects one written off), and before writing it prints that command line and the environment variables you must fill in
-yourself. Claude Code gets one only in a project. Re-running and withdrawal:
-[Local MCP servers in depth](#local-mcp-servers-in-depth).
+**Local MCP servers** are servers your administrator gives your workspace to start on your own
+computer. `provision` offers them with the command each one runs (`--local-mcp <slug>` selects one,
+`--local-mcp-disabled <slug>` selects one written off). Before it writes one, it prints that command
+and the environment variables you must fill in yourself. Claude Code gets one only in a project.
+Running again and removing: [Local MCP servers in depth](#local-mcp-servers-in-depth).
 
 ### Your key stays out of git
 
-A provisioned config can hold your gateway key, so the `./.streamscopeai/` folder and each written
-tool config are added to the project's `.gitignore` automatically: a `git add .` never commits a
-credential. A file git already tracks (a team's committed `.claude/settings.json`) cannot be
-ignored, so the CLI refuses to write your key into it and names the file: keep that file out of git,
-or provision the tool in the other scope. Edge cases:
+A tool configuration can hold your gateway key. So `provision` adds the `./.streamscopeai/` folder
+and each tool file it writes to the project's `.gitignore`. A `git add .` never commits your key.
+
+A file that git already tracks (for example, a team's committed `.claude/settings.json`) cannot be
+ignored. The CLI then refuses to write your key into it, and names the file. Keep that file out of
+git, or provision the tool in the other scope. Special cases:
 [Keeping your key out of git](#keeping-your-key-out-of-git).
 
 ### Model slots and provider names
 
-Clients with more than one model setting get the gateway's **default**, **fast** and **plan**
-models — each the default model unless your administrator fills that client slot on a route
-([Admin Guide § 2](ADMIN_GUIDE.md#2-providers--llm-gateway-page), *Client slots*):
+**What it is.** Some tools use more than one model: a main model, a fast model for small tasks, and
+a planning model. The gateway gives each tool its **default**, **fast** and **plan** models. Each one
+is the default model, unless your administrator sets another one for that tool
+([Admin Guide § 2](ADMIN_GUIDE.md#2-providers--llm-gateway-page), *Client slots*).
 
-| Client | Default model | Fast model | Plan model |
+| Tool | Default model | Fast model | Plan model |
 |---|---|---|---|
-| Claude Code | `ANTHROPIC_MODEL`, the `sonnet` model | the `haiku` model, background tasks | the `opus` model, `opusplan`'s plan phase |
+| Claude Code | `ANTHROPIC_MODEL`, the `sonnet` model | the `haiku` model, background tasks | the `opus` model, the plan phase of `opusplan` |
 | OpenCode | `model`; agents `build`, `general`, `summary`, `compaction` | agents `title`, `explore` | agent `plan` |
 | Crush | `models.large` | `models.small` | — |
-| Zed | your pick in the Agent Panel | commit messages, thread summaries | — |
+| Zed | your choice in the Agent Panel | commit messages, thread summaries | — |
 | Aider | `model` | `weak-model` | — |
 | Goose | `GOOSE_MODEL` | — | the `/plan` planner |
 
-Claude Code takes one context window and one output cap for its conversation. When the gateway
-knows them, its settings state the smaller window of the default and plan models and, when it is
-below Claude Code's own 32,000, an output cap — the models' own, at most a quarter of that window —
-so every call leaves room for the conversation: for a model it does not know, Claude Code otherwise
-assumes a 1M-token window and asks for 32,000 output tokens. The fast model is not counted, so a
-fast model smaller than the default one can still overrun its own window (Claude Code also runs
-sub-agents on it), and a model your administrator advertises to Claude Code with a larger window
-than its own gets neither.
+The other tools have one model setting. It gets the default model.
 
-The other clients have one model setting, which gets the default model.
+**Claude Code's window and output limit.** Claude Code uses one context window and one output limit
+for its conversation. If it does not know a model, it supposes a window of 1 million tokens and asks
+for 32,000 output tokens, and it says so when it starts:
 
-Clients that list providers by name (OpenCode, Crush, Codex) get the gateway under a provider named
-for your organisation and the provider you chose — `streamscope_<org>_<provider>`, e.g.
-`streamscope_acme_nvidia` — so OpenCode's model is addressed as `streamscope_acme_nvidia/<alias>`.
-Configs for different organisations or providers therefore never blend into one entry (OpenCode
-merges your home-directory config into a project's, and one name would send every request with one
-key).
+```console
+Claude Code doesn't recognize the model "team-model", so it assumes a context window of 1m tokens.
+```
 
-### Per-client notes
+When the gateway knows the models, it writes their limits into Claude Code's settings: the smaller
+window of the default and plan models, and, when that is below Claude Code's 32,000, an output limit
+(the models' own, at most a quarter of that window). Every call then leaves room for the
+conversation. Limits:
 
-What is particular to each tool. Every tool not listed here needs nothing beyond `ssai provision`
-and `ssai run`.
+- The fast model is not counted. A fast model with a smaller window than the default model can
+  still overflow its own window (Claude Code also runs sub-agents on it).
+- A model your administrator shows to Claude Code with a larger window than its own gets neither
+  setting.
 
-| Tool | Notes |
-|---|---|
-| Claude Code | Globally, its MCP servers are printed as `claude mcp add-json` commands to run once; in a project they go in `./.mcp.json`, local MCP servers included ([Global or project provisioning](#global-or-project-provisioning)). Under the Windows sandbox, provision it for the project ([The Windows sandbox](#the-windows-sandbox)). |
-| OpenCode | Version 2 or later. A provider rule or an agent pin in your home-directory config can take it off the gateway; `provision` and `status` name the file and the line ([OpenCode and your home-directory config](#opencode-and-your-home-directory-config)). In a script, close its input (`< /dev/null`); its terminal panes and its desktop app are not available in the sandbox ([OpenCode under `ssai run`](#opencode-under-ssai-run)). |
-| Gemini CLI | Trust the project folder in Gemini (or pass it `--skip-trust`) so it reads the project's `.gemini/.env`. Node.js 22.21 or newer. |
-| Qwen Code | Home-directory configuration only. Node.js 22.21 or newer. |
-| Continue | Home-directory configuration only (its editor extension and its CLI read one file). Node.js 22.21 or newer, or the CLI stops with "MCP server(s) failed to load". Its YAML configuration keeps your settings but not your comments. |
-| Codex | Home-directory configuration only. On a BYOK provider for ChatGPT, Codex runs on your own ChatGPT sign-in through the gateway: sign in to Codex with ChatGPT as usual, there is nothing to paste ([What the configs turn off](#what-the-configs-turn-off) says what Codex then sends where). Under the Windows sandbox its own sandbox is turned off; the sandbox account confines it instead. |
-| Crush | Home-directory configuration only. |
-| Aider | Its YAML configuration keeps your settings but not your comments. Under the Windows sandbox it needs a git identity, global or the project's own (or `--no-git`). In the container sandbox it must already be in the image, and it needs a git identity, yours (which the sandbox gives it) or the project's own (or `--no-git`). No MCP servers. |
-| Goose | Home-directory configuration only; its YAML keeps your settings but not your comments. In the container sandbox it must already be in the image. |
-| Mistral Vibe | Home-directory configuration only. It stops at its first session under the Windows sandbox, and must already be in the image for the container sandbox. |
-| Open Code Review | Home-directory configuration only. `ssai run` turns its update check off. |
-| FreeHand | Home-directory configuration only (`~/.freehand`, or `$FREEHAND_HOME`): its key goes in `auth.json`, beside any sign-in or other key you keep there. Its model reaches MCP servers through its one `bash` tool, so the conversation shows a `bash` call while the MCP audit shows the server's call. It names each conversation with one small call to the same model, which appears as a session of its own. On Windows it runs only inside WSL2. In the container sandbox it must already be in the image. |
-| Pi | Home-directory configuration only (`~/.pi/agent`, or `$PI_CODING_AGENT_DIR`). `provision` finds Pi by its own installer or its npm package; installed through Volta, or a pnpm, mise or asdf shim before Pi's first start, name it (`--client pi`): the gateway is one provider in `models.json`, every model your key reaches listed under it and its key in `apiKey`, beside your own providers; `settings.json` makes the gateway's model the default. Its variants speak Chat Completions, Responses, Anthropic Messages or Gemini. MCP servers go in `mcp.json` with `exposure: deferred`, so the model calls each tool by its own name (`mcp__<server>__<tool>`) once its tool search loads it — Pi's own default would reach them only from scripts. Its find and grep tools need fd and ripgrep, which Pi downloads from GitHub when they are missing. |
-| Zed | Export `STREAMSCOPE_API_KEY` in your shell (or set it in the Agent Panel): Zed does not read the key from its `settings.json`. No MCP servers. |
-| Cursor | Configured through its own settings: `provision` prints the steps instead of writing a file. |
-| Cline | Its VS Code `settings.json` is edited in place, your comments kept. |
+**Provider names.** Tools that list providers by name (OpenCode, Crush, Codex) get the gateway under
+a name made of your organization and the provider you chose: `streamscope_<org>_<provider>`, for
+example `streamscope_acme_nvidia`. In OpenCode, a model is then `streamscope_acme_nvidia/<alias>`.
+So settings for different organizations or providers never mix into one entry. (OpenCode merges your
+home configuration into a project's. With one shared name, every request would use one key.)
 
 ## 5. Run an agent in the sandbox
 
-`ssai run <tool>` launches a provisioned tool inside a **sandbox**, so the agent can only reach the
-gateway and only touch the project it is working in. Run it from the project:
+**What it is.** An agent runs commands and changes files by itself. A mistake, or instructions
+hidden in a file or a web page it reads, can make it do harm. `ssai run <tool>` starts a provisioned
+tool inside a **sandbox**. In the sandbox the agent can change only the project, and it can reach
+only the gateway and the destinations your team allows. Run it from the project folder:
 
 ```sh
-ssai run claude
-ssai run claude -- -p "summarise this repo"   # the tool's own arguments after --
+ssai run claude-code
+ssai run claude-code -- -p "summarise this repo"   # the tool's own options go after --
 ```
 
-The tool starts exactly as it would normally, in the current directory. In a project provisioned
-from more than one gateway, `run` uses the one that provisioned the tool, and asks you to pick with
-`--host` when several did.
+The tool starts as usual, in the current folder. If tools in this project were provisioned from more
+than one gateway, `run` uses the gateway of this tool, and asks you to choose with `--host` when
+there are several.
 
-There are two sandboxes:
+There are two kinds of sandbox:
 
 - **The native sandbox** — the default (`--sandbox auto`, or `--sandbox native`), on Linux and WSL2,
-  macOS, Windows and FreeBSD. The tool runs on your machine, confined by the operating system.
-  **Start here.**
-- **The container sandbox** — Linux only, used only when you ask for it (`--sandbox docker`): the
-  tool runs in a container built from your project's image, for a project whose toolchain lives in
-  an image or that needs a Docker engine of its own. It needs rootless Podman
+  macOS, Windows and FreeBSD. The tool runs on your computer, and the operating system keeps it
+  inside the limits. **Start here.**
+- **The container sandbox** — Linux only, and only when you ask for it (`--sandbox docker`). The tool
+  runs in a container made from your project's image. Use it for a project whose tools are in an
+  image, or that needs its own Docker engine. It needs rootless Podman
   ([The container sandbox](#the-container-sandbox-linux)).
+
+The sandbox is **fail-closed**: if the computer cannot apply it, `run` refuses to start the tool. It
+never starts a tool without limits by accident. `--sandbox off` turns the sandbox off on purpose. A
+tool your administrator disabled is refused. When your administrator requires the sandbox,
+`--sandbox off` and `--sandbox learn` are refused too.
+
+The sandbox protects against an agent's mistakes and against instructions injected into it. It is
+not built to stop an agent that was made to break out.
+
+### The sandboxes side by side
+
+Every sandbox follows the same rules: the agent changes only the project, reaches the network only
+through a **guard** that `ssai` starts for the run, and cannot read your credentials. How each
+operating system does it differs:
+
+| | Linux and WSL2 (native) | macOS (native) | Windows (native) | FreeBSD (native) | Container (Linux) |
+|---|---|---|---|---|---|
+| **How the agent is held** | kernel rules (Landlock, seccomp) | the system's Seatbelt | a separate local account, `ssai-sbx-…` | a jail for each run | a rootless Podman container |
+| **Set up once** | nothing | nothing | `ssai sandbox setup` (administrator rights) | `sudo ssai sandbox setup` | install rootless Podman |
+| **What the agent can change** | the project, the tool's own folders, package caches | the same | the project and the tool's configuration folder | the same as Linux | the project, and a home kept for each project |
+| **The project's git hooks and `.git/config`** | **not** held: check them yourself | read-only | read-only | read-only | read-only |
+| **Your SSH keys and other credentials** | not readable | not readable | not readable (other account) | not readable | not in the container |
+| **Network: way out** | the guard only | the guard only | the guard only (firewall rule) | the guard only (the jail's own network) | the guard only |
+| **Name lookups (DNS) inside the run** | no: only the guard looks up names | yes | yes | no: only the guard looks up names | yes |
+| **Services that listen on this computer** | not reachable (only the guard) | not reachable (only the guard) | **reachable** ([details](#what-the-windows-sandbox-does-not-hold)) | not reachable (the jail has its own) | not reachable (the container has its own) |
+| **Programs that use proxy settings** (curl, git over HTTPS, pip, npm, …) | work | work | work | work | work |
+| **`ssh` and other programs without proxy settings** | through `ssai __connect` | through `ssai __connect` | through `ssai __connect` | through `ssai __connect` | through `ssai __connect`; with `"docker": true`, nothing to do |
+| **`--sandbox learn`** | yes | no | no | no | no |
+
+How a program in the sandbox reaches the network, with examples for `curl`, `git` and `ssh`:
+[How programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network).
 
 ### What each platform needs
 
@@ -409,45 +495,47 @@ Check these before your first `ssai run`.
 
 **Every platform**
 
-- The tool is provisioned first, in the project or globally ([section 4](#global-or-project-provisioning)):
-  `run` only launches a provisioned tool.
-- A tool that runs on Node.js (the Continue CLI, Gemini CLI, Qwen Code) needs Node.js 22.21 or newer:
-  an older one does not send all of its connections through the sandbox's route to the gateway.
-- What the agent reaches on the network is your workspace's setting: a registry, a git server or an
-  API it needs must be allowed by your administrator ([Network sandboxing](#network-sandboxing)).
+- Provision the tool first, in the project or globally ([section 4](#global-or-project-provisioning)).
+  `run` starts only a provisioned tool.
+- A tool that runs on Node.js (the Continue CLI, Gemini CLI, Qwen Code) needs Node.js 22.21 or
+  newer. An older Node.js does not send all its connections through the sandbox's way to the
+  gateway.
+- Your workspace decides what the agent can reach on the network. A registry, a git server or an API
+  the agent needs must be allowed by your administrator ([Network sandboxing](#network-sandboxing)).
 
 **Linux and WSL2**
 
-- A Linux kernel 6.7 or newer, for the network confinement.
+- A Linux kernel 6.7 or newer, for the network limits.
 - The run's temporary folder (under `~/.cache/streamscopeai/tmp`) must be on a disk that allows
-  running programs; on a `noexec` mount, set `STREAMSCOPE_TMPDIR` to a folder of your own elsewhere
+  programs to run. On a `noexec` mount, set `STREAMSCOPE_TMPDIR` to a folder of your own elsewhere
   (not under `/tmp`).
-- The native sandbox cannot hold the project's git hooks and configuration read-only: look at them
+- The native sandbox cannot keep the project's git hooks and configuration read-only. Check them
   before you run git outside the sandbox ([What the agent cannot change in git](#what-the-agent-cannot-change-in-git)).
-- With Volta, the npm configuration inside its folder is writable by a Node-based tool: keep a
+- With Volta, a Node-based tool can write the npm configuration inside Volta's folder. Keep a
   registry token in nvm's or fnm's setup instead.
-- `--sandbox learn` is available here only.
+- `--sandbox learn` is available only here.
 
 **macOS**
 
-- Apple Silicon; the sandbox is the system's built-in Seatbelt, nothing to install.
+- Apple silicon. The sandbox is the system's built-in Seatbelt: nothing to install.
 
 **Windows**
 
 - **Set up once:** `ssai sandbox setup`, with administrator rights (one UAC prompt).
-- **Sign in with your password** — at the desktop, over Remote Desktop, or over SSH with a password:
-  from an SSH session signed in with a key, `run` cannot read the sandbox account's password.
-- **Install programs for all users** (under `C:\Program Files`, for example), outside your profile
-  and your project folders: the agent runs as another account, which cannot use a runtime installed
-  for you alone ([details](#what-the-sandbox-account-may-read)).
-- **Keep projects in a private folder** such as `C:\Projects` — not a drive's root, a network share
-  or your profile folder ([The Windows sandbox](#the-windows-sandbox)).
-- **What does not run:** OpenCode's desktop app, Mistral Vibe, a login a tool keeps in Windows
-  Credential Manager, and `--sandbox learn`. Aider needs a git identity (or `--no-git`).
+- **Sign in with your password** — at the desktop, with Remote Desktop, or with SSH and a password.
+  In an SSH session signed in with a key, `run` cannot read the sandbox account's password.
+- **Install programs for all users** (for example under `C:\Program Files`), not in your profile or
+  your project folders. The agent runs as another account, which cannot use a program installed for
+  you alone ([details](#what-the-sandbox-account-may-read)).
+- **Keep projects in a private folder** such as `C:\Projects`, not at a drive's root, on a network
+  share or in your profile folder ([The Windows sandbox](#the-windows-sandbox)).
+- **What does not run:** OpenCode's desktop app, Mistral Vibe, a sign-in that a tool keeps in
+  Windows Credential Manager, and `--sandbox learn`. Aider needs a git identity (or `--no-git`).
 
 **FreeBSD**
 
-- **Set up once per machine:** `sudo ssai sandbox setup`; run it again when `run` asks, after an update.
+- **Set up once per computer:** `sudo ssai sandbox setup`. Run it again when `run` asks, after an
+  update.
 - A kernel with `VIMAGE` (the `GENERIC` kernel has it).
 - A tool published for Linux only needs FreeBSD 15.0 or newer and the Linux binary compatibility
   ([AI clients on FreeBSD](#ai-clients-on-freebsd)).
@@ -455,124 +543,151 @@ Check these before your first `ssai run`.
 
 ### Network sandboxing
 
-A sandboxed tool reaches the gateway and what the run's **network profile** allows — nothing else.
-Your administrator sets the workspace's profile and may offer a few more (**presets**); `ssai network
-list` shows the ones you can pick, and `ssai run --network <name> <tool>` picks one for a run:
+**What it is.** In the sandbox, the agent has no direct way to the network. Every connection goes to
+a **guard** that `ssai` starts for the run. The guard always lets the gateway through. It lets other
+destinations through only when the run's **network profile** allows them. Your administrator sets
+the workspace's profile, and can offer more profiles (**presets**).
 
 ```bash
-ssai network list                         # the profiles you can pick, ★ the one a run uses
-ssai network lists                        # the lists your administrator defines, to reuse in yours
+ssai network list                         # the profiles you can choose; ★ marks the one a run uses
+ssai network lists                        # the destination lists your administrator defines
 ssai network check registry.npmjs.org     # would this destination pass? and why
-ssai run --network corp-dev claude        # this run uses the corp-dev preset
+ssai run --network corp-dev claude-code   # this run uses the corp-dev preset
+```
+
+`ssai network check` says what decides a destination:
+
+```console
+$ ssai network check example.com
+example.com — the workspace network profile
+  172.66.147.243: allowed by Internet
+  104.20.23.154: allowed by Internet
 ```
 
 A profile allows and blocks **lists** — **Internet** (every public address), **GitHub**, **npm**,
-your company's own — and a block always wins. `ssai network lists` shows every list your administrator
-defines, its entries and which profiles use it. If your administrator lets you, you can keep profiles of
-your own in `network.json` (`~/.config/streamscopeai/` on Linux and macOS,
-`%LOCALAPPDATA%\streamscopeai\config\` on Windows), each building on the workspace's, a preset or another
-of yours, or standing alone:
+your company's own — and single destinations. A block always wins over an allow.
+
+**When a destination is refused,** the tool sees an error, and `run` names the destination when the
+tool exits:
+
+```console
+$ ssai run --network gateway claude-code -- curl -sS https://example.com
+curl: (56) CONNECT tunnel failed, response 403
+! warning: the sandbox blocked network access to example.com:443 — use a network profile that allows it (`ssai network list`), or ask your administrator to add what the project needs to an allowed destination list
+```
+
+Then choose a profile that allows it, add it to a profile of your own, or ask your administrator,
+and run `ssai sync`.
+
+**Your own profiles.** If your administrator allows it, you can keep profiles of your own in
+`network.json` (`~/.config/streamscopeai/` on Linux and macOS, `%LOCALAPPDATA%\streamscopeai\config\`
+on Windows). Each one can build on the workspace's profile, a preset or another of yours, or stand
+alone:
 
 ```json
-{ "https://gateway.example.com": {
+{ "https://ai.example.com": {
     "default": "dev",
     "profiles": { "dev": { "extends": "corp-dev", "allow": ["my-test-box.example.org"] } } } }
 ```
 
-A project can ship its own profiles for the team, which your runs apply once you approve them
-(`ssai network trust`, or `ssai run --trust-network`): [Network profiles in depth](#network-profiles-in-depth).
-
-When a run is refused a destination, its last line names it; `ssai network check <host>` says what
-decided it. Pick a profile that allows it, add it to one of yours, or ask your administrator — then
-`ssai sync`. The order a run picks in, the file's full format and the limits:
-[Network profiles in depth](#network-profiles-in-depth).
+A project can also bring profiles for its team. Your runs use them after you approve them
+(`ssai network trust`, or `ssai run --trust-network`). The full format, step by step, and the
+project's profiles: [Network profiles in depth](#network-profiles-in-depth). How `curl`, `git`, `ssh`
+and other programs reach an allowed destination:
+[How programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network).
 
 ### The native sandbox
 
 While the tool runs:
 
 - **Network** — only the gateway and what your administrator allows ([Network sandboxing](#network-sandboxing)).
-- **Files** — the agent may change the project only. Your credentials stay out of reach: SSH keys,
-  cloud tokens, GnuPG, npm, Yarn and pnpm registry tokens, the GitHub CLI's login.
-- **Your toolchains still work** — what you installed in your home directory (`~/.local/bin`,
-  Rust, Go, Bun, Deno, nvm/fnm, pyenv, pipx, uv, …) is readable and runnable, so the agent can run
-  `uv`, `cargo` or `npm` as it would unconfined. The full list:
-  [The native sandbox in depth](#the-native-sandbox-in-depth).
-- **A private temporary folder** — each run gets one under `~/.cache/streamscopeai/tmp`, deleted when
-  it ends.
-- **Certificates and environment** — the gateway's certificate is made available inside the sandbox;
-  add more with `--ca-file <path>`, or pass environment with `-e KEY=VALUE`.
-- **ripgrep and fd for OpenCode and Pi** — OpenCode downloads ripgrep, and Pi ripgrep and fd, from
-  GitHub the first time they search, which the run's network profile may not allow. `run` gives them
-  ripgrep 15.1.0 and fd 10.5.2 (10.3.0 on an Intel Mac, the release Pi takes there) instead: each
-  downloaded once on your machine, checked against its published checksum, kept under
-  `~/.cache/streamscopeai`, readable and runnable by the run, and last on its `PATH`, so an `rg` or
-  `fd` of your own is found first. One that cannot be downloaded is left out: the run starts without
-  it, says so, and tries again a day later. FreeBSD has no published build of either: `pkg install
-  ripgrep fd-find` there.
-
-The sandbox is **fail-closed**: if the machine cannot enforce it, `run` refuses rather than launch
-the tool unconfined. `--sandbox off` opts out deliberately. A client your administrator disabled is
-refused, and so are `--sandbox off` and `--sandbox learn` when your administrator requires the
-sandbox.
+- **Files** — the agent can change only the project. Your credentials are out of its reach: SSH keys,
+  cloud tokens, GnuPG, npm, Yarn and pnpm registry tokens, the GitHub CLI's sign-in.
+- **Your tools still work** — what you installed in your home folder (`~/.local/bin`, Rust, Go, Bun,
+  Deno, nvm/fnm, pyenv, pipx, uv, …) can be read and run. So the agent can run `uv`, `cargo` or
+  `npm` as usual. The full list: [The native sandbox in depth](#the-native-sandbox-in-depth).
+- **A private temporary folder** — each run gets one under `~/.cache/streamscopeai/tmp`. It is
+  deleted when the run ends.
+- **Certificates and environment** — the gateway's certificate is available inside the sandbox. Add
+  more with `--ca-file <path>`. Pass environment variables with `-e KEY=VALUE`.
+- **ripgrep and fd for OpenCode and Pi** — OpenCode downloads ripgrep, and Pi downloads ripgrep and
+  fd, from GitHub the first time they search. The network profile may not allow that. So `run` gives
+  them ripgrep 15.1.0 and fd 10.5.2 (10.3.0 on an Intel Mac, the version Pi uses there). Each is
+  downloaded once on your computer, checked against its published checksum, kept under
+  `~/.cache/streamscopeai`, and placed last on the run's `PATH`: your own `rg` or `fd` is found
+  first. If one cannot be downloaded, the run starts without it, says so, and tries again a day
+  later. FreeBSD has no published build of either: run `pkg install ripgrep fd-find` there.
 
 #### What the agent cannot change in git
 
 The project's git hooks and configuration (`.git/hooks`, `.git/config`, …) and its `.streamscopeai/`
-folder are read-only to the agent, so it cannot change hooks and settings that will run later,
-outside the sandbox, when you use git yourself.
+folder are read-only for the agent. So the agent cannot change hooks and settings that git runs
+later, outside the sandbox, when you use git yourself.
 
-- Git commands that write the repository's configuration therefore fail inside the sandbox —
-  `git push -u` (after the push itself succeeds), a new branch that tracks a remote,
-  `git remote add`, `git submodule add`, `git config`: run those yourself.
+- So git commands that write the repository's configuration fail in the sandbox: `git push -u` (after
+  the push itself succeeds), a new branch that tracks a remote, `git remote add`, `git submodule add`,
+  `git config`. Run those yourself.
 - This holds on macOS, Windows, FreeBSD and in the container sandbox. **On Linux the native sandbox
-  cannot hold them**, and `run` says so when it starts: look at them before you run git or `ssai`
-  outside the sandbox, or use `--sandbox docker`.
+  cannot hold them**, and `run` says so when it starts:
 
-What is and is not held: [Git holds in depth](#git-holds-in-depth). The sandbox guards against an
-agent's mistakes and the instructions injected into it, not against an agent built to get out.
+  ```console
+  ! note: the tool can also change the project's git hooks and settings (.git/hooks, .git/config — in a linked worktree, its main repository's too) and .streamscopeai/; look at them before running git or ssai there outside the sandbox (`--sandbox docker` keeps them read-only)
+  ```
+
+  Check them before you run git or `ssai` outside the sandbox, or use `--sandbox docker`.
+
+What is held and what is not: [Git holds in depth](#git-holds-in-depth).
 
 #### Settings that make a tool run commands
 
-The agent may change the tool's own settings and the project's, so the sandbox cannot hold those
-that make a tool run a command when it next starts, sandboxed or not: hooks and the scripts in a
-hooks folder (`.claude/hooks`), the commands of MCP servers, plugins and extensions, and the tool's
-permission to run commands without asking. When a run ends, `run` names each one the run changed —
-in the tool's settings in your home (`~/.claude/settings.json`, `~/.claude.json`,
-`~/.codex/config.toml`, …, and where your own `CLAUDE_CONFIG_DIR` or similar variable points) and
-in the project's (`.claude/settings.json`, `.mcp.json`, `opencode.json`, …) at the project's top
-and in the folder the run started in. Look at them before you run the tool outside the sandbox.
+The agent can change the tool's own settings and the project's settings. So the sandbox cannot hold
+the settings that make a tool run a command the next time it starts, in the sandbox or not: hooks
+and the scripts in a hooks folder (`.claude/hooks`), the commands of MCP servers, plugins and
+extensions, and the tool's permission to run commands without asking.
 
-It names the setting, never its value, and says when a folder was too large to read whole. It reads
-the settings each tool documents for this — a best effort, not a hold — and names a change another
-program made meanwhile too (an unconfined tool in another terminal). It does not see a setting file
-in another folder of the project, nor a script a hook names outside a hooks folder, nor a change
-made after the run ends by a program the agent left running in the background — on macOS, which
-leaves such a program running, and on Windows while another sandboxed run is still open. On Windows
-it also misses a script rewritten to its old length with its old time put back. Look at those
-yourself. Every sandbox does this, Windows included; the container sandbox names the project's
-settings only, since its home is not yours.
+When a run ends, `run` names each such setting that the run changed:
+
+- in the tool's settings in your home folder (`~/.claude/settings.json`, `~/.claude.json`,
+  `~/.codex/config.toml`, …, and where your own `CLAUDE_CONFIG_DIR` or a similar variable points);
+- in the project's settings (`.claude/settings.json`, `.mcp.json`, `opencode.json`, …) at the top of
+  the project and in the folder the run started in.
+
+Check them before you run the tool outside the sandbox.
+
+- It names the setting, never its value. It says when a folder was too large to read completely.
+- It reads the settings each tool documents for this. This is a best effort, not a hold. It also
+  names a change another program made at the same time (a tool without the sandbox in another
+  terminal).
+- It does not see: a settings file in another folder of the project; a script that a hook names
+  outside a hooks folder; a change made after the run ends by a program the agent left running in
+  the background (on macOS, which leaves such a program running, and on Windows while another
+  sandboxed run is still open). On Windows it also misses a script rewritten to its old length with
+  its old time put back. Check those yourself.
+- Every sandbox does this, Windows included. The container sandbox names only the project's
+  settings, because its home is not yours.
 
 #### Stopping a run
 
-- Ctrl-C at the terminal reaches the tool directly, as without `ssai run`.
-- From a script or another terminal, send `ssai run` SIGTERM: it passes the signal on to the tool
+- Ctrl+C in the terminal goes directly to the tool, as without `ssai run`.
+- From a script or another terminal, send SIGTERM to `ssai run`. It passes the signal to the tool
   and cleans up after it.
-- On Linux, anything the agent leaves running in the background (a server it started, for instance)
+- On Linux, anything the agent left running in the background (a server it started, for example)
   is stopped when the tool exits (not with `--sandbox off`).
 
 #### When a tool needs a folder the sandbox does not grant
 
-If a tool fails confined because it keeps configuration or state in an unusual place, run it once
-with `--sandbox learn` (Linux and WSL2). The tool's network stays restricted to the gateway, but its
-filesystem is left open while `ssai` watches which folders under your home it uses; every later
-`ssai run` allows them. It never records your credentials, and prints exactly what it added.
+Some tools keep their configuration or data in an unusual place, and fail in the sandbox. Run such a
+tool once with `--sandbox learn` (Linux and WSL2). The tool's network stays limited to the gateway,
+but its files are open while `ssai` watches which folders under your home it uses. Every later
+`ssai run` allows those folders. It never records your credentials, and it prints exactly what it
+added.
 
 ### The Windows sandbox
 
-On Windows the agent runs as a dedicated local account of yours, `ssai-sbx-<six hex digits>`: a
-standard user, hidden from the sign-in screen, that reads nothing in your profile but what a run
-grants it, and whose every connection except to this computer is blocked by a Windows Firewall rule.
+**What it is.** On Windows the agent runs as a separate local account of yours,
+`ssai-sbx-<six hex digits>`. It is a standard user, hidden from the sign-in screen. It reads nothing
+in your profile except what a run gives it. A Windows Firewall rule blocks all its connections,
+except to this computer, where the run's guard is.
 
 **Set it up once:**
 
@@ -582,45 +697,45 @@ ssai sandbox setup --check   # checks the account, its firewall rule and the fir
 ssai sandbox uninstall       # removes the account, its profile and its firewall rule
 ```
 
-Running `ssai sandbox setup` again repairs what is missing or changed; `run` refuses to start until
-it is in order, and names the command.
+Running `ssai sandbox setup` again repairs what is missing or changed. `run` refuses to start until
+everything is in order, and names the command.
 
-**Sign in with your password.** The account's password is kept with Windows data protection, which
-needs a sign-in with your password: from an SSH session signed in with a key, `run` cannot read it.
+**Sign in with your password.** The account's password is protected with Windows data protection,
+which needs a sign-in with your password. In an SSH session signed in with a key, `run` cannot read
+it.
 
-**Where projects live.** A project outside your profile must sit in a folder private to you, since a
-folder made directly on a drive lets every account write it. On the first run, `run` offers to make
-the folder under the drive's root private (`C:\Projects` for `C:\Projects\team\app`), once for every
-project in it; `--private-root` does it without asking. Keep in that folder only your project data.
-`run` refuses a drive's root, a network share, your profile folder and any folder above it.
+**Where projects live.** A project outside your profile must be in a folder that is private to you.
+A folder made directly on a drive lets every account write in it. On the first run, `run` offers to
+make the folder under the drive's root private (`C:\Projects` for `C:\Projects\team\app`), once for
+every project in it. `--private-root` does it without asking. Keep only your project data in that
+folder. `run` refuses a drive's root, a network share, your profile folder and every folder above
+it.
 
-**What a run grants.** The first run in a project grants the sandbox account that folder and the
-tool's configuration folder. Grants stay between runs, so a run can also write projects granted
-before:
+**What a run grants.** The first run in a project gives the sandbox account access to that folder
+and to the tool's configuration folder. The access stays between runs, so a run can also write
+projects granted before:
 
 ```powershell
 ssai sandbox status               # the projects granted (-v: every path each grant changed)
-ssai sandbox revoke [<folder>]    # take one project's grant back
-ssai sandbox revoke --all         # take every grant back
+ssai sandbox revoke [<folder>]    # take back one project's access
+ssai sandbox revoke --all         # take back every access
 ```
 
 Good to know:
 
-- Files the agent creates are given back to you when the run ends, so you remain their owner.
+- Files the agent creates are given back to you when the run ends, so you stay their owner.
 - The agent's commits carry your git identity (`user.name`, `user.email`), not the sandbox account's.
-- Claude Code: provision it for the project — the MCP servers in its home-directory settings are not
-  seen under the sandbox account.
-- Node-based tools do not read the Windows certificate store: with a private certificate authority,
-  `setx NODE_EXTRA_CA_CERTS <root file>`.
-- What a tool keeps in its own folders (OpenCode's sessions database, a log) lives in the sandbox
-  account's profile, which your account may not open. `ssai sandbox exec -- <command>` starts a
-  command as `ssai run` starts a tool: as the sandbox account, in the current folder, git trusting the
-  project, with your `PATH`, and with `--client <tool>` the folders a run of that tool is given by
-  default (where it keeps its files: Codex's `CODEX_HOME`, Claude Code's `CLAUDE_CONFIG_DIR`, …; for
-  Aider and Open Code Review that is `USERPROFILE` itself, then your profile) — so a tool finds what
-  its runs kept, its sessions of this project included. It takes no input, exits with the command's code, and grants nothing: outside
-  a project the account was granted (`ssai sandbox status` lists them) it starts in the account's
-  profile and says so. A sandboxed run that starts or ends meanwhile ends it:
+- Claude Code: provision it for the project. The sandbox account does not see the MCP servers in
+  Claude Code's global settings.
+- Node-based tools do not read the Windows certificate store. With a private certificate authority,
+  run `setx NODE_EXTRA_CA_CERTS <root file>`.
+- What a tool keeps in its own folders (OpenCode's sessions database, a log) is in the sandbox
+  account's profile, which your account may not open. `ssai sandbox exec -- <command>` runs one
+  command the way `ssai run` starts a tool: as the sandbox account, in the current folder, with git
+  trusting the project, and with your `PATH`. With `--client <tool>`, it also gets the folders a run
+  of that tool gets by default (where the tool keeps its files: Codex's `CODEX_HOME`, Claude Code's
+  `CLAUDE_CONFIG_DIR`, …; for Aider and Open Code Review that is `USERPROFILE` itself, then your
+  profile). So a tool finds what its runs kept, its sessions of this project included.
 
   ```powershell
   ssai sandbox exec -- opencode session list
@@ -628,24 +743,28 @@ Good to know:
   ssai sandbox exec -- cmd /c dir %USERPROFILE%\.local\share\opencode
   ```
 
-  A built-in of `cmd` (`dir`, `del`, `type`) runs through `cmd /c`; another program is found on the
-  `PATH` a run gives (yours) where you can see into its folders — otherwise give its full path. The output is
-  shown as the command writes it, as a plain `cmd /c` shows it. Close the tool first before you
-  change its files.
+  - It reads no input, exits with the command's exit code, and grants nothing. Outside a project the
+    account was granted (`ssai sandbox status` lists them), it starts in the account's profile and
+    says so.
+  - A sandboxed run that starts or ends at the same time stops it.
+  - A built-in command of `cmd` (`dir`, `del`, `type`) runs through `cmd /c`. Another program is
+    found on the run's `PATH` (yours) where you can see into its folders; otherwise give its full
+    path. The output appears as the command writes it, as with a plain `cmd /c`.
+  - Close the tool before you change its files.
 
-Everything the account is granted, how a folder is made private, and what the sandbox does not hold:
+Everything the account is given, how a folder is made private, and what the sandbox does not hold:
 [The Windows sandbox in depth](#the-windows-sandbox-in-depth).
 
 #### When the agent cannot open a file
 
-A file copied in with an access list of its own (a backup restore, `robocopy /SEC`, an archive that
-keeps them), or moved into the project after the grant, can be out of the sandbox account's reach.
-`ssai sandbox doctor` finds such files, in the current project, a named one, or every granted one
-with `--all`:
+A file copied in with its own access list (a backup restore, `robocopy /SEC`, an archive that keeps
+access lists), or moved into the project after the grant, can be out of the sandbox account's reach.
+`ssai sandbox doctor` finds such files in the current project, in a project you name, or in every
+granted project with `--all`:
 
 ```
-ssai sandbox doctor                 # report only; exits 1 when it finds a problem
-ssai sandbox doctor --fix           # repair what it found, after listing it and asking
+ssai sandbox doctor                 # report only; exits with 1 when it finds a problem
+ssai sandbox doctor --fix           # repair what it found, after it lists it and asks
 ssai sandbox doctor --fix --yes     # repair without asking (read the report first)
 ```
 
@@ -653,128 +772,143 @@ What it checks and changes: [`ssai sandbox doctor` in depth](#ssai-sandbox-docto
 
 ### The FreeBSD sandbox
 
-On FreeBSD each `ssai run` puts the tool in a **jail** of its own, built when the run starts and
-removed when it ends — or when `ssai` is killed. A service running as root builds it:
+**What it is.** On FreeBSD, each `ssai run` puts the tool in its own **jail**. The jail is built when
+the run starts and removed when it ends, or when `ssai` is killed. A service that runs as root builds
+it:
 
 ```sh
-sudo ssai sandbox setup           # installs the service, enables it at boot and starts it
+sudo ssai sandbox setup           # installs the service, starts it now and at every boot
 ssai sandbox setup --check        # only checks it
 sudo ssai sandbox uninstall       # removes it
 ```
 
-After `ssai update`, a run may ask you to run `sudo ssai sandbox setup` again. The project must be
-yours and not under a system folder (`/usr`, `/etc`, …; the folder holding the homes, such as
-`/usr/home`, excepted). Inside the jail the tool runs as you, so the files it writes are yours. What
-the jail shows: [The FreeBSD sandbox in depth](#the-freebsd-sandbox-in-depth).
+- After `ssai update`, a run may ask you to run `sudo ssai sandbox setup` again.
+- The project must be yours, and not under a system folder (`/usr`, `/etc`, …). The folder that
+  holds the home folders, such as `/usr/home`, is allowed.
+- In the jail the tool runs as you, so the files it writes are yours.
+
+What the jail shows: [The FreeBSD sandbox in depth](#the-freebsd-sandbox-in-depth).
 
 ## 6. Keep your setup current
 
-- **`ssai status`** — every gateway you are logged in to or have provisioned tools from (one you
-  are no longer logged in to is marked so, with its files), what is provisioned, and whether a
-  managed file was edited since. For OpenCode it also reports a home
-  config setting that would take it off the gateway.
-- **`ssai sync`** — re-converges every provisioned config: nothing when the gateway-side setup has
-  not changed; otherwise it rewrites the managed entries (templates, models, MCP servers), and mints
-  a replacement for a revoked key.
-  - `sync --watch` keeps doing it on an interval (5 minutes by default); a cron or systemd timer
-    running `ssai sync --yes` works as well.
-  - `sync --client opencode` (repeatable) or `sync --skip claude-code` limits one run to some tools,
-    without changing what is managed. A tool the run leaves out gets its replacement key on its own
-    next sync.
-- **`ssai forget <tool>`** — stops managing a tool; its config is left exactly as it is for you to
-  take over. The key it holds stays valid until you revoke it on the **API keys** page.
-- **`ssai update`** — updates the CLI from the gateway, checksum-verified. `provision` says when a
-  newer version is served, and `sync` once a day — as does `run`, after your tool exits, when nothing
-  else checked that day.
-  - When the gateway no longer supports your `ssai` (a release changed what the CLI relies on), every
-    command it would answer is refused with a line naming `ssai update`. In a terminal, `ssai`
-    offers to update from a gateway you are signed in to, then runs your command again; in a script or a CI job it stops with exit
-    code 4 and prints `ssai update` (with `--host <gateway>` when a plain `ssai update` would not reach that gateway — signed in to
-    several, for example; the
-    installer's line, for a gateway not on https), never replacing itself unattended — unless your administrator has `ssai` update itself
-    (below). Updating is never refused. `ssai run` is the exception: it still starts your tool, on
-    the sandbox access it last recorded (the gateway alone when none is), and warns that the gateway
-    refused it — run `ssai update`.
-  - Where your administrator has `ssai` update itself ([Admin Guide](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations)),
-    you see `Updating ssai v… → v…`, then `✓ ssai updated to v…`, on a `provision`, the first
-    `sync` of the day, or once an `ssai run` ends when nothing else checked that day (the next run
-    starts the new version), and a refused command updates and runs again without a question. Otherwise
-    the line `! note: a newer ssai is available` says so — nothing is installed until you run
-    `ssai update`.
-- **`ssai logout`** — revokes this machine's access at once. The keys already written into your
-  tools keep working; revoke those on the **API keys** page if needed.
-- **`ssai licenses`** — the CLI's licence and those of the software it bundles.
+**What it is.** Your administrator can change the models, MCP servers or rules of your workspace.
+`ssai sync` brings your tools up to date with those changes.
 
-Every call `ssai` makes names its version, its operating system and the machine's host name (its
-first label), which Home uses to tell you which of your machines run an older `ssai`.
+- **`ssai status`** — every gateway you are logged in to or have provisioned tools from (one you are
+  no longer logged in to is marked, with its files), what is provisioned, and whether someone edited
+  a managed file since. For OpenCode it also reports a setting in your home configuration that would
+  take it off the gateway.
+- **`ssai sync`** — updates every provisioned configuration. It does nothing when nothing changed on
+  the gateway. Otherwise it rewrites the gateway's entries (templates, models, MCP servers), and
+  makes a new key to replace a revoked one.
+  - `sync --watch` repeats it at an interval (every 5 minutes by default). A cron job or a systemd
+    timer that runs `ssai sync --yes` works too.
+  - `sync --client opencode` (you can repeat it) or `sync --skip claude-code` limits one run to some
+    tools. It does not change what is managed. A tool the run leaves out gets its replacement key at
+    its own next sync.
+- **`ssai forget <tool>`** — stops managing a tool. Its configuration stays exactly as it is, for you
+  to manage. Its key keeps working until you revoke it on the **API keys** page.
+- **`ssai update`** — updates the CLI from the gateway, with the checksum checked. `provision` says
+  when a newer version is available, and `sync` says it once a day. So does `run`, after your tool
+  exits, when nothing else checked that day.
+  - When the gateway no longer supports your `ssai` (a release changed something the CLI needs),
+    every command it would answer is refused with a line that names `ssai update`. In a terminal,
+    `ssai` offers to update from a gateway you are signed in to, then runs your command again. In a
+    script or a CI job it stops with exit code 4 and prints `ssai update` (with `--host <gateway>`
+    when a plain `ssai update` would not reach that gateway, for example when you are signed in to
+    several; for a gateway that is not on https, it prints the installer's command). It never
+    replaces itself without you, unless your administrator makes `ssai` update itself (below).
+    Updating is never refused. `ssai run` is the exception: it still starts your tool, with the
+    sandbox access it last recorded (the gateway only, when it has none), and warns that the gateway
+    refused it. Run `ssai update`.
+  - When your administrator makes `ssai` update itself
+    ([Admin Guide](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations)),
+    you see `Updating ssai v… → v…`, then `✓ ssai updated to v…`. This happens on a `provision`, on
+    the first `sync` of the day, or after an `ssai run` ends when nothing else checked that day (the
+    next run starts the new version). A refused command then updates and runs again without a
+    question. Otherwise the line `! note: a newer ssai is available` tells you: nothing is installed
+    until you run `ssai update`.
+- **`ssai logout`** — takes back this computer's access at once. The keys already written into your
+  tools keep working. Revoke them on the **API keys** page if needed.
+- **`ssai licenses`** — the licence of the CLI and of the software it includes.
+
+Every call `ssai` makes sends its version, its operating system and the computer's host name (its
+first part). Home uses them to tell you which of your computers run an older `ssai`.
 
 ### Undo a provisioning, and lost devices
 
-Every provision and sync snapshots each file before it changes it (the five most recent runs are
-kept):
+Every `provision` and `sync` saves a copy of each file before it changes it. The five most recent
+runs are kept:
 
 ```sh
 ssai restore --list               # the runs you can go back to
-ssai restore                      # roll the latest one back (files it created are removed)
-ssai restore --run <timestamp>    # roll back a specific one
+ssai restore                      # undo the latest one (files it created are removed)
+ssai restore --run <timestamp>    # undo a specific one
 ```
 
-The current state is snapshotted first, so a restore can itself be undone. Inside a project,
-`restore` works on the project's runs; `restore --global` reaches the home-directory ones. More:
+The current state is saved first, so you can undo a restore too. Inside a project, `restore` works
+on the project's runs. `restore --global` reaches the runs in your home folder. More:
 [Restore in depth](#restore-in-depth).
 
-**A lost device.** The CLI's session can only read the setup catalog and mint keys in your
-workspaces. An administrator can revoke that one device from **Clients → CLI Sessions**; every other
-machine keeps working. CLI sessions otherwise expire after 30 days of disuse.
+**A lost device.** The CLI's session can only read the list of tool configurations and make keys in
+your workspaces. An administrator can revoke that one device under **Clients → CLI Sessions**. Your
+other computers keep working. CLI sessions also end after 30 days without use.
 
 ### Command reference
 
-Every command takes `--help`, and `-v` / `--verbose`: the details behind each step, which you need
-only to look into a problem. Where you are logged in to several gateways, `--host <origin>` picks
-one (on `provision`, `sync`, `status`, `forget`, `logout`, `update`, `run` and `sandbox prepare`).
+Every command takes `--help`, and `-v` / `--verbose` (the details of each step, which you need only
+to find a problem). When you are logged in to several gateways, `--host <origin>` chooses one (on
+`provision`, `sync`, `status`, `forget`, `logout`, `update`, `run` and `sandbox prepare`).
 
-`ssai` marks what it prints: `✓` something it was asked to do is done, `! warning:` something it
-could not do as asked, `! note:` something you may want to act on, `✗ error:` a failure.
+`ssai` marks what it prints:
 
-| Command | What it does | Options you will reach for |
+| Mark | Meaning |
+|---|---|
+| `✓` | something you asked for is done |
+| `! warning:` | something it could not do as you asked |
+| `! note:` | something you may want to act on |
+| `✗ error:` | a failure |
+
+| Command | What it does | Options you will use |
 |---|---|---|
-| `ssai login [<portal URL>]` | signs this machine in through the portal ([section 3](#3-log-in-from-the-terminal)) | `--device` (a code to approve from another device), `--no-browser` (print the address instead of opening it), `--device-name` (the name the approval page and the device list show; the host name by default) |
-| `ssai provision` | writes your tools' configurations ([section 4](#4-provision-your-tools)) | `--local` / `--dir <path>` / `--global` (where), `--client <tool>` (which, repeatable), `--workspace` (which workspace's key, asked when you have several), `--provider` (which provider, for every tool or `<tool>=<provider>`), `--mode <tool>=byok` or `--byok` for all (your own provider credential through a `vk-` key; `--mode <tool>=gateway` for one back), `--template <tool>=<variant>`, `--mcp` / `--all-mcp` / `--mcp-disabled` / `--no-mcp` / `--local-mcp` / `--local-mcp-disabled` / `--no-local-mcp`, `--key-name`, `--key-ttl`, `--dry-run` (show, write nothing), `--print` (the configs to the terminal), `--yes`, `--verbose` (each tool's full setup notes) |
-| `ssai sync` | brings every provisioned configuration up to date ([section 6](#6-keep-your-setup-current)) | `--watch` with `--interval` (5 minutes by default), `--client` / `--skip`, `--key-ttl` for a replacement key, `--yes` |
+| `ssai login [<portal URL>]` | connects this computer to your account through the portal ([section 3](#3-log-in-from-the-terminal)) | `--device` (a code to approve from another device), `--no-browser` (print the address instead of opening it), `--device-name` (the name the approval page and the device list show; the host name by default) |
+| `ssai provision` | writes your tools' configurations ([section 4](#4-provision-your-tools)) | `--local` / `--dir <path>` / `--global` (where), `--client <tool>` (which; you can repeat it), `--workspace` (which workspace's key; asked when you have several), `--provider` (which provider, for every tool or `<tool>=<provider>`), `--mode <tool>=byok` or `--byok` for all tools (your own provider key through a `vk-` key; `--mode <tool>=gateway` to go back for one tool), `--template <tool>=<variant>`, `--mcp` / `--all-mcp` / `--mcp-disabled` / `--no-mcp` / `--local-mcp` / `--local-mcp-disabled` / `--no-local-mcp`, `--key-name`, `--key-ttl`, `--dry-run` (show, write nothing), `--print` (the configurations to the terminal), `--yes`, `--verbose` (each tool's full setup notes) |
+| `ssai sync` | updates every provisioned configuration ([section 6](#6-keep-your-setup-current)) | `--watch` with `--interval` (5 minutes by default), `--client` / `--skip`, `--key-ttl` for a replacement key, `--yes` |
 | `ssai status` | what you are logged in to, what is provisioned, what was edited since | |
-| `ssai run <tool>` | starts a provisioned tool in the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--trust-network`, `--ca-file`, `-e KEY=VALUE`, `--verbose` (each destination the network guard allows or blocks, as it happens), `--private-root` (Windows); the tool's own arguments after `--` |
-| `ssai network list\|lists\|show\|check\|trust` | the sandbox's network profiles: which a run may pick, the administrator's destination lists to reuse in your own, what one allows, the verdict on a destination, approving the project's choice ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`, `show --project`; `check <host[:port]> [--network <name>]`; `trust [<name>] [--digest <digest>]` |
+| `ssai run <tool>` | starts a provisioned tool in the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) | `--sandbox auto\|native\|docker\|learn\|off`, `--network <profile>`, `--trust-network`, `--ca-file`, `-e KEY=VALUE`, `--verbose` (each destination the network guard allows or blocks, as it happens), `--private-root` (Windows); the tool's own options after `--` |
+| `ssai network list\|lists\|show\|check\|trust` | the sandbox's network profiles: which ones a run may use, the administrator's destination lists to reuse in your own, what one allows, the decision on one destination, approving the project's choice ([Network sandboxing](#network-sandboxing)) | `--host`; `show [<name>]`, `show --project`; `check <host[:port]> [--network <name>]`; `trust [<name>] [--digest <digest>]` |
 | `ssai sandbox setup` · `revoke` · `uninstall` | the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)); on FreeBSD, the service that builds each run's jail, as root ([The FreeBSD sandbox](#the-freebsd-sandbox)) | `setup --check`, `revoke [<folder>]`, `revoke --all` |
 | `ssai sandbox doctor` | checks what the sandbox needs on this computer and in a project, and repairs it ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) | `[<folder>]`, `--all`, `--fix`, `--yes`, `--verbose` |
 | `ssai sandbox prepare <tool>` · `status` · `prune` | the container sandbox's images; `prepare` also updates the tool to its latest release ([The container sandbox](#the-container-sandbox-linux)) | `prune --project [<folder>]`, `--home`, `--engine`, `--state`, `--client <tool>` |
-| `ssai sandbox exec -- <command>` | runs one command as the sandbox runs your tools, in the current folder as a run starts there, to look at or tidy what they keep: as the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)), or in a tool's container sandbox ([What a tool keeps between runs](#what-a-tool-keeps-between-runs)) | `--client <tool>` (the container sandbox: required; Windows: that tool's folders, as its run is given them), `--host` |
-| `ssai forget <tool>` | stops managing a tool, leaving its files as they are | |
-| `ssai restore` | puts back the files a provisioning or a sync changed | `--list`, `--run <timestamp>`, `--global`, `--yes` |
+| `ssai sandbox exec -- <command>` | runs one command the way the sandbox runs your tools, in the current folder, to look at or clean what they keep: as the Windows sandbox account ([The Windows sandbox](#the-windows-sandbox)), or in a tool's container sandbox ([What a tool keeps between runs](#what-a-tool-keeps-between-runs)) | `--client <tool>` (container sandbox: required; Windows: that tool's folders, as its run gets them), `--host` |
+| `ssai forget <tool>` | stops managing a tool, and leaves its files as they are | |
+| `ssai restore` | puts back the files a `provision` or a `sync` changed | `--list`, `--run <timestamp>`, `--global`, `--yes` |
 | `ssai update` | updates `ssai` from the gateway | `--yes` |
-| `ssai logout` | revokes this machine's sign-in; the keys written into your tools keep working | |
-| `ssai licenses` | the licences of `ssai` and of what it bundles | |
+| `ssai logout` | takes back this computer's sign-in; the keys written into your tools keep working | |
+| `ssai licenses` | the licences of `ssai` and of what it includes | |
 
 ## 7. Home — your dashboard
 
-**Home** (`/portal/home`) is where you land after signing in. Three buttons start the common tasks
-(**New key**, **Set up a tool**, **Try an MCP server**). It shows your own activity, over every
-workspace you use: spend and requests today (UTC) and over the last 7 days (UTC days, today
-included), a bar per day for those 7 days, and your 5 latest sessions. Beside them, only what applies:
+**Home** (`/portal/home`) is the page you see after you sign in. Three buttons start the common tasks
+(**New key**, **Set up a tool**, **Try an MCP server**). It shows your own activity in all your
+workspaces: spend and requests today (UTC) and over the last 7 days (UTC days, today included), a bar
+for each of those 7 days, and your 5 latest sessions. Next to them, only what applies to you:
 
-- **To do** — one line per thing waiting on you, each with the way to fix it:
-  - no key and no traffic yet (create one);
-  - a key that expires within 7 days or expired in the last 7 (a key created to live 7 days or less,
-    such as the CLI's per-run keys, is not listed);
-  - the MCP servers waiting for your sign-in or values ([section 8](#8-connect-your-accounts-to-mcp-servers));
-  - each machine whose `ssai` is older than the one the gateway serves, named by its host, with
-    `ssai update` to copy. A machine not seen in 30 days is not listed, and the line goes away on
-    the machine's first call after the update.
-- **My limits** — every limit that applies to you in the workspace picked in the header: the
-  organisation, the workspace pool, your member limit and your keys' budgets, each meter turning to
-  the warning colour at 80 % of its cap. The pool's use (everyone's spend) shows only when the
-  workspace shares usage or you manage it; the organisation's never. Nothing set, no panel.
-- **Your team** — when you manage the header's workspace: its members, and its spend today and in the
-  current 30-day period against the workspace pool.
+- **To do** — one line for each thing that waits for you, with the way to fix it:
+  - no key and no traffic yet (make a key);
+  - a key that expires within 7 days, or expired in the last 7 days (a key made to live 7 days or
+    less, such as the CLI's keys for one CI run, is not listed);
+  - the MCP servers that wait for your sign-in or your values ([section 8](#8-connect-your-accounts-to-mcp-servers));
+  - each computer whose `ssai` is older than the one the gateway serves, named by its host name, with
+    `ssai update` to copy. A computer not seen in 30 days is not listed. The line goes away at the
+    computer's first call after the update.
+- **My limits** — every limit that applies to you in the workspace chosen in the header: the
+  organization, the workspace pool, your member limit and your keys' budgets. Each meter changes to
+  the warning colour at 80 % of its limit. The pool's use (everyone's spend) shows only when the
+  workspace shares usage or you manage it. The organization's use is never shown. With no limit set,
+  there is no panel. What the limits are: [section 11](#your-workspace-and-its-limits).
+- **Your team** — when you manage the header's workspace: its members, and its spend today and in
+  the current 30-day period, against the workspace pool.
 
 ### The menu and the header
 
@@ -787,145 +921,172 @@ included), a bar per day for those 7 days, and your 5 latest sessions. Beside th
 | MCP tools | **Sign-ins**, **Try a server** | [8](#8-connect-your-accounts-to-mcp-servers) |
 | Team | **Members & limits** | [11](#11-run-your-team-workspace-managers) |
 
-The menu shows only what applies to you: **Members & limits** appears to a workspace's managers
-alone, and **Sessions** or **Requests** is gone when your administrator hides that page for your
-team. Every page has an address of its own, so any of them can be bookmarked. The sidebar folds to
-its icons with the button holding the product's mark at its top; at its foot, unfolded, are the
-portal's version, a link to its **source code** and its licence (**AGPL-3.0**).
+- The menu shows only what applies to you. **Members & limits** is shown only to a workspace's
+  managers. **Sessions** or **Requests** is not shown when your administrator hides that page for
+  your team.
+- Every page has its own address, so you can bookmark any of them.
+- The button with the product's logo at the top of the menu makes the menu smaller (icons only).
+  At the bottom of the full menu are the portal's version, a link to its **source code** and its
+  licence (**AGPL-3.0**).
 
-The header carries, left to right:
+The header contains, from left to right:
 
-- **the workspace picker** — shown when you belong to several workspaces; it sets the one the portal
-  works in: keys, Quickstart, the team page and the **Me / Team** switch on the activity pages;
-- **Refresh** — the portal does not refresh on its own: reload the page's figures with this button,
-  or the **R** key;
-- **the language** — the portal's pages in English or French, remembered in this browser;
+- **the workspace picker** — shown when you belong to several workspaces. It sets the workspace the
+  portal works in: keys, Quickstart, the team page and the **Me / Team** switch on the activity
+  pages;
+- **Refresh** — the portal does not refresh by itself. Reload the page's figures with this button or
+  the **R** key;
+- **the language** — English or French, remembered in this browser;
 - **your name and organization**, then **Sign out**, which ends your session in this organization
   only.
 
 ## 8. Connect your accounts to MCP servers
 
-**Sign-ins** (`/portal/mcp/connections`) is where you connect your **own** account to the MCP servers
-that need one.
+**What it is.** Some MCP servers act with *your* account on another service (for example GitHub).
+Before an agent can use such a server, you connect your account once. **Sign-ins**
+(`/portal/mcp/connections`) is where you do this.
 
 - **Each server shows its state** — *Connected*, *Needs your values*, *Needs sign-in* or *Sign-in
   expired* — and one button for the next step (**Enter values**, **Sign in** or **Reconnect**). A
   server that needs both lists the two steps in order.
-- **An OAuth server** (e.g. GitHub) sends you to the provider to approve. The gateway then stores and
-  refreshes a token that is yours alone, so your agent acts as you on that upstream.
-- **A server that asks for your values** (a personal access token, say) opens a form with just your
-  fields. Secret values are never shown back (the form only says they are set), and values your
-  administrator set are neither shown nor yours to change.
-- **Changes take effect within seconds.** You connect once; the page shows what you have connected
-  and the granted scopes. **Disconnect** also deletes the values you entered.
+- **An OAuth server** (for example GitHub) sends you to the provider to approve. The gateway then
+  keeps and renews a token that is yours alone, so your agent acts as you on that service.
+- **A server that asks for your values** (a personal access token, for example) opens a form with
+  only your fields. Secret values are never shown again (the form only says that they are set).
+  Values your administrator set are not shown, and you cannot change them.
+- **Changes work within seconds.** You connect once. The page shows what you connected and the
+  permissions given. **Disconnect** also deletes the values you entered.
 
-While a server waits on you, Home's To do card and the Quickstart page's banner link here, and an
-agent calling that server is answered with this page's address.
+While a server waits for you, Home's **To do** card and the Quickstart page's banner link here. An
+agent that calls that server gets this page's address in the answer.
 
-**Try a server** (`/portal/mcp/test`) probes a virtual server before you point an agent at it: it
-runs `initialize` / `tools/list` / `resources/list` / `prompts/get` against each upstream the route
-fans out to and shows the merged catalog, with the headers the gateway would send. A server that
-needs a value your client sends is reported as needing it. For an OAuth or per-user-values server,
-connect your account first; an expired stored token is reported with a pointer to reconnect (your
-agent's calls are unaffected: the gateway refreshes the token on its own).
+**Try a server** (`/portal/mcp/test`) tests a server before you point an agent at it. It runs
+`initialize`, `tools/list`, `resources/list` and `prompts/get` on each service behind it, and shows
+the combined list of tools, with the headers the gateway would send.
+
+- A server that needs a value your tool sends is reported as needing it.
+- For an OAuth server or a server with your own values, connect your account first.
+- An expired token is reported, with a link to reconnect. (Your agent's calls still work: the gateway
+  renews the token by itself.)
 
 ### When an MCP client asks for access
 
-An MCP client that signs in to the gateway by itself — rather than with a key in its configuration —
-opens the portal on **Authorize MCP client** when you first connect it to one of your workspace's MCP
-servers. The page names the client, the server, what the access grants (from listing tools up to full
-access to the server) and the address it sends you back to. **Approve** issues the client an access
-token bound to that server alone; **Deny** grants nothing. To take an approved client's access back,
-ask your administrator.
+Some MCP clients sign in to the gateway by themselves, instead of using a key in their configuration.
+When you first connect such a client to one of your workspace's MCP servers, it opens the portal on
+**Authorize MCP client**. The page names the client, the server, what the access allows (from
+listing tools up to full access to the server) and the address it sends you back to. **Approve**
+gives the client an access token for that server only. **Deny** gives nothing. To take back an
+approved client's access, ask your administrator.
 
 ## 9. Keys, and tools set up without the CLI
 
 ### API keys
 
-**API keys** (`/portal/keys`) lists your own keys in the workspace picked in the header, with each
-key's status — **Active**, the days left once it expires within 7 days, **Expired** or **Revoked** —
-and, for each live key, its requests, tokens, spend and last use today, over the last 7 days or over
-the last 30 (UTC days, today included).
+**API keys** (`/portal/keys`) lists your own keys in the workspace chosen in the header. For each key
+it shows its status — **Active**, the days left when it expires within 7 days, **Expired** or
+**Revoked** — and, for each key in use, its requests, tokens, spend and last use: today, over the
+last 7 days or over the last 30 (UTC days, today included).
 
 **+ Create Key** asks for:
 
-- a **name** (required) and the **workspace** — the key is pinned to that workspace and reaches every
+- a **name** (required) and the **workspace**. The key belongs to that workspace and reaches every
   provider and MCP server it allows;
-- the **key type** — **Standard (`sk-`)**, or **BYOK (`vk-`)**, for which your client supplies its own
-  upstream credential through the `/fwd/{key}/` route. A BYOK key can be bound to a **BYOK provider**,
-  so models the gateway does not configure pass through to it with your own credential; leave it on
-  **None** for a key used only with MCP servers;
-- an **expiry** — never, 30 days, 90 days, a year, or a date of your own.
+- the **key type** — **Standard (`sk-`)**, or **BYOK (`vk-`)**, for which your tool sends its own
+  provider key through the `/fwd/{key}/` address. A BYOK key can be tied to a **BYOK provider**, so
+  models the gateway does not configure go to that provider with your own key. Leave it on **None**
+  for a key used only with MCP servers;
+- an **expiry** — never, 30 days, 90 days, a year, or a date you choose.
 
-The key is then shown once, with a snippet to use it. **Revoke** ends a key; it cannot be undone. A
-budget on a key is set by a manager or an administrator, never on a key you mint yourself.
+The key is then shown once, with an example of how to use it. **Revoke** ends a key, and you cannot
+undo it. Only a manager or an administrator can set a budget on a key, never on a key you make
+yourself.
 
 ### The Web wizard
 
 **Quickstart** opens on **Set up via CLI** (sections 2 to 4; under its run step, **How the sandbox
-works — modes and options** opens a short reference). The **Web wizard** tab is the copy-paste
+works — modes and options** opens a short reference). The **Web wizard** tab is the copy-and-paste
 alternative:
 
-1. Pick your client: Claude Code, opencode, Cursor, Cline, Claude Desktop, Continue, Aider, Gemini
-   CLI, Codex, Mistral Vibe, Qwen Code, Goose, Zed, Open Code Review, FreeHand, Pi, or generic curl/SDK.
-2. The wizard mints a key bound to the chosen provider and renders a copy-paste config with the right
-   base URL, model alias and flags.
+1. Choose your tool: Claude Code, opencode, Cursor, Cline, Claude Desktop, Continue, Aider, Gemini
+   CLI, Codex, Mistral Vibe, Qwen Code, Goose, Zed, Open Code Review, FreeHand, Pi, or generic
+   curl/SDK.
+2. The wizard makes a key for the chosen provider and shows a configuration to copy, with the right
+   address, model name and options.
 
 Good to know:
 
-- The wizard works in the workspace picked in the portal header, and starts over when that changes
-  (a config already on screen stays, under a notice, until you start over).
-- A tool that speaks both protocols defaults to its **OpenAI-compatible** variant; pick **Native
-  Anthropic** for Claude models ([Picking a variant](#picking-a-variant)).
+- The wizard works in the workspace chosen in the portal header. It starts again when that changes
+  (a configuration already on screen stays, with a notice, until you start again).
+- A tool that speaks both protocols gets its **OpenAI-compatible** variant by default. Choose
+  **Native Anthropic** for Claude models ([Picking a variant](#picking-a-variant)).
 - A tool that reads its key from a second file (a secrets file, an environment file) gets that file
-  rendered too, with the key filled in.
+  too, with the key filled in.
 - Claude Code's MCP servers come as commands to run once (`claude mcp add-json --scope user …`, in a
-  POSIX shell — on Windows, Git Bash). With a gateway key they hold no key: each server reads it from
-  `STREAMSCOPE_MCP_KEY`, which the settings file sets; a BYOK server's address carries its key.
-- Where a tool takes its key only from a shell variable, the wizard shows the key itself.
-- Each MCP server you tick can be set **On** or **Off**: an Off server is written so the tool lists
-  it and you turn it on there ([MCP servers](#mcp-servers) says where each tool keeps it). A tool
-  with no such setting writes it on, and the wizard says so; Claude Code keeps a server off only in
-  a project's settings, so its config here writes it on.
+  POSIX shell; on Windows, Git Bash). With a gateway key they contain no key: each server reads it
+  from `STREAMSCOPE_MCP_KEY`, which the settings file sets. A BYOK server's address contains its key.
+- When a tool reads its key only from a shell variable, the wizard shows the key itself.
+- Each MCP server you select can be set **On** or **Off**. An Off server is written so that the tool
+  lists it, and you turn it on in the tool ([MCP servers in depth](#mcp-servers-in-depth) says where
+  each tool keeps this). A tool with no such setting gets it On, and the wizard says so. Claude Code
+  keeps a server off only in a project's settings, so its configuration here writes it On.
 
-**That page is the one time the key can be read**: the gateway keeps only a hash of it.
+**This page is the only time you can read the key**: the gateway keeps only a hash of it.
 
 ### Configure a client by hand
 
-The snippets below are the minimal settings for common clients, for a tool the CLI and the wizard do
-not cover, or an SDK of your own.
+These are the smallest settings for common tools. Use them for a tool the CLI and the wizard do not
+cover, or for your own program. Replace `<proxy-host>` with your gateway's address and the key with
+yours.
 
-**Generic (OpenAI-compatible)** — Continue, Cursor, Aider, any OpenAI client:
+**Any OpenAI-compatible tool** (Continue, Cursor, Aider, any OpenAI client):
+
 ```bash
 export OPENAI_BASE_URL=https://<proxy-host>/v1
 export OPENAI_API_KEY=sk-<your-streamscope-key>
 ```
 
-**Claude Code** — speaks Anthropic Messages; Streamscope translates to any upstream:
+Try it with `curl`:
+
+```console
+$ curl -s https://<proxy-host>/v1/chat/completions \
+    -H "Authorization: Bearer sk-<your-streamscope-key>" -H 'content-type: application/json' \
+    -d '{"model":"team-model","messages":[{"role":"user","content":"Say hello"}]}'
+{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"Hello! …","role":"assistant"}}], …}
+```
+
+`GET /v1/models` lists the models your key can use.
+
+**Claude Code** — speaks Anthropic Messages. Streamscope translates to any provider:
+
 ```bash
 export ANTHROPIC_BASE_URL=https://<proxy-host>
 export ANTHROPIC_API_KEY=sk-<your-streamscope-key>
 ```
-Your administrator maps the model names Claude Code requests (`claude-opus-4-8`, `claude-sonnet-4-6`,
-…) to the models your organization offers.
+
+Your administrator maps the model names Claude Code asks for (`claude-opus-4-8`,
+`claude-sonnet-4-6`, …) to the models your organization offers.
 
 **opencode** — OpenAI Chat Completions:
+
 ```bash
 export OPENAI_BASE_URL=https://<proxy-host>/v1
 export STREAMSCOPE_API_KEY=sk-<your-streamscope-key>
 ```
 
-**Gemini CLI** — native Gemini API:
+**Gemini CLI** — the Gemini API:
+
 ```bash
 export GEMINI_API_KEY=sk-<your-streamscope-key>
 export GOOGLE_GEMINI_BASE_URL=https://<proxy-host>
 ```
-On the Gemini endpoints a key is accepted in a header or in the URL (`?key=<your-key>`, as Google's
-own REST examples write it), so a `curl` copied from Google's documentation works with only the host
-changed. The OpenAI and Anthropic endpoints take a key in a header only. Prefer a header where you
-can: anything that logs a request line logs the whole URL with it.
 
-**MCP clients** — point an MCP-aware agent at the per-tenant virtual server:
+On the Gemini addresses, a key works in a header or in the address (`?key=<your-key>`, as Google's
+own examples write it). So a `curl` command copied from Google's documentation works with only the
+host changed. The OpenAI and Anthropic addresses take a key only in a header. Use a header when you
+can: anything that logs a request line logs the whole address, with the key.
+
+**MCP clients** — point an MCP client at your organization's server:
+
 ```jsonc
 {
   "mcpServers": {
@@ -937,540 +1098,415 @@ can: anything that logs a request line logs the whole URL with it.
   }
 }
 ```
-Use `https://<proxy-host>/fwd/<vk-…>/mcp/<slug>` for BYOK, or the spec-OAuth 2.1 discovery
-flow for native MCP clients.
 
-When a request is refused, your tool receives the refusal in its own API's error format — what the
-message says is described in the Admin Guide's
+For BYOK, use `https://<proxy-host>/fwd/<vk-…>/mcp/<slug>`. MCP clients that support it can also
+sign in with OAuth 2.1 ([When an MCP client asks for access](#when-an-mcp-client-asks-for-access)).
+
+When a request is refused, your tool gets the refusal in its own API's error format. What the
+message says: the Admin Guide's
 [What a client sees when a request is refused](ADMIN_GUIDE.md#what-a-client-sees-when-a-request-is-refused).
 
 ## 10. Review your activity
 
-**Sessions** (`/portal/sessions`) and **Requests** (`/portal/audit`) show the console's Sessions and
-Audit pages, with the same filters (the console's API-key filter aside) and details, over your own
-traffic — or, with **Team** on a workspace that shares, that workspace's, where a teammate filter
-also appears. The default period is the last 7 days.
+**What it is.** The gateway records every request your tools make. **Sessions**
+(`/portal/sessions`) shows them as conversations. **Requests** (`/portal/audit`) lists each request.
+They show the same filters and details as the admin console's Sessions and Audit pages (except the
+console's API-key filter), for your own traffic. With **Team** on a workspace that shares activity,
+they show that workspace's traffic, with a teammate filter. The default period is the last 7 days.
 
-An administrator can hide conversations — the Sessions page and every request's content — or the
-Requests page for a team. With conversations hidden, Requests lists each request's model, tokens,
-cost and status, and a request does not open.
+Your administrator can hide conversations (the Sessions page and the content of every request), or
+the Requests page, for a team. With conversations hidden, Requests lists each request's model,
+tokens, cost and status, and you cannot open a request.
 
-- **Requests** lists every kind of request: model calls, MCP tool calls, agent (A2A) calls and
-  web searches and fetches, each expandable to its full captured content. The MCP server,
-  upstream and agent filters offer only what the member's workspaces are granted.
-  - **Badges** lists the requests carrying any of the badges picked, each explained in the picker.
-    It applies with conversations hidden too: a badge says that something happened, never what.
+- **Requests** lists every kind of request: model calls, MCP tool calls, agent (A2A) calls, and web
+  searches and fetches. Open each one to see its full content. The MCP server, service and agent
+  filters offer only what your workspaces can use.
+  - **Badges** lists the requests with any of the badges you choose. The picker explains each badge.
+    It works with conversations hidden too: a badge says that something happened, never what.
   - **Sort** orders one kind by latency, and model calls by cost or tokens, largest first, over a
     period of 31 days at most.
-- **Sessions** shows each session's attention badges (click one to filter by it), and filters and
+- **Sessions** shows each session's attention badges (click one to filter by it). It filters and
   sorts as the console does: by badge, and by the most turns, cost or tokens.
-- **A session** opens in the same conversation viewer as the console, with its linked parent
-  and child sessions, the web calls a turn made, and the before/after view of a transformed
-  message.
-- Every field the console shows is shown, the upstream server and endpoint that answered a
-  model call included.
-- **Expert alerts** show as in the console — a session's alert and its note, the alert filter
-  and order — on the sessions whose workspace's profile shows them (**Show expert alerts**,
-  on by default); on the others none is shown, filtered or ranked. The cross-session issues an
-  expert finds are console-only, since they name other people's sessions.
-- The list is the console's tree: a sub-agent opens under its parent, and only a parent the
-  member may see folds one — another member's session never does.
+- **A session** opens in the same conversation viewer as the console, with its linked parent and
+  child sessions, the web calls a turn made, and the before-and-after view of a changed message.
+- Every field the console shows is shown, including the provider server and address that answered a
+  model call.
+- **Expert alerts** show as in the console — a session's alert and its note, the alert filter and
+  order — for the sessions whose workspace's profile shows them (**Show expert alerts**, on by
+  default). For other sessions, none is shown, filtered or ranked. The issues across sessions that an
+  expert finds are shown only in the console, because they name other people's sessions.
+- The list is the console's tree: a sub-agent opens under its parent. Only a parent you may see
+  groups its children; another member's session never does.
 - **Export** on a session's page downloads it as one JSON file, `session-<id>-<level>.json`: the
-  session's details and its conversation as the page shows it, followed by the sub-agent and
-  continuation sessions linked to it that you can open yourself. The button is there only when
-  your administrator allows exports for every workspace you belong to, and never while
-  conversations are hidden. Pick a level — **Redacted** is preselected:
-  - **Full** — everything the page shows you. It never includes the raw wire form of each call,
-    which only the console's administrators can export.
-  - **Redacted** — the conversation with people, workspaces and keys named `<USER_1>`,
-    `<WORKSPACE_1>`, `<KEY_1>`, and tokens and keys found in its text replaced by placeholders such
-    as `<CREDENTIAL_1>`. Personal data in the text — names, addresses, numbers you or the model
-    wrote — is kept: the file is not anonymised, so read it before you share it. The same value has
-    the same placeholder throughout one file, and a new export numbers them afresh.
+  session's details and its conversation as the page shows it, then the sub-agent and continuation
+  sessions linked to it that you can open yourself. The button is there only when your administrator
+  allows exports for every workspace you belong to, and never while conversations are hidden. Choose
+  a level (**Redacted** is selected first):
+  - **Full** — everything the page shows you. It never includes the raw form of each call, which only
+    the console's administrators can export.
+  - **Redacted** — the conversation, with people, workspaces and keys named `<USER_1>`,
+    `<WORKSPACE_1>`, `<KEY_1>`, and tokens and keys found in the text replaced by markers such as
+    `<CREDENTIAL_1>`. Personal data in the text (names, addresses, numbers you or the model wrote) is
+    kept: the file is not anonymous, so read it before you share it. The same value has the same
+    marker everywhere in one file. A new export numbers them again.
   - **Metadata** — no content at all: what happened, when, with which model, how many tokens, what
     it cost and how it ended.
 
   Images, audio and binary documents are never in the file, only their fingerprint and size (a text
-  document is kept like a message), and a session too large to export at the level you chose (over
-  16 MiB with its linked sessions) is refused — **Metadata** may still fit. Each export is recorded in
-  your organisation's portal audit, with its level. Your administrator decides who may export
-  ([Admin Guide § 9c](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations), **Allow session export**).
+  document is kept like a message). A session too large for the level you chose (over 16 MiB with
+  its linked sessions) is refused: **Metadata** may still fit. Each export is recorded in your
+  organization's portal audit, with its level. Your administrator decides who may export
+  ([Admin Guide § 9c](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations),
+  **Allow session export**).
 
 ## 11. Run your team (workspace managers)
 
-A **manager** is an elevated member of a workspace — an end-user, not an admin. Managers never
-touch the admin console; everything they do happens in the self-service **Portal** (the console
-host's root, `/`). The role exists so a team lead can hand out and reclaim keys for their team
-without an admin having to mint every one.
+### Your workspace and its limits
+
+A **workspace** is your team's unit of access, budget and keys inside your organization. Every key
+belongs to exactly one workspace, and reaches what that workspace allows. Your administrator decides,
+for each workspace:
+
+- **What its keys reach** — the model providers, the MCP servers and the A2A agents it is given, each
+  separately: a workspace can reach models and no MCP server. A change reaches every existing key
+  within seconds. When a provider is taken away, your key is not revoked; it just stops reaching that
+  provider.
+- **Its limits** — see below.
+- **Whether members see each other's activity** — off by default: you see only your own sessions and
+  requests. A workspace that shares shows a **Me / Team** switch on the activity pages. Every member
+  then sees the full text of the others' requests and answers there.
+- **What your tools may do** — its tool rules, the tools the portal and the CLI offer, and what the
+  sandbox may reach ([Network sandboxing](#network-sandboxing)).
+
+**Limits.** Four limits can apply to each request. The lowest one wins:
+
+| Limit | Set by | Applies to |
+|---|---|---|
+| organization | an administrator | everyone in the organization |
+| workspace **pool** | an administrator | all members of the workspace together |
+| **member** limit | an administrator (the workspace's default), or a manager (an exception for you) | you, in that workspace |
+| **key** budget | a manager or an administrator | one key |
+
+Rates are counted separately for models, MCP and A2A. Budgets count over the UTC day or a 30-day
+period. A refused request names the limit that refused it (`bucket`: `organisation`, `workspace`,
+`member` or `key`). Home's **My limits** shows each limit with what you used
+([section 7](#7-home--your-dashboard)).
+
+You can belong to several workspaces. Each one has its own limits and usage for you. The portal
+header's workspace picker sets the one you work in. When an administrator removes you from a
+workspace, your keys in it are revoked. They stay listed as revoked, so past requests still name
+them.
+
+**Who to ask:**
+
+- **your manager** — a key with a budget, an exception to your limit, or an automation key for a
+  pipeline ([section 12](#12-ci-and-pipelines));
+- **your administrator** — to join a workspace, a provider or MCP server your workspace does not
+  reach, the pool or the member default, a destination the sandbox refuses, or to become a manager.
+
+### What a manager is
+
+A **manager** is a workspace member with team controls. A manager is still an end user, never an
+administrator, and never uses the admin console: everything happens in the **Portal**. The role lets
+a team lead give and take back keys for the team, without an administrator for each key.
 
 **How someone becomes a manager.** An administrator sets it on the **Governance → Workspaces** page
-([Admin Guide § 3](ADMIN_GUIDE.md#3-workspaces--governance--workspaces-page)): add the person to the
-workspace and flip their role from *member* to *manager*. The change takes effect on the manager's
-next portal sign-in. Managers can't promote themselves or others.
+([Admin Guide § 3](ADMIN_GUIDE.md#3-workspaces--governance--workspaces-page)): they add the person to
+the workspace and change the role from *member* to *manager*. The change works at the manager's next
+portal sign-in. Managers cannot make themselves or others managers.
 
-**What a manager can do** (beyond an ordinary member):
+**What a manager can do** (more than a member), in that workspace only:
 
-- **Provision keys for any member of the workspace** — from **Portal → Members & limits**
-  (`/portal/team`), mint an `sk-`/`vk-` key on behalf of another member, optionally with a **per-key
-  budget** (daily/monthly cap + enforce-or-alert-only mode). The key is shown once, and the member
-  can use it immediately. Members minting their own keys cannot set a budget on them.
-- **Revoke any member's key** in the workspace — reclaim access when someone leaves the team or a
-  key is suspected leaked.
-- **See the roster and per-member usage** — who's in the workspace, how much each member has
-  spent against the workspace budget, and every limit that applies to each member.
+- **Make keys for any member** — on **Portal → Members & limits** (`/portal/team`), make an
+  `sk-`/`vk-` key for another member, with an optional **budget on the key** (a daily or monthly
+  limit, which either blocks or only alerts). The key is shown once, and the member can use it at
+  once. Members who make their own keys cannot set a budget on them.
+- **Revoke any member's key** — for example when someone leaves the team or a key may have leaked.
+- **See the members and their usage** — who is in the workspace, how much each member spent against
+  the workspace budget, and every limit that applies to each member.
 - **Give one member an exception** — raise or lower a member's limit (requests, tokens, daily or
-  monthly budget), field by field, inside the pool and member default your administrator set.
-  A manager can't change **a manager's** exception — their own or a fellow manager's — and a value
-  above the workspace pool changes nothing: the pool still applies.
+  monthly budget), field by field, inside the pool and the member default your administrator set. A
+  manager cannot change a **manager's** exception (their own or another manager's). A value above the
+  workspace pool changes nothing: the pool still applies.
+- **Run automation accounts** for the workspace (below).
 
 **What a manager cannot do:**
 
-- **Change membership.** Adding or removing people, and granting or revoking the manager role, stays
-  with the administrator.
-- **Change what the workspace can reach.** Provider/MCP allowlists, the workspace pool, the default
-  member limit and the tool policy profile are admin-set; a manager works *within* them.
-- **See or manage other workspaces.** A manager's reach is exactly the workspace(s) where they
-  hold the role — never tenant-wide, never the control plane.
+- **Change who is in the workspace.** Adding or removing people, and giving or taking back the
+  manager role, stays with the administrator.
+- **Change what the workspace can reach.** The allowed providers and MCP servers, the workspace pool,
+  the default member limit and the tool rules are set by the administrator. A manager works *inside*
+  them.
+- **See or manage other workspaces.** A manager's reach is exactly the workspaces where they have the
+  role: never the whole organization, never the admin console.
 
-**The ordinary member view**, for comparison: any member can mint and revoke **their own** keys in
-any workspace they belong to (**Portal → API keys**), run the **Quickstart**, and connect MCP servers
-that need their own account under **Portal → Sign-ins**.
+Any member can make and revoke **their own** keys in any workspace they belong to (**Portal → API
+keys**), use the **Quickstart**, and connect MCP servers that need their own account under **Portal →
+Sign-ins**.
 
-> Budget and rate limits always win. Every key a manager creates spends against the same workspace
-> (and per-member) budget and rate-limit ceilings the admin set — minting more keys never raises
-> the ceiling.
+> Limits always win. Every key a manager makes spends against the same workspace and member limits
+> the administrator set. More keys never raise a limit.
 
 ### Automation accounts
 
-A workspace manager does not need an admin to automate their own workspace. On **Members &
-limits**, under **Automation**, a manager creates an *automation account* and mints `ak-…` keys
-under it.
+**What it is.** A program (a CI job, a script) cannot sign in with a browser. An *automation
+account* gives it a key of its own, so you do not use your personal sign-in.
 
-- Such a key calls the **portal API scoped to that one workspace**, with the manager's authority
-  there (manage members' keys, view the workspace's usage) and nothing else; presented against
-  another workspace, it is refused.
-- The plaintext is shown once; keys take an optional expiry and can be revoked. Removing an
-  automation account revokes its keys in that workspace.
-- Each action is recorded in the portal audit log against the automation account and the key.
-  Admins can manage these accounts too, on the Service Accounts page.
+On **Members & limits**, under **Automation**, a manager creates an automation account and makes
+`ak-…` keys for it.
+
+- Such a key calls the **portal API for that one workspace only**, with the manager's rights there
+  (manage members' keys, see the workspace's usage) and nothing else. Used for another workspace, it
+  is refused.
+- The key is shown once. Keys can have an expiry and can be revoked. Removing an automation account
+  revokes its keys in that workspace.
+- Each action is recorded in the portal audit log, with the automation account and the key.
+  Administrators can manage these accounts too, on the Service Accounts page.
 
 ## 12. CI and pipelines
 
-Non-interactive runners skip the browser login and authenticate with a **workspace automation key**
-(`ak-…`, minted by a workspace manager on the **Members & limits** page). Two environment variables
-make `provision` fully unattended:
+**What it is.** In CI (continuous integration) a job runs without a person, so it cannot open a
+browser to log in. Instead it uses a **workspace automation key** (`ak-…`, made by a workspace
+manager on the **Members & limits** page). Two environment variables make `provision` work without
+any question:
 
 ```bash
 export STREAMSCOPE_URL=https://<portal-host>/portal/t/<org>
 export STREAMSCOPE_AK=ak-…                     # the workspace automation key
-ssai provision --client opencode        # e.g. deploy an OpenCode config on a fresh runner
+ssai provision --client opencode               # for example, write an OpenCode configuration on a new runner
 ```
 
 In this mode:
 
-- nothing is stored on the runner beyond the written tool configs;
+- nothing is stored on the runner except the tool configurations written;
 - the workspace is the automation key's, and no question is asked;
-- each run mints a **short-lived** gateway key (2 hours by default; tune with `--key-ttl 30m` /
-  `--key-ttl 8h`), which stops working at expiry and is removed with the audit data retention window;
-- `STREAMSCOPE_GATEWAY_KEY=sk-…` skips minting: the supplied key is written into the configs as-is
-  (for a pipeline that manages one long-lived key itself).
+- each run makes a **short-lived** gateway key (2 hours by default; change it with `--key-ttl 30m` or
+  `--key-ttl 8h`). The key stops working when it expires, and is removed with the audit data at the
+  end of the retention period;
+- `STREAMSCOPE_GATEWAY_KEY=sk-…` makes no key: the key you give is written into the configurations
+  as it is (for a pipeline that manages one long-lived key itself).
 
-`--key-ttl` also works interactively, for a personal key that should expire.
+`--key-ttl` also works in a terminal, for a personal key that should expire.
 
 ## 13. Troubleshooting
 
 | What you see | What to do |
 |---|---|
-| *You are not a member of any workspace yet* | an administrator adds you to a workspace (or your sign-on groups do) |
-| a request to a model is refused | the key's workspace may not be granted that model's provider: ask your administrator |
+| *You are not a member of any workspace yet* | ask an administrator to add you to a workspace (or your SSO groups do it) |
+| a request to a model is refused | your key's workspace may not have that model's provider: ask your administrator |
 | an MCP server answers with the **Sign-ins** page's address | connect your account there ([section 8](#8-connect-your-accounts-to-mcp-servers)) |
-| Home's **To do** names a machine with an older `ssai` | run `ssai update` on it (a machine the gateway no longer supports is not newly listed: its refused calls record nothing) |
-| *this ssai (v…) is older than the oldest this gateway supports* (exit code 4 in scripts) | run `ssai update` (with `--host <portal URL>` when signed in to several gateways); in a terminal `ssai` offers it |
-| `ssai run` refuses to launch the tool | the machine cannot enforce the sandbox, and `run` never launches a tool unconfined; `--sandbox off` and `--sandbox learn` are refused when your administrator requires the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) |
-| `ssai run` stops on a `noexec` mount | set `STREAMSCOPE_TMPDIR` to a folder of your own on a disk that allows running programs |
-| the sandbox refused a destination | ask your administrator to allow it, then `ssai sync` |
-| a tool fails confined with "permission denied" on a folder | `ssai run --sandbox learn <tool>` once (Linux and WSL2) |
+| Home's **To do** names a computer with an older `ssai` | run `ssai update` on it (a computer the gateway no longer supports is not newly listed: its refused calls record nothing) |
+| *this ssai (v…) is older than the oldest this gateway supports* (exit code 4 in scripts) | run `ssai update` (with `--host <portal URL>` when you are signed in to several gateways); in a terminal, `ssai` offers it |
+| `ssai run` refuses to start the tool | the computer cannot apply the sandbox, and `run` never starts a tool without it; `--sandbox off` and `--sandbox learn` are refused when your administrator requires the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) |
+| `ssai run` stops on a `noexec` mount | set `STREAMSCOPE_TMPDIR` to a folder of your own on a disk that allows programs to run |
+| `! warning: the sandbox blocked network access to …` | run `ssai network check <host:port>` to see why; choose a profile that allows it, add it to one of yours, or ask your administrator, then `ssai sync` ([Network sandboxing](#network-sandboxing)) |
+| in the sandbox, `ssh` says *Could not resolve hostname* or cannot connect | `ssh` does not use proxy settings: [SSH from a sandboxed run](#ssh-from-a-sandboxed-run) |
+| `curl: (56) CONNECT tunnel failed, response 403` in the sandbox | the network profile refuses that destination (see the line above) |
+| a tool fails in the sandbox with "permission denied" on a folder | `ssai run --sandbox learn <tool>` once (Linux and WSL2) |
 | the Windows sandbox agent cannot open a file | `ssai sandbox doctor`, then `--fix` ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) |
 | the installer does not trust the gateway's certificate | [A gateway with a private certificate](#a-gateway-with-a-private-certificate) |
 | a container sandbox run fails | [Container sandbox troubleshooting](#container-sandbox-troubleshooting) |
-| a lost or stolen machine | an administrator revokes that one device; `ssai logout` on a machine you still have |
+| a lost or stolen computer | an administrator revokes that one device; run `ssai logout` on a computer you still have |
 
 ## Advanced topics
 
-Details you need only in particular setups. Nothing here is required for the path above.
+You need these topics only in special setups. Nothing here is needed for the steps above. Each topic
+starts with **The idea** (what it is and why it exists) and an **Example**, then gives the details.
 
-### A gateway with a private certificate
+### How programs in the sandbox reach the network
 
-**Linux, macOS and FreeBSD.** `curl` cannot fetch the installer until it trusts the gateway's
-certificate. Ask your gateway operator for its root certificate, then:
+**The idea.** In every sandbox, the agent — and every program it starts (`curl`, `git`, `npm`,
+`ssh`, a test suite, …) — has no direct way to the network. The only way out is the run's **guard**,
+a small proxy that `ssai` starts for the run. The guard lets the gateway through, lets through what
+the run's network profile allows ([Network profiles in depth](#network-profiles-in-depth)), and
+refuses everything else. A program reaches the guard in one of three ways:
 
-```sh
-curl -fsSL --cacert <that file> https://<portal-host>/api/v1/cli/install.sh | sh
-```
-
-The installer then:
-
-1. detects that the certificate is not trusted, captures the gateway's CA and prints its SHA-256
-   fingerprint. **Compare it with the value your gateway operator published, and accept only if
-   they match**: the certificate was captured over an as-yet-untrusted connection, so this
-   out-of-band check is what makes trusting it safe;
-2. offers to install it into the system trust store;
-3. builds a **combined** trust bundle — your system's certificate authorities **plus** the
-   gateway's — and prints the variables that point the Node- and Python-based AI CLIs (which ignore
-   the OS trust store) at it: `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and
-   `CURL_CA_BUNDLE`. Being additive, the bundle keeps your other authorities working — which matters
-   behind a corporate CA;
-4. verifies that a real connection succeeds with the captured trust before reporting success.
-
-Afterwards:
-
-- `provision` writes those variables into the env-file clients it configures (Gemini CLI, Mistral
-  Vibe).
-- `ssai` itself trusts the captured authority as well as the system ones, even if you declined the
-  system install.
-- Each private gateway keeps its authority in a file of its own under
-  `~/.config/streamscopeai/gateway-ca.d/`; installing from a gateway again replaces only its file.
-- When a gateway's certificate is not trusted, the error names that gateway and tells you to install
-  from it again. A damaged file is warned about and left out: remove it, or re-run that gateway's
-  installer.
-
-**Windows.** The gateway's certificate is Windows' to trust, as it is for `irm` itself:
-
-- Its root must be in Windows' trusted roots before you install. Your IT department may already push
-  it; otherwise import it from `https://<portal-host>/api/v1/cli/ca` with **certmgr.msc → Trusted
-  Root Certification Authorities**, after checking its fingerprint with the gateway's operator. The
-  installer stops with that advice when the certificate is not trusted.
-- `ssai` trusts what Windows trusts. The Node-based AI CLIs do not read the Windows store: point them
-  at the root with `setx NODE_EXTRA_CA_CERTS <root file>`. A sandboxed run carries it when it sets no
-  trust of its own, and gives the sandbox account the file to read when it is in your profile.
-- `--ca-file` gives the client, for that run, the roots Windows trusts plus the file's; it changes
-  nothing in Windows' own trust.
-- When your administrator allows an internal HTTPS host, the hosts its certificate authority
-  publishes revocation lists on must be allowed too: tools using Windows' own TLS (git, `curl.exe`,
-  .NET) fail when the revocation check cannot reach them.
-- The installer uses Windows' proxy settings, signing in to a proxy with your Windows account.
-
-### The Windows CLI's signature
-
-The Windows `ssai.exe` is signed by **Norvex Labs** (Authenticode, SHA-256, timestamped) with a
-self-signed code-signing certificate whose SHA-1 thumbprint is
-`8061BA54146A8D17F22E4B5210650147C1CAB75A`.
-
-As no public certification authority issued it, the signature alone does not quiet SmartScreen or
-Smart App Control, and Windows reports it as untrusted (`Get-AuthenticodeSignature` answers
-`UnknownError`). An organisation that wants it to count takes the certificate from an installed
-`ssai.exe`, checks its thumbprint against the one above, and deploys it to **Trusted Root
-Certification Authorities** and **Trusted Publishers** (Group Policy or Intune):
-
-```powershell
-$cert = (Get-AuthenticodeSignature "$env:LOCALAPPDATA\Programs\ssai\ssai.exe").SignerCertificate
-$cert.Thumbprint                                   # must read 8061BA54146A8D17F22E4B5210650147C1CAB75A
-Export-Certificate -Cert $cert -FilePath norvexlabs-codesign.cer
-```
-
-`Get-AuthenticodeSignature` then answers `Valid`, signer `CN=Norvex Labs`, and an App Control for
-Business (WDAC) or AppLocker publisher rule can allow the CLI across releases, where a hash rule
-breaks on every update. The certificate can sign code only: it cannot issue certificates, so
-trusting it trusts nothing else.
-
-### The CLI on Windows
-
-- The CLI keeps its own state in `%LOCALAPPDATA%\streamscopeai\config\` (never the roaming profile a
-  domain copies to its server), readable by your account alone.
-- It writes each tool's configuration where that tool reads it on Windows: in your profile folder for
-  most (`%USERPROFILE%\.claude`, `.codex`, `.gemini`, `.config\opencode`, …), and under `%APPDATA%`
-  for Goose, Zed, VS Code (Cline) and Claude Desktop.
-- `ssai update` sets the running `ssai.exe` aside as `ssai.old.exe`, removed the next time `ssai`
-  starts.
-
-### AI clients on FreeBSD
-
-`ssai` itself needs FreeBSD 14.4 or newer; most AI clients publish no FreeBSD build.
-
-**Clients that run natively** — Gemini CLI, Qwen Code and the Continue CLI, installed from npm on
-FreeBSD's own Node.js (`pkg install node24 npm-node24`, then `npm install -g` as on Linux; Gemini CLI
-also wants `pkg install ripgrep`), and Crush, from the FreeBSD build on its releases page (its npm
-package carries none).
-
-**Clients published only as Linux binaries** — OpenCode (version 2), Claude Code, Codex, Goose and
-Open Code Review. These run only under FreeBSD's **Linux binary compatibility**, and only on
-**FreeBSD 15.0 or newer**: FreeBSD 14's compatibility layer lacks the file-change notifications
-(`inotify`) these clients watch your project with, and OpenCode never gets past its start on it. An administrator enables it once, as root:
-
-```sh
-sysrc linux_enable=YES            # load the Linux compatibility at every boot
-service linux start               # now: the kernel modules and the /compat/linux mounts
-pkg install linux_base-rl9        # the Linux userland (Rocky Linux 9) the clients' libraries come from
-```
-
-If `service linux start` cannot load a module, the installed kernel is newer than the running one (a
-base system upgrade waiting for its reboot): reboot, then run it again. Then put the client's
-**Linux x86-64** binary on your `PATH` (`~/.local/bin`):
-
-- OpenCode and Goose: the `linux-x64` / `x86_64-unknown-linux-gnu` archive from their releases page.
-- Claude Code, Codex and Open Code Review: `npm install -g --os=linux --cpu=x64 <package>` fetches
-  the Linux binary, but the package's launcher looks for a FreeBSD one and stops. Link the Linux
-  binary itself instead: Claude Code's is the `@anthropic-ai/claude-code-linux-x64` package's
-  `claude`, Codex's the `@openai/codex-linux-x64` package's `codex`, Open Code Review's the
-  `@alibaba-group/ocr-linux-x64` package's `opencodereview`, linked as `ocr`.
-
-A client's next release may ask the compatibility layer for something it lacks: after an upgrade,
-check it once with `ssai run --sandbox off <client>`.
-
-**Not available on FreeBSD** — Aider and Mistral Vibe: dependencies they compile at install time do
-not build there.
-
-Whichever kind it is, `ssai provision` writes the client's configuration as on Linux, and `ssai run`
-launches it in a jail of its own ([The FreeBSD sandbox](#the-freebsd-sandbox)). `ssai update` refuses
-a build made for a newer FreeBSD release than the machine runs, naming the release to upgrade to.
-
-### The CLI's questions in a terminal and in scripts
-
-**In a terminal:**
-
-- a choice list moves with the arrow keys (`/` filters it);
-- a multiple choice starts with everything ticked and toggles with space (`a` toggles all; the tools
-  to provision need at least one);
-- a yes/no question offers two buttons;
-- Enter answers; Esc or Ctrl+C cancels the command before it writes anything (while a filter is
-  open, the first Esc only closes it).
-
-Each answered question folds into one line, so the run reads as a transcript. Colours follow the
-portal's, stepping down to the basic terminal colours where the terminal advertises no more;
-`NO_COLOR` turns them off.
-
-**Without a terminal** — input piped, `TERM=dumb`, or `STREAMSCOPE_PLAIN=1` — the same questions are
-asked as numbered lines, which suits a script feeding answers on standard input:
-
-- answer a multiple choice with `1,3,5`, `all` or `none`;
-- a script that runs out of answers gets each question's default — the capitalised answer of a
-  `[Y/n]` / `[y/N]` question, `all` for a multiple choice — except a single choice, which has none
-  and stops the command with an error;
-- `ssai login` with no URL and no input to read stops with an error.
-
-### Provisioning in depth
-
-**Which tools are detected.** A tool counts as installed when its program is on your `PATH`, its
-editor extension is installed (Continue in VS Code or any of its forks, Cline in VS Code), or its
-desktop app is (Cursor, Zed, Claude Desktop). A config folder left behind by a tool you uninstalled
-is listed as such and skipped unless you name the tool with `--client`.
-
-**How merging treats your files.**
-
-- Re-running updates only the entries the gateway manages; your manual edits to them are kept, with
-  a note.
-- Inside lists too: providers and models you added to Mistral Vibe's `[[providers]]` / `[[models]]`,
-  Aider's `set-env`, or Continue's `models` / `mcpServers` stay beside the gateway's.
-- Aider's, Continue's and Goose's YAML files keep all your settings but not your comments. The other
-  formats keep comments too, including a JSON config with comments or trailing commas (VS Code's
-  `settings.json` for Cline, Gemini CLI's and Qwen Code's), edited in place around your text.
-- A config file that is not valid JSON even allowing comments and trailing commas, or one with
-  comments that repeats a key, is not rewritten: `provision` stops before writing anything for that
-  tool and names the file.
-- A tool that can only be set up with an MCP server is skipped with a notice rather than failing the
-  run.
-
-**The keys the CLI keeps.** Each tool's key is kept, readable only by you, in the CLI's own state
-folder, and reused in every project you provision on this machine while it stays valid.
-
-**What each tool is given beyond the gateway.**
-
-- **Gemini CLI** — the model in its `settings.json`, as its own and for each built-in subagent that
-  would otherwise call a Google model by name (`codebase_investigator`, `cli_help`, `browser_agent`);
-  `generalist` follows the session's model.
-- **Qwen Code** — the gateway in `~/.qwen/.env` with an output cap (the model alias's, else the
-  model's, else 8 192 or its window if smaller), plus two keys in `~/.qwen/settings.json`: the OpenAI
-  sign-in type (so a Qwen account you signed in with earlier does not take over) and, when the
-  gateway knows the model, its context window.
-- **Aider** — `~/.aider.model.metadata.json` beside `~/.aider.conf.yml`: its model with the output cap
-  and, when the gateway knows it, the context window, and its weak model by name, so Aider neither
-  warns of an unknown window nor downloads a public model list each time it starts. A BYOK provider
-  gets none, since the gateway does not know the model you name.
-- **Zed** — reads the key from a `STREAMSCOPE_API_KEY` environment variable (or the Agent Panel)
-  rather than its `settings.json`: export the minted key in your shell.
-
-**Claude Code's MCP servers, globally.** Claude Code keeps its own state in the one file it reads
-home-directory MCP servers from, so a global provisioning prints a `claude mcp add-json` command per
-server instead of writing them: run them once, and again when your servers change. `forget` and
-`restore` leave a server you added this way; `claude mcp remove --scope user <name>` removes it. In a
-project, `./.mcp.json` enables them by name, so Claude Code loads them without asking once you trust
-the folder.
-
-**Global-only tools in a project.** A project provisioning writes **only** project files. A tool with
-only a global configuration (Continue's editor extension and CLI, for one, both read a single file in
-your home directory) is skipped with the command that provisions it globally
-(`ssai provision --global --client …`) — unless you name it with `--client`, or tick it in the prompt
-and confirm writing it to your home directory. With neither `--local` nor `--dir`, `provision` offers
-the global-vs-project choice only if at least one selected tool supports a project-local config.
-
-### Variants in depth
-
-- When the CLI can write another variant, `provision` names the one it picked with the flag that
-  switches it. The Quickstart page picks the same, until you choose a variant yourself.
-- An installation keeps the variant it was provisioned with — through `sync`, and when you run
-  `provision` for it again in the same mode (on a BYOK provider, the same provider) — until you pass
-  `--template`.
-- An MCP-only installation provisioned again without `--template` gets the full config.
-- A variant name the tool doesn't ship is refused with the list of the ones it does.
-- `--template` picks the config a tool writes. The copy-paste snippets that go with some of them
-  (shell exports, SDK environment variables) are on the portal Quickstart page; no built-in config
-  depends on one of them.
-
-### Local MCP servers in depth
-
-**Re-provisioning keeps what a tool has.** A tool you provision again keeps its MCP servers, gateway
-and local alike, each on or off as it was, unless you say otherwise:
-
-| Flag | Gateway servers | Local servers |
+| How | Which programs | What you do |
 |---|---|---|
-| none | kept, each on or off as it was (each prompt opens with them ticked) | kept, each on or off as it was |
-| `--mcp` / `--all-mcp` / `--mcp-disabled` | replaced, each on unless `--mcp-disabled` names it | kept |
-| `--local-mcp` / `--local-mcp-disabled` | kept | replaced, each on unless `--local-mcp-disabled` names it |
-| `--no-local-mcp` | kept | removed |
-| `--no-mcp` | removed | removed |
+| **Proxy settings.** `ssai run` sets `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` (also in lower case) to the guard, `NO_PROXY` to this computer's own addresses, `NODE_USE_ENV_PROXY=1` for Node.js, and the proxy options of Java in `JAVA_TOOL_OPTIONS` (added to your own). | Most tools: `curl`, `wget`, git over HTTPS, pip, uv, npm, cargo, go, apt, Java and Node.js programs | nothing |
+| **`ssai __connect <host> <port>`.** A command that opens one connection through the guard and passes it on its input and output. It works only inside `ssai run`. | Programs that read no proxy setting but can use a "proxy command": `ssh`, `scp`, `sftp`, `rsync` over SSH. git over SSH is set up for you (`GIT_SSH_COMMAND`). | add `-o ProxyCommand="ssai __connect %h %p"` ([SSH from a sandboxed run](#ssh-from-a-sandboxed-run)) |
+| **Capture of every connection.** Only in the container sandbox with `"docker": true`: every TCP connection made in the container goes to the guard. | everything in the container, the Docker engine and its containers included | nothing |
 
-A flag that names a server again writes it on or off as the flag says, but a server you turned on or
-off in the tool itself stays as you left it.
+A program that uses none of these cannot connect. A raw database connection (`psql`, `redis-cli`)
+is not carried.
 
-A tool also stays on its variant unless `--template` names another. A tool provisioned for the first
-time with `--yes` and no MCP flag gets none.
+**Example.** In a run whose profile allows the internet, programs that use the proxy settings work
+directly, and `ssh` works through `ssai __connect`:
 
-**What `provision` prints first.** Each selected server's whole command line (your administrator's
-environment values included), the environment variables you fill in yourself (the config holds a
-`<paste-your-…-here>` placeholder for each; a later run keeps what you pasted), and what applies to
-that kind of command: that its runner must be installed, what a sandboxed run changes, and on Windows
-that a client may need the runner wrapped (`cmd /c npx …`).
+```console
+$ ssai run claude-code
+  (in the agent's shell)
+$ env | grep -i '^https_proxy='
+HTTPS_PROXY=http://127.0.0.1:45301
+https_proxy=http://127.0.0.1:45301
+$ curl -sS -o /dev/null -w '%{http_code}\n' https://example.com
+200
+$ git ls-remote https://github.com/git/git.git HEAD
+2b8f67cf026274450a444a363100d33b45040298	HEAD
+$ ssh -T git@github.com
+ssh: Could not resolve hostname github.com: Temporary failure in name resolution
+$ ssh -o ProxyCommand="ssai __connect %h %p" -T git@github.com
+git@github.com: Permission denied (publickey).
+```
 
-**What `sync` does.**
+The plain `ssh` fails: it reads no proxy setting, and on Linux a program in the sandbox cannot look
+up names itself. With `ssai __connect` the connection reaches GitHub, and GitHub asks for a key
+(step 3 of [SSH from a sandboxed run](#ssh-from-a-sandboxed-run)). When the profile does not allow a
+destination, `__connect` says so:
 
-- It prints a server's command line again when your administrator changed it — the command, an
-  argument or an environment value.
-- It removes, saying so, a server the workspace is no longer offered (turned off, revoked or
-  deleted). Nothing else in the file is touched, and the tool stays managed.
-- A tool set up for MCP servers only that is left with none is left alone: `provision` and `sync`
-  say there is nothing to write, and that is not an error.
+```console
+$ ssai __connect example.com 443
+✗ error: the sandbox refused example.com:443 — it is on no allowed destination list
+```
 
-**What a removal takes out.** Removing a server — at a sync, or because you deselected it — takes its
-whole entry out of the file, the values you pasted into it included. An entry your file already had
-under that name before the server was added is not removed whole: only what was written into it and
-you did not change goes, and the rest is named.
+Outside `ssai run` it refuses to start: 
 
-A tool that cannot be given a local server is provisioned without it, and a warning names it.
+```console
+$ ssai __connect github.com 22
+✗ error: no HTTPS_PROXY set — `ssai __connect` runs inside `ssai run`
+```
 
-### OpenCode and your home-directory config
+**Per sandbox.** The three ways above are the same in every sandbox. What differs:
 
-OpenCode reads your home-directory config (`~/.config/opencode/opencode.json`) as well as the
-project's, and two of its settings outrank a project's:
+| | Linux and WSL2 | macOS | Windows | FreeBSD | Container |
+|---|---|---|---|---|---|
+| **What blocks other connections** | kernel rules: only the guard's port on this computer can be reached | Seatbelt: only the guard's port on this computer | a Windows Firewall rule for the sandbox account: only this computer | the jail's own network, with only a loopback interface | the container has no network |
+| **Name lookups (DNS) inside the run** | no: only the guard looks up names | yes | yes | no: only the guard looks up names | yes |
+| **The `ssai` path for `ProxyCommand`** | `ssai` (on the run's `PATH`) | `ssai` | the full path with forward slashes, e.g. `C:/Users/you/AppData/Local/Programs/ssai/ssai.exe` | `ssai` | `/run/ssai-bin/ssai`; with `"docker": true` nothing is needed |
+| **A connection to this computer's own addresses** | only the guard (and an engine a tool runs) | only the guard | not blocked: every service listening here is reachable ([details](#what-the-windows-sandbox-does-not-hold)) | inside the jail only | inside the container only |
 
-- a provider rule (`policies`, `experimental.policies`, or an older `enabled_providers` list) that
-  leaves the gateway's provider out;
-- a model pinned to an agent (`agents.build.model`, …).
+Name lookups that still work (macOS, Windows, container) are a channel an agent could use to leak
+data in small amounts. A destination whose name does not resolve fails as unreachable, not as
+refused.
 
-**Agent pins.** Every OpenCode config the CLI writes pins every built-in OpenCode agent (`build`,
-`plan`, `general`, `explore`, `compaction`, `title`, `summary`) to one of the gateway's models
-([Model slots and provider names](#model-slots-and-provider-names)), so a pin in your home config
-cannot take OpenCode elsewhere.
+**More about the guard.**
 
-- A home-directory provisioning replaces a model you pinned to one of those agents, and every later
-  `provision` or `sync` does it again. To run an agent on another gateway model for yourself, pin it
-  in a project config.
-- Your own agents, providers and policy entries in that file are kept (except a rule of your own for
-  `opencode`, below).
+- **Per project.** `"network": "gateway"` in the project's `.streamscopeai/sandbox.json` keeps every
+  sandboxed run of the project, native or container, to the gateway alone. Any other name applies
+  once you approved it ([The project's profiles](#the-projects-profiles)). `ssai run --network` wins
+  over the file. `--sandbox learn` keeps the network to the gateway alone, whatever the profile.
+- **git over SSH** is routed for every repository in the run, a submodule's own `core.sshCommand`
+  included. An ssh command of your own (`GIT_SSH_COMMAND`, `GIT_SSH`, or git's `core.sshCommand` as
+  the project sees it) is left as it is: add `-o ProxyCommand="ssai __connect %h %p"` to it yourself.
+- **A name that resolves to this computer** (loopback) is not reached through the guard. Only an
+  entry that names the address itself is.
+- **Windows.** The guard, on this computer, serves only programs that run as the sandbox account.
+  `ssai sandbox setup --check` checks the firewall rule, and that the firewall is on for every
+  network profile.
+- **Container sandbox.** Only TCP and DNS leave the container. With `"docker": true`, every TCP
+  connection made in it — the tool's, the Docker engine's pulls, and those of the engine's own
+  containers and builds — goes to the guard, so plain commands work with no proxy setting. Without
+  it, a tool reaches the guard only through the proxy settings (or `ssai __connect`)
+  ([Container sandbox reference](#container-sandbox-reference)).
+- **See every decision.** `ssai run --verbose` prints each destination the guard allows or refuses,
+  as it happens. When the tool exits, `run` names the destinations it refused.
 
-**Provider rules.** A home-directory provider rule still wins over any project.
+### SSH from a sandboxed run
 
-- `provision` and `status` name the file and the exact line that would allow the gateway's provider
-  when yours leaves it out (then restart OpenCode's background service with
-  `opencode service restart`).
-- They list every agent your home config, or another OpenCode config it loads, still pins to another
-  provider it can use (one of your own, in a config or a Markdown agent file, or a pin under the older
-  `agent` key). An agent pinned to a provider your rules deny runs on the default model, so it is not
-  listed.
-- They name a config loaded after the gateway's that sets the default `model` to another provider:
-  every agent without a model of its own runs there.
-- A **global** OpenCode provisioning adds the allow line itself, in both of the file's lists of
-  provider rules — `experimental.policies` and the top-level `policies`, which OpenCode 2.3 reads
-  after it (an earlier OpenCode 2 reads only the first): at the end of each list, or in place of a
-  rule the list already has for the gateway's provider, which it then manages. Your other rules are
-  kept, so a `deny` on `*` in either list is lifted, and a deny you add after the allow in the
-  top-level list still wins; `provision` and `status` name it.
-- A project provisioning never writes your home-directory config.
+**The idea.** `ssh` (and `scp`, `sftp`, `rsync` over SSH) reads no proxy setting, so it needs three
+things in the sandbox: a profile that allows the server's SSH port, `ssai __connect` as its proxy
+command, and a key the run is allowed to read.
 
-**OpenCode's own hosted provider.** Every OpenCode config for the gateway's models, from the CLI or
-Web Quickstart, project or home directory, adds a rule denying `opencode`. OpenCode otherwise offers
-that provider's free models even without an account, and a request to one goes to OpenCode's service,
-unaudited and outside your organization's policy.
+**Example.** A profile of your own, `ssh-github`, that allows only the gateway and SSH to GitHub:
 
-- A rule of yours for `opencode` in that same file is replaced, and a user with their own OpenCode
-  account loses that provider too. `ssai forget` removes the rule, so it does not bring back one of
-  your own that it replaced: restore that from the backup `provision` took.
-- An MCP-only OpenCode config leaves your providers alone and adds no such rule.
-- A rule that allows it, `*` included, can still win: plain `opencode` reads your home-directory
-  config first, then a repository's own `opencode.json`, then `.opencode/opencode.json`, and the
-  first with a rule for the provider decides. Under `ssai run` in a project, `.opencode/opencode.json`
-  comes first. `provision` and `status` name the file that brings the provider back, and which launch
-  it reaches.
-- A provider OpenCode finds through its own API key in your environment is not covered by this rule.
-- Your administrator can allow the provider again in the OpenCode client profile
-  ([Admin Guide § 9c](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations)).
+```json
+{ "https://ai.example.com": {
+    "profiles": {
+      "ssh-github": { "description": "the gateway, plus SSH to GitHub", "allow": ["github.com:22"] } } } }
+```
 
-**Sharing and web search.** Every OpenCode config the gateway writes also turns off OpenCode's
-session sharing and its own web search, so the agent searches through the gateway's MCP web tools
-when the workspace has access to them (without them OpenCode has no web search). Your administrator
-can change that default in the OpenCode client profile.
+```console
+$ ssai network check github.com:22 --network ssh-github
+github.com:22 — network profile 'ssh-github' (local, standalone), from --network
+  20.250.119.67: allowed by local profile 'ssh-github'
+$ ssai run --network ssh-github claude-code
+  (in the agent's shell)
+$ ssh -o ProxyCommand="ssai __connect %h %p" -T git@github.com
+git@github.com: Permission denied (publickey).
+$ curl -sS https://example.com
+curl: (56) CONNECT tunnel failed, response 403
+  (after the tool exits)
+! warning: the sandbox blocked network access to example.com:443 — to reach "example.com:443", add it to the `allow` of your profile 'ssh-github' in network.json
+```
 
-### What the configs turn off
+GitHub answered, so the connection works; it refused because the run has no key (step 3).
 
-The configs the gateway writes turn off what each tool sends its own vendor besides your requests,
-wherever its config file has a switch for it — usage statistics, telemetry and crash reports, and
-update checks:
+**Step by step.** The three steps are the same in every sandbox. What differs is in each step.
 
-- Claude Code, Codex, Gemini CLI, Qwen Code, Crush, Goose, Mistral Vibe, Aider and Zed: switched off
-  in their configs.
-- Codex, when it also holds a ChatGPT sign-in, uses it beside your requests whatever provider it
-  runs on. Every Codex config switches ChatGPT's apps (connectors whose tool calls would not pass
-  the gateway) and plugins off. Provisioned on your organization's ChatGPT pass-through (BYOK with
-  your ChatGPT sign-in), the calls Codex makes to your ChatGPT account — account checks, your usage
-  — go through the gateway, and ChatGPT's file uploads and your organization's managed Codex
-  settings are not available there. Provisioned any other way, those calls go to an address that
-  never resolves, so a ChatGPT sign-in Codex also holds never leaves your machine — and Codex run
-  directly on a ChatGPT plan, past the gateway, does not work on that machine (`ssai restore` puts
-  your previous configuration back). On the ChatGPT pass-through, Codex renews your sign-in directly
-  with OpenAI's sign-in service. Under `ssai run` this is enforced: Codex reaches the gateway, and
-  OpenAI's sign-in service only when provisioned on the ChatGPT pass-through — nothing else. Without it, it is only configured: the settings hold for
-  every Codex session on the machine, and an edit to Codex's configuration can turn them back on.
-- Continue's command-line client sends no usage data of its own (its metrics go only to a collector
-  you configure yourself).
-- Open Code Review sends none unless `OCR_ENABLE_TELEMETRY=1` is set; its npm launcher's check for a
-  newer release is switched off only by the environment (`OCR_NO_UPDATE=1`, which `ssai run` sets).
-- FreeHand sends no telemetry and checks for no update; its download of a public model catalog is
-  switched off in its config. Its web workbench (`freehand web`) shows the icon of each site a reply
-  links to, which your browser loads from Google — no setting turns that off.
-- Pi sends no telemetry (`enableAnalytics`, off by default, is written off). Started in its terminal
-  interface, it checks pi.dev for a newer release, refreshes its model catalog from pi.dev and asks
-  npm whether its packages have updates; a headless run (`pi -p`) does none of these. Only the
-  environment turns them off (`PI_OFFLINE=1`, or `pi --offline`), which no file the gateway writes
-  can set — and offline, Pi no longer downloads the fd and ripgrep its find and grep tools need.
-- Cline and Cursor have no such switch in the files the gateway writes.
+1. **Allow the server's SSH port.** An allowed entry without ports means port 443 only, so name the
+   port, in a profile of your own or in one your administrator offers:
 
-Your administrator turns one of these back on in that tool's client profile.
+   ```json
+   { "https://gateway.example.com": {
+       "profiles": {
+         "ssh-servers": { "extends": "workspace", "allow": ["build.corp.example:22"] } } } }
+   ```
 
-### Keeping your key out of git
+   `ssai network check build.corp.example:22 --network ssh-servers` says whether it passes. Run the
+   tool with `--network ssh-servers` (or make it your `default`).
+2. **Send the connection through the guard.** git over SSH already goes through it. Any other `ssh`
+   needs `ssai __connect` as its proxy command, which works only inside `ssai run`:
 
-- **Where the project's `.gitignore` does not reach** — a home directory that is itself a git
-  repository, or a repository nested in the project (a submodule) — a file the CLI writes your key
-  or sign-in tokens into (and the CLI's own files in its settings folder) is added to that
-  repository's `.git/info/exclude`, which only your clone reads, and the CLI says so.
-- **The CLI refuses to write your key** into a file git already tracks; a file a rule in that
-  repository's `.gitignore` brings back (git reads it over `.git/info/exclude`); a file under a git
-  repository git cannot answer for (git not installed, a broken repository) — checked before signing
-  in or asking for a key when it is the CLI's own settings folder; and a tracked file your clone
-  marks `skip-worktree` or `assume-unchanged`, since git does not promise that either mark keeps a
-  change out of a commit. Keep an ignored copy of a committed template instead.
-- **`ssai restore`** checks each file it puts back holding a gateway key the same way, before it puts
-  anything back.
+   ```bash
+   ssh -o ProxyCommand="ssai __connect %h %p" user@build.corp.example
+   ```
+
+   - Where `ssai` is not on the tool's `PATH`, give its full path (on Windows with forward slashes:
+     `C:/Users/you/AppData/Local/Programs/ssai/ssai.exe`), or write the line in an SSH configuration
+     file of the run's own and pass it with `ssh -F <file>`.
+   - In the container sandbox, `ssai` is `/run/ssai-bin/ssai`. With `"docker": true`, a plain `ssh`
+     needs nothing.
+   - On Windows, the sandbox account has its own SSH configuration, kept between runs. A
+     `ProxyCommand` written there from inside a run (`%USERPROFILE%\.ssh\config` as the agent sees
+     it) routes every later `ssh`.
+3. **Use a key the run can read, and a known host key.**
+   - **Linux, macOS, FreeBSD** — the run reads your `~/.ssh/config` and `~/.ssh/known_hosts`, never
+     changes them, and reads no key in `~/.ssh` and not your SSH agent. Connect to the server once
+     outside the sandbox, so that its host key is in your `known_hosts`. For the key, keep one made
+     for this server where the run can read it (in the project, left out of git), and give it with
+     `-i`, the run's `-F` file or your own `GIT_SSH_COMMAND`. The agent can read that key, so allow it
+     on the server only for what the agent may do there. Without a key, git over SSH connects and the
+     server refuses it.
+   - **Windows** — the agent runs as the sandbox account, which cannot use your keys: it may not read
+     them, and Windows' `ssh` refuses a key it may read as too open. Make a key inside a run
+     (`ssh-keygen`): it stays in the account's own `.ssh`, with its own known hosts, between runs.
+     Allow its public key on the server.
+   - **Container sandbox** — your `~/.ssh` is not in the container. The container's home is kept
+     between runs, so a host key accepted inside a run (`-o StrictHostKeyChecking=accept-new`) is
+     still known in the next one. The key, as on Linux, is one in the project.
 
 ### Network profiles in depth
+
+**The idea.** A network profile says which destinations a sandboxed run may reach, besides the
+gateway. Your administrator gives the workspace one profile and may offer more (presets). You can
+make your own in `network.json`, and a project can bring its own for its team. A profile is built
+from **lists** (Internet, GitHub, npm, …) and single destinations, each allowed or blocked. A block
+always wins.
+
+**Example.** A profile of your own that stands alone (no `extends`): the gateway plus SSH to GitHub,
+nothing else.
+
+```json
+{ "https://ai.example.com": {
+    "profiles": {
+      "ssh-github": { "description": "the gateway, plus SSH to GitHub", "allow": ["github.com:22"] } } } }
+```
+
+```console
+$ ssai network list
+  gateway                  the gateway only
+★ workspace                the workspace's, set by your administrator
+  ssh-github               yours  the gateway, plus SSH to GitHub
+$ ssai network show ssh-github
+network profile 'ssh-github' (local, standalone)
+  allows:
+    local profile 'ssh-github': github.com:22
+$ ssai network check example.com --network ssh-github
+example.com — network profile 'ssh-github' (local, standalone), from --network
+  example.com: refused: nothing allows it
+```
+
+The file's key (`https://ai.example.com`) is the gateway as `ssai status` names it.
 
 A sandboxed tool has no direct way out: every connection it makes goes to a guard that `ssai`
 starts for the run. The guard always lets through the gateway, lets through what the run's **network
@@ -1655,94 +1691,22 @@ no allow undoes (`ssai network check <host>` names the block), and a name you al
 this machine (`127.0.0.1`), which a name never reaches: allow the address itself. To get a destination the project needs otherwise, pick a
 profile that allows it, or ask your administrator to add it to an allowed list, then run `ssai sync`.
 
-**Limits.** Name lookups (DNS) still resolve — a channel an agent could use to leak data in small
-amounts — and a raw database connection (`psql`, `redis-cli`) is not carried. What else goes through
-the guard (apt, Java, git over SSH): [The network guard in depth](#the-network-guard-in-depth).
-
-### The network guard in depth
-
-**Per project.** `"network": "gateway"` in the project's `.streamscopeai/sandbox.json` keeps every
-sandboxed run of the project, native or container, to the gateway alone; any other name applies once
-you approved it ([The project's profiles](#the-projects-profiles)). `ssai run --network` wins over
-the file. `--sandbox learn` keeps the network to the gateway alone, whatever the profile.
-
-**What goes through the guard.**
-
-- Tools that speak plain HTTP through a proxy (apt), and Java tools (through their proxy settings,
-  added to your own `JAVA_TOOL_OPTIONS`), follow the same rules.
-- `git` over SSH does too: `ssh` takes its connection from `ssai`, for every repository inside the
-  run, a submodule's own `core.sshCommand` included. An ssh command of your own (`GIT_SSH_COMMAND`,
-  `GIT_SSH` or git's `core.sshCommand` as the project sees it) is left as it is: route it yourself by
-  adding `-o ProxyCommand="ssai __connect %h %p"` to it. The connection is routed, but the server
-  still wants a key the run can read: see [SSH from a sandboxed run](#ssh-from-a-sandboxed-run).
-- An allowed name that resolves to this machine's own addresses (loopback) is not reached through
-  the guard: only an entry naming the address is.
-- A destination whose name does not resolve fails as unreachable, not as refused.
-- A raw database connection (`psql`, `redis-cli`) is not carried.
-
-**Per platform.**
-
-- **Linux and WSL2** — the network confinement needs a Linux kernel 6.7 or newer.
-- **macOS** — the system's built-in Seatbelt confines the tool.
-- **Windows** — a Windows Firewall rule blocks every connection of the sandbox account except to
-  this computer; the guard, on this computer, serves only programs running as the sandbox account.
-  `ssai sandbox setup --check` checks that rule and that the firewall is on for every network
-  profile. A connection to one of this computer's own network addresses counts as local and is not
-  blocked.
-- **FreeBSD** — the tool's jail has a network of its own; the run's guard is its only way out.
-- **Container sandbox** — the container has no network: everything leaves through the same guard.
-  With `"docker": true`, every TCP connection made in it — the tool's, the Docker engine's pulls and
-  those of the engine's own containers and builds — is taken to the guard, so plain commands work
-  without a proxy setting; without it, a tool reaches the guard only through the proxy settings it
-  is given (or `ssai __connect`). Only TCP and DNS leave
-  ([Container sandbox reference](#container-sandbox-reference)).
-
-#### SSH from a sandboxed run
-
-`ssh` (and `scp`, `sftp`, `rsync` over SSH) reads no proxy setting, so a server is reached in three
-steps; what differs between the sandboxes is in each.
-
-1. **Allow the server's SSH port.** An allowed entry without ports is port 443 only, so name the
-   port, in one of your own profiles or in one your administrator offers:
-
-   ```json
-   { "https://gateway.example.com": {
-       "profiles": {
-         "ssh-servers": { "extends": "workspace", "allow": ["build.corp.example:22"] } } } }
-   ```
-
-   `ssai network check build.corp.example:22 --network ssh-servers` says whether it passes; run the
-   tool with `--network ssh-servers` (or make it your `default`).
-2. **Take the connection through the guard.** `git` over SSH is taken already. Any other `ssh` needs
-   `ssai __connect` as its proxy command, which works only inside `ssai run`:
-
-   ```bash
-   ssh -o ProxyCommand="ssai __connect %h %p" user@build.corp.example
-   ```
-
-   Give `ssai`'s full path where it is not on the tool's `PATH` (on Windows with forward slashes:
-   `C:/Users/you/AppData/Local/Programs/ssai/ssai.exe`), or write the line in a configuration file of
-   the run's own and pass it with `ssh -F <file>`. In the container sandbox, `ssai` is
-   `/run/ssai-bin/ssai`, and with `"docker": true` a plain `ssh` needs nothing. On Windows the sandbox
-   account has an SSH configuration of its own, kept between runs: a `ProxyCommand` written there
-   from inside a run (`%USERPROFILE%\.ssh\config` as the agent sees it) routes every later `ssh`.
-3. **Use a key the run can read, and a known host key.**
-   - **Linux, macOS, FreeBSD** — the run reads your `~/.ssh/config` and `~/.ssh/known_hosts`, never
-     changes them, and reads no key in `~/.ssh` nor your SSH agent. Connect to the server once
-     outside the sandbox, so its host key is in your `known_hosts`. For the key, keep one made for
-     this server where the run can read it (in the project, left out of git) and give it with `-i`,
-     the run's `-F` file or your own `GIT_SSH_COMMAND`: the agent can read that key, so authorize it
-     on the server for what the agent may do there. Without one, git over SSH connects and the server
-     refuses it.
-   - **Windows** — the agent runs as the sandbox account, which cannot use your keys: it may not read
-     them, and Windows' `ssh` refuses one it may read as too open. Make one inside a run (`ssh-keygen`): it stays in the
-     account's own `.ssh`, with its own known hosts, between runs. Authorize its public key on the
-     server.
-   - **Container sandbox** — your `~/.ssh` is not in the container. The container's home is kept
-     between runs, so a host key accepted inside a run (`-o StrictHostKeyChecking=accept-new`) is
-     still known in the next; the key, as on Linux, is one in the project.
+**Limits.** What goes through the guard, and what differs between the sandboxes: [How programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network).
 
 ### The native sandbox in depth
+
+**The idea.** The native sandbox (Linux and WSL2, macOS) runs the tool on your computer. The
+operating system keeps it inside the project, with your own tools readable and runnable, and lets
+it write only a few shared places (package caches) besides its own folders. This section lists
+exactly what it can read, run and write.
+
+| | |
+|---|---|
+| **Set it up** | nothing (Linux: kernel 6.7 or newer; macOS: Apple silicon) |
+| **What the agent can change** | the project, the tool's own folders, npm's and uv's caches ([below](#the-native-sandbox-in-depth)) |
+| **What the agent can reach** | the gateway and what the network profile allows ([Network sandboxing](#network-sandboxing)) |
+| **How a program reaches the network** | proxy settings, or `ssai __connect` ([How programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network)); on Linux no name lookups inside the run |
+| **What it does not hold** | on Linux, the project's git hooks and configuration ([Git holds in depth](#git-holds-in-depth)); settings that make a tool run commands ([section 5](#settings-that-make-a-tool-run-commands)) |
 
 **Your home-directory tools.** Read-and-run, for every tool:
 
@@ -1797,6 +1761,14 @@ them (the Continue CLI then stops with "MCP server(s) failed to load").
 
 ### Git holds in depth
 
+**The idea.** git runs hooks and reads configuration from the project's `.git` folder. If the agent
+could change them, a command could run later, outside the sandbox, when you use git yourself. So
+the sandbox keeps them read-only where it can.
+
+**Example.** On macOS, Windows, FreeBSD and in the container sandbox, an agent's `git remote add`
+fails, because `.git/config` is read-only to it: run such a command yourself, outside the sandbox.
+On Linux the native sandbox cannot hold these files, and `run` says so when it starts.
+
 **Held:** `.git/hooks`, `.git/config`, a worktree's or a submodule's links and configuration, a hooks
 folder `core.hooksPath` names, and the project's `.streamscopeai/` folder are read-only; `.git` (with
 its worktrees' and submodules' git folders) cannot be renamed. What is held is what exists when the
@@ -1816,11 +1788,19 @@ granted, so the agent can commit from the worktree.
 
 ### OpenCode under `ssai run`
 
+**The idea.** OpenCode 2 runs the agent's tools in a separate background server. Under `ssai run`,
+each run gets a private server inside the sandbox, so the agent's tools stay inside it too.
+
+**Example.** In a script, give OpenCode an input that ends:
+
+```sh
+ssai run opencode -- run "run the tests" < /dev/null
+```
+
 **A private server per run.** OpenCode 2 runs the agent's tools in a separate background server.
 Under `ssai run`, each run gets its own private OpenCode server inside the same sandbox, used only by
-that run and stopped when it ends. An OpenCode server you already run on your machine is never used,
-so the agent's tools cannot escape the confinement through it. When a run fails, `run` keeps the
-private server's log and names it.
+that run and stopped when it ends. The run does not use an OpenCode server you already run on your
+computer. When a run fails, `run` keeps the private server's log and names it.
 
 **Which configs apply.** In a project whose OpenCode config is at `.opencode/opencode.json`, `run`
 hands OpenCode that config **in place of** your home-directory one, so a provider rule or agent pin
@@ -1877,6 +1857,19 @@ matters.
 
 ### The Windows sandbox in depth
 
+**The idea.** On Windows the agent runs as a separate standard account. Windows itself then keeps the
+agent away from your files (the account may open only what a run grants it) and from the network
+(a firewall rule for that account). This section lists what the account is given, how a folder is
+made private, and what the sandbox does not hold.
+
+| | |
+|---|---|
+| **Set it up** | `ssai sandbox setup` (administrator rights, once) |
+| **What the agent can change** | the project and the tool's configuration folder ([What the sandbox account may read](#what-the-sandbox-account-may-read)) |
+| **What the agent can reach** | the gateway and what the network profile allows |
+| **How a program reaches the network** | proxy settings, or `ssai __connect` with its full path ([How programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network)); name lookups work |
+| **What it does not hold** | see [What the Windows sandbox does not hold](#what-the-windows-sandbox-does-not-hold) |
+
 #### The sandbox account
 
 - A standard user (never an administrator), hidden from the sign-in screen, owning nothing of yours.
@@ -1896,11 +1889,11 @@ On the first run in a project the account is granted:
 
   | Tool | Folder | Moved with |
   |---|---|---|
-  | Claude Code | `%USERPROFILE%\.claude` | `CLAUDE_CONFIG_DIR` |
+  | Claude Code | `%USERPROFILE%\.claude`, except its `ide` folder | `CLAUDE_CONFIG_DIR` |
   | Codex | `.codex` | `CODEX_HOME` |
   | Gemini CLI | `.gemini` | `GEMINI_CLI_HOME` (the folder holding `.gemini`) |
   | Qwen Code | `.qwen` | `QWEN_HOME` |
-  | OpenCode | `.config\opencode` (in a project provisioned for it, the project's own `.opencode`) | `OPENCODE_CONFIG_DIR` |
+  | OpenCode | a copy of `.config\opencode`, without the password of your OpenCode background service (in a project provisioned for it, the project's own `.opencode`) | `OPENCODE_CONFIG_DIR` |
   | Crush | `.config\crush` | `CRUSH_GLOBAL_CONFIG` |
   | Continue CLI | `.continue` | `CONTINUE_GLOBAL_DIR` |
   | Mistral Vibe | `.vibe` | `VIBE_HOME` |
@@ -1910,6 +1903,23 @@ On the first run in a project the account is granted:
 
   A variable is given with `--env NAME=…`. Open Code Review and Aider read only the home folder, so
   they run with `USERPROFILE` set to your profile, of which only their own folder is granted.
+
+  Claude Code's `ide` folder holds the keys your code editor's Claude Code extension uses. The
+  account cannot read or change it, so Claude Code in the sandbox does not connect to your editor.
+
+  On a computer where OpenCode ran sandboxed before version 2026.12.34, the account was granted your
+  real folder: run `ssai sandbox revoke --all` once after updating, then change your OpenCode
+  service's password (`opencode service set password`).
+
+  OpenCode's copy is kept by `ssai` and never copied back to your folder. It never contains the
+  service's password files, nor their backups or editor copies (any name with `service` and `.json`
+  in it). A run that starts while no other sandboxed run is open first updates the copy from your
+  folder (an `ssai sandbox exec` command waits until it is done); a run that starts beside another uses the copy as it is.
+  So the **first** sandboxed OpenCode run on a computer must start while no other one is open: `run`
+  says so if one is. What OpenCode installs into the folder itself (`node_modules`, `package.json`,
+  `bun.lock`) stays in the copy between runs. Changes made inside a run (for example `opencode mcp add`) are not kept: `run` says so when it
+  ends. To keep a change, run `ssai provision` or edit the file in your own folder. Links in your
+  folder are not copied; `run` names them.
 - **read-and-run** on the folders of `ssai` and of the tool (for a Python tool installed with uv or
   pipx, also its environment and the Python it was made with), and **read** on the gateway's
   certificate files — each of those when inside your profile or the project's private folder
@@ -2012,7 +2022,14 @@ The folder directly under the drive's root that holds the project is made privat
   folders, learn the name of each file changed below it while it runs. A grant stays between runs:
   revoking a project keeps what another granted project shares with it, and
   `ssai sandbox revoke --all` takes every grant back.
-- A connection to one of this computer's own network addresses counts as local and is not blocked.
+- **Services that listen on this computer are reachable.** The firewall rule does not block
+  connections to this computer (its own addresses and `127.0.0.1`). So the agent can reach any
+  service listening here — a local database, an IDE's local server, a browser's debugging port, your
+  own OpenCode service — with whatever access that service gives without a password, or with a
+  password the agent can read. The sandbox keeps two such passwords out of the agent's reach: your
+  OpenCode service's (a run gets a copy of OpenCode's folder without it) and those of Claude Code's
+  editor extensions (its `ide` folder is not granted). For any other local service, keep its
+  password outside the folders a run grants, or stop it while a sandboxed run is open.
 - A window the agent opens shares your desktop (its keyboard, clipboard and screen).
 - Windows Credential Manager is per account, so a tool that keeps its login there does not find it (a
   provisioned tool uses the gateway key in its configuration, which the sandbox account may read but
@@ -2042,6 +2059,17 @@ not change is named after the repair.
 
 ### The FreeBSD sandbox in depth
 
+**The idea.** On FreeBSD each run gets its own jail: a closed copy of the system view, with its own
+network, built when the run starts and removed when it ends.
+
+| | |
+|---|---|
+| **Set it up** | `sudo ssai sandbox setup` (once per computer, and again when `run` asks after an update) |
+| **What the agent can change** | the project, the tool's own folders and the others the native sandbox grants |
+| **What the agent can reach** | the gateway and what the network profile allows |
+| **How a program reaches the network** | proxy settings, or `ssai __connect`; no name lookups inside the jail ([How programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network)) |
+| **What it does not hold** | settings that make a tool run commands ([section 5](#settings-that-make-a-tool-run-commands)) |
+
 - `ssai sandbox revoke` has nothing to do on FreeBSD: no project stays granted.
 - The project may not be inside a folder the sandbox shows read-only (`~/bin`, `~/.local/bin`): `run`
   refuses one the jail cannot give the agent to write.
@@ -2056,25 +2084,9 @@ not change is named after the repair.
 - A tool published for Linux only runs in the jail under the Linux binary compatibility, which the
   jail takes from the machine.
 
-### Restore in depth
-
-- Each tool whose file a restore puts back is managed as it was when that run started, with the key
-  it had then; a tool that run first provisioned is no longer managed. `status` and `sync` see the
-  restored state; tools whose files the restore does not touch stay as they are.
-- Inside a project, `restore` says when home-directory runs exist too.
-- **An unreadable record.** When `ssai` cannot read its record of what it wrote (one an earlier
-  version of `ssai` kept), every command stops and leaves the record as it is, except `provision`:
-  run `ssai provision` again for your tools (not a `--dry-run` or `--print` run). Once it saves, it
-  moves the old record aside (the warning names where) and starts a fresh one. Entries the old record
-  owned that this run does not write again stay in the tools' files, unmanaged — remove them by hand
-  — as does every file of a tool you do not provision again; the keys the old record held keep
-  working until you revoke them on the **API keys** page.
-- Disabling a user's account cuts every device they signed in on at once; revoking one device in
-  **Clients → CLI Sessions** cuts that one only. Either takes effect on the device's next request.
-
 ### The container sandbox (Linux)
 
-`ssai run --sandbox docker <tool>` runs the agent in a container built from your project's own image
+**The idea.** `ssai run --sandbox docker <tool>` runs the agent in a container built from your project's own image
 instead of on your machine — for a project whose toolchain lives in an image, or one that needs a
 Docker engine of its own. The container runs under rootless Podman, with your project folder mounted
 in it, and has no network of its own: every connection leaves through the same guard as the native
@@ -2096,6 +2108,21 @@ The container is made of two layers:
 
 **Limits:** only TCP and DNS leave the container; one run with a Docker engine inside per project at
 a time.
+
+| | |
+|---|---|
+| **Set it up** | rootless Podman ([Step 2](#step-2--set-up-rootless-podman-once-per-machine)), and an image for the project ([Step 3](#step-3--name-the-projects-image)) |
+| **What the agent can change** | the project, and a home and tool state kept for each project ([What a tool keeps between runs](#what-a-tool-keeps-between-runs)) |
+| **What the agent can reach** | the gateway and what the network profile allows |
+| **How a program reaches the network** | proxy settings or `/run/ssai-bin/ssai __connect`; with `"docker": true`, every connection without any setting; name lookups work |
+| **What it does not hold** | the tool's own settings in the project ([section 5](#settings-that-make-a-tool-run-commands)); only TCP and DNS leave |
+
+**Example.** A project whose image comes from a registry, with a Docker engine for the agent:
+
+```sh
+echo '{"sandboxes": {"default": {"image": "mcr.microsoft.com/devcontainers/javascript-node:22", "docker": true}}}' > .streamscopeai/sandbox.json
+ssai run --sandbox docker claude-code
+```
 
 #### Step 1 — your administrator allows it
 
@@ -2686,3 +2713,557 @@ can edit all of it, and a pull or a build reaches the network before the sandbox
   is swept only that far, and `run` says so.
 - **Exit and signals.** The tool's exit code is `run`'s; SIGTERM to `ssai run` reaches the tool, and
   so does Ctrl-C at its terminal.
+
+### A gateway with a private certificate
+
+**The idea.** A company gateway often uses a certificate from the company's own certificate
+authority, which your computer does not trust yet. The installer can add it, after you check its
+fingerprint.
+
+**Example.** The error when the CLI does not trust the gateway, and what it tells you:
+
+```console
+✗ error: https://ai.example.com presented a certificate this machine does not trust. Install the CLI from that gateway again (https://ai.example.com/api/v1/cli/install.sh): …
+  details: …: invalid peer certificate: UnknownIssuer
+```
+
+**Linux, macOS and FreeBSD.** `curl` cannot fetch the installer until it trusts the gateway's
+certificate. Ask your gateway operator for its root certificate, then:
+
+```sh
+curl -fsSL --cacert <that file> https://<portal-host>/api/v1/cli/install.sh | sh
+```
+
+The installer then:
+
+1. detects that the certificate is not trusted, captures the gateway's CA and prints its SHA-256
+   fingerprint. **Compare it with the value your gateway operator published, and accept only if
+   they match**: the certificate was captured over an as-yet-untrusted connection, so this
+   out-of-band check is what makes trusting it safe;
+2. offers to install it into the system trust store;
+3. builds a **combined** trust bundle — your system's certificate authorities **plus** the
+   gateway's — and prints the variables that point the Node- and Python-based AI CLIs (which ignore
+   the OS trust store) at it: `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and
+   `CURL_CA_BUNDLE`. Being additive, the bundle keeps your other authorities working — which matters
+   behind a corporate CA;
+4. verifies that a real connection succeeds with the captured trust before reporting success.
+
+Afterwards:
+
+- `provision` writes those variables into the env-file clients it configures (Gemini CLI, Mistral
+  Vibe).
+- `ssai` itself trusts the captured authority as well as the system ones, even if you declined the
+  system install.
+- Each private gateway keeps its authority in a file of its own under
+  `~/.config/streamscopeai/gateway-ca.d/`; installing from a gateway again replaces only its file.
+- When a gateway's certificate is not trusted, the error names that gateway and tells you to install
+  from it again. A damaged file is warned about and left out: remove it, or re-run that gateway's
+  installer.
+
+**Windows.** The gateway's certificate is Windows' to trust, as it is for `irm` itself:
+
+- Its root must be in Windows' trusted roots before you install. Your IT department may already push
+  it; otherwise import it from `https://<portal-host>/api/v1/cli/ca` with **certmgr.msc → Trusted
+  Root Certification Authorities**, after checking its fingerprint with the gateway's operator. The
+  installer stops with that advice when the certificate is not trusted.
+- `ssai` trusts what Windows trusts. The Node-based AI CLIs do not read the Windows store: point them
+  at the root with `setx NODE_EXTRA_CA_CERTS <root file>`. A sandboxed run carries it when it sets no
+  trust of its own, and gives the sandbox account the file to read when it is in your profile.
+- `--ca-file` gives the client, for that run, the roots Windows trusts plus the file's; it changes
+  nothing in Windows' own trust.
+- When your administrator allows an internal HTTPS host, the hosts its certificate authority
+  publishes revocation lists on must be allowed too: tools using Windows' own TLS (git, `curl.exe`,
+  .NET) fail when the revocation check cannot reach them.
+- The installer uses Windows' proxy settings, signing in to a proxy with your Windows account.
+
+### The Windows CLI's signature
+
+**The idea.** Windows checks who signed a program. `ssai.exe` is signed with a certificate that
+your organization must trust first, if it wants Windows to accept the signature.
+
+The Windows `ssai.exe` is signed by **Norvex Labs** (Authenticode, SHA-256, timestamped) with a
+self-signed code-signing certificate whose SHA-1 thumbprint is
+`8061BA54146A8D17F22E4B5210650147C1CAB75A`.
+
+As no public certification authority issued it, the signature alone does not quiet SmartScreen or
+Smart App Control, and Windows reports it as untrusted (`Get-AuthenticodeSignature` answers
+`UnknownError`). An organisation that wants it to count takes the certificate from an installed
+`ssai.exe`, checks its thumbprint against the one above, and deploys it to **Trusted Root
+Certification Authorities** and **Trusted Publishers** (Group Policy or Intune):
+
+```powershell
+$cert = (Get-AuthenticodeSignature "$env:LOCALAPPDATA\Programs\ssai\ssai.exe").SignerCertificate
+$cert.Thumbprint                                   # must read 8061BA54146A8D17F22E4B5210650147C1CAB75A
+Export-Certificate -Cert $cert -FilePath norvexlabs-codesign.cer
+```
+
+`Get-AuthenticodeSignature` then answers `Valid`, signer `CN=Norvex Labs`, and an App Control for
+Business (WDAC) or AppLocker publisher rule can allow the CLI across releases, where a hash rule
+breaks on every update. The certificate can sign code only: it cannot issue certificates, so
+trusting it trusts nothing else.
+
+### The CLI on Windows
+
+**The idea.** Where the CLI keeps its own files on Windows, and where it writes each tool's
+configuration.
+
+- The CLI keeps its own state in `%LOCALAPPDATA%\streamscopeai\config\` (never the roaming profile a
+  domain copies to its server), readable by your account alone.
+- It writes each tool's configuration where that tool reads it on Windows: in your profile folder for
+  most (`%USERPROFILE%\.claude`, `.codex`, `.gemini`, `.config\opencode`, …), and under `%APPDATA%`
+  for Goose, Zed, VS Code (Cline) and Claude Desktop.
+- `ssai update` sets the running `ssai.exe` aside as `ssai.old.exe`, removed the next time `ssai`
+  starts.
+
+### AI clients on FreeBSD
+
+**The idea.** Most AI tools publish no FreeBSD build. Some run on FreeBSD's own Node.js; others run
+only through FreeBSD's Linux binary compatibility.
+
+`ssai` itself needs FreeBSD 14.4 or newer; most AI clients publish no FreeBSD build.
+
+**Clients that run natively** — Gemini CLI, Qwen Code and the Continue CLI, installed from npm on
+FreeBSD's own Node.js (`pkg install node24 npm-node24`, then `npm install -g` as on Linux; Gemini CLI
+also wants `pkg install ripgrep`), and Crush, from the FreeBSD build on its releases page (its npm
+package carries none).
+
+**Clients published only as Linux binaries** — OpenCode (version 2), Claude Code, Codex, Goose and
+Open Code Review. These run only under FreeBSD's **Linux binary compatibility**, and only on
+**FreeBSD 15.0 or newer**: FreeBSD 14's compatibility layer lacks the file-change notifications
+(`inotify`) these clients watch your project with, and OpenCode never gets past its start on it. An administrator enables it once, as root:
+
+```sh
+sysrc linux_enable=YES            # load the Linux compatibility at every boot
+service linux start               # now: the kernel modules and the /compat/linux mounts
+pkg install linux_base-rl9        # the Linux userland (Rocky Linux 9) the clients' libraries come from
+```
+
+If `service linux start` cannot load a module, the installed kernel is newer than the running one (a
+base system upgrade waiting for its reboot): reboot, then run it again. Then put the client's
+**Linux x86-64** binary on your `PATH` (`~/.local/bin`):
+
+- OpenCode and Goose: the `linux-x64` / `x86_64-unknown-linux-gnu` archive from their releases page.
+- Claude Code, Codex and Open Code Review: `npm install -g --os=linux --cpu=x64 <package>` fetches
+  the Linux binary, but the package's launcher looks for a FreeBSD one and stops. Link the Linux
+  binary itself instead: Claude Code's is the `@anthropic-ai/claude-code-linux-x64` package's
+  `claude`, Codex's the `@openai/codex-linux-x64` package's `codex`, Open Code Review's the
+  `@alibaba-group/ocr-linux-x64` package's `opencodereview`, linked as `ocr`.
+
+A client's next release may ask the compatibility layer for something it lacks: after an upgrade,
+check it once with `ssai run --sandbox off <client>`.
+
+**Not available on FreeBSD** — Aider and Mistral Vibe: dependencies they compile at install time do
+not build there.
+
+Whichever kind it is, `ssai provision` writes the client's configuration as on Linux, and `ssai run`
+launches it in a jail of its own ([The FreeBSD sandbox](#the-freebsd-sandbox)). `ssai update` refuses
+a build made for a newer FreeBSD release than the machine runs, naming the release to upgrade to.
+
+### The CLI's questions in a terminal and in scripts
+
+**The idea.** In a terminal, the CLI asks with menus. In a script, it asks the same questions as
+numbered lines, so the script can answer on standard input.
+
+**Example.** A script answers "1" (global) to the first question:
+
+```console
+$ printf '1\n' | ssai provision --client claude-code --no-mcp
+Where should these configs be written?
+  1) Globally  — your home-dir config
+  2) Into this project  — /home/dana/projects/my-app
+>
+✓ Claude Code provisioned → ~/.claude/settings.json
+```
+
+**In a terminal:**
+
+- a choice list moves with the arrow keys (`/` filters it);
+- a multiple choice starts with everything ticked and toggles with space (`a` toggles all; the tools
+  to provision need at least one);
+- a yes/no question offers two buttons;
+- Enter answers; Esc or Ctrl+C cancels the command before it writes anything (while a filter is
+  open, the first Esc only closes it).
+
+Each answered question folds into one line, so the run reads as a transcript. Colours follow the
+portal's, stepping down to the basic terminal colours where the terminal advertises no more;
+`NO_COLOR` turns them off.
+
+**Without a terminal** — input piped, `TERM=dumb`, or `STREAMSCOPE_PLAIN=1` — the same questions are
+asked as numbered lines, which suits a script feeding answers on standard input:
+
+- answer a multiple choice with `1,3,5`, `all` or `none`;
+- a script that runs out of answers gets each question's default — the capitalised answer of a
+  `[Y/n]` / `[y/N]` question, `all` for a multiple choice — except a single choice, which has none
+  and stops the command with an error;
+- `ssai login` with no URL and no input to read stops with an error.
+
+### Provisioning in depth
+
+**The idea.** `provision` finds your tools, merges the gateway's entries into their files without
+removing yours, and keeps one key for each tool.
+
+**Example.** `--dry-run` shows what would change, and writes nothing:
+
+```console
+$ ssai provision --local --client opencode --template opencode=anthropic --dry-run
+  opencode: OpenCode (Native Anthropic) variant — for another protocol, provision again with --template opencode=chat
+Setting up tools for this project.
+would write /home/dana/projects/web/.opencode/opencode.json (28 managed entries)
+```
+
+**Which tools are detected.** A tool counts as installed when its program is on your `PATH`, its
+editor extension is installed (Continue in VS Code or any of its forks, Cline in VS Code), or its
+desktop app is (Cursor, Zed, Claude Desktop). A config folder left behind by a tool you uninstalled
+is listed as such and skipped unless you name the tool with `--client`.
+
+**How merging treats your files.**
+
+- Re-running updates only the entries the gateway manages; your manual edits to them are kept, with
+  a note.
+- Inside lists too: providers and models you added to Mistral Vibe's `[[providers]]` / `[[models]]`,
+  Aider's `set-env`, or Continue's `models` / `mcpServers` stay beside the gateway's.
+- Aider's, Continue's and Goose's YAML files keep all your settings but not your comments. The other
+  formats keep comments too, including a JSON config with comments or trailing commas (VS Code's
+  `settings.json` for Cline, Gemini CLI's and Qwen Code's), edited in place around your text.
+- A config file that is not valid JSON even allowing comments and trailing commas, or one with
+  comments that repeats a key, is not rewritten: `provision` stops before writing anything for that
+  tool and names the file.
+- A tool that can only be set up with an MCP server is skipped with a notice rather than failing the
+  run.
+
+**The keys the CLI keeps.** Each tool's key is kept, readable only by you, in the CLI's own state
+folder, and reused in every project you provision on this machine while it stays valid.
+
+**What each tool is given beyond the gateway.**
+
+- **Gemini CLI** — the model in its `settings.json`, as its own and for each built-in subagent that
+  would otherwise call a Google model by name (`codebase_investigator`, `cli_help`, `browser_agent`);
+  `generalist` follows the session's model.
+- **Qwen Code** — the gateway in `~/.qwen/.env` with an output cap (the model alias's, else the
+  model's, else 8 192 or its window if smaller), plus two keys in `~/.qwen/settings.json`: the OpenAI
+  sign-in type (so a Qwen account you signed in with earlier does not take over) and, when the
+  gateway knows the model, its context window.
+- **Aider** — `~/.aider.model.metadata.json` beside `~/.aider.conf.yml`: its model with the output cap
+  and, when the gateway knows it, the context window, and its weak model by name, so Aider neither
+  warns of an unknown window nor downloads a public model list each time it starts. A BYOK provider
+  gets none, since the gateway does not know the model you name.
+- **Zed** — reads the key from a `STREAMSCOPE_API_KEY` environment variable (or the Agent Panel)
+  rather than its `settings.json`: export the minted key in your shell.
+
+**Claude Code's MCP servers, globally.** Claude Code keeps its own state in the one file it reads
+home-directory MCP servers from, so a global provisioning prints a `claude mcp add-json` command per
+server instead of writing them: run them once, and again when your servers change. `forget` and
+`restore` leave a server you added this way; `claude mcp remove --scope user <name>` removes it. In a
+project, `./.mcp.json` enables them by name, so Claude Code loads them without asking once you trust
+the folder.
+
+**Global-only tools in a project.** A project provisioning writes **only** project files. A tool with
+only a global configuration (Continue's editor extension and CLI, for one, both read a single file in
+your home directory) is skipped with the command that provisions it globally
+(`ssai provision --global --client …`) — unless you name it with `--client`, or tick it in the prompt
+and confirm writing it to your home directory. With neither `--local` nor `--dir`, `provision` offers
+the global-vs-project choice only if at least one selected tool supports a project-local config.
+
+### Variants in depth
+
+**The idea.** A variant is one way of writing a tool's configuration (for one protocol, or for MCP
+servers only). A tool keeps the variant it got until you choose another.
+
+**Example.** Switch OpenCode to the Anthropic protocol, then back:
+
+```console
+$ ssai provision --client opencode --template opencode=anthropic
+  opencode: OpenCode (Native Anthropic) variant — for another protocol, provision again with --template opencode=chat
+$ ssai provision --client opencode --template opencode=chat
+```
+
+- When the CLI can write another variant, `provision` names the one it picked with the flag that
+  switches it. The Quickstart page picks the same, until you choose a variant yourself.
+- An installation keeps the variant it was provisioned with — through `sync`, and when you run
+  `provision` for it again in the same mode (on a BYOK provider, the same provider) — until you pass
+  `--template`.
+- An MCP-only installation provisioned again without `--template` gets the full config.
+- A variant name the tool doesn't ship is refused with the list of the ones it does.
+- `--template` picks the config a tool writes. The copy-paste snippets that go with some of them
+  (shell exports, SDK environment variables) are on the portal Quickstart page; no built-in config
+  depends on one of them.
+
+### MCP servers in depth
+
+**The idea.** A server written *off* is listed in the tool's configuration but not used, until you
+turn it on in the tool. Each tool keeps this in its own way. Once you change it in the tool, `ssai`
+keeps your choice.
+
+**Example.** Write two servers, the second one off:
+
+```sh
+ssai provision --client opencode --mcp github --mcp-disabled web-search
+```
+
+| Tool | A server written off | Where |
+|---|---|---|
+| Claude Code | listed in `disabledMcpjsonServers` in `.claude/settings.json` (still defined in the project's `.mcp.json`): off in every session, `claude -p` and Agent SDK runs included; take it out of the list to turn it on — Claude Code then asks you to approve it | in a project only; outside one the server is written on, with a warning |
+| Gemini CLI | listed in `mcp.excluded` | the settings file written (`.gemini/settings.json` in a project) |
+| Qwen Code | listed in `mcp.excluded` (added to a project's own list, never replaced by it) | `~/.qwen/settings.json`: every project |
+| OpenCode | `"disabled": true` on the server | the config written (`.opencode/opencode.json` in a project) |
+| Cline, Crush | `"disabled": true` on the server | their MCP settings file in your home: every project |
+| Mistral Vibe | `disabled = true` on the server | `~/.vibe/config.toml`: every project |
+| Codex | `enabled = false` on the server | `~/.codex/config.toml`: every project |
+| Pi | `"enabled": false` on the server | `~/.pi/agent/mcp.json`: every project |
+| Goose | `enabled: false` on the extension | `~/.config/goose/config.yaml`: every project |
+
+Continue, Cursor, Claude Desktop, Open Code Review and FreeHand have no setting that keeps a server off: a
+server you ask for off is written on, with a warning naming the tool and the server.
+
+- **Claude Code**: a server in `disabledMcpjsonServers` is refused in every mode, headless runs
+  included, and the `/mcp` panel cannot turn it on: take it out of the list in
+  `.claude/settings.json`. `ssai` keeps it out on later runs while the server is still in the
+  project's `.mcp.json` as `ssai` wrote it. Once out of the list, a `claude -p` run, an Agent SDK
+  session, or a session in `bypassPermissions` mode with `skipDangerousModePermissionPrompt` set
+  loads it without asking; an interactive session asks you to approve it first.
+- **Gemini CLI**: a project's `mcp.excluded` *replaces* the one in `~/.gemini/settings.json`, it
+  is not added to it. So a server you hold off in your home settings is on in a project that has a
+  list of its own, and the reverse; `provision` warns, naming the servers, when the other settings
+  file already holds such a list. And `gemini mcp enable` refuses a server `mcp.excluded` names:
+  turning one on means taking it out of the list in the settings file by hand.
+- **Starting over**: while `ssai` keeps a choice you made in the tool, naming the server again
+  (`--mcp-disabled <slug>`, or `--mcp <slug>`) does not change it — the run names what it kept. To
+  have the server written as you ask again, provision the tool with `--no-mcp` (which takes its
+  servers out), then with the flags you want.
+
+### Local MCP servers in depth
+
+**The idea.** A local MCP server runs on your own computer, started by your tool with a command your
+administrator chose. `provision` shows that command before it writes it, and keeps what you have
+unless you ask for a change.
+
+**Example.** Add one local server, written off: `ssai provision --client claude-code --local
+--local-mcp-disabled <slug>`.
+
+**Re-provisioning keeps what a tool has.** A tool you provision again keeps its MCP servers, gateway
+and local alike, each on or off as it was, unless you say otherwise:
+
+| Flag | Gateway servers | Local servers |
+|---|---|---|
+| none | kept, each on or off as it was (each prompt opens with them ticked) | kept, each on or off as it was |
+| `--mcp` / `--all-mcp` / `--mcp-disabled` | replaced, each on unless `--mcp-disabled` names it | kept |
+| `--local-mcp` / `--local-mcp-disabled` | kept | replaced, each on unless `--local-mcp-disabled` names it |
+| `--no-local-mcp` | kept | removed |
+| `--no-mcp` | removed | removed |
+
+A flag that names a server again writes it on or off as the flag says, but a server you turned on or
+off in the tool itself stays as you left it.
+
+A tool also stays on its variant unless `--template` names another. A tool provisioned for the first
+time with `--yes` and no MCP flag gets none.
+
+**What `provision` prints first.** Each selected server's whole command line (your administrator's
+environment values included), the environment variables you fill in yourself (the config holds a
+`<paste-your-…-here>` placeholder for each; a later run keeps what you pasted), and what applies to
+that kind of command: that its runner must be installed, what a sandboxed run changes, and on Windows
+that a client may need the runner wrapped (`cmd /c npx …`).
+
+**What `sync` does.**
+
+- It prints a server's command line again when your administrator changed it — the command, an
+  argument or an environment value.
+- It removes, saying so, a server the workspace is no longer offered (turned off, revoked or
+  deleted). Nothing else in the file is touched, and the tool stays managed.
+- A tool set up for MCP servers only that is left with none is left alone: `provision` and `sync`
+  say there is nothing to write, and that is not an error.
+
+**What a removal takes out.** Removing a server — at a sync, or because you deselected it — takes its
+whole entry out of the file, the values you pasted into it included. An entry your file already had
+under that name before the server was added is not removed whole: only what was written into it and
+you did not change goes, and the rest is named.
+
+A tool that cannot be given a local server is provisioned without it, and a warning names it.
+
+### Per-client notes
+
+**The idea.** Most tools need nothing beyond `ssai provision` and `ssai run`. This table lists what
+is special about each of the others.
+
+| Tool | Notes |
+|---|---|
+| Claude Code | Globally, its MCP servers are printed as `claude mcp add-json` commands to run once; in a project they go in `./.mcp.json`, local MCP servers included ([Global or project provisioning](#global-or-project-provisioning)). Under the Windows sandbox, provision it for the project ([The Windows sandbox](#the-windows-sandbox)). |
+| OpenCode | Version 2 or later. A provider rule or an agent pin in your home-directory config can take it off the gateway; `provision` and `status` name the file and the line ([OpenCode and your home-directory config](#opencode-and-your-home-directory-config)). In a script, close its input (`< /dev/null`); its terminal panes and its desktop app are not available in the sandbox ([OpenCode under `ssai run`](#opencode-under-ssai-run)). |
+| Gemini CLI | Trust the project folder in Gemini (or pass it `--skip-trust`) so it reads the project's `.gemini/.env`. Node.js 22.21 or newer. |
+| Qwen Code | Home-directory configuration only. Node.js 22.21 or newer. |
+| Continue | Home-directory configuration only (its editor extension and its CLI read one file). Node.js 22.21 or newer, or the CLI stops with "MCP server(s) failed to load". Its YAML configuration keeps your settings but not your comments. |
+| Codex | Home-directory configuration only. On a BYOK provider for ChatGPT, Codex runs on your own ChatGPT sign-in through the gateway: sign in to Codex with ChatGPT as usual, there is nothing to paste ([What the configs turn off](#what-the-configs-turn-off) says what Codex then sends where). Under the Windows sandbox its own sandbox is turned off; the sandbox account confines it instead. |
+| Crush | Home-directory configuration only. |
+| Aider | Its YAML configuration keeps your settings but not your comments. Under the Windows sandbox it needs a git identity, global or the project's own (or `--no-git`). In the container sandbox it must already be in the image, and it needs a git identity, yours (which the sandbox gives it) or the project's own (or `--no-git`). No MCP servers. |
+| Goose | Home-directory configuration only; its YAML keeps your settings but not your comments. In the container sandbox it must already be in the image. |
+| Mistral Vibe | Home-directory configuration only. It stops at its first session under the Windows sandbox, and must already be in the image for the container sandbox. |
+| Open Code Review | Home-directory configuration only. `ssai run` turns its update check off. |
+| FreeHand | Home-directory configuration only (`~/.freehand`, or `$FREEHAND_HOME`): its key goes in `auth.json`, beside any sign-in or other key you keep there. Its model reaches MCP servers through its one `bash` tool, so the conversation shows a `bash` call while the MCP audit shows the server's call. It names each conversation with one small call to the same model, which appears as a session of its own. On Windows it runs only inside WSL2. In the container sandbox it must already be in the image. |
+| Pi | Home-directory configuration only (`~/.pi/agent`, or `$PI_CODING_AGENT_DIR`). `provision` finds Pi by its own installer or its npm package; installed through Volta, or a pnpm, mise or asdf shim before Pi's first start, name it (`--client pi`): the gateway is one provider in `models.json`, every model your key reaches listed under it and its key in `apiKey`, beside your own providers; `settings.json` makes the gateway's model the default. Its variants speak Chat Completions, Responses, Anthropic Messages or Gemini. MCP servers go in `mcp.json` with `exposure: deferred`, so the model calls each tool by its own name (`mcp__<server>__<tool>`) once its tool search loads it — Pi's own default would reach them only from scripts. Its find and grep tools need fd and ripgrep, which Pi downloads from GitHub when they are missing. |
+| Zed | Export `STREAMSCOPE_API_KEY` in your shell (or set it in the Agent Panel): Zed does not read the key from its `settings.json`. No MCP servers. |
+| Cursor | Configured through its own settings: `provision` prints the steps instead of writing a file. |
+| Cline | Its VS Code `settings.json` is edited in place, your comments kept. |
+
+### OpenCode and your home-directory config
+
+**The idea.** OpenCode reads your home configuration as well as the project's, and two kinds of
+setting in your home configuration can send it past the gateway. `provision` and `status` find and
+name them.
+
+OpenCode reads your home-directory config (`~/.config/opencode/opencode.json`) as well as the
+project's, and two of its settings outrank a project's:
+
+- a provider rule (`policies`, `experimental.policies`, or an older `enabled_providers` list) that
+  leaves the gateway's provider out;
+- a model pinned to an agent (`agents.build.model`, …).
+
+**Agent pins.** Every OpenCode config the CLI writes pins every built-in OpenCode agent (`build`,
+`plan`, `general`, `explore`, `compaction`, `title`, `summary`) to one of the gateway's models
+([Model slots and provider names](#model-slots-and-provider-names)), so a pin in your home config
+cannot take OpenCode elsewhere.
+
+- A home-directory provisioning replaces a model you pinned to one of those agents, and every later
+  `provision` or `sync` does it again. To run an agent on another gateway model for yourself, pin it
+  in a project config.
+- Your own agents, providers and policy entries in that file are kept (except a rule of your own for
+  `opencode`, below).
+
+**Provider rules.** A home-directory provider rule still wins over any project.
+
+- `provision` and `status` name the file and the exact line that would allow the gateway's provider
+  when yours leaves it out (then restart OpenCode's background service with
+  `opencode service restart`).
+- They list every agent your home config, or another OpenCode config it loads, still pins to another
+  provider it can use (one of your own, in a config or a Markdown agent file, or a pin under the older
+  `agent` key). An agent pinned to a provider your rules deny runs on the default model, so it is not
+  listed.
+- They name a config loaded after the gateway's that sets the default `model` to another provider:
+  every agent without a model of its own runs there.
+- A **global** OpenCode provisioning adds the allow line itself, in both of the file's lists of
+  provider rules — `experimental.policies` and the top-level `policies`, which OpenCode 2.3 reads
+  after it (an earlier OpenCode 2 reads only the first): at the end of each list, or in place of a
+  rule the list already has for the gateway's provider, which it then manages. Your other rules are
+  kept, so a `deny` on `*` in either list is lifted, and a deny you add after the allow in the
+  top-level list still wins; `provision` and `status` name it.
+- A project provisioning never writes your home-directory config.
+
+**OpenCode's own hosted provider.** Every OpenCode config for the gateway's models, from the CLI or
+Web Quickstart, project or home directory, adds a rule denying `opencode`. OpenCode otherwise offers
+that provider's free models even without an account, and a request to one goes to OpenCode's service,
+unaudited and outside your organization's policy.
+
+- A rule of yours for `opencode` in that same file is replaced, and a user with their own OpenCode
+  account loses that provider too. `ssai forget` removes the rule, so it does not bring back one of
+  your own that it replaced: restore that from the backup `provision` took.
+- An MCP-only OpenCode config leaves your providers alone and adds no such rule.
+- A rule that allows it, `*` included, can still win: plain `opencode` reads your home-directory
+  config first, then a repository's own `opencode.json`, then `.opencode/opencode.json`, and the
+  first with a rule for the provider decides. Under `ssai run` in a project, `.opencode/opencode.json`
+  comes first. `provision` and `status` name the file that brings the provider back, and which launch
+  it reaches.
+- A provider OpenCode finds through its own API key in your environment is not covered by this rule.
+- Your administrator can allow the provider again in the OpenCode client profile
+  ([Admin Guide § 9c](ADMIN_GUIDE.md#9c-portal--clients-and-destinations--governance--portal--clients--destinations)).
+
+**Sharing and web search.** Every OpenCode config the gateway writes also turns off OpenCode's
+session sharing and its own web search, so the agent searches through the gateway's MCP web tools
+when the workspace has access to them (without them OpenCode has no web search). Your administrator
+can change that default in the OpenCode client profile.
+
+### What the configs turn off
+
+**The idea.** Many tools also send data to their own vendor (usage statistics, crash reports,
+update checks). The configurations the gateway writes turn this off where the tool allows it.
+
+The configs the gateway writes turn off what each tool sends its own vendor besides your requests,
+wherever its config file has a switch for it — usage statistics, telemetry and crash reports, and
+update checks:
+
+- Claude Code, Codex, Gemini CLI, Qwen Code, Crush, Goose, Mistral Vibe, Aider and Zed: switched off
+  in their configs.
+- Codex, when it also holds a ChatGPT sign-in, uses it beside your requests whatever provider it
+  runs on. Every Codex config switches ChatGPT's apps (connectors whose tool calls would not pass
+  the gateway) and plugins off. Provisioned on your organization's ChatGPT pass-through (BYOK with
+  your ChatGPT sign-in), the calls Codex makes to your ChatGPT account — account checks, your usage
+  — go through the gateway, and ChatGPT's file uploads and your organization's managed Codex
+  settings are not available there. Provisioned any other way, those calls go to an address that
+  never resolves, so a ChatGPT sign-in Codex also holds never leaves your machine — and Codex run
+  directly on a ChatGPT plan, past the gateway, does not work on that machine (`ssai restore` puts
+  your previous configuration back). On the ChatGPT pass-through, Codex renews your sign-in directly
+  with OpenAI's sign-in service. Under `ssai run` this is enforced: Codex reaches the gateway, and
+  OpenAI's sign-in service only when provisioned on the ChatGPT pass-through — nothing else. Without it, it is only configured: the settings hold for
+  every Codex session on the machine, and an edit to Codex's configuration can turn them back on.
+- Continue's command-line client sends no usage data of its own (its metrics go only to a collector
+  you configure yourself).
+- Open Code Review sends none unless `OCR_ENABLE_TELEMETRY=1` is set; its npm launcher's check for a
+  newer release is switched off only by the environment (`OCR_NO_UPDATE=1`, which `ssai run` sets).
+- FreeHand sends no telemetry and checks for no update; its download of a public model catalog is
+  switched off in its config. Its web workbench (`freehand web`) shows the icon of each site a reply
+  links to, which your browser loads from Google — no setting turns that off.
+- Pi sends no telemetry (`enableAnalytics`, off by default, is written off). Started in its terminal
+  interface, it checks pi.dev for a newer release, refreshes its model catalog from pi.dev and asks
+  npm whether its packages have updates; a headless run (`pi -p`) does none of these. Only the
+  environment turns them off (`PI_OFFLINE=1`, or `pi --offline`), which no file the gateway writes
+  can set — and offline, Pi no longer downloads the fd and ripgrep its find and grep tools need.
+- Cline and Cursor have no such switch in the files the gateway writes.
+
+Your administrator turns one of these back on in that tool's client profile.
+
+### Keeping your key out of git
+
+**The idea.** A tool configuration holds your key, so it must never be committed. `provision` adds
+each file it writes to git's ignore lists, and refuses to write the key into a file git tracks.
+
+**Example.** A project provisioning:
+
+```console
+$ ssai provision --local --client opencode
+Setting up tools for this project.
+Added to .gitignore (these hold your key): .opencode/opencode.json, .opencode/service*.json
+$ git status --short
+?? .gitignore
+```
+
+- **Where the project's `.gitignore` does not reach** — a home directory that is itself a git
+  repository, or a repository nested in the project (a submodule) — a file the CLI writes your key
+  or sign-in tokens into (and the CLI's own files in its settings folder) is added to that
+  repository's `.git/info/exclude`, which only your clone reads, and the CLI says so.
+- **The CLI refuses to write your key** into a file git already tracks; a file a rule in that
+  repository's `.gitignore` brings back (git reads it over `.git/info/exclude`); a file under a git
+  repository git cannot answer for (git not installed, a broken repository) — checked before signing
+  in or asking for a key when it is the CLI's own settings folder; and a tracked file your clone
+  marks `skip-worktree` or `assume-unchanged`, since git does not promise that either mark keeps a
+  change out of a commit. Keep an ignored copy of a committed template instead.
+- **`ssai restore`** checks each file it puts back holding a gateway key the same way, before it puts
+  anything back.
+
+### Restore in depth
+
+**The idea.** Every `provision` and `sync` keeps a copy of each file it changes, so you can go back.
+
+**Example.**
+
+```console
+$ ssai restore --list
+Available backups (newest first):
+  20261216T071528.093Z-74 — 1 file(s)
+      /home/dana/projects/web/.opencode/opencode.json
+  20261216T071527.958Z-9 — 1 file(s)
+      /home/dana/projects/web/.opencode/opencode.json (created by that run)
+
+Restore the latest with:   ssai restore
+Or a specific one with:    ssai restore --run <timestamp>
+```
+
+- Each tool whose file a restore puts back is managed as it was when that run started, with the key
+  it had then; a tool that run first provisioned is no longer managed. `status` and `sync` see the
+  restored state; tools whose files the restore does not touch stay as they are.
+- Inside a project, `restore` says when home-directory runs exist too.
+- **An unreadable record.** When `ssai` cannot read its record of what it wrote (one an earlier
+  version of `ssai` kept), every command stops and leaves the record as it is, except `provision`:
+  run `ssai provision` again for your tools (not a `--dry-run` or `--print` run). Once it saves, it
+  moves the old record aside (the warning names where) and starts a fresh one. Entries the old record
+  owned that this run does not write again stay in the tools' files, unmanaged — remove them by hand
+  — as does every file of a tool you do not provision again; the keys the old record held keep
+  working until you revoke them on the **API keys** page.
+- Disabling a user's account cuts every device they signed in on at once; revoking one device in
+  **Clients → CLI Sessions** cuts that one only. Either takes effect on the device's next request.

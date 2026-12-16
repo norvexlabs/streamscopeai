@@ -420,6 +420,12 @@ pub fn error(indent: &str, msg: impl std::fmt::Display) {
     mark_line(true, ERROR, "✗", "error: ", indent, msg);
 }
 
+/// `  details: …` on stderr: the full cause chain of a fatal error whose
+/// first line was plain guidance.
+pub fn details(e: &anyhow::Error) {
+    eprintln!("  {} {e:#}", paint(MUTED, "details:", true));
+}
+
 /// The `✗ error:` lead of the fatal error `main` prints (stderr).
 pub fn error_mark() -> StyledObject<&'static str> {
     paint(ERROR, "✗ error:", true)

@@ -108,6 +108,15 @@ impl RunHold {
         self.0.lock_shared()
     }
 
+    /// Hold the lock shared at once, waiting while a run holds it
+    /// exclusively — never taking it exclusively itself, so a run starting
+    /// meanwhile is not told it is not alone by this hold.
+    pub fn wait_shared(path: &std::path::Path) -> std::io::Result<RunHold> {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+        file.lock_shared()?;
+        Ok(RunHold(file))
+    }
+
     /// Let go; whether this run is then alone (and holds the lock
     /// exclusively until dropped).
     pub fn last(&self) -> bool {
@@ -126,11 +135,16 @@ impl Drop for RunHold {
     }
 }
 
+/// The lock every run, and `ssai sandbox exec`, holds ([`RunHold`]).
+pub fn run_lock() -> anyhow::Result<std::path::PathBuf> {
+    Ok(crate::state::config_dir()?.join("sandbox-run.lock"))
+}
+
 /// The run's side: have the account end what it left, and warn about what
 /// it could not. `when` names the moment for the warning ("before the run",
-/// "after the run").
+/// "after the run"). Whether no process of the account is left.
 #[cfg(windows)]
-pub async fn end(account: std::sync::Arc<super::launch::Account>, account_sid: String, when: &'static str) {
+pub async fn end(account: std::sync::Arc<super::launch::Account>, account_sid: String, when: &'static str) -> bool {
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
     let done = tokio::task::spawn_blocking(move || super::launch::cleanup(&account, &account_sid, TIMEOUT)).await;
     let warn = |what: String| {
@@ -141,12 +155,22 @@ pub async fn end(account: std::sync::Arc<super::launch::Account>, account_sid: S
             let report = Report::parse(&text);
             if !report.left.is_empty() {
                 warn(format!("could not end {}", report.left.join("; ")));
+                false
             } else if !clean {
                 warn("the cleanup did not finish".to_string());
+                false
+            } else {
+                true
             }
         }
-        Ok(Err(e)) => warn(format!("the cleanup could not start ({e})")),
-        Err(e) => warn(format!("the cleanup failed ({e})")),
+        Ok(Err(e)) => {
+            warn(format!("the cleanup could not start ({e})"));
+            false
+        }
+        Err(e) => {
+            warn(format!("the cleanup failed ({e})"));
+            false
+        }
     }
 }
 

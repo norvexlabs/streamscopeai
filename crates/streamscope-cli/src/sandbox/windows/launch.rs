@@ -1241,12 +1241,15 @@ pub fn cleanup(account: &Account, account_sid: &str, timeout: Duration) -> io::R
 /// folder, which only a run grants. The command line is a run's
 /// (`cmdline::command_line`: a batch launcher's arguments stay text).
 /// Blocking, until the command ends; its job ends what it left.
+/// `on_started` runs once the command's process exists (before it is
+/// waited for): `exec` lets go of the run lock there.
 pub fn run_direct(
     account: &Account,
     program: &str,
     args: &[String],
     dir: Option<&Path>,
     given: &[(String, String)],
+    on_started: impl FnOnce(),
 ) -> io::Result<i32> {
     let defaults = account_defaults(account)?;
     let profile = PathBuf::from(
@@ -1302,6 +1305,7 @@ pub fn run_direct(
         ),
         _ => start_error(account, &start_in, e),
     })?;
+    on_started();
     drop((out_write, err_write, null));
     let out = spawn_named("ssai-exec-out", move || copy(out_read, Sink::Raw(STD_OUTPUT_HANDLE)))?;
     let err = spawn_named("ssai-exec-err", move || copy(err_read, Sink::Raw(STD_ERROR_HANDLE)))?;

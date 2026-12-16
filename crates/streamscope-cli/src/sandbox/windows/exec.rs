@@ -58,12 +58,20 @@ pub async fn exec(argv: Vec<String>, cwd: PathBuf, agent: Option<&'static AgentP
             Some(agent) => {
                 let profile = super::run::profile_dir()?;
                 let appdata = crate::state::UserDirs::current()?.appdata.map(|d| dunce::canonicalize(&d).unwrap_or(d));
-                prepare::config_vars(agent, &profile, appdata.as_deref())
+                let copies = prepare::copies_dir().ok();
+                prepare::config_vars(agent, &profile, appdata.as_deref(), copies.as_deref())
             }
             None => Vec::new(),
         };
         env.extend(given);
-        launch::run_direct(&account, &program, &args, dir, &env).context("run the command as the sandbox account")
+        // A run refreshing a copy the command reads holds the run lock
+        // exclusively: the command waits until it is done (taking the lock
+        // shared), and lets go once its process exists — a run starting after
+        // that ends it before any refresh, as it ends every process of the
+        // account; held for the command's life, the lock would keep a run
+        // that ends from ending what its agent left.
+        let hold = super::leftovers::RunHold::wait_shared(&super::leftovers::run_lock()?).context("wait for the sandbox's run lock")?;
+        launch::run_direct(&account, &program, &args, dir, &env, move || drop(hold)).context("run the command as the sandbox account")
     })
     .await?
 }
