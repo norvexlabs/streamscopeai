@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.37]
+
+### Added
+
+- `ssai run --forward 5000` (several ports: `--forward 5000,8080`) lets you open in your browser a
+  server the agent starts in the docker sandbox or the FreeBSD sandbox, at `http://127.0.0.1:5000`
+  on your computer, while the run lasts. A project can list its ports in `.streamscopeai/sandbox.json`
+  under `forward`. A port already taken on your computer stops the run when you asked for it with
+  `--forward`, and only gives a warning when it comes from `sandbox.json`. The Linux, macOS and
+  Windows sandboxes share your computer's loopback, so their servers need no forward; the run says
+  so. A dev container's `forwardPorts` and `appPort` are not forwarded: list them in `sandbox.json`.
+- `ssai sandbox default <auto|native|docker>` chooses the sandbox a plain `ssai run` uses on this
+  computer. With `auto`, the default, a project that names its container (`image` or `devcontainer`
+  in `sandbox.json`) and already ran in the docker sandbox here runs there again; any other run uses
+  the native sandbox, and the run says why. After updating, such a project moves to its container on
+  its next run: `ssai sandbox default native` or `--sandbox native` keeps the native sandbox.
+- `ssai run opencode --ui` also works in the FreeBSD sandbox.
+
+### Changed
+
+- `ssai-stow audit` shows a table of each artifact's advisories (severity, CVEs, package, installed
+  version, fix, standing, description), and `--sarif` prints the audit as SARIF 2.1.0 (Stowage
+  0.72.0).
+
+## [2026.12.36]
+
+### Changed
+
+- **BREAKING** — A model preset now says which tuning parameters the client may set: **All
+  parameters enforced**, **Let users set some**, or **Users set everything**. Each parameter
+  (reasoning, reasoning display, temperature, top-p, top-k, min-p, penalties, output cap, seed,
+  verbosity, service tier) is applied whole: a parameter the client may not set is replaced by the
+  preset's value, or removed when the preset states none; one the client may set keeps the client's
+  value, the preset's value filling in only when the client sent none. A preset's reasoning no
+  longer mixes with the client's (for example a client's effort beside the preset's thinking
+  budget), and where the request cannot take the preset's reasoning (a forced tool, an output cap
+  too small for the thinking budget) the preset gives way. Every change is recorded on the request
+  and shown in the conversation view. A request a route's preset cannot be applied to is refused
+  instead of sent without it. Existing presets that state values now enforce them and remove the
+  client's other tuning parameters; one that states no output cap lets the client set it, and empty
+  presets (the model's default) still let the client set everything. After a rollback, an older release ignores what the client
+  may set and applies the stated values as before.
+- The preset editor (Gateways › LLM › Upstream › Presets) lists the parameters this model's API
+  takes, shows for each whether it is enforced, removed, a default or the user's, and previews what
+  a sample request becomes. A preset that turns Anthropic thinking on cannot also state temperature,
+  top-p or top-k, and a preset for an Anthropic model must state the output cap or let users set it.
+- OpenCode and Pi configurations no longer offer a reasoning choice on a model whose route's preset
+  decides reasoning, nor (OpenCode) on a model that does not reason; the OpenCode configuration
+  targets OpenCode 2.4.5. Run `ssai sync` to update a provisioned client.
+
+## [2026.12.35]
+
+### Added
+
+- `ssai run opencode --ui` opens OpenCode's web UI in your browser, with OpenCode's server in the
+  sandbox: the agent, and the shell and commands you start from the UI, stay in the project and
+  reach only what the run's network profile allows. The browser is signed in with a link that works
+  once; Ctrl-C stops the server. On Linux, macOS and Windows, under the native sandbox.
+
 ## [2026.12.34]
 
 ### Fixed

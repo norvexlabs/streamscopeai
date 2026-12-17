@@ -1003,6 +1003,7 @@ mod tests {
 
     fn spec(command: &str, home_files: Vec<HomeFile>, tools: Vec<(&str, Vec<HomeFile>)>) -> LaunchSpec {
         LaunchSpec {
+            forward: Vec::new(),
             command: command.into(),
             args: vec![],
             project_root: "/p".into(),

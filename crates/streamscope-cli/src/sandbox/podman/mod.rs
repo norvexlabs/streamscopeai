@@ -28,6 +28,7 @@ use anyhow::{bail, Context, Result};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 
+use super::forward::{self, Forward};
 use super::{guard, LaunchSpec};
 
 /// The loopback port the container's relay listens on.
@@ -51,6 +52,7 @@ pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
     for note in &config.notes {
         crate::say!(note, "{note}");
     }
+    run_forwards(&spec.forward)?;
     let facts = {
         let (docker, cpus) = (config.docker, config.limits.cpus.is_some());
         tokio::task::spawn_blocking(move || preflight::run(docker, cpus)).await??
@@ -80,6 +82,7 @@ pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
         spec.proxy_origins.join(", "),
         super::destinations_note(&spec),
     ));
+    forward::forwarding_note(&spec.forward);
     crate::ui::detail("", format_args!("rootless podman {}", facts.version));
 
     let container_root = prepared.container_root;
@@ -317,6 +320,80 @@ fn owner_alive(owner: &str, boot: &str) -> bool {
 /// The longest path a unix socket binds (`sun_path`, less its NUL).
 const MAX_SOCKET_PATH: usize = 107;
 
+/// Ports the container's own plumbing listens on, never forwarded: the relay
+/// to the guard, the routing listener (with an engine inside) and DNS (the
+/// routing stub's).
+const RESERVED_PORTS: [(u16, &str); 3] =
+    [(RELAY_PORT, "its relay to the egress guard"), (routing::LISTEN_PORT, "its connection routing"), (53, "its DNS")];
+
+/// Refuse a forward of a port the container's own plumbing holds, named with
+/// where it was asked for. The forwards come from `--forward` and the
+/// project's `sandbox.json` alone — never from a file the agent can edit
+/// in the container (a devcontainer's `forwardPorts` is noted, not taken).
+fn run_forwards(forwards: &[Forward]) -> Result<()> {
+    forward::refuse_reserved(forwards, &RESERVED_PORTS, "the docker sandbox")
+}
+
+/// The host's connector to the run's forward sockets in `sock_dir`. The
+/// directory is the agent's to write: it can replace `f-<port>.sock` with a
+/// symlink to a socket of the developer's (podman's, the session bus) or with
+/// anything else. So a socket is never connected to by its path: it is
+/// opened under the directory's descriptor without following a link, must
+/// be a socket, and is connected to through that descriptor
+/// (`/proc/self/fd/<n>`) — the inode checked is the one connected to. A
+/// peer-uid check would not do: the developer's own sockets run as the uid
+/// the guard admits.
+fn forward_connector(sock_dir: &Path) -> Result<forward::Connector> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(sock_dir)
+        .with_context(|| format!("open {}", sock_dir.display()))?;
+    let dir = std::sync::Arc::new(std::os::fd::OwnedFd::from(dir));
+    Ok(std::sync::Arc::new(move |port| connect_forward(&dir, port)))
+}
+
+/// Connect to the forward socket of `port` under `dir` ([`forward_connector`]).
+fn connect_forward(dir: &std::os::fd::OwnedFd, port: u16) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new(plan::forward_socket(port)).map_err(std::io::Error::other)?;
+    // SAFETY: openat on a live directory descriptor and a NUL-terminated name.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned here alone; closed on drop.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // SAFETY: an all-zero `stat` is a valid value of the plain C struct.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat on a live descriptor into that buffer.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the forward's socket was replaced by something else"));
+    }
+    std::os::unix::net::UnixStream::connect(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+/// Refuse a socket dir in which a socket the run binds or connects to by
+/// path would not fit `sun_path`: the guard's, and the longest forward's
+/// (`f-65535.sock`).
+fn check_socket_paths(sock: &Path) -> Result<()> {
+    for name in ["guard.sock".to_string(), plan::forward_socket(u16::MAX)] {
+        let socket = sock.join(name);
+        if socket.as_os_str().len() > MAX_SOCKET_PATH {
+            bail!(
+                "the sandbox's socket path {} is longer than a unix socket allows — set XDG_RUNTIME_DIR \
+                 (or XDG_CACHE_HOME) to a shorter directory",
+                socket.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Where runs' records live.
 fn records_root() -> Result<PathBuf> {
     Ok(crate::state::cache_dir()?.join("sandbox-runs"))
@@ -338,14 +415,7 @@ impl RunDir {
         rand::rng().fill_bytes(&mut suffix);
         let name = format!("{}-{}", std::process::id(), hex::encode(suffix));
         let (base, sock) = (records_root()?.join(&name), sockets_root()?.join(&name));
-        let socket = sock.join("guard.sock");
-        if socket.as_os_str().len() > MAX_SOCKET_PATH {
-            bail!(
-                "the sandbox's socket path {} is longer than a unix socket allows — set XDG_RUNTIME_DIR \
-                 (or XDG_CACHE_HOME) to a shorter directory",
-                socket.display()
-            );
-        }
+        check_socket_paths(&sock)?;
         for parent in [base.parent(), sock.parent()].into_iter().flatten() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)
                 .with_context(|| format!("create {}", parent.display()))?;
@@ -476,6 +546,10 @@ async fn run_container(
         destinations: spec.destinations.clone(),
     };
     let guard = guard::start_unix(egress, verbose, &socket, admit).await?;
+    // The host's end of each forward, listening before the container starts
+    // (a `--forward` port that cannot be had refuses the run here); closed
+    // when this function returns, on every path.
+    let _host_forwards = forward::HostForwards::start(&spec.forward, forward_connector(&run.sock)?).await?;
 
     // The agent's environment: the native one, its paths rebased onto the
     // container's.
@@ -730,6 +804,7 @@ async fn run_container(
         cwd: cwd.clone(),
         guard_socket: format!("{}/guard.sock", plan::SOCK_MOUNT),
         relay_port: RELAY_PORT,
+        forward: spec.forward.iter().map(|f| f.port).collect(),
         engine: config.docker,
         exit_file: format!("{}/exit", plan::SOCK_MOUNT),
         tty,
@@ -1268,6 +1343,12 @@ pub fn status() -> Result<()> {
     images::status()
 }
 
+/// Whether the project at `root` has a build record here: a docker run or
+/// `ssai sandbox prepare` happened for it. An unreadable record is an error.
+pub fn has_record(root: &Path) -> Result<bool> {
+    Ok(images::read(root)?.is_some())
+}
+
 /// `ssai sandbox prune --project`: remove one project's images and volumes —
 /// the tools' state as `state` says; refused while a run is live on it.
 pub fn prune_project(root: &Path, state: &super::StatePrune) -> Result<()> {
@@ -1530,12 +1611,78 @@ mod tests {
         assert_eq!(at("/home/dev/other.json"), None);
     }
 
+    #[test]
+    fn a_port_the_containers_plumbing_holds_is_refused_by_name() {
+        let flag = |port| Forward { port, from: forward::ForwardFrom::Flag };
+        let project = |port| Forward { port, from: forward::ForwardFrom::Project };
+        assert!(run_forwards(&[flag(5173), project(8000)]).is_ok());
+        assert!(run_forwards(&[]).is_ok());
+        for (reserved, from) in [(3128, forward::ForwardFrom::Flag), (15001, forward::ForwardFrom::Project), (53, forward::ForwardFrom::Flag)] {
+            let err = run_forwards(&[Forward { port: reserved, from }]).unwrap_err().to_string();
+            assert!(err.contains(&format!("port {reserved} (")) && err.contains("docker sandbox"), "{err}");
+        }
+        // Their neighbours are ports like any other.
+        assert!(run_forwards(&[flag(3127), flag(3129), flag(15000), flag(15002), flag(52), flag(54)]).is_ok());
+    }
+
+    #[test]
+    fn the_socket_dir_must_hold_the_longest_forward_socket() {
+        // "f-65535.sock" is two bytes longer than "guard.sock": a dir where
+        // only the guard's fits is refused.
+        let fits_guard_only = PathBuf::from(format!("/{}", "d".repeat(MAX_SOCKET_PATH - 1 - "/guard.sock".len())));
+        assert_eq!(fits_guard_only.join("guard.sock").as_os_str().len(), MAX_SOCKET_PATH);
+        assert!(check_socket_paths(&fits_guard_only).is_err());
+        let fits_both = PathBuf::from(format!("/{}", "d".repeat(MAX_SOCKET_PATH - 1 - "/f-65535.sock".len())));
+        assert_eq!(fits_both.join("f-65535.sock").as_os_str().len(), MAX_SOCKET_PATH);
+        assert!(check_socket_paths(&fits_both).is_ok());
+    }
+
+    /// The host reaches a forward's socket only when it is the socket
+    /// itself: a symlink to another listening socket (the developer's
+    /// podman's, say) and a regular file are refused, the real socket (the
+    /// positive control) connects.
+    #[test]
+    fn a_forward_socket_is_connected_only_when_it_is_a_socket_in_the_dir() {
+        use std::io::{Read, Write};
+        let base = std::env::temp_dir().join(format!("ssai-fwd-conn-{}-{}", std::process::id(), rand::random::<u32>()));
+        let (dir, elsewhere) = (base.join("sock"), base.join("elsewhere"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let serve = |path: &Path, reply: &'static [u8]| {
+            let l = std::os::unix::net::UnixListener::bind(path).unwrap();
+            std::thread::spawn(move || {
+                for mut c in l.incoming().flatten() {
+                    let _ = c.write_all(reply);
+                }
+            });
+        };
+        serve(&dir.join(plan::forward_socket(5173)), b"in");
+        let host_sock = elsewhere.join("podman.sock");
+        serve(&host_sock, b"ho");
+        let connect = forward_connector(&dir).unwrap();
+
+        let mut c = connect(5173).unwrap();
+        let mut back = [0u8; 2];
+        c.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"in");
+        // The other socket is live: reached by path it answers.
+        assert!(std::os::unix::net::UnixStream::connect(&host_sock).is_ok());
+
+        std::os::unix::fs::symlink(&host_sock, dir.join(plan::forward_socket(8000))).unwrap();
+        assert!(connect(8000).is_err(), "a symlink is not followed");
+        std::fs::write(dir.join(plan::forward_socket(8001)), b"x").unwrap();
+        assert!(connect(8001).is_err(), "a regular file is no socket");
+        assert!(connect(8002).is_err(), "nothing there");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     fn home_file(path: PathBuf) -> crate::sandbox::HomeFile {
         crate::sandbox::HomeFile { path, named: String::new(), format: None, owned: vec![] }
     }
 
     fn spec(home_files: Vec<PathBuf>) -> LaunchSpec {
         LaunchSpec {
+            forward: Vec::new(),
             command: "codex".into(),
             args: vec![],
             project_root: PathBuf::from("/p"),

@@ -279,9 +279,26 @@ fn in_repository(root: &Path) -> Option<PathBuf> {
 }
 
 /// The network profile the project's `sandbox.json` names, if any; none
-/// without the file. Only `network` is read here: the container sandbox
-/// reads the rest.
+/// without the file.
 pub fn sandbox_network(root: &Path) -> Result<Option<String>> {
+    Ok(project_sandbox(root)?.network)
+}
+
+/// The keys of the project's `sandbox.json` that every tier reads; all
+/// unset without the file. The container sandbox reads the rest.
+#[derive(Debug, Default, PartialEq)]
+pub struct ProjectSandbox {
+    /// `network`: the profile the project names.
+    pub network: Option<String>,
+    /// `forward`: the ports the project's servers are opened on.
+    pub forward: Vec<u16>,
+    /// `image` or `devcontainer` is set: the project declares a container.
+    pub declares_container: bool,
+}
+
+/// Read [`ProjectSandbox`] from the project at `root`. A file that does not
+/// read, or a `forward` port 0, refuses — as the run that reads it does.
+pub fn project_sandbox(root: &Path) -> Result<ProjectSandbox> {
     #[derive(Deserialize)]
     struct File {
         sandboxes: Sandboxes,
@@ -293,6 +310,10 @@ pub fn sandbox_network(root: &Path) -> Result<Option<String>> {
     #[derive(Deserialize)]
     struct Sandbox {
         network: Option<String>,
+        #[serde(default)]
+        forward: Vec<u16>,
+        image: Option<serde::de::IgnoredAny>,
+        devcontainer: Option<serde::de::IgnoredAny>,
     }
     let path = root.join(crate::sandbox::DOCKER_SANDBOX_FILE);
     match read_capped(&path)? {
@@ -304,9 +325,17 @@ pub fn sandbox_network(root: &Path) -> Result<Option<String>> {
                     None => e,
                 }
             })?;
-            Ok(file.sandboxes.default.network)
+            let s = file.sandboxes.default;
+            for &port in &s.forward {
+                crate::sandbox::forward::check_port(port, &format!("{}: `forward`", path.display()))?;
+            }
+            Ok(ProjectSandbox {
+                network: s.network,
+                forward: s.forward,
+                declares_container: s.image.is_some() || s.devcontainer.is_some(),
+            })
         }
-        None => Ok(None),
+        None => Ok(ProjectSandbox::default()),
     }
 }
 
@@ -440,6 +469,29 @@ mod tests {
         if !plain.ancestors().skip(1).any(|a| a.join(".git").exists()) {
             assert_eq!(project_key(&plain), real(&plain));
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_keys_every_tier_reads_forward_ports_and_whether_a_container_is_declared() {
+        let d = tmp("keys");
+        std::fs::create_dir_all(d.join(".streamscopeai")).unwrap();
+        assert_eq!(project_sandbox(&d).unwrap(), ProjectSandbox::default(), "no file");
+        let write = |entry: &str| std::fs::write(d.join(".streamscopeai/sandbox.json"), format!(r#"{{"sandboxes": {{"default": {entry}}}}}"#)).unwrap();
+        write(r#"{"forward": [5173, 8000]}"#);
+        let p = project_sandbox(&d).unwrap();
+        assert_eq!((p.forward, p.declares_container), (vec![5173, 8000], false), "forward alone declares no container");
+        write(r#"{"image": "a"}"#);
+        assert!(project_sandbox(&d).unwrap().declares_container);
+        write(r#"{"devcontainer": ".devcontainer/devcontainer.json", "network": "gateway"}"#);
+        let p = project_sandbox(&d).unwrap();
+        assert!(p.declares_container && p.forward.is_empty() && p.network.as_deref() == Some("gateway"));
+        for bad in [r#"{"forward": [0]}"#, r#"{"forward": [65536]}"#, r#"{"forward": ["5173"]}"#, r#"{"forward": 5173}"#] {
+            write(bad);
+            assert!(project_sandbox(&d).is_err(), "{bad}");
+        }
+        write(r#"{"forward": [1, 65535]}"#);
+        assert_eq!(project_sandbox(&d).unwrap().forward, vec![1, 65535], "both ends of the range are ports");
         let _ = std::fs::remove_dir_all(&d);
     }
 

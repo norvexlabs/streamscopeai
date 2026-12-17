@@ -718,19 +718,19 @@ pub fn response_policy_hash(programs: &[crate::scripting::TransformProgram]) -> 
 /// and response-shaping policy — what decides the answer beside the request,
 /// whose every member the content half reads ([`content_hash`]).
 ///
-/// `preset_settings` is the resolved preset for the target **actually**
+/// `preset` is the resolved preset for the target **actually**
 /// forwarded to — preset merge happens per-target inside the failover loop, so
 /// the route row alone is not enough.
 pub fn identity_hash(
     upstream_model: &str,
     upstream_model_id: Option<&str>,
-    preset_settings: &serde_json::Value,
+    preset: &crate::proxy::preset::Preset,
     response_policy: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha256::new();
     hash_str(&mut h, upstream_model);
     hash_opt_str(&mut h, upstream_model_id);
-    hash_json(&mut h, preset_settings);
+    hash_json(&mut h, &serde_json::to_value(preset).unwrap_or_default());
     h.update(response_policy);
     h.finalize().into()
 }
@@ -930,7 +930,7 @@ pub fn request_context(
         identity: identity_hash(
             &target.model,
             target.upstream_model_id.as_deref(),
-            &target.preset_settings,
+            &target.preset,
             &response_policy_hash(response_programs),
         ),
         content,
@@ -2363,25 +2363,32 @@ pub(crate) mod tests {
 
     #[test]
     fn identity_covers_model_and_preset() {
+        use crate::proxy::preset::{ClientPosture, Preset};
+        let with = |settings: serde_json::Value, posture: ClientPosture| Preset { name: "p".into(), settings, posture };
         let none = response_policy_hash(&[]);
-        let base = identity_hash("gpt-4o", Some("mid"), &serde_json::json!({}), &none);
+        let base = identity_hash("gpt-4o", Some("mid"), &crate::proxy::preset::Preset::passthrough(), &none);
         assert_ne!(
             base,
-            identity_hash("gpt-4o-mini", Some("mid"), &serde_json::json!({}), &none),
+            identity_hash("gpt-4o-mini", Some("mid"), &crate::proxy::preset::Preset::passthrough(), &none),
             "a different upstream model is a different answer"
         );
         assert_ne!(
             base,
-            identity_hash("gpt-4o", Some("other"), &serde_json::json!({}), &none),
+            identity_hash("gpt-4o", Some("other"), &crate::proxy::preset::Preset::passthrough(), &none),
             "a different upstream model row is a different answer"
         );
         assert_ne!(
             base,
-            identity_hash("gpt-4o", Some("mid"), &serde_json::json!({"temperature": 0.1}), &none),
+            identity_hash("gpt-4o", Some("mid"), &with(serde_json::json!({"temperature": 0.1}), ClientPosture::All), &none),
             "editing the bound preset must self-invalidate"
         );
+        assert_ne!(
+            identity_hash("gpt-4o", Some("mid"), &with(serde_json::json!({"temperature": 0.1}), ClientPosture::All), &none),
+            identity_hash("gpt-4o", Some("mid"), &with(serde_json::json!({"temperature": 0.1}), ClientPosture::Enforced), &none),
+            "changing what the client may set must self-invalidate"
+        );
         // Positive control: the same model and preset key alike.
-        assert_eq!(base, identity_hash("gpt-4o", Some("mid"), &serde_json::json!({}), &none));
+        assert_eq!(base, identity_hash("gpt-4o", Some("mid"), &crate::proxy::preset::Preset::passthrough(), &none));
     }
 
     /// Every sampling parameter the client sets is part of its request, and so
@@ -2495,7 +2502,7 @@ pub(crate) mod tests {
             identity_hash(
                 "gpt-4o",
                 Some("mid"),
-                &serde_json::json!({}),
+                &crate::proxy::preset::Preset::passthrough(),
                 &response_policy_hash(programs),
             )
         };

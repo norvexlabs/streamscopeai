@@ -56,7 +56,7 @@ The commands in this guide read `ghcr.io/norvexlabs`. A site that installs from 
 ### Getting the installer
 
 ```bash
-docker run --rm ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
+docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
 sh streamscopeai.sh …                # Docker install; `k8s …` and `vm create …` for the other shapes
 ```
 
@@ -76,11 +76,14 @@ with the release's signing key. An image's SBOM also lists what is compiled into
 crates of each binary, the packages the console bundles — which no scan of the image itself finds.
 The admin API's image carries the `ssai` CLI for every platform the gateway serves, so its SBOM, its
 signature and the audit below cover the CLI your members download too. On your workstation, `ssai-stow audit [--version V] [--fail-on gate|high]
-[--os] [--all | --json] [--db FILE]` checks those attestations and scans them for known
+[--os] [--all | --json | --sarif] [--db FILE]` checks those attestations and scans them for known
 vulnerabilities. It starts with its answer: `OK: nothing needs your attention.`, or how many findings
 need it — high or critical, with a fixed version upstream, neither accepted by the release's gate nor
-judged not affected — in a block per artifact naming whose it is and what fixes it, one line per
-package. Every other artifact gets one line, and `--all` lists every finding. A Go finding whose
+judged not affected — in a block per artifact naming whose it is and what fixes it, with a table of
+its advisories: severity, advisory, the CVEs it stands for, package, installed version, fix, standing
+(needs attention, accepted until a date, or not affected) and the description. Every other artifact
+gets one line, and `--all` lists every finding. `--sarif` prints the audit as SARIF 2.1.0, for a
+code-scanning view. A Go finding whose
 vulnerable code the program does not link is judged not affected, from the release's signed VEX. A
 finding the release's own gate accepted is counted as accepted (`--all` shows `accepted until <date>:
 <reason>`), and one line says whether that gate was applied and passes today: `--fail-on gate` exits 1
@@ -2594,7 +2597,7 @@ anything you configure afterwards is identical.
 ### Step 1 — Install
 
 ```bash
-docker run --rm ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh && sh streamscopeai.sh
+docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh && sh streamscopeai.sh
 ```
 
 It asks where to install (default `./streamscopeai`) and how to serve (default: only on this
@@ -2765,7 +2768,7 @@ many connections (the `network` profile); on a host shared with other work, a re
 # (read from the install's registry, signed by a key the install trusts; --json for a script).
 streamscopeai/ssai-stow updates --dir ./streamscopeai [--channel C] [--version V]
 streamscopeai/ssai-stow upgrade --dir ./streamscopeai --version <release>
-# or: docker run --rm ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh && sh streamscopeai.sh upgrade --dir ./streamscopeai
+# or: docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh && sh streamscopeai.sh upgrade --dir ./streamscopeai
 ```
 
 `<release>` is the version you are moving to, e.g. `2026.11.1`; read the changelog of every release

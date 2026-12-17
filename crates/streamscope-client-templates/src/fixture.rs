@@ -56,10 +56,12 @@ pub fn validation_placeholders() -> BTreeMap<String, Value> {
         "supports_vision", "supports_reasoning", "supports_function_calling",
         "supports_caching", "supports_audio_input", "supports_audio_output",
         "supports_video_input", "supports_pdf_input", "supports_response_schema",
-        "supports_system_messages",
+        "supports_system_messages", "client_reasoning",
     ] {
         phs.insert(k.into(), Value::Bool(true));
     }
+    // Who decides reasoning: the client (above), so the gateway does not.
+    phs.insert("gateway_reasoning".into(), Value::Bool(false));
     for k in ["context_window", "max_output_tokens", "client_context_window"] {
         phs.insert(k.into(), Value::Int(200_000));
     }
@@ -86,10 +88,11 @@ pub fn validation_placeholders() -> BTreeMap<String, Value> {
         "supports_vision", "supports_reasoning", "supports_function_calling",
         "supports_caching", "supports_audio_input", "supports_audio_output",
         "supports_video_input", "supports_pdf_input", "supports_response_schema",
-        "supports_system_messages",
+        "supports_system_messages", "client_reasoning",
     ] {
         item.insert(k.into(), Value::Bool(true));
     }
+    item.insert("gateway_reasoning".into(), Value::Bool(false));
     // Two DISTINCT aliases: a real routes list is one entry per alias, and a
     // keyed array's identities must be unique.
     let mut second = item.clone();
@@ -1506,6 +1509,58 @@ mod tests {
     /// it. `update` is honoured only in the global file, so only the global
     /// form carries it — a project copy would read as a guarantee OpenCode does
     /// not give.
+    /// Who decides a route's reasoning decides what the client offers:
+    /// OpenCode lists no reasoning variants when the gateway's preset sets
+    /// reasoning (capability kept) or the model does not reason, and keeps its
+    /// own variants otherwise; Pi's thinking selector follows the same value.
+    #[test]
+    fn reasoning_choice_is_offered_only_when_the_client_decides() {
+        fn routes_with(phs: &mut BTreeMap<String, Value>, client: bool, gateway: bool, reasons: bool) {
+            let Some(Value::List(items)) = phs.get_mut("routes") else { panic!("routes") };
+            for item in items {
+                item.insert("client_reasoning".into(), Value::Bool(client));
+                item.insert("gateway_reasoning".into(), Value::Bool(gateway));
+                item.insert("supports_reasoning".into(), Value::Bool(reasons));
+            }
+        }
+        let cases = [
+            // (client, gateway, reasons) → OpenCode's `capabilities.reasoning`, Pi's `reasoning`
+            ((true, false, true), None, true),
+            ((false, true, true), Some(serde_json::json!({"supported": true})), false),
+            ((false, false, false), Some(serde_json::json!({"supported": false})), false),
+            // A BYOK pass-through: the client decides, the model is unknown —
+            // OpenCode keeps its own variants, Pi stays off as before.
+            ((true, false, false), None, false),
+        ];
+        for ((client, gateway, reasons), opencode_want, pi_want) in cases {
+            for t in seed("opencode").templates.iter().filter(|t| t.kind.needs_llm()) {
+                let mut phs = validation_placeholders();
+                phs.insert("forward_auth".into(), Value::Bool(false));
+                routes_with(&mut phs, client, gateway, reasons);
+                let body = crate::render::render(&t.body, t.format, &phs).expect("renders");
+                let doc: serde_json::Value = serde_json::from_str(&body).expect("json");
+                let providers = doc["providers"].as_object().expect("providers");
+                let models = providers.values().next().expect("one provider")["models"].as_object().expect("models");
+                for m in models.values() {
+                    assert_eq!(m["capabilities"].get("reasoning").cloned(), opencode_want.clone(), "{}", t.title);
+                }
+            }
+            for t in seed("pi").templates.iter().filter(|t| t.kind.needs_llm()) {
+                let mut phs = validation_placeholders();
+                phs.insert("forward_auth".into(), Value::Bool(false));
+                routes_with(&mut phs, client, gateway, reasons);
+                let body = crate::render::render(&t.body, t.format, &phs).expect("renders");
+                let doc: serde_json::Value = serde_json::from_str(&body).expect("json");
+                let providers = doc["providers"].as_object().expect("providers");
+                for p in providers.values() {
+                    for m in p["models"].as_array().expect("models") {
+                        assert_eq!(m["reasoning"], serde_json::json!(pi_want), "{}", t.title);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn opencode_pins_every_agent_and_allows_its_provider_at_home() {
         // The built-in agent set of OpenCode 2 (`plugin/agent.ts` + `plugin/plan.ts`).

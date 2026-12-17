@@ -5,7 +5,8 @@
 //! In order: take every signal it handles (blocked, then read in one loop —
 //! PID 1 has no default action for a signal it does not handle); start the
 //! relay (`127.0.0.1:<port>` → the guard's socket — the container's only
-//! way out); with an engine inside, route every connection to the guard
+//! way out); listen on each forwarded port's socket in the socket dir (the
+//! host's way to a server on the container's loopback); with an engine inside, route every connection to the guard
 //! (`routing.rs`) and listen on the routing stub's address too (the proxy
 //! the variables name, which the engine's containers reach), give the engine
 //! its own cgroup and start `dockerd`; for a compose-based devcontainer, start its
@@ -61,6 +62,10 @@ pub struct Start {
     /// The guard's socket, and the loopback port the relay listens on.
     pub guard_socket: String,
     pub relay_port: u16,
+    /// The forwarded ports: for each, a socket in the socket dir
+    /// ([`super::plan::forward_socket`]) passed to the port on the
+    /// container's loopback, made before the lifecycle commands run.
+    pub forward: Vec<u16>,
     /// Start an engine (`dockerd`) inside.
     pub engine: bool,
     /// Where the agent's exit status is written.
@@ -153,6 +158,7 @@ pub fn main(path: &Path) -> Result<()> {
         start.env.extend(vars);
     }
     relay(std::net::Ipv4Addr::LOCALHOST, start.relay_port, start.guard_socket.clone())?;
+    start_forwards(Path::new(super::plan::SOCK_MOUNT), &start.forward, start.uid, start.gid)?;
     if start.engine {
         let services = start
             .compose
@@ -203,6 +209,23 @@ pub fn main(path: &Path) -> Result<()> {
     // The exit file is what tells the agent's status from podman's own.
     write_exit(&start.exit_file, code);
     std::process::exit(code);
+}
+
+/// Each forwarded port's far end: a socket in `dir` passed to the port on
+/// the container's loopback ([`crate::sandbox::relay::reverse`]), given to
+/// the agent's `uid:gid` — under keep-id that is the developer, whose
+/// connection a socket the container's root made (a subordinate id's, mode
+/// 0700) would refuse. Runs before the agent or any lifecycle command does,
+/// so the path chowned is the socket just made; the chown never follows a
+/// link all the same.
+fn start_forwards(dir: &Path, ports: &[u16], uid: u32, gid: u32) -> Result<()> {
+    for &port in ports {
+        let path = dir.join(super::plan::forward_socket(port));
+        crate::sandbox::relay::reverse(&path, port).with_context(|| format!("forward port {port}"))?;
+        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))
+            .with_context(|| format!("give {} to the agent", path.display()))?;
+    }
+    Ok(())
 }
 
 /// `__sandbox-state` as the agent: its clients' folders, links and first-run
@@ -989,6 +1012,7 @@ mod tests {
             cwd: "/workspaces/app".into(),
             guard_socket: "/run/ssai-sock/guard.sock".into(),
             relay_port: 3128,
+            forward: vec![5173, 8000],
             engine: false,
             exit_file: "/run/ssai-sock/exit".into(),
             tty: true,
@@ -1017,6 +1041,34 @@ mod tests {
         };
         let back: Start = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    /// Each forward's socket is made in the dir, owned as asked (here the
+    /// test's own ids, the one chown a test may do), and reaches the port.
+    #[test]
+    fn each_forward_gets_its_socket_reaching_the_port() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("ssai-init-forward-{}-{}", std::process::id(), rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in server.incoming().flatten() {
+                let _ = c.write_all(b"hi");
+            }
+        });
+        // SAFETY: getuid/getgid cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        start_forwards(&dir, &[port], uid, gid).unwrap();
+        let sock = dir.join(format!("f-{port}.sock"));
+        let meta = std::fs::symlink_metadata(&sock).unwrap();
+        assert!(std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()));
+        assert_eq!((std::os::unix::fs::MetadataExt::uid(&meta), std::os::unix::fs::MetadataExt::gid(&meta)), (uid, gid));
+        let mut c = UnixStream::connect(&sock).unwrap();
+        let mut back = [0u8; 2];
+        c.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"hi");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1070,6 +1122,7 @@ mod tests {
             cwd: h.clone(),
             guard_socket: String::new(),
             relay_port: 0,
+            forward: vec![],
             engine: false,
             exit_file: String::new(),
             tty: false,

@@ -44,8 +44,10 @@ shown comes from real runs, with those names put in.
 - [12. CI and pipelines](#12-ci-and-pipelines)
 - [13. Troubleshooting](#13-troubleshooting)
 - [Advanced topics](#advanced-topics) — [how programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network),
-  [SSH](#ssh-from-a-sandboxed-run), [network profiles](#network-profiles-in-depth),
-  [private certificate](#a-gateway-with-a-private-certificate), [per-client notes](#per-client-notes),
+  [SSH](#ssh-from-a-sandboxed-run), [servers the agent starts](#servers-the-agent-starts),
+  [which sandbox a run uses](#which-sandbox-a-run-uses), [network profiles](#network-profiles-in-depth),
+  [private certificate](#a-gateway-with-a-private-certificate), [OpenCode's web UI](#opencodes-web-ui-in-the-sandbox),
+  [per-client notes](#per-client-notes),
   [the container sandbox](#the-container-sandbox-linux)
 
 ## How Streamscope works
@@ -442,19 +444,38 @@ only the gateway and the destinations your team allows. Run it from the project 
 ```sh
 ssai run claude-code
 ssai run claude-code -- -p "summarise this repo"   # the tool's own options go after --
+ssai run opencode --ui                                # OpenCode's web UI, in the browser
 ```
 
 The tool starts as usual, in the current folder. If tools in this project were provisioned from more
 than one gateway, `run` uses the gateway of this tool, and asks you to choose with `--host` when
 there are several.
 
+**A web UI instead of the terminal.** OpenCode also has a web UI. With `--ui`, `run` starts OpenCode
+in the sandbox and opens its web UI in your browser. The agent stays in the sandbox, as in the
+terminal. To stop it, press Ctrl+C in the terminal where you started it
+([OpenCode's web UI in the sandbox](#opencodes-web-ui-in-the-sandbox)).
+
+**Open what the agent serves.** The agent often starts a server: a development server, or a preview
+of the app it builds. Open it in your browser at `http://127.0.0.1:<port>`. Name the port when you
+start the run, so `run` can make it reachable where it must:
+
+```sh
+ssai run --forward 5173 claude-code        # several ports: --forward 5173,8000
+```
+
+`run` prints the address to open. A project can list its ports in its `sandbox.json` instead
+([Servers the agent starts](#servers-the-agent-starts)).
+
 There are two kinds of sandbox:
 
 - **The native sandbox** — the default (`--sandbox auto`, or `--sandbox native`), on Linux and WSL2,
   macOS, Windows and FreeBSD. The tool runs on your computer, and the operating system keeps it
   inside the limits. **Start here.**
-- **The container sandbox** — Linux only, and only when you ask for it (`--sandbox docker`). The tool
-  runs in a container made from your project's image. Use it for a project whose tools are in an
+- **The container sandbox** — Linux only. The tool runs in a container made from your project's
+  image. A run uses it when you ask for it (`--sandbox docker`), or by itself for a project that
+  names its image and already ran in it on this computer
+  ([Which sandbox a run uses](#which-sandbox-a-run-uses)). Use it for a project whose tools are in an
   image, or that needs its own Docker engine. It needs rootless Podman
   ([The container sandbox](#the-container-sandbox-linux)).
 
@@ -483,6 +504,7 @@ operating system does it differs:
 | **Name lookups (DNS) inside the run** | no: only the guard looks up names | yes | yes | no: only the guard looks up names | yes |
 | **Services that listen on this computer** | not reachable (only the guard) | not reachable (only the guard) | **reachable** ([details](#what-the-windows-sandbox-does-not-hold)) | not reachable (the jail has its own) | not reachable (the container has its own) |
 | **Programs that use proxy settings** (curl, git over HTTPS, pip, npm, …) | work | work | work | work | work |
+| **A server the agent starts** (a dev server), from your browser | at `127.0.0.1:<port>` | at `127.0.0.1:<port>` | at `127.0.0.1:<port>` | with `--forward <port>` | with `--forward <port>` |
 | **`ssh` and other programs without proxy settings** | through `ssai __connect` | through `ssai __connect` | through `ssai __connect` | through `ssai __connect` | through `ssai __connect`; with `"docker": true`, nothing to do |
 | **`--sandbox learn`** | yes | no | no | no | no |
 
@@ -669,6 +691,8 @@ Check them before you run the tool outside the sandbox.
 #### Stopping a run
 
 - Ctrl+C in the terminal goes directly to the tool, as without `ssai run`.
+- With `--ui`, Ctrl+C in the terminal stops the tool's server. The page in your browser then stops
+  answering: close it.
 - From a script or another terminal, send SIGTERM to `ssai run`. It passes the signal to the tool
   and cleans up after it.
 - On Linux, anything the agent left running in the background (a server it started, for example)
@@ -1475,6 +1499,122 @@ GitHub answered, so the connection works; it refused because the run has no key 
      between runs, so a host key accepted inside a run (`-o StrictHostKeyChecking=accept-new`) is
      still known in the next one. The key, as on Linux, is one in the project.
 
+### Servers the agent starts
+
+**The idea.** The agent often starts a server in the sandbox — a development server, a preview of
+the app it builds — and you want to open it in your browser. `--forward <port>` (or `forward` in
+the project's `sandbox.json`) makes `http://127.0.0.1:<port>` on your computer reach that port in
+the sandbox while the run lasts. The port is the same on both sides, so the page's own links work.
+A forward lets your browser in. It never lets the agent out.
+
+**Example.** A project whose development server listens on port 5173:
+
+```console
+$ ssai run --forward 5173 opencode
+ssai: sandbox on — opencode can change files only in /home/dana/app and reach only https://ai.example.com and what the workspace network profile allows
+! note: nothing to forward: the sandbox uses this computer's own loopback — open http://127.0.0.1:5173 (--forward)
+```
+
+Ask the agent to start the server, then open `http://127.0.0.1:5173`.
+
+**Where the ports come from.** A run forwards every port it is given, each once:
+
+| Where | How | Example |
+|---|---|---|
+| The command line | `--forward <port>`, repeated or with commas | `--forward 5173,8000` |
+| The project | `forward` in `.streamscopeai/sandbox.json` | `{"sandboxes": {"default": {"forward": [5173]}}}` |
+
+The project's `forward` applies to every sandbox, native or container. A `sandbox.json` that holds
+only `forward` names no image. A dev container's `forwardPorts` and `appPort` are not taken: the agent
+can change `devcontainer.json` from inside the container, and `sandbox.json` it cannot. Copy the
+ports you want into `forward`.
+
+**What each sandbox does.**
+
+| Sandbox | What `run` does | What you see |
+|---|---|---|
+| Linux, macOS, Windows (native), and `--sandbox off` | nothing: the sandbox uses your computer's own `127.0.0.1` | `nothing to forward: … — open http://127.0.0.1:5173 (--forward)` |
+| FreeBSD (a jail) and the container sandbox | listens on your computer's `127.0.0.1` and `[::1]`, and passes each connection to the port inside | `forwarding http://127.0.0.1:5173 (--forward) — open them while the run lasts` |
+
+In a jail or a container, the server may listen on `127.0.0.1`, on `::1` (a server bound to
+`localhost` often is) or on every address: each is reached.
+
+**When a port cannot be forwarded.**
+
+| What happened | Why | What to do |
+|---|---|---|
+| `cannot listen on 127.0.0.1:5173 … — free the port or forward another one`, and the run does not start | a program on your computer already uses the port you named with `--forward` | stop that program, or forward another port |
+| the same message as a warning, and the run starts | the port comes from the project's file, and another run (or a program) uses it | the server on that port is not reachable from your browser in this run; the run itself works |
+| `port 3128 (--forward) cannot be forwarded from the docker sandbox: the sandbox itself listens there` | the sandbox uses some ports for its own network: 53, 3128 and 15001 in the container, 3128 in a FreeBSD jail | serve on another port |
+| `--forward: port 0 is not a port a server listens on` | 0 is not a port | name the port the server serves (1–65535) |
+| `… ports to forward … — a run forwards at most 32` | the command line and the project's file name more than 32 ports together | forward only the ports you open |
+
+**Good to know.**
+
+- **Other users of the computer** can open `127.0.0.1:<port>` too, as with any server you run
+  there.
+- **Your browser's cookies.** A browser sends a cookie of `127.0.0.1` to every port of `127.0.0.1`.
+  A page the agent serves can therefore use what you are signed in to on another `127.0.0.1` port,
+  such as OpenCode's web UI ([OpenCode's web UI in the sandbox](#opencodes-web-ui-in-the-sandbox)).
+  Open the agent's pages in another browser, or a private window.
+- **Your local network.** On Linux, macOS and Windows, a server the agent binds to every address
+  (`0.0.0.0`, as many development servers do with `--host`) can also be reached from other
+  computers on your network, as any server you start there. In a FreeBSD jail and in the container
+  sandbox it cannot: only the forward reaches it.
+- **From another computer**, forward the port over SSH yourself:
+  `ssh -L 5173:127.0.0.1:5173 you@this-computer`.
+
+### Which sandbox a run uses
+
+**The idea.** On Linux there are two sandboxes, the native one and the container sandbox. A project
+that has its own image (a dev container) is usually best in its container. `run` picks it there by
+itself once you have used it there, and you can choose your own default.
+
+**Example.** A project whose `sandbox.json` names its image:
+
+```console
+$ ssai run claude-code
+! note: the project declares a container — run `ssai sandbox prepare claude-code` once to use it
+ssai: sandbox on — …
+$ ssai sandbox prepare claude-code
+$ ssai run claude-code
+ssai: docker sandbox — the project declares a container (sandbox.json)
+```
+
+**How a run decides.** The first that applies:
+
+1. `--sandbox <auto|native|docker|off|learn>` on the command line;
+2. your default, set with `ssai sandbox default <auto|native|docker>` (on this computer, for every
+   project);
+3. `auto`: the container sandbox when all of these hold, else the native sandbox.
+
+| Condition | Why |
+|---|---|
+| Linux | the container sandbox runs on Linux only |
+| the project's `sandbox.json` names an `image` or a `devcontainer` | the project says it lives in a container |
+| the project already ran in its container on this computer (`ssai run --sandbox docker` or `ssai sandbox prepare`) | the first build or pull of an image runs before any network guard: you start it once yourself, after you read the project's files |
+| rootless Podman works | the container sandbox needs it |
+| the run does not open the web UI (`--ui`) | the web UI runs in the native sandbox only |
+| your workspace allows the container sandbox | your administrator decides |
+
+When the project names a container and `auto` still picks the native sandbox, `run` says why in one
+line.
+
+**Your default.**
+
+```console
+$ ssai sandbox default
+Your default sandbox: auto (none stored)
+A run in /home/dana/app uses the native sandbox
+  — the project declares no container (sandbox.json)
+$ ssai sandbox default native      # always the native sandbox, unless --sandbox says otherwise
+$ ssai sandbox default auto        # back to the choice above
+```
+
+- `off` cannot be a default: a run without a sandbox is asked for run by run.
+- A default of `docker` where the container sandbox cannot run refuses the run, as `--sandbox
+  docker` does, and says how to change the default.
+
 ### Network profiles in depth
 
 **The idea.** A network profile says which destinations a sandboxed run may reach, besides the
@@ -1849,11 +1989,66 @@ OpenCode reads a stdin that is not a terminal into its message, and waits for it
 terminal panes are not available under the sandbox. `run` needs OpenCode 2 or later (it says so and
 stops if it finds an older one).
 
-**OpenCode's desktop app is not sandboxed.** `ssai run` starts the command-line agents only. A global
-provisioning reaches the desktop app too (it reads your home-directory config), so the app's
-requests go through the gateway — but the app and the agent working in it run unconfined, with your
-own access to your files and network. Use the OpenCode TUI under `ssai run` where the sandbox
-matters.
+**OpenCode's desktop app is not sandboxed.** A global provisioning reaches the desktop app too (it
+reads your home-directory config), so the app's requests go through the gateway — but the app and
+the agent working in it run unconfined, with your own access to your files and network. Where the
+sandbox matters, use the TUI under `ssai run`, or the web UI with `ssai run opencode --ui`
+([OpenCode's web UI in the sandbox](#opencodes-web-ui-in-the-sandbox)).
+
+### OpenCode's web UI in the sandbox
+
+**The idea.** OpenCode has a web UI as well as its terminal UI. `ssai run opencode --ui` starts
+OpenCode's server inside the sandbox and opens the web UI in your browser. Your browser is outside
+the sandbox, but everything the UI makes OpenCode do runs inside it: the agent, and the shell and
+commands you start from the UI. They can change only the project, and reach only the gateway and
+what your network profile allows — as in the terminal.
+
+**Example.** Start it in the project folder. Your browser opens, already signed in:
+
+```sh
+$ cd ~/app
+$ ssai run opencode --ui
+ssai: sandbox on — opencode can change files only in /home/dana/app and reach only https://ai.example.com and what the workspace network profile allows
+ssai: opencode's web UI runs in the sandbox at http://127.0.0.1:35965, opened in your browser — stop it with Ctrl-C
+! note: to sign in another browser, open http://127.0.0.1:35965/auth/connect/k3Q9pZ2mVb8sLw1nTe4yHg (it works once, within a few minutes)
+```
+
+Work in the browser. When you are done, press Ctrl+C in the terminal. The server stops, and the page
+in your browser stops answering.
+
+**How you sign in.**
+
+- The server has a password. Only `ssai` and the server know it.
+- `ssai` asks the server for a sign-in link and opens it in your browser. The link works once, for a
+  few minutes. Your browser then stays signed in until the run ends.
+- No browser opened (for example, in an SSH session)? Open the printed link in a browser yourself.
+  On another computer, forward the port first, then open the link there:
+  `ssh -L 35965:127.0.0.1:35965 you@build-host`.
+- Each run starts a new server, on a new port, with a new link.
+
+**Your other projects.** The web UI lists every project OpenCode knows. Only the project you started
+the run in can be changed. The others are read-only, as everything outside the project is.
+
+**When `--ui` is refused.**
+
+| You ran | Why | Do this |
+|---|---|---|
+| `ssai run claude-code --ui` | the tool has no web UI | use a tool the message names (today: OpenCode) |
+| `ssai run opencode --ui -- run "…"` | the web UI starts no OpenCode command | drop the arguments after `--` |
+| `--sandbox off`, `--sandbox docker` or `--sandbox learn` | the web UI runs only in the native sandbox | use the default, or `--sandbox native` |
+
+**Be careful with two things.**
+
+- **Pages the agent serves** ([Servers the agent starts](#servers-the-agent-starts)). Your browser sends the web UI's sign-in to every page on
+  `127.0.0.1`. That includes a page the agent serves there, such as a preview of the app it builds.
+  Such a page could use the web UI through your browser. Open what the agent serves in another
+  browser, or in a private window.
+- **A computer shared with other users.** `ssai` gives the sign-in link to your browser on a command
+  line. Other users of the computer can read it until your browser has used the link.
+
+**Windows.** The UI's shell is Windows PowerShell, run as the sandbox account. Like every program in
+the Windows sandbox, it can reach services that listen on your computer, the run's OpenCode server
+included ([What the Windows sandbox does not hold](#what-the-windows-sandbox-does-not-hold)).
 
 ### The Windows sandbox in depth
 
@@ -2010,7 +2205,7 @@ The folder directly under the drive's root that holds the project is made privat
   you have another sandboxed run open, this waits until the last one ends.
 - The Windows sandbox runs the command-line agents — Claude Code, Codex, Gemini CLI, Qwen Code,
   OpenCode, Crush, the Continue CLI, Goose, Aider and Open Code Review, with their terminal
-  interfaces — not OpenCode's desktop app.
+  interfaces, and OpenCode's web UI (`--ui`) — not OpenCode's desktop app.
 
 #### What the Windows sandbox does not hold
 
@@ -2207,6 +2402,9 @@ and a `.devcontainer/devcontainer.json` saying how to build it and what to run i
   it installs Flask).
 - `postStartCommand` runs before every run (here it starts the app's development server in the
   background, so the agent can test it with `curl http://127.0.0.1:5000/`).
+- To open it from your browser too, add `"forward": [5000]` beside `"devcontainer"` in the project's
+  `sandbox.json`: it answers at `http://127.0.0.1:5000` while the run lasts
+  ([Servers the agent starts](#servers-the-agent-starts)).
 - A dev container with `features` is built with the Dev Container CLI
   (`npm install -g @devcontainers/cli`).
 
@@ -2550,7 +2748,8 @@ ssai sandbox prune [--project] --engine   # only the engine's cache (its images,
 | `image` | an image reference from a registry, e.g. `"mcr.microsoft.com/devcontainers/base:ubuntu-24.04"`, or a `localhost/…` image built on this machine ([Iterate on an image built on this machine](#iterate-on-an-image-built-on-this-machine)); a local archive or folder — `oci-archive:`, `dir:` — is refused. A dev container image's own metadata applies: its user, its variables, and its features' lifecycle commands (below) |
 | `devcontainer` | instead of `image`: the path of a `devcontainer.json` inside the project (its `image`, or `build` with `dockerfile`, `context`, `target` and `args`; its `remoteUser` or `containerUser`; its `workspaceFolder`; or `dockerComposeFile` and `service`, [above](#a-dev-container-with-docker-compose)). `${localWorkspaceFolder}` and `${localWorkspaceFolderBasename}` are expanded in `workspaceFolder`, the users and `build.args`, and `${containerWorkspaceFolder}` in the last two; `${localEnv:…}` is refused, since it would carry your environment into the build |
 | `docker` | `true` starts a Docker engine inside the container, its image cache kept between runs (needs `/dev/fuse`). An image without Docker Engine gets one from its distribution (Debian, Ubuntu, Alpine, Fedora) |
-| `network` | `"gateway"`: this project's container-sandbox runs reach the gateway alone — the only value, since a project file narrows a run and never widens it ([Network sandboxing](#network-sandboxing)). `ssai run --network` wins over it. A sandbox holding only `network` names no image: the workspace's default container image applies |
+| `forward` | ports of the project's servers that you open from your browser, e.g. `[5173, 8000]`; read by every sandbox, native or container ([Servers the agent starts](#servers-the-agent-starts)). It lets your browser in, never the agent out. A sandbox holding only `forward` names no image |
+| `network` | `"gateway"`: this project's container-sandbox runs reach the gateway alone — the only value, since a project file narrows what the agent reaches and never widens it ([Network sandboxing](#network-sandboxing)). `ssai run --network` wins over it. A sandbox holding only `network` names no image: the workspace's default container image applies |
 | `memory`, `cpus`, `pids` | the container's limits, e.g. `"6g"`, `3`; `pids` defaults to 16384, at least 64 |
 
 **What a `devcontainer.json` may not do.** One that sets `runArgs`, `mounts`, `workspaceMount`,
@@ -2558,8 +2757,9 @@ ssai sandbox prune [--project] --engine   # only the engine's cache (its images,
 refused, since each would widen what the container or its build reaches — and so is a `build` whose
 Dockerfile or context leads outside the project, through a symlink included. The `devcontainer.json`,
 the compose files, `.env` and an `env_file` are read only when they resolve inside the project,
-through every symlink. `initializeCommand` (it would run on your machine), `forwardPorts` and
-`appPort` are not applied, and `run` names each one it finds.
+through every symlink. `initializeCommand` (it would run on your machine), `forwardPorts` and `appPort` are not applied,
+and `run` names each one it finds. For ports, use `forward` in `sandbox.json`
+([Servers the agent starts](#servers-the-agent-starts)).
 
 **Lifecycle commands.** They run inside the sandbox, as the agent's user, in the project folder, one
 after another and each to its end, before the tool starts:
@@ -3087,7 +3287,7 @@ is special about each of the others.
 | Tool | Notes |
 |---|---|
 | Claude Code | Globally, its MCP servers are printed as `claude mcp add-json` commands to run once; in a project they go in `./.mcp.json`, local MCP servers included ([Global or project provisioning](#global-or-project-provisioning)). Under the Windows sandbox, provision it for the project ([The Windows sandbox](#the-windows-sandbox)). |
-| OpenCode | Version 2 or later. A provider rule or an agent pin in your home-directory config can take it off the gateway; `provision` and `status` name the file and the line ([OpenCode and your home-directory config](#opencode-and-your-home-directory-config)). In a script, close its input (`< /dev/null`); its terminal panes and its desktop app are not available in the sandbox ([OpenCode under `ssai run`](#opencode-under-ssai-run)). |
+| OpenCode | Version 2 or later. A provider rule or an agent pin in your home-directory config can take it off the gateway; `provision` and `status` name the file and the line ([OpenCode and your home-directory config](#opencode-and-your-home-directory-config)). In a script, close its input (`< /dev/null`); its terminal panes and its desktop app are not available in the sandbox; its web UI is, with `ssai run opencode --ui` ([OpenCode under `ssai run`](#opencode-under-ssai-run)). |
 | Gemini CLI | Trust the project folder in Gemini (or pass it `--skip-trust`) so it reads the project's `.gemini/.env`. Node.js 22.21 or newer. |
 | Qwen Code | Home-directory configuration only. Node.js 22.21 or newer. |
 | Continue | Home-directory configuration only (its editor extension and its CLI read one file). Node.js 22.21 or newer, or the CLI stops with "MCP server(s) failed to load". Its YAML configuration keeps your settings but not your comments. |

@@ -20,7 +20,7 @@ pub mod forward_body;
 pub mod google_sa;
 pub mod health;
 pub mod inline_exchange;
-pub mod json_merge;
+pub mod preset;
 pub mod known_bodies;
 pub mod qos_dialect;
 pub mod qos_metrics;
@@ -1787,6 +1787,10 @@ async fn proxy_handler_inner(
     // attempt (failover-aware) and patched into the audit post-forward, mirroring
     // the `telemetry_dropped` precedent — see the patch block after the loop.
     let mut preset_blocks: Vec<content::InjectionBlock> = Vec::new();
+    // The parameters the client's own request sets, read once from its bytes
+    // the first time a target's preset needs them (a translated body's fields
+    // are not all the client's).
+    let mut client_knobs: Option<std::collections::BTreeSet<preset::Knob>> = None;
 
     // Routes whose replica gave an answer no other replica would change (a
     // client error): their remaining replicas are skipped, their fallbacks are
@@ -1872,37 +1876,29 @@ async fn proxy_handler_inner(
             }
         };
 
-        // Force-merge this target's invocation preset onto the already-translated
-        // upstream body (preset wins; unset fields pass through). The fragment is
-        // authored in the target's own protocol and the body is already in that
-        // protocol here, so the merge is a protocol-agnostic JSON deep-merge.
-        // `preset_blocks` ends holding the SUCCESSFUL target's blocks (overwritten
-        // each attempt, cleared when the target has no preset).
-        let body = if target.preset_settings.as_object().is_some_and(|o| !o.is_empty()) {
-            match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(mut v) => {
-                    let blocks = json_merge::json_force_merge(&mut v, &target.preset_settings);
-                    match serde_json::to_vec(&v) {
-                        Ok(b) => {
-                            preset_blocks = blocks;
-                            Bytes::from(b)
-                        }
-                        Err(e) => {
-                            tracing::warn!(target = i, error = %e, "re-serialize after preset merge failed; forwarding unmodified");
-                            preset_blocks.clear();
-                            body
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target = i, error = %e, "parse for preset merge failed; forwarding unmodified");
-                    preset_blocks.clear();
-                    body
-                }
-            }
-        } else {
+        // Apply this target's invocation preset to the already-translated
+        // upstream body (`preset::Preset::apply`: each parameter enforced,
+        // removed, defaulted or left to the client). `preset_blocks` ends holding
+        // the SUCCESSFUL target's blocks (overwritten each attempt, cleared when
+        // the target has no preset). A preset that cannot be applied refuses the
+        // target: it is never sent without it.
+        let body = if target.preset.is_passthrough() {
             preset_blocks.clear();
             body
+        } else {
+            let sent = client_knobs.get_or_insert_with(|| preset::knobs_sent(&body_bytes, client_api_version));
+            match preset::apply_to_bytes(&target.preset, &body, fwd_version, target.accepts_reasoning, sent) {
+                Ok((b, blocks)) => {
+                    preset_blocks = blocks;
+                    b
+                }
+                Err(preset::ApplyError) => {
+                    tracing::warn!(target = i, "the target's preset could not be applied to the request; target refused");
+                    preset_blocks.clear();
+                    last_err = Some(AppError::Internal("the route's preset could not be applied".into()));
+                    continue;
+                }
+            }
         };
         // Primary target gets 2 retries; fallback targets get 1. A target with
         // another endpoint of its route still to try gets none: the next
@@ -2455,7 +2451,12 @@ async fn proxy_handler_inner(
             upstream_model: actual_target.model.clone(),
             max_retries: 1,
             is_streaming,
-            preset_settings: actual_target.preset_settings.clone(),
+            preset: actual_target.preset.clone(),
+            accepts_reasoning: actual_target.accepts_reasoning,
+            client_knobs: client_knobs.clone().unwrap_or_default(),
+            preset_blocks: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::pipeline::response_pipeline::PresetBlocks::recorded(preset_blocks.clone()),
+            )),
             chat_dialect: actual_target.chat_dialect(),
             model_reasoning: actual_target.model_reasoning(),
             client_translated: client_api_version != upstream_api_version,
@@ -2963,13 +2964,17 @@ fn resolve_model_entry(
                 t.upstream_api_format.as_deref(),
             ) == crate::api::sse::ApiVersion::AnthropicMessages
         }),
-        // Each alias is a (model, preset) pointer; if a target's preset sets an
-        // output cap it is the effective per-call ceiling the proxy force-merges,
-        // so it takes precedence over the model/catalog `max_output_tokens`.
+        // Each alias is a (model, preset) pointer; an output cap the preset
+        // enforces is the effective per-call ceiling, so it takes precedence over
+        // the model/catalog `max_output_tokens`.
         max_output_tokens: targets
             .iter()
             .filter_map(|t| {
-                json_merge::preset_max_output_tokens(&t.preset_settings)
+                t.preset
+                    .enforced_max_output(crate::proxy::routing::upstream_api_version_for_provider(
+                        &t.provider,
+                        t.upstream_api_format.as_deref(),
+                    ))
                     .and_then(|v| i32::try_from(v).ok())
                     .or(t.max_output_tokens)
             })

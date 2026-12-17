@@ -8,7 +8,7 @@ name: streamscopeai                       # repositories streamscopeai-<key>
 short_name: ssai                          # the installer ssai-stow
 
 stowage:
-  requires: ">=0.69 <1"                   # exact runtime pinned in stowage.lock
+  requires: ">=0.72 <1"                   # exact runtime pinned in stowage.lock
 
 version:
   source: { provider: changelog, file: CHANGELOG.md }

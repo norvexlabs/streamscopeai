@@ -157,8 +157,12 @@ pub async fn build_tenant_body(
                   (c.catalog_match_id IS NOT NULL) as catalog_matched,
                   m.healing_enabled,
                   -- Resolved invocation preset: the route's bound preset, else the
-                  -- model's default preset. NULL/absent → '{}' (passthrough).
+                  -- model's default preset. No row → '{}' and a NULL posture
+                  -- (passthrough).
                   COALESCE(pr.settings, '{}'::jsonb) as preset_settings,
+                  pr.name as preset_name,
+                  pr.client_posture as preset_posture,
+                  COALESCE(pr.client_params, '{}') as preset_client_params,
                   -- Resolved response-cache policy: the alias's cache preset,
                   -- flattened to values. All NULL when the route references none.
                   cp.mode as cache_mode,
@@ -538,7 +542,12 @@ pub async fn build_tenant_body(
                     supports_response_schema: m.supports_response_schema,
                     supports_system_messages: m.supports_system_messages,
                     healing_enabled: m.healing_enabled,
-                    preset_settings: m.preset_settings.clone(),
+                    preset: streamscope_core::proxy::preset::Preset::from_parts(
+                        m.preset_name.as_deref(),
+                        m.preset_settings.clone(),
+                        m.preset_posture.as_deref(),
+                        &m.preset_client_params,
+                    ),
                     route_id: Some(m.id.clone()),
                     cache: streamscope_core::proxy::response_cache::CachePolicy::from_parts(
                         m.cache_mode.as_deref(),

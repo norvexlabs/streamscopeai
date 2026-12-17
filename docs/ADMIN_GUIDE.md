@@ -904,21 +904,76 @@ real window (swap the model behind an alias and the advertised limits follow it)
 Context Window* field on the route only adjusts when self-compacting agents trim their history, and does
 not change a model's real capacity — set it for a backend-independent advertised window.
 
-**Presets — name how a model is invoked.** A model can carry several named **presets** — bundles of
-invocation settings (temperature, top-p/top-k, penalties, reasoning effort or thinking budget, stop
-sequences, and any provider-native extras), written in the model's own protocol. One physical model can
-then be offered several ways from a single backend — e.g. a "think" preset and a "non-think" preset on
-the same model. Manage presets on the model (the **Presets** action in the Upstream tab); every model
-has an editable **default** preset, and you choose which one is the default. When you add a route you
-pick its preset (or leave it on the model's default); with auto-sync on, mirroring creates one alias per
-preset automatically — the default keeps the bare model-name alias, others get a `<model>-<preset>`
-alias. The gateway applies the chosen preset's settings to each request just before it leaves for the
-upstream, so the values land correctly whatever protocol the client used; every changed parameter shows
-in the request's audit trail. A field a preset leaves blank passes the client's value through, and
-when the client sends none either, the upstream applies its own default: a vLLM server, unless it was
-started with `--generation-config vllm`, applies the model's own `generation_config.json` (the model
-creator's recommended sampling), so a preset on a vLLM model needs only what should override the
-clients.
+**Presets — name how a model is invoked.**
+
+*The idea.* A preset decides how the gateway calls a model. It holds values for the model's tuning
+**parameters**: reasoning, reasoning display, temperature, top-p, top-k, min-p, penalties, output cap,
+seed, verbosity and service tier (only the ones the model's API takes). It also says which parameters
+the client may set. With presets, one model can be offered in several ways, for example a "think"
+alias and a "non-think" alias.
+
+*Where.* Open the **Upstream** tab, then the model's **Presets** action. Every model has a
+**default** preset, and you can choose another one as the default. When you add a route, you pick its
+preset, or you keep the model's default. With auto-sync on, the gateway creates one alias per preset:
+the default keeps the model name, and the others are named `<model>-<preset>`.
+
+*What the client may set.* Choose one of three options:
+
+| Option | Meaning |
+|---|---|
+| **All parameters enforced** | The upstream receives only what the preset states. This is the default for a new preset. |
+| **Let users set some** | Tick each parameter the client may set. |
+| **Users set everything** | The client may set every parameter. The model's empty default preset uses this. |
+
+*What each parameter becomes.* The gateway applies the preset just before the request leaves for the
+upstream, whatever protocol the client used. The editor shows the result beside each parameter:
+
+| The client may set it | The preset states a value | The upstream receives |
+|---|---|---|
+| no | yes | **Enforced**: the preset's value |
+| no | no | **Removed**: nothing; the upstream uses its own default |
+| yes | yes | **Default**: the client's value, or the preset's value if the client sent none (or `null`) |
+| yes | no | **User's**: the client's value |
+
+*Example.* A preset `think` for a Claude model states thinking `adaptive` and lets users set the
+output cap. A client sends a temperature, an effort of `low` and a cap of 8000. The upstream receives
+thinking `adaptive` and the cap of 8000. The client's temperature and effort are removed. The editor's
+preview panel shows this on a sample request before you save.
+
+*Details.*
+- A parameter is applied as a whole. When a preset enforces reasoning, it replaces all of the
+  client's reasoning fields, never only some of them.
+- Some requests cannot take the preset's manual thinking (thinking with a budget). It gives way when
+  the request forces a particular tool, and when the request continues a tool turn that started
+  without thinking. Adaptive thinking has neither limit.
+- A thinking budget takes at most half of the output cap. With a smaller cap, thinking gives way.
+- Beside thinking, a temperature other than 1, a top-p below 0.95 and any top-k give way.
+- Every value the preset replaces, removes or fills in is shown in the request's audit trail.
+- If the preset cannot be applied to a request, the request is refused. It is never sent without the
+  preset.
+- The editor's **Advanced** box holds a provider's own fields, such as stop sequences. They are always
+  written as you give them.
+- Some rules of each protocol are checked when you save:
+  - A preset for an Anthropic model must state the output cap or let users set it. The API refuses a
+    request without one.
+  - A preset that turns Anthropic thinking on cannot also state temperature, top-p or top-k.
+  - A thinking budget goes only with manual thinking (`enabled`), and manual thinking needs one.
+  - A preset for a Gemini model states a thinking level or a thinking budget, not both.
+- A preset is written for its model. Some values are taken by one model and refused by another: for
+  example, Claude 4.7 and later refuse manual thinking, and the newest Claude models take only the
+  default temperature. The gateway does not check these. The model refuses the request, and the
+  client gets the model's error. Use the preview and a test request after you change a preset.
+- When a parameter is removed, the upstream applies its own default. A vLLM server uses the model's
+  `generation_config.json` (the model creator's recommended sampling), unless it was started with
+  `--generation-config vllm`.
+
+*What clients offer.* OpenCode and Pi have their own reasoning choice (OpenCode's variants, Pi's
+thinking level). A provisioned configuration offers it only on an alias where the client may set
+reasoning. When the route's preset decides reasoning, the choice is hidden, because the gateway would
+replace it. OpenCode also hides it on a model that does not reason. Other clients keep their own
+setting, and the preset replaces it. An alias with several targets offers the choice only if every
+target lets the client set reasoning. Developers get a changed preset in their configuration on their
+next `ssai sync`. Until then, the gateway already applies the new preset.
 
 **Client slots — a client's fast and plan models.** Several clients read more than one model: a
 **fast** one for background work (titles, search, commit messages, thread summaries) and a **plan** one
@@ -929,9 +984,8 @@ every target of the alias serves a chat model (an embedding or image alias is sk
 default model, so nothing changes until you set one. Each slot belongs to one route per downstream —
 choosing it on a route takes it off the route that held it, which the form names — and one route may
 fill both. Pair a slot with a preset to offer one model two ways: a `-fast` alias with thinking off
-and a `-think` alias with reasoning high. The preset's settings apply to every request on that alias
-whatever the client sends for them — except on a pass-through (BYOK) downstream, which never applies
-a preset. The route list marks a slotted route with a `fast slot` / `plan slot` chip. A disabled
+and a `-think` alias with reasoning high. The preset applies to every request on that alias — except on
+a pass-through (BYOK) downstream, which never applies a preset. The route list marks a slotted route with a `fast slot` / `plan slot` chip. A disabled
 route keeps its slots: while its alias is still offered through another of its targets the slot stays
 with the alias, and once no enabled route offers the alias the slot uses the default model.
 
@@ -3274,7 +3328,8 @@ Open a profile to edit it:
   (which leaves the filesystem unconfined); on Windows and FreeBSD the developer first runs `ssai sandbox setup` once
   (see [The Windows sandbox](PORTAL_GUIDE.md#the-windows-sandbox) and [The FreeBSD sandbox](PORTAL_GUIDE.md#the-freebsd-sandbox) in the Portal Guide). **Allow the container sandbox** (on by default) lets developers
   run `ssai run --sandbox docker`, which starts the agent in a container on their Linux machine; turned
-  off, that run is refused and names `--sandbox native`. While it is on, **Default container image**
+  off, that run is refused and names `--sandbox native`, and a plain `ssai run` keeps to the native
+  sandbox even in a project that names its container ([Which sandbox a run uses](PORTAL_GUIDE.md#which-sandbox-a-run-uses)). While it is on, **Default container image**
   sets what such a run uses in a project with no `.streamscopeai/sandbox.json` of its own: an image
   reference from a registry, **Docker engine inside**, and the container's **Memory** (`8g`) and
   **CPUs** limits — **Save** stores them, **Remove the default** clears them. A project's own file replaces

@@ -42,7 +42,7 @@ use anyhow::{bail, Context, Result};
 pub const STUB: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 53);
 const DEVICE: &str = "ssai0";
 /// The listener every redirected connection arrives at.
-const LISTEN_PORT: u16 = 15001;
+pub const LISTEN_PORT: u16 = 15001;
 /// The fake addresses: `198.18.0.0/15` (RFC 2544 benchmarking space, never
 /// a real destination).
 const POOL_BASE: u32 = u32::from_be_bytes([198, 18, 0, 0]);

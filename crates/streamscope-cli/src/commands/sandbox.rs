@@ -85,6 +85,17 @@ pub enum SandboxCommand {
         #[arg(last = true, required = true, allow_hyphen_values = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
+    /// The sandbox `ssai run` uses when `--sandbox` names none, stored for
+    /// this computer: auto (on Linux the docker sandbox for a project whose
+    /// sandbox.json declares a container and that already ran in it here, the
+    /// native sandbox otherwise), native or docker. Without a value: shows
+    /// yours, and which sandbox a run in this folder uses and why. Running
+    /// without a sandbox stays a choice made per run (`--sandbox off`).
+    Default {
+        /// auto, native or docker.
+        #[arg(value_enum)]
+        tier: Option<crate::state::DefaultSandbox>,
+    },
     /// Whether the native sandbox is ready on this computer and what it keeps
     /// between runs (on Windows, every project its account was granted), and
     /// on Linux the docker sandbox's images and volumes, per project, with
@@ -135,6 +146,7 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
             let code = exec(client, host, command).await?;
             std::process::exit(code);
         }
+        SandboxCommand::Default { tier } => tokio::task::spawn_blocking(move || default(tier)).await?,
         SandboxCommand::Status => tokio::task::spawn_blocking(|| crate::sandbox::status(crate::ui::verbose())).await?,
         SandboxCommand::Prune { project, state, client, home, engine } => {
             let state = match (state, client) {
@@ -205,6 +217,56 @@ pub async fn run(command: SandboxCommand) -> Result<()> {
             "this command is for Windows and FreeBSD only — on Linux and macOS the native sandbox needs no setup"
         ),
     }
+}
+
+/// `ssai sandbox default [tier]`: store `tier`, or show the stored default and
+/// what a run in the current folder picks — with the workspace's docker rule
+/// left unasked (it needs the tool's gateway), as said.
+fn default(tier: Option<crate::state::DefaultSandbox>) -> Result<()> {
+    use crate::sandbox::SandboxChoice;
+    use crate::state::{DefaultSandbox, SettingsFile};
+    let path = SettingsFile::path()?;
+    if let Some(tier) = tier {
+        if tier == DefaultSandbox::Docker && !cfg!(target_os = "linux") {
+            bail!("the docker sandbox runs on Linux only — on this computer choose auto or native");
+        }
+        SettingsFile::store_sandbox_at(&path, tier)?;
+        crate::ui::ssai(format_args!(
+            "your default sandbox is {} — `ssai run` uses it unless `--sandbox` names another",
+            tier.name()
+        ));
+        return Ok(());
+    }
+    let stored = SettingsFile::load_at(&path)?.sandbox;
+    match stored {
+        Some(tier) => println!("Your default sandbox: {} ({})", tier.name(), path.display()),
+        None => println!("Your default sandbox: auto (none stored)"),
+    }
+    let root = super::run::sandbox_root(None)?;
+    let picked = crate::sandbox::resolve_choice(
+        None,
+        stored,
+        || super::run::auto_facts(&root, &super::project_network::project_sandbox(&root)?, true, false),
+        super::run::podman_usable,
+    )?;
+    let tier = match picked.choice {
+        SandboxChoice::Docker => "the docker sandbox",
+        _ => "the native sandbox",
+    };
+    println!("A run in {} uses {tier}", root.display());
+    if let Err(e) = crate::sandbox::select_tier(picked.choice) {
+        println!("  — and is refused on this computer: {e:#}");
+    }
+    match &picked.why {
+        Some(why) => println!("  {}", why.line("<tool>")),
+        None if picked.from == crate::sandbox::ChoiceFrom::Default => println!("  — your default"),
+        None if cfg!(target_os = "linux") => println!("  — the project declares no container (sandbox.json)"),
+        None => {}
+    }
+    if picked.choice == SandboxChoice::Docker {
+        println!("  unless your administrator turns the docker sandbox off for the tool's workspace (not asked here)");
+    }
+    Ok(())
 }
 
 /// `ssai sandbox exec` on this platform; the command's exit code.

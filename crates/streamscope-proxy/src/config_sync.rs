@@ -152,7 +152,12 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
                 supports_response_schema: m.supports_response_schema,
                 supports_system_messages: m.supports_system_messages,
                 healing_enabled: m.healing_enabled,
-                preset_settings: m.preset_settings.clone(),
+                preset: streamscope_core::proxy::preset::Preset::from_parts(
+                    m.preset_name.as_deref(),
+                    m.preset_settings.clone(),
+                    m.preset_posture.as_deref(),
+                    &m.preset_client_params,
+                ),
                 route_id: Some(m.id.clone()),
                 cache: streamscope_core::proxy::response_cache::CachePolicy::from_parts(
                     m.cache_mode.as_deref(),
@@ -1236,6 +1241,9 @@ pub(crate) mod tests {
             supports_system_messages: None,
             healing_enabled: None,
             preset_settings: serde_json::Value::Null,
+            preset_name: None,
+            preset_posture: None,
+            preset_client_params: Vec::new(),
             cache_mode: None,
             cache_ttl_seconds: None,
             cache_threshold: None,

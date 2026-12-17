@@ -6,6 +6,7 @@
 //! own loopback, where `ssai __jail-relay` passes connections to the egress
 //! guard's unix socket.
 
+pub mod link;
 pub mod proto;
 pub mod record;
 pub mod request;
@@ -124,6 +125,17 @@ pub fn shown_by<'a>(grants: &'a [Grant], target: &Path) -> Option<&'a Grant> {
         .min_by_key(|o| o.target().components().count())
 }
 
+/// The arguments of `ssai __jail-relay` for a run: the jail's loopback
+/// `port` passed to the guard's socket, and each of `forward` reachable from
+/// the host through the relay's stdin ([`link`]).
+pub fn relay_args(guard: &Path, port: u16, forward: &[u16]) -> Vec<String> {
+    let mut args = vec!["__jail-relay".to_string(), guard.to_string_lossy().into_owned(), port.to_string()];
+    for p in forward {
+        args.extend(["--forward".to_string(), p.to_string()]);
+    }
+    args
+}
+
 #[cfg(target_os = "freebsd")]
 pub use live::*;
 
@@ -239,12 +251,26 @@ mod live {
         Ok(cmd)
     }
 
-    /// `ssai __jail-relay <guard socket> <port> [--engine <socket> <port>]`,
-    /// in the jail: the relay to the guard, and the engine's probe socket.
-    pub fn relay_main(guard: &Path, port: u16, engine: Option<(&Path, u16)>) -> Result<()> {
+    /// `ssai __jail-relay <guard socket> <port> [--forward <port>]…`, in the
+    /// jail ([`super::relay_args`]): the relay to the guard, and with
+    /// forwarded ports, the host's way to them — its stdin, the channel of
+    /// [`super::link`].
+    pub fn relay_main(guard: &Path, port: u16, forward: &[u16]) -> Result<()> {
+        use std::os::fd::{AsFd, AsRawFd};
         crate::sandbox::relay::relay(std::net::Ipv4Addr::LOCALHOST, port, guard.to_string_lossy().into_owned())?;
-        if let Some((sock, engine_port)) = engine {
-            crate::sandbox::relay::reverse(sock, engine_port)?;
+        if !forward.is_empty() {
+            let stdin = std::io::stdin().as_fd().try_clone_to_owned().context("take the host's channel")?;
+            // SAFETY: fstat into a struct we own, on a descriptor we hold.
+            let socket = unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                libc::fstat(stdin.as_raw_fd(), &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFSOCK
+            };
+            if !socket {
+                bail!("__jail-relay --forward takes the host's channel as its stdin, a socket");
+            }
+            let channel = stdin;
+            let ports = forward.to_vec();
+            std::thread::spawn(move || super::link::serve(channel, &ports));
         }
         println!("ready");
         loop {
@@ -288,6 +314,23 @@ mod live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The relay's arguments as the launch builds them parse back to the same
+    /// guard, port and forwarded ports — none, one, several.
+    #[test]
+    fn the_relays_arguments_parse_back_to_what_the_launch_gave() {
+        use clap::Parser as _;
+        for forward in [&[][..], &[41000][..], &[5173, 8000, 65535][..]] {
+            let args = relay_args(Path::new("/tmp/s/g.sock"), RELAY_PORT, forward);
+            let cli = crate::Cli::try_parse_from(std::iter::once("ssai".to_string()).chain(args)).expect("parses");
+            match cli.command {
+                crate::Command::JailRelay { guard, port, forward: got } => {
+                    assert_eq!((guard.as_path(), port, got.as_slice()), (Path::new("/tmp/s/g.sock"), RELAY_PORT, forward));
+                }
+                _ => panic!("not __jail-relay"),
+            }
+        }
+    }
 
     fn held(p: &str, guard: Guard) -> Protected {
         Protected { path: PathBuf::from(p), guard }

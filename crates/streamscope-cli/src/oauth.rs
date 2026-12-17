@@ -249,6 +249,10 @@ pub fn open_browser(url: &str) -> bool {
         c.args(*args).arg(url);
         c.stdout(std::process::Stdio::null());
         c.stderr(std::process::Stdio::null());
+        // A group of its own: a Ctrl-C at the terminal, which ends a
+        // `run --ui`, must not reach the browser the opener starts.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         if c.spawn().is_ok() {
             return true;
         }

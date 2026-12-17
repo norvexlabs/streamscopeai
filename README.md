@@ -300,7 +300,7 @@ on `ghcr.io`, so nothing needs an account, and this setup serves on your loopbac
 domain, no certificate:
 
 ```bash
-docker run --rm ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
+docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
 sh streamscopeai.sh
 ```
 

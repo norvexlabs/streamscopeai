@@ -1585,6 +1585,75 @@ impl UpdateCheckFile {
 }
 
 // ---------------------------------------------------------------------------
+// settings.json — the developer's own settings for this computer
+// ---------------------------------------------------------------------------
+
+/// The sandbox a run uses when `ssai run` names none (`ssai sandbox
+/// default`). Never `off` or `learn`: a stored default never runs a tool
+/// unsandboxed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultSandbox {
+    Auto,
+    Native,
+    Docker,
+}
+
+impl DefaultSandbox {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::Docker => "docker",
+        }
+    }
+}
+
+/// `settings.json`: written only by `ssai sandbox default`. A key this build
+/// does not know is kept as it is when the file is written again.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SettingsFile {
+    /// `None`: no default stored — `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<DefaultSandbox>,
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl SettingsFile {
+    pub const FILE: &str = "settings.json";
+
+    pub fn path() -> Result<PathBuf> {
+        Ok(config_dir()?.join(Self::FILE))
+    }
+
+    /// The stored settings; none when there is no file. A file that does not
+    /// read (an unknown sandbox among them) is an error naming it, never "no
+    /// default": the developer chose something this build cannot honour.
+    pub fn load_at(path: &Path) -> Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "read {} — set the default again: ssai sandbox default auto|native|docker",
+                    path.display()
+                )
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// Store `sandbox` as the default, keeping the file's other keys; a file
+    /// that does not read is replaced (setting the default is how it is
+    /// repaired).
+    pub fn store_sandbox_at(path: &Path, sandbox: DefaultSandbox) -> Result<()> {
+        let mut file = Self::load_at(path).unwrap_or_default();
+        file.sandbox = Some(sandbox);
+        write_private(path, &serde_json::to_vec_pretty(&file)?)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // backups/ — pre-write copies, one timestamped run dir per provision/sync
 // ---------------------------------------------------------------------------
 
@@ -2104,6 +2173,55 @@ mod manifest_tests {
         manifest.save(&paths_in(&dir)).unwrap();
         assert!(!aside.exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_stored_default_round_trips_and_an_absent_file_stores_none() {
+        let dir = std::env::temp_dir().join(format!("ss-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(SettingsFile::FILE);
+        assert_eq!(SettingsFile::load_at(&path).unwrap().sandbox, None, "no file: no default (auto)");
+        for tier in [DefaultSandbox::Docker, DefaultSandbox::Native, DefaultSandbox::Auto] {
+            SettingsFile::store_sandbox_at(&path, tier).unwrap();
+            assert_eq!(SettingsFile::load_at(&path).unwrap().sandbox, Some(tier));
+        }
+        let text: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(text, serde_json::json!({"sandbox": "auto"}));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // A key this build does not know survives a write.
+        std::fs::write(&path, r#"{"sandbox": "native", "later": [1]}"#).unwrap();
+        SettingsFile::store_sandbox_at(&path, DefaultSandbox::Docker).unwrap();
+        let text: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(text, serde_json::json!({"sandbox": "docker", "later": [1]}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_or_unsandboxed_default_is_refused_and_setting_one_repairs_the_file() {
+        let dir = std::env::temp_dir().join(format!("ss-settings-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SettingsFile::FILE);
+        for bad in [r#"{"sandbox": "off"}"#, r#"{"sandbox": "learn"}"#, r#"{"sandbox": "podman"}"#, "not json"] {
+            std::fs::write(&path, bad).unwrap();
+            let err = SettingsFile::load_at(&path).unwrap_err();
+            assert!(format!("{err:#}").contains("settings.json"), "{bad}: {err:#}");
+        }
+        std::fs::write(&path, r#"{"sandbox": "native"}"#).unwrap();
+        assert_eq!(SettingsFile::load_at(&path).unwrap().sandbox, Some(DefaultSandbox::Native), "positive control");
+        std::fs::write(&path, r#"{"sandbox": "off"}"#).unwrap();
+        SettingsFile::store_sandbox_at(&path, DefaultSandbox::Auto).unwrap();
+        assert_eq!(SettingsFile::load_at(&path).unwrap().sandbox, Some(DefaultSandbox::Auto));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

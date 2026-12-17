@@ -148,11 +148,10 @@ pub struct UpstreamTarget {
     pub pricing: crate::pricing::Rates,
     /// Per-model JSON healing override (None = inherit tenant `healing_enabled`).
     pub healing_enabled: Option<bool>,
-    /// Resolved native invocation preset for this target — the selected (or
-    /// default) preset's `settings`, a partial request body in the model's own
-    /// protocol. Force-merged onto the translated upstream body. `Null`/empty =
-    /// passthrough (default preset / BYOK).
-    pub preset_settings: serde_json::Value,
+    /// Resolved invocation preset for this target (the route's, else the
+    /// model's default), applied to the translated upstream body by
+    /// [`crate::proxy::preset::Preset::apply`]. BYOK = passthrough.
+    pub preset: crate::proxy::preset::Preset,
     /// UUID of the alias binding (`downstream_routes` row) this target came from.
     /// The response-cache partition + flush grain; `None` for a BYOK
     /// pass-through target, which is never cached.
@@ -437,7 +436,7 @@ fn build_target(
         accepts_reasoning: ModelCapabilities::accepts_reasoning(upstream_model),
         pricing: upstream_model.pricing.clone(),
         healing_enabled: upstream_model.healing_enabled,
-        preset_settings: upstream_model.preset_settings.clone(),
+        preset: upstream_model.preset.clone(),
         route_id: upstream_model
             .route_id
             .as_deref()
@@ -527,7 +526,7 @@ fn build_passthrough_target(
         pricing: crate::pricing::Rates::free(),
         healing_enabled: None,
         // BYOK forwards verbatim — never preset-overridden.
-        preset_settings: serde_json::Value::Null,
+        preset: crate::proxy::preset::Preset::passthrough(),
         // Keyless by construction → the client's forwarded credential is used.
         has_stored_credential: false,
         passthrough: true,

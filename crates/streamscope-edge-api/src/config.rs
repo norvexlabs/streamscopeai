@@ -384,9 +384,18 @@ pub struct EdgeModelMapping {
     /// Per-model JSON healing override (NULL = inherit tenant healing_enabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub healing_enabled: Option<bool>,
-    /// Resolved native invocation preset `settings` for this (alias → model)
-    /// target (route's preset, else the model's default). `{}` = passthrough.
+    /// Resolved invocation preset for this (alias → model) target (route's
+    /// preset, else the model's default): its native `settings` (`{}` when
+    /// none), name, client posture (`None` = no preset row: passthrough) and
+    /// the parameters a `listed` posture names. The edge rebuilds it with
+    /// `streamscope_core::proxy::preset::Preset::from_parts`.
     pub preset_settings: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_posture: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preset_client_params: Vec<String>,
     // ── Resolved response-cache policy (route's cache preset, flattened) ──
     // NULL mode = the alias references no cache preset, i.e. uncached. Baked to
     // values here exactly like `preset_settings`, so editing a cache preset

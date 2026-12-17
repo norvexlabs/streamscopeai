@@ -27,6 +27,7 @@ mod macos;
 mod podman;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod relay;
+pub mod forward;
 // Windows confines by the account, whose temp folder is its own.
 #[cfg(not(windows))]
 mod scratch;
@@ -49,8 +50,8 @@ pub enum SandboxChoice {
     Native,
     Off,
     Learn,
-    /// A rootless Podman container (Linux). Asked for by name only: `auto`
-    /// never chooses it.
+    /// A rootless Podman container (Linux). `auto` chooses it only for a
+    /// project the developer already ran in it ([`resolve_choice`]).
     Docker,
 }
 
@@ -105,6 +106,9 @@ pub fn flat_sandbox_hint(text: &str) -> Option<String> {
 /// Everything needed to launch one confined client.
 pub struct LaunchSpec {
     pub command: String,
+    /// The ports the run forwards ([`forward`]): `--forward` and the
+    /// project's `sandbox.json`.
+    pub forward: Vec<forward::Forward>,
     pub args: Vec<String>,
     /// The project root (the `.streamscopeai/` ancestor) — confined read-write.
     pub project_root: PathBuf,
@@ -274,6 +278,140 @@ pub struct SandboxPolicy {
     /// for the parent to fold into the global sandbox profile. `None` = enforce.
     #[serde(default)]
     pub learn_record: Option<PathBuf>,
+}
+
+/// Who chose a run's sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceFrom {
+    /// `ssai run --sandbox <tier>`, `auto` included.
+    Flag,
+    /// The developer's stored default (`ssai sandbox default native|docker`).
+    Default,
+    /// Neither, or a stored `auto`.
+    Auto,
+}
+
+/// What `auto` reads of this computer, the project and its workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoFacts {
+    /// The docker sandbox runs here (Linux).
+    pub linux: bool,
+    /// The project's sandbox.json names an `image` or a `devcontainer`.
+    pub declares_container: bool,
+    /// The project has a docker record on this computer: a docker run or
+    /// `ssai sandbox prepare` happened here — the developer's consent to a
+    /// first pull or build, which runs before any guard.
+    pub docker_record: bool,
+    /// The workspace allows the docker sandbox (unknown counts as allowed,
+    /// as it does for `--sandbox docker`).
+    pub docker_tier: bool,
+    /// The run opens the tool's web UI (`--ui`), which runs in the native
+    /// sandbox only ([`ui_refusal`]).
+    pub ui: bool,
+}
+
+/// Why `auto` chose as it did for a project that declares a container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoWhy {
+    /// The docker sandbox: everything it needs holds.
+    Container,
+    /// Native: the workspace turns the docker sandbox off.
+    WorkspaceOff,
+    /// Native: the project never ran in the docker sandbox here.
+    NotPrepared,
+    /// Native: rootless Podman is not usable (why).
+    NoPodman(String),
+    /// Native: the run opens the web UI, which runs in the native sandbox.
+    WebUi,
+}
+
+impl AutoWhy {
+    /// The line a run prints, `client` the tool it starts.
+    pub fn line(&self, client: &str) -> String {
+        match self {
+            Self::Container => "docker sandbox — the project declares a container (sandbox.json)".to_string(),
+            Self::WorkspaceOff => "the project declares a container, and your administrator turns the docker sandbox \
+                                   off for this workspace — the native sandbox runs"
+                .to_string(),
+            Self::NotPrepared => {
+                format!("the project declares a container — run `ssai sandbox prepare {client}` once to use it")
+            }
+            Self::NoPodman(why) => {
+                format!("the project declares a container, and rootless Podman is not usable here ({why}) — the native sandbox runs")
+            }
+            Self::WebUi => "the project declares a container, and `--ui` runs in the native sandbox — the native sandbox runs"
+                .to_string(),
+        }
+    }
+}
+
+/// A run's sandbox choice, who made it, and `auto`'s reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// Never `Auto` resolved to docker: `Auto` stands for the native sandbox
+    /// `auto` picked, which [`select_tier`] refuses with `auto`'s advice.
+    pub choice: SandboxChoice,
+    pub from: ChoiceFrom,
+    pub why: Option<AutoWhy>,
+}
+
+/// The run's sandbox, first that applies: `flag` (`--sandbox`), the stored
+/// default, `auto`. `auto` picks docker only on Linux, for a project that
+/// declares a container, already has a docker record here, in a workspace
+/// allowing the docker tier, with rootless Podman usable; native otherwise.
+/// `facts` is read only for `auto`, `podman` (the costly probe) only when
+/// every other condition holds. A stored docker is never second-guessed: it
+/// refuses where it cannot run, as `--sandbox docker` does. The workspace's
+/// rules on the result (`require_sandbox`, `docker_tier`) are the caller's.
+pub fn resolve_choice(
+    flag: Option<SandboxChoice>,
+    stored: Option<crate::state::DefaultSandbox>,
+    facts: impl FnOnce() -> Result<AutoFacts>,
+    podman: impl FnOnce() -> std::result::Result<(), String>,
+) -> Result<Resolved> {
+    use crate::state::DefaultSandbox;
+    let from = match (flag, stored) {
+        (Some(SandboxChoice::Auto), _) => ChoiceFrom::Flag,
+        (Some(choice), _) => return Ok(Resolved { choice, from: ChoiceFrom::Flag, why: None }),
+        (None, Some(DefaultSandbox::Native)) => {
+            return Ok(Resolved { choice: SandboxChoice::Native, from: ChoiceFrom::Default, why: None });
+        }
+        (None, Some(DefaultSandbox::Docker)) => {
+            return Ok(Resolved { choice: SandboxChoice::Docker, from: ChoiceFrom::Default, why: None });
+        }
+        (None, Some(DefaultSandbox::Auto) | None) => ChoiceFrom::Auto,
+    };
+    let facts = facts()?;
+    let native = |why| Ok(Resolved { choice: SandboxChoice::Auto, from, why });
+    if !facts.linux || !facts.declares_container {
+        return native(None);
+    }
+    if facts.ui {
+        return native(Some(AutoWhy::WebUi));
+    }
+    if !facts.docker_tier {
+        return native(Some(AutoWhy::WorkspaceOff));
+    }
+    if !facts.docker_record {
+        return native(Some(AutoWhy::NotPrepared));
+    }
+    if let Err(why) = podman() {
+        return native(Some(AutoWhy::NoPodman(why)));
+    }
+    Ok(Resolved { choice: SandboxChoice::Docker, from, why: Some(AutoWhy::Container) })
+}
+
+/// Whether the project at `root` has a docker record on this computer.
+#[cfg(target_os = "linux")]
+pub fn docker_record(root: &Path) -> Result<bool> {
+    podman::has_record(root)
+}
+
+/// Whether rootless Podman is usable for the docker sandbox here, and if not,
+/// why.
+#[cfg(target_os = "linux")]
+pub fn podman_usable() -> std::result::Result<(), String> {
+    podman::preflight::run(false, false).map(|_| ()).map_err(|e| format!("{e:#}"))
 }
 
 /// Resolve the backend for the requested choice, probing host capabilities and
@@ -542,7 +680,9 @@ fn destinations_note(spec: &LaunchSpec) -> String {
 /// Launch `spec` under the resolved `tier`. Returns the client's exit code.
 /// `verbose` surfaces the egress guard's per-connection denial lines; they stay
 /// silent by default so they can't corrupt the client's TUI.
-pub async fn launch(spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<i32> {
+/// `ui`: serve the client's web UI instead of starting the client
+/// ([`profiles::UiSpec`]; [`ui_refusal`] said it can).
+pub async fn launch(spec: LaunchSpec, tier: Tier, verbose: bool, ui: bool) -> Result<i32> {
     print_sandbox_banner(&spec, tier);
     // What the run changes that makes a client run a command when it next
     // starts: the project's settings on every sandbox, the home's too where
@@ -556,7 +696,7 @@ pub async fn launch(spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<i32> 
     // worker, as the other blocking steps of a launch are.
     let read = |w: &config_watch::Watch| tokio::task::block_in_place(|| w.snapshot());
     let before = watch.as_ref().map(read);
-    let result = launch_tier(spec, tier, verbose).await;
+    let result = launch_tier(spec, tier, verbose, ui).await;
     if let (Some(watch), Some(before)) = (&watch, &before)
         && let Some(note) = config_watch::Watch::report(before, &read(watch))
     {
@@ -565,7 +705,17 @@ pub async fn launch(spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<i32> 
     result
 }
 
-async fn launch_tier(mut spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<i32> {
+async fn launch_tier(mut spec: LaunchSpec, tier: Tier, verbose: bool, ui: bool) -> Result<i32> {
+    if ui {
+        ui_refusal(&spec.command, &spec.args, tier)?;
+    }
+    // A sandbox on this computer's own loopback has nothing to forward; the
+    // FreeBSD jail and the container forward in their launch.
+    match tier {
+        Tier::Off | Tier::Learn => forward::shared_loopback_note(&spec.forward),
+        Tier::Native if !cfg!(target_os = "freebsd") => forward::shared_loopback_note(&spec.forward),
+        Tier::Native | Tier::Docker => {}
+    }
     match tier {
         Tier::Off => {
             let bundle = match spec.ca_bundle.take() {
@@ -577,12 +727,12 @@ async fn launch_tier(mut spec: LaunchSpec, tier: Tier, verbose: bool) -> Result<
             }
             spawn_unconfined(&spec).await
         }
-        Tier::Native => launch_confined(spec, verbose, false).await,
+        Tier::Native => launch_confined(spec, verbose, false, ui).await,
         // A learn run leaves the filesystem open: its egress is the gateway
         // alone, as its banner says, whatever destinations it was handed.
         Tier::Learn => {
             spec.destinations = Default::default();
-            launch_confined(spec, verbose, true).await
+            launch_confined(spec, verbose, true, ui).await
         }
         #[cfg(target_os = "linux")]
         Tier::Docker => podman::launch(spec, verbose).await,
@@ -616,21 +766,16 @@ pub fn jail_exec(run: &str, command: &[String]) -> Result<()> {
     }
 }
 
-/// `ssai __jail-relay <guard socket> <port> [--engine <socket> <port>]`, in
-/// a FreeBSD run's jail.
-pub fn jail_relay(guard: &Path, port: u16, engine: Option<&[String]>) -> Result<()> {
+/// `ssai __jail-relay <guard socket> <port> [--forward <port>]…`, in a
+/// FreeBSD run's jail.
+pub fn jail_relay(guard: &Path, port: u16, forward: &[u16]) -> Result<()> {
     #[cfg(target_os = "freebsd")]
     {
-        let engine = match engine {
-            Some([sock, port]) => Some((Path::new(sock.as_str()), port.parse().context("the engine's port")?)),
-            Some(_) => bail!("--engine takes a socket and a port"),
-            None => None,
-        };
-        freebsd::relay_main(guard, port, engine)
+        freebsd::relay_main(guard, port, forward)
     }
     #[cfg(not(target_os = "freebsd"))]
     {
-        let _ = (guard, port, engine);
+        let _ = (guard, port, forward);
         bail!("__jail-relay runs on FreeBSD only")
     }
 }
@@ -1078,11 +1223,19 @@ struct EnginePlan {
     port: u16,
     secret: String,
     attach_at: usize,
-    /// FreeBSD: the jail relay's socket the readiness probe dials — the
-    /// engine listens on the jail's own loopback, which the host cannot reach.
+    /// FreeBSD: how the readiness probe reaches the engine — through the
+    /// jail relay ([`freebsd::link`]): it listens on the jail's own loopback,
+    /// which the host cannot reach.
     #[cfg(target_os = "freebsd")]
-    probe_socket: Option<PathBuf>,
+    probe: Option<forward::Connector>,
 }
+
+/// How a readiness probe reaches the engine when not on this computer's
+/// loopback: FreeBSD's jail relay; nothing elsewhere.
+#[cfg(target_os = "freebsd")]
+type ProbeVia = forward::Connector;
+#[cfg(not(target_os = "freebsd"))]
+type ProbeVia = std::convert::Infallible;
 
 impl EnginePlan {
     /// `Some` when `spec`'s client has an engine and this invocation uses it.
@@ -1093,31 +1246,54 @@ impl EnginePlan {
         let Some(attach_at) = engine.attach_at(&spec.args) else {
             return Ok(None);
         };
+        Self::new(engine, attach_at, &spec.forward).map(Some)
+    }
+
+    /// The engine that serves `spec`'s client's web UI (`--ui`), whatever
+    /// the arguments: a client without one is refused ([`ui_refusal`]).
+    fn for_ui(spec: &LaunchSpec) -> Result<Option<Self>> {
+        let Some(engine) = profiles::agent_for(&spec.command).filter(|a| a.ui.is_some()).and_then(|a| a.engine) else {
+            bail!("{} has no web UI ssai can open", spec.command);
+        };
+        Self::new(engine, 0, &spec.forward).map(Some)
+    }
+
+    /// `forward`: the run's forwarded ports, which the engine's never is —
+    /// where the sandbox forwards (FreeBSD), a forwarded port is reachable
+    /// from this computer's loopback, which the engine's is only with `--ui`.
+    fn new(spec: &'static profiles::EngineSpec, attach_at: usize, forward: &[forward::Forward]) -> Result<Self> {
         // A free loopback port, released for the engine to take. A process that
         // takes it first makes the engine fail to start, which is reported;
         // the readiness probe refuses to attach to anything that is not this
-        // engine (see `wait_ready`).
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .and_then(|l| l.local_addr())
-            .context("pick a loopback port for the engine")?
-            .port();
+        // engine (see `wait_ready`). The listener is held while the next is
+        // picked, so a forwarded port is never picked twice.
+        let mut held = Vec::new();
+        let port = loop {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).context("pick a loopback port for the engine")?;
+            let port = listener.local_addr().context("pick a loopback port for the engine")?.port();
+            if !forward.iter().any(|f| f.port == port) {
+                break port;
+            }
+            held.push(listener);
+        };
+        drop(held);
         let mut bytes = [0u8; 24];
         rand::rng().fill_bytes(&mut bytes);
-        Ok(Some(Self {
-            spec: engine,
+        Ok(Self {
+            spec,
             port,
             secret: hex::encode(bytes),
             attach_at,
             #[cfg(target_os = "freebsd")]
-            probe_socket: None,
-        }))
+            probe: None,
+        })
     }
 
-    /// Where the readiness probe connects instead of the loopback port.
-    fn probe_via(&self) -> Option<&Path> {
+    /// How the readiness probe connects instead of the loopback port.
+    fn probe_via(&self) -> Option<&ProbeVia> {
         #[cfg(target_os = "freebsd")]
         {
-            self.probe_socket.as_deref()
+            self.probe.as_ref()
         }
         #[cfg(not(target_os = "freebsd"))]
         {
@@ -1211,18 +1387,137 @@ impl EnginePlan {
     }
 }
 
+/// Why `ssai run <command> --ui` cannot run under `tier`, if it cannot:
+/// the client has no web UI ssai can open, the run passes the client
+/// arguments (the engine is the run, there is no client to pass them to),
+/// or the sandbox does not run the engine in a sandbox the browser reaches —
+/// unconfined (`off`), in a container — or records what it opens (`learn`).
+/// (A FreeBSD jail's loopback is its own: the run forwards the engine's port
+/// to this computer's.)
+pub fn ui_refusal(command: &str, args: &[String], tier: Tier) -> Result<()> {
+    if !profiles::agent_for(command).is_some_and(|a| a.ui.is_some() && a.engine.is_some()) {
+        bail!(
+            "{command} has no web UI ssai can open — `--ui` works with {}",
+            profiles::ui_commands().join(", ")
+        );
+    }
+    if !args.is_empty() {
+        bail!("`--ui` opens {command}'s web UI and starts no {command} command — drop the arguments after `--`");
+    }
+    match tier {
+        Tier::Off => bail!("`--ui` runs {command}'s web UI in the sandbox, and `--sandbox off` runs without one — drop one of them"),
+        Tier::Docker => bail!("`--ui` does not run with the docker sandbox yet — use `--sandbox native`"),
+        // The UI opens every project OpenCode knows: what a learn pass
+        // records there would widen the sandbox to them.
+        Tier::Learn => bail!("`--ui` does not run with `--sandbox learn` — use `--sandbox native`"),
+        Tier::Native => Ok(()),
+    }
+}
+
+/// How long ssai waits for the engine's one-time sign-in code.
+const UI_PAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The run of `--ui`: ask the ready engine for a one-time sign-in code, open
+/// the page that trades it for a session in the browser (the link is printed
+/// too), then wait until `stop` (the user's Ctrl-C, a SIGTERM) or the engine
+/// exits. A stop is a clean end (0), and so is an engine ended by the
+/// user's own signal — a terminal's Ctrl-C reaches it too, and may end it
+/// before this process reads its own copy; an engine that exits otherwise
+/// gives its own status. The password is on no command line and in no
+/// file: here, and in the environment of the engine and what it runs. The
+/// browser gets the code alone, which the engine takes once — through the
+/// opener's command line, which other users of the computer may read.
+async fn serve_ui(
+    command: &str,
+    plan: &EnginePlan,
+    child: &mut ConfinedChild,
+    stop: impl std::future::Future<Output = &'static str>,
+) -> std::io::Result<std::process::ExitStatus> {
+    let Some(ui) = profiles::agent_for(command).and_then(|a| a.ui) else {
+        return Err(std::io::Error::other(format!("{command} has no web UI ssai can open")));
+    };
+    let base = format!("http://127.0.0.1:{}", plan.port);
+    let code = pair_code(plan, ui, &base).await.map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+    let link = format!("{base}{}", ui.open.replace("{code}", &code));
+    let opened = crate::oauth::open_browser(&link);
+    crate::ui::ssai(format_args!(
+        "{command}'s web UI runs in the sandbox at {base}{} — stop it with Ctrl-C",
+        if opened { ", opened in your browser" } else { "" }
+    ));
+    // The link signs in one browser, once: printed either way, for the
+    // browser the opener did not reach.
+    let open_it = if opened { "to sign in another browser, open" } else { "open this link in your browser to sign in:" };
+    crate::ui::note("", format_args!("{open_it} {link} (it works once, within a few minutes)"));
+    tokio::pin!(stop);
+    tokio::select! {
+        status = child.wait() => status.map(|s| if interrupted_by_user(&s) { clean_exit() } else { s }),
+        sig = &mut stop => {
+            crate::say!(detail, "{sig}: stopping {command}'s web UI");
+            Ok(clean_exit())
+        }
+    }
+}
+
+/// A clean exit status, for a run the user ended.
+fn clean_exit() -> std::process::ExitStatus {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    std::process::ExitStatus::from_raw(0)
+}
+
+/// A one-time sign-in code from the engine (`ui.pair_path`, Basic auth with
+/// the run's password), read from the member `ui.code_field` of its answer.
+async fn pair_code(plan: &EnginePlan, ui: &profiles::UiSpec, base: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(UI_PAIR_TIMEOUT)
+        .build()
+        .context("build the client that asks the engine for a sign-in code")?;
+    let resp = client
+        .post(format!("{base}{}", ui.pair_path))
+        .basic_auth(plan.spec.basic_user, Some(&plan.secret))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .context("ask the sandboxed engine for a sign-in code")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("the sandboxed engine refused a sign-in code (HTTP {status})");
+    }
+    let body: serde_json::Value =
+        resp.json().await.context("read the sandboxed engine's sign-in code")?;
+    code_of(&body, ui.code_field)
+}
+
+/// The sign-in code in `body`'s member `field`: URL-safe characters only,
+/// since it is put in the path of the link the browser opens.
+fn code_of(body: &serde_json::Value, field: &str) -> Result<String> {
+    let code = body.get(field).and_then(|c| c.as_str()).unwrap_or_default();
+    if code.is_empty() || code.len() > 256 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b)) {
+        bail!("the sandboxed engine's answer holds no sign-in code in `{field}`");
+    }
+    Ok(code.to_string())
+}
+
 const ENGINE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One readiness probe: the HTTP status `request` gets on loopback `port`
-/// (on FreeBSD, through the jail relay's socket `via`, which reaches that
-/// port on the jail's loopback), `None` when nothing answers in time.
-async fn probe_status(port: u16, via: Option<&Path>, request: &str) -> Option<u16> {
+/// (on FreeBSD, through the jail relay `via`, which reaches that port on the
+/// jail's loopback), `None` when nothing answers in time.
+async fn probe_status(port: u16, via: Option<&ProbeVia>, request: &str) -> Option<u16> {
     let attempt = async {
         match via {
-            #[cfg(unix)]
-            Some(sock) => exchange(tokio::net::UnixStream::connect(sock).await.ok()?, request).await,
-            #[cfg(not(unix))]
-            Some(_) => None,
+            #[cfg(target_os = "freebsd")]
+            Some(connect) => {
+                let connect = connect.clone();
+                let stream = tokio::task::spawn_blocking(move || connect(port)).await.ok()?.ok()?;
+                stream.set_nonblocking(true).ok()?;
+                exchange(tokio::net::UnixStream::from_std(stream).ok()?, request).await
+            }
+            #[cfg(not(target_os = "freebsd"))]
+            Some(never) => match *never {},
             None => exchange(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?, request).await,
         }
     };
@@ -1287,7 +1582,11 @@ async fn stop_engine(child: &mut ConfinedChild) {
 /// both are stopped and reaped before this returns. On Linux, anything else the
 /// run started that outlives the client (a daemon an agent's shell tool spawned)
 /// is reaped too.
-async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Result<i32> {
+///
+/// With `ui`, the engine is the run: no client starts, the browser is signed
+/// in to the engine's web UI ([`serve_ui`]), and the run lasts until the
+/// user stops it or the engine exits.
+async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: bool) -> Result<i32> {
     // Once per launch, before any of its confined commands (client, probe,
     // engine) builds a policy that grants them.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
@@ -1444,13 +1743,22 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     // a normal end they are folded into the profile first.
     let mut records = LearnRecords::default();
     #[cfg_attr(not(target_os = "freebsd"), allow(unused_mut))]
-    let mut engine = EnginePlan::for_launch(&spec)?;
+    let mut engine = if ui { EnginePlan::for_ui(&spec)? } else { EnginePlan::for_launch(&spec)? };
     let mut client_args = spec.args.clone();
     if let Some(plan) = &engine {
-        grants.connect.push(plan.port);
         env.extend(plan.env());
-        exempt_engine_from_proxy(&mut env, plan.port);
-        client_args = plan.client_args(&spec.args);
+        // The UI's engine is reached from outside (the browser, ssai): no
+        // client runs inside, so nothing confined is granted its port — on
+        // Linux and macOS the agent's own commands cannot reach the server
+        // that runs them. (Windows does not hold loopback: there they can,
+        // with the password they inherit from the engine, as in any run
+        // with an engine; so can they in a FreeBSD jail, whose loopback the
+        // engine shares with them.)
+        if !ui {
+            grants.connect.push(plan.port);
+            exempt_engine_from_proxy(&mut env, plan.port);
+            client_args = plan.client_args(&spec.args);
+        }
     }
 
     // Every temp variable names the scratch dir the policy grants (read,
@@ -1461,20 +1769,53 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     scratch.pin_env(&mut env);
 
     // FreeBSD: the relay in the jail — the client's way to the guard, and
-    // the host's to the engine's readiness probe — before anything else runs.
+    // the host's to the engine (its readiness probe) and to every forwarded
+    // port — then the host's listeners of the forwards, before anything else
+    // runs. Both are held until the run ends, whichever way it ends.
     #[cfg(target_os = "freebsd")]
-    let relay = {
-        let probe = engine.as_ref().map(|plan| (scratch.path().join("e.sock"), plan.port));
-        let relay = start_jail_relay(&spec, &grants, &guard_socket, probe.as_ref()).await?;
-        if let (Some(plan), Some((sock, _))) = (engine.as_mut(), probe) {
-            plan.probe_socket = Some(sock);
+    let (relay, forwards) = {
+        // The jail's relay to the guard listens on its loopback: a forward
+        // of that port would hand the host's loopback the run's egress.
+        forward::refuse_reserved(&spec.forward, &[(freebsd::RELAY_PORT, "its relay to the egress guard")], "the FreeBSD sandbox")?;
+        let ports = JailPorts::of(&spec.forward, engine.as_ref().map(|p| p.port), ui);
+        let (link, channel) = match ports.relayed.is_empty() {
+            true => (None, None),
+            false => {
+                let (link, channel) = freebsd::link::Link::pair().context("make the channel to the sandbox's relay")?;
+                (Some(std::sync::Arc::new(link)), Some(channel))
+            }
+        };
+        let relay = start_jail_relay(&spec, &grants, &guard_socket, &ports.relayed, channel).await?;
+        let connect: Option<forward::Connector> =
+            link.map(|link| std::sync::Arc::new(move |port: u16| link.connect(port)) as forward::Connector);
+        if let (Some(plan), Some(connect)) = (engine.as_mut(), &connect) {
+            plan.probe = Some(connect.clone());
         }
-        relay
+        let mut forwards = Vec::new();
+        if let Some(connect) = &connect {
+            forwards.push(forward::HostForwards::start(&spec.forward, connect.clone()).await?);
+            // `--ui`: the browser opens the engine's port on this computer's
+            // loopback. Picked free a moment ago, so a port taken since
+            // refuses the run — the page and its sign-in code must reach no
+            // other server.
+            if let Some(port) = ports.ui {
+                let ui_port = [forward::Forward { port, from: forward::ForwardFrom::Flag }];
+                let held = forward::HostForwards::start(&ui_port, connect.clone()).await.map_err(|_| {
+                    anyhow::anyhow!("cannot listen on 127.0.0.1:{port} for {}'s web UI: another program took the port since ssai chose it — run again", spec.command)
+                })?;
+                forwards.push(held);
+            }
+        }
+        forward::forwarding_note(&spec.forward);
+        (relay, forwards)
     };
 
     // Everything that can fail is built before the engine starts, so once it
     // runs every path below reaches the teardown.
-    let mut client = confined_command(&spec, &grants, records.next(learn, "client"), &client_args, &env)?;
+    let mut client = match ui {
+        true => None,
+        false => Some(confined_command(&spec, &grants, records.next(learn, "client"), &client_args, &env)?),
+    };
     let mut engine_child = None;
     if let Some(plan) = &engine {
         let probe =
@@ -1541,10 +1882,24 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
         engine_child = Some((child, log));
     }
 
-    #[cfg(unix)]
-    let status = wait_client(&mut client, &mut signals).await;
-    #[cfg(not(unix))]
-    let status = client.status().await;
+    let status = match (&mut client, &engine, engine_child.as_mut()) {
+        #[cfg(unix)]
+        (Some(client), _, _) => wait_client(client, &mut signals).await,
+        #[cfg(not(unix))]
+        (Some(client), _, _) => client.status().await,
+        (None, Some(plan), Some((child, _))) => {
+            #[cfg(unix)]
+            let stop = signals.next();
+            #[cfg(not(unix))]
+            let stop = async {
+                let _ = tokio::signal::ctrl_c().await;
+                "Ctrl-C"
+            };
+            serve_ui(&spec.command, plan, child, stop).await
+        }
+        // `ui` always has an engine started (`EnginePlan::for_ui`).
+        (None, _, _) => Err(std::io::Error::other("no engine to serve the UI")),
+    };
     // From here a signal ends this process as it would without a sandbox: a
     // user who interrupts the teardown gets their terminal back at once.
     // Dropping the streams is not enough — tokio keeps its handlers for the
@@ -1577,6 +1932,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool) -> Re
     // FreeBSD: the jail goes, every process left in it with it.
     #[cfg(target_os = "freebsd")]
     {
+        drop(forwards);
         drop(relay);
         if let Err(e) = tokio::task::block_in_place(|| jail.close()) {
             crate::say!(warn, "{e:#}");
@@ -2004,30 +2360,54 @@ async fn reap_leftovers() {
     let _ = tokio::task::spawn_blocking(linux::reap_orphans).await;
 }
 
+/// The ports of a FreeBSD run the jail relay connects the host to: the
+/// forwarded ones and the engine's (its readiness probe). Of those, the host
+/// listens on its own loopback for the forwarded ones and — only with
+/// `--ui` — the engine's: otherwise nothing but ssai reaches the engine.
+#[cfg(any(target_os = "freebsd", test))]
+#[derive(Debug, PartialEq)]
+struct JailPorts {
+    relayed: Vec<u16>,
+    /// The engine's port, when the host listens on it for the browser.
+    ui: Option<u16>,
+}
+
+#[cfg(any(target_os = "freebsd", test))]
+impl JailPorts {
+    fn of(forward: &[forward::Forward], engine: Option<u16>, ui: bool) -> Self {
+        let mut relayed: Vec<u16> = forward.iter().map(|f| f.port).collect();
+        if let Some(port) = engine
+            && !relayed.contains(&port)
+        {
+            relayed.push(port);
+        }
+        Self { relayed, ui: engine.filter(|_| ui) }
+    }
+}
+
 /// FreeBSD: start `ssai __jail-relay` in the run's jail — the jail's loopback
-/// `RELAY_PORT` to the guard's socket, and with an engine, the probe socket
-/// to its port — and wait until it listens. Killed when dropped.
+/// `RELAY_PORT` to the guard's socket, and with `forward` ports, the host's
+/// connections to them from `channel` (its stdin; [`freebsd::link`]) — and
+/// wait until it listens. Killed when dropped.
 #[cfg(target_os = "freebsd")]
 async fn start_jail_relay(
     spec: &LaunchSpec,
     grants: &RunGrants,
     guard_socket: &Path,
-    engine: Option<&(PathBuf, u16)>,
+    forward: &[u16],
+    channel: Option<std::os::fd::OwnedFd>,
 ) -> Result<tokio::process::Child> {
     use tokio::io::AsyncBufReadExt;
     let exe = std::env::current_exe().and_then(std::fs::canonicalize).context("locate ssai")?;
-    let mut args = vec![
-        "__jail-relay".to_string(),
-        guard_socket.to_string_lossy().into_owned(),
-        freebsd::RELAY_PORT.to_string(),
-    ];
-    if let Some((sock, port)) = engine {
-        args.extend(["--engine".to_string(), sock.to_string_lossy().into_owned(), port.to_string()]);
-    }
+    let args = freebsd::relay_args(guard_socket, freebsd::RELAY_PORT, forward);
     let mut cmd = freebsd::command(&grants.run, &exe.to_string_lossy(), &args, &spec.cwd, &[])?;
+    let stdin = match channel {
+        Some(fd) => std::process::Stdio::from(fd),
+        None => std::process::Stdio::null(),
+    };
     // Its own process group: a Ctrl-C at the terminal, sent to the
     // foreground group, must not end the client's only way out.
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).kill_on_drop(true).process_group(0);
+    cmd.stdin(stdin).stdout(std::process::Stdio::piped()).kill_on_drop(true).process_group(0);
     let mut child = cmd.spawn().context("start the sandbox's relay")?;
     let stdout = child.stdout.take().context("the relay's output")?;
     let mut line = String::new();
@@ -2175,8 +2555,101 @@ mod tests {
         assert!(SandboxChoice::parse("greywall").is_err());
     }
 
+    /// The run's sandbox, as a table: flag / stored default / auto ×
+    /// declares-container × docker record × podman × the workspace's docker
+    /// tier × OS — both sides of each of `auto`'s conditions, and which
+    /// inputs each row reads.
+    #[test]
+    fn the_runs_sandbox_resolves_flag_then_default_then_auto() {
+        use crate::state::DefaultSandbox as D;
+        use SandboxChoice as C;
+        let all = AutoFacts { linux: true, declares_container: true, docker_record: true, docker_tier: true, ui: false };
+        let no_podman = || Err::<(), String>("podman is not installed".into());
+        struct Row {
+            flag: Option<C>,
+            stored: Option<D>,
+            facts: AutoFacts,
+            podman: bool,
+            want: (C, ChoiceFrom, Option<AutoWhy>),
+            reads_facts: bool,
+            probes_podman: bool,
+        }
+        let row = |flag, stored, facts, podman, want, reads_facts, probes_podman| Row {
+            flag,
+            stored,
+            facts,
+            podman,
+            want,
+            reads_facts,
+            probes_podman,
+        };
+        let rows = [
+            // The flag wins over the default, and is never second-guessed.
+            row(Some(C::Native), Some(D::Docker), all, true, (C::Native, ChoiceFrom::Flag, None), false, false),
+            row(Some(C::Off), Some(D::Native), all, true, (C::Off, ChoiceFrom::Flag, None), false, false),
+            row(Some(C::Learn), None, all, true, (C::Learn, ChoiceFrom::Flag, None), false, false),
+            row(Some(C::Docker), None, AutoFacts { linux: false, ..all }, false, (C::Docker, ChoiceFrom::Flag, None), false, false),
+            // `--sandbox auto` runs auto, even over a stored default.
+            row(Some(C::Auto), Some(D::Native), all, true, (C::Docker, ChoiceFrom::Flag, Some(AutoWhy::Container)), true, true),
+            // The stored default, then: docker kept where it cannot run (it refuses later).
+            row(None, Some(D::Docker), AutoFacts { linux: false, ..all }, false, (C::Docker, ChoiceFrom::Default, None), false, false),
+            row(None, Some(D::Docker), AutoFacts { docker_tier: false, ..all }, false, (C::Docker, ChoiceFrom::Default, None), false, false),
+            row(None, Some(D::Native), all, true, (C::Native, ChoiceFrom::Default, None), false, false),
+            // A stored auto is auto.
+            row(None, Some(D::Auto), all, true, (C::Docker, ChoiceFrom::Auto, Some(AutoWhy::Container)), true, true),
+            // Auto: docker when everything holds…
+            row(None, None, all, true, (C::Docker, ChoiceFrom::Auto, Some(AutoWhy::Container)), true, true),
+            // …and native when any one does not.
+            row(None, None, AutoFacts { linux: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, None), true, false),
+            row(None, None, AutoFacts { declares_container: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, None), true, false),
+            row(None, None, AutoFacts { docker_tier: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, Some(AutoWhy::WorkspaceOff)), true, false),
+            row(None, None, AutoFacts { docker_record: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, Some(AutoWhy::NotPrepared)), true, false),
+            // The web UI runs in the native sandbox: auto keeps to it, said.
+            row(None, None, AutoFacts { ui: true, ..all }, true, (C::Auto, ChoiceFrom::Auto, Some(AutoWhy::WebUi)), true, false),
+            row(None, None, AutoFacts { ui: true, declares_container: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, None), true, false),
+            row(None, None, all, false, (C::Auto, ChoiceFrom::Auto, Some(AutoWhy::NoPodman("podman is not installed".into()))), true, true),
+            // No container: nothing else matters, and no reason is given.
+            row(None, None, AutoFacts { declares_container: false, docker_record: false, docker_tier: false, linux: true, ui: false }, false, (C::Auto, ChoiceFrom::Auto, None), true, false),
+        ];
+        for (i, r) in rows.into_iter().enumerate() {
+            let (read, probed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+            let got = resolve_choice(
+                r.flag,
+                r.stored,
+                || {
+                    read.set(true);
+                    Ok(r.facts)
+                },
+                || {
+                    probed.set(true);
+                    if r.podman { Ok(()) } else { no_podman() }
+                },
+            )
+            .unwrap();
+            assert_eq!((got.choice, got.from, got.why), r.want, "row {i}");
+            assert_eq!((read.get(), probed.get()), (r.reads_facts, r.probes_podman), "row {i}: what it read");
+        }
+        // Facts that cannot be read stop an auto run, never a named one.
+        let broken = || Err(anyhow::anyhow!("sandbox.json does not read"));
+        assert!(resolve_choice(None, None, broken, || Ok(())).is_err());
+        assert!(resolve_choice(None, Some(D::Native), broken, || Ok(())).is_ok());
+        assert!(resolve_choice(Some(C::Off), None, broken, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn autos_lines_name_the_reason_and_the_way_to_the_docker_sandbox() {
+        assert_eq!(AutoWhy::Container.line("claude"), "docker sandbox — the project declares a container (sandbox.json)");
+        assert_eq!(
+            AutoWhy::NotPrepared.line("claude"),
+            "the project declares a container — run `ssai sandbox prepare claude` once to use it"
+        );
+        assert!(AutoWhy::NoPodman("not installed".into()).line("claude").contains("(not installed)"));
+        assert!(AutoWhy::WorkspaceOff.line("claude").contains("administrator"));
+    }
+
     fn spec_env(env: &[(&str, &str)]) -> LaunchSpec {
         LaunchSpec {
+            forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
             project_root: PathBuf::from("/p"),
@@ -2197,6 +2670,125 @@ mod tests {
         }
     }
 
+    /// `--ui` is offered for a client whose profile declares a web UI
+    /// served by its engine (OpenCode), and refused, naming those, for one
+    /// that declares none; refused too with client arguments, and on a tier
+    /// whose engine the browser cannot reach.
+    #[test]
+    fn the_ui_runs_only_for_a_client_with_one_without_arguments_on_a_native_tier() {
+        assert_eq!(profiles::ui_commands(), vec!["opencode"]);
+        let none: &[String] = &[];
+        assert!(ui_refusal("opencode", none, Tier::Native).is_ok());
+        assert!(ui_refusal("opencode", none, Tier::Learn).is_err());
+        let refused = |command: &str, args: &[String], tier| format!("{:#}", ui_refusal(command, args, tier).unwrap_err());
+        let no_ui = refused("claude", none, Tier::Native);
+        assert!(no_ui.contains("claude has no web UI") && no_ui.contains("works with opencode"), "{no_ui}");
+        assert!(refused("not-a-client", none, Tier::Native).contains("works with opencode"));
+        assert!(refused("opencode", &["run".to_string()], Tier::Native).contains("drop the arguments"));
+        assert!(refused("opencode", none, Tier::Off).contains("--sandbox off"));
+        assert!(refused("opencode", none, Tier::Docker).contains("docker"));
+    }
+
+    /// FreeBSD: the relay connects the host to every forwarded port and to
+    /// the engine's, once each; the host listens on the engine's port only
+    /// with `--ui` — without it, nothing but ssai's probe reaches the engine.
+    #[test]
+    fn the_jails_engine_port_is_relayed_always_and_on_the_hosts_loopback_only_with_the_ui() {
+        use forward::{Forward, ForwardFrom};
+        let fw = [Forward { port: 5173, from: ForwardFrom::Flag }, Forward { port: 8000, from: ForwardFrom::Project }];
+        assert_eq!(JailPorts::of(&fw, Some(41000), false), JailPorts { relayed: vec![5173, 8000, 41000], ui: None });
+        assert_eq!(JailPorts::of(&fw, Some(41000), true), JailPorts { relayed: vec![5173, 8000, 41000], ui: Some(41000) });
+        assert_eq!(JailPorts::of(&fw, None, false), JailPorts { relayed: vec![5173, 8000], ui: None });
+        assert_eq!(JailPorts::of(&[], None, true), JailPorts { relayed: vec![], ui: None });
+        assert_eq!(JailPorts::of(&[], Some(41000), false), JailPorts { relayed: vec![41000], ui: None });
+    }
+
+    /// The UI's engine is started whatever the (empty) arguments, as
+    /// `serve` on its own port, and its password is never on its command
+    /// line: it travels in the environment alone.
+    #[test]
+    fn the_uis_engine_serves_on_its_port_with_the_password_in_the_environment_only() {
+        let spec = spec_env(&[]);
+        assert!(EnginePlan::for_launch(&LaunchSpec { args: vec!["upgrade".into()], ..spec_env(&[]) }).unwrap().is_none());
+        let plan = EnginePlan::for_ui(&LaunchSpec { args: vec!["upgrade".into()], ..spec_env(&[]) }).unwrap().unwrap();
+        let args = plan.serve_args();
+        assert_eq!(args.first().map(String::as_str), Some("serve"));
+        assert!(args.contains(&plan.port.to_string()));
+        assert!(!args.iter().any(|a| a.contains(&plan.secret)));
+        assert_eq!(plan.env(), vec![("OPENCODE_PASSWORD".to_string(), plan.secret.clone())]);
+        let claude = LaunchSpec { command: "claude".into(), ..spec };
+        assert!(EnginePlan::for_ui(&claude).is_err());
+    }
+
+    /// A sign-in code goes into the link's path: one that is missing, empty,
+    /// too long or holds a character that would change the link is refused.
+    #[test]
+    fn a_sign_in_code_is_taken_only_when_it_is_safe_in_a_link() {
+        let code = |v: serde_json::Value| code_of(&v, "code");
+        assert_eq!(code(serde_json::json!({"code": "Ab3-_.~x", "expires_in": 300})).unwrap(), "Ab3-_.~x");
+        assert!(code(serde_json::json!({"code": "a".repeat(256)})).is_ok());
+        assert!(code(serde_json::json!({"code": "a".repeat(257)})).is_err());
+        for bad in [serde_json::json!({}), serde_json::json!({"code": ""}), serde_json::json!({"code": 42}),
+                    serde_json::json!({"code": "a/../b"}), serde_json::json!({"code": "a?x=1"}),
+                    serde_json::json!({"code": "a b"}), serde_json::json!({"other": "abc"})] {
+            assert!(code(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// One answer from a fake engine on loopback: the request it got, and
+    /// what it answered.
+    async fn fake_engine(answer: &'static str) -> (u16, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            // The head, then the body its Content-Length announces.
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if got.len() >= end + 4 + len || n == 0 {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            sock.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&got).to_string()
+        });
+        (port, served)
+    }
+
+    /// ssai asks the engine for a code with the run's password, as a POST
+    /// to the profile's path; an engine that refuses gives no code.
+    #[tokio::test]
+    async fn the_sign_in_code_is_asked_with_the_runs_password_and_a_refusal_gives_none() {
+        use base64::Engine as _;
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 32\r\nConnection: close\r\n\r\n{\"code\":\"k9Qx\",\"expires_in\":300}";
+        let (port, served) = fake_engine(ok).await;
+        let mut plan = EnginePlan::for_ui(&spec_env(&[])).unwrap().unwrap();
+        plan.port = port;
+        let base = format!("http://127.0.0.1:{port}");
+        assert_eq!(pair_code(&plan, &profiles::OPENCODE_UI, &base).await.unwrap(), "k9Qx");
+        let request = served.await.unwrap();
+        assert!(request.starts_with("POST /api/pair HTTP/1.1\r\n"), "{request}");
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{}", plan.secret));
+        assert!(request.to_ascii_lowercase().contains(&format!("authorization: basic {}", auth.to_ascii_lowercase())), "{request}");
+
+        let refused = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (port, _served) = fake_engine(refused).await;
+        plan.port = port;
+        let e = pair_code(&plan, &profiles::OPENCODE_UI, &format!("http://127.0.0.1:{port}")).await.unwrap_err();
+        assert!(format!("{e:#}").contains("refused a sign-in code (HTTP 401"), "{e:#}");
+    }
+
     fn last<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
         env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
@@ -2204,6 +2796,7 @@ mod tests {
     #[test]
     fn a_ca_bundle_answers_every_trust_store_variable_unless_the_user_set_one() {
         let mut spec = LaunchSpec {
+            forward: Vec::new(),
             command: "claude".into(),
             args: vec![],
             project_root: PathBuf::from("/p"),

@@ -21,6 +21,10 @@ pub struct AgentProfile {
     /// inside the same confinement and points the client at it — see
     /// [`EngineSpec`]. `None` for a client that runs its tools in-process.
     pub engine: Option<&'static EngineSpec>,
+    /// The client's own web UI, served by its engine: `ssai run <tool> --ui`
+    /// starts the engine confined and opens the UI in the browser — see
+    /// [`UiSpec`]. `None` for a client with none.
+    pub ui: Option<&'static UiSpec>,
     /// Variable naming the directory the client reads as its USER (global)
     /// configuration. For a client provisioned into a project, `run` points it
     /// at the directory holding the provisioned config, so a user-level
@@ -531,6 +535,38 @@ pub const OPENCODE_ENGINE: EngineSpec = EngineSpec {
     upgrade_hint: "npm install -g --allow-scripts=@opencode/cli @opencode/cli",
 };
 
+/// How `ssai run <tool> --ui` opens a client's web UI. The UI is served by
+/// the client's engine ([`EngineSpec`], started as for any run: confined, on
+/// a loopback port of its own, behind the run's password), so the UI and
+/// everything it drives run confined. Data only, so any client whose engine
+/// serves its UI and hands out one-time sign-in codes reuses the launcher.
+///
+/// The password never leaves ssai and the engine: ssai asks the engine for
+/// a one-time code and opens the page that signs the browser in with it.
+pub struct UiSpec {
+    /// `POST <path>` with the engine's Basic auth answers a JSON object
+    /// holding a one-time sign-in code.
+    pub pair_path: &'static str,
+    /// The member of that object holding the code.
+    pub code_field: &'static str,
+    /// The page that signs the browser in: `{code}` is the code.
+    pub open: &'static str,
+}
+
+/// OpenCode 2's web UI: `/api/pair` hands out a code valid once, for a few
+/// minutes, which `/auth/connect/<code>` trades for a session cookie.
+pub const OPENCODE_UI: UiSpec = UiSpec {
+    pair_path: "/api/pair",
+    code_field: "code",
+    open: "/auth/connect/{code}",
+};
+
+/// The commands whose client has a web UI (`--ui`), for the refusal of one
+/// that has none.
+pub fn ui_commands() -> Vec<&'static str> {
+    AGENTS.iter().filter(|a| a.ui.is_some() && a.engine.is_some()).filter_map(|a| a.names.first().copied()).collect()
+}
+
 /// Folders no grant reaches, a learned one included: Claude Code's native
 /// install keeps the program there (`versions/<v>`), which the developer
 /// next runs unconfined. Kept out of Claude's `state_dirs` too.
@@ -767,6 +803,7 @@ pub const AGENTS: &[AgentProfile] = &[
         ],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: Some("@anthropic-ai/claude-code"),
         // Under its own folder, Claude Code keeps `.claude.json` there too,
@@ -803,6 +840,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.codex", "~/.cache/codex"],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: Some("@openai/codex"),
         windows_config: &[WindowsConfig { var: "CODEX_HOME", value: "~/.codex", granted: "", copy: None, withheld: &[] }],
@@ -826,6 +864,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.gemini", "~/.cache/gemini"],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: Some("@google/gemini-cli"),
         // Gemini CLI takes the variable for the home it keeps `.gemini` in.
@@ -848,6 +887,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.qwen", "~/.cache/qwen"],
         env: &[("QWEN_CODE_SUPPRESS_YOLO_WARNING", "1")],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: Some("@qwen-code/qwen-code"),
         // Qwen Code takes the variable for its `.qwen` folder itself.
@@ -877,6 +917,7 @@ pub const AGENTS: &[AgentProfile] = &[
         ],
         env: &[],
         engine: Some(&OPENCODE_ENGINE),
+        ui: Some(&OPENCODE_UI),
         config_dir_env: Some("OPENCODE_CONFIG_DIR"),
         npm_package: Some("@opencode/cli"),
         // OpenCode's own variable for its configuration folder, the one
@@ -943,6 +984,7 @@ pub const AGENTS: &[AgentProfile] = &[
         ],
         env: &[("GOOSE_DISABLE_KEYRING", "true")],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: None,
         // Goose keeps its config, data and state under `<root>/config`,
@@ -968,6 +1010,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.opencodereview"],
         env: &[("OCR_NO_UPDATE", "1")],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: Some("@alibaba-group/open-code-review"),
         // Open Code Review reads only the home Windows names in `USERPROFILE`:
@@ -984,6 +1027,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.aider", "~/.aider.conf.yml", "~/.aider.model.metadata.json", "~/.aider.model.settings.yml", "~/.config/aider", "~/.cache/aider"],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: None,
         // Aider reads `.aider.conf.yml` in the home Windows names in
@@ -1011,6 +1055,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.continue", "~/.config/continue", "~/.cache/continue"],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: Some("@continuedev/cli"),
         windows_config: &[WindowsConfig { var: "CONTINUE_GLOBAL_DIR", value: "~/.continue", granted: "", copy: None, withheld: &[] }],
@@ -1031,6 +1076,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.config/crush", "~/.cache/crush", "~/.local/share/crush"],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: Some("@charmland/crush"),
         // Crush's data stays in the account's own `%LOCALAPPDATA%\crush`.
@@ -1056,6 +1102,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.freehand"],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: None,
         windows_config: &[WindowsConfig { var: "FREEHAND_HOME", value: "~/.freehand", granted: "", copy: None, withheld: &[] }],
@@ -1083,6 +1130,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.pi/agent"],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: Some("@earendil-works/pi-coding-agent"),
         windows_config: &[WindowsConfig { var: "PI_CODING_AGENT_DIR", value: "~/.pi/agent", granted: "", copy: None, withheld: &[] }],
@@ -1119,6 +1167,7 @@ pub const AGENTS: &[AgentProfile] = &[
         state_dirs: &["~/.vibe", "~/.config/vibe", "~/.cache/vibe"],
         env: &[],
         engine: None,
+        ui: None,
         config_dir_env: None,
         npm_package: None,
         windows_config: &[WindowsConfig { var: "VIBE_HOME", value: "~/.vibe", granted: "", copy: None, withheld: &[] }],

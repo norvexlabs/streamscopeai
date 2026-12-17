@@ -294,14 +294,14 @@ enum Command {
         command: Vec<String>,
     },
     /// FreeBSD, in a run's jail: pass the jail's loopback port to the egress
-    /// guard's socket (and an engine's probe socket to its port). Not for
-    /// direct use.
+    /// guard's socket, and the host's connections to the `--forward` ports
+    /// (an engine's, forwarded ones) from its stdin. Not for direct use.
     #[command(name = "__jail-relay", hide = true)]
     JailRelay {
         guard: std::path::PathBuf,
         port: u16,
-        #[arg(long, num_args = 2, value_names = ["SOCKET", "PORT"])]
-        engine: Option<Vec<String>>,
+        #[arg(long, value_name = "PORT")]
+        forward: Vec<u16>,
     },
     /// Internal re-exec trampoline: confine this process to the serialized
     /// policy, then exec the client. Not for direct use.
@@ -347,7 +347,7 @@ fn main() {
     match &cli.command {
         Command::Jaild => finish(sandbox::jail_daemon()),
         Command::JailExec { run, command } => finish(sandbox::jail_exec(run, command)),
-        Command::JailRelay { guard, port, engine } => finish(sandbox::jail_relay(guard, *port, engine.as_deref())),
+        Command::JailRelay { guard, port, forward } => finish(sandbox::jail_relay(guard, *port, forward)),
         Command::SandboxInit { start_file } => finish(sandbox::podman_init(start_file)),
         Command::SandboxState { start_file } => finish(sandbox::podman_state(start_file)),
         Command::SandboxSweep { root, container_root_uid, container_root_gid } => {

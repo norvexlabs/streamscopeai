@@ -69,9 +69,18 @@ pub fn become_child_subreaper() {
 /// exited, only what it left behind (reparented here by
 /// [`become_child_subreaper`]). SIGTERM, a short grace period, then SIGKILL;
 /// repeated while killing a child reparents its own children here.
+///
+/// Only the run's confined processes are stopped: each carries
+/// `no_new_privs`, which the trampoline sets before anything else and no
+/// descendant can clear. Anything else reparented here — a browser the
+/// system opener started for `--ui` — is the user's, and is left running.
+/// When this process carries the flag itself, every child inherits it and
+/// none can be told apart: all are stopped.
 pub fn reap_orphans() {
+    let all = no_new_privs(std::process::id() as libc::pid_t);
     for _ in 0..8 {
-        let children = children_of(std::process::id());
+        let children: Vec<libc::pid_t> =
+            children_of(std::process::id()).into_iter().filter(|&pid| all || no_new_privs(pid)).collect();
         if children.is_empty() {
             return;
         }
@@ -108,6 +117,13 @@ pub fn reap_orphans() {
             return;
         }
     }
+}
+
+/// Whether `pid` runs with `no_new_privs` set (`NoNewPrivs: 1` in its
+/// `/proc/<pid>/status`).
+fn no_new_privs(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .is_ok_and(|status| status.lines().any(|l| l.split_whitespace().eq(["NoNewPrivs:", "1"])))
 }
 
 /// The pids whose parent is `ppid`, read from `/proc/<pid>/stat`.
@@ -656,6 +672,7 @@ mod learn_tests {
         let home = PathBuf::from("/home/u");
         let scratch = PathBuf::from("/home/u/.cache/streamscopeai/tmp/42-ab");
         let spec = LaunchSpec {
+            forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
             project_root: home.join("proj"),
@@ -710,6 +727,7 @@ mod learn_tests {
         for agent in profiles::AGENTS {
             for command in agent.names {
                 let spec = LaunchSpec {
+                    forward: Vec::new(),
                     command: command.to_string(),
                     args: vec![],
                     project_root: home.join("proj"),
@@ -793,6 +811,7 @@ mod learn_tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("proj")).unwrap();
         let spec = LaunchSpec {
+            forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
             project_root: home.join("proj"),
@@ -839,6 +858,7 @@ mod learn_tests {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
         let spec = LaunchSpec {
+            forward: Vec::new(),
             command: "claude".into(),
             args: vec![],
             project_root: home.join("proj"),
@@ -888,6 +908,7 @@ mod learn_tests {
             state_dirs: &["~/.config/gh", "~/.reviewer"],
             env: &[],
             engine: None,
+            ui: None,
             config_dir_env: None,
             npm_package: None,
             windows_config: &[],
@@ -912,6 +933,7 @@ mod learn_tests {
             home_files: vec![],
         };
         let spec = |tool_clients| LaunchSpec {
+            forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
             project_root: home.join("proj"),
@@ -967,6 +989,7 @@ mod learn_tests {
         std::fs::create_dir_all(home.join(".local/share/uv/python/cpython-3.13")).unwrap();
         for command in ["codex", "opencode", "aider"] {
             let spec = LaunchSpec {
+                forward: Vec::new(),
                 command: command.into(),
                 args: vec![],
                 project_root: home.join("proj"),
@@ -1026,6 +1049,7 @@ mod learn_tests {
         // uv's Pythons made a link onto `~/.ssh`: not granted either; a real one is.
         std::os::unix::fs::symlink(home.join(".ssh"), home.join(".local/share/uv/python")).unwrap();
         let spec = |home: &Path| LaunchSpec {
+            forward: Vec::new(),
             command: "codex".into(),
             args: vec![],
             project_root: home.join("proj"),
@@ -1083,6 +1107,7 @@ mod learn_tests {
         std::fs::write(home.join(".config/configstore/firebase-tools.json"), "{}").unwrap();
         std::fs::write(home.join(".config/gh/hosts.yml"), "oauth_token: t").unwrap();
         let spec = LaunchSpec {
+            forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
             project_root: home.join("proj"),
@@ -1206,8 +1231,9 @@ mod reaper_tests {
         assert_eq!(parent_in_stat("garbage"), None);
     }
 
-    /// A process the launched child leaves running is reparented to the
-    /// subreaper and stopped by `reap_orphans` — the run leaves nothing behind.
+    /// A confined process the launched child leaves running is reparented to
+    /// the subreaper and stopped by `reap_orphans` — the run leaves nothing
+    /// behind — while an unconfined one (a browser `--ui` opened) is left.
     /// The subreaper flag and the reap act on the whole process, so they run in
     /// a re-executed copy of this test binary that runs only
     /// [`subreaper_child`], never beside the harness's other tests.
@@ -1230,17 +1256,44 @@ mod reaper_tests {
         if std::env::var_os("STREAMSCOPE_SUBREAPER_CHILD").is_none() {
             return;
         }
+        use std::os::unix::process::CommandExt;
         become_child_subreaper();
-        // `sh` backgrounds a long sleep and exits at once: the sleep is the orphan.
-        let launched = std::process::Command::new("sh")
-            .args(["-c", "sleep 300 >/dev/null 2>&1 & exit 0"])
-            .status()
-            .unwrap();
-        assert!(launched.success());
-        // Positive control: the orphan reached this process before the reap.
-        assert_eq!(children_of(std::process::id()).len(), 1, "no orphan was reparented here");
+        // `sh` backgrounds a long sleep and exits at once: the sleep is the
+        // orphan. One is confined (`no_new_privs`, as the trampoline sets);
+        // the other stands for a browser the system opener started.
+        let orphan = |confined: bool| {
+            let mut sh = std::process::Command::new("sh");
+            sh.args(["-c", "sleep 300 >/dev/null 2>&1 & exit 0"]);
+            if confined {
+                // SAFETY: prctl in the forked child before exec; no allocation.
+                unsafe {
+                    sh.pre_exec(|| match libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    });
+                }
+            }
+            assert!(sh.status().unwrap().success());
+        };
+        orphan(true);
+        orphan(false);
+        // Positive control: both orphans reached this process before the reap.
+        let before = children_of(std::process::id());
+        assert_eq!(before.len(), 2, "the orphans were not reparented here");
         reap_orphans();
-        assert!(children_of(std::process::id()).is_empty(), "an orphan survived the reap");
+        let left = children_of(std::process::id());
+        // A process that has the flag itself cannot tell its children apart.
+        if no_new_privs(std::process::id() as libc::pid_t) {
+            assert!(left.is_empty(), "an orphan survived the reap");
+            return;
+        }
+        assert_eq!(left.len(), 1, "the reap stopped the browser's stand-in, or left a confined orphan");
+        assert!(!no_new_privs(left[0]), "a confined orphan survived the reap");
+        // SAFETY: kill(2) and waitpid on our own child.
+        unsafe {
+            libc::kill(left[0], libc::SIGKILL);
+            libc::waitpid(left[0], std::ptr::null_mut(), 0);
+        }
     }
 }
 

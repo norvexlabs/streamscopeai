@@ -48,8 +48,12 @@ const REFUSED_KEYS: &[(&str, &str)] = &[
 /// `devcontainer.json` keys read but not acted on, and what the user is told.
 const IGNORED_KEYS: &[(&str, &str)] = &[
     ("initializeCommand", "never runs: it would run on the host"),
-    ("forwardPorts", "is not forwarded by this version"),
-    ("appPort", "is not forwarded by this version"),
+    (
+        "forwardPorts",
+        "is not forwarded: list the ports in .streamscopeai/sandbox.json `forward`, or pass `--forward` (the agent can edit \
+         this file, not that one)",
+    ),
+    ("appPort", "is not forwarded: list the ports in .streamscopeai/sandbox.json `forward`, or pass `--forward`"),
     ("overrideCommand", "is not applied: the sandbox starts the agent itself"),
     ("userEnvProbe", "is not applied"),
 ];
@@ -87,6 +91,11 @@ struct SandboxFile {
     /// file all the same.
     #[cfg_attr(not(test), allow(dead_code, reason = "read by the run's network choice, not here"))]
     network: Option<String>,
+    /// Read for every tier by the run
+    /// (`crate::commands::project_network::project_sandbox`); a key of the
+    /// file all the same.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by the run's forwards, not here"))]
+    forward: Option<Vec<u16>>,
     memory: Option<String>,
     cpus: Option<f64>,
     pids: Option<u32>,
@@ -728,6 +737,15 @@ mod tests {
     }
 
     #[test]
+    fn forward_is_a_key_of_the_file_and_a_sandbox_holding_only_it_names_no_image() {
+        let ports = |entry: &str| default_sandbox(&example(entry)).unwrap().forward;
+        assert_eq!(ports(r#"{"image": "a", "forward": [5173, 8000]}"#), Some(vec![5173, 8000]));
+        assert_eq!(ports(r#"{"image": "a"}"#), None);
+        assert!(default_sandbox(&example(r#"{"image": "a", "forward": [65536]}"#)).is_err(), "a port fits 16 bits");
+        assert!(resolve(Path::new("/p"), &example(r#"{"forward": [5173]}"#), &no_file).unwrap().is_none());
+    }
+
+    #[test]
     fn network_names_a_profile_and_a_sandbox_holding_only_it_names_no_image() {
         let named = |entry: &str| default_sandbox(&example(entry)).unwrap().network;
         assert_eq!(named(r#"{"image": "a", "network": "corp-dev"}"#).as_deref(), Some("corp-dev"));
@@ -962,9 +980,15 @@ mod tests {
 
     #[test]
     fn a_key_acted_on_elsewhere_is_named_in_a_note() {
-        let c = resolve_entry(Path::new("/p"), DC, &with(r#"{"image": "a", "forwardPorts": [3000], "initializeCommand": "x"}"#)).unwrap();
-        assert_eq!(c.notes.len(), 2, "{:?}", c.notes);
-        assert!(c.notes.iter().any(|n| n.contains("`forwardPorts`")) && c.notes.iter().any(|n| n.contains("`initializeCommand`")));
+        let c = resolve_entry(
+            Path::new("/p"),
+            DC,
+            &with(r#"{"image": "a", "forwardPorts": [3000], "appPort": 8000, "initializeCommand": "x"}"#),
+        )
+        .unwrap();
+        assert_eq!(c.notes.len(), 3, "{:?}", c.notes);
+        assert!(c.notes.iter().any(|n| n.contains("`forwardPorts` is not forwarded") && n.contains("sandbox.json `forward`")));
+        assert!(c.notes.iter().any(|n| n.contains("`appPort`")) && c.notes.iter().any(|n| n.contains("`initializeCommand`")));
     }
 
     #[test]

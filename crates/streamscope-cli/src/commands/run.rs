@@ -31,10 +31,13 @@ pub struct RunArgs {
     /// Gateway to use when several are provisioned in this project (origin or origin#slug).
     #[arg(long)]
     pub host: Option<String>,
-    /// Sandbox backend: auto (default), native (in-process), docker (a rootless
-    /// Podman container, Linux), learn, off.
-    #[arg(long, default_value = "auto")]
-    pub sandbox: String,
+    /// Sandbox backend: auto, native (in-process), docker (a rootless
+    /// Podman container, Linux), learn, off. Without it: your default (`ssai
+    /// sandbox default`), else auto — on Linux the docker sandbox for a
+    /// project whose sandbox.json declares a container and that already ran
+    /// in it here, the native sandbox otherwise.
+    #[arg(long)]
+    pub sandbox: Option<String>,
     /// The network profile: what the sandbox may reach besides the gateway —
     /// `workspace` (the workspace's), `gateway` (the gateway only), one of
     /// your administrator's presets, one of your own (`network.json`) or one
@@ -65,13 +68,25 @@ pub struct RunArgs {
     /// elsewhere.
     #[arg(long)]
     pub private_root: bool,
+    /// Open a server the sandbox runs (a dev server, an app preview) in your
+    /// browser at http://127.0.0.1:<port> while the run lasts: the same
+    /// port on this computer reaches the port in the sandbox. Repeat it, or
+    /// list several (`--forward 5173,8000`); adds to the project's
+    /// sandbox.json `forward`.
+    #[arg(long, value_name = "PORT", value_delimiter = ',')]
+    pub forward: Vec<u16>,
+    /// Open the client's web UI instead of its terminal: its server runs in
+    /// the sandbox, your browser is signed in to it, and Ctrl-C stops it
+    /// (OpenCode).
+    #[arg(long)]
+    pub ui: bool,
     /// Arguments forwarded verbatim to the client (everything after `--`).
     #[arg(last = true)]
     pub client_args: Vec<String>,
 }
 
 pub async fn run(args: RunArgs) -> Result<()> {
-    let choice = SandboxChoice::parse(&args.sandbox)?;
+    let flag = args.sandbox.as_deref().map(SandboxChoice::parse).transpose()?;
 
     // Resolve which client to launch, its egress allowlist, and the directory
     // to confine read-write. Looks in the project manifest first, then the
@@ -94,16 +109,41 @@ pub async fn run(args: RunArgs) -> Result<()> {
             resolved.client_id
         );
     }
+    // The sandbox: `--sandbox`, else the stored default (read only then: a
+    // file that does not read stops no run naming its sandbox), else `auto`.
+    let stored = match flag {
+        Some(_) => None,
+        None => crate::state::SettingsFile::load_at(&crate::state::SettingsFile::path()?)?.sandbox,
+    };
+    let docker_tier = access.as_ref().is_none_or(|a| a.sandbox.settings.docker_tier);
+    // A run naming its network profile (`--network`) gets past a project
+    // file that does not read, as it always has: such a file then gives it
+    // no forward and no container.
+    let lenient = args.network.is_some();
+    // Read once, by `auto` (when it decides) or for the forwards below.
+    let mut keys: Option<super::project_network::ProjectSandbox> = None;
+    let picked = sandbox::resolve_choice(
+        flag,
+        stored,
+        || {
+            let read = project_keys(&resolved.confine_root, lenient)?;
+            let facts = auto_facts(&resolved.confine_root, &read, docker_tier, args.ui);
+            keys = Some(read);
+            facts
+        },
+        podman_usable,
+    )?;
+    let choice = picked.choice;
     // `learn` leaves the filesystem unconfined, so a required sandbox refuses
     // it with `off`.
     // A system with no sandbox backend can meet neither requirement: say so
     // rather than point at a mode it does not have.
-    let has_sandbox = cfg!(any(target_os = "linux", target_os = "macos", windows));
+    let has_sandbox = cfg!(any(target_os = "linux", target_os = "macos", windows, target_os = "freebsd"));
     if access.as_ref().is_some_and(|a| a.sandbox.settings.require_sandbox) {
         if !has_sandbox {
             bail!(
                 "your administrator requires the sandbox for this workspace, and this system has none (the \
-                 sandbox runs on Linux, macOS and Windows) — `ssai run` cannot launch a tool here"
+                 sandbox runs on Linux, macOS, Windows and FreeBSD) — `ssai run` cannot launch a tool here"
             );
         }
         if matches!(choice, SandboxChoice::Off | SandboxChoice::Learn) {
@@ -113,9 +153,17 @@ pub async fn run(args: RunArgs) -> Result<()> {
             );
         }
     }
-    if choice == SandboxChoice::Docker && access.as_ref().is_some_and(|a| !a.sandbox.settings.docker_tier) {
+    // `auto` picks docker only where the workspace allows it: this refuses a
+    // docker the developer named (`--sandbox` or the stored default).
+    if choice == SandboxChoice::Docker && !docker_tier {
         if !has_sandbox {
             bail!("your administrator does not allow the docker sandbox for this workspace, and this system has no other sandbox — use `--sandbox off`");
+        }
+        if picked.from == sandbox::ChoiceFrom::Default {
+            bail!(
+                "your default sandbox is docker, and your administrator does not allow it for this workspace — \
+                 run with `--sandbox native`, or change your default: ssai sandbox default auto"
+            );
         }
         bail!(
             "your administrator does not allow the docker sandbox for this workspace — run with \
@@ -173,7 +221,23 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let proxy_origins = resolved.proxy_origins;
     let project_root = resolved.confine_root;
 
-    let tier = sandbox::select_tier(choice)?;
+    let tier = match sandbox::select_tier(choice) {
+        Err(e) if picked.from == sandbox::ChoiceFrom::Default => {
+            return Err(e.context(format!(
+                "your default sandbox is {} — `ssai sandbox default` changes it",
+                stored.map_or("auto", crate::state::DefaultSandbox::name)
+            )));
+        }
+        tier => tier?,
+    };
+    match &picked.why {
+        Some(why @ sandbox::AutoWhy::Container) => crate::ui::ssai(format_args!("{}", why.line(&resolved.client_id))),
+        Some(why) => crate::ui::note("", why.line(&resolved.client_id)),
+        None => {}
+    }
+    if args.ui {
+        sandbox::ui_refusal(&command, &args.client_args, tier)?;
+    }
 
     // For a client whose user config outranks a project's, the project config
     // dir as its user config dir, for the invocations a server of the run's
@@ -275,7 +339,26 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // resolves before matching. Canonicalize cwd so a `cd` through a symlinked
     // directory before `ssai run` doesn't silently misenforce.
     let cwd = cwd_or_friendly_error().and_then(resolve_real_root)?;
+    // The ports the run forwards: `--forward`, then the project's.
+    for &port in &args.forward {
+        sandbox::forward::check_port(port, "--forward")?;
+    }
+    let project_forward = match tier {
+        // Neither has anything to forward (the computer's own loopback),
+        // and neither reads the project's file: a learn run never has.
+        sandbox::Tier::Off | sandbox::Tier::Learn => Vec::new(),
+        _ => match keys.take() {
+            Some(read) => read.forward,
+            None => project_keys(&project_root, lenient)?.forward,
+        },
+    };
+    let forward = sandbox::forward::merge([
+        (sandbox::forward::ForwardFrom::Flag, args.forward.clone()),
+        (sandbox::forward::ForwardFrom::Project, project_forward),
+    ]);
+    sandbox::forward::check_count(&forward)?;
     let spec = LaunchSpec {
+        forward,
         command,
         args: client_args,
         project_root,
@@ -310,7 +393,18 @@ pub async fn run(args: RunArgs) -> Result<()> {
         }
     }
 
-    let code = sandbox::launch(spec, tier, crate::ui::verbose()).await?;
+    let launched = sandbox::launch(spec, tier, crate::ui::verbose(), args.ui).await;
+    // A docker sandbox `auto` picked that refuses (its image changed since
+    // the last prepare, say) says how it was picked and the way past it.
+    let code = match launched {
+        Err(e) if picked.from == sandbox::ChoiceFrom::Auto && tier == sandbox::Tier::Docker => {
+            return Err(e.context(
+                "the docker sandbox was picked because the project declares a container and ran in it here — \
+                 `--sandbox native` runs without it",
+            ));
+        }
+        launched => launched?,
+    };
     // After the tool has exited: until then the sandbox runs this very file.
     daily_update_check(&host_key).await;
     std::process::exit(code);
@@ -495,6 +589,60 @@ fn resolve_client(client: &str, host: Option<&str>) -> Result<ResolvedClient> {
          Provision it first: ssai provision [--local] --client {client}",
         if provisioned.is_empty() { "none".to_string() } else { provisioned.join(", ") }
     )
+}
+
+/// The project's `sandbox.json` keys every tier reads. A file that does not
+/// read refuses the run, unless the run names its network profile
+/// (`lenient`, `--network`): it then reads as no forward and no container,
+/// said once — as `--network` has always got a run past the file.
+fn project_keys(root: &Path, lenient: bool) -> Result<super::project_network::ProjectSandbox> {
+    match super::project_network::project_sandbox(root) {
+        Err(e) if lenient => {
+            crate::say!(warn, "{e:#} — this run names its network profile, so it reads no `forward` and no container from the file");
+            Ok(Default::default())
+        }
+        read => read,
+    }
+}
+
+/// What `auto` reads for a run confined to `root`, its project's file read
+/// as `keys`, in a workspace whose `docker_tier` is `docker_tier`, opening
+/// the web UI when `ui`. Off Linux nothing is read: the docker sandbox does
+/// not run there.
+pub(crate) fn auto_facts(
+    root: &Path,
+    keys: &super::project_network::ProjectSandbox,
+    docker_tier: bool,
+    ui: bool,
+) -> Result<sandbox::AutoFacts> {
+    #[cfg(target_os = "linux")]
+    {
+        let declares_container = keys.declares_container;
+        Ok(sandbox::AutoFacts {
+            linux: true,
+            declares_container,
+            docker_record: declares_container && sandbox::docker_record(root)?,
+            docker_tier,
+            ui,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, keys);
+        Ok(sandbox::AutoFacts { linux: false, declares_container: false, docker_record: false, docker_tier, ui })
+    }
+}
+
+/// Whether rootless Podman is usable here, for `auto`.
+pub(crate) fn podman_usable() -> std::result::Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        sandbox::podman_usable()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("the docker sandbox runs on Linux only".to_string())
+    }
 }
 
 /// What `ssai sandbox prepare` prepares for `client`, resolved as `run`

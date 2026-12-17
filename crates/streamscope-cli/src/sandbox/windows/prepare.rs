@@ -831,6 +831,7 @@ mod tests {
         let root = profile.join("project");
         std::fs::create_dir_all(&root).unwrap();
         let spec = LaunchSpec {
+            forward: Vec::new(),
             command: command.into(),
             args: vec!["--resume".into()],
             project_root: root.clone(),

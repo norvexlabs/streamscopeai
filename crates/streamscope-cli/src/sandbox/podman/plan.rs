@@ -22,6 +22,12 @@ pub const RUN_LABEL: &str = "ai.streamscope.sandbox-run";
 /// the container.
 pub const RUN_MOUNT: &str = "/run/ssai";
 pub const SOCK_MOUNT: &str = "/run/ssai-sock";
+
+/// A forwarded port's socket in the socket dir: init's far end listens on it
+/// inside, the host connects to it ([`super::connect_forward`]).
+pub fn forward_socket(port: u16) -> String {
+    format!("f-{port}.sock")
+}
 /// Where the `ssai` binary is mounted, a file of its own: the container's
 /// init, and `ssai __connect` for git over SSH.
 pub const INIT_BINARY: &str = "/run/ssai-bin/ssai";

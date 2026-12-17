@@ -36,7 +36,7 @@
       ],
       "local_mcp": "config",
       "mcp_disabled": "member",
-      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"openai-completions\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{supports_reasoning}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
+      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"openai-completions\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{#if client_reasoning}}{{supports_reasoning}}{{else}}false{{/if}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
     },
     {
       "kind": "combined",
@@ -67,7 +67,7 @@
       ],
       "local_mcp": "config",
       "mcp_disabled": "member",
-      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"openai-responses\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{supports_reasoning}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
+      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"openai-responses\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{#if client_reasoning}}{{supports_reasoning}}{{else}}false{{/if}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
     },
     {
       "kind": "combined",
@@ -98,7 +98,7 @@
       ],
       "local_mcp": "config",
       "mcp_disabled": "member",
-      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"anthropic-messages\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{supports_reasoning}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
+      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}\",\n      \"api\": \"anthropic-messages\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{#if client_reasoning}}{{supports_reasoning}}{{else}}false{{/if}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
     },
     {
       "kind": "combined",
@@ -129,7 +129,7 @@
       ],
       "local_mcp": "config",
       "mcp_disabled": "member",
-      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}/v1beta\",\n      \"api\": \"google-generative-ai\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{supports_reasoning}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
+      "body": "{\n  \"providers\": {\n    \"streamscope\": {\n      \"name\": \"Streamscope\",\n      \"baseUrl\": \"{{base_url}}/v1beta\",\n      \"api\": \"google-generative-ai\",\n      \"apiKey\": \"{{api_key}}\",\n      \"models\": [\n{{#each routes}}        { \"id\": \"{{model_alias}}\", \"name\": \"{{model_alias}}\", \"reasoning\": {{#if client_reasoning}}{{supports_reasoning}}{{else}}false{{/if}}, \"input\": [\"text\"{{#if supports_vision}}, \"image\"{{/if}}]{{#if context_window}}, \"contextWindow\": {{context_window}}{{/if}}{{#if max_output_tokens}}, \"maxTokens\": {{max_output_tokens}}{{/if}} }{{#unless @last}},{{/unless}}\n{{/each}}      ]\n    }\n  }\n}\n"
     },
     {
       "kind": "mcp",

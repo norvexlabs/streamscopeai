@@ -1,7 +1,6 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages, orphanedRoutes } from '#lib/api-helpers.js';
-  import { REASONING_EFFORTS, isReasoningEffort } from '#lib/reasoningEffort.js';
   import { catalogPatch } from '#lib/catalog-patch.js';
   import type { ModelResponse, ServerResponse, ModelSyncResponse, DiscoveredModel, RemovedModelInfo, CatalogEntry, DownstreamProvider, DownstreamRoute } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
@@ -35,13 +34,10 @@
   import TabbedPage from '#lib/components/page/TabbedPage.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import Modal from '#lib/components/Modal.svelte';
+  import PresetEditor from '#lib/components/PresetEditor.svelte';
   import ImpactModal from '#lib/components/ImpactModal.svelte';
   import FilterInput from '#lib/components/FilterInput.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
-  import TextInput from '#lib/components/forms/TextInput.svelte';
-  import TextArea from '#lib/components/forms/TextArea.svelte';
-  import NumberInput from '#lib/components/forms/NumberInput.svelte';
-  import FormField from '#lib/components/forms/FormField.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import { goto } from '$app/navigation';
   import { thref } from '#lib/tenant.js';
@@ -164,32 +160,8 @@
   let presetsList = $state<PresetResponse[]>([]);
   let presetsLoading = $state(false);
   let showPresetForm = $state(false);
-  let editingPresetId = $state<string | null>(null);
-  let presetName = $state('');
-  let presetError = $state('');
-  let savingPreset = $state(false);
-  // Structured preset-form fields. Each is set-or-omit: `undefined` / empty means
-  // the key is absent from the emitted native fragment (= passthrough). The
-  // visible fields are chosen by the model's resolved protocol; on save they are
-  // reassembled into that protocol's native partial body (formToSettings), and on
-  // edit they are populated from the stored settings (settingsToForm) with any
-  // unrecognized keys surfaced in the Advanced raw editor.
-  type PresetProtocol = 'chat_completions' | 'responses' | 'anthropic_messages' | 'google_gemini';
-  let pTemperature = $state<number | undefined>(undefined);
-  let pTopP = $state<number | undefined>(undefined);
-  let pTopK = $state<number | undefined>(undefined); // chat_completions / anthropic / gemini
-  let pMinP = $state<number | undefined>(undefined); // chat_completions (vLLM/Ollama sampling)
-  let pSeed = $state<number | undefined>(undefined); // chat_completions
-  let pFreqPenalty = $state<number | undefined>(undefined);
-  let pPresPenalty = $state<number | undefined>(undefined);
-  let pMaxTokens = $state<number | undefined>(undefined);
-  let pStop = $state(''); // comma-separated → stop / stop_sequences / stopSequences
-  let pReasoning = $state(''); // '' | low | medium | high (chat_completions + responses)
-  let pThinking = $state(''); // '' (inherit) | enabled | adaptive | disabled (anthropic)
-  let pThinkingBudget = $state<number | undefined>(undefined);
-  let pIncludeThoughts = $state(false); // gemini thinkingConfig.includeThoughts
-  let pAdvanced = $state(''); // raw JSON for native extras / unrecognized keys
-  let pAdvancedOpen = $state(false);
+  // The preset the editor is open on (`null` with the form shown: a new one).
+  let editingPreset = $state<PresetResponse | null>(null);
   // Comma-separated; parsed into a string[] at save time.
   let routeTags = $state('');
   let routeDefaultForTags = $state('');
@@ -789,7 +761,7 @@
     presetsModel = model;
     showPresetsModal = true;
     showPresetForm = false;
-    presetError = '';
+    editingPreset = null;
     await loadPresets();
   }
 
@@ -803,248 +775,27 @@
     presetsLoading = false;
   }
 
-  // The model's effective protocol drives which preset fields are shown and how
-  // they serialize. The model column may be NULL (inherits the server's format).
-  function presetProtocol(): PresetProtocol {
-    const fmt =
-      presetsModel?.upstream_api_format ||
-      servers.find((s) => s.id === presetsModel?.server_id)?.upstream_api_format ||
-      'chat_completions';
-    return (['responses', 'anthropic_messages', 'google_gemini'].includes(fmt)
-      ? fmt
-      : 'chat_completions') as PresetProtocol;
-  }
-
-  const csvToArr = (s: string): string[] => s.split(',').map((t) => t.trim()).filter(Boolean);
-  const arrToCsv = (v: unknown): string => (Array.isArray(v) ? v.map((x) => String(x)).join(', ') : '');
-  const numOr = (v: unknown): number | undefined => (typeof v === 'number' ? v : undefined);
-
-  // Populate the structured fields from a stored settings fragment; anything not
-  // mapped to a known field is left in the Advanced raw editor (lossless).
-  function settingsToForm(settings: Record<string, unknown>, protocol: PresetProtocol) {
-    pTemperature = pTopP = pTopK = pMinP = pSeed = pFreqPenalty = pPresPenalty = pMaxTokens = pThinkingBudget = undefined;
-    pStop = pReasoning = pThinking = pAdvanced = '';
-    pIncludeThoughts = false;
-    pAdvancedOpen = false;
-
-    const rest: Record<string, unknown> = { ...settings };
-    const take = (k: string): unknown => {
-      const v = rest[k];
-      delete rest[k];
-      return v;
-    };
-
-    if (protocol === 'google_gemini') {
-      const gc: Record<string, unknown> =
-        rest.generationConfig && typeof rest.generationConfig === 'object'
-          ? { ...(rest.generationConfig as Record<string, unknown>) }
-          : {};
-      delete rest.generationConfig;
-      const gtake = (k: string): unknown => {
-        const v = gc[k];
-        delete gc[k];
-        return v;
-      };
-      pTemperature = numOr(gtake('temperature'));
-      pTopP = numOr(gtake('topP'));
-      pTopK = numOr(gtake('topK'));
-      pMaxTokens = numOr(gtake('maxOutputTokens'));
-      pStop = arrToCsv(gtake('stopSequences'));
-      const tc = gtake('thinkingConfig');
-      if (tc && typeof tc === 'object') {
-        const tcr = { ...(tc as Record<string, unknown>) };
-        pThinkingBudget = numOr(tcr.thinkingBudget);
-        pIncludeThoughts = tcr.includeThoughts === true;
-        if (pThinkingBudget !== undefined || pIncludeThoughts) pThinking = 'enabled';
-        delete tcr.thinkingBudget;
-        delete tcr.includeThoughts;
-        if (Object.keys(tcr).length) gc.thinkingConfig = tcr;
-      }
-      if (Object.keys(gc).length) rest.generationConfig = gc;
-    } else {
-      pTemperature = numOr(take('temperature'));
-      pTopP = numOr(take('top_p'));
-      pMaxTokens = numOr(take(protocol === 'responses' ? 'max_output_tokens' : 'max_tokens'));
-      if (protocol === 'anthropic_messages') {
-        pTopK = numOr(take('top_k'));
-        pStop = arrToCsv(take('stop_sequences'));
-        const th = take('thinking');
-        if (th && typeof th === 'object') {
-          const thr = th as Record<string, unknown>;
-          pThinking =
-            thr.type === 'disabled' ? 'disabled'
-            : thr.type === 'adaptive' ? 'adaptive'
-            : thr.type === 'enabled' ? 'enabled'
-            : '';
-          pThinkingBudget = numOr(thr.budget_tokens);
-        }
-      } else if (protocol === 'responses') {
-        const r = take('reasoning');
-        if (r && typeof r === 'object') {
-          const rr = { ...(r as Record<string, unknown>) };
-          // Only an effort the picker lists moves into it; any other value
-          // stays in Advanced, where it is shown and kept as written.
-          if (isReasoningEffort(rr.effort)) {
-            pReasoning = rr.effort;
-            delete rr.effort;
-          }
-          // Surface any sibling reasoning keys (e.g. `summary`) in Advanced so
-          // they round-trip; deep-merged back under `reasoning` on save.
-          if (Object.keys(rr).length) rest.reasoning = rr;
-        }
-      } else {
-        // chat_completions (OpenAI + OpenAI-compatible: vLLM/Ollama/…). top_k/min_p
-        // aren't in OpenAI's spec but every compatible open-model server accepts them.
-        pTopK = numOr(take('top_k'));
-        pMinP = numOr(take('min_p'));
-        pSeed = numOr(take('seed'));
-        pFreqPenalty = numOr(take('frequency_penalty'));
-        pPresPenalty = numOr(take('presence_penalty'));
-        pStop = arrToCsv(take('stop'));
-        // Only an effort the picker lists moves into it; any other value stays
-        // in Advanced, where it is shown and kept as written.
-        const effort = rest.reasoning_effort;
-        if (isReasoningEffort(effort)) {
-          pReasoning = effort;
-          delete rest.reasoning_effort;
-        }
-      }
-    }
-
-    if (Object.keys(rest).length) {
-      pAdvanced = JSON.stringify(rest, null, 2);
-      pAdvancedOpen = true;
-    }
-  }
-
-  // Reassemble the structured fields into the protocol's native partial body.
-  // Throws only if the Advanced raw editor holds invalid JSON.
-  function formToSettings(protocol: PresetProtocol): Record<string, unknown> {
-    const out: Record<string, unknown> = {};
-    // A cleared numeric input binds to null (Svelte) — treat null/undefined/NaN as
-    // "omit" so a blank field stays absent from the fragment (= passthrough).
-    const setNum = (obj: Record<string, unknown>, k: string, v: number | undefined) => {
-      if (v != null && !Number.isNaN(v)) obj[k] = v;
-    };
-    const stop = csvToArr(pStop);
-
-    if (protocol === 'google_gemini') {
-      const gc: Record<string, unknown> = {};
-      setNum(gc, 'temperature', pTemperature);
-      setNum(gc, 'topP', pTopP);
-      setNum(gc, 'topK', pTopK);
-      setNum(gc, 'maxOutputTokens', pMaxTokens);
-      if (stop.length) gc.stopSequences = stop;
-      const tc: Record<string, unknown> = {};
-      setNum(tc, 'thinkingBudget', pThinkingBudget);
-      if (pIncludeThoughts) tc.includeThoughts = true;
-      if (Object.keys(tc).length) gc.thinkingConfig = tc;
-      if (Object.keys(gc).length) out.generationConfig = gc;
-    } else {
-      setNum(out, 'temperature', pTemperature);
-      setNum(out, 'top_p', pTopP);
-      if (protocol === 'responses') {
-        setNum(out, 'max_output_tokens', pMaxTokens);
-        if (pReasoning) out.reasoning = { effort: pReasoning };
-      } else if (protocol === 'anthropic_messages') {
-        setNum(out, 'top_k', pTopK);
-        setNum(out, 'max_tokens', pMaxTokens);
-        if (stop.length) out.stop_sequences = stop;
-        if (pThinking === 'enabled') {
-          const t: Record<string, unknown> = { type: 'enabled' };
-          if (pThinkingBudget != null && !Number.isNaN(pThinkingBudget)) t.budget_tokens = pThinkingBudget;
-          out.thinking = t;
-        } else if (pThinking === 'adaptive') {
-          out.thinking = { type: 'adaptive' };
-        } else if (pThinking === 'disabled') {
-          out.thinking = { type: 'disabled' };
-        }
-      } else {
-        setNum(out, 'top_k', pTopK);
-        setNum(out, 'min_p', pMinP);
-        setNum(out, 'seed', pSeed);
-        setNum(out, 'frequency_penalty', pFreqPenalty);
-        setNum(out, 'presence_penalty', pPresPenalty);
-        setNum(out, 'max_tokens', pMaxTokens);
-        if (stop.length) out.stop = stop;
-        if (pReasoning) out.reasoning_effort = pReasoning;
-      }
-    }
-
-    const adv = pAdvanced.trim();
-    if (adv) {
-      const parsed = JSON.parse(adv) as Record<string, unknown>;
-      // Deep-merge so Advanced extras compose with the structured fields under a
-      // shared parent (e.g. `reasoning.summary` beside the form's `reasoning.effort`,
-      // or `generationConfig.*` beside the Gemini fields) instead of clobbering it.
-      deepMergeInto(out, parsed);
-    }
-    return out;
-  }
-
-  // Recursively merge `src` into `target` (plain objects recurse; scalars and
-  // arrays overwrite). Used to overlay the Advanced raw-JSON extras onto the
-  // structured-field output without dropping a co-parented branch.
-  function deepMergeInto(target: Record<string, unknown>, src: Record<string, unknown>) {
-    for (const [k, v] of Object.entries(src)) {
-      const cur = target[k];
-      if (v && typeof v === 'object' && !Array.isArray(v) && cur && typeof cur === 'object' && !Array.isArray(cur)) {
-        deepMergeInto(cur as Record<string, unknown>, v as Record<string, unknown>);
-      } else {
-        target[k] = v;
-      }
-    }
-  }
+  const POSTURE_SUMMARY: Record<PresetResponse['client_posture'], string> = {
+    enforced: 'All parameters enforced',
+    listed: 'Users may set',
+    all: 'Users set everything (values are defaults)',
+  };
 
   function openAddPreset() {
-    editingPresetId = null;
-    presetName = '';
-    settingsToForm({}, presetProtocol());
-    presetError = '';
+    editingPreset = null;
     showPresetForm = true;
   }
 
   function openEditPreset(preset: PresetResponse) {
-    editingPresetId = preset.id;
-    presetName = preset.name;
-    settingsToForm((preset.settings ?? {}) as Record<string, unknown>, presetProtocol());
-    presetError = '';
+    editingPreset = preset;
     showPresetForm = true;
   }
 
-  async function savePreset() {
-    if (!presetsModel) return;
-    presetError = '';
-    // The fragment is genuinely polymorphic JSON; the generated body type is an
-    // empty-object placeholder, so cast it (request body, validated server-side).
-    let settings: Record<string, never>;
-    try {
-      settings = formToSettings(presetProtocol()) as Record<string, never>;
-    } catch {
-      presetError = 'Advanced settings must be valid JSON.';
-      return;
-    }
-    savingPreset = true;
-    try {
-      if (editingPresetId) {
-        const { error: err } = await adminApi.PATCH('/api/v1/admin/upstream-models/{model_id}/presets/{preset_id}', {
-          params: { path: { model_id: presetsModel.id, preset_id: editingPresetId } },
-          body: { name: presetName.trim() || undefined, settings },
-        });
-        if (err) { presetError = extractError(err, 'Failed to save preset'); savingPreset = false; return; }
-      } else {
-        const { error: err } = await adminApi.POST('/api/v1/admin/upstream-models/{model_id}/presets', {
-          params: { path: { model_id: presetsModel.id } },
-          body: { name: presetName.trim(), settings },
-        });
-        if (err) { presetError = extractError(err, 'Failed to create preset'); savingPreset = false; return; }
-      }
-      showPresetForm = false;
-      await loadPresets();
-      toast.success('Preset saved');
-    } finally {
-      savingPreset = false;
-    }
+  async function presetSaved() {
+    showPresetForm = false;
+    editingPreset = null;
+    await loadPresets();
+    toast.success('Preset saved');
   }
 
   async function setDefaultPreset(preset: PresetResponse) {
@@ -3195,140 +2946,25 @@
 
 <!-- ===== Model Presets Modal ===== -->
 {#if showPresetsModal && presetsModel}
-  <Modal open={showPresetsModal} title="Presets — {presetsModel.upstream_model}" onclose={() => { showPresetsModal = false; presetsModel = null; }} maxWidth="max-w-2xl">
+  <Modal open={showPresetsModal} title="Presets — {presetsModel.upstream_model}" onclose={() => { showPresetsModal = false; presetsModel = null; }} maxWidth="max-w-6xl">
     <div class="space-y-4">
       <p class="text-xs text-(--text-secondary)">
-        A preset is how this model is invoked — a partial request body in the model's own protocol
-        (sampling, reasoning/thinking, stop sequences, native extras). The gateway force-merges it
-        onto each request just before it leaves for the upstream. Bind a preset to an alias in the
-        Downstream tab.
+        A preset is how this model is invoked: the values it states for each tuning parameter
+        (reasoning, sampling, output cap) and which of them the client may set. The gateway applies it
+        to each request just before it leaves for the upstream — a parameter the client may not set
+        is replaced or removed. Bind a preset to an alias in the Downstream tab.
       </p>
 
       {#if showPresetForm}
-        {@const proto = presetProtocol()}
-        <div class="border border-(--border) rounded-lg p-4 space-y-4">
-          <div class="flex items-end gap-3">
-            <FormField label="Name" for="preset-name" class="flex-1">
-              <TextInput id="preset-name" bind:value={presetName} placeholder="e.g. non-think" />
-            </FormField>
-            <div class="pb-2">
-              <TagBadge color="neutral">{API_FORMATS.find((f) => f.value === proto)?.label ?? proto}</TagBadge>
-            </div>
-          </div>
-          <p class="text-[11px] text-(--text-secondary)">
-            Fields are this model's native settings. Leave a field blank to pass the request value through untouched.
-          </p>
-          {#if servers.find((s) => s.id === presetsModel?.server_id)?.provider === 'vllm'}
-            <p class="text-[11px] text-(--text-secondary)">
-              vLLM fills a field the request leaves out from the model's own <code>generation_config.json</code>
-              (the model creator's recommended sampling) unless the server was started with
-              <code>--generation-config vllm</code>. Set a field here only to override what clients send.
-            </p>
-          {/if}
-
-          <div class="grid grid-cols-2 gap-3">
-            {#if proto === 'anthropic_messages'}
-              <FormField label="Thinking" for="preset-thinking">
-                <SelectInput id="preset-thinking" bind:value={pThinking}>
-                  <option value="">Inherit / passthrough</option>
-                  <option value="enabled">Enabled (fixed budget)</option>
-                  <option value="adaptive">Adaptive (Claude 4.6+)</option>
-                  <option value="disabled">Disabled</option>
-                </SelectInput>
-              </FormField>
-              {#if pThinking === 'enabled'}
-                <FormField label="Thinking budget (tokens)" for="preset-thinking-budget" help="≥ 1024 and below max output tokens.">
-                  <NumberInput id="preset-thinking-budget" bind:value={pThinkingBudget} min={1024} step={1} placeholder="e.g. 4096" />
-                </FormField>
-              {/if}
-            {/if}
-
-            {#if proto === 'chat_completions' || proto === 'responses'}
-              <FormField label="Reasoning effort" for="preset-effort">
-                <SelectInput id="preset-effort" bind:value={pReasoning}>
-                  <option value="">Inherit / passthrough</option>
-                  {#each REASONING_EFFORTS as effort (effort)}
-                    <option value={effort}>{effort}</option>
-                  {/each}
-                </SelectInput>
-              </FormField>
-            {/if}
-
-            <FormField label="Temperature" for="preset-temp">
-              <NumberInput id="preset-temp" bind:value={pTemperature} min={0} max={proto === 'anthropic_messages' ? 1 : 2} step={0.1} placeholder={proto === 'anthropic_messages' ? '0 – 1' : '0 – 2'} />
-            </FormField>
-            <FormField label="Top P" for="preset-topp">
-              <NumberInput id="preset-topp" bind:value={pTopP} min={0} max={1} step={0.05} placeholder="0 – 1" />
-            </FormField>
-
-            {#if proto !== 'responses'}
-              <FormField label="Top K" for="preset-topk">
-                <NumberInput id="preset-topk" bind:value={pTopK} min={1} step={1} placeholder="≥ 1" />
-              </FormField>
-            {/if}
-
-            {#if proto === 'chat_completions'}
-              <FormField label="Min P" for="preset-minp">
-                <NumberInput id="preset-minp" bind:value={pMinP} min={0} max={1} step={0.01} placeholder="0 – 1" />
-              </FormField>
-              <FormField label="Frequency penalty" for="preset-freq">
-                <NumberInput id="preset-freq" bind:value={pFreqPenalty} min={-2} max={2} step={0.1} placeholder="-2 – 2" />
-              </FormField>
-              <FormField label="Presence penalty" for="preset-pres">
-                <NumberInput id="preset-pres" bind:value={pPresPenalty} min={-2} max={2} step={0.1} placeholder="-2 – 2" />
-              </FormField>
-              <FormField label="Seed" for="preset-seed">
-                <NumberInput id="preset-seed" bind:value={pSeed} step={1} placeholder="deterministic sampling" />
-              </FormField>
-            {/if}
-
-            <FormField label="Max output tokens" for="preset-maxtok">
-              <NumberInput id="preset-maxtok" bind:value={pMaxTokens} min={1} step={1} placeholder="model ceiling" />
-            </FormField>
-
-            {#if proto !== 'responses'}
-              <FormField label="Stop sequences" for="preset-stop" class="col-span-2" help="Comma-separated.">
-                <TextInput id="preset-stop" bind:value={pStop} placeholder="e.g. ###, END" />
-              </FormField>
-            {/if}
-
-            {#if proto === 'google_gemini'}
-              <FormField label="Thinking budget (tokens)" for="preset-gthinking">
-                <NumberInput id="preset-gthinking" bind:value={pThinkingBudget} min={0} step={1} placeholder="0 = off" />
-              </FormField>
-              <label class="flex items-center gap-2 self-end pb-2 text-sm text-(--text-primary)">
-                <input type="checkbox" bind:checked={pIncludeThoughts} class="accent-(--accent)" />
-                Include thoughts
-              </label>
-            {/if}
-          </div>
-
-          <details class="border-t border-(--border) pt-3" bind:open={pAdvancedOpen}>
-            <summary class="cursor-pointer text-xs text-(--text-secondary) hover:text-(--text-primary) select-none">
-              Advanced — native extras (raw JSON)
-            </summary>
-            <div class="mt-2">
-              <TextArea bind:value={pAdvanced} rows={5} mono
-                placeholder={'{\n  "seed": 42\n}'} />
-              <span class="text-[10px] text-(--text-secondary) mt-1 block">
-                Merged on top of the fields above — for native keys the form doesn't expose. Written in this model's protocol{#if proto === 'google_gemini'} (nest sampling extras under <code>generationConfig</code>){/if}.
-              </span>
-            </div>
-          </details>
-
-          {#if presetError}
-            <div class="flex items-start gap-2 px-3 py-2 bg-(--error)/10 border border-(--error) rounded-lg">
-              <span class="shrink-0 mt-0.5"><Icon name="errorCircle" size="sm" tone="error" /></span>
-              <p class="text-sm text-(--error)">{presetError}</p>
-            </div>
-          {/if}
-          <div class="flex justify-end gap-2">
-            <button onclick={() => { showPresetForm = false; presetError = ''; }} class="px-3 py-1.5 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
-            <button onclick={savePreset} disabled={savingPreset} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50 transition-colors">
-              {savingPreset ? 'Saving…' : editingPresetId ? 'Update preset' : 'Add preset'}
-            </button>
-          </div>
-        </div>
+        {#key editingPreset?.id ?? 'new'}
+          <PresetEditor
+            modelId={presetsModel.id}
+            preset={editingPreset}
+            vllm={servers.find((s) => s.id === presetsModel?.server_id)?.provider === 'vllm'}
+            onsaved={presetSaved}
+            oncancel={() => { showPresetForm = false; editingPreset = null; }}
+          />
+        {/key}
       {:else}
         <div class="flex justify-end">
           <button onclick={openAddPreset} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium transition-colors">+ Add preset</button>
@@ -3349,6 +2985,7 @@
                   {#if preset.is_default}<TagBadge color="teal">default</TagBadge>{/if}
                 </div>
                 <span class="text-[11px] text-(--text-secondary) font-mono truncate block">{presetSummary(preset.settings)}</span>
+                <span class="text-[11px] text-(--text-tertiary) block">{POSTURE_SUMMARY[preset.client_posture]}{#if preset.client_posture === 'listed'}: {preset.client_params.join(', ')}{/if}</span>
               </div>
               <div class="flex items-center gap-3 shrink-0">
                 {#if !preset.is_default}

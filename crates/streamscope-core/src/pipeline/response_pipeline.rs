@@ -788,11 +788,21 @@ pub struct SubstitutionForward {
     /// against the SSE endpoint and the JSON body parser would see SSE
     /// frames it can't decode.
     pub is_streaming: bool,
-    /// The target's resolved invocation preset (native fragment). Force-merged
-    /// onto every re-issued round's body so the preset keeps applying across the
-    /// whole substitution agent loop, not just the first forward. `Null`/empty
-    /// = passthrough.
-    pub preset_settings: serde_json::Value,
+    /// The target's resolved invocation preset, applied to every re-issued
+    /// round's body so it keeps applying across the whole substitution agent
+    /// loop, not just the first forward; and the target's reasoning gate it
+    /// reads.
+    pub preset: crate::proxy::preset::Preset,
+    pub accepts_reasoning: bool,
+    /// The parameters the client's own request set (`preset::knobs_sent`),
+    /// read on the first forward: a round's body is re-rendered, so its
+    /// fields are not all the client's.
+    pub client_knobs: std::collections::BTreeSet<crate::proxy::preset::Knob>,
+    /// What applying the preset changed on the rounds re-issued so far, not
+    /// yet on the row — seeded with the first forward's blocks (already on
+    /// it), so a round records only what it changed differently. Taken by the
+    /// loop after each round onto the row's injection blocks.
+    pub preset_blocks: std::sync::Arc<std::sync::Mutex<PresetBlocks>>,
     /// The target's Chat dialect and reasoning gate: each round's body is
     /// conformed as the first forward's was, after the preset.
     pub chat_dialect: crate::api::mistral::ChatDialect,
@@ -823,7 +833,40 @@ impl std::fmt::Debug for SubstitutionForward {
     }
 }
 
+/// The preset's blocks across a substitution loop: every one recorded so far,
+/// and those not yet taken onto the row.
+#[derive(Default)]
+pub struct PresetBlocks {
+    seen: Vec<crate::proxy::content::InjectionBlock>,
+    pending: Vec<crate::proxy::content::InjectionBlock>,
+}
+
+impl PresetBlocks {
+    /// Seeded with what is already on the row (the first forward's blocks).
+    pub fn recorded(blocks: Vec<crate::proxy::content::InjectionBlock>) -> Self {
+        PresetBlocks { seen: blocks, pending: Vec::new() }
+    }
+
+    fn add(&mut self, blocks: Vec<crate::proxy::content::InjectionBlock>) {
+        for b in blocks {
+            let same = |r: &crate::proxy::content::InjectionBlock| {
+                r.transform == b.transform && r.field == b.field && r.action == b.action && r.content == b.content
+            };
+            if !self.seen.iter().any(same) {
+                self.seen.push(b.clone());
+                self.pending.push(b);
+            }
+        }
+    }
+}
+
 impl SubstitutionForward {
+    /// What applying the preset changed on the rounds re-issued since the last
+    /// call that the row does not hold yet.
+    pub fn take_preset_blocks(&self) -> Vec<crate::proxy::content::InjectionBlock> {
+        self.preset_blocks.lock().map(|mut p| std::mem::take(&mut p.pending)).unwrap_or_default()
+    }
+
     /// The `upstream_adapted` badge for what conforming the rounds re-issued
     /// since the last call changed, if anything.
     pub fn take_adapted(&self) -> Option<crate::audit::badge::AuditBadge> {
@@ -840,18 +883,19 @@ impl SubstitutionForward {
     /// `reqwest::Response` for the next round.
     pub async fn forward(&self, body: Bytes) -> Result<reqwest::Response, AppError> {
         // Re-apply the invocation preset to each round's body — the agent loop
-        // re-serialises `api_request` without the merge, so without this the
-        // preset would silently stop applying after the first forward.
-        let body = if self.preset_settings.as_object().is_some_and(|o| !o.is_empty()) {
-            match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(mut v) => {
-                    crate::proxy::json_merge::json_force_merge(&mut v, &self.preset_settings);
-                    serde_json::to_vec(&v).map(Bytes::from).unwrap_or(body)
-                }
-                Err(_) => body,
-            }
-        } else {
+        // re-serialises `api_request` without it, so without this the preset
+        // would silently stop applying after the first forward. A round the
+        // preset cannot be applied to is refused, never sent without it.
+        let body = if self.preset.is_passthrough() {
             body
+        } else {
+            let (b, blocks) =
+                crate::proxy::preset::apply_to_bytes(&self.preset, &body, self.api_version, self.accepts_reasoning, &self.client_knobs)
+                    .map_err(|_| AppError::Internal("the route's preset could not be applied".into()))?;
+            if let Ok(mut recorded) = self.preset_blocks.lock() {
+                recorded.add(blocks);
+            }
+            b
         };
         // The class, in this target's own dialect. One function does it here and
         // on the first forward, so the two cannot drift.
@@ -2596,6 +2640,12 @@ impl ResponsePipeline {
             if let Some(b) = fwd.take_adapted() {
                 local_state.badges.add(b);
             }
+            let preset_blocks = fwd.take_preset_blocks();
+            if !preset_blocks.is_empty()
+                && let Some(acc) = &mut accumulator
+            {
+                acc.injection_blocks.extend(preset_blocks);
+            }
             if let Some(g) = guardrail_outcome {
                 if let Some(acc) = &mut accumulator {
                     for b in g.badges {
@@ -3606,6 +3656,7 @@ impl ResponsePipeline {
                 if let Some(b) = fwd.take_adapted() {
                     sub_badges.add(b);
                 }
+                sub_injection_blocks.extend(fwd.take_preset_blocks());
                 if let Some(g) = guardrail_outcome {
                     for b in g.badges {
                         sub_badges.add(b);

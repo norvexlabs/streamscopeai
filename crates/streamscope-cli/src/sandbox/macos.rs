@@ -508,6 +508,7 @@ mod tests {
 
     fn sample_spec() -> LaunchSpec {
         LaunchSpec {
+            forward: Vec::new(),
             command: "claude".into(),
             args: vec![],
             project_root: PathBuf::from("/private/tmp/proj"),

@@ -4005,6 +4005,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/upstream-models/{model_id}/preset-parameters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["preset_parameters"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/upstream-models/{model_id}/presets": {
         parameters: {
             query?: never;
@@ -4015,6 +4031,27 @@ export interface paths {
         get: operations["list_presets"];
         put?: never;
         post: operations["create_preset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/upstream-models/{model_id}/presets/actions/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply a draft preset to a request, without saving it — the same validation
+         *     as a save and the same apply as the proxy, so the preview is what a request
+         *     to a route bound to it would become.
+         */
+        post: operations["admin_preview_model_preset"];
         delete?: never;
         options?: never;
         head?: never;
@@ -9452,6 +9489,12 @@ export interface components {
             settings: components["schemas"]["SandboxSettings"];
         };
         /**
+         * @description Which parameters the client may set — the posture's kind; `listed` names
+         *     them in `client_params`.
+         * @enum {string}
+         */
+        ClientPostureKind: "enforced" | "listed" | "all";
+        /**
          * @description A client-config profile loaded from `seeds/client_profiles/<id>.json`.
          *     One profile per client app (Claude Code, OpenCode, Cursor, …); each
          *     carries one or more `templates` covering different downstream protocols
@@ -10572,10 +10615,17 @@ export interface components {
             proxy_base_url?: string | null;
         };
         CreatePresetRequest: {
+            /**
+             * @description The parameters a `listed` posture lets the client set; must be empty
+             *     under any other posture.
+             */
+            client_params?: components["schemas"]["Knob"][];
+            /** @description Which parameters the client may set. Defaults to `enforced`. */
+            client_posture?: components["schemas"]["ClientPostureKind"];
             name: string;
             /**
              * @description Native partial request body. Validated against the model's resolved
-             *     protocol + capability ceiling. Defaults to `{}` (passthrough).
+             *     protocol + capability ceiling. Defaults to `{}` (states nothing).
              */
             settings?: Record<string, never>;
         };
@@ -12639,6 +12689,30 @@ export interface components {
          */
         FetchProvider: "builtin";
         /**
+         * @description The value one field of a parameter takes, as the validator checks it and
+         *     the console's form edits it.
+         */
+        FieldKind: {
+            /** Format: double */
+            max: number;
+            /** Format: double */
+            min: number;
+            /** @enum {string} */
+            type: "number";
+        } | {
+            /** Format: int64 */
+            min: number;
+            /** @enum {string} */
+            type: "integer";
+        } | {
+            options: string[];
+            /** @enum {string} */
+            type: "choice";
+        } | {
+            /** @enum {string} */
+            type: "boolean";
+        };
+        /**
          * @description Maps a raw `(tool_name, app_id|mcp_server)` to a canonical `tool_id`,
          *     and per-arg `field` to the wire field + normaliser. Operators register
          *     these per-client so a single rule (`tool_id = read_file`,
@@ -13633,6 +13707,13 @@ export interface components {
                 [key: string]: components["schemas"]["Input"];
             };
         };
+        /**
+         * @description A tuning parameter a preset can state, enforce or leave to the client.
+         *     Append-only: the names are stored (`model_presets.client_params`) and sent
+         *     to edges.
+         * @enum {string}
+         */
+        Knob: "reasoning" | "reasoning_display" | "temperature" | "top_p" | "top_k" | "min_p" | "frequency_penalty" | "presence_penalty" | "max_output" | "seed" | "verbosity" | "service_tier";
         /**
          * @description A destination a client contacts that carries no credential and no content
          *     (a public file it fetches unauthenticated). Named so a capture of the
@@ -16659,6 +16740,10 @@ export interface components {
         OffsetPage_PresetResponse: {
             has_more: boolean;
             items: {
+                /** @description The parameters a `listed` posture lets the client set (empty otherwise). */
+                client_params: components["schemas"]["Knob"][];
+                /** @description Which parameters the client may set. */
+                client_posture: components["schemas"]["ClientPostureKind"];
                 /** Format: date-time */
                 created_at: string;
                 /** Format: uuid */
@@ -17902,6 +17987,12 @@ export interface components {
         };
         /** @enum {string} */
         Op: "glob" | "contains_any" | "contains_word_any" | "regex" | "equals" | "in" | "detector";
+        /**
+         * @description What one parameter becomes on a request — [`Outcome::of`] is the module's
+         *     one rule.
+         * @enum {string}
+         */
+        Outcome: "enforced" | "removed" | "default" | "user";
         PatchEndpointRequest: {
             /**
              * @description Take the endpoint out of traffic (false) or put it back (true). The last
@@ -18750,7 +18841,71 @@ export interface components {
             document: components["schemas"]["ProfileDocument"];
             name: string;
         };
+        PresetParameter: {
+            /** @description The fields the parameter owns on this model's protocol. */
+            fields: components["schemas"]["PresetParameterField"][];
+            knob: components["schemas"]["Knob"];
+            /**
+             * @description The protocol refuses a request without it: a preset must state it or
+             *     let users set it.
+             */
+            required: boolean;
+        };
+        /** @description One request field of a parameter, as the console's form edits it. */
+        PresetParameterField: {
+            kind: components["schemas"]["FieldKind"];
+            /** @description Dotted path from the request body's root. */
+            path: string;
+        };
+        /**
+         * @description The parameters a preset of this model can state, enforce or leave to the
+         *     client — read from the same table the proxy applies.
+         */
+        PresetParameters: {
+            /**
+             * Format: int32
+             * @description The model's output ceiling; a stated cap above it is refused.
+             */
+            max_output_ceiling?: number | null;
+            parameters: components["schemas"]["PresetParameter"][];
+            /** @description The model's upstream protocol: the vocabulary of every field. */
+            protocol: components["schemas"]["ApiVersion"];
+        };
+        PresetPreview: {
+            /** @description Every change the apply made, as the audit records it. */
+            changes: components["schemas"]["InjectionBlock"][];
+            parameters: components["schemas"]["PresetPreviewParameter"][];
+            /** @description Who decides reasoning on a route bound to this preset. */
+            reasoning_control: components["schemas"]["ReasoningControl"];
+        };
+        PresetPreviewParameter: {
+            knob: components["schemas"]["Knob"];
+            outcome: components["schemas"]["Outcome"];
+            /** @description Field → value the upstream receives (only the fields it receives). */
+            received: Record<string, never>;
+            /** @description Field → value the client sent (only the fields it sent). */
+            sent: Record<string, never>;
+        };
+        /** @description A draft preset to preview against a sample request. */
+        PresetPreviewRequest: {
+            client_params?: components["schemas"]["Knob"][];
+            client_posture: components["schemas"]["ClientPostureKind"];
+            /**
+             * @description The client's request, in the model's protocol. Omitted: a sample that
+             *     sets every parameter.
+             */
+            request?: Record<string, never> | null;
+            /**
+             * @description The draft preset's native partial request body, in the model's
+             *     protocol vocabulary (as `CreatePresetRequest.settings`).
+             */
+            settings?: Record<string, never>;
+        };
         PresetResponse: {
+            /** @description The parameters a `listed` posture lets the client set (empty otherwise). */
+            client_params: components["schemas"]["Knob"][];
+            /** @description Which parameters the client may set. */
+            client_posture: components["schemas"]["ClientPostureKind"];
             /** Format: date-time */
             created_at: string;
             /** Format: uuid */
@@ -19519,6 +19674,11 @@ export interface components {
          * @enum {string}
          */
         RcloneConfigFrom: "operator" | "unknown";
+        /**
+         * @description Who decides a route's reasoning — what a client config should offer.
+         * @enum {string}
+         */
+        ReasoningControl: "client" | "gateway" | "none";
         RecentSuggestion: {
             /** Format: date-time */
             created_at: string;
@@ -24635,8 +24795,11 @@ export interface components {
             redirect_uris?: string[] | null;
         };
         UpdatePresetRequest: {
+            /** @description Replaces the parameters a `listed` posture lets the client set. */
+            client_params?: components["schemas"]["Knob"][] | null;
+            client_posture?: components["schemas"]["ClientPostureKind"] | null;
             name?: string | null;
-            /** @description The preset fragment in the target model's native protocol, merged after translation; replaces the stored one. */
+            /** @description The preset fragment in the target model's native protocol; replaces the stored one. */
             settings?: Record<string, never>;
         };
         /**
@@ -42303,6 +42466,47 @@ export interface operations {
             };
         };
     };
+    preset_parameters: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Upstream model ID */
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The parameters a preset of this model can set */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PresetParameters"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Model not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_presets: {
         parameters: {
             query?: never;
@@ -42369,7 +42573,7 @@ export interface operations {
                     "application/json": components["schemas"]["PresetResponse"];
                 };
             };
-            /** @description Invalid settings or duplicate name */
+            /** @description Invalid settings or posture */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -42398,6 +42602,60 @@ export interface operations {
             };
             /** @description A preset with this name already exists for the model */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    admin_preview_model_preset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Upstream model ID */
+                model_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PresetPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description What the draft preset does to the request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PresetPreview"];
+                };
+            };
+            /** @description The draft is not a valid preset */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Model not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -42486,7 +42744,7 @@ export interface operations {
                     "application/json": components["schemas"]["PresetResponse"];
                 };
             };
-            /** @description Invalid settings or duplicate name */
+            /** @description Invalid settings or posture */
             400: {
                 headers: {
                     [name: string]: unknown;

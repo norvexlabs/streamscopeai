@@ -53,7 +53,7 @@ pub const DEFAULT_AGENT_SESSION_COOLDOWN_MINS: i64 = 30;
 /// only text fails loudly with an upstream 4xx instead of silently dropping
 /// the analysis. A model that rejects forced tool choice is handled per call
 /// by the `agent_analysis_call` auto-fallback, and an operator can relax it
-/// per model via a model preset (native vocab, force-merged post-translation).
+/// per model via a model preset (native vocab, applied post-translation).
 pub const AGENT_TOOL_CHOICE: &str = "required";
 
 /// Agent service account email. Stamped onto `gateway_audit.source` /

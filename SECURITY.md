@@ -40,11 +40,14 @@ same key (see the Operator Guide, "The release's OpenTofu package").
 With Docker, and nothing installed, from any directory:
 
 ```bash
-docker run --rm ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
+docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
 sh streamscopeai.sh audit                                          # the latest release
 sh streamscopeai.sh audit --version <version> --fail-on gate       # a given release; exit 1 where our release gate would refuse it
 sh streamscopeai.sh audit --os                                     # the VM appliance's operating system
 ```
+
+`--pull always` fetches the current installer: without it, Docker reuses an installer it kept from
+an earlier run, and that one audits its own, older release (its first line names the release).
 
 It verifies each SBOM's signature, scans every image and the installer against today's
 vulnerability database, and starts with its answer:

@@ -28,6 +28,7 @@ use super::downstream::ClientSlot;
 
 use streamscope_core::auth::virtual_key::{generate_forward_key, generate_virtual_key, hash_key};
 use streamscope_core::api::sse::ApiVersion;
+use streamscope_core::proxy::preset::{Preset, ReasoningControl};
 use streamscope_core::proxy::routing::ModelCapabilities as Caps;
 use streamscope_core::proxy::routing::upstream_api_version_for_provider;
 
@@ -335,6 +336,10 @@ pub async fn list_routes(
         context_window: Option<i32>,
         max_output_tokens: Option<i32>,
         preset_settings: Option<serde_json::Value>,
+        preset_name: Option<String>,
+        preset_posture: Option<String>,
+        preset_client_params: Vec<String>,
+        provider: String,
     }
     // Built once: the catalog join and the live grants are constants.
     static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -351,14 +356,18 @@ pub async fn list_routes(
                COALESCE(m.upstream_api_format, s.upstream_api_format) AS upstream_api_format,
                COALESCE(m.context_window, c.context_window) AS context_window,
                "#, resolved_max_output_sql!("m", "c"), r#" AS max_output_tokens,
-               p.settings AS preset_settings
+               p.settings AS preset_settings,
+               p.name AS preset_name,
+               p.client_posture AS preset_posture,
+               COALESCE(p.client_params, '{}') AS preset_client_params,
+               s.provider
         FROM downstream_routes r
         JOIN downstream_providers dp ON dp.id = r.provider_id
         JOIN upstream_models m ON m.id = r.model_id
         JOIN upstream_servers s ON s.id = m.server_id
 --{catalog_join}
         LEFT JOIN LATERAL (
-            SELECT mp.settings
+            SELECT mp.settings, mp.name, mp.client_posture, mp.client_params
             FROM model_presets mp
             WHERE mp.model_id = m.id
               AND (mp.id = r.preset_id OR (r.preset_id IS NULL AND mp.is_default))
@@ -395,22 +404,27 @@ pub async fn list_routes(
 
     let routes = rows
         .into_iter()
-        .map(|r| PortalRoute {
-            id: r.id,
-            provider_id: r.provider_id,
-            provider_name: r.provider_name,
-            alias: r.alias,
-            upstream_model: r.upstream_model,
-            upstream_api_format: r.upstream_api_format,
-            context_window: r.context_window,
-            // Surface the alias's effective preset cap (proxy force-merges it)
-            // in preference to the model/catalog ceiling.
-            max_output_tokens: r
-                .preset_settings
-                .as_ref()
-                .and_then(streamscope_core::proxy::json_merge::preset_max_output_tokens)
-                .and_then(|v| i32::try_from(v).ok())
-                .or(r.max_output_tokens),
+        .map(|r| {
+            let api = streamscope_core::proxy::routing::upstream_api_version_for_provider(
+                &r.provider,
+                r.upstream_api_format.as_deref(),
+            );
+            let preset = route_preset(r.preset_name.as_deref(), r.preset_settings, r.preset_posture.as_deref(), &r.preset_client_params);
+            PortalRoute {
+                id: r.id,
+                provider_id: r.provider_id,
+                provider_name: r.provider_name,
+                alias: r.alias,
+                upstream_model: r.upstream_model,
+                upstream_api_format: r.upstream_api_format,
+                context_window: r.context_window,
+                // An output cap the alias's preset enforces is its per-call
+                // ceiling, in preference to the model/catalog one.
+                max_output_tokens: preset
+                    .enforced_max_output(api)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .or(r.max_output_tokens),
+            }
         })
         .collect();
     Ok(Json(OffsetPage::from_overfetched(routes, limit, offset)))
@@ -1523,6 +1537,8 @@ pub(crate) async fn populate_template_placeholders(
                 context_window: None,
                 max_output_tokens: None,
                 preset_max_output_tokens: None,
+                // A pass-through: no preset applies, the client's choice stands.
+                reasoning_control: ReasoningControl::Client,
                 tags: Vec::new(),
                 default_for_tags: Vec::new(),
                 client_slots: Vec::new(),
@@ -1953,13 +1969,16 @@ pub(crate) struct ResolvedRoute {
     client_context_window: Option<i32>,
     context_window: Option<i32>,
     max_output_tokens: Option<i32>,
-    /// Output-token cap set by the route's effective preset (its `preset_id`,
-    /// else the model's default preset), in whichever native protocol vocabulary
-    /// it was authored. The proxy force-merges the preset onto every call, so this
-    /// is the alias's real per-call ceiling — it takes precedence over
-    /// `max_output_tokens` (the model's absolute ceiling) when surfaced to client
-    /// configs. `None` for a passthrough preset that sets no cap.
+    /// Output-token cap the route's effective preset (its `preset_id`, else
+    /// the model's default preset) enforces. It is the alias's real per-call
+    /// ceiling — it takes precedence over `max_output_tokens` (the model's
+    /// absolute ceiling) when surfaced to client configs. `None` when the preset
+    /// enforces no cap (a cap the client may change is only a default).
     preset_max_output_tokens: Option<i32>,
+    /// Who decides the alias's reasoning: a client config offers its own
+    /// reasoning choice only when this is `Client`. Folded across the alias's
+    /// targets ([`ReasoningControl::fold`]).
+    reasoning_control: ReasoningControl,
     /// Operator-supplied tag set scoping which clients a route is offered to
     /// (e.g. `["opencode", "claude-code"]`). Quickstart rendering filters by tag
     /// so each client gets only the routes it should see. The reserved tag `"*"`
@@ -1992,6 +2011,17 @@ pub(crate) struct ResolvedRoute {
     resolved_supports_system_messages: bool,
 }
 
+/// A route's effective preset from its lateral-joined row (all `None` when
+/// the model has no preset row: passthrough).
+fn route_preset(
+    name: Option<&str>,
+    settings: Option<serde_json::Value>,
+    posture: Option<&str>,
+    client_params: &[String],
+) -> Preset {
+    Preset::from_parts(name, settings.unwrap_or_else(|| serde_json::json!({})), posture, client_params)
+}
+
 /// Resolve EVERY enabled route under a provider in ONE query — the 3-table join
 /// plus the LATERAL `model_catalog` probe, run once for the whole set rather
 /// than once per route id. Capability resolution mirrors the proxy's
@@ -2012,6 +2042,10 @@ async fn resolve_provider_routes_all(
         context_window: Option<i32>,
         max_output_tokens: Option<i32>,
         preset_settings: Option<serde_json::Value>,
+        preset_name: Option<String>,
+        preset_posture: Option<String>,
+        preset_client_params: Vec<String>,
+        catalog_matched: bool,
         tags: Vec<String>,
         default_for_tags: Vec<String>,
         client_slots: Vec<String>,
@@ -2040,6 +2074,10 @@ async fn resolve_provider_routes_all(
                COALESCE(m.context_window, c.context_window) as context_window,
                "#, resolved_max_output_sql!("m", "c"), r#" as max_output_tokens,
                p.settings as preset_settings,
+               p.name as preset_name,
+               p.client_posture as preset_posture,
+               COALESCE(p.client_params, '{}') as preset_client_params,
+               (c.catalog_match_id IS NOT NULL) as catalog_matched,
                r.tags,
                r.default_for_tags,
                -- The slots of the ALIAS, held by any row of it, disabled ones
@@ -2064,7 +2102,7 @@ async fn resolve_provider_routes_all(
         JOIN upstream_servers s ON s.id = m.server_id
 --{catalog_join}
         LEFT JOIN LATERAL (
-            SELECT mp.settings
+            SELECT mp.settings, mp.name, mp.client_posture, mp.client_params
             FROM model_presets mp
             WHERE mp.model_id = m.id
               AND (mp.id = r.preset_id OR (r.preset_id IS NULL AND mp.is_default))
@@ -2094,6 +2132,16 @@ async fn resolve_provider_routes_all(
             // format, not the stored `Option`.
             let speaks_anthropic_natively =
                 route_speaks_anthropic_natively(&r.provider, r.upstream_api_format.as_deref());
+            let api = streamscope_core::proxy::routing::upstream_api_version_for_provider(
+                &r.provider,
+                r.upstream_api_format.as_deref(),
+            );
+            let preset = route_preset(r.preset_name.as_deref(), r.preset_settings, r.preset_posture.as_deref(), &r.preset_client_params);
+            let supports_reasoning = r.r.unwrap_or(Caps::DEFAULT_REASONING);
+            // Whether the proxy sends this model reasoning: undeclared counts
+            // as yes there, so it does here (`accepts_reasoning`).
+            let accepts_reasoning = streamscope_core::proxy::routing::ModelCapabilities::edge_reasoning_flag(r.r, r.catalog_matched)
+                .unwrap_or(true);
             ResolvedRoute {
             provider_id: r.provider_id,
             provider: r.provider,
@@ -2104,17 +2152,14 @@ async fn resolve_provider_routes_all(
             client_context_window: r.client_context_window,
             context_window: r.context_window,
             max_output_tokens: r.max_output_tokens,
-            preset_max_output_tokens: r
-                .preset_settings
-                .as_ref()
-                .and_then(streamscope_core::proxy::json_merge::preset_max_output_tokens)
-                .and_then(|v| i32::try_from(v).ok()),
+            preset_max_output_tokens: preset.enforced_max_output(api).and_then(|v| i32::try_from(v).ok()),
+            reasoning_control: preset.reasoning_control(api, accepts_reasoning),
             tags: r.tags,
             default_for_tags: r.default_for_tags,
             client_slots: r.client_slots.iter().filter_map(|s| ClientSlot::parse(s)).collect(),
             chat: r.chat,
             resolved_supports_vision: r.v.unwrap_or(Caps::DEFAULT_VISION),
-            resolved_supports_reasoning: r.r.unwrap_or(Caps::DEFAULT_REASONING),
+            resolved_supports_reasoning: supports_reasoning,
             resolved_supports_function_calling: r.f.unwrap_or(Caps::DEFAULT_FUNCTION_CALLING),
             resolved_supports_caching: r.ca.unwrap_or(Caps::DEFAULT_CACHING),
             resolved_supports_audio_input: r.ai.unwrap_or(Caps::DEFAULT_AUDIO_INPUT),
@@ -2177,6 +2222,7 @@ fn fold_failover_targets(routes: Vec<ResolvedRoute>) -> Vec<ResolvedRoute> {
         head.chat &= route.chat;
         head.resolved_supports_vision &= route.resolved_supports_vision;
         head.resolved_supports_reasoning &= route.resolved_supports_reasoning;
+        head.reasoning_control = ReasoningControl::fold(head.reasoning_control, route.reasoning_control);
         head.resolved_supports_function_calling &= route.resolved_supports_function_calling;
         head.resolved_supports_caching &= route.resolved_supports_caching;
         head.resolved_supports_audio_input &= route.resolved_supports_audio_input;
@@ -2199,8 +2245,8 @@ fn fold_failover_targets(routes: Vec<ResolvedRoute>) -> Vec<ResolvedRoute> {
     folded
 }
 
-/// A route's effective per-call output ceiling: the alias's preset cap (the
-/// proxy force-merges it onto every call, so it is the real ceiling), else the
+/// A route's effective per-call output ceiling: the cap the alias's preset
+/// enforces (the proxy writes it on every call, so it is the real ceiling), else the
 /// model/catalog `max_output_tokens`. A non-positive value is not a ceiling and
 /// is treated as unset.
 ///
@@ -2532,8 +2578,8 @@ fn build_route_scope(
     // opencode without `limit.output` falls back to its own default cap. A
     // self-hosted route with no catalog match resolves no value, so fall back to
     // a default.
-    // Precedence: the alias's preset cap (the proxy force-merges it, so it is the
-    // real per-call ceiling) → the model/catalog `max_output_tokens` → the
+    // Precedence: the cap the alias's preset enforces (the proxy writes it on
+    // every call, so it is the real per-call ceiling) → the model/catalog `max_output_tokens` → the
     // default below. Without the preset a preset-only max-output
     // (no upstream/catalog value) would fall through to the 8192 default.
     // The default leaves at least half the upstream's real window free (at least
@@ -2547,6 +2593,11 @@ fn build_route_scope(
     scope.insert("max_output_tokens".into(), Value::Int(max_out));
     scope.insert("supports_vision".into(), Value::Bool(route.resolved_supports_vision));
     scope.insert("supports_reasoning".into(), Value::Bool(route.resolved_supports_reasoning));
+    // Who decides reasoning: a template offers the client's own reasoning
+    // choice only under `client_reasoning`; `gateway_reasoning` means the
+    // route's preset decides it (the client's choice would be replaced).
+    scope.insert("client_reasoning".into(), Value::Bool(route.reasoning_control == ReasoningControl::Client));
+    scope.insert("gateway_reasoning".into(), Value::Bool(route.reasoning_control == ReasoningControl::Gateway));
     scope.insert("supports_function_calling".into(), Value::Bool(route.resolved_supports_function_calling));
     scope.insert("supports_caching".into(), Value::Bool(route.resolved_supports_caching));
     scope.insert("supports_audio_input".into(), Value::Bool(route.resolved_supports_audio_input));
@@ -2653,6 +2704,7 @@ mod tests {
             context_window,
             max_output_tokens,
             preset_max_output_tokens: None,
+            reasoning_control: ReasoningControl::None,
             tags: Vec::new(),
             default_for_tags: Vec::new(),
             client_slots: Vec::new(),
@@ -2902,6 +2954,22 @@ mod tests {
     /// preset-vs-model precedence. Folding the two fields separately and
     /// resolving afterwards takes the winner from one target and the loser from
     /// another, advertising a ceiling no single target actually offers.
+    /// An alias leaves reasoning to the client only if every target does: one
+    /// target whose preset sets reasoning makes the client's choice
+    /// unreliable, so the folded alias is the gateway's.
+    #[test]
+    fn reasoning_control_folds_across_an_aliass_targets() {
+        let with = |alias: &str, rc: ReasoningControl| ResolvedRoute { alias: alias.into(), reasoning_control: rc, ..route(None, None) };
+        let folded = fold_failover_targets(vec![with("a", ReasoningControl::Client), with("a", ReasoningControl::Gateway)]);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].reasoning_control, ReasoningControl::Gateway);
+        let folded = fold_failover_targets(vec![with("a", ReasoningControl::Client), with("a", ReasoningControl::Client)]);
+        assert_eq!(folded[0].reasoning_control, ReasoningControl::Client);
+        // Distinct aliases are not folded together.
+        let separate = fold_failover_targets(vec![with("a", ReasoningControl::Client), with("b", ReasoningControl::Gateway)]);
+        assert_eq!(separate[0].reasoning_control, ReasoningControl::Client);
+    }
+
     #[test]
     fn the_output_ceiling_folds_the_resolved_value_not_its_two_halves() {
         // A is capped at 8192 by its preset; B has no preset and a 1000 ceiling.
@@ -3114,7 +3182,7 @@ mod tests {
         let preset_only = ResolvedRoute { preset_max_output_tokens: Some(65_536), ..route(None, None) };
         assert_eq!(max_out(&preset_only), 65_536);
         // The preset wins over a model/catalog ceiling too (it is the effective
-        // per-call value the proxy force-merges).
+        // per-call value the proxy enforces).
         let preset_over_model =
             ResolvedRoute { preset_max_output_tokens: Some(65_536), ..route(Some(200_000), Some(8192)) };
         assert_eq!(max_out(&preset_over_model), 65_536);

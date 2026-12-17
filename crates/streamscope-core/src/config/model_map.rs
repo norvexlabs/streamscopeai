@@ -234,12 +234,11 @@ pub struct UpstreamModel {
     /// Per-model JSON healing override (None = inherit tenant `healing_enabled`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub healing_enabled: Option<bool>,
-    /// Resolved native invocation preset for this (alias → model) target —
-    /// the model's selected (or default) preset `settings`, a partial request
-    /// body in the model's own protocol vocabulary. Force-merged onto the
-    /// already-translated upstream body by the proxy. `Null`/empty = passthrough.
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub preset_settings: serde_json::Value,
+    /// Resolved invocation preset for this (alias → model) target — the
+    /// route's preset, else the model's default — applied to the
+    /// already-translated upstream body by the proxy. Absent = passthrough.
+    #[serde(default)]
+    pub preset: crate::proxy::preset::Preset,
     /// UUID of the `downstream_routes` row (alias binding) this target came
     /// from. The response cache partitions and flushes by it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -426,7 +425,7 @@ pub fn test_upstream_model(provider: Provider, model: &str) -> UpstreamModel {
         supports_response_schema: None,
         supports_system_messages: None,
         healing_enabled: None,
-        preset_settings: serde_json::Value::Null,
+        preset: crate::proxy::preset::Preset::passthrough(),
         route_id: None,
         cache: None,
         pricing: crate::pricing::Rates::unknown(),

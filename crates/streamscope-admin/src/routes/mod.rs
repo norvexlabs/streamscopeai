@@ -2624,7 +2624,9 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         .route("/models/{id}", patch(upstreams::update_model).delete(upstreams::delete_model))
         .route("/upstream-models/{model_id}/presets", get(model_presets::list_presets).post(model_presets::create_preset))
         .route("/upstream-models/{model_id}/presets/{preset_id}", patch(model_presets::update_preset).delete(model_presets::delete_preset))
+        .route("/upstream-models/{model_id}/presets/actions/preview", post(model_presets::preview_preset))
         .route("/upstream-models/{model_id}/presets/{preset_id}/actions/set-default", post(model_presets::set_default_preset))
+        .route("/upstream-models/{model_id}/preset-parameters", get(model_presets::preset_parameters))
         // Catalog — tenant-scoped collection actions
         .route("/catalog", post(catalog::create_catalog_entry))
         .route("/catalog", get(catalog::list_catalog))
