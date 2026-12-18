@@ -305,9 +305,6 @@ pub struct AutoFacts {
     /// The workspace allows the docker sandbox (unknown counts as allowed,
     /// as it does for `--sandbox docker`).
     pub docker_tier: bool,
-    /// The run opens the tool's web UI (`--ui`), which runs in the native
-    /// sandbox only ([`ui_refusal`]).
-    pub ui: bool,
 }
 
 /// Why `auto` chose as it did for a project that declares a container.
@@ -321,8 +318,6 @@ pub enum AutoWhy {
     NotPrepared,
     /// Native: rootless Podman is not usable (why).
     NoPodman(String),
-    /// Native: the run opens the web UI, which runs in the native sandbox.
-    WebUi,
 }
 
 impl AutoWhy {
@@ -339,8 +334,6 @@ impl AutoWhy {
             Self::NoPodman(why) => {
                 format!("the project declares a container, and rootless Podman is not usable here ({why}) — the native sandbox runs")
             }
-            Self::WebUi => "the project declares a container, and `--ui` runs in the native sandbox — the native sandbox runs"
-                .to_string(),
         }
     }
 }
@@ -385,9 +378,6 @@ pub fn resolve_choice(
     let native = |why| Ok(Resolved { choice: SandboxChoice::Auto, from, why });
     if !facts.linux || !facts.declares_container {
         return native(None);
-    }
-    if facts.ui {
-        return native(Some(AutoWhy::WebUi));
     }
     if !facts.docker_tier {
         return native(Some(AutoWhy::WorkspaceOff));
@@ -735,7 +725,7 @@ async fn launch_tier(mut spec: LaunchSpec, tier: Tier, verbose: bool, ui: bool) 
             launch_confined(spec, verbose, true, ui).await
         }
         #[cfg(target_os = "linux")]
-        Tier::Docker => podman::launch(spec, verbose).await,
+        Tier::Docker => podman::launch(spec, verbose, ui).await,
         #[cfg(not(target_os = "linux"))]
         Tier::Docker => bail!("--sandbox docker runs on Linux only"),
     }
@@ -1246,32 +1236,35 @@ impl EnginePlan {
         let Some(attach_at) = engine.attach_at(&spec.args) else {
             return Ok(None);
         };
-        Self::new(engine, attach_at, &spec.forward).map(Some)
+        Self::new(engine, attach_at, |p| spec.forward.iter().any(|f| f.port == p)).map(Some)
     }
 
     /// The engine that serves `spec`'s client's web UI (`--ui`), whatever
     /// the arguments: a client without one is refused ([`ui_refusal`]).
-    fn for_ui(spec: &LaunchSpec) -> Result<Option<Self>> {
+    /// `reserved`: the ports the sandbox's own plumbing holds where the engine
+    /// listens.
+    fn for_ui(spec: &LaunchSpec, reserved: &[u16]) -> Result<Self> {
         let Some(engine) = profiles::agent_for(&spec.command).filter(|a| a.ui.is_some()).and_then(|a| a.engine) else {
             bail!("{} has no web UI ssai can open", spec.command);
         };
-        Self::new(engine, 0, &spec.forward).map(Some)
+        Self::new(engine, 0, |p| reserved.contains(&p) || spec.forward.iter().any(|f| f.port == p))
     }
 
-    /// `forward`: the run's forwarded ports, which the engine's never is —
-    /// where the sandbox forwards (FreeBSD), a forwarded port is reachable
-    /// from this computer's loopback, which the engine's is only with `--ui`.
-    fn new(spec: &'static profiles::EngineSpec, attach_at: usize, forward: &[forward::Forward]) -> Result<Self> {
+    /// `taken`: the ports the engine's never is — the run's forwarded ones
+    /// (where the sandbox forwards, a forwarded port is reachable from this
+    /// computer's loopback, which the engine's is only with `--ui`), and what
+    /// the sandbox itself holds.
+    fn new(spec: &'static profiles::EngineSpec, attach_at: usize, taken: impl Fn(u16) -> bool) -> Result<Self> {
         // A free loopback port, released for the engine to take. A process that
         // takes it first makes the engine fail to start, which is reported;
         // the readiness probe refuses to attach to anything that is not this
         // engine (see `wait_ready`). The listener is held while the next is
-        // picked, so a forwarded port is never picked twice.
+        // picked, so a taken port is never picked twice.
         let mut held = Vec::new();
         let port = loop {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).context("pick a loopback port for the engine")?;
             let port = listener.local_addr().context("pick a loopback port for the engine")?.port();
-            if !forward.iter().any(|f| f.port == port) {
+            if !taken(port) {
                 break port;
             }
             held.push(listener);
@@ -1329,15 +1322,16 @@ impl EnginePlan {
         vec![(self.spec.secret_env.to_string(), self.secret.clone())]
     }
 
-    /// Wait until the engine answers its readiness probe, or fail with the tail
-    /// of its log when it exits or does not answer in time, or when the run is
-    /// signalled meanwhile. Ready means 401 without a password, then 200 with
+    /// Wait until the engine answers its readiness probe, or fail when `child`
+    /// exits or — for an engine started directly (`Starting::Here`) — it does
+    /// not answer in time, with the tail of its log. A container has no limit:
+    /// the project's own setup commands run before the engine does. Ready means 401 without a password, then 200 with
     /// this run's: a server that took the port first and answers anyone (an
     /// OpenCode engine of the user's, started without a password) is never
     /// attached to — the agent's tools would run in it, outside the sandbox —
     /// and is asked before the password is sent. A process deliberately racing
     /// for the port is out of this guard's scope.
-    async fn wait_ready(&self, child: &mut ConfinedChild, log: &std::path::Path) -> Result<()> {
+    async fn wait_ready(&self, child: &mut ConfinedChild, starting: Starting<'_>) -> Result<()> {
         use base64::Engine as _;
         let auth = base64::engine::general_purpose::STANDARD
             .encode(format!("{}:{}", self.spec.basic_user, self.secret));
@@ -1349,10 +1343,19 @@ impl EnginePlan {
         };
         let with_secret = request(&format!("Authorization: Basic {auth}\r\n"));
         let without = request("");
-        let deadline = tokio::time::Instant::now() + ENGINE_READY_TIMEOUT;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut deadline = Some(tokio::time::Instant::now() + ENGINE_READY_TIMEOUT);
         loop {
             if let Some(status) = child.try_wait()? {
-                bail!("the sandboxed engine exited before it was ready ({status}){}", log_tail(log));
+                match starting {
+                    Starting::Here { log } => {
+                        bail!("the sandboxed engine exited before it was ready ({status}){}", log_tail(log))
+                    }
+                    #[cfg(target_os = "linux")]
+                    Starting::Container { .. } => {
+                        bail!("the container ended before the web UI was ready ({status}) — see its messages above")
+                    }
+                }
             }
             match probe_status(self.port, self.probe_via(), &without).await {
                 // Up and asking for a password: ours only if it takes this run's.
@@ -1371,18 +1374,55 @@ impl EnginePlan {
                 None => {}
                 Some(_) => bail!(
                     "something other than the sandboxed engine answers on 127.0.0.1:{} without a \
-                     password — refusing to attach to it",
-                    self.port
+                     password — refusing to attach to it{}",
+                    self.port,
+                    starting.old_client_hint(self.spec.min_major)
                 ),
             }
-            if tokio::time::Instant::now() >= deadline {
-                bail!(
-                    "the sandboxed engine did not answer within {}s{}",
-                    ENGINE_READY_TIMEOUT.as_secs(),
-                    log_tail(log)
-                );
+            if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                match starting {
+                    Starting::Here { log } => bail!(
+                        "the sandboxed engine did not answer within {}s{}",
+                        ENGINE_READY_TIMEOUT.as_secs(),
+                        log_tail(log)
+                    ),
+                    // Said once.
+                    #[cfg(target_os = "linux")]
+                    Starting::Container { command } => {
+                        deadline = None;
+                        crate::say!(note, "{command}'s web UI is still starting in its container — Ctrl-C stops it");
+                    }
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// What [`EnginePlan::wait_ready`] waits on.
+#[derive(Clone, Copy)]
+enum Starting<'a> {
+    /// The engine, a child of this process writing to `log`.
+    Here { log: &'a Path },
+    /// The container that starts `command`'s engine once the project's setup
+    /// is done; its output is the terminal's.
+    #[cfg(target_os = "linux")]
+    Container { command: &'a str },
+}
+
+impl Starting<'_> {
+    /// What else a server asking for no password may be: a container's client
+    /// is not asked for its version, and one older than the engine's shape
+    /// does not know the password's variable.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn old_client_hint(self, min_major: u32) -> String {
+        match self {
+            Self::Here { .. } => String::new(),
+            #[cfg(target_os = "linux")]
+            Self::Container { command } => format!(
+                " — a {command} older than version {min_major} in the container's image does this too: \
+                 `ssai sandbox prepare {command}` installs the latest"
+            ),
         }
     }
 }
@@ -1390,10 +1430,9 @@ impl EnginePlan {
 /// Why `ssai run <command> --ui` cannot run under `tier`, if it cannot:
 /// the client has no web UI ssai can open, the run passes the client
 /// arguments (the engine is the run, there is no client to pass them to),
-/// or the sandbox does not run the engine in a sandbox the browser reaches —
-/// unconfined (`off`), in a container — or records what it opens (`learn`).
-/// (A FreeBSD jail's loopback is its own: the run forwards the engine's port
-/// to this computer's.)
+/// or the engine would run unconfined (`off`) or have what it opens recorded
+/// (`learn`). (A FreeBSD jail's loopback and a container's are their own: the
+/// run forwards the engine's port to this computer's.)
 pub fn ui_refusal(command: &str, args: &[String], tier: Tier) -> Result<()> {
     if !profiles::agent_for(command).is_some_and(|a| a.ui.is_some() && a.engine.is_some()) {
         bail!(
@@ -1406,11 +1445,10 @@ pub fn ui_refusal(command: &str, args: &[String], tier: Tier) -> Result<()> {
     }
     match tier {
         Tier::Off => bail!("`--ui` runs {command}'s web UI in the sandbox, and `--sandbox off` runs without one — drop one of them"),
-        Tier::Docker => bail!("`--ui` does not run with the docker sandbox yet — use `--sandbox native`"),
         // The UI opens every project OpenCode knows: what a learn pass
         // records there would widen the sandbox to them.
         Tier::Learn => bail!("`--ui` does not run with `--sandbox learn` — use `--sandbox native`"),
-        Tier::Native => Ok(()),
+        Tier::Native | Tier::Docker => Ok(()),
     }
 }
 
@@ -1423,8 +1461,9 @@ const UI_PAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// exits. A stop is a clean end (0), and so is an engine ended by the
 /// user's own signal — a terminal's Ctrl-C reaches it too, and may end it
 /// before this process reads its own copy; an engine that exits otherwise
-/// gives its own status. The password is on no command line and in no
-/// file: here, and in the environment of the engine and what it runs. The
+/// gives its own status. The password is on no command line: here, in the
+/// environment of the engine and what it runs, and for a container in the
+/// run's private start file, beside the gateway key. The
 /// browser gets the code alone, which the engine takes once — through the
 /// opener's command line, which other users of the computer may read.
 async fn serve_ui(
@@ -1456,6 +1495,76 @@ async fn serve_ui(
             Ok(clean_exit())
         }
     }
+}
+
+/// The run of `--ui` in a container: start `podman` (its argv runs the engine,
+/// `plan`'s port forwarded), wait until the engine is ready, then
+/// [`serve_ui`]. The container is asked to stop on every way out and waited
+/// for, never killed: a podman killed leaves its container running, and an
+/// engine inside needs its time to close its cache. Init bounds the wait for
+/// what it runs (`init::UI_STOP`).
+#[cfg(target_os = "linux")]
+async fn serve_container_ui(
+    command: &str,
+    plan: &EnginePlan,
+    podman: &mut tokio::process::Command,
+    signals: &mut RunSignals,
+) -> Result<std::process::ExitStatus> {
+    signals.take_quit()?;
+    let mut podman = StopOnDrop(podman.stdin(null_io()).spawn().context("run podman")?);
+    let child = &mut podman.0;
+    let ready = tokio::select! {
+        biased;
+        sig = signals.next() => Err(anyhow::anyhow!("interrupted by {sig} while {command}'s web UI was starting")),
+        ready = plan.wait_ready(child, Starting::Container { command }) => ready,
+    };
+    let served = match ready {
+        Ok(()) => serve_ui(command, plan, child, signals.next()).await.map_err(Into::into),
+        Err(e) => Err(e),
+    };
+    while let Ok(None) = child.try_wait() {
+        if let Some(pid) = child.id() {
+            // SAFETY: kill(2) on our own unreaped child.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        // Asked again: a signal that reaches the container before its init
+        // takes signals is lost.
+        let _ = tokio::time::timeout(CONTAINER_STOP_AGAIN, pass_signals(child, signals)).await;
+    }
+    served
+}
+
+/// A podman asked to stop its container when dropped unfinished (a panic: a
+/// line printed to a terminal that is gone) — never killed, which would leave
+/// the container running.
+#[cfg(target_os = "linux")]
+struct StopOnDrop(tokio::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        // `None` once reaped.
+        if let Some(pid) = self.0.id() {
+            // SAFETY: kill(2) on our own unreaped child.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+}
+
+/// How long a container asked to stop is waited for before it is asked again.
+#[cfg(target_os = "linux")]
+const CONTAINER_STOP_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Listen on this computer's loopback `port` for `command`'s web UI, passed to
+/// the sandbox's own by `connect`. The port was picked free a moment ago, so
+/// one taken since refuses the run — the page and its sign-in code must reach
+/// no other server.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+async fn forward_ui_port(command: &str, port: u16, connect: forward::Connector) -> Result<forward::HostForwards> {
+    let ui_port = [forward::Forward { port, from: forward::ForwardFrom::Flag }];
+    forward::HostForwards::start(&ui_port, connect).await.map_err(|_| {
+        anyhow::anyhow!("cannot listen on 127.0.0.1:{port} for {command}'s web UI: another program took the port since ssai chose it — run again")
+    })
 }
 
 /// A clean exit status, for a run the user ended.
@@ -1743,7 +1852,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
     // a normal end they are folded into the profile first.
     let mut records = LearnRecords::default();
     #[cfg_attr(not(target_os = "freebsd"), allow(unused_mut))]
-    let mut engine = if ui { EnginePlan::for_ui(&spec)? } else { EnginePlan::for_launch(&spec)? };
+    let mut engine = if ui { Some(EnginePlan::for_ui(&spec, &[])?) } else { EnginePlan::for_launch(&spec)? };
     let mut client_args = spec.args.clone();
     if let Some(plan) = &engine {
         env.extend(plan.env());
@@ -1795,15 +1904,9 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
         if let Some(connect) = &connect {
             forwards.push(forward::HostForwards::start(&spec.forward, connect.clone()).await?);
             // `--ui`: the browser opens the engine's port on this computer's
-            // loopback. Picked free a moment ago, so a port taken since
-            // refuses the run — the page and its sign-in code must reach no
-            // other server.
+            // loopback.
             if let Some(port) = ports.ui {
-                let ui_port = [forward::Forward { port, from: forward::ForwardFrom::Flag }];
-                let held = forward::HostForwards::start(&ui_port, connect.clone()).await.map_err(|_| {
-                    anyhow::anyhow!("cannot listen on 127.0.0.1:{port} for {}'s web UI: another program took the port since ssai chose it — run again", spec.command)
-                })?;
-                forwards.push(held);
+                forwards.push(forward_ui_port(&spec.command, port, connect.clone()).await?);
             }
         }
         forward::forwarding_note(&spec.forward);
@@ -1831,7 +1934,7 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
         // time; an engine started for a client it refuses is stopped.
         let starting = async {
             let version = check_client_version(&spec.command, plan.spec, probe);
-            let ready = plan.wait_ready(&mut child, &log);
+            let ready = plan.wait_ready(&mut child, Starting::Here { log: &log });
             tokio::pin!(version, ready);
             tokio::select! {
                 // A refusal ends the wait at once.
@@ -2221,6 +2324,8 @@ struct RunSignals {
     interrupt: Option<tokio::signal::unix::Signal>,
     terminate: Option<tokio::signal::unix::Signal>,
     hangup: Option<tokio::signal::unix::Signal>,
+    /// Ctrl-\, taken by [`Self::take_quit`] alone.
+    quit: Option<tokio::signal::unix::Signal>,
     taken: Vec<libc::c_int>,
 }
 
@@ -2240,7 +2345,20 @@ impl RunSignals {
         let interrupt = one(libc::SIGINT, SignalKind::interrupt(), "SIGINT")?;
         let terminate = one(libc::SIGTERM, SignalKind::terminate(), "SIGTERM")?;
         let hangup = one(libc::SIGHUP, SignalKind::hangup(), "SIGHUP")?;
-        Ok(Self { interrupt, terminate, hangup, taken })
+        Ok(Self { interrupt, terminate, hangup, quit: None, taken })
+    }
+
+    /// Take SIGQUIT too, for a run whose terminal stays in its normal mode
+    /// while a container runs: a Ctrl-\ that ended this process alone would
+    /// leave the container running.
+    #[cfg(target_os = "linux")]
+    fn take_quit(&mut self) -> Result<()> {
+        use tokio::signal::unix::{signal, SignalKind};
+        if !inherited_as_ignored(libc::SIGQUIT) {
+            self.quit = Some(signal(SignalKind::quit()).context("take SIGQUIT for the run")?);
+            self.taken.push(libc::SIGQUIT);
+        }
+        Ok(())
     }
 
     /// Hand the signals taken back to their default action — tokio never
@@ -2260,6 +2378,7 @@ impl RunSignals {
             Some(_) = recv(&mut self.interrupt) => "SIGINT",
             Some(_) = recv(&mut self.terminate) => "SIGTERM",
             Some(_) = recv(&mut self.hangup) => "SIGHUP",
+            Some(_) = recv(&mut self.quit) => "SIGQUIT",
         }
     }
 }
@@ -2292,7 +2411,15 @@ async fn wait_client(
     client: &mut tokio::process::Command,
     signals: &mut RunSignals,
 ) -> std::io::Result<std::process::ExitStatus> {
-    let mut child = client.spawn()?;
+    pass_signals(&mut client.spawn()?, signals).await
+}
+
+/// [`wait_client`], for a child already started.
+#[cfg(unix)]
+async fn pass_signals(
+    child: &mut tokio::process::Child,
+    signals: &mut RunSignals,
+) -> std::io::Result<std::process::ExitStatus> {
     loop {
         let sig = tokio::select! {
             status = child.wait() => return status,
@@ -2563,7 +2690,7 @@ mod tests {
     fn the_runs_sandbox_resolves_flag_then_default_then_auto() {
         use crate::state::DefaultSandbox as D;
         use SandboxChoice as C;
-        let all = AutoFacts { linux: true, declares_container: true, docker_record: true, docker_tier: true, ui: false };
+        let all = AutoFacts { linux: true, declares_container: true, docker_record: true, docker_tier: true };
         let no_podman = || Err::<(), String>("podman is not installed".into());
         struct Row {
             flag: Option<C>,
@@ -2604,12 +2731,9 @@ mod tests {
             row(None, None, AutoFacts { declares_container: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, None), true, false),
             row(None, None, AutoFacts { docker_tier: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, Some(AutoWhy::WorkspaceOff)), true, false),
             row(None, None, AutoFacts { docker_record: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, Some(AutoWhy::NotPrepared)), true, false),
-            // The web UI runs in the native sandbox: auto keeps to it, said.
-            row(None, None, AutoFacts { ui: true, ..all }, true, (C::Auto, ChoiceFrom::Auto, Some(AutoWhy::WebUi)), true, false),
-            row(None, None, AutoFacts { ui: true, declares_container: false, ..all }, true, (C::Auto, ChoiceFrom::Auto, None), true, false),
             row(None, None, all, false, (C::Auto, ChoiceFrom::Auto, Some(AutoWhy::NoPodman("podman is not installed".into()))), true, true),
             // No container: nothing else matters, and no reason is given.
-            row(None, None, AutoFacts { declares_container: false, docker_record: false, docker_tier: false, linux: true, ui: false }, false, (C::Auto, ChoiceFrom::Auto, None), true, false),
+            row(None, None, AutoFacts { declares_container: false, docker_record: false, docker_tier: false, linux: true }, false, (C::Auto, ChoiceFrom::Auto, None), true, false),
         ];
         for (i, r) in rows.into_iter().enumerate() {
             let (read, probed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
@@ -2672,13 +2796,14 @@ mod tests {
 
     /// `--ui` is offered for a client whose profile declares a web UI
     /// served by its engine (OpenCode), and refused, naming those, for one
-    /// that declares none; refused too with client arguments, and on a tier
-    /// whose engine the browser cannot reach.
+    /// that declares none; refused too with client arguments, and without a
+    /// sandbox or in a learn run.
     #[test]
-    fn the_ui_runs_only_for_a_client_with_one_without_arguments_on_a_native_tier() {
+    fn the_ui_runs_only_for_a_client_with_one_without_arguments_in_a_sandbox() {
         assert_eq!(profiles::ui_commands(), vec!["opencode"]);
         let none: &[String] = &[];
         assert!(ui_refusal("opencode", none, Tier::Native).is_ok());
+        assert!(ui_refusal("opencode", none, Tier::Docker).is_ok());
         assert!(ui_refusal("opencode", none, Tier::Learn).is_err());
         let refused = |command: &str, args: &[String], tier| format!("{:#}", ui_refusal(command, args, tier).unwrap_err());
         let no_ui = refused("claude", none, Tier::Native);
@@ -2686,7 +2811,7 @@ mod tests {
         assert!(refused("not-a-client", none, Tier::Native).contains("works with opencode"));
         assert!(refused("opencode", &["run".to_string()], Tier::Native).contains("drop the arguments"));
         assert!(refused("opencode", none, Tier::Off).contains("--sandbox off"));
-        assert!(refused("opencode", none, Tier::Docker).contains("docker"));
+        assert!(refused("claude", none, Tier::Docker).contains("claude has no web UI"));
     }
 
     /// FreeBSD: the relay connects the host to every forwarded port and to
@@ -2710,14 +2835,65 @@ mod tests {
     fn the_uis_engine_serves_on_its_port_with_the_password_in_the_environment_only() {
         let spec = spec_env(&[]);
         assert!(EnginePlan::for_launch(&LaunchSpec { args: vec!["upgrade".into()], ..spec_env(&[]) }).unwrap().is_none());
-        let plan = EnginePlan::for_ui(&LaunchSpec { args: vec!["upgrade".into()], ..spec_env(&[]) }).unwrap().unwrap();
+        let plan = EnginePlan::for_ui(&LaunchSpec { args: vec!["upgrade".into()], ..spec_env(&[]) }, &[]).unwrap();
         let args = plan.serve_args();
         assert_eq!(args.first().map(String::as_str), Some("serve"));
         assert!(args.contains(&plan.port.to_string()));
         assert!(!args.iter().any(|a| a.contains(&plan.secret)));
         assert_eq!(plan.env(), vec![("OPENCODE_PASSWORD".to_string(), plan.secret.clone())]);
         let claude = LaunchSpec { command: "claude".into(), ..spec };
-        assert!(EnginePlan::for_ui(&claude).is_err());
+        assert!(EnginePlan::for_ui(&claude, &[]).is_err());
+    }
+
+    /// The engine's port is never one the run already uses — a forwarded one,
+    /// or one the sandbox's plumbing holds: the next free one is taken.
+    #[test]
+    fn the_engines_port_is_never_one_the_run_uses() {
+        let first = std::cell::Cell::new(None);
+        let asked = std::cell::Cell::new(0);
+        let engine = profiles::agent_for("opencode").and_then(|a| a.engine).unwrap();
+        let plan = EnginePlan::new(engine, 0, |p| {
+            asked.set(asked.get() + 1);
+            first.get().is_none() && { first.set(Some(p)); true }
+        })
+        .unwrap();
+        assert_eq!(asked.get(), 2);
+        assert_ne!(Some(plan.port), first.get());
+    }
+
+    /// A web UI whose port another program took meanwhile is refused: its
+    /// link would open that program's page, with the sign-in code.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[tokio::test]
+    async fn a_web_ui_whose_port_was_taken_meanwhile_is_refused() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let connect: forward::Connector = std::sync::Arc::new(|_| Err(std::io::Error::other("unused")));
+        let e = forward_ui_port("opencode", port, connect.clone()).await.err().expect("the port is taken").to_string();
+        assert!(e.contains(&format!("127.0.0.1:{port} for opencode's web UI")), "{e}");
+        drop(held);
+        assert!(forward_ui_port("opencode", port, connect).await.is_ok());
+    }
+
+    /// A container's server: one that asks for no password is not ours, and
+    /// may be an OpenCode older than the password (said); a container that
+    /// ends first ends the wait, pointing at its own output.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_containers_web_ui_is_ours_only_when_it_asks_for_the_password() {
+        let starting = Starting::Container { command: "opencode" };
+        let run = |script: &str| {
+            tokio::process::Command::new("sh").args(["-c", script]).kill_on_drop(true).spawn().unwrap()
+        };
+        let mut plan = EnginePlan::for_ui(&spec_env(&[]), &[]).unwrap();
+        let (port, _served) = fake_engine("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        plan.port = port;
+        let e = format!("{:#}", plan.wait_ready(&mut run("sleep 30"), starting).await.unwrap_err());
+        assert!(e.contains("without a password") && e.contains("ssai sandbox prepare opencode"), "{e}");
+
+        let plan = EnginePlan::for_ui(&spec_env(&[]), &[]).unwrap();
+        let e = format!("{:#}", plan.wait_ready(&mut run("exit 3"), starting).await.unwrap_err());
+        assert!(e.contains("the container ended before the web UI was ready") && e.contains('3'), "{e}");
     }
 
     /// A sign-in code goes into the link's path: one that is missing, empty,
@@ -2773,7 +2949,7 @@ mod tests {
         use base64::Engine as _;
         let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 32\r\nConnection: close\r\n\r\n{\"code\":\"k9Qx\",\"expires_in\":300}";
         let (port, served) = fake_engine(ok).await;
-        let mut plan = EnginePlan::for_ui(&spec_env(&[])).unwrap().unwrap();
+        let mut plan = EnginePlan::for_ui(&spec_env(&[]), &[]).unwrap();
         plan.port = port;
         let base = format!("http://127.0.0.1:{port}");
         assert_eq!(pair_code(&plan, &profiles::OPENCODE_UI, &base).await.unwrap(), "k9Qx");

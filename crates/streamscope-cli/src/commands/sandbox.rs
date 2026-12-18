@@ -246,7 +246,7 @@ fn default(tier: Option<crate::state::DefaultSandbox>) -> Result<()> {
     let picked = crate::sandbox::resolve_choice(
         None,
         stored,
-        || super::run::auto_facts(&root, &super::project_network::project_sandbox(&root)?, true, false),
+        || super::run::auto_facts(&root, &super::project_network::project_sandbox(&root)?, true),
         super::run::podman_usable,
     )?;
     let tier = match picked.choice {

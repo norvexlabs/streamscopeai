@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.41]
+
+### Added
+
+- `ssai run opencode --ui` also works in the Docker sandbox. OpenCode's server runs in the project's
+  container, and `ssai` opens the web UI in your browser, signed in; no `--forward` is needed. The
+  project's setup commands run first, for as long as they need.
+
+### Changed
+
+- With the sandbox chosen by `ssai` (`auto`), a project that runs in its container now opens `--ui`
+  there too. The page then shows the sessions of the container; `--sandbox native` opens the web UI in
+  the native sandbox, with the sessions made there.
+
 ## [2026.12.40]
 
 ### Added

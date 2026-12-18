@@ -127,7 +127,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
         stored,
         || {
             let read = project_keys(&resolved.confine_root, lenient)?;
-            let facts = auto_facts(&resolved.confine_root, &read, docker_tier, args.ui);
+            let facts = auto_facts(&resolved.confine_root, &read, docker_tier);
             keys = Some(read);
             facts
         },
@@ -245,7 +245,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     // below win over it.
     let mut env: Vec<(String, String)> = Vec::new();
     let (config_dir, client_args) =
-        project_config_launch(&command, &args.client_args, tier, resolved.project_config_dir.as_deref());
+        project_config_launch(&command, &args.client_args, tier, args.ui, resolved.project_config_dir.as_deref());
     env.extend(config_dir);
     if let Some(dir) = &resolved.project_config_dir
         && sandbox::profiles::agent_for(&command).is_some_and(|a| a.config_dir_env.is_some())
@@ -606,14 +606,12 @@ fn project_keys(root: &Path, lenient: bool) -> Result<super::project_network::Pr
 }
 
 /// What `auto` reads for a run confined to `root`, its project's file read
-/// as `keys`, in a workspace whose `docker_tier` is `docker_tier`, opening
-/// the web UI when `ui`. Off Linux nothing is read: the docker sandbox does
-/// not run there.
+/// as `keys`, in a workspace whose `docker_tier` is `docker_tier`. Off Linux
+/// nothing is read: the docker sandbox does not run there.
 pub(crate) fn auto_facts(
     root: &Path,
     keys: &super::project_network::ProjectSandbox,
     docker_tier: bool,
-    ui: bool,
 ) -> Result<sandbox::AutoFacts> {
     #[cfg(target_os = "linux")]
     {
@@ -623,13 +621,12 @@ pub(crate) fn auto_facts(
             declares_container,
             docker_record: declares_container && sandbox::docker_record(root)?,
             docker_tier,
-            ui,
         })
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (root, keys);
-        Ok(sandbox::AutoFacts { linux: false, declares_container: false, docker_record: false, docker_tier, ui })
+        Ok(sandbox::AutoFacts { linux: false, declares_container: false, docker_record: false, docker_tier })
     }
 }
 
@@ -868,7 +865,8 @@ fn tool_clients_of(ws: &WorkspaceManifest, launched: &ManagedClient, in_project:
 /// - a command a server answers (the engine's `attach_paths`) is attached to
 ///   the sandbox's engine (native and learn tiers), else given
 ///   `--standalone`, OpenCode's private server for that one command, which
-///   reads and writes no service config (`--sandbox off`, `docker`);
+///   reads and writes no service config (`--sandbox off`, `docker`). With
+///   `ui` the sandbox's engine is the run, on every tier: no argument;
 /// - any other (`acp`, which starts a private server of its own, `plugin
 ///   add`, `mcp add`, a plain `serve`, one naming its own server) has the
 ///   project's dir, so what it writes is what the sessions read.
@@ -876,6 +874,7 @@ fn project_config_launch(
     command: &str,
     args: &[String],
     tier: sandbox::Tier,
+    ui: bool,
     dir: Option<&Path>,
 ) -> (Option<(String, String)>, Vec<String>) {
     let agent = sandbox::profiles::agent_for(command);
@@ -893,7 +892,7 @@ fn project_config_launch(
         return (env, args.to_vec());
     };
     let mut args = args.to_vec();
-    let served_by_the_sandbox = matches!(tier, sandbox::Tier::Native | sandbox::Tier::Learn);
+    let served_by_the_sandbox = ui || matches!(tier, sandbox::Tier::Native | sandbox::Tier::Learn);
     let private = |a: &String| engine.private_flags.contains(&a.split('=').next().unwrap_or(a));
     let before_dash = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
     if !served_by_the_sandbox && !before_dash.iter().any(private) {
@@ -1316,7 +1315,7 @@ mod tests {
         use sandbox::Tier;
         let dir = Path::new("/p/.opencode");
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let launch = |args: &[&str], tier| project_config_launch("opencode", &a(args), tier, Some(dir));
+        let launch = |args: &[&str], tier| project_config_launch("opencode", &a(args), tier, false, Some(dir));
         let var = Some(("OPENCODE_CONFIG_DIR".to_string(), "/p/.opencode".to_string()));
         // Attached to the sandbox's engine: the override, the args as given.
         assert_eq!(launch(&[], Tier::Native), (var.clone(), a(&[])));
@@ -1325,6 +1324,10 @@ mod tests {
         assert_eq!(launch(&[], Tier::Off), (var.clone(), a(&["--standalone"])));
         assert_eq!(launch(&["run", "hi"], Tier::Docker), (var.clone(), a(&["run", "--standalone", "hi"])));
         assert_eq!(launch(&["--standalone"], Tier::Off), (var.clone(), a(&["--standalone"])));
+        // `--ui` in a container: the run is the sandbox's own engine, so no
+        // argument is added (`ui_refusal` refuses any).
+        assert_eq!(launch(&[], Tier::Docker), (var.clone(), a(&["--standalone"])));
+        assert_eq!(project_config_launch("opencode", &[], Tier::Docker, true, Some(dir)), (var.clone(), vec![]));
         assert_eq!(launch(&["--", "--standalone"], Tier::Off).1, a(&["--standalone", "--", "--standalone"]));
         assert_eq!(launch(&["mcp", "list"], Tier::Off), (var.clone(), a(&["mcp", "list", "--standalone"])));
         // What manages OpenCode's background server: the account's own dir.
@@ -1347,7 +1350,7 @@ mod tests {
             assert_eq!(launch(args, Tier::Off), (var.clone(), a(args)), "{args:?}");
         }
         // No project config dir, or a client without the override: unchanged.
-        assert_eq!(project_config_launch("opencode", &a(&[]), Tier::Off, None), (None, a(&[])));
-        assert_eq!(project_config_launch("claude", &a(&["-p"]), Tier::Off, Some(dir)), (None, a(&["-p"])));
+        assert_eq!(project_config_launch("opencode", &a(&[]), Tier::Off, false, None), (None, a(&[])));
+        assert_eq!(project_config_launch("claude", &a(&["-p"]), Tier::Off, false, Some(dir)), (None, a(&["-p"])));
     }
 }

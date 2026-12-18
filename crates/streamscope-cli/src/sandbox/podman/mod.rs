@@ -45,8 +45,10 @@ const HOST_CA_FILE: &str = "host-ca.pem";
 /// The run's CAs the host store lacks, in the run dir.
 const CA_EXTRA_FILE: &str = "ca-extra.pem";
 
-/// Launch `spec` in a container; the client's exit code.
-pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
+/// Launch `spec` in a container; the client's exit code. With `ui`, the
+/// container runs the server of the client's web UI instead, and the browser
+/// is signed in to it.
+pub async fn launch(spec: LaunchSpec, verbose: bool, ui: bool) -> Result<i32> {
     let root = spec.project_root.clone();
     let config = read_config(&root, spec.default_image.as_ref())?;
     for note in &config.notes {
@@ -92,10 +94,13 @@ pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
     if config.docker && records_root().is_ok_and(|r| live_engine_on(&r, &boot_id(), &root)) {
         bail!("another `--sandbox docker` run is live on this project, and its engine's cache cannot be shared — end it first");
     }
-    let result = run_container(&spec, &config, &prepared, &facts, &exe, &run, verbose).await;
+    // Until the project is swept: an unwind (a line printed to a terminal that
+    // is gone) leaves the record, and the next run sweeps.
+    run.keep = true;
+    let result = run_container(&spec, &config, &prepared, &facts, &exe, &run, verbose, ui).await;
     // Only a container that started can have written as root. A sweep that
     // failed keeps the run dir, so the next run (its owner gone) sweeps again.
-    if run.started.get() {
+    run.keep = if run.started.get() {
         // Another live run on the project is still writing there: this
         // record waits, and a later run sweeps once none is.
         let live = records_root().is_ok_and(|r| live_run_on(&r, &boot_id(), &root));
@@ -105,10 +110,10 @@ pub async fn launch(spec: LaunchSpec, verbose: bool) -> Result<i32> {
                  wrote as root are given back when no run is left on it"
             );
         }
-        if live || !sweep_project(&exe, &root, container_root).await {
-            run.keep = true;
-        }
-    }
+        live || !sweep_project(&exe, &root, container_root).await
+    } else {
+        false
+    };
     drop(run);
     result
 }
@@ -471,6 +476,7 @@ fn remove_run_dirs(dirs: &[&Path]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_container(
     spec: &LaunchSpec,
     config: &config::DockerConfig,
@@ -479,6 +485,7 @@ async fn run_container(
     exe: &Path,
     run: &RunDir,
     verbose: bool,
+    ui: bool,
 ) -> Result<i32> {
     let root = &spec.project_root;
     let workspace = workspace(config, root);
@@ -549,7 +556,18 @@ async fn run_container(
     // The host's end of each forward, listening before the container starts
     // (a `--forward` port that cannot be had refuses the run here); closed
     // when this function returns, on every path.
-    let _host_forwards = forward::HostForwards::start(&spec.forward, forward_connector(&run.sock)?).await?;
+    let connect = forward_connector(&run.sock)?;
+    let _host_forwards = forward::HostForwards::start(&spec.forward, connect.clone()).await?;
+    // `--ui`: the agent is the client's server, its port forwarded beside
+    // the run's own and named by the page's link alone.
+    let ui = match ui {
+        true => Some(super::EnginePlan::for_ui(spec, &RESERVED_PORTS.map(|(p, _)| p))?),
+        false => None,
+    };
+    let _ui_forward = match &ui {
+        Some(plan) => Some(super::forward_ui_port(&spec.command, plan.port, connect).await?),
+        None => None,
+    };
 
     // The agent's environment: the native one, its paths rebased onto the
     // container's.
@@ -782,7 +800,9 @@ async fn run_container(
         }
     };
 
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    // A web UI's server reads no terminal: a Ctrl-C is this process's alone
+    // ([`super::serve_container_ui`]).
+    let tty = ui.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin());
     let exit_file = run.sock.join("exit");
     // Two `git` processes: off the runtime's threads.
     let git_identity = {
@@ -791,7 +811,7 @@ async fn run_container(
     };
     let git_identity: Vec<(String, String)> = git_identity.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     let start = init::Start {
-        argv: std::iter::once(spec.command.clone()).chain(spec.args.iter().cloned()).collect(),
+        argv: agent_argv(spec, ui.as_ref()),
         env,
         workspace: workspace.clone(),
         create_steps,
@@ -804,10 +824,11 @@ async fn run_container(
         cwd: cwd.clone(),
         guard_socket: format!("{}/guard.sock", plan::SOCK_MOUNT),
         relay_port: RELAY_PORT,
-        forward: spec.forward.iter().map(|f| f.port).collect(),
+        forward: spec.forward.iter().map(|f| f.port).chain(ui.as_ref().map(|p| p.port)).collect(),
         engine: config.docker,
         exit_file: format!("{}/exit", plan::SOCK_MOUNT),
         tty,
+        ui: ui.as_ref().map(super::EnginePlan::env),
         opencode,
         compose,
         state: planned.clients.clone(),
@@ -864,11 +885,18 @@ async fn run_container(
     cmd.args(plan::run_argv(&facts));
     let mut signals = super::RunSignals::take()?;
     run.started.set(true);
-    let status = super::wait_client(&mut cmd, &mut signals).await.context("run podman")?;
+    let status = match &ui {
+        None => super::wait_client(&mut cmd, &mut signals).await.context("run podman"),
+        Some(plan) => super::serve_container_ui(&spec.command, plan, &mut cmd, &mut signals).await,
+    };
     signals.restore_defaults();
 
     if let Some(line) = super::refused_note(spec, &guard.refused()) {
         crate::ui::warn("", line);
+    }
+    let status = status?;
+    if ui.is_some() && ended_by_the_user(&status) {
+        return Ok(0);
     }
     let written = read_exit(&exit_file);
     // Podman killed by a signal `n` reads as 128 + n, as the agent's would.
@@ -878,6 +906,20 @@ async fn run_container(
         None if (125..=127).contains(&code) => bail!("podman could not run the sandbox (exit {code}) — see its message above"),
         None => Ok(code),
     }
+}
+
+/// What the container runs: the client with its arguments, or with `ui` the
+/// server of its web UI.
+fn agent_argv(spec: &LaunchSpec, ui: Option<&super::EnginePlan>) -> Vec<String> {
+    let args = ui.map_or_else(|| spec.args.clone(), super::EnginePlan::serve_args);
+    std::iter::once(spec.command.clone()).chain(args).collect()
+}
+
+/// Whether a web UI's run ended because the user stopped it: cleanly, or —
+/// the signal reached the container before this process read its own copy —
+/// by SIGHUP, SIGINT or SIGTERM, as podman reports them.
+fn ended_by_the_user(status: &std::process::ExitStatus) -> bool {
+    matches!(status.code(), Some(0 | 129 | 130 | 143))
 }
 
 /// The agent's exit code, from the file init wrote in the socket dir — which
@@ -1504,6 +1546,21 @@ mod tests {
         assert!(env.contains(&("PI_CODING_AGENT_DIR".to_string(), "/ssai-state/pi".to_string())), "{env:?}");
         assert!(!codex.vars.is_empty(), "the positive control names a variable");
         assert!(env.iter().all(|(_, v)| v.starts_with("/ssai-state/codex") || v.starts_with("/ssai-state/pi")), "{env:?}");
+    }
+
+    /// Only a stop of the user's own reads as a clean end of a web UI's run;
+    /// podman's failures and a killed or failed server keep their status.
+    #[test]
+    fn a_web_uis_run_ends_cleanly_only_when_the_user_stopped_it() {
+        use std::os::unix::process::ExitStatusExt;
+        let code = |c: i32| std::process::ExitStatus::from_raw(c << 8);
+        for c in [0, 129, 130, 143] {
+            assert!(ended_by_the_user(&code(c)), "{c}");
+        }
+        for c in [1, 2, 125, 126, 127, 128, 131, 137, 142, 144] {
+            assert!(!ended_by_the_user(&code(c)), "{c}");
+        }
+        assert!(!ended_by_the_user(&std::process::ExitStatus::from_raw(libc::SIGKILL)));
     }
 
     #[test]

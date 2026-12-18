@@ -72,6 +72,12 @@ pub struct Start {
     pub exit_file: String,
     /// A terminal is attached.
     pub tty: bool,
+    /// The agent is a client's web UI server (`--ui`): the variables it alone
+    /// is given (its password) — not in a lifecycle command's environment;
+    /// the agent's user can read this file. Such a run has no terminal, so
+    /// what it waits on is asked to stop once, and killed when still up
+    /// [`UI_STOP`] later.
+    pub ui: Option<Vec<(String, String)>>,
     /// An OpenCode agent's gateway, for init to judge what OpenCode loads here.
     pub opencode: Option<OpencodeCheck>,
     /// A compose-based devcontainer's side services, started in the engine
@@ -136,6 +142,11 @@ const ENGINE_LOG: &str = "/tmp/ssai-dockerd.log";
 /// How long the engine has to stop its containers before it is killed: its
 /// cache (`/var/lib/docker`) is a volume the next run starts from.
 const ENGINE_STOP: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a web UI's server, or a command before it, has to exit once asked
+/// to, as the server has natively: OpenCode's waits on its open terminals far
+/// longer than a Ctrl-C should take, and a shell delays its trap until the
+/// command it runs ends.
+const UI_STOP: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Run init with the start file at `path`. Returns only on failure; on
 /// success the process exits with the agent's status.
@@ -145,7 +156,7 @@ pub fn main(path: &Path) -> Result<()> {
     }
     let mut start: Start = serde_json::from_str(&std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?)
         .context("read the start file")?;
-    let signals = SignalSet::take(start.tty)?;
+    let signals = SignalSet::take(start.tty, start.ui.as_ref().map(|_| UI_STOP))?;
     // The run's extra CAs, in the container's own store; only when no bundle
     // file of it holds them do the store-replacing variables name the run's
     // bundle, for the agent and the engine alike.
@@ -314,25 +325,38 @@ fn write_exit(path: &str, code: i32) {
 struct SignalSet {
     set: libc::sigset_t,
     tty: bool,
+    /// How long what is waited on has to exit after the first stop passed to
+    /// it, before it alone is killed; `None`: as long as it takes. With one,
+    /// SIGTERM alone is a stop ([`Self::take`]), and only the first is passed
+    /// on: OpenCode takes a second signal as "quit now".
+    grace: Option<std::time::Duration>,
     /// A stop (SIGTERM, SIGHUP, SIGINT) arrived: no lifecycle command after
     /// it, nor the agent, is started.
     stopping: std::cell::Cell<bool>,
 }
 
 impl SignalSet {
-    fn take(tty: bool) -> Result<Self> {
+    fn take(tty: bool, grace: Option<std::time::Duration>) -> Result<Self> {
         // SAFETY: plain sigset manipulation on a local; the mask is set before
         // any thread starts, so every thread inherits it.
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
-            for sig in [libc::SIGCHLD, libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            for sig in [libc::SIGCHLD, libc::SIGTERM] {
                 libc::sigaddset(&mut set, sig);
+            }
+            // With a `grace` the one stop is ssai's SIGTERM, which it sends
+            // for every signal it takes. The others are podman's copies of
+            // the terminal's, passed on even where ssai ignores them
+            // (`nohup`): left out of the set, the kernel drops them for PID 1.
+            if grace.is_none() {
+                libc::sigaddset(&mut set, libc::SIGHUP);
+                libc::sigaddset(&mut set, libc::SIGINT);
             }
             if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
                 bail!("block init's signals");
             }
-            Ok(Self { set, tty, stopping: std::cell::Cell::new(false) })
+            Ok(Self { set, tty, grace, stopping: std::cell::Cell::new(false) })
         }
     }
 
@@ -355,17 +379,45 @@ impl SignalSet {
     }
 
     /// Reap children and pass signals on until `agent` exits; its status as
-    /// an exit code (a signal `n` = `128 + n`). `engine` is cleared when the
-    /// engine is reaped first.
+    /// an exit code (a signal `n` = `128 + n`), the agent killed when a stop
+    /// passed to it outlasts `grace`. `engine` is cleared when the engine is
+    /// reaped first.
     fn wait_for(&self, agent: libc::pid_t, engine: &mut Option<libc::pid_t>) -> i32 {
+        let mut grace = self.grace;
+        let mut kill_at: Option<std::time::Instant> = None;
         loop {
-            let mut sig: libc::c_int = 0;
-            // SAFETY: sigwait on a set of blocked signals.
-            if unsafe { libc::sigwait(&self.set, &mut sig) } != 0 {
-                continue;
-            }
+            let sig = match kill_at {
+                None => {
+                    let mut sig: libc::c_int = 0;
+                    // SAFETY: sigwait on a set of blocked signals.
+                    if unsafe { libc::sigwait(&self.set, &mut sig) } != 0 {
+                        continue;
+                    }
+                    sig
+                }
+                Some(at) => {
+                    let left = at.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        kill_at = None;
+                        // SAFETY: kill(2) on the agent, our child, not yet reaped.
+                        unsafe { libc::kill(agent, libc::SIGKILL) };
+                        continue;
+                    }
+                    let left = libc::timespec { tv_sec: left.as_secs() as _, tv_nsec: left.subsec_nanos() as _ };
+                    // SAFETY: sigtimedwait on a set of blocked signals.
+                    let sig = unsafe { libc::sigtimedwait(&self.set, std::ptr::null_mut(), &left) };
+                    if sig <= 0 {
+                        continue;
+                    }
+                    sig
+                }
+            };
             if sig != libc::SIGCHLD {
                 self.stopping.set(true);
+                if self.grace.is_some() {
+                    let Some(grace) = grace.take() else { continue };
+                    kill_at = Some(std::time::Instant::now() + grace);
+                }
             }
             match sig {
                 libc::SIGCHLD => {
@@ -956,6 +1008,7 @@ fn spawn_error(e: std::io::Error, program: &str, cwd: &str) -> anyhow::Error {
 /// image's environment overlaid by the start file's.
 fn spawn_agent(start: &Start) -> Result<libc::pid_t> {
     let mut cmd = agent_command(start, &start.argv, &start.cwd)?;
+    cmd.envs(start.ui.iter().flatten().map(|(k, v)| (k, v)));
     let child = cmd.spawn().map_err(|e| spawn_error(e, &start.argv[0], &start.cwd))?;
     Ok(child.id() as libc::pid_t)
 }
@@ -1016,6 +1069,7 @@ mod tests {
             engine: false,
             exit_file: "/run/ssai-sock/exit".into(),
             tty: true,
+            ui: Some(vec![("OPENCODE_PASSWORD".into(), "p".into())]),
             opencode: None,
             compose: Some(ComposeUp {
                 config_argv: vec!["/opt/ssai-agent/compose/docker-compose".into(), "config".into()],
@@ -1126,6 +1180,7 @@ mod tests {
             engine: false,
             exit_file: String::new(),
             tty: false,
+            ui: None,
             opencode: None,
             compose: None,
             state: vec![],

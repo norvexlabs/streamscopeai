@@ -1593,7 +1593,6 @@ ssai: docker sandbox — the project declares a container (sandbox.json)
 | the project's `sandbox.json` names an `image` or a `devcontainer` | the project says it lives in a container |
 | the project already ran in its container on this computer (`ssai run --sandbox docker` or `ssai sandbox prepare`) | the first build or pull of an image runs before any network guard: you start it once yourself, after you read the project's files |
 | rootless Podman works | the container sandbox needs it |
-| the run does not open the web UI (`--ui`) | the web UI runs in the native sandbox only |
 | your workspace allows the container sandbox | your administrator decides |
 
 When the project names a container and `auto` still picks the native sandbox, `run` says why in one
@@ -2017,7 +2016,7 @@ in your browser stops answering.
 
 **How you sign in.**
 
-- The server has a password. Only `ssai` and the server know it.
+- The server has a password, new for each run. It is never on a command line.
 - `ssai` asks the server for a sign-in link and opens it in your browser. The link works once, for a
   few minutes. Your browser then stays signed in until the run ends.
 - No browser opened (for example, in an SSH session)? Open the printed link in a browser yourself.
@@ -2026,7 +2025,31 @@ in your browser stops answering.
 - Each run starts a new server, on a new port, with a new link.
 
 **Your other projects.** The web UI lists every project OpenCode knows. Only the project you started
-the run in can be changed. The others are read-only, as everything outside the project is.
+the run in can be changed. The others are read-only, as everything outside the project is. (In the
+container sandbox only this project is there.)
+
+**In the container sandbox.** A project that uses its container for `ssai run opencode` uses it for
+`--ui` too ([Which sandbox a run uses](#which-sandbox-a-run-uses)). To use the container yourself the
+first time, add `--sandbox docker`.
+
+```console
+$ ssai run opencode --ui
+ssai: docker sandbox — the project declares a container (sandbox.json)
+ssai: docker sandbox on — opencode runs in mcr.microsoft.com/devcontainers/typescript-node:22, sees the project at /home/dana/app and reaches only https://ai.example.com
+ssai: running postStartCommand in the sandbox
+server listening on http://127.0.0.1:44413
+ssai: opencode's web UI runs in the sandbox at http://127.0.0.1:44413, opened in your browser — stop it with Ctrl-C
+! note: to sign in another browser, open http://127.0.0.1:44413/auth/connect/HWIDJnnz8a5kyiHkrMVyAQ (it works once, within a few minutes)
+```
+
+- The link works as above: `ssai` passes the port from your computer to the container. You do not
+  need `--forward`.
+- The project's setup commands run first, so the first start can take minutes. After 30 seconds
+  `ssai` says that it is still waiting. Setup commands cannot ask you questions in this mode.
+- You see the sessions of the container, not the sessions you made in the native sandbox.
+  `--sandbox native` shows those.
+- Ctrl+C stops the server and the container. A terminal you left open in the page is closed after a
+  few seconds.
 
 **When `--ui` is refused.**
 
@@ -2034,14 +2057,18 @@ the run in can be changed. The others are read-only, as everything outside the p
 |---|---|---|
 | `ssai run claude-code --ui` | the tool has no web UI | use a tool the message names (today: OpenCode) |
 | `ssai run opencode --ui -- run "…"` | the web UI starts no OpenCode command | drop the arguments after `--` |
-| `--sandbox off`, `--sandbox docker` or `--sandbox learn` | the web UI runs only in the native sandbox | use the default, or `--sandbox native` |
+| `--sandbox off` or `--sandbox learn` | the web UI runs in a sandbox, the native one or the container one | use the default, or name `--sandbox native` or `--sandbox docker` |
 
-**Be careful with two things.**
+**Be careful with three things.**
 
 - **Pages the agent serves** ([Servers the agent starts](#servers-the-agent-starts)). A page the
   agent serves on `127.0.0.1`, such as a preview of the app it builds, can show the web UI inside
   itself, already signed in, and make your clicks land on it. Open what the agent serves in another
   browser, or in a private window.
+- **The agent in a container or a FreeBSD jail** runs beside the server. It can send it requests, as
+  you do from the page. In a container it can also put its own page at the web UI's address. Such a
+  page gets the cookies your browser keeps for `127.0.0.1`, as any page the agent serves. If you are
+  signed in to other local services, open the web UI in a private window, or in another browser.
 - **A computer shared with other users.** `ssai` gives the sign-in link to your browser on a command
   line. Other users of the computer can read it until the page has signed in.
 
