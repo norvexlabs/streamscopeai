@@ -16,6 +16,11 @@ pub struct ConfigResponse {
     pub tenant_slug: String,
     pub model_mappings: Vec<EdgeModelMapping>,
     pub api_keys: Vec<EdgeApiKey>,
+    /// The tenant's enabled app connections that have at least one signing
+    /// key, each baked like a key of its workspace. Required on the wire: a
+    /// defaulted field would let an edge apply a body that silently drops
+    /// every connection.
+    pub idp_connections: Vec<EdgeIdpConnection>,
     pub settings: HashMap<String, serde_json::Value>,
     pub transform_programs: Vec<EdgeTransformProgram>,
     /// MCP gateway tables synced verbatim. Empty when no MCP servers
@@ -427,6 +432,14 @@ pub struct EdgeApiKey {
     pub user_context: streamscope_core::auth::UserContext,
 }
 
+/// One app connection: the issuer and audience that select it, the provider's
+/// public signing keys, the context it is baked to as a key of its workspace,
+/// and (each-user mode) the workspace's members a token may name. The type is
+/// the gateway's own ([`streamscope_core::auth::idp::IdpConnectionSpec`]): the
+/// edge compiles it as it arrives, so a connection it could not read cannot be
+/// sent.
+pub type EdgeIdpConnection = streamscope_core::auth::idp::IdpConnectionSpec;
+
 /// The `global` resource: deployment-wide values every edge applies,
 /// whichever tenants it serves.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -458,6 +471,10 @@ impl ConfigResponse {
                 .cmp(&(&b.alias, Reverse(b.priority), Reverse(b.weight), &b.id))
         });
         self.api_keys.sort_by(|a, b| a.key_hash.cmp(&b.key_hash));
+        self.idp_connections.sort_by_key(|c| c.id);
+        for connection in &mut self.idp_connections {
+            connection.canonicalize();
+        }
         self.transform_programs
             .sort_by(|a, b| (a.priority, &a.name, &a.id).cmp(&(b.priority, &b.name, &b.id)));
         self.mcp_upstream_servers.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
@@ -525,6 +542,26 @@ mod tests {
                 "tenant_budget": null,
             } })
         };
+        let connection = |id: u8| {
+            serde_json::json!({
+                "id": uuid(id), "workspace_id": uuid(0), "name": "app", "provider_kind": "adfs",
+                "token_issuer": "http://idp/adfs/services/trust", "audience": format!("https://gw/{id}"),
+                "client_ids": ["c2", "c1", "c2"], "mode": "each_user", "required_role": null,
+                "account_claim": "upn",
+                "keys": [{ "kid": "k2", "jwk": {} }, { "kid": "k1", "jwk": {} }],
+                "context": {
+                    "user_id": uuid(0), "tenant_id": uuid(0), "workspace_id": uuid(0),
+                    "model_map": { "mappings": {} },
+                    "rate_limit": streamscope_core::auth::RateLimitConfig::unlimited(),
+                    "tenant_budget": null,
+                },
+                "members": [
+                    { "account": "b@x", "user_id": uuid(4), "email": "b@x", "display_name": null },
+                    { "account": "a@x", "user_id": uuid(5), "email": "a@x", "display_name": null },
+                    { "account": "a@x", "user_id": uuid(3), "email": "A@x", "display_name": null },
+                ],
+            })
+        };
         let route = |id: u8, vs: u8, position: i32| {
             serde_json::json!({
                 "id": uuid(id), "tenant_id": uuid(0), "virtual_server_id": uuid(vs),
@@ -539,6 +576,7 @@ mod tests {
                 mapping("m2", "a", 1, 1), mapping("m5", "a", 1, 3),
             ],
             "api_keys": [key("h3"), key("h1"), key("h2")],
+            "idp_connections": [connection(2), connection(1)],
             "transform_programs": [
                 transform("t3", "x", 2), transform("t1", "x", 2), transform("t2", "a", 2), transform("t0", "z", 1),
             ],
@@ -591,6 +629,12 @@ mod tests {
             let mut shuffled = fixture();
             shuffle(&mut shuffled.model_mappings, seed);
             shuffle(&mut shuffled.api_keys, seed ^ 1);
+            shuffle(&mut shuffled.idp_connections, seed ^ 11);
+            for connection in &mut shuffled.idp_connections {
+                shuffle(&mut connection.client_ids, seed ^ 12);
+                shuffle(&mut connection.keys, seed ^ 13);
+                shuffle(&mut connection.members, seed ^ 14);
+            }
             shuffle(&mut shuffled.transform_programs, seed ^ 2);
             shuffle(&mut shuffled.mcp_virtual_routes, seed ^ 3);
             shuffle(&mut shuffled.mcp_revoked_jtis, seed ^ 4);
@@ -619,6 +663,13 @@ mod tests {
         let routes: Vec<_> = body.mcp_virtual_routes.iter().map(|r| (r.virtual_server_id, r.position)).collect();
         assert_eq!(routes, [(uuid(1), 0), (uuid(1), 1), (uuid(1), 1), (uuid(2), 0)]);
         assert_eq!(body.mcp_revoked_jtis, [uuid(1), uuid(2), uuid(3)]);
+        let connections: Vec<_> = body.idp_connections.iter().map(|c| c.id).collect();
+        assert_eq!(connections, [uuid(1), uuid(2)]);
+        let first = &body.idp_connections[0];
+        assert_eq!(first.client_ids, ["c1", "c2"]);
+        assert_eq!(first.keys.iter().map(|k| k.kid.as_str()).collect::<Vec<_>>(), ["k1", "k2"]);
+        let members: Vec<_> = first.members.iter().map(|m| (m.account.as_str(), m.user_id)).collect();
+        assert_eq!(members, [("a@x", uuid(3)), ("a@x", uuid(5)), ("b@x", uuid(4))]);
         assert_eq!(body.web_destinations.allow, ["a.lan:443", "b.lan:443"]);
     }
 }

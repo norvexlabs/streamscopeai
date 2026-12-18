@@ -427,6 +427,12 @@ pub struct TenantConfig {
     /// through [`crate::auth::authenticate`], which takes both from one
     /// [`Registry`] load.
     pub keys: HashMap<[u8; 32], std::sync::Arc<crate::auth::UserContext>>,
+    /// The tenant's app connections ready to verify tokens, by connection id.
+    /// Published in the same value as [`Self::keys`] for the same reason: a
+    /// connection's baked context routes on this configuration. Read through
+    /// [`crate::auth::idp::authenticate_idp`], which selects one by its
+    /// `(token_issuer, audience)` in [`Registry::idp_connection`].
+    pub idp_connections: HashMap<uuid::Uuid, std::sync::Arc<crate::auth::idp::IdpConnection>>,
     /// Each upstream server's stored credential, opened, by server id.
     pub credentials: crate::config::credentials::ServerCredentials,
     /// The tenant's default agent loop guard. Read through
@@ -483,6 +489,7 @@ impl Default for TenantConfig {
             api_public_url: None,
             default_workspace_id: None,
             keys: HashMap::new(),
+            idp_connections: HashMap::new(),
             credentials: crate::config::credentials::ServerCredentials::default(),
             loop_guard: crate::config::loop_guard::LoopGuardSettings::default(),
             workspace_loop_guard: HashMap::new(),
@@ -817,6 +824,11 @@ pub struct Registry {
     /// `mcp_slugs`. Rebuilt on every publish: one fixed-size insert per live
     /// key of every tenant.
     key_tenants: HashMap<[u8; 32], TenantId>,
+    /// Which tenant's connection each `(token_issuer, audience)` selects, as
+    /// issuer → audience → (tenant, connection id) — derived from the tenants'
+    /// own [`TenantConfig::idp_connections`] under the same invariant as
+    /// `mcp_slugs`. A pair two connections carry selects neither.
+    idp_index: HashMap<String, HashMap<String, (TenantId, uuid::Uuid)>>,
 }
 
 impl Registry {
@@ -851,6 +863,7 @@ impl Registry {
             refuse(&id, "two tenants carry it");
             key_tenants.remove(&id);
         }
+        let idp_index = Self::idp_index(&tenants);
         for cfg in tenants.values() {
             for (slug, vs_id) in &cfg.mcp.virtual_server_by_slug {
                 let entry = mcp_slugs.entry(slug.clone()).or_default();
@@ -867,7 +880,7 @@ impl Registry {
                 }
             }
         }
-        Self { tenants, mcp_slugs, key_tenants }
+        Self { tenants, mcp_slugs, key_tenants, idp_index }
     }
 
     /// The key whose SHA-256 is `hash`, and the configuration of its tenant —
@@ -876,6 +889,59 @@ impl Registry {
     pub fn key(&self, digest: &[u8; 32]) -> Option<(&Arc<crate::auth::UserContext>, &Arc<TenantConfig>)> {
         let config = self.tenants.get(self.key_tenants.get(digest)?)?;
         Some((config.keys.get(digest)?, config))
+    }
+
+    /// The `(token_issuer, audience)` index of every tenant's app connections.
+    /// The database holds a pair once across tenants; were one ever carried
+    /// twice, it selects neither — picking one would hand a token to whichever
+    /// tenant the index met last — and so does a connection naming another
+    /// tenant than the one carrying it.
+    fn idp_index(
+        tenants: &HashMap<TenantId, Arc<TenantConfig>>,
+    ) -> HashMap<String, HashMap<String, (TenantId, uuid::Uuid)>> {
+        let refuse = |iss: &str, aud: &str, why: &str| {
+            if crate::log_throttle::due(&format!("idp:{iss} {aud}"), std::time::Instant::now()) {
+                tracing::error!(issuer = %iss, audience = %aud, "refusing an app connection: {why} (logged once per connection every {} s)", crate::log_throttle::EVERY.as_secs());
+            }
+        };
+        let mut index: HashMap<String, HashMap<String, (TenantId, uuid::Uuid)>> = HashMap::new();
+        let mut ambiguous: Vec<(String, String)> = Vec::new();
+        for (tid, cfg) in tenants {
+            for connection in cfg.idp_connections.values() {
+                let spec = &connection.spec;
+                if spec.context.tenant_id != tid.0 {
+                    refuse(&spec.token_issuer, &spec.audience, "it names another tenant than the one carrying it");
+                    continue;
+                }
+                if index
+                    .entry(spec.token_issuer.clone())
+                    .or_default()
+                    .insert(spec.audience.clone(), (*tid, spec.id))
+                    .is_some()
+                {
+                    ambiguous.push((spec.token_issuer.clone(), spec.audience.clone()));
+                }
+            }
+        }
+        for (iss, aud) in ambiguous {
+            refuse(&iss, &aud, "two connections carry its issuer and audience");
+            if let Some(by_aud) = index.get_mut(&iss) {
+                by_aud.remove(&aud);
+            }
+        }
+        index
+    }
+
+    /// The app connection `(issuer, audience)` selects, and the configuration
+    /// of its tenant — from this one registry.
+    pub fn idp_connection(
+        &self,
+        issuer: &str,
+        audience: &str,
+    ) -> Option<(&Arc<crate::auth::idp::IdpConnection>, &Arc<TenantConfig>)> {
+        let (tid, id) = self.idp_index.get(issuer)?.get(audience)?;
+        let config = self.tenants.get(tid)?;
+        Some((config.idp_connections.get(id)?, config))
     }
 
     /// The `/mcp/<slug>` mount, if any tenant publishes it. `None` is the honest

@@ -1287,6 +1287,12 @@ A workspace is where access, budget, and key issuance come together.
    workspace can reach 5 providers, 0 MCP servers, and 1 A2A agent. Granting/revoking takes effect
    on the next config sync (within ~2 s) and changes what existing keys reach immediately — revoking a
    provider does *not* revoke the keys.
+
+   The **Access** tab also lists the workspace's **App connections**. An app connection lets an
+   application that signs its users in with your identity provider, such as LibreChat, send each
+   user's sign-in token instead of a gateway key. The gateway checks the token itself, and each
+   request is recorded under the person who signed in. See
+   [3c. App connections](#3c-app-connections-apps-that-send-your-users-sign-in).
 4. **Members & roles** — add users as **member** (mint/revoke their own keys, see workspace
    usage) or **manager** (also mint/revoke on behalf of any member from the portal, and see
    the roster + per-member usage). A manager cannot change membership — that stays
@@ -1794,6 +1800,237 @@ ways, with one key, and usually uses both:
   status the enforcement point reports: one the client still received also says **Not applied**. The full end-client identity and per-message
   findings are returned to the enforcement point, which records them beside the
   response's correlation id — so the two audit trails join on one key.
+
+### 3c. App connections: apps that send your users' sign-in
+
+**The idea.** Some applications already sign their users in with your company's identity provider.
+LibreChat is one. After the sign-in, the application holds an *access token* for each user: a short,
+signed statement from the identity provider that says who the user is. With an **app connection**,
+the application sends that token to the gateway as its API key. The gateway checks the token itself,
+with the identity provider's public signing keys, and records each request under the person who
+signed in. Nobody has to create, store or rotate a gateway key for the application, and you see each
+person in the audit trail, not one shared key.
+
+In this release, app connections accept tokens from **AD FS** only.
+
+**Words used here.**
+
+| Word | Meaning |
+|---|---|
+| Issuer | The identity provider's address. For AD FS: `https://<host>/adfs`. |
+| Audience | The name the identity provider writes in a token to say "this token is for the gateway". On AD FS, it is the identifier of a Web API that you create for the gateway. It always starts with your organisation's address on the gateway: the **Proxy URL**, `/t/`, your organisation's id and `/`. You choose the rest, for example `https://ai.example.com/t/6f1c7a3e-0b7d-4c55-9a43-2f6a0e1d9b11/librechat`. The id never changes, even when the organisation is renamed. The console's form fills in this start for you. |
+| Client id | The identifier of the application (LibreChat) at the identity provider. |
+| Signing keys | The identity provider's public keys. The gateway uses them to check that a token is genuine. |
+
+**Who the requests are.** Each connection makes one choice:
+
+| Requests are | The token | The request is recorded under |
+|---|---|---|
+| **Each user** | The token of the person who signed in to the application | That person. They must have an account in your organisation and be a member of the connection's workspace. |
+| **The app** | A token the application gets for itself, with no user in it | One service account that you choose |
+
+For **Each user**, the gateway finds the person by the same claim that your console sign-in uses: the
+**Email claim** on the **Auth** page (for example `upn`). It compares the claim's value with the
+account's sign-in address, ignoring upper and lower case. The person is matched by this value alone,
+so your directory must never give an account name that it used before to another person. A token
+never creates an account, and it never becomes a service account. A person without an account, a disabled account, or a person who is
+not a member of the workspace is refused. Because of this, an **Each user** connection needs your
+organisation to sign in to the console with its identity provider (**Auth** page, sign-in mode
+**OIDC**), and must use that provider as its issuer: the issuer URL on the **Auth** page. An access
+token never says that the provider checked the address, so the sign-in must also accept an address
+the provider does not state as checked (**Accept addresses the provider does not mark as verified** on the **Auth** page; AD FS needs
+it anyway). If the organisation goes back to password sign-in, changes its sign-in provider, or stops
+accepting such addresses, its **Each user** connections stop working until it changes back. **The
+app** connections do not depend on the sign-in.
+
+For **The app**, the service account must be a member of the connection's workspace, like a person.
+If you remove it from the workspace, the connection stops working within seconds. The **Agent** and
+**Inline AI** workspaces hold the gateway's own keys and take no app connection. An organisation has
+at most 20 enabled app connections.
+
+**Example.** The organisation `acme` (id `6f1c7a3e-0b7d-4c55-9a43-2f6a0e1d9b11`) signs in to the console with AD FS at
+`https://adfs.example.com/adfs`, with **Email claim** `upn`. The gateway's **Proxy URL** is
+`https://ai.example.com`. The team runs LibreChat, which also signs its users in with this AD FS. You
+add an app connection named `LibreChat` to the workspace `Engineering`: **Each user**, audience
+`https://ai.example.com/t/6f1c7a3e-0b7d-4c55-9a43-2f6a0e1d9b11/librechat`, and LibreChat's client id. Dana
+(`dana@example.com`) is a member of `Engineering`. She signs in to LibreChat and asks a question.
+LibreChat sends her AD FS token to the gateway. The gateway checks the token and serves the request
+with the providers, MCP servers and limits of `Engineering`. On the **Requests** page, the request
+shows the user `dana@example.com` and the key `LibreChat`.
+
+#### Connect LibreChat to the gateway with AD FS
+
+Before you start: LibreChat already signs its users in with your AD FS (its `OPENID_ISSUER`,
+`OPENID_CLIENT_ID` and `OPENID_CLIENT_SECRET` settings). These steps add the gateway. They were
+checked with LibreChat 0.8.8.
+
+1. **On AD FS — create a Web API for the gateway.** In the application group of LibreChat, add a
+   **Web API**. Its identifier is the **audience**, exactly. It starts with your organisation's
+   address on the gateway — the **Proxy URL**, `/t/`, your organisation's id and `/` — and ends
+   with a name you choose, for example `https://ai.example.com/t/6f1c7a3e-0b7d-4c55-9a43-2f6a0e1d9b11/librechat`. The console's form
+   fills this value in for you. Do not use LibreChat's client id.
+2. **On AD FS — allow LibreChat.** On that Web API, permit LibreChat's client with the scopes
+   `openid`, `profile` and `email`.
+3. **On AD FS — send the user's claims.** On that Web API, add an issuance transform rule of the type
+   *Send LDAP Attributes as Claims*, from Active Directory: `User-Principal-Name` → **UPN** and
+   `E-Mail-Addresses` → **E-Mail Address**. Without this rule, the token does not name the user and
+   every request is refused.
+4. **In the console — add the connection.** Open **Governance → Workspaces**, then the workspace, the
+   **Access** tab, **App connections**, and **+ Add**. Fill in the form:
+
+   | Field | What to enter |
+   |---|---|
+   | **Name** | A name for the connection. It is shown as the key on each request, for example `LibreChat`. |
+   | **Identity provider** | AD FS (the only choice in this release). |
+   | **Issuer** | Your AD FS issuer, exactly: `https://adfs.example.com/adfs`. The form fills it in from your sign-in provider. |
+   | **Audience** | The Web API identifier from step 1: `https://ai.example.com/t/6f1c7a3e-0b7d-4c55-9a43-2f6a0e1d9b11/librechat`. The form fills in your organisation's prefix and the name `librechat`. |
+   | **Allowed client ids** | LibreChat's client id, one per line. At least one is required. |
+   | **Requests are** | **Each user** or **The app**. |
+   | **Service account** | Only for **The app**: the account every request is made as. It must be a member of the workspace (**Members** tab). |
+   | **Required role (optional)** | A value every token must carry in its `role` claim (AD FS issues roles in `role`). |
+
+   Click **Add**. The gateway then reads the provider's discovery document and its signing keys. If it
+   cannot, the connection is not saved and the message says which step failed.
+5. **In the console — copy the settings.** In the connection's row, click **Set up the app**. The
+   panel shows the audience, the gateway's base URL, and the exact lines for LibreChat. The base URL
+   is the **Proxy URL** of **Settings → Defaults**; set it first if the panel says it is not set.
+6. **In LibreChat — `.env`.** Add these two lines. The scope makes AD FS issue the token for the
+   gateway: AD FS reads the audience from a scope that starts with the Web API identifier. With
+   `openid` alone, the token is not for the gateway. LibreChat then sends this token and renews it.
+
+   ```shell
+   OPENID_SCOPE="openid profile email https://ai.example.com/t/6f1c7a3e-0b7d-4c55-9a43-2f6a0e1d9b11/librechat/openid"
+   OPENID_REUSE_TOKENS=true
+   ```
+7. **In LibreChat — `librechat.yaml`.** Add the endpoint, and one MCP server for each MCP server the
+   workspace is granted (here, one server with the slug `docs`). Put them in the file, not in
+   LibreChat's admin screens: LibreChat sends the user's token only to servers defined in the file.
+   Replace `<model alias>` with the models the workspace is granted. `apiKey` is not sent: the
+   `Authorization` header replaces it. `allowedDomains` must name the gateway: LibreChat does not
+   connect to an MCP server on a private address otherwise.
+
+   ```yaml
+   endpoints:
+     custom:
+       - name: "LibreChat"
+         # Not sent: the Authorization header below replaces it.
+         apiKey: "unused"
+         baseURL: "https://ai.example.com/v1"
+         headers:
+           Authorization: "Bearer {{LIBRECHAT_OPENID_ACCESS_TOKEN}}"
+         models:
+           # The model aliases this workspace is granted.
+           default: ["<model alias>"]
+           fetch: false
+   mcpServers:
+     docs:
+       type: streamable-http
+       url: "https://ai.example.com/mcp/docs"
+       headers:
+         Authorization: "Bearer {{LIBRECHAT_OPENID_ACCESS_TOKEN}}"
+   mcpSettings:
+     allowedDomains:
+       - "ai.example.com"
+   ```
+8. **Check it.** Restart LibreChat, sign in as a member of the workspace, and send a message. The
+   request appears on the **Requests** page under your account, with the connection's name as the
+   key.
+
+If AD FS is on a private network, or uses a certificate from your company's own certificate
+authority, the platform operator must allow it first (Operator Guide, *Internal-egress posture*).
+
+#### What the gateway accepts
+
+- The token must come in the `Authorization: Bearer` header. It is accepted on model and media
+  requests, on the model list, and on MCP servers at `/mcp/<slug>`. A token in another header, in the
+  `?key=` parameter, on `/fwd/…` addresses, on A2A agents or on the analyze API is not read as a token.
+- The gateway never sends the token on. A provider or an MCP server behind the gateway never sees
+  it.
+- A request gets everything a key of the workspace gets: its providers, its MCP servers and A2A
+  grants, its profiles and its limits.
+- **Limits and budget.** A connection has no budget of its own. The workspace's limits and budget
+  and the organisation ceiling apply as for any key. With **Each user**, each person's member limit
+  applies too, as it would to their own key. To limit the application as a whole, give it a
+  workspace of its own.
+
+#### When a request is refused
+
+| What happened | Answer | Why | What to do |
+|---|---|---|---|
+| The token has expired | 401 | AD FS tokens last one hour by default. | Nothing: LibreChat renews the token. |
+| No connection has the token's issuer and audience | 401 | The token is for another audience (for example, `OPENID_SCOPE` does not name the Web API), or the connection is disabled or deleted. | Check `OPENID_SCOPE` and the connection. |
+| The connection is not in use | 401 | Its audience no longer starts with your organisation's prefix (the **Proxy URL** changed); or it is an **Each user** connection and the organisation no longer signs in with its provider or no longer accepts unverified addresses; or it is **The app** and its service account is disabled or no longer a member of the workspace. | Change the audience (and the Web API identifier on AD FS to match), restore the sign-in settings, or add the service account to the workspace again. |
+| The token is not signed by a key the gateway has | 401 | AD FS has started to use a new signing key, and the gateway has not fetched it yet. | Click **Refresh keys now**, or wait up to 5 minutes. |
+| The application is not allowed | 401 | The token's client id is not in **Allowed client ids**. | Add the client id to the connection. |
+| The token is an ID token, or its lifetime is over 24 hours | 401 | The gateway accepts only access tokens, for at most 24 hours. | Send the access token. Keep the token lifetime on AD FS at 24 hours or less. |
+| A user's token on **The app**, or an application's own token on **Each user** | 401 | The token is not of the kind the connection expects. | Choose the right **Requests are** value. |
+| The person is not a member of the workspace | 403 | They have no account, their account is disabled, they are not a member, or the token does not carry the claim the sign-in uses. | Add them to the workspace. Check the AD FS issuance rule (step 3). |
+| The sign-in uses the `email` claim, and the token states `email_verified` as anything but `true` | 403 | As at sign-in, an address the provider states unverified does not name a person. | Have the provider verify the address, or use `upn` as the account claim. |
+| A required role is missing | 403, naming the role | The token's `role` claim does not carry the **Required role**. | Give the role at AD FS, or clear the field. |
+| The MCP server is not granted to the workspace | 403 | As for a key of the workspace. | Grant the server on the **Access** tab. |
+
+Apart from an expired token, a 401 answer does not say which check failed, so that a caller cannot
+probe the connection.
+
+#### When the console refuses to save a connection
+
+| What you entered | Why it is refused | What to do |
+|---|---|---|
+| No client id | A connection without one would accept a token from any application. | Enter LibreChat's client id. |
+| An audience equal to an allowed client id | An ID token's audience is the application's client id, so the connection would accept ID tokens. | Enter the Web API identifier. |
+| **Each user** while the organisation does not sign in with OIDC, or with an issuer that is not your sign-in provider | People are matched by the claim your console sign-in uses, which only your sign-in provider vouches for. | Sign in with your identity provider and use it as the issuer, or choose **The app**. |
+| **Each user** while the sign-in does not accept unverified addresses | An access token never says that the address was checked, so the person could not be matched safely. | Turn on **Accept addresses the provider does not mark as verified** on the **Auth** page (AD FS needs it), or choose **The app**. |
+| **The app** with no service account | Every request needs a person or an account to be recorded under. | Pick a service account (create one on **Auth → Service Accounts**). |
+| **The app** with a service account that is not a member of the workspace | The account is recorded and limited as a member of the workspace. | Add the service account on the workspace's **Members** tab first. |
+| The **Agent** or **Inline AI** workspace | These workspaces hold the gateway's own keys. | Choose another workspace. |
+| A 21st enabled connection | An organisation has at most 20 enabled app connections. | Disable or delete one you do not use. |
+| An audience that does not start with your organisation's prefix | The prefix keeps another organisation from using the same audience. The message shows the expected form. | Enter the prefix and a name, for example `https://ai.example.com/t/6f1c7a3e-0b7d-4c55-9a43-2f6a0e1d9b11/librechat`. |
+| No **Proxy URL** is set | The audience prefix starts with it. | Set the **Proxy URL** in **Settings → Defaults**. |
+| An issuer that is not `https` | The gateway reads the discovery document and the signing keys over TLS only, as for the console sign-in. | Enter the `https` issuer. |
+| An issuer on one of this gateway's own addresses | The issuer must be your identity provider. | Enter the identity provider's issuer. |
+| An issuer and audience another app connection of your organisation already uses | One token must lead to one connection. | Use a different audience name. |
+| The discovery document or the signing keys could not be read | The gateway checks the provider when you save. | Read the reason. A private address must be allowed by the operator. |
+
+#### Signing keys
+
+The gateway reads the provider's discovery document and signing keys when you save a connection, when
+you enable a disabled connection, every **5 minutes**, and when you click **Refresh keys now** in the
+connection's row. Each time, it reads the discovery document again, so it follows the provider when
+the provider moves its keys to a new address. If a read fails, the gateway keeps the keys it read
+before and shows the reason on the connection. If the read fails when you enable a connection, the
+connection stays disabled and the console shows the reason. The gateway's servers never call the
+identity provider: they receive the keys with the rest of the configuration.
+
+The discovery document also names the **token issuer**: the issuer that AD FS writes in its access
+tokens. The connection accepts only tokens from that issuer. If the provider starts to name a
+different token issuer:
+
+| Read by | What happens |
+|---|---|
+| The check every 5 minutes, or enabling the connection | The read fails, and the connection keeps its token issuer. The reason says to use **Refresh keys now**. |
+| **Refresh keys now** | The gateway checks the new token issuer as it does at save, then stores it with the keys. From then on, the connection accepts only tokens from the new issuer. |
+
+**Refresh keys now** refuses the new token issuer when it is on one of this gateway's own addresses,
+or when another app connection of your organisation already uses it with the same audience.
+
+The **Signing keys** column shows the state:
+
+| Status | Meaning |
+|---|---|
+| **Keys fetched** | The keys were read, and when. |
+| **Key fetch failed** | The last read failed, with the reason. The keys read before stay in use. |
+| **No keys** | No key has been read yet. No token is accepted. |
+
+#### Stopping access
+
+| To stop | Do this | It takes effect |
+|---|---|---|
+| One person | Remove them from the workspace, or disable their account | Within seconds |
+| The whole application | **Disable** or **Delete** the connection | Within seconds |
+| A person, at AD FS only (for example, their directory account is disabled) | Nothing in the console | When their current token expires: one hour by default on AD FS. The gateway refuses any token that is valid for more than 24 hours. |
+
+Deleting a connection keeps its past requests in the audit trail. Adding, changing, disabling and
+deleting a connection, and refreshing its keys, are recorded in the console's audit log.
 
 ### 4. Users & keys — **Keys** page
 
@@ -3534,7 +3771,7 @@ mirrors this under `…/portal/t/<organization>/…`.
 | Observability | Sessions | `/sessions` | Conversation timelines replayed turn-by-turn, alert badges, sub-agent linkage |
 | Observability | Tool Calls | `/tool-calls` | Tool invocations (LLM + MCP) with the policy rule that handled each |
 | Observability | Audit Log | `/audit` | Request logs (LLM/MCP/web/A2A), full traces, error/app/status filters |
-| Governance | Workspaces | `/workspaces` | Members/roles, provider+MCP+A2A allowlists, limits/budgets, OIDC, tool profile |
+| Governance | Workspaces | `/workspaces` | Members/roles, provider+MCP+A2A allowlists, app connections, limits/budgets, OIDC, tool profile |
 | Governance | Keys | `/users` | Unified key inventory — user gateway keys + service-account automation keys, filterable by status/type/owner/workspace |
 | Governance | Policy | `/policy` | Tool risk rules, profiles, field profiles, suggestions |
 | Governance | Transforms | `/transforms` | Rhai request/response scripts, expert suggestions |

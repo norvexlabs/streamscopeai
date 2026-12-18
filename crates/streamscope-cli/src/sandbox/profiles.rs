@@ -554,7 +554,8 @@ pub struct UiSpec {
 }
 
 /// OpenCode 2's web UI: `/api/pair` hands out a code valid once, for a few
-/// minutes, which `/auth/connect/<code>` trades for a session cookie.
+/// minutes. `/auth/connect/<code>` sends a browser to the page, which redeems
+/// the code for a token it keeps in its own origin's storage (OpenCode 2.6+).
 pub const OPENCODE_UI: UiSpec = UiSpec {
     pair_path: "/api/pair",
     code_field: "code",

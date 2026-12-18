@@ -559,6 +559,11 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         loop_guard: resp.loop_guard,
         workspace_loop_guard: resp.workspace_loop_guard.clone(),
         keys: tenant_keys(resp),
+        idp_connections: resp
+            .idp_connections
+            .iter()
+            .map(|c| (c.id, Arc::new(streamscope_core::auth::idp::IdpConnection::compile(c.clone()))))
+            .collect(),
         credentials: {
             let stored = snapshot_credentials(resp);
             if stored.is_empty() {
@@ -1174,6 +1179,7 @@ pub(crate) mod tests {
         ConfigResponse {
             model_mappings,
             api_keys: vec![],
+            idp_connections: vec![],
             settings: HashMap::new(),
             transform_programs: vec![],
             mcp_upstream_servers: vec![],
@@ -1400,6 +1406,7 @@ pub(crate) mod tests {
         let resp_with = ConfigResponse {
             model_mappings: vec![],
             api_keys: vec![],
+            idp_connections: vec![],
             settings,
             transform_programs: vec![],
             mcp_upstream_servers: vec![],
@@ -1673,6 +1680,7 @@ pub(crate) mod tests {
         let resp_with = ConfigResponse {
             model_mappings: vec![],
             api_keys: vec![],
+            idp_connections: vec![],
             settings,
             transform_programs: vec![],
             mcp_upstream_servers: vec![],
@@ -1799,6 +1807,7 @@ pub(crate) mod tests {
         let resp = ConfigResponse {
             model_mappings: vec![],
             api_keys: vec![],
+            idp_connections: vec![],
             settings,
             transform_programs: vec![],
             mcp_upstream_servers: vec![],
@@ -1859,6 +1868,7 @@ pub(crate) mod tests {
         let resp = ConfigResponse {
             model_mappings: vec![],
             api_keys: vec![],
+            idp_connections: vec![],
             settings,
             transform_programs: vec![],
             mcp_upstream_servers: vec![],

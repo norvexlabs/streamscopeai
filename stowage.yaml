@@ -253,4 +253,4 @@ shapes:
 opentofu:
   dir: deploy/opentofu
   modules:
-    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:75836615bf75dd6d4f83fd96c18ab18d41d19d2468b231f6f84942ab047420c2
+    vm: ghcr.io/norvexlabs/terraform-stowage-vm@sha256:8e2fa8a43e0ab68f863470fb80f5bdfb9e80e108a4049e39bb857914d314713f

@@ -72,7 +72,7 @@ pub enum EmailAssurance {
 
 impl EmailAssurance {
     /// Whether the address may be used to create a new account.
-    fn vouched_for(self) -> bool {
+    pub(crate) fn vouched_for(self) -> bool {
         match self {
             Self::IdpClaim(claim) => claim == Some(true),
             Self::TenantAcceptsUnstated | Self::ProxyAuthenticated => true,

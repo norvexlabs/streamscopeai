@@ -1307,7 +1307,7 @@ async fn media_handler_inner(
                 return Err(e);
             }
         };
-        let authenticated = auth::authenticate_proxy(&bearer, &state.tenant_registry.load());
+        let authenticated = auth::idp::authenticate_proxy_or_idp(&headers, &bearer, &state.tenant_registry.load());
         match authenticated {
             Ok(c) => c,
             Err(e) => {
@@ -2112,7 +2112,7 @@ async fn catchall_handler_inner(
                 return Err(e);
             }
         };
-        let authenticated = auth::authenticate_proxy(&bearer, &state.tenant_registry.load());
+        let authenticated = auth::idp::authenticate_proxy_or_idp(&headers, &bearer, &state.tenant_registry.load());
         match authenticated {
             Ok(c) => c,
             Err(e) => {

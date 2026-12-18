@@ -226,6 +226,7 @@ mod tests {
                     rates: streamscope_core::pricing::Rates::unknown(),
                 }],
                 api_keys: vec![],
+                idp_connections: vec![],
                 settings: std::collections::HashMap::new(),
                 transform_programs: vec![],
                 mcp_upstream_servers: vec![],

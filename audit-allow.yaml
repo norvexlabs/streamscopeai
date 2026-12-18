@@ -93,75 +93,135 @@
   package: ssl_client
   reason: "busybox-extras-openrc's service starting BusyBox httpd as root with / as its document root, serving the filesystem on port 80. The postgres image carries neither busybox-extras nor OpenRC nor any init script, and nothing in it starts httpd: the scanner matches the busybox source package. 1.37.0-r32 drops the match and is out, but the official image still carries r31 (the pinned and newest 18.7-alpine3.24 digest, 35e90594, re-pinned 2026-12-16 for krb5-libs 1.22.4; alpine:3.24 itself, 3.24.4, ships r31) until Alpine's next 3.24 point release (checked 2026-12-16). Without one by this entry's expiry, repin to the alpine3.25 build (1.38.0-r9 drops this match)"
   expires: 2027-02-08
+- id: CVE-2026-38753
+  artifact: postgres
+  package: busybox
+  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.37.0-r34 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17), and the alpine3.25 build carries 1.38.0-r9, which Alpine fixes only in r10. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-38753
+  artifact: postgres
+  package: busybox-binsh
+  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.37.0-r34 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17), and the alpine3.25 build carries 1.38.0-r9, which Alpine fixes only in r10. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-38753
+  artifact: postgres
+  package: ssl_client
+  reason: "a use-after-free in BusyBox awk's sub()/gsub(). In the postgres image awk runs only from the official entrypoint, one fixed program over /proc/self/mountinfo that calls neither sub() nor gsub(); nothing feeds awk a program or input an attacker chooses. 1.37.0-r34 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17), and the alpine3.25 build carries 1.38.0-r9, which Alpine fixes only in r10. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-38754
+  artifact: postgres
+  package: busybox
+  reason: "a heap overflow in BusyBox ash's field splitting. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; their arguments are the spec's role and database names; the backup reaches pg_restore on stdin and is never split by the shell). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r33 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17). Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-38754
+  artifact: postgres
+  package: busybox-binsh
+  reason: "a heap overflow in BusyBox ash's field splitting. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; their arguments are the spec's role and database names; the backup reaches pg_restore on stdin and is never split by the shell). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r33 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17). Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-38754
+  artifact: postgres
+  package: ssl_client
+  reason: "a heap overflow in BusyBox ash's field splitting. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; their arguments are the spec's role and database names; the backup reaches pg_restore on stdin and is never split by the shell). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r33 drops the match, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-17). Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-38755
+  artifact: postgres
+  package: busybox
+  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-38755
+  artifact: postgres
+  package: busybox-binsh
+  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-38755
+  artifact: postgres
+  package: ssl_client
+  reason: "a heap overflow in BusyBox ash's command evaluation, reached by crafted shell input. In the postgres container /bin/sh (ash) runs only what the release and its installer fix, never text an attacker chooses: the Docker and VM shapes' start command (it reads STOWAGE_MEM_LIMIT_MB, an integer the installer writes, then execs the bash entrypoint), the healthcheck (a fixed `pg_isready -U streamscope`) and the installer's restore and swap scripts (fixed text; the backup reaches pg_restore on stdin). The Kubernetes chart runs pg_isready without a shell. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-124747
+  artifact: postgres
+  package: busybox
+  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-124747
+  artifact: postgres
+  package: busybox-binsh
+  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
+- id: CVE-2026-124747
+  artifact: postgres
+  package: ssl_client
+  reason: "a heap overflow in BusyBox wget, resuming an FTP download from a server that lies about the file's size. Nothing in the postgres container runs wget: not the official entrypoint, the start command, the healthcheck (pg_isready), nor the installer's restore and swap scripts. 1.37.0-r35 drops the match and is out, but the official image still carries r31: the pinned 18.7-alpine3.24 digest, 35e90594, is the newest (checked 2026-12-18), and the alpine3.25 build carries 1.38.0-r9. Repin to the first official digest carrying the fix"
+  expires: 2027-01-31
 - id: GO-2026-7051
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "CPU spent converting a very long invalid hostname to ASCII (golang.org/x/net/idna, its label length unchecked). runc resolves only the hosts of the image references the product's own installer and compose file name, and the local socket: no hostname from untrusted input reaches it. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.55.0; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "CPU spent converting a very long invalid hostname to ASCII (golang.org/x/net/idna, its label length unchecked). runc resolves only the hosts of the image references the product's own installer and compose file name, and the local socket: no hostname from untrusted input reaches it. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.55.0; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7052
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/runc
-  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's server (ReverseProxy, golang.org/x/net/http2's response writer). runc proxies no backend: containerd serves gRPC on its local socket, which only root reaches, and runc and ctr serve no HTTP. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.55.0; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's server (ReverseProxy, golang.org/x/net/http2's response writer). runc proxies no backend: containerd serves gRPC on its local socket, which only root reaches, and runc and ctr serve no HTTP. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.55.0; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7051
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/containerd
-  reason: "CPU spent converting a very long invalid hostname to ASCII (golang.org/x/net/idna, its label length unchecked). containerd resolves only the hosts of the image references the product's own installer and compose file name, and the local socket: no hostname from untrusted input reaches it. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "CPU spent converting a very long invalid hostname to ASCII (golang.org/x/net/idna, its label length unchecked). containerd resolves only the hosts of the image references the product's own installer and compose file name, and the local socket: no hostname from untrusted input reaches it. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7052
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/containerd
-  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's server (ReverseProxy, golang.org/x/net/http2's response writer). containerd proxies no backend: containerd serves gRPC on its local socket, which only root reaches, and runc and ctr serve no HTTP. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's server (ReverseProxy, golang.org/x/net/http2's response writer). containerd proxies no backend: containerd serves gRPC on its local socket, which only root reaches, and runc and ctr serve no HTTP. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7051
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/containerd-shim-runc-v2
-  reason: "CPU spent converting a very long invalid hostname to ASCII (golang.org/x/net/idna, its label length unchecked). containerd-shim-runc-v2 resolves only the hosts of the image references the product's own installer and compose file name, and the local socket: no hostname from untrusted input reaches it. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "CPU spent converting a very long invalid hostname to ASCII (golang.org/x/net/idna, its label length unchecked). containerd-shim-runc-v2 resolves only the hosts of the image references the product's own installer and compose file name, and the local socket: no hostname from untrusted input reaches it. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7052
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/containerd-shim-runc-v2
-  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's server (ReverseProxy, golang.org/x/net/http2's response writer). containerd-shim-runc-v2 proxies no backend: containerd serves gRPC on its local socket, which only root reaches, and runc and ctr serve no HTTP. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's server (ReverseProxy, golang.org/x/net/http2's response writer). containerd-shim-runc-v2 proxies no backend: containerd serves gRPC on its local socket, which only root reaches, and runc and ctr serve no HTTP. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7051
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/ctr
-  reason: "CPU spent converting a very long invalid hostname to ASCII (golang.org/x/net/idna, its label length unchecked). ctr resolves only the hosts of the image references the product's own installer and compose file name, and the local socket: no hostname from untrusted input reaches it. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "CPU spent converting a very long invalid hostname to ASCII (golang.org/x/net/idna, its label length unchecked). ctr resolves only the hosts of the image references the product's own installer and compose file name, and the local socket: no hostname from untrusted input reaches it. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7052
   artifact: os
   package: golang.org/x/net
   path: /usr/bin/ctr
-  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's server (ReverseProxy, golang.org/x/net/http2's response writer). ctr proxies no backend: containerd serves gRPC on its local socket, which only root reaches, and runc and ctr serve no HTTP. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's server (ReverseProxy, golang.org/x/net/http2's response writer). ctr proxies no backend: containerd serves gRPC on its local socket, which only root reaches, and runc and ctr serve no HTTP. Accepted until Docker ships containerd.io built with x/net 0.64.0 (2.4.3-1, the newest for Ubuntu 26.04, still carries x/net 0.60.0; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7037
   artifact: os
   package: stdlib
   path: /usr/libexec/docker/cli-plugins/docker-compose
-  reason: "excessive allocation parsing a Content-Type or Content-Disposition header with many unused RFC 2231 continuations (mime/multipart, net/http forms). Compose parses no multipart form: on the appliance it talks only to the local Docker daemon. Accepted until Docker ships docker-compose-plugin built with Go 1.27.5 (5.8.1, the newest for Ubuntu 26.04, is built with go1.27.4; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "excessive allocation parsing a Content-Type or Content-Disposition header with many unused RFC 2231 continuations (mime/multipart, net/http forms). Compose parses no multipart form: on the appliance it talks only to the local Docker daemon. Accepted until Docker ships docker-compose-plugin built with Go 1.27.5 (5.8.1, the newest for Ubuntu 26.04, is built with go1.27.4; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7038
   artifact: os
   package: stdlib
   path: /usr/libexec/docker/cli-plugins/docker-compose
-  reason: "CPU and memory out of proportion to the input decoding hostile JSON (encoding/json, its legacy error values). Compose decodes JSON only from the local Docker daemon, which the product runs; the compose file it reads is the product's own YAML. Accepted until Docker ships docker-compose-plugin built with Go 1.27.5 (5.8.1, the newest for Ubuntu 26.04, is built with go1.27.4; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "CPU and memory out of proportion to the input decoding hostile JSON (encoding/json, its legacy error values). Compose decodes JSON only from the local Docker daemon, which the product runs; the compose file it reads is the product's own YAML. Accepted until Docker ships docker-compose-plugin built with Go 1.27.5 (5.8.1, the newest for Ubuntu 26.04, is built with go1.27.4; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7051
   artifact: os
   package: stdlib
   path: /usr/libexec/docker/cli-plugins/docker-compose
-  reason: "CPU spent converting a very long invalid hostname to ASCII (net/http, golang.org/x/net/idna). Compose resolves only the hosts of the product's own compose file and image references. Accepted until Docker ships docker-compose-plugin built with Go 1.27.5 (5.8.1, the newest for Ubuntu 26.04, is built with go1.27.4; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "CPU spent converting a very long invalid hostname to ASCII (net/http, golang.org/x/net/idna). Compose resolves only the hosts of the product's own compose file and image references. Accepted until Docker ships docker-compose-plugin built with Go 1.27.5 (5.8.1, the newest for Ubuntu 26.04, is built with go1.27.4; checked 2026-12-17)"
+  expires: 2027-02-15
 - id: GO-2026-7052
   artifact: os
   package: stdlib
   path: /usr/libexec/docker/cli-plugins/docker-compose
-  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's ReverseProxy. Compose runs no reverse proxy. Accepted until Docker ships docker-compose-plugin built with Go 1.27.5 (5.8.1, the newest for Ubuntu 26.04, is built with go1.27.4; checked 2026-12-16)"
-  expires: 2027-01-15
+  reason: "excessive work deduplicating a very large number of trailers a backend returns through net/http's ReverseProxy. Compose runs no reverse proxy. Accepted until Docker ships docker-compose-plugin built with Go 1.27.5 (5.8.1, the newest for Ubuntu 26.04, is built with go1.27.4; checked 2026-12-17)"
+  expires: 2027-02-15

@@ -20,6 +20,7 @@
 //! tenant's configuration of the same version. The `forward_auth` flag keeps
 //! `sk-*` keys on `/v1/*` + `/mcp/<slug>` and `vk-*` keys on `/fwd/{key}/...`.
 
+pub mod idp;
 pub mod member_limits;
 pub mod virtual_key;
 

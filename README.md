@@ -66,7 +66,8 @@ errors, with optional full content capture and a retention you set. Agentic work
 **sessions** and replayed turn by turn: tool calls, reasoning, sub-agents, and the MCP and A2A calls
 they made, interleaved in the order they happened. A conversation resends its whole history on
 every turn; each message is stored once however often it is resent, so full capture stays
-affordable on long agent sessions. The gateway recognises which application made each call — from a
+affordable on long agent sessions. A session exports as one file — in full, redacted with stable
+pseudonyms, or as metadata only — and each export is on the record. The gateway recognises which application made each call — from a
 header, its user agent or its system prompt — so you see what every tool drives.
 
 **Govern what agents do, not only what they say.** One tool-policy engine classifies, blocks or
@@ -112,8 +113,15 @@ off until enabled — and can require the sandbox, so `ssai run` will not launch
 
 **Provider keys stay on the server.** Provider keys are stored encrypted on the gateway, never
 handed to a laptop. People and automations get scoped gateway keys that can be revoked at once.
-Clients that must use their own provider key can pass it through and are governed and audited just
-the same.
+Clients that must use their own provider key can pass it through, and Codex can run on the
+developer's own ChatGPT sign-in; both are governed and audited just the same.
+
+**Apps that sign users in pass their sign-in through.** An application that signs its users in with
+AD FS, such as LibreChat, can send each person's own access token to the gateway instead of a
+gateway key. The gateway checks the token itself against AD FS's published signing keys, and every
+chat, media request and MCP tool call is recorded, budgeted and governed as that person — or, if you
+choose, as one service account. There is no gateway key to hand out or rotate for the app, and
+turning a connection off takes effect within seconds.
 
 **Budgets that hold across a fleet.** Budgets and RPM/TPM limits per workspace, member and key,
 enforced at the edge and converged across every gateway replica, so ten replicas never grant ten
@@ -251,7 +259,8 @@ Enforce, blocks its read of an SSH key:
   pull over SSH; on Kubernetes, the database platform's
   continuous archive.
 - **Prometheus metrics** for the gateway and the admin API, on hostnames of their own, open only to
-  the sources you allow.
+  the sources you allow, with ready-made Grafana, Kibana and Zabbix dashboards and tested alert
+  rules.
 
 ## Performance
 
@@ -338,7 +347,7 @@ appliance, Kubernetes, and installing without internet from a mirror — see the
   settings reference.
 - **[Admin Guide](docs/ADMIN_GUIDE.md)** — **configure the product through the web console.** Opens
   with how Streamscope works and a half-hour
-  **[Getting started](docs/ADMIN_GUIDE.md#getting-started)**, then walks through sign-in and OIDC,
+  **[Getting started](docs/ADMIN_GUIDE.md#getting-started)**, then walks through sign-in and OIDC, app connections,
   providers, workspaces, users and keys, automation, MCP, web search, tool policy, experts,
   observability, and handing the portal to your users.
 - **[Portal Guide](docs/PORTAL_GUIDE.md)** — **for the people who use the gateway**: sign in to the

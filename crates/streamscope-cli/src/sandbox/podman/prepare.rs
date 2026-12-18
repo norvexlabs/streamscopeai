@@ -598,12 +598,12 @@ pub const AGENT_PREFIX: &str = "/opt/ssai-agent";
 /// (if any), which the project keeps. Pinned with each archive's SHA-256, as
 /// the publisher lists it; the musl builds are the publisher's unofficial
 /// ones.
-const NODE_VERSION: &str = "v24.22.3";
+const NODE_VERSION: &str = "v24.24.0";
 const NODE_ARCHIVES: [(&str, &str, &str); 4] = [
-    ("x64", "", "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"),
-    ("arm64", "", "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8"),
-    ("x64", "-musl", "2db4f8a40abe5f5b5d119964223fedc9c4c7c5e7c632901ae860af522c7844b2"),
-    ("arm64", "-musl", "248c96a84f6c8338646b9fd73bf125124678f8fb08db5f23023f462055e0eedc"),
+    ("x64", "", "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"),
+    ("arm64", "", "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8"),
+    ("x64", "-musl", "88493a09f6c2e5c1d9606b96a8920c09645cef911c90c3a09ef37c9613d3d3f0"),
+    ("arm64", "-musl", "95cdad33dd2b3747250d46ff0e043c08be465099690a7d5ce82d077662931049"),
 ];
 /// The largest archive accepted (they are ~30 MB).
 const NODE_ARCHIVE_CAP: usize = 128 << 20;

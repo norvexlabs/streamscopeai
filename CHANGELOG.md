@@ -5,6 +5,63 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.40]
+
+### Added
+
+- App connections: an application that signs its users in with AD FS, such as LibreChat, can send
+  each user's AD FS access token to the gateway instead of a gateway key, on model, media and MCP
+  requests. The gateway checks the token itself, with AD FS's public signing keys, and records each
+  request under the person who signed in, who must be a member of the workspace. A connection can
+  also make every request as one service account. Add one on a workspace's **Access** tab, under
+  **App connections**; **Set up the app** shows the settings to copy into LibreChat. A connection's
+  audience starts with the organisation's address on the gateway (the Proxy URL, `/t/` and the
+  organisation's id); a connection for each user needs the organisation to sign in with that AD FS
+  and to accept addresses AD FS does not mark as verified; a connection's service account must be a
+  member of the workspace. An organisation has at most 20 enabled app connections. A connection has
+  no budget of its own: the workspace's and each member's limits apply. The gateway reads AD FS's
+  discovery document and signing keys over HTTPS every 5 minutes, or at once with **Refresh keys
+  now**. An AD FS on a private network must be on the platform's `oidc` egress list.
+
+### Security
+
+- The Docker sandbox installs Node.js 24.24.0 (was 24.22.3), with the December security fixes.
+
+## [2026.12.39]
+
+### Changed
+
+- `ssai run opencode --ui` works with OpenCode 2.6, whose web UI signs the page in with a token
+  instead of a cookie. Update OpenCode to 2.6 or later: an older one still signs the browser in with
+  a cookie, which every page served on `127.0.0.1` receives. OpenCode 2.6's web UI needs Chrome or
+  Edge 137, Firefox 153, Safari 27, or later.
+
+## [2026.12.38]
+
+### Changed
+
+- An outdated `streamscopeai.sh` refuses to run. When a newer release is on its channel, it stops
+  with exit code 1 and prints the `docker run --rm --pull always … > streamscopeai.sh` line that
+  fetches the current installer. `upgrade --version <version>` and `audit --version <version>` still
+  reach an older release, and `STOWAGE_PINNED=1` runs an older installer on purpose, as a rebuild
+  for a backup of that release needs. When the registry cannot be reached, the installer only
+  warns. Only a command that chooses a release checks: `status`, `provision`, `secrets` and the
+  other commands on the release you run do not, nor does an installed system's own installer. On
+  Kubernetes, `k8s provision`, `k8s reset-db` (without `--new-baseline`), `k8s secrets`, `k8s kit`
+  and a `k8s upgrade` that changes the running release refuse another release's script (exit code
+  3) and name the line that fetches the running release's installer (Stowage 0.73.1).
+- The OpenTofu package needs the Stowage provider 0.21.0 (was 0.20.0): install it as the Operator
+  Guide describes before your next `tofu init`. It runs the release a box pins even when its
+  channel has a later one, which 0.20.0 cannot do with this installer.
+
+### Security
+
+- The console runs on Node.js 24.24.0 (was 24.22.3), which fixes 4 high and 11 medium advisories in
+  HTTP/2, TLS and crypto. It also uses `@sveltejs/adapter-node` 6.0.1 (CVE-2026-128123).
+- Every image the release builds, the front included, carries BusyBox 1.37.0-r34 (CVE-2026-38753,
+  CVE-2026-38754). The database image accepts both until the official PostgreSQL image ships the
+  fix: nothing in it runs BusyBox `awk` or `sh` on input an attacker chooses.
+
 ## [2026.12.37]
 
 ### Added

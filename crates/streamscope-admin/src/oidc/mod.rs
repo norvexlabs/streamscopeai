@@ -10,10 +10,13 @@
 //! * [`flow`] — the login's secrets, sealed so only this process can open them.
 //! * [`identity`] — the console's provisioning decision: account linking,
 //!   group-derived roles, lockout guards and domain restrictions.
+//! * [`issuer_keys`] — the signing keys of an app connection's provider,
+//!   fetched for the edge, which never calls the provider itself.
 
 pub mod flow;
 pub mod http;
 pub mod identity;
+pub mod issuer_keys;
 pub mod provider;
 pub mod types;
 

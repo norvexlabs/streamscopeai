@@ -1554,9 +1554,8 @@ In a jail or a container, the server may listen on `127.0.0.1`, on `::1` (a serv
 - **Other users of the computer** can open `127.0.0.1:<port>` too, as with any server you run
   there.
 - **Your browser's cookies.** A browser sends a cookie of `127.0.0.1` to every port of `127.0.0.1`.
-  A page the agent serves can therefore use what you are signed in to on another `127.0.0.1` port,
-  such as OpenCode's web UI ([OpenCode's web UI in the sandbox](#opencodes-web-ui-in-the-sandbox)).
-  Open the agent's pages in another browser, or a private window.
+  A page the agent serves can therefore use what you are signed in to with a cookie on another
+  `127.0.0.1` port. Open the agent's pages in another browser, or a private window.
 - **Your local network.** On Linux, macOS and Windows, a server the agent binds to every address
   (`0.0.0.0`, as many development servers do with `--host`) can also be reached from other
   computers on your network, as any server you start there. In a FreeBSD jail and in the container
@@ -2039,12 +2038,12 @@ the run in can be changed. The others are read-only, as everything outside the p
 
 **Be careful with two things.**
 
-- **Pages the agent serves** ([Servers the agent starts](#servers-the-agent-starts)). Your browser sends the web UI's sign-in to every page on
-  `127.0.0.1`. That includes a page the agent serves there, such as a preview of the app it builds.
-  Such a page could use the web UI through your browser. Open what the agent serves in another
+- **Pages the agent serves** ([Servers the agent starts](#servers-the-agent-starts)). A page the
+  agent serves on `127.0.0.1`, such as a preview of the app it builds, can show the web UI inside
+  itself, already signed in, and make your clicks land on it. Open what the agent serves in another
   browser, or in a private window.
 - **A computer shared with other users.** `ssai` gives the sign-in link to your browser on a command
-  line. Other users of the computer can read it until your browser has used the link.
+  line. Other users of the computer can read it until the page has signed in.
 
 **Windows.** The UI's shell is Windows PowerShell, run as the sandbox account. Like every program in
 the Windows sandbox, it can reach services that listen on your computer, the run's OpenCode server

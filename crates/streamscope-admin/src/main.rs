@@ -576,6 +576,12 @@ async fn advance_cors_origins(
         routes::cache_presets::create_cache_preset,
         routes::cache_presets::update_cache_preset,
         routes::cache_presets::delete_cache_preset,
+        routes::idp_connections::list_idp_connections,
+        routes::idp_connections::get_idp_connection,
+        routes::idp_connections::create_idp_connection,
+        routes::idp_connections::update_idp_connection,
+        routes::idp_connections::delete_idp_connection,
+        routes::idp_connections::refresh_idp_connection_keys,
         routes::route_policies::list_route_policies,
         routes::route_policies::create_route_policy,
         routes::route_policies::update_route_policy,
@@ -1127,6 +1133,13 @@ async fn advance_cors_origins(
         routes::cache_presets::CachePreset,
         routes::cache_presets::CreateCachePresetRequest,
         routes::cache_presets::UpdateCachePresetRequest,
+        routes::idp_connections::IdpConnection,
+        routes::idp_connections::IdpConnectionSetup,
+        routes::idp_connections::LibreChatSetup,
+        routes::idp_connections::IdpProviderKind,
+        routes::idp_connections::IdpConnectionMode,
+        routes::idp_connections::CreateIdpConnectionRequest,
+        routes::idp_connections::UpdateIdpConnectionRequest,
         routes::ActionImpact,
         routes::route_policies::RoutePolicyRow,
         routes::route_policies::CreateRoutePolicy,
@@ -1743,6 +1756,7 @@ async fn advance_cors_origins(
         (name = "Invites", description = "Tenant invite management — create, list, revoke, and accept invites"),
         (name = "Auth Config", description = "OIDC and authentication configuration per tenant"),
         (name = "API Keys", description = "Virtual API key lifecycle — create, list, revoke, usage stats"),
+        (name = "App Connections", description = "Applications that forward the company identity provider's access token as their credential"),
         (name = "Model Catalog", description = "Model catalog entries for standardized model metadata"),
         (name = "MCP Catalog", description = "Catalog of MCP servers to browse and adopt: a remote as an upstream, a package as a local server"),
         (name = "MCP Local Servers", description = "MCP servers a developer's machine starts: the command lines written into client configs"),
@@ -2343,6 +2357,46 @@ async fn bring_up() -> anyhow::Result<()> {
                 tokio::select! {
                     _ = token.cancelled() => {
                         tracing::info!("model autosync worker: shutdown signalled, exiting");
+                        break;
+                    }
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            }
+        })));
+    }
+
+    // App-connection key refresh — leader-elected. Re-reads the discovery
+    // document and signing keys of every enabled app connection's identity
+    // provider, each provider once, a bounded number at a time; a connection's
+    // keys are rewritten only when the provider's set changed, so a quiet poll
+    // bumps no config. A failed fetch keeps the stored keys and records why.
+    {
+        let pool = state.db.clone();
+        let token = root_token.child_token();
+        worker_handles.push(("idp_keys", tokio::spawn(async move {
+            // Stagger startup so the other leader workers win the first round.
+            tokio::select! {
+                _ = token.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(75)) => {}
+            }
+            loop {
+                if token.is_cancelled() {
+                    tracing::info!("idp key refresh worker: shutdown signalled, exiting");
+                    break;
+                }
+                if let Some(leader_conn) =
+                    leader::try_acquire_leader(&pool, leader::WorkerLock::IdpKeys).await
+                {
+                    if let Err(e) = crate::oidc::issuer_keys::refresh_all(&pool).await {
+                        tracing::error!("idp key refresh worker iterate tenants: {e}");
+                    }
+                    leader::release_leader(leader_conn).await;
+                }
+                let interval = crate::oidc::issuer_keys::REFRESH_INTERVAL;
+                leader::LEADER_METRICS.set_interval(leader::WorkerLock::IdpKeys, interval);
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        tracing::info!("idp key refresh worker: shutdown signalled, exiting");
                         break;
                     }
                     _ = tokio::time::sleep(interval) => {}

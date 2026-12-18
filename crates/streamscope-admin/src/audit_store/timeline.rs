@@ -278,7 +278,7 @@ impl RawJson {
 // A stored turn's `transform_diff` may hold an `effective_messages` key (a
 // whole history) that no reader uses: every read of the column strips it in
 // SQL, so a session is never loaded turns × history.
-const TURN_COLUMNS: &str = "t.request_id, t.timestamp, t.turn_number, t.is_baseline, t.response_content, t.response_tool_calls, t.response_citations, CASE WHEN $2 OR v.opens_view THEN t.system_prompt_hash END AS system_prompt_hash, t.transform_diff - 'effective_messages' AS transform_diff, v.reads_whole, CASE WHEN v.reads_whole THEN t.message_hashes ELSE t.added_hashes END AS message_hashes, t.message_count, t.parent_request_id, t.added_from, t.tools_available_hash, t.tools_effective_hash, t.request_params, t.event_type, t.api_version, a.prompt_tokens, a.completion_tokens, a.cache_creation_tokens, a.cache_read_tokens, a.reasoning_tokens, a.cost, a.cost_currency, a.finish_reason, a.latency_ttft_ms, g.latency_total_ms, a.model_used, a.model_requested, a.badges, g.error_category, g.status_code, g.error_detail, a.provider, a.media_call, a.chat_media_summary, us.name as upstream_server_name, ws.name as workspace_name, u.email as user_email, ak.name as key_name, ak.key_prefix, g.client_ip, g.end_user, g.end_user_groups, g.session_id AS gateway_session_id";
+const TURN_COLUMNS: &str = "t.request_id, t.timestamp, t.turn_number, t.is_baseline, t.response_content, t.response_tool_calls, t.response_citations, CASE WHEN $2 OR v.opens_view THEN t.system_prompt_hash END AS system_prompt_hash, t.transform_diff - 'effective_messages' AS transform_diff, v.reads_whole, CASE WHEN v.reads_whole THEN t.message_hashes ELSE t.added_hashes END AS message_hashes, t.message_count, t.parent_request_id, t.added_from, t.tools_available_hash, t.tools_effective_hash, t.request_params, t.event_type, t.api_version, a.prompt_tokens, a.completion_tokens, a.cache_creation_tokens, a.cache_read_tokens, a.reasoning_tokens, a.cost, a.cost_currency, a.finish_reason, a.latency_ttft_ms, g.latency_total_ms, a.model_used, a.model_requested, a.badges, g.error_category, g.status_code, g.error_detail, a.provider, a.media_call, a.chat_media_summary, us.name as upstream_server_name, ws.name as workspace_name, u.email as user_email, COALESCE(ak.name, ic.name) as key_name, ak.key_prefix, g.client_ip, g.end_user, g.end_user_groups, g.session_id AS gateway_session_id";
 
 /// Every turn of a session with its audit row, ordered by turn number.
 ///
@@ -306,6 +306,7 @@ pub(crate) async fn turns(
          LEFT JOIN llm_audit a ON t.request_id = a.request_id AND t.timestamp = a.timestamp \
          LEFT JOIN upstream_servers us ON us.id = a.upstream_server_id \
          LEFT JOIN api_keys ak ON ak.id = g.key_id \
+         LEFT JOIN idp_connections ic ON ic.id = g.key_id \
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
          LEFT JOIN users u ON g.user_id = u.id \
          CROSS JOIN (SELECT c.request_id AS first, c.timestamp AS first_ts FROM conversation_turns c \
@@ -348,6 +349,7 @@ pub(crate) async fn correlated_media(
          LEFT JOIN llm_audit a ON t.request_id = a.request_id AND t.timestamp = a.timestamp {a_window} \
          LEFT JOIN upstream_servers us ON us.id = a.upstream_server_id \
          LEFT JOIN api_keys ak ON ak.id = g.key_id \
+         LEFT JOIN idp_connections ic ON ic.id = g.key_id \
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
          LEFT JOIN users u ON g.user_id = u.id \
          CROSS JOIN (SELECT false AS opens_view, false AS reads_whole) v \

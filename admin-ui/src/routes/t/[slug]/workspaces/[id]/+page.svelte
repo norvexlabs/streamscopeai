@@ -8,6 +8,7 @@
   import { formatAmount } from '#lib/formatters.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import WorkspaceProfilePicker from '#lib/components/workspaces/WorkspaceProfilePicker.svelte';
+  import AppConnections from '#lib/components/workspaces/AppConnections.svelte';
   import type {
     WorkspaceDetail,
     WorkspaceMemberRow,
@@ -984,6 +985,11 @@
             onadd={addA2a}
             onremove={removeA2a}
           />
+          <!-- The Agent and Inline AI workspaces hold the gateway's own
+               service keys; no app signs its users in to them. -->
+          {#if !isAgent && !isInlineAi}
+            <AppConnections workspaceId={id} tenantId={detail?.tenant_id ?? null} mcpServers={mcpServers.filter((s) => s.enabled)} />
+          {/if}
 
           <!-- Per-kind profile assignment -->
           <WorkspaceProfilePicker

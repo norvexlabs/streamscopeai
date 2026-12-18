@@ -1691,7 +1691,8 @@
             "usage_janitor",
             "alerts",
             "appliance_upgrade",
-            "seed_sync"
+            "seed_sync",
+            "idp_keys"
           ]
         }
       ],
@@ -1718,7 +1719,8 @@
             "usage_janitor",
             "alerts",
             "appliance_upgrade",
-            "seed_sync"
+            "seed_sync",
+            "idp_keys"
           ]
         },
         {
@@ -1753,7 +1755,8 @@
             "usage_janitor",
             "alerts",
             "appliance_upgrade",
-            "seed_sync"
+            "seed_sync",
+            "idp_keys"
           ]
         }
       ],
@@ -1780,7 +1783,8 @@
             "usage_janitor",
             "alerts",
             "appliance_upgrade",
-            "seed_sync"
+            "seed_sync",
+            "idp_keys"
           ]
         }
       ],

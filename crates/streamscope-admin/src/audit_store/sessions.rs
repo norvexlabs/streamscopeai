@@ -499,7 +499,7 @@ pub(crate) async fn conversation_session(
     let linked = LinkedView::at(2, 3, scope);
     let row = sqlx::query_as::<_, ConversationSessionColumns>(sqlx::AssertSqlSafe(&*format!(
         "SELECT {ALERT_COLUMNS}, {LINKAGE_COLUMNS}, s.app_id, \
-                s.user_email, ak.name AS key_name, ak.key_prefix, ws.name AS workspace_name, \
+                s.user_email, COALESCE(ak.name, ic.name) AS key_name, ak.key_prefix, ws.name AS workspace_name, \
                 (SELECT cs.session_id FROM sessions cs \
                   WHERE cs.tenant_id = s.tenant_id AND cs.session_id = s.correlation_id \
                     AND cs.turn_count = 0 AND {admits}) \
@@ -534,7 +534,7 @@ fn session_cols() -> String {
         "{summary}, \
          mr.model_requested, \
          ws.name AS workspace_name, mr.provider AS provider, \
-         ak.name AS key_name, ak.key_prefix",
+         COALESCE(ak.name, ic.name) AS key_name, ak.key_prefix",
         summary = summary_columns(),
     )
 }
@@ -550,9 +550,11 @@ const MODEL_REQUESTED_JOIN: &str = "LEFT JOIN LATERAL ( \
  ) mr ON true";
 
 /// `ak` supplies the issuing key's name/prefix, which only a key-authenticated
-/// session has. The workspace badge comes from the session's own column, so it
-/// still resolves for a session whose `key_id` is a spec-OAuth token's jti.
+/// session has; `ic` the app connection's name, a session's `key_id` being the
+/// connection there. The workspace badge comes from the session's own column,
+/// so it still resolves for a session whose `key_id` is a spec-OAuth token's jti.
 const WORKSPACE_JOIN: &str = "LEFT JOIN api_keys ak ON ak.id = s.key_id \
+     LEFT JOIN idp_connections ic ON ic.id = s.key_id \
      LEFT JOIN workspaces ws ON ws.id = s.workspace_id";
 
 /// Where a session stands in the order its turns landed: the id of the ingest

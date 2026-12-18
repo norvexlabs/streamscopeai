@@ -1,4 +1,4 @@
-FROM node:24-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS builder
+FROM node:24-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS builder
 
 WORKDIR /app
 
@@ -51,11 +51,11 @@ RUN APP_VERSION=$(sed -n 's/^## \[\([^]]*\)\].*/\1/p' CHANGELOG.md | head -1) \
 # own licence (with the notices of what it bundles), from the release of the
 # binary the image copies; the node image ships none. The checksum is that
 # release's file: a node bump changes it, and the build says so.
-FROM node:24-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS deps
+FROM node:24-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0 AS deps
 WORKDIR /app
 COPY admin-ui/package.json admin-ui/package-lock.json ./
 RUN npm ci --omit=dev
-ARG NODEJS_LICENSE_SHA256=5888dbb9a1d2b18f2c3e6c5f6af1b39de658372b402a0577b002777f14c62ace
+ARG NODEJS_LICENSE_SHA256=0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b
 RUN wget -qO /NODEJS_LICENSE "https://raw.githubusercontent.com/nodejs/node/$(node --version)/LICENSE" && \
     echo "$NODEJS_LICENSE_SHA256  /NODEJS_LICENSE" | sha256sum -c - || \
     { echo "Node.js $(node --version)'s LICENSE is not the one NODEJS_LICENSE_SHA256 names: check it, then update the checksum" >&2; exit 1; }
@@ -64,12 +64,12 @@ RUN wget -qO /NODEJS_LICENSE "https://raw.githubusercontent.com/nodejs/node/$(no
 # builder's own image (built for this musl) and the two libraries it links.
 FROM alpine:3.24.4@sha256:93b41ef40b1677fce8fcc64ff4af09daddfacf5040afde618bc46c1e2d1cc7d4
 
-# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.37.0-r32: the pinned base carries zlib 1.3.2 (critical
+# zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.37.0-r34: the pinned base carries zlib 1.3.2 (critical
 # CVE-2026-4738), OpenSSL 3.5.9-r0 (high CVE-2026-107493, -107494, -121482, -124709, -84786 and
-# more) and BusyBox 1.37.0-r31 (high CVE-2026-140044), which the release audit refuses. A base
-# digest carrying all three makes these requirements a no-op.
+# more) and BusyBox 1.37.0-r31 (high CVE-2026-140044, -38753, -38754), which the release audit
+# refuses. A base digest carrying all three makes these requirements a no-op.
 RUN apk add --no-cache libstdc++ libgcc 'zlib>=1.4' 'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' \
-    'busybox>=1.37.0-r32' 'busybox-binsh>=1.37.0-r32' 'ssl_client>=1.37.0-r32'
+    'busybox>=1.37.0-r34' 'busybox-binsh>=1.37.0-r34' 'ssl_client>=1.37.0-r34'
 COPY --from=deps /usr/local/bin/node /usr/local/bin/node
 
 # Fixed uid/gid 65532 so the runtime user is identical and numeric across every

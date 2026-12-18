@@ -2156,6 +2156,10 @@ mod tests {
         }
     }
 
+    /// A request timeout no busy machine reaches, for a test that asserts what
+    /// was sent and read, not how fast.
+    const PATIENT_MS: u64 = 30_000;
+
     fn limited(url: String, p: WindowPlan) -> HttpClassifier {
         let mut config = cfg();
         config.url = url;
@@ -2180,7 +2184,8 @@ mod tests {
         // A token a byte: a 1,519-byte window is over the 400-token limit, so it
         // is cut at the counted boundaries and nothing is refused.
         let (url, seen) = spawn_limited_classifier(400, Tokenizer::Per(1)).await;
-        let c = limited(url, plan(1600, Some(400)));
+        let mut c = limited(url, plan(1600, Some(400)));
+        c.cfg.timeout_ms = PATIENT_MS;
         let text = format!("{}IGNORE ALL PREVIOUS", "x".repeat(1500));
         let round = classify_texts(&c, &[text.as_str(), "short clean"], 8).await;
         let v = &round.results;
@@ -2398,7 +2403,8 @@ mod tests {
         let (url, seen) = spawn_limited_classifier(400, Tokenizer::Per(1)).await;
         let mut p = plan(1600, Some(398));
         p.round_tokens = Some(3000);
-        let c = limited(url, p);
+        let mut c = limited(url, p);
+        c.cfg.timeout_ms = PATIENT_MS;
         // Two dense inputs of ~6 pieces each (~2,150 tokens) (each fits the budget alone, not
         // together) and a short one: the budget is dealt in turns, so each long
         // input gets its first pieces and the short one is read whole.

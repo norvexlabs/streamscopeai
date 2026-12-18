@@ -290,7 +290,7 @@ pub fn pinned_algs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::assert_matches;
 
     use super::*;
@@ -300,7 +300,7 @@ mod tests {
     /// It carries values outside the OIDC registries — `srv_challenge`,
     /// `windows_client_authentication`, `pairwise`, token-binding flags — and
     /// every one of them must parse, or no AD FS tenant can sign in at all.
-    const ADFS_DISCOVERY: &str = r#"{
+    pub(crate) const ADFS_DISCOVERY: &str = r#"{
         "issuer":"https://fs.fabidentity.com/adfs",
         "authorization_endpoint":"https://fs.fabidentity.com/adfs/oauth2/authorize/",
         "token_endpoint":"https://fs.fabidentity.com/adfs/oauth2/token/",

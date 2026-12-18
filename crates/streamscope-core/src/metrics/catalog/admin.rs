@@ -163,7 +163,7 @@ pub const ADMIN_EDGE_INSTANCES: Family = Family {
 // ── Background workers ──────────────────────────────────────────────────────
 
 /// The leader-elected workers' locks (`leader::WorkerLock`), by name.
-pub const LEADER_LOCKS: [&str; 8] = [
+pub const LEADER_LOCKS: [&str; 9] = [
     "retention",
     "agent",
     "mcp_oauth_cleanup",
@@ -172,6 +172,7 @@ pub const LEADER_LOCKS: [&str; 8] = [
     "alerts",
     "appliance_upgrade",
     "seed_sync",
+    "idp_keys",
 ];
 pub const ADMIN_LEADER_HELD: Family = Family {
     name: "streamscope_admin_leader_held",

@@ -41,6 +41,7 @@ With Docker, and nothing installed, from any directory:
 
 ```bash
 docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
+sh streamscopeai.sh --version                                      # the installer you run
 sh streamscopeai.sh audit                                          # the latest release
 sh streamscopeai.sh audit --version <version> --fail-on gate       # a given release; exit 1 where our release gate would refuse it
 sh streamscopeai.sh audit --os                                     # the VM appliance's operating system
@@ -48,6 +49,11 @@ sh streamscopeai.sh audit --os                                     # the VM appl
 
 `--pull always` fetches the current installer: without it, Docker reuses an installer it kept from
 an earlier run, and that one audits its own, older release (its first line names the release).
+From release 2026.12.38, an outdated installer stops with exit code 1 and prints the line that
+fetches the current one. `audit --version <version>` still audits an older release on purpose.
+`sh streamscopeai.sh --version` prints the installer's release and the Stowage version it was
+built with. The output described below needs an installer of release 2026.12.37 or later (Stowage
+0.72.0): an older installer prints no table.
 
 It verifies each SBOM's signature, scans every image and the installer against today's
 vulnerability database, and starts with its answer:
@@ -59,6 +65,22 @@ vulnerability database, and starts with its answer:
   installer, Stowage, or the VM's operating system), what fixes it, then one line per package with
   the version that fixes it. On a release already published, this usually means an advisory came
   out after the release; the next release fixes it or explains it.
+
+Under each block, a table lists the artifact's advisories, one row per advisory and package:
+
+| Column | What it shows |
+|---|---|
+| `SEVERITY` | critical, high, medium, low, or `not rated yet` |
+| `ADVISORY` | the advisory's identifier (`CVE-…`, `GHSA-…`, `GO-…`) |
+| `CVE` | the CVE a `GHSA-` or `GO-` advisory stands for, else `-` |
+| `PACKAGE`, `INSTALLED` | the package and the version the artifact carries |
+| `FIX` | the version that fixes it, or `no fix yet` |
+| `STANDING` | `attention` (needs it), `accepted until <date>`, `not affected`, or `-` |
+| `DESCRIPTION` | the vulnerability database's description |
+
+In a terminal the table is coloured and the descriptions fit the terminal's width. When the output
+goes to a file or a pipe, or `NO_COLOR` is set, it is plain and the descriptions are cut at 80
+characters. An artifact with nothing to act on gets one line and no table.
 
 Every other artifact gets one line, and the rest is only counted: lower findings with a fix,
 findings we accepted, findings that do not affect the program, findings no fix has been published

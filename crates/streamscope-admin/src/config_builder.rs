@@ -36,6 +36,8 @@ pub const BODY_TABLES: &[&str] = &[
     "downstream_providers",
     "downstream_routes",
     "guardrail_policies",
+    "idp_connections",
+    "idp_issuer_keys",
     "mcp_upstream_servers",
     "mcp_user_credentials",
     "mcp_user_inputs",
@@ -51,6 +53,7 @@ pub const BODY_TABLES: &[&str] = &[
     "route_policies",
     "route_qos_classes",
     "system_settings",
+    "tenant_auth_configs",
     "tenants",
     "tool_field_profiles",
     "tool_policy_rules",
@@ -64,6 +67,7 @@ pub const BODY_TABLES: &[&str] = &[
     "workspace_a2a_access",
     "workspace_downstream_access",
     "workspace_mcp_access",
+    "workspace_members",
     "workspace_profile_assignments",
     "workspace_rate_limits",
     "workspace_user_rate_limit_overrides",
@@ -491,78 +495,20 @@ pub async fn build_tenant_body(
     .fetch_optional(&mut *conn)
     .await?;
 
-    // Build a `ModelMap` from a set of routes. The proxy gates the requested
-    // model against this map, so a workspace's allowlist is enforced simply by
-    // which providers' routes are folded in here.
-    let build_model_map = |routes: &[&EdgeModelMapping]| -> ModelMap {
-        let mut model_map = ModelMap::default();
-        for m in routes {
-            // A sign-in backend is reached only by its own pass-through, with
-            // the client's own sign-in. Invariant: it is never a route's
-            // target — a route would carry other clients' requests (translated,
-            // or keyless) onto one person's subscription. Each such route is
-            // named once where the routes are read.
-            if m.transport.pass_through_only() {
-                continue;
-            }
-            let model = if m.upstream_model.is_empty() {
-                m.alias.clone()
-            } else {
-                m.upstream_model.clone()
-            };
-            let server_id = m.upstream_server_id.clone();
-            model_map.mappings
-                .entry(m.alias.clone())
-                .or_default()
-                .push(UpstreamModel {
-                    provider: m.provider.clone(),
-                    model,
-                    zdr: false,
-                    has_credential: m.encrypted_credential.is_some(),
-                    context_window: m.context_window,
-                    max_output_tokens: m.max_output_tokens,
-                    client_context_window: m.client_context_window,
-                    upstream_api_format: m.upstream_api_format.clone(),
-                    chat_endpoint_path: m.chat_endpoint_path.clone(),
-                    transport: m.transport,
-                    scheduling_dialect: m.scheduling_dialect,
-                    upstream_server_id: server_id,
-                    downstream_provider_id: m.downstream_provider_id.clone(),
-                    upstream_model_id: m.upstream_model_id.clone(),
-                    priority: m.priority,
-                    weight: m.weight,
-                    supports_vision: m.supports_vision,
-                    supports_reasoning: m.supports_reasoning,
-                    supports_function_calling: m.supports_function_calling,
-                    supports_caching: m.supports_caching,
-                    supports_audio_input: m.supports_audio_input,
-                    supports_audio_output: m.supports_audio_output,
-                    supports_video_input: m.supports_video_input,
-                    supports_pdf_input: m.supports_pdf_input,
-                    supports_response_schema: m.supports_response_schema,
-                    supports_system_messages: m.supports_system_messages,
-                    healing_enabled: m.healing_enabled,
-                    preset: streamscope_core::proxy::preset::Preset::from_parts(
-                        m.preset_name.as_deref(),
-                        m.preset_settings.clone(),
-                        m.preset_posture.as_deref(),
-                        &m.preset_client_params,
-                    ),
-                    route_id: Some(m.id.clone()),
-                    cache: streamscope_core::proxy::response_cache::CachePolicy::from_parts(
-                        m.cache_mode.as_deref(),
-                        m.cache_ttl_seconds,
-                        m.cache_threshold,
-                        m.cache_share_scope.as_deref(),
-                    ),
-                    pricing: m.rates.clone(),
-                });
-        }
-        // Sort by priority DESC within each alias.
-        for targets in model_map.mappings.values_mut() {
-            targets.sort_by_key(|t| std::cmp::Reverse(t.priority));
-        }
-        model_map
+    // The grants, limits and budgets every credential of a workspace is baked
+    // with — a key and an app connection alike, through the one function.
+    let bake = CredentialBake {
+        routes_by_provider: &routes_by_provider,
+        byok_downstream_info: &byok_downstream_info,
+        providers_by_workspace: &providers_by_workspace,
+        mcp_servers_by_workspace: &mcp_servers_by_workspace,
+        a2a_agents_by_workspace: &a2a_agents_by_workspace,
+        workspace_rate_limits: &workspace_rate_limits,
+        member_limit_defaults: &member_limit_defaults,
+        member_limit_exceptions: &member_limit_exceptions,
+        workspaces_outside_tenant_budget: &workspaces_outside_tenant_budget,
+        tenant_budget: &tenant_budget,
+        inline_ai_workspace_id,
     };
 
     // Build one per-key `UserContext`. A key spans both `/v1/*` and `/mcp/<slug>`
@@ -573,173 +519,25 @@ pub async fn build_tenant_body(
     let api_keys: Vec<EdgeApiKey> = api_key_rows
         .into_iter()
         .map(
-            |(key_hash, user_id, user_tenant_id, email, display_name, auth_source, expires_at, key_id, workspace_id, forward_auth, key_daily_budget, key_monthly_budget, key_budget_mode, bound_downstream_id, qos_class_id, qos_class_elevated)| {
-                let granted = providers_by_workspace
-                    .get(&workspace_id)
-                    .cloned()
-                    .unwrap_or_default();
-                #[allow(clippy::type_complexity)]
-                let (allowed_provider_ids, allowed_virtual_server_ids, model_map, byok_passthrough): (
-                    Vec<uuid::Uuid>,
-                    Vec<uuid::Uuid>,
-                    ModelMap,
-                    Vec<streamscope_core::config::model_map::ByokPassthrough>,
-                ) = if forward_auth {
-                    // Forward-auth (`vk-*`) key. Its LLM access comes ONLY from
-                    // granted BYOK downstreams (LLM pass-through); without a grant
-                    // it has no LLM access (empty map). MCP grants always apply, so
-                    // an unbound `vk-` key still works for MCP bring-your-own-token.
-                    let mcp_ids = mcp_servers_by_workspace
-                        .get(&workspace_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    match bound_downstream_id {
-                        // A single bound downstream: pass through to just that
-                        // provider, and honor any override routes curated in it.
-                        Some(dp) => {
-                            match byok_downstream_info.get(&dp).filter(|_| granted.contains(&dp)) {
-                                Some(pt) => {
-                                    let mut routes: Vec<&EdgeModelMapping> = routes_by_provider
-                                        .get(&dp.to_string())
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    // A sign-in pass-through carries no override:
-                                    // one would hand the member's sign-in to another
-                                    // server. The writes refuse them; one that
-                                    // predates the rule is left out here, logged.
-                                    if pt.transport.sign_in().is_some() && !routes.is_empty() {
-                                        tracing::warn!(
-                                            downstream_provider_id = %dp,
-                                            routes = routes.len(),
-                                            "override routes on a sign-in pass-through are not served"
-                                        );
-                                        routes.clear();
-                                    }
-                                    (vec![dp], mcp_ids, build_model_map(&routes), vec![pt.clone()])
-                                }
-                                // Bound to a pass-through that is off → no LLM
-                                // access. (Deleting a downstream revokes the keys
-                                // bound to it first: the FK would null the binding
-                                // and land the key in the unbound arm below.)
-                                None => (Vec::new(), mcp_ids, ModelMap::default(), Vec::new()),
-                            }
-                        }
-                        // No binding → a multi-provider inline key: every granted
-                        // built-in BYOK downstream is a pass-through target, picked
-                        // per request by (protocol, origin host). Pure pass-through,
-                        // so no curated model_map.
-                        None => {
-                            let mut passthroughs: Vec<_> = granted
-                                .iter()
-                                .filter_map(|dp| byok_downstream_info.get(dp).cloned())
-                                .collect();
-                            // Stable order so passthrough selection doesn't depend on
-                            // grant iteration order. (`select_byok_passthrough` takes an
-                            // origin host as final — a host naming no entry is refused,
-                            // never rerouted — and without one resolves a single entry
-                            // or a UNIQUE protocol; an ambiguous hostless request is
-                            // refused, not silently first-picked.)
-                            passthroughs.sort_by(|a, b| {
-                                (&a.upstream_url, &a.downstream_provider_id).cmp(&(&b.upstream_url, &b.downstream_provider_id))
-                            });
-                            (Vec::new(), mcp_ids, ModelMap::default(), passthroughs)
-                        }
-                    }
-                } else {
-                    let provider_ids = granted.clone();
-                    let mut routes: Vec<&EdgeModelMapping> = Vec::new();
-                    for pid in &provider_ids {
-                        if let Some(provider_routes) = routes_by_provider.get(&pid.to_string()) {
-                            routes.extend(provider_routes.iter().copied());
-                        }
-                    }
-                    let mcp_ids = mcp_servers_by_workspace
-                        .get(&workspace_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    (provider_ids, mcp_ids, build_model_map(&routes), Vec::new())
-                };
-
-                // Workspace bucket: the workspace's configured cap, shared
-                // across its members (enforced keyed by workspace_id).
-                // A workspace with no cap row → unlimited.
-                let rate_limit = workspace_rate_limits
-                    .get(&workspace_id)
-                    .cloned()
-                    .unwrap_or_else(streamscope_core::auth::RateLimitConfig::unlimited);
-                // Member bucket: the workspace's default member limit,
-                // replaced per metric by this member's exception; absent when
-                // nothing limits the member. A service account takes no
-                // default. Enforced keyed by the membership.
-                let user_rate_override = streamscope_core::auth::member_limits::resolve_member_limit(
-                    member_limit_defaults.get(&workspace_id),
-                    member_limit_exceptions.get(&(workspace_id, user_id)),
-                    crate::service_account::member_kind(auth_source.as_deref()),
-                );
-                // Per-key budget bucket: baked only when this key carries an
-                // explicit daily/monthly cap; enforced keyed by key_id (budget
-                // only — no RPM/TPM). `budget_mode` flips enforce vs alert-only.
-                let key_budget = match (key_daily_budget, key_monthly_budget) {
-                    (None, None) => None,
-                    (daily, monthly) => Some(streamscope_core::auth::RateLimitConfig::budget_only(
-                        daily.unwrap_or(0.0),
-                        monthly.unwrap_or(0.0),
-                        key_budget_mode == "alert_only",
-                    )),
-                };
-
-                let ctx = streamscope_core::auth::UserContext {
+            |(key_hash, user_id, tenant_id, email, display_name, auth_source, expires_at, key_id, workspace_id, forward_auth, daily_budget, monthly_budget, budget_mode, bound_downstream_id, qos_class_id, qos_class_elevated)| {
+                let user_context = bake.context(Credential {
                     user_id,
-                    tenant_id: user_tenant_id,
+                    tenant_id,
                     email,
                     display_name,
-                    real_api_key: String::new(),
-                    model_map: model_map.into(),
-                    rate_limit,
-                    user_rate_override,
-                    key_budget,
-                    // Same ceiling on every key of the tenant — the bucket is
-                    // keyed by `tenant_id`, so the copies share one counter.
-                    // Absent on a workspace the organisation does not fund, which
-                    // is how that exclusion reaches every enforcement site at once.
-                    tenant_budget: (!workspaces_outside_tenant_budget.contains(&workspace_id))
-                        .then(|| tenant_budget.clone())
-                        .flatten(),
+                    auth_source,
                     expires_at,
-                    key_id: Some(key_id),
-                    app_id: None,
-                    session_id: None,
+                    key_id,
                     workspace_id,
-                    allowed_provider_ids,
-                    allowed_virtual_server_ids,
-                    // A2A grants apply to credential (`sk-`) keys only — the
-                    // BYOT analog for A2A (a `vk-` key carrying its own agent
-                    // credential) is not wired yet.
-                    allowed_a2a_agent_ids: if forward_auth {
-                        Vec::new()
-                    } else {
-                        a2a_agents_by_workspace
-                            .get(&workspace_id)
-                            .cloned()
-                            .unwrap_or_default()
-                    },
-                    // An `sk-`/`vk-` key is not a spec-OAuth token, so it is
-                    // bounded by its workspace grants rather than by a scope.
-                    mcp_scope: None,
-                    // Projected from `api_keys.forward_auth` so the edge's copy
-                    // matches the on-disk shape; the `/fwd/{key}/...` mount is
-                    // the load-bearing gate and `authenticate_forward` rejects
-                    // a non-forward key on it.
                     forward_auth,
-                    byok_passthrough,
-                    inline_ai: Some(workspace_id) == inline_ai_workspace_id,
-                    // The key's own class, as written. Whether it applies is
-                    // decided per request against the workspace's class, so
-                    // re-ranking a class or moving a workspace re-bakes nothing.
+                    daily_budget,
+                    monthly_budget,
+                    budget_mode,
+                    bound_downstream_id,
                     qos_class_id,
                     qos_class_elevated,
-                };
-                EdgeApiKey { key_hash, user_context: ctx }
+                });
+                EdgeApiKey { key_hash, user_context }
             },
         )
         .collect();
@@ -1056,6 +854,12 @@ pub async fn build_tenant_body(
     let admin_public_url = layered("admin_public_url");
     let api_public_url = layered("api_public_url");
 
+    // App connections: their audiences carry the tenant's prefix, built from
+    // the proxy public URL just resolved and the tenant's id.
+    let audience_prefix =
+        proxy_public_url.as_deref().map(|url| streamscope_core::auth::idp::audience_prefix(url, tenant_id));
+    let idp_connections = load_idp_connections(&mut *conn, tenant_id, audience_prefix.as_deref(), &bake).await?;
+
     tracing::debug!(
         model_mappings = model_mappings.len(),
         api_keys = api_keys.len(),
@@ -1077,6 +881,7 @@ pub async fn build_tenant_body(
         tenant_slug,
         model_mappings,
         api_keys,
+        idp_connections,
         settings,
         transform_programs,
         mcp_upstream_servers,
@@ -1113,6 +918,580 @@ pub async fn build_tenant_body(
     };
     body.canonicalize();
     Ok(body)
+}
+
+/// The rows the grants, limits and budgets of a credential are baked from —
+/// read once per build, shared by every key and app connection.
+struct CredentialBake<'a> {
+    routes_by_provider: &'a HashMap<String, Vec<&'a EdgeModelMapping>>,
+    byok_downstream_info: &'a HashMap<uuid::Uuid, streamscope_core::config::model_map::ByokPassthrough>,
+    providers_by_workspace: &'a HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+    mcp_servers_by_workspace: &'a HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+    a2a_agents_by_workspace: &'a HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+    workspace_rate_limits: &'a HashMap<uuid::Uuid, streamscope_core::auth::RateLimitConfig>,
+    member_limit_defaults: &'a HashMap<uuid::Uuid, streamscope_core::auth::member_limits::MemberLimits>,
+    member_limit_exceptions:
+        &'a HashMap<(uuid::Uuid, uuid::Uuid), streamscope_core::auth::member_limits::MemberLimits>,
+    workspaces_outside_tenant_budget: &'a std::collections::BTreeSet<uuid::Uuid>,
+    tenant_budget: &'a Option<streamscope_core::auth::RateLimitConfig>,
+    inline_ai_workspace_id: Option<uuid::Uuid>,
+}
+
+/// One credential of a workspace: an `api_keys` row (with its user), or an app
+/// connection (its id as `key_id`, its service account or no user yet).
+struct Credential {
+    user_id: uuid::Uuid,
+    tenant_id: uuid::Uuid,
+    email: Option<String>,
+    display_name: Option<String>,
+    auth_source: Option<String>,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    key_id: uuid::Uuid,
+    workspace_id: uuid::Uuid,
+    forward_auth: bool,
+    daily_budget: Option<f64>,
+    monthly_budget: Option<f64>,
+    budget_mode: String,
+    bound_downstream_id: Option<uuid::Uuid>,
+    qos_class_id: Option<uuid::Uuid>,
+    qos_class_elevated: bool,
+}
+
+impl CredentialBake<'_> {
+    /// The context a credential authenticates to: its workspace's routes and
+    /// provider, MCP and A2A grants, the workspace and member buckets, its own
+    /// budget (keyed by `key_id`) and the tenant ceiling.
+    fn context(&self, credential: Credential) -> streamscope_core::auth::UserContext {
+        let Credential {
+            user_id,
+            tenant_id: user_tenant_id,
+            email,
+            display_name,
+            auth_source,
+            expires_at,
+            key_id,
+            workspace_id,
+            forward_auth,
+            daily_budget: key_daily_budget,
+            monthly_budget: key_monthly_budget,
+            budget_mode: key_budget_mode,
+            bound_downstream_id,
+            qos_class_id,
+            qos_class_elevated,
+        } = credential;
+            let granted = self.providers_by_workspace
+                .get(&workspace_id)
+                .cloned()
+                .unwrap_or_default();
+            #[allow(clippy::type_complexity)]
+            let (allowed_provider_ids, allowed_virtual_server_ids, model_map, byok_passthrough): (
+                Vec<uuid::Uuid>,
+                Vec<uuid::Uuid>,
+                ModelMap,
+                Vec<streamscope_core::config::model_map::ByokPassthrough>,
+            ) = if forward_auth {
+                // Forward-auth (`vk-*`) key. Its LLM access comes ONLY from
+                // granted BYOK downstreams (LLM pass-through); without a grant
+                // it has no LLM access (empty map). MCP grants always apply, so
+                // an unbound `vk-` key still works for MCP bring-your-own-token.
+                let mcp_ids = self.mcp_servers_by_workspace
+                    .get(&workspace_id)
+                    .cloned()
+                    .unwrap_or_default();
+                match bound_downstream_id {
+                    // A single bound downstream: pass through to just that
+                    // provider, and honor any override routes curated in it.
+                    Some(dp) => {
+                        match self.byok_downstream_info.get(&dp).filter(|_| granted.contains(&dp)) {
+                            Some(pt) => {
+                                let mut routes: Vec<&EdgeModelMapping> = self.routes_by_provider
+                                    .get(&dp.to_string())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                // A sign-in pass-through carries no override:
+                                // one would hand the member's sign-in to another
+                                // server. The writes refuse them; one that
+                                // predates the rule is left out here, logged.
+                                if pt.transport.sign_in().is_some() && !routes.is_empty() {
+                                    tracing::warn!(
+                                        downstream_provider_id = %dp,
+                                        routes = routes.len(),
+                                        "override routes on a sign-in pass-through are not served"
+                                    );
+                                    routes.clear();
+                                }
+                                (vec![dp], mcp_ids, build_model_map(&routes), vec![pt.clone()])
+                            }
+                            // Bound to a pass-through that is off → no LLM
+                            // access. (Deleting a downstream revokes the keys
+                            // bound to it first: the FK would null the binding
+                            // and land the key in the unbound arm below.)
+                            None => (Vec::new(), mcp_ids, ModelMap::default(), Vec::new()),
+                        }
+                    }
+                    // No binding → a multi-provider inline key: every granted
+                    // built-in BYOK downstream is a pass-through target, picked
+                    // per request by (protocol, origin host). Pure pass-through,
+                    // so no curated model_map.
+                    None => {
+                        let mut passthroughs: Vec<_> = granted
+                            .iter()
+                            .filter_map(|dp| self.byok_downstream_info.get(dp).cloned())
+                            .collect();
+                        // Stable order so passthrough selection doesn't depend on
+                        // grant iteration order. (`select_byok_passthrough` takes an
+                        // origin host as final — a host naming no entry is refused,
+                        // never rerouted — and without one resolves a single entry
+                        // or a UNIQUE protocol; an ambiguous hostless request is
+                        // refused, not silently first-picked.)
+                        passthroughs.sort_by(|a, b| {
+                            (&a.upstream_url, &a.downstream_provider_id).cmp(&(&b.upstream_url, &b.downstream_provider_id))
+                        });
+                        (Vec::new(), mcp_ids, ModelMap::default(), passthroughs)
+                    }
+                }
+            } else {
+                let provider_ids = granted.clone();
+                let mut routes: Vec<&EdgeModelMapping> = Vec::new();
+                for pid in &provider_ids {
+                    if let Some(provider_routes) = self.routes_by_provider.get(&pid.to_string()) {
+                        routes.extend(provider_routes.iter().copied());
+                    }
+                }
+                let mcp_ids = self.mcp_servers_by_workspace
+                    .get(&workspace_id)
+                    .cloned()
+                    .unwrap_or_default();
+                (provider_ids, mcp_ids, build_model_map(&routes), Vec::new())
+            };
+
+            // Workspace bucket: the workspace's configured cap, shared
+            // across its members (enforced keyed by workspace_id).
+            // A workspace with no cap row → unlimited.
+            let rate_limit = self.workspace_rate_limits
+                .get(&workspace_id)
+                .cloned()
+                .unwrap_or_else(streamscope_core::auth::RateLimitConfig::unlimited);
+            // Member bucket: the workspace's default member limit,
+            // replaced per metric by this member's exception; absent when
+            // nothing limits the member. A service account takes no
+            // default. Enforced keyed by the membership.
+            let user_rate_override = streamscope_core::auth::member_limits::resolve_member_limit(
+                self.member_limit_defaults.get(&workspace_id),
+                self.member_limit_exceptions.get(&(workspace_id, user_id)),
+                crate::service_account::member_kind(auth_source.as_deref()),
+            );
+            // Per-key budget bucket: baked only when this key carries an
+            // explicit daily/monthly cap; enforced keyed by key_id (budget
+            // only — no RPM/TPM). `budget_mode` flips enforce vs alert-only.
+            let key_budget = match (key_daily_budget, key_monthly_budget) {
+                (None, None) => None,
+                (daily, monthly) => Some(streamscope_core::auth::RateLimitConfig::budget_only(
+                    daily.unwrap_or(0.0),
+                    monthly.unwrap_or(0.0),
+                    key_budget_mode == "alert_only",
+                )),
+            };
+
+            streamscope_core::auth::UserContext {
+                user_id,
+                tenant_id: user_tenant_id,
+                email,
+                display_name,
+                real_api_key: String::new(),
+                model_map: model_map.into(),
+                rate_limit,
+                user_rate_override,
+                key_budget,
+                // Same ceiling on every key of the tenant — the bucket is
+                // keyed by `tenant_id`, so the copies share one counter.
+                // Absent on a workspace the organisation does not fund, which
+                // is how that exclusion reaches every enforcement site at once.
+                tenant_budget: (!self.workspaces_outside_tenant_budget.contains(&workspace_id))
+                    .then(|| self.tenant_budget.clone())
+                    .flatten(),
+                expires_at,
+                key_id: Some(key_id),
+                app_id: None,
+                session_id: None,
+                workspace_id,
+                allowed_provider_ids,
+                allowed_virtual_server_ids,
+                // A2A grants apply to credential (`sk-`) keys only — the
+                // BYOT analog for A2A (a `vk-` key carrying its own agent
+                // credential) is not wired yet.
+                allowed_a2a_agent_ids: if forward_auth {
+                    Vec::new()
+                } else {
+                    self.a2a_agents_by_workspace
+                        .get(&workspace_id)
+                        .cloned()
+                        .unwrap_or_default()
+                },
+                // An `sk-`/`vk-` key is not a spec-OAuth token, so it is
+                // bounded by its workspace grants rather than by a scope.
+                mcp_scope: None,
+                // Projected from `api_keys.forward_auth` so the edge's copy
+                // matches the on-disk shape; the `/fwd/{key}/...` mount is
+                // the load-bearing gate and `authenticate_forward` rejects
+                // a non-forward key on it.
+                forward_auth,
+                byok_passthrough,
+                inline_ai: Some(workspace_id) == self.inline_ai_workspace_id,
+                // The key's own class, as written. Whether it applies is
+                // decided per request against the workspace's class, so
+                // re-ranking a class or moving a workspace re-bakes nothing.
+                qos_class_id,
+                qos_class_elevated,
+            }
+    }
+}
+
+/// Build a `ModelMap` from a set of routes. The proxy gates the requested
+/// model against this map, so a workspace's allowlist is enforced simply by
+/// which providers' routes are folded in here.
+fn build_model_map(routes: &[&EdgeModelMapping]) -> ModelMap {
+    let mut model_map = ModelMap::default();
+    for m in routes {
+        // A sign-in backend is reached only by its own pass-through, with
+        // the client's own sign-in. Invariant: it is never a route's
+        // target — a route would carry other clients' requests (translated,
+        // or keyless) onto one person's subscription. Each such route is
+        // named once where the routes are read.
+        if m.transport.pass_through_only() {
+            continue;
+        }
+        let model = if m.upstream_model.is_empty() {
+            m.alias.clone()
+        } else {
+            m.upstream_model.clone()
+        };
+        let server_id = m.upstream_server_id.clone();
+        model_map.mappings
+            .entry(m.alias.clone())
+            .or_default()
+            .push(UpstreamModel {
+                provider: m.provider.clone(),
+                model,
+                zdr: false,
+                has_credential: m.encrypted_credential.is_some(),
+                context_window: m.context_window,
+                max_output_tokens: m.max_output_tokens,
+                client_context_window: m.client_context_window,
+                upstream_api_format: m.upstream_api_format.clone(),
+                chat_endpoint_path: m.chat_endpoint_path.clone(),
+                transport: m.transport,
+                scheduling_dialect: m.scheduling_dialect,
+                upstream_server_id: server_id,
+                downstream_provider_id: m.downstream_provider_id.clone(),
+                upstream_model_id: m.upstream_model_id.clone(),
+                priority: m.priority,
+                weight: m.weight,
+                supports_vision: m.supports_vision,
+                supports_reasoning: m.supports_reasoning,
+                supports_function_calling: m.supports_function_calling,
+                supports_caching: m.supports_caching,
+                supports_audio_input: m.supports_audio_input,
+                supports_audio_output: m.supports_audio_output,
+                supports_video_input: m.supports_video_input,
+                supports_pdf_input: m.supports_pdf_input,
+                supports_response_schema: m.supports_response_schema,
+                supports_system_messages: m.supports_system_messages,
+                healing_enabled: m.healing_enabled,
+                preset: streamscope_core::proxy::preset::Preset::from_parts(
+                    m.preset_name.as_deref(),
+                    m.preset_settings.clone(),
+                    m.preset_posture.as_deref(),
+                    &m.preset_client_params,
+                ),
+                route_id: Some(m.id.clone()),
+                cache: streamscope_core::proxy::response_cache::CachePolicy::from_parts(
+                    m.cache_mode.as_deref(),
+                    m.cache_ttl_seconds,
+                    m.cache_threshold,
+                    m.cache_share_scope.as_deref(),
+                ),
+                pricing: m.rates.clone(),
+            });
+    }
+    // Sort by priority DESC within each alias.
+    for targets in model_map.mappings.values_mut() {
+        targets.sort_by_key(|t| std::cmp::Reverse(t.priority));
+    }
+    model_map
+}
+
+/// An `idp_connections` row with its service account, as the build reads it.
+#[derive(sqlx::FromRow)]
+struct IdpConnectionRow {
+    id: uuid::Uuid,
+    workspace_id: uuid::Uuid,
+    name: String,
+    provider_kind: String,
+    discovery_issuer: String,
+    token_issuer: String,
+    audience: String,
+    client_ids: Vec<String>,
+    mode: String,
+    required_role: Option<String>,
+    /// The role of the connection's workspace (`workspaces.role`).
+    workspace_role: String,
+    /// The service account (`app` mode); all `None` when the connection names
+    /// none.
+    sa_id: Option<uuid::Uuid>,
+    sa_email: Option<String>,
+    sa_display_name: Option<String>,
+    sa_auth_source: Option<String>,
+    sa_active: Option<bool>,
+    /// Whether the service account is a member of the connection's workspace.
+    sa_member: bool,
+}
+
+/// A user who may be named by an `each_user` token of a workspace.
+struct WorkspaceMemberRow {
+    workspace_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+    email: String,
+    display_name: Option<String>,
+    auth_source: Option<String>,
+}
+
+/// How the tenant signs in, as an `each_user` connection needs it: its
+/// `auth_mode`, sign-in issuer, account claim, and whether the sign-in accepts
+/// that claim with no verification statement.
+struct TenantSignIn {
+    account_claim: String,
+    auth_mode: String,
+    issuer: Option<String>,
+    allow_unverified: bool,
+}
+
+/// The tenant's app connections, baked: the enabled ones with at least one
+/// signing key, each through [`CredentialBake::context`] like a key of its
+/// workspace. `audience_prefix` is the tenant's (`None` without a proxy
+/// public URL).
+async fn load_idp_connections(
+    conn: &mut Scoped,
+    tenant_id: uuid::Uuid,
+    audience_prefix: Option<&str>,
+    bake: &CredentialBake<'_>,
+) -> Result<Vec<streamscope_edge_api::config::EdgeIdpConnection>, sqlx::Error> {
+    let connections: Vec<IdpConnectionRow> = sqlx::query_as(
+        r#"SELECT c.id, c.workspace_id, c.name, c.provider_kind, c.discovery_issuer, c.token_issuer, c.audience,
+                  c.client_ids, c.mode, c.required_role, w.role AS workspace_role,
+                  u.id AS sa_id, u.email AS sa_email, u.display_name AS sa_display_name,
+                  u.auth_source AS sa_auth_source, u.is_active AS sa_active,
+                  EXISTS (SELECT 1 FROM workspace_members wm
+                          WHERE wm.tenant_id = c.tenant_id AND wm.workspace_id = c.workspace_id
+                            AND wm.user_id = c.service_account_user_id) AS sa_member
+           FROM idp_connections c
+           JOIN workspaces w ON w.tenant_id = c.tenant_id AND w.id = c.workspace_id
+           LEFT JOIN users u ON u.id = c.service_account_user_id
+           WHERE c.enabled
+           ORDER BY c.id"#,
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if connections.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut keys: HashMap<uuid::Uuid, Vec<streamscope_core::auth::idp::IdpKey>> = HashMap::new();
+    let key_rows: Vec<(uuid::Uuid, String, serde_json::Value)> =
+        sqlx::query_as("SELECT connection_id, kid, jwk FROM idp_issuer_keys ORDER BY connection_id, kid")
+            .fetch_all(&mut *conn)
+            .await?;
+    for (connection_id, kid, jwk) in key_rows {
+        keys.entry(connection_id).or_default().push(streamscope_core::auth::idp::IdpKey { kid, jwk });
+    }
+
+    // Only the workspaces an `each_user` connection serves: a membership
+    // elsewhere is in no body.
+    let members: Vec<WorkspaceMemberRow> = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, String, Option<String>, Option<String>)>(
+        r#"SELECT wm.workspace_id, u.id, u.email, u.display_name, u.auth_source
+           FROM workspace_members wm
+           JOIN users u ON u.id = wm.user_id
+           WHERE u.is_active
+             AND wm.workspace_id IN (SELECT workspace_id FROM idp_connections WHERE enabled AND mode = 'each_user')
+           ORDER BY wm.workspace_id, u.id"#,
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(workspace_id, user_id, email, display_name, auth_source)| WorkspaceMemberRow {
+        workspace_id,
+        user_id,
+        email,
+        display_name,
+        auth_source,
+    })
+    .collect();
+
+    // How the tenant signs in: the claim its sign-in keys accounts on, and
+    // whether it signs in with an identity provider (which). A tenant with no
+    // sign-in settings keys on `email` (the column's default) with passwords.
+    let sign_in = sqlx::query_as::<_, (String, String, Option<String>, bool)>(
+        "SELECT oidc_email_claim, auth_mode, oidc_issuer_url, oidc_allow_unverified_email \
+         FROM tenant_auth_configs WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .map_or_else(
+        || TenantSignIn {
+            account_claim: "email".to_string(),
+            auth_mode: "internal".to_string(),
+            issuer: None,
+            allow_unverified: false,
+        },
+        |(account_claim, auth_mode, issuer, allow_unverified)| TenantSignIn {
+            account_claim,
+            auth_mode,
+            issuer,
+            allow_unverified,
+        },
+    );
+
+    Ok(bake_idp_connections(tenant_id, connections, keys, &members, &sign_in, audience_prefix, bake))
+}
+
+/// Bake app connections from their rows — a pure function of them. Left out,
+/// each logged: a connection of a provider kind this release does not verify,
+/// of an unknown mode, on the Agent or Inline AI workspace, whose token issuer
+/// is not an absolute http(s) URL or is the gateway's own, whose audience is
+/// not under the tenant's prefix (its proxy public URL changed since the save,
+/// or no proxy public URL is set), in `each_user` mode while the tenant does
+/// not sign in with the connection's provider or its sign-in does not vouch
+/// for the account claim, or in `app` mode without an active service account
+/// (deleted, disabled, or not a service account) that is a member of the
+/// connection's workspace. `each_user` members are the
+/// active non-service users with a membership in the connection's workspace,
+/// each with the member limit a key of theirs carries there. A connection has
+/// no budget of its own: the workspace's and the member's limits apply.
+fn bake_idp_connections(
+    tenant_id: uuid::Uuid,
+    connections: Vec<IdpConnectionRow>,
+    mut keys: HashMap<uuid::Uuid, Vec<streamscope_core::auth::idp::IdpKey>>,
+    members: &[WorkspaceMemberRow],
+    sign_in: &TenantSignIn,
+    audience_prefix: Option<&str>,
+    bake: &CredentialBake<'_>,
+) -> Vec<streamscope_edge_api::config::EdgeIdpConnection> {
+    use streamscope_core::auth::idp::{
+        IdpConnectionSpec, IdpMember, IdpMode, IdpProviderKind, audience_in_tenant, token_issuer_acceptable,
+    };
+    let mut out = Vec::new();
+    for c in connections {
+        let skip = |why: &str| tracing::warn!(connection_id = %c.id, "app connection not sent to the gateways: {why}");
+        let Some(provider_kind) = IdpProviderKind::parse(&c.provider_kind) else {
+            skip("its provider kind is not verified by this release");
+            continue;
+        };
+        let Some(mode) = IdpMode::parse(&c.mode) else {
+            skip("unknown mode");
+            continue;
+        };
+        if !crate::routes::idp_connections::workspace_takes_connections(&c.workspace_role) {
+            skip("its workspace is the Agent or Inline AI workspace");
+            continue;
+        }
+        if !token_issuer_acceptable(&c.token_issuer) {
+            skip("its token issuer is not an absolute http(s) URL, or is the gateway's own");
+            continue;
+        }
+        if !audience_prefix.is_some_and(|p| audience_in_tenant(&c.audience, p)) {
+            skip("its audience is not under the organisation's prefix (proxy public URL and organisation id)");
+            continue;
+        }
+        if mode == IdpMode::EachUser
+            && !crate::routes::idp_connections::signs_in_with(
+                Some((sign_in.auth_mode.as_str(), sign_in.issuer.as_deref())),
+                &c.discovery_issuer,
+            )
+        {
+            skip("each user, but the organisation does not sign in with this provider");
+            continue;
+        }
+        if mode == IdpMode::EachUser
+            && !crate::routes::idp_connections::account_claim_vouched(&sign_in.account_claim, sign_in.allow_unverified)
+        {
+            skip("each user, but the organisation's sign-in does not accept the account claim unverified");
+            continue;
+        }
+        let Some(keys) = keys.remove(&c.id).filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        // The principal of the credential: the service account in `app` mode;
+        // in `each_user` mode none yet — the person is put in per request.
+        let (user_id, email, display_name, auth_source) = match mode {
+            IdpMode::App => match (c.sa_id, c.sa_active) {
+                (Some(id), Some(true))
+                    if c.sa_auth_source.as_deref() == Some(crate::service_account::SERVICE_AUTH_SOURCE)
+                        && c.sa_member =>
+                {
+                    (id, c.sa_email.clone(), c.sa_display_name.clone(), c.sa_auth_source.clone())
+                }
+                _ => {
+                    skip("app mode without an active service account that is a member of the workspace");
+                    continue;
+                }
+            },
+            IdpMode::EachUser => (uuid::Uuid::nil(), None, None, None),
+        };
+        let context = bake.context(Credential {
+            user_id,
+            tenant_id,
+            email,
+            display_name,
+            auth_source,
+            expires_at: None,
+            key_id: c.id,
+            workspace_id: c.workspace_id,
+            forward_auth: false,
+            // A connection has no budget of its own.
+            daily_budget: None,
+            monthly_budget: None,
+            budget_mode: "enforce".to_string(),
+            bound_downstream_id: None,
+            qos_class_id: None,
+            qos_class_elevated: false,
+        });
+        let members = match mode {
+            IdpMode::App => Vec::new(),
+            IdpMode::EachUser => members
+                .iter()
+                .filter(|m| m.workspace_id == c.workspace_id)
+                .filter(|m| m.auth_source.as_deref() != Some(crate::service_account::SERVICE_AUTH_SOURCE))
+                .map(|m| IdpMember {
+                    account: m.email.to_lowercase(),
+                    user_id: m.user_id,
+                    email: Some(m.email.clone()),
+                    display_name: m.display_name.clone(),
+                    user_rate_override: streamscope_core::auth::member_limits::resolve_member_limit(
+                        bake.member_limit_defaults.get(&c.workspace_id),
+                        bake.member_limit_exceptions.get(&(c.workspace_id, m.user_id)),
+                        crate::service_account::member_kind(m.auth_source.as_deref()),
+                    ),
+                })
+                .collect(),
+        };
+        out.push(IdpConnectionSpec {
+            id: c.id,
+            workspace_id: c.workspace_id,
+            name: c.name,
+            provider_kind,
+            token_issuer: c.token_issuer,
+            audience: c.audience,
+            client_ids: c.client_ids,
+            mode,
+            required_role: c.required_role,
+            account_claim: sign_in.account_claim.clone(),
+            keys,
+            context,
+            members,
+        });
+    }
+    out
 }
 
 /// A stored profile `kind` this release knows and sends to an edge
@@ -1160,5 +1539,340 @@ mod tests {
         .into();
         assert_eq!(scanned_outside(&before, &after, &["config_bumps"]), ["admin_accounts", "notifications"]);
         assert!(scanned_outside(&after, &after, &[]).is_empty());
+    }
+
+    mod idp {
+        use super::super::*;
+        use std::collections::BTreeSet;
+        use streamscope_core::auth::RateLimitConfig;
+        use streamscope_core::auth::idp::IdpMode;
+        use streamscope_core::auth::member_limits::MemberLimits;
+
+        fn id(n: u128) -> uuid::Uuid {
+            uuid::Uuid::from_u128(n)
+        }
+
+        const TENANT: u128 = 1;
+        const WS: u128 = 10;
+        const OTHER_WS: u128 = 11;
+        const PROVIDER: u128 = 20;
+
+        struct Rows {
+            routes: HashMap<String, Vec<&'static EdgeModelMapping>>,
+            byok: HashMap<uuid::Uuid, streamscope_core::config::model_map::ByokPassthrough>,
+            providers: HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+            mcp: HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+            a2a: HashMap<uuid::Uuid, Vec<uuid::Uuid>>,
+            pools: HashMap<uuid::Uuid, RateLimitConfig>,
+            defaults: HashMap<uuid::Uuid, MemberLimits>,
+            exceptions: HashMap<(uuid::Uuid, uuid::Uuid), MemberLimits>,
+            outside: BTreeSet<uuid::Uuid>,
+            tenant_budget: Option<RateLimitConfig>,
+        }
+
+        fn rows() -> Rows {
+            let mapping: &'static EdgeModelMapping = Box::leak(Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": "r1", "tenant_id": id(TENANT).to_string(), "alias": "gpt", "provider": "openai",
+                    "upstream_model": "gpt-x", "priority": 1, "weight": 1, "enabled": true,
+                    "cache_generation": 0, "transport": "default", "scheduling_dialect": "none",
+                    "preset_settings": {}, "upstream_server_id": id(30).to_string(),
+                }))
+                .unwrap(),
+            ));
+            Rows {
+                routes: HashMap::from([(id(PROVIDER).to_string(), vec![mapping])]),
+                byok: HashMap::new(),
+                providers: HashMap::from([(id(WS), vec![id(PROVIDER)])]),
+                mcp: HashMap::from([(id(WS), vec![id(40)])]),
+                a2a: HashMap::from([(id(WS), vec![id(50)])]),
+                pools: HashMap::from([(id(WS), RateLimitConfig { requests_per_minute: 7, ..RateLimitConfig::unlimited() })]),
+                defaults: HashMap::from([(id(WS), MemberLimits { requests_per_minute: Some(5), ..MemberLimits::default() })]),
+                exceptions: HashMap::from([((id(WS), id(101)), MemberLimits { requests_per_minute: Some(9), ..MemberLimits::default() })]),
+                outside: BTreeSet::new(),
+                tenant_budget: Some(RateLimitConfig::budget_only(100.0, 0.0, false)),
+            }
+        }
+
+        fn bake(r: &Rows) -> CredentialBake<'_> {
+            CredentialBake {
+                routes_by_provider: &r.routes,
+                byok_downstream_info: &r.byok,
+                providers_by_workspace: &r.providers,
+                mcp_servers_by_workspace: &r.mcp,
+                a2a_agents_by_workspace: &r.a2a,
+                workspace_rate_limits: &r.pools,
+                member_limit_defaults: &r.defaults,
+                member_limit_exceptions: &r.exceptions,
+                workspaces_outside_tenant_budget: &r.outside,
+                tenant_budget: &r.tenant_budget,
+                inline_ai_workspace_id: None,
+            }
+        }
+
+        type ServiceAccount = Option<(uuid::Uuid, String, Option<String>, Option<String>, bool)>;
+
+        const ISSUER: &str = "https://adfs.example.com/adfs";
+        const PREFIX: &str = "https://ai.example.com/t/00000000-0000-0000-0000-000000000001/";
+
+        /// The tenant signs in with the connections' provider.
+        fn oidc() -> TenantSignIn {
+            TenantSignIn {
+                account_claim: "upn".into(),
+                auth_mode: "oidc".into(),
+                issuer: Some(format!("{ISSUER}/")),
+                allow_unverified: true,
+            }
+        }
+
+        fn baked(
+            conns: Vec<IdpConnectionRow>,
+            ids: &[u128],
+            members: &[WorkspaceMemberRow],
+            sign_in: &TenantSignIn,
+            b: &CredentialBake<'_>,
+        ) -> Vec<streamscope_edge_api::config::EdgeIdpConnection> {
+            bake_idp_connections(id(TENANT), conns, keys_for(ids), members, sign_in, Some(PREFIX), b)
+        }
+
+        fn connection(n: u128, mode: &str, service_account: ServiceAccount) -> IdpConnectionRow {
+            let (sa_id, sa_email, sa_display_name, sa_auth_source, sa_active) = match service_account {
+                Some((id, email, name, source, active)) => (Some(id), Some(email), name, source, Some(active)),
+                None => (None, None, None, None, None),
+            };
+            IdpConnectionRow {
+                id: id(n),
+                workspace_id: id(WS),
+                name: format!("conn {n}"),
+                provider_kind: "adfs".into(),
+                discovery_issuer: ISSUER.into(),
+                token_issuer: "http://adfs.example.com/adfs/services/trust".into(),
+                audience: format!("{PREFIX}app-{n}"),
+                client_ids: vec!["librechat".into()],
+                mode: mode.into(),
+                required_role: None,
+                workspace_role: "standard".into(),
+                sa_id,
+                sa_email,
+                sa_display_name,
+                sa_auth_source,
+                sa_active,
+                sa_member: sa_id.is_some(),
+            }
+        }
+
+        fn keys_for(ids: &[u128]) -> HashMap<uuid::Uuid, Vec<streamscope_core::auth::idp::IdpKey>> {
+            ids.iter()
+                .map(|n| (id(*n), vec![streamscope_core::auth::idp::IdpKey { kid: "k1".into(), jwk: serde_json::json!({}) }]))
+                .collect()
+        }
+
+        fn sa(n: u128, source: &str, active: bool) -> ServiceAccount {
+            Some((id(n), format!("svc{n}@example.com"), None, Some(source.into()), active))
+        }
+
+        /// An app connection serves its service account and nothing else: one
+        /// whose account was deleted (NULL), disabled, or is a person is not
+        /// sent at all — beside the positive control that is.
+        #[test]
+        fn an_app_connection_without_an_active_service_account_is_left_out() {
+            let r = rows();
+            let conns = vec![
+                connection(1, "app", None),
+                connection(2, "app", sa(201, "service", false)),
+                connection(3, "app", sa(202, "oidc", true)),
+                connection(4, "app", sa(203, "service", true)),
+            ];
+            let baked = baked(conns, &[1, 2, 3, 4], &[], &oidc(), &bake(&r));
+            assert_eq!(baked.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4)]);
+            let c = &baked[0];
+            assert_eq!(c.mode, IdpMode::App);
+            assert_eq!(c.context.user_id, id(203));
+            assert_eq!(c.context.email.as_deref(), Some("svc203@example.com"));
+            assert!(c.members.is_empty());
+        }
+
+        /// A connection is baked by the same code as a key of its workspace:
+        /// routes, grants, the workspace pool, the tenant ceiling, no budget of
+        /// its own, and never a forward key.
+        #[test]
+        fn a_connection_is_baked_like_a_key_of_its_workspace() {
+            let r = rows();
+            let b = bake(&r);
+            let baked = baked(vec![connection(4, "app", sa(203, "service", true))], &[4], &[], &oidc(), &b);
+            let key = b.context(Credential {
+                user_id: id(203),
+                tenant_id: id(TENANT),
+                email: Some("svc203@example.com".into()),
+                display_name: None,
+                auth_source: Some("service".into()),
+                expires_at: None,
+                key_id: id(4),
+                workspace_id: id(WS),
+                forward_auth: false,
+                daily_budget: None,
+                monthly_budget: None,
+                budget_mode: "enforce".into(),
+                bound_downstream_id: None,
+                qos_class_id: None,
+                qos_class_elevated: false,
+            });
+            let ctx = &baked[0].context;
+            assert_eq!(serde_json::to_value(ctx).unwrap(), serde_json::to_value(&key).unwrap());
+            assert_eq!(ctx.key_id, Some(id(4)));
+            assert!(ctx.model_map.mappings.contains_key("gpt"));
+            assert_eq!(ctx.allowed_provider_ids, [id(PROVIDER)]);
+            assert_eq!(ctx.allowed_virtual_server_ids, [id(40)]);
+            assert_eq!(ctx.allowed_a2a_agent_ids, [id(50)]);
+            assert_eq!(ctx.rate_limit.requests_per_minute, 7);
+            assert!(ctx.key_budget.is_none(), "no budget of its own");
+            assert!(ctx.tenant_budget.is_some());
+            assert!(!ctx.forward_auth);
+            assert!(ctx.mcp_scope.is_none());
+        }
+
+        /// Each-user members: the active non-service users with a membership
+        /// in the connection's workspace (the query reads only active users),
+        /// keyed by the lowercased email, each with the member limit a key of
+        /// theirs carries; the account claim is the tenant's.
+        #[test]
+        fn each_user_members_are_the_workspaces_people_with_their_limits() {
+            let r = rows();
+            let member = |ws: u128, user: u128, email: &str, source: Option<&str>| WorkspaceMemberRow {
+                workspace_id: id(ws),
+                user_id: id(user),
+                email: email.into(),
+                display_name: Some(format!("user {user}")),
+                auth_source: source.map(str::to_string),
+            };
+            let members = [
+                member(WS, 100, "Dana@Example.com", Some("oidc")),
+                member(WS, 101, "lee@example.com", None),
+                member(WS, 102, "svc@example.com", Some("service")),
+                member(OTHER_WS, 103, "other@example.com", Some("oidc")),
+            ];
+            let baked = baked(vec![connection(5, "each_user", None)], &[5], &members, &oidc(), &bake(&r));
+            let c = &baked[0];
+            assert_eq!(c.account_claim, "upn");
+            assert_eq!(c.context.user_id, uuid::Uuid::nil(), "no person until a token names one");
+            let got: Vec<_> = c
+                .members
+                .iter()
+                .map(|m| (m.account.as_str(), m.user_id, m.email.as_deref(), m.user_rate_override.as_ref().map(|l| l.requests_per_minute)))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("dana@example.com", id(100), Some("Dana@Example.com"), Some(5)),
+                    ("lee@example.com", id(101), Some("lee@example.com"), Some(9)),
+                ]
+            );
+        }
+
+        /// A connection with no stored key, of a provider kind not verified
+        /// yet, or of an unknown mode is not sent.
+        #[test]
+        fn a_connection_that_cannot_verify_is_left_out() {
+            let r = rows();
+            let mut entra = connection(6, "each_user", None);
+            entra.provider_kind = "entra".into();
+            let conns = vec![connection(5, "each_user", None), connection(7, "each_user", None), entra, connection(8, "both", None)];
+            let baked = baked(conns, &[5, 6, 8], &[], &oidc(), &bake(&r));
+            assert_eq!(baked.iter().map(|c| c.id).collect::<Vec<_>>(), [id(5)]);
+        }
+
+        /// An audience no longer under the tenant's prefix (its slug or proxy
+        /// public URL changed) is not sent, nor is any connection while no
+        /// proxy public URL is set.
+        #[test]
+        fn a_connection_whose_audience_left_the_tenants_prefix_is_left_out() {
+            let r = rows();
+            let mut moved = connection(9, "app", sa(203, "service", true));
+            moved.audience = "https://ai.example.com/t/acme/app-9".into();
+            let mut bare = connection(10, "app", sa(203, "service", true));
+            bare.audience = PREFIX.into();
+            let conns = vec![connection(4, "app", sa(203, "service", true)), moved, bare];
+            let got = baked(conns, &[4, 9, 10], &[], &oidc(), &bake(&r));
+            assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4)]);
+            let none = bake_idp_connections(
+                id(TENANT),
+                vec![connection(4, "app", sa(203, "service", true))],
+                keys_for(&[4]),
+                &[],
+                &oidc(),
+                None,
+                &bake(&r),
+            );
+            assert!(none.is_empty());
+        }
+
+        /// Each user is sent only while the tenant signs in with the
+        /// connection's provider; an app connection does not depend on it.
+        #[test]
+        fn each_user_is_left_out_unless_the_tenant_signs_in_with_its_provider() {
+            let r = rows();
+            let conns = || vec![connection(5, "each_user", None), connection(4, "app", sa(203, "service", true))];
+            let ids = |v: Vec<streamscope_edge_api::config::EdgeIdpConnection>| v.iter().map(|c| c.id).collect::<Vec<_>>();
+            assert_eq!(ids(baked(conns(), &[4, 5], &[], &oidc(), &bake(&r))), [id(5), id(4)]);
+            let password = TenantSignIn { auth_mode: "internal".into(), ..oidc() };
+            assert_eq!(ids(baked(conns(), &[4, 5], &[], &password, &bake(&r))), [id(4)]);
+            let other = TenantSignIn { issuer: Some("https://other.example.com/adfs".into()), ..oidc() };
+            assert_eq!(ids(baked(conns(), &[4, 5], &[], &other, &bake(&r))), [id(4)]);
+        }
+
+        /// An app connection whose service account is not a member of the
+        /// workspace is not sent (a removed membership drops it at the next
+        /// build) — beside the member that is.
+        #[test]
+        fn an_app_connection_whose_service_account_left_the_workspace_is_left_out() {
+            let r = rows();
+            let mut gone = connection(9, "app", sa(204, "service", true));
+            gone.sa_member = false;
+            let conns = vec![connection(4, "app", sa(203, "service", true)), gone];
+            let got = baked(conns, &[4, 9], &[], &oidc(), &bake(&r));
+            assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4)]);
+        }
+
+        /// A connection on the Agent or Inline AI workspace (or a role this
+        /// release does not know) is not sent; the Default workspace's is.
+        #[test]
+        fn a_connection_on_the_agent_or_inline_workspace_is_left_out() {
+            let r = rows();
+            let on = |n: u128, role: &str| {
+                let mut c = connection(n, "app", sa(203, "service", true));
+                c.workspace_role = role.into();
+                c
+            };
+            let conns = vec![on(4, "default"), on(5, "agent"), on(6, "inline"), on(7, "future"), on(8, "standard")];
+            let got = baked(conns, &[4, 5, 6, 7, 8], &[], &oidc(), &bake(&r));
+            assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4), id(8)]);
+        }
+
+        /// Each user is sent only while the sign-in accepts the account claim
+        /// with no verification statement; an app connection does not depend
+        /// on it.
+        #[test]
+        fn each_user_is_left_out_unless_the_sign_in_vouches_for_the_account_claim() {
+            let r = rows();
+            let conns = || vec![connection(5, "each_user", None), connection(4, "app", sa(203, "service", true))];
+            let ids = |v: Vec<streamscope_edge_api::config::EdgeIdpConnection>| v.iter().map(|c| c.id).collect::<Vec<_>>();
+            assert_eq!(ids(baked(conns(), &[4, 5], &[], &oidc(), &bake(&r))), [id(5), id(4)]);
+            let strict = TenantSignIn { account_claim: "email".into(), allow_unverified: false, ..oidc() };
+            assert_eq!(ids(baked(conns(), &[4, 5], &[], &strict, &bake(&r))), [id(4)]);
+        }
+
+        /// A token issuer that is not an absolute http(s) URL, or is the
+        /// gateway's own MCP issuer, is never sent.
+        #[test]
+        fn a_connection_whose_token_issuer_is_not_a_url_or_ours_is_left_out() {
+            let r = rows();
+            let mut ours = connection(9, "app", sa(203, "service", true));
+            ours.token_issuer = streamscope_mcp_auth::TOKEN_ISSUER.into();
+            let mut relative = connection(10, "app", sa(203, "service", true));
+            relative.token_issuer = "adfs/services/trust".into();
+            let conns = vec![connection(4, "app", sa(203, "service", true)), ours, relative];
+            let got = baked(conns, &[4, 9, 10], &[], &oidc(), &bake(&r));
+            assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4)]);
+        }
     }
 }

@@ -54,6 +54,7 @@ pub mod cli_floor;
 pub mod provision;
 pub mod quickstart;
 pub mod cache_presets;
+pub mod idp_connections;
 pub mod cache_settings;
 pub mod route_policies;
 pub mod runtime_config;
@@ -970,6 +971,64 @@ pub enum ApiErrorCode {
     /// route of another provider would send other clients' requests onto one
     /// person's subscription. Append-only.
     SignInRouteRefused,
+    /// No app connection with that id in this organisation. Append-only.
+    IdpConnectionNotFound,
+    /// Another app connection of this organisation already accepts tokens
+    /// with this issuer and audience: the gateway finds a token's connection
+    /// from the pair (409). Append-only.
+    IdpConnectionTaken,
+    /// An app connection names a provider kind the gateway does not accept
+    /// yet (only AD FS for now). Append-only.
+    IdpProviderUnsupported,
+    /// An app connection's issuer is not an https URL with a host and no
+    /// credentials, query or fragment, or the access-token issuer its
+    /// discovery document names is not an absolute http(s) URL (or is the
+    /// gateway's own). Append-only.
+    IdpIssuerInvalid,
+    /// An app connection's issuer (or the token issuer its discovery document
+    /// names) is on one of this gateway's own public addresses. Append-only.
+    IdpIssuerOwnOrigin,
+    /// An app connection names Entra's `common` or `organizations` issuer
+    /// instead of one tenant's. Append-only.
+    IdpIssuerMultiTenant,
+    /// An app connection allows no client id. Append-only.
+    IdpClientIdsRequired,
+    /// An app connection's audience equals one of its allowed client ids,
+    /// which would accept ID tokens. Append-only.
+    IdpAudienceIsClientId,
+    /// A connection for each user names an issuer other than the
+    /// organisation's own sign-in provider, or the organisation does not sign
+    /// in with its identity provider. Append-only.
+    IdpIssuerNotSignIn,
+    /// An app-mode connection names no service account, or one that is not
+    /// a service account of this organisation. Append-only.
+    IdpServiceAccountRequired,
+    /// The provider's discovery document could not be fetched or read; the
+    /// message names why. Append-only.
+    IdpDiscoveryFailed,
+    /// The provider's signing keys could not be fetched or hold no usable
+    /// key; the message names why. Append-only.
+    IdpKeysFetchFailed,
+    /// An app connection's audience does not start with this organisation's
+    /// prefix (`<proxy public URL>/t/<organisation id>/`) followed by a name.
+    /// Append-only.
+    IdpAudienceNotTenantScoped,
+    /// The organisation already has as many enabled app connections as it
+    /// may hold. Append-only.
+    IdpConnectionLimit,
+    /// An app-mode connection's service account is not a member of the
+    /// connection's workspace. Append-only.
+    IdpServiceAccountNotMember,
+    /// An app connection names the Agent or the Inline AI workspace, which
+    /// hold the gateway's own service keys. Append-only.
+    IdpWorkspaceRefused,
+    /// A connection for each user, while the organisation's sign-in does not
+    /// accept the account claim without a verification statement (an access
+    /// token carries none). Append-only.
+    IdpAccountClaimUnvouched,
+    /// The app connection changed while the request ran (it was disabled
+    /// between the read and the write); send the request again. Append-only.
+    IdpConnectionChanged,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.
@@ -3057,6 +3116,9 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         // Response-cache presets: named policies a route's `cache_preset_id`
         // points at (mode, TTL, threshold, sharing scope).
         .nest("/cache-presets", cache_presets::cache_presets_router())
+        // App connections: applications that forward the company identity
+        // provider's access token as their credential.
+        .nest("/idp-connections", idp_connections::idp_connections_router())
         // Config sync status (tenant-scoped)
         .route("/config-sync/tenant-status", get(crate::edge_v2::status::tenant_sync_status))
         // Changelog

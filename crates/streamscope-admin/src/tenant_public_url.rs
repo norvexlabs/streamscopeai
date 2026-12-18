@@ -70,7 +70,7 @@ impl PublicUrlKey {
 
     /// The canonical fail-closed error for an unconfigured key — shared by
     /// every resolver that surfaces "neither layer is set" as a 4xx.
-    fn unset_error(self) -> ApiError {
+    pub(crate) fn unset_error(self) -> ApiError {
         ApiError::bad_request(format!(
             "{} is not configured for this tenant or as the platform default — \
              configure it under Settings → Proxy (system tenant for the default, \

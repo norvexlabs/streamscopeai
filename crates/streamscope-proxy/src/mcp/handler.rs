@@ -610,15 +610,25 @@ fn resolve_addressed_vs(
     Ok(vs.id)
 }
 
-/// Resolve a request bearer that might be either a proxy-issued `sk-*` key or a
-/// proxy-issued spec-OAuth JWT. Tried in order:
+/// Resolve a request bearer that might be a proxy-issued `sk-*` key, an app
+/// connection's token, or a proxy-issued spec-OAuth JWT. Tried in order:
 ///
-///   1. Three-segment JWT shape → `validate_jwt_bearer` (per-tenant signature +
-///      audience-binding + revocation).
-///   2. Otherwise → an `sk-*` key, authenticated against the registry.
+///   1. A three-segment JWT whose `kid` has our own MCP tokens' shape
+///      (`<generation>.<tenant uuid>`) → `validate_jwt_bearer`, whatever its
+///      `iss` and `aud` say.
+///   2. Any other three-segment JWT whose unverified `(iss, aud)` names an app
+///      connection → `authenticate_idp`, then the workspace's MCP grants like a
+///      key (`mcp_scope` is `None`: bounded by the grants, not by a scope).
+///   3. Any other three-segment JWT → `validate_jwt_bearer` (per-tenant
+///      signature + audience-binding + revocation).
+///   4. Otherwise → an `sk-*` key, authenticated against the registry.
 ///
-/// On both paths we return the same `Identity` shape so downstream code is
-/// blind to which auth flow ran.
+/// Steps 1–2 are one decision, `idp::names_a_connection`. On every path we
+/// return the same `Identity` shape so downstream code is blind to which auth
+/// flow ran. A company token arrives only in this request's `Authorization`,
+/// which is the gateway credential here and is never sent upstream: a virtual
+/// server taking the client's own `Authorization` is reachable only on `/fwd`,
+/// where no app connection token is accepted.
 async fn resolve_identity_with_jwt(
     state: &AppState,
     headers: &HeaderMap,
@@ -626,6 +636,13 @@ async fn resolve_identity_with_jwt(
 ) -> Result<Identity, AppError> {
     let bearer = extract_bearer(headers).ok_or(AppError::Auth(AuthError::MissingHeader))?;
     if super::spec_oauth::looks_like_jwt(&bearer) {
+        let registry = state.tenant_registry.load();
+        if streamscope_core::auth::idp::names_a_connection(&bearer, &registry) {
+            let ctx = streamscope_core::auth::idp::authenticate_idp(&bearer, &registry)?;
+            let virtual_server_id = resolve_addressed_vs(&ctx, slug, &bearer)?;
+            return Ok(Identity::new(ctx, virtual_server_id));
+        }
+        drop(registry);
         let ctx = super::spec_oauth::validate_jwt_bearer(state, slug, &bearer).await?;
         let virtual_server_id = resolve_addressed_vs(&ctx, slug, &bearer)?;
         return Ok(Identity::new(ctx, virtual_server_id));

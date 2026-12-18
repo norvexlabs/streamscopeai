@@ -57,8 +57,40 @@ The commands in this guide read `ghcr.io/norvexlabs`. A site that installs from 
 
 ```bash
 docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh
+sh streamscopeai.sh --version        # the installer's release and its Stowage version
 sh streamscopeai.sh …                # Docker install; `k8s …` and `vm create …` for the other shapes
 ```
+
+`--pull always` fetches the current installer. Without it, Docker reuses the installer it kept from
+an earlier run, which is an older release.
+
+**An outdated `streamscopeai.sh` refuses to run.** Before a command that chooses a release (an
+install, `vm create`, `vm seed`, `k8s install`, an upgrade, `reset-db --new-baseline`, `tune`,
+`describe`, `schema`, an audit, an SBOM or mirror export), the script reads the latest release of
+its channel. It reads it from the registry, or from your mirror when you install from one. When a
+newer release exists, the script stops with exit code 1. It prints the `docker run … >
+streamscopeai.sh` line that fetches the current installer. Run that line, then run your command
+again.
+
+| What you ran | Why it is refused | What to do |
+|---|---|---|
+| an old `streamscopeai.sh`, to install or upgrade | a newer release exists | fetch the current installer with the line the refusal prints |
+| an old `streamscopeai.sh`, to reach an older release on purpose | the script cannot tell that you mean it | name the release: `upgrade --version <version>`, `k8s upgrade --version <version>` or `audit --version <version>` |
+| an old release's installer, to install that release again (a rebuild from its backup) | a newer release exists | run it with `STOWAGE_PINNED=1`: `env STOWAGE_PINNED=1 sh streamscopeai.sh …` |
+| another release's `streamscopeai.sh`, for a `k8s` command that changes the release a cluster runs: `k8s provision`, `k8s reset-db` (without `--new-baseline`), `k8s secrets`, `k8s kit`, or `k8s upgrade` given `--values`, `--given`, `--kit` or a registry or sysctl flag | the cluster runs another release, and this command must not move it (exit code 3) | run the `docker run … installer@sha256:…` line the refusal prints, which fetches the installer of the running release, then run the command again |
+| the same `k8s upgrade`, when you want the newer release too | the change and the move are two steps | with `--values` or a registry or sysctl flag: add `--version <version>`; with `--given` or `--kit`: run `k8s upgrade --version <version>` first, then the command again with that release's installer |
+
+Some runs never refuse:
+
+- with `--offline` (no registry contact);
+- with `--json` or `--sarif`: the refusal becomes a warning on stderr;
+- when the registry cannot be reached: one warning says the script could not check;
+- with `--version`: you named the release;
+- a command that acts on the release you run and does not choose one: `status`, `provision`,
+  `rollback`, `reset-db` (without `--new-baseline`), `secrets`, `kit`, `updates`, and the `k8s`
+  and `vm` commands not named above. These do not read the channel; on Kubernetes the changing
+  ones still need the installer of the running release (the table above);
+- the installer an install keeps (`<dir>/ssai-stow`) and the VM's own installer.
 
 `streamscopeai.sh` is a small POSIX script carrying `ssai-stow`, which in turn carries the
 release — its manifest, its deployment definition and the keys that sign it — so an install needs
@@ -81,8 +113,9 @@ vulnerabilities. It starts with its answer: `OK: nothing needs your attention.`,
 need it — high or critical, with a fixed version upstream, neither accepted by the release's gate nor
 judged not affected — in a block per artifact naming whose it is and what fixes it, with a table of
 its advisories: severity, advisory, the CVEs it stands for, package, installed version, fix, standing
-(needs attention, accepted until a date, or not affected) and the description. Every other artifact
-gets one line, and `--all` lists every finding. `--sarif` prints the audit as SARIF 2.1.0, for a
+(needs attention, accepted until a date, or not affected) and the description. The table needs an
+installer of release 2026.12.37 or later (`sh streamscopeai.sh --version` shows yours); it is
+coloured in a terminal and plain in a file or a pipe. Every other artifact gets one line, and `--all` lists every finding. `--sarif` prints the audit as SARIF 2.1.0, for a
 code-scanning view. A Go finding whose
 vulnerable code the program does not link is judged not affected, from the release's signed VEX. A
 finding the release's own gate accepted is counted as accepted (`--all` shows `accepted until <date>:
@@ -666,12 +699,12 @@ Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
 `TF_ENCRYPTION`, enforced for the state and the plan): it holds the VM's one-time SSH host key
 and every input.
 
-The roots use the Stowage provider (`norvexlabs/stowage` 0.20.0), which no public OpenTofu
-registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.20.0)
-take your platform's zip, `terraform-provider-stowage_0.20.0_SHA256SUMS` and its `.sig`; check the
+The roots use the Stowage provider (`norvexlabs/stowage` 0.21.0), which no public OpenTofu
+registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.21.0)
+take your platform's zip, `terraform-provider-stowage_0.21.0_SHA256SUMS` and its `.sig`; check the
 signature with Norvex Labs' GPG key (`keys/norvexlabs-gpg-public.asc` in that repository,
 fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip with `sha256sum --ignore-missing -c` (on macOS `shasum -a 256 --ignore-missing -c`), then unzip it into
-`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.20.0/<os>_<arch>/`. Each root's
+`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.21.0/<os>_<arch>/`. Each root's
 `.terraform.lock.hcl` holds that release's checksums for Linux and macOS, amd64 and arm64.
 
 **Moving a TrueNAS box to this package.** After you update the root, apply its first plan by
@@ -995,7 +1028,9 @@ Scenarios from least to most severe:
    ```bash
    age --decrypt -i secrets.key streamscope-secrets.age > secrets.yaml
    # with 2026.11.89 or later and an export taken before it: add the line `export: true` (see below)
-   sh streamscopeai.sh vm create --secrets secrets.yaml …     # same release as the backup; not --tls byo
+   # the backup's release: v<version>, or v<version>-r<N> for a revision N of 2 or more
+   docker run --rm ghcr.io/norvexlabs/streamscopeai-installer:v<version> > streamscopeai.sh
+   env STOWAGE_PINNED=1 sh streamscopeai.sh vm create --secrets secrets.yaml …   # same release as the backup; not --tls byo
    ssh <user>@<vm> sudo ssai-stow install --given - < byo.yaml   # if it served byo: project, tls of cert and key as PEM (§ D)
    ssh <user>@<vm> ssai-stow backup config --destination … --rclone-config - --recipient age1… < rclone.conf
    ssh <user>@<vm> ssai-stow backup list
@@ -1368,6 +1403,21 @@ Prefer host names and narrow prefixes over `*`.
 Private services usually present certificates from an internal CA: import it in the *Trusted CAs*
 panel of Settings → System (SYSTEM super-admin). The console's own checks use it at once; a running
 gateway uses it after its next restart (on Docker, `ssai-stow restart proxy`).
+
+**An AD FS on your network, for sign-in and app connections.** An organisation can sign in with AD
+FS, and can let applications such as LibreChat send their users' AD FS tokens to the gateway (*app
+connections*, Admin Guide). In both cases only the console's admin service talks to AD FS: at each
+sign-in, and for app connections to read AD FS's signing keys every 5 minutes. The gateways never
+call AD FS — they receive the keys with their configuration — so a gateway in another network zone
+needs no route to it. When AD FS is on a private address, or has a certificate from your own
+authority:
+
+| What you allow | Where | Why |
+|---|---|---|
+| The AD FS host name (for example `adfs.corp.example.com`) or its address | The `oidc` list, Settings → Egress | Without it, every call to AD FS on a private address is refused. An app connection then says "the address is refused by the gateway's outbound rules". |
+| The certificate authority that issued AD FS's certificate | *Trusted CAs*, Settings → System | AD FS usually has a certificate from the company's own authority. The admin service uses an imported authority at once, with no restart. |
+
+Your firewall must also let the admin service reach AD FS on the port of its issuer URL (usually 443).
 
 **The gateway's allowed browser origins** (`PROXY_CORS_ORIGIN`, default empty: any origin) and the
 **log filter** (`RUST_LOG`) are advanced settings on the VM and Docker; on Kubernetes the log filters
@@ -2866,7 +2916,9 @@ holding Docker's data, which may not be the one holding the install directory.
 Keep the secrets export beside the backups — from 2026.12.15 on it also carries the install's other
 inputs and its front's TLS mode and `byo` material, so take a new one after upgrading: to rebuild on
 a new host, install with the decrypted
-export (`sh streamscopeai.sh --secrets secrets.yaml`, the same release; with 2026.11.89 or later
+export (`env STOWAGE_PINNED=1 sh streamscopeai.sh --secrets secrets.yaml`, with the installer of
+the backup's release: `streamscopeai-installer:v<version>`, or `v<version>-r<N>` for a later
+revision; with 2026.11.89 or later
 and an export taken before it, add the top-level line `export: true` first, see § D, *Recovery
 playbook (appliance)*, scenario 6) — it starts without
 provisioning and takes no backup, waiting for your data (`status` says so) — then `restore

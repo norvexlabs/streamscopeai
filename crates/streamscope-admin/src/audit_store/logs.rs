@@ -186,7 +186,7 @@ const ALL_COLUMNS: &str = "\
     a.endpoint_url, \
     a.queue_wait_ms, a.qos_class_id, \
     ws.name as workspace_name, \
-    ak.name as key_name, ak.key_prefix, \
+    COALESCE(ak.name, ic.name) as key_name, ak.key_prefix, \
     sa.alert_level AS session_alert_level, sa.alert_expert_axis AS session_alert_axis";
 
 /// A FROM driven from a set of keys bound as `$1` (request ids) and `$2`
@@ -313,6 +313,7 @@ fn llm_list_sql(
          LEFT JOIN users u ON g.user_id = u.id \
          LEFT JOIN upstream_servers us ON us.id = a.upstream_server_id \
          LEFT JOIN api_keys ak ON ak.id = g.key_id \
+         LEFT JOIN idp_connections ic ON ic.id = g.key_id \
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
          LEFT JOIN conversation_turns ct ON ct.request_id = a.request_id AND ct.timestamp = a.timestamp{} \
          LEFT JOIN LATERAL (SELECT COALESCE(ct.session_id, g.session_id) AS session_id OFFSET 0) sk ON true \

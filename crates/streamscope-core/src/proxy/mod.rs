@@ -1176,7 +1176,7 @@ async fn proxy_handler_inner(
                 return Err(e);
             }
         };
-        let authenticated = auth::authenticate_proxy(&bearer, &state.tenant_registry.load());
+        let authenticated = auth::idp::authenticate_proxy_or_idp(&headers, &bearer, &state.tenant_registry.load());
         match authenticated {
             Ok(c) => c,
             Err(e) => {
@@ -2604,8 +2604,9 @@ pub async fn count_tokens_handler(
     // Auth + tenant context. Mount-agnostic: token-counting forwards no
     // upstream credential, so both `sk-*` and `vk-*` keys are valid (the
     // `/fwd/.../count_tokens` wrapper injects an already-validated `vk-*` key).
+    // An app connection's token is read only from `Authorization: Bearer`.
     let bearer = auth::extract_api_token(&headers)?;
-    let ctx = auth::authenticate(&bearer, &state.tenant_registry.load())?;
+    let ctx = auth::idp::authenticate_or_idp(&headers, &bearer, &state.tenant_registry.load())?;
     // A caller over its model request rate never has the gateway read (and
     // hold) its body. A token count is refused there but not counted: it is
     // no model request.
@@ -2773,7 +2774,8 @@ pub async fn models_handler(
     // Mount-agnostic auth: this lists the key's model_map and forwards no
     // upstream credential, so both `sk-*` and `vk-*` keys are valid here — the
     // `/fwd/{key}/v1/models` wrapper injects an already-validated `vk-*` key.
-    let ctx = auth::authenticate(&bearer, &state.tenant_registry.load())?;
+    // An app connection's token is read only from `Authorization: Bearer`.
+    let ctx = auth::idp::authenticate_or_idp(&headers, &bearer, &state.tenant_registry.load())?;
 
     // Return models from the user's per-key model_map + tenant config model_map.
     let mut models: Vec<serde_json::Value> = Vec::new();
