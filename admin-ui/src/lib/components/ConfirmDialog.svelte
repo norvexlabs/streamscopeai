@@ -12,6 +12,8 @@
      * becomes enabled. Use for high-blast-radius operations (delete tenant,
      * drop policy rule, force-purge audit). */
     requireText,
+    option,
+    optionChecked = $bindable(false),
     onconfirm,
     oncancel,
   }: {
@@ -22,6 +24,10 @@
     cancelLabel?: string;
     destructive?: boolean;
     requireText?: string;
+    /** If set, a checkbox with this label; the caller binds `optionChecked`,
+     * sets it when it opens the dialog and reads it in `onconfirm`. */
+    option?: string;
+    optionChecked?: boolean;
     onconfirm: () => void;
     oncancel: () => void;
   } = $props();
@@ -61,6 +67,12 @@
     >
       <h3 class="text-base font-semibold text-(--text-primary)">{title}</h3>
       <p class="text-sm text-(--text-secondary)">{message}</p>
+      {#if option}
+        <label class="flex items-start gap-2 text-sm text-(--text-primary)">
+          <input type="checkbox" data-testid="confirm-option" bind:checked={optionChecked} class="mt-0.5" />
+          <span>{option}</span>
+        </label>
+      {/if}
       {#if requireText}
         <div class="space-y-1.5">
           <label for="confirm-typed" class="block text-xs text-(--text-secondary)">

@@ -452,6 +452,11 @@ pub enum AuditBadge {
     /// model on its upstream, or by linking it to a catalog entry.
     Unpriced,
 
+    /// The workspace asks for requests from a sandboxed run and this one named
+    /// none. Stamped when the record is stored, from the record's own
+    /// provenance, for every kind of request.
+    Unattested,
+
     /// The request was conformed to an upstream whose API reads the target
     /// protocol differently (`dialect`: `mistral`, `openai_compatible`, or
     /// `anthropic` for what Anthropic verifies). `adapted` names each
@@ -572,6 +577,7 @@ badge_codes! {
     Queued => "queued",
     Spilled => "spilled",
     Unpriced => "unpriced",
+    Unattested => "unattested",
     ToolLoop => "tool_loop",
     UpstreamAdapted => "upstream_adapted",
     WebBlocked => "web_blocked",
@@ -651,6 +657,7 @@ impl AuditBadge {
             Self::Queued { .. } => AuditBadgeCode::Queued,
             Self::Spilled => AuditBadgeCode::Spilled,
             Self::Unpriced => AuditBadgeCode::Unpriced,
+            Self::Unattested => AuditBadgeCode::Unattested,
             Self::ToolLoop { .. } => AuditBadgeCode::ToolLoop,
             Self::UpstreamAdapted { .. } => AuditBadgeCode::UpstreamAdapted,
             Self::WebBlocked => AuditBadgeCode::WebBlocked,
@@ -884,6 +891,8 @@ impl BadgeBuilder {
             // Derived by the audit list at read time from the session; never
             // stored on a row, so there is nothing to build.
             AuditBadge::SessionAlert { .. } => {}
+            // Stamped by the ingest, after every builder.
+            AuditBadge::Unattested => {}
             AuditBadge::AgentAlert { axis, level } => {
                 let entry = (axis, level);
                 if !self.agent_alerts.contains(&entry) {
@@ -1973,6 +1982,7 @@ mod tests {
             AuditBadge::Queued { .. } => {}
             AuditBadge::Spilled => {}
             AuditBadge::Unpriced => {}
+            AuditBadge::Unattested => {}
             AuditBadge::ToolLoop { .. } => {}
             AuditBadge::UpstreamAdapted { .. } => {}
             AuditBadge::LlmSyntheticSampling => {}
@@ -2116,6 +2126,7 @@ mod tests {
             AuditBadge::Queued { wait_ms: 1_500 },
             AuditBadge::Spilled,
             AuditBadge::Unpriced,
+            AuditBadge::Unattested,
             AuditBadge::ToolLoop {
                 streak: 3,
                 call_streak: 3,
@@ -2154,6 +2165,8 @@ mod tests {
             "web_scheme_refused",
             "record_stripped",
             "content_unavailable",
+            // Stamped by admin-api's ingest, from the record's provenance.
+            "unattested",
             // Derived by the audit list from the session at read time.
             "session_alert",
         ]

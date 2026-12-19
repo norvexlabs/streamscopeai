@@ -266,6 +266,9 @@
   // restart) is dropped when it lands. What a workspace grants fails CLOSED: a
   // failed read is an error to retry, never the grants of every membership.
   let membershipsLoaded = $state(false);
+  /** What the workspace asks of where requests come from: a key copied here is
+   *  used outside `ssai run`. */
+  let sandboxAsked = $state<components['schemas']['SandboxRequirement']>('off');
   let clientsLoading = $state(false);
   // Not reactive: only compared by the reads they number. `picks` numbers the
   // client picks of one entry: the latest one wins.
@@ -325,13 +328,14 @@
     mcpSelected = {};
     localSelected = {};
     mcpOff = {};
+    sandboxAsked = 'off';
     loadError = '';
     // A member of no workspace: nothing to read, and no earlier entry's read
     // will clear the flag (it is dropped when it lands).
     clientsLoading = false;
     if (!id) return;
     clientsLoading = true;
-    const [offered, grants, servers, locals, keys] = await Promise.all([
+    const [offered, grants, servers, locals, keys, access] = await Promise.all([
       portalApi.GET('/api/v1/portal/quickstart/clients', { params: { query: { workspace_id: id } } }),
       portalApi.GET('/api/v1/portal/auth/me', { params: { query: { workspace_id: id } } }),
       fetchAllPages<PortalMcpVirtualServer>((offset, limit) =>
@@ -344,10 +348,14 @@
       fetchAllPages<QuickstartKey>((offset, limit) =>
         portalApi.GET('/api/v1/portal/quickstart/keys', { params: { query: { workspace_id: id, offset, limit } } }))
         .catch((): QuickstartKey[] => []),
+      // Unread, the wizard says nothing of the sandbox.
+      portalApi.GET('/api/v1/portal/client-access', { params: { query: { workspace_id: id } } }),
     ]);
+
     // A newer entry owns the wizard: this answer is not its.
     if (mine !== entry) return;
     clientsLoading = false;
+    sandboxAsked = access.data?.sandbox.settings.requirement ?? 'off';
     if (offered.error) {
       loadError = extractError(offered.error, m.portal_qs_err_load_clients());
       return;
@@ -367,8 +375,11 @@
     localServers = locals;
     localSelected = Object.fromEntries(locals.map((l) => [l.id, false]));
     keyCfg.keys = keys;
-    keyCfg.mode = keys.length > 0 ? 'reuse' : 'mint';
-    keyCfg.reuseKeyId = keys[0]?.id ?? '';
+    // A key someone else made does not use the member's own accounts, so it is
+    // offered but never chosen for them.
+    const own = keys.find((k) => !k.made_by_other);
+    keyCfg.mode = own ? 'reuse' : 'mint';
+    keyCfg.reuseKeyId = (own ?? keys[0])?.id ?? '';
     // Name left blank — the input shows the suggested name as a placeholder;
     // an empty submit lets the backend pick the next free suffix.
   }
@@ -829,6 +840,9 @@
       <p class="text-[11px] text-(--text-tertiary)">
         {m.portal_qs_reuse_key_help()}
       </p>
+      {#if keyCfg.keys.find((k) => k.id === keyCfg.reuseKeyId)?.made_by_other}
+        <p class="text-[11px] text-(--warning-text)" data-testid="key-made-by-other">{m.portal_qs_key_made_by_other()}</p>
+      {/if}
     {:else}
       <input
         type="text"
@@ -942,6 +956,16 @@
 {:else if !wizardWorkspaceId}
   <div class="mt-6 text-sm text-(--text-secondary)">{m.portal_qs_no_workspace()}</div>
 {:else}
+  {#if sandboxAsked !== 'off'}
+    <div class="mt-6" data-testid="quickstart-sandbox-asked">
+      <Callout
+        severity={sandboxAsked === 'enforce' ? 'warning' : 'info'}
+        title={sandboxAsked === 'enforce' ? m.portal_qs_sandbox_enforced_title() : m.portal_qs_sandbox_observed_title()}
+      >
+        {sandboxAsked === 'enforce' ? m.portal_qs_sandbox_enforced_body() : m.portal_qs_sandbox_observed_body()}
+      </Callout>
+    </div>
+  {/if}
   <!-- Step indicator -->
   <div class="mt-6 mb-4 flex items-center gap-3 text-xs text-(--text-secondary)">
     <span class="font-mono">{m.portal_qs_step({ current: displayStep, total: totalSteps })}</span>

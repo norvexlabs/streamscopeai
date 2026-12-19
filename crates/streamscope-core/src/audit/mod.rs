@@ -308,6 +308,11 @@ pub struct AuditRecord {
     /// nil UUID for pre-auth errors that never resolved a key.
     pub workspace_id: uuid::Uuid,
     pub key_id: Option<uuid::Uuid>,
+    /// Where the request came from ([`crate::auth::provenance`]) — written to
+    /// `gateway_audit.run_id` and `gateway_audit.attestation`. `None`: its
+    /// workspace asks nothing and it named no run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::auth::provenance::RecordedProvenance>,
     pub app_id: Option<String>,
     /// Gateway-side session id in the canonical hashed form: the client's
     /// session header run through `session_id_from_client(raw, tenant_id,
@@ -674,6 +679,7 @@ impl Default for AuditRecord {
             tenant_id: uuid::Uuid::from_u128(1),
             workspace_id: uuid::Uuid::nil(),
             key_id: None,
+            provenance: None,
             app_id: None,
             session_id: None,
             user_agent: None,
@@ -770,6 +776,7 @@ impl AuditRecord {
         tenant_id: uuid::Uuid,
         workspace_id: uuid::Uuid,
         key_id: Option<uuid::Uuid>,
+        currency: crate::pricing::Currency,
         error: &crate::error::AppError,
     ) -> Self {
         let (status, category, detail) = error.audit_error_info();
@@ -780,6 +787,7 @@ impl AuditRecord {
             tenant_id,
             workspace_id,
             key_id,
+            cost_currency: currency,
             finish_reason: "error".to_string(),
             status_code: Some(status),
             error_category: Some(category.to_string()),
@@ -788,6 +796,21 @@ impl AuditRecord {
             gate_refusal: error.gate_refusal().map(str::to_string),
             ..Default::default()
         }
+        .of_refused(error)
+    }
+
+    /// A request refused for where it comes from is its caller's, though it
+    /// never authenticated.
+    fn of_refused(mut self, error: &crate::error::AppError) -> Self {
+        if let Some(who) = error.refused_caller() {
+            self.tenant_id = who.tenant_id;
+            self.workspace_id = who.workspace_id;
+            self.user_id = who.user_id;
+            self.key_id = who.key_id;
+            self.cost_currency = who.currency;
+            self.provenance = crate::auth::provenance::Provenance::Unattested.record();
+        }
+        self
     }
 }
 
@@ -1141,6 +1164,7 @@ mod tests {
     #[test]
     fn an_error_row_keeps_its_workspace_and_a_refusals_reason() {
         let workspace = uuid::Uuid::new_v4();
+        let eur = crate::pricing::Currency::parse("EUR").expect("a currency");
         let refusal = crate::error::AppError::Saturated {
             message: "busy".into(),
             reason: "shed",
@@ -1152,9 +1176,11 @@ mod tests {
             uuid::Uuid::new_v4(),
             workspace,
             None,
+            eur,
             &refusal,
         );
         assert_eq!(row.workspace_id, workspace);
+        assert_eq!(row.cost_currency, eur);
         assert_eq!(row.error_category.as_deref(), Some("capacity"));
         assert_eq!(row.gate_refusal.as_deref(), Some("shed"));
         // The reason travels to admin on the wire.
@@ -1166,6 +1192,7 @@ mod tests {
             uuid::Uuid::new_v4(),
             workspace,
             None,
+            eur,
             &crate::error::AppError::BadRequest("no".into()),
         );
         assert_eq!(other.gate_refusal, None);

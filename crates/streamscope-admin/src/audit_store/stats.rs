@@ -19,23 +19,34 @@ pub(crate) async fn message_dedup(conn: &mut Scoped) -> sqlx::Result<(i64, i64, 
     .await
 }
 
-/// `(blobs, unique hashes, references, stored bytes)`: references counted where
-/// the purge looks for them — the blob_ref blocks of a media call and the
-/// entries of a chat's media summary.
-pub(crate) async fn media_dedup(conn: &mut Scoped) -> sqlx::Result<(i64, i64, i64, i64)> {
-    sqlx::query_as::<_, (i64, i64, i64, i64)>(
-        "SELECT \
-           COUNT(*)::bigint, \
-           COUNT(DISTINCT content_hash)::bigint, \
-           (SELECT COUNT(*) FROM llm_audit la, \
-                   jsonb_array_elements(coalesce(la.media_call -> 'input', '[]'::jsonb) \
-                                        || coalesce(la.media_call -> 'output', '[]'::jsonb)) AS blk \
-             WHERE la.media_call IS NOT NULL AND blk ->> 'type' = 'blob_ref')::bigint \
-           + (SELECT COUNT(*) FROM llm_audit la, \
-                     jsonb_array_elements(la.chat_media_summary) AS entry \
-               WHERE jsonb_typeof(la.chat_media_summary) = 'array' AND entry ? 'content_hash')::bigint, \
-           COALESCE(SUM(size_bytes), 0)::bigint \
-         FROM audit_media_blobs",
+/// `(blobs, distinct contents, references, stored bytes, projected bytes)`: references counted
+/// where the purge looks for them — the blob_ref blocks of a media call and the
+/// entries of a chat's media summary — each to the stored blob of its own
+/// `(content_hash, blob_type)`. `projected bytes` is what storing a copy per
+/// reference would take; a blob nothing names any more (until the purge) counts
+/// once, as it is stored once.
+pub(crate) async fn media_dedup(conn: &mut Scoped) -> sqlx::Result<(i64, i64, i64, i64, i64)> {
+    sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+        "WITH refs AS ( \
+           SELECT content_hash, blob_type, COUNT(*) AS n FROM ( \
+             SELECT blk ->> 'content_hash' AS content_hash, blk ->> 'blob_type' AS blob_type \
+               FROM llm_audit la, \
+                    jsonb_array_elements(coalesce(la.media_call -> 'input', '[]'::jsonb) \
+                                         || coalesce(la.media_call -> 'output', '[]'::jsonb)) AS blk \
+              WHERE la.media_call IS NOT NULL AND blk ->> 'type' = 'blob_ref' \
+             UNION ALL \
+             SELECT entry ->> 'content_hash', entry ->> 'blob_type' \
+               FROM llm_audit la, jsonb_array_elements(la.chat_media_summary) AS entry \
+              WHERE jsonb_typeof(la.chat_media_summary) = 'array' AND entry ? 'content_hash' \
+           ) named GROUP BY content_hash, blob_type \
+         ) \
+         SELECT COUNT(*)::bigint, \
+                COUNT(DISTINCT b.content_hash)::bigint, \
+                COALESCE(SUM(refs.n), 0)::bigint, \
+                COALESCE(SUM(b.size_bytes), 0)::bigint, \
+                COALESCE(SUM(b.size_bytes * GREATEST(refs.n, 1)), 0)::bigint \
+         FROM audit_media_blobs b \
+         LEFT JOIN refs ON refs.content_hash = b.content_hash AND refs.blob_type = b.blob_type",
     )
     .fetch_one(&mut *conn)
     .await

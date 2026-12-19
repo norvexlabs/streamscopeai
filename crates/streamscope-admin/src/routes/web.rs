@@ -488,6 +488,7 @@ pub async fn test_web(
             user_id: admin_account_id,
             upstream_server_id: upstream_id,
             key_id: None,
+            provenance: Default::default(),
             app_id: None,
             session_id: None,
             user_agent: None,

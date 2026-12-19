@@ -906,39 +906,38 @@ async fn screen_reply(
     // agent-authored text, so both are screened — an agent whose *failure*
     // message reaches the caller's model unscreened is the same injection
     // channel as one whose answer does, just on the sad path.
+    //
+    // Both members are screened when both are sent: the caller receives both, so
+    // neither may hide the other.
+    let mut changed = false;
     if let Some(result) = envelope.get_mut("result") {
         let (slots, texts) = if *method == A2aMethod::GetExtendedAgentCard {
             (Vec::new(), domain::card_text_slots(result))
         } else {
             (domain::reply_slots(result), domain::reply_text_slots(result))
         };
-        let Some(rewritten) = screen(slots, texts, screening).await else {
-            return false;
-        };
-        for slot in &rewritten.slots {
-            domain::write_back(result, slot);
+        if let Some(rewritten) = screen(slots, texts, screening).await {
+            for slot in &rewritten.slots {
+                domain::write_back(result, slot);
+            }
+            for slot in &rewritten.texts {
+                domain::write_text(result, slot);
+            }
+            changed = true;
         }
-        for slot in &rewritten.texts {
-            domain::write_text(result, slot);
-        }
-        return true;
     }
 
-    if envelope.get("error").is_some() {
-        let texts = domain::error_text_slots(envelope);
-        if texts.is_empty() {
-            return false;
-        }
-        let Some(rewritten) = screen(Vec::new(), texts, screening).await else {
-            return false;
-        };
+    let texts = domain::error_text_slots(envelope);
+    if !texts.is_empty()
+        && let Some(rewritten) = screen(Vec::new(), texts, screening).await
+    {
         for slot in &rewritten.texts {
             domain::write_text(envelope, slot);
         }
-        return true;
+        changed = true;
     }
 
-    false
+    changed
 }
 
 /// The A2A service parameters passed through verbatim in both directions
@@ -974,6 +973,17 @@ fn service_headers(headers: &HeaderMap) -> Vec<(&'static str, String)> {
 /// upstream bucket — that would blame the agent for a well-behaved client.
 const UPSTREAM_ERROR: &str = "upstream";
 const CANCELLED: &str = "cancelled";
+
+/// The category of an answered call, `None` for one that succeeded: a JSON-RPC
+/// error (`rpc_error`, with a code or without), else an HTTP refusal the agent
+/// gave without one (an expired token's bare 401). Every failing row names a
+/// category: the dashboards count failures by it alone.
+fn failure_category(status: u16, rpc_error: bool) -> Option<&'static str> {
+    if rpc_error {
+        return Some("rpc_error");
+    }
+    (status >= 400).then_some(UPSTREAM_ERROR)
+}
 
 /// Audit-side accumulation for one streamed call. Deliberately off the wire
 /// path: the pump forwards each chunk to the client *before* feeding it here,
@@ -1360,6 +1370,7 @@ impl AuditDraft<'_> {
             workspace_id: self.identity.workspace_id,
             user_id: self.identity.user_id,
             key_id: self.identity.key_id,
+            provenance: self.identity.user.provenance.record(),
             app_id: self.identity.app_id.clone(),
             session_id: self.session_id,
             user_agent: self.user_agent.clone(),
@@ -1367,7 +1378,7 @@ impl AuditDraft<'_> {
             detection_method: self.identity.detection_method.clone(),
             latency_total_ms: self.started.elapsed().as_millis() as u64,
             status_code: Some(status),
-            error_category: None,
+            error_category: failure_category(status, false).map(str::to_string),
             error_detail: None,
             limit_bucket: None,
             agent_id: self.identity.agent.id,
@@ -1441,7 +1452,7 @@ impl AuditDraft<'_> {
         // task ids), fall back to the request params.
         let (mut context_id, mut task_id, mut task_state) =
             (ids.context_id.clone(), ids.task_id.clone(), None);
-        let error = audited.get("error");
+        let error = rpc_error(audited);
         if error.is_none()
             && let Some(result) = audited.get("result")
         {
@@ -1488,7 +1499,7 @@ impl AuditDraft<'_> {
         // same value the MCP path stamps, so the dashboard's error breakdown
         // buckets both protocols together instead of growing a per-protocol
         // bucket the UI has no arm for.
-        record.error_category = error_code.map(|_| "rpc_error".to_string());
+        record.error_category = failure_category(status.as_u16(), error.is_some()).map(str::to_string);
         record.error_detail = error_message;
         record.upstream_latency_ms = upstream_ms;
         record.response_bytes = Some(body.len() as i32);
@@ -1504,10 +1515,16 @@ impl AuditDraft<'_> {
     }
 }
 
+/// The JSON-RPC error of an envelope. A member present as `null` is an absent
+/// one: some JSON-RPC libraries write both members of a success.
+fn rpc_error(envelope: &Value) -> Option<&Value> {
+    envelope.get("error").filter(|e| !e.is_null())
+}
+
 /// What a request the agent answered ended on: an error in its envelope, or
 /// an error status, is the agent's; anything else is served.
 fn agent_reply_reason(status: StatusCode, envelope: &Value) -> Reason {
-    if envelope.get("error").is_some() || status.as_u16() >= 400 { Reason::UpstreamError } else { Reason::Ok }
+    if rpc_error(envelope).is_some() || status.as_u16() >= 400 { Reason::UpstreamError } else { Reason::Ok }
 }
 
 /// HTTP-level error (auth / body read / rate limit / budget) — pre-envelope, so the
@@ -1525,4 +1542,26 @@ fn json_response(status: StatusCode, body: Value) -> Response<Body> {
         .header("content-type", "application/json")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UPSTREAM_ERROR, failure_category, rpc_error};
+
+    #[test]
+    fn a_null_error_member_is_no_error() {
+        assert_eq!(rpc_error(&serde_json::json!({ "result": {}, "error": null })), None);
+        assert_eq!(rpc_error(&serde_json::json!({ "result": {} })), None);
+        assert!(rpc_error(&serde_json::json!({ "error": { "message": "no code" } })).is_some());
+    }
+
+    #[test]
+    fn a_refusal_over_http_is_a_failure_with_or_without_a_json_rpc_error() {
+        assert_eq!(failure_category(200, false), None);
+        assert_eq!(failure_category(399, false), None);
+        assert_eq!(failure_category(400, false), Some(UPSTREAM_ERROR));
+        assert_eq!(failure_category(401, false), Some(UPSTREAM_ERROR));
+        assert_eq!(failure_category(200, true), Some("rpc_error"));
+        assert_eq!(failure_category(502, true), Some("rpc_error"));
+    }
 }

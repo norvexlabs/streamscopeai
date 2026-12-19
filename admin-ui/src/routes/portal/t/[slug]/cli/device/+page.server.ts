@@ -2,12 +2,14 @@
  * CLI device-grant approval page (RFC 8628).
  *
  * `ssai login --device` shows the user a short XXXX-XXXX code plus
- * this page's URL (usually with `?user_code=` pre-filled). The user — often
- * on a different machine from the CLI — logs into the portal (the consent
- * whitelist in hooks.server.ts lets this page run its own login redirect
- * with the return URL preserved), confirms the code matches the terminal,
- * and approves or denies. The CLI's token-endpoint poll picks the decision
- * up within its polling interval.
+ * this page's URL. The user — often on a different machine from the CLI —
+ * logs into the portal (the consent whitelist in hooks.server.ts lets this
+ * page run its own login redirect), types the code, and approves or denies.
+ * The CLI's token-endpoint poll picks the decision up within its polling
+ * interval.
+ *
+ * The code is only ever typed: a code in the URL is ignored, so no link leads
+ * straight to "Approve".
  */
 
 import { fail } from '@sveltejs/kit';
@@ -17,7 +19,7 @@ import { isValidSlug, postAuthorize, redirectToLogin } from '#lib/server/oauth-c
 
 type DevicePreview = components['schemas']['DeviceConsentPreviewResponse'];
 
-export const load: PageServerLoad = async ({ params, url, locals }) => {
+export const load: PageServerLoad = async ({ params, locals }) => {
   const slug = params.slug;
   if (!isValidSlug(slug)) {
     return { error: 'Invalid tenant slug', slug: '' };
@@ -25,26 +27,19 @@ export const load: PageServerLoad = async ({ params, url, locals }) => {
 
   const portalToken = locals.portal_token;
   if (!portalToken) {
-    const returnTo = `/portal/t/${slug}/cli/device${url.search}`;
+    const returnTo = `/portal/t/${slug}/cli/device`;
     const error = await redirectToLogin(slug, returnTo);
     return { error, slug };
   }
 
-  // No code yet → render the code-entry form (the GET form below reloads
-  // this page with ?user_code=).
-  const userCode = url.searchParams.get('user_code')?.trim() ?? '';
-  if (!userCode) {
-    return { slug };
-  }
-
-  const preview = await postAuthorize<DevicePreview>('cli', slug, 'device/preview', portalToken, {
-    user_code: userCode,
-  });
-  if (preview.outcome === 'error') {
-    return { error: preview.message, errorCode: preview.code, slug, userCode };
-  }
-  return { slug, preview: preview.data };
+  return { slug };
 };
+
+/** Every refusal has one shape, so the page reads it without asking which step
+ *  failed. */
+function refused(status: number, error: string, errorCode?: string, userCode = '') {
+  return fail(status, { error, errorCode, userCode });
+}
 
 async function postDecision(
   slug: string,
@@ -53,20 +48,33 @@ async function postDecision(
   action: 'device/approve' | 'device/deny',
 ) {
   if (!portalToken) {
-    return fail(401, { error: 'Session expired — please log in again.' });
+    return refused(401, 'Session expired — please log in again.');
   }
   const userCode = (await request.formData()).get('user_code')?.toString() ?? '';
   if (!userCode) {
-    return fail(400, { error: 'Missing device code in form submission' });
+    return refused(400, 'Missing device code in form submission');
   }
   const result = await postAuthorize('cli', slug, action, portalToken, { user_code: userCode });
   if (result.outcome === 'error') {
-    return fail(result.status, { error: result.message });
+    return refused(result.status, result.message, result.code, userCode);
   }
   return { decided: action === 'device/approve' ? 'approved' : 'denied' };
 }
 
 export const actions: Actions = {
+  preview: async ({ params, request, locals }) => {
+    if (!locals.portal_token) {
+      return refused(401, 'Session expired — please log in again.');
+    }
+    const userCode = (await request.formData()).get('user_code')?.toString().trim() ?? '';
+    const preview = await postAuthorize<DevicePreview>('cli', params.slug, 'device/preview', locals.portal_token, {
+      user_code: userCode,
+    });
+    if (preview.outcome === 'error') {
+      return refused(preview.status, preview.message, preview.code, userCode);
+    }
+    return { preview: preview.data };
+  },
   approve: ({ params, request, locals }) =>
     postDecision(params.slug, locals.portal_token, request, 'device/approve'),
   deny: ({ params, request, locals }) =>

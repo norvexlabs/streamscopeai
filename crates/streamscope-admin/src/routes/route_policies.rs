@@ -24,7 +24,6 @@ pub struct RoutePolicyRow {
     pub downstream_id: Uuid,
     pub path_pattern: String,
     pub enabled: bool,
-    pub rate_limit_rpm: Option<i32>,
     pub max_body_bytes: i64,
     pub audit_body: bool,
     pub description: Option<String>,
@@ -37,7 +36,6 @@ pub struct CreateRoutePolicy {
     pub downstream_id: Uuid,
     pub path_pattern: String,
     pub enabled: Option<bool>,
-    pub rate_limit_rpm: Option<i32>,
     pub max_body_bytes: Option<i64>,
     pub audit_body: Option<bool>,
     pub description: Option<String>,
@@ -46,10 +44,6 @@ pub struct CreateRoutePolicy {
 #[derive(Deserialize, ToSchema)]
 pub struct UpdateRoutePolicy {
     pub enabled: Option<bool>,
-    /// Absent leaves it; `null` removes the limit.
-    #[serde(default, deserialize_with = "super::double_option::deserialize")]
-    #[schema(value_type = Option<i32>)]
-    pub rate_limit_rpm: Option<Option<i32>>,
     /// Not clearable: `0` falls back to the deployment-wide body limit.
     pub max_body_bytes: Option<i64>,
     pub audit_body: Option<bool>,
@@ -103,7 +97,7 @@ pub async fn list_route_policies(
             ApiError::internal("failed to list route policies")
         })?;
         let rows = sqlx::query_as::<_, RoutePolicyRow>(
-            r#"SELECT id, downstream_id, path_pattern, enabled, rate_limit_rpm,
+            r#"SELECT id, downstream_id, path_pattern, enabled,
                       max_body_bytes, audit_body, description, created_at, updated_at
                FROM route_policies
                WHERE tenant_id = $1 AND downstream_id = $2
@@ -132,7 +126,7 @@ pub async fn list_route_policies(
             ApiError::internal("failed to list route policies")
         })?;
         let rows = sqlx::query_as::<_, RoutePolicyRow>(
-            r#"SELECT id, downstream_id, path_pattern, enabled, rate_limit_rpm,
+            r#"SELECT id, downstream_id, path_pattern, enabled,
                       max_body_bytes, audit_body, description, created_at, updated_at
                FROM route_policies
                WHERE tenant_id = $1
@@ -170,10 +164,9 @@ pub async fn create_route_policy(
     mut db: TenantConn,
     Json(body): Json<CreateRoutePolicy>,
 ) -> Result<(StatusCode, Json<RoutePolicyRow>), ApiError> {
-    // Validate path_pattern starts with /
-    if !body.path_pattern.starts_with('/') {
-        return Err(ApiError::bad_request("path_pattern must start with '/'")
-            .code(ApiErrorCode::RoutePathPatternInvalid));
+    // A pattern that is not itself a forwardable path would match no request.
+    if let Err(why) = streamscope_core::config::ForwardPath::parse(&body.path_pattern) {
+        return Err(ApiError::bad_request(why).code(ApiErrorCode::RoutePathPatternInvalid));
     }
 
     // Verify downstream provider exists and belongs to tenant.
@@ -199,15 +192,14 @@ pub async fn create_route_policy(
     let audit_body = body.audit_body.unwrap_or(false);
 
     let row = sqlx::query_as::<_, RoutePolicyRow>(
-        r#"INSERT INTO route_policies (tenant_id, downstream_id, path_pattern, enabled, rate_limit_rpm, max_body_bytes, audit_body, description)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-           RETURNING id, downstream_id, path_pattern, enabled, rate_limit_rpm, max_body_bytes, audit_body, description, created_at, updated_at"#,
+        r#"INSERT INTO route_policies (tenant_id, downstream_id, path_pattern, enabled, max_body_bytes, audit_body, description)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id, downstream_id, path_pattern, enabled, max_body_bytes, audit_body, description, created_at, updated_at"#,
     )
     .bind(db.tenant_uuid())
     .bind(body.downstream_id)
     .bind(&body.path_pattern)
     .bind(enabled)
-    .bind(body.rate_limit_rpm)
     .bind(max_body_bytes)
     .bind(audit_body)
     .bind(&body.description)
@@ -246,23 +238,20 @@ pub async fn update_route_policy(
     let row = sqlx::query_as::<_, RoutePolicyRow>(
         r#"UPDATE route_policies SET
                enabled = COALESCE($2, enabled),
-               rate_limit_rpm = CASE WHEN $8 THEN $3::integer ELSE rate_limit_rpm END,
-               max_body_bytes = COALESCE($4, max_body_bytes),
-               audit_body = COALESCE($5, audit_body),
-               description = CASE WHEN $9 THEN $6::text ELSE description END,
+               max_body_bytes = COALESCE($3, max_body_bytes),
+               audit_body = COALESCE($4, audit_body),
+               description = CASE WHEN $7 THEN $5::text ELSE description END,
                updated_at = now()
-           WHERE id = $1 AND tenant_id = $7
-           RETURNING id, downstream_id, path_pattern, enabled, rate_limit_rpm, max_body_bytes, audit_body, description, created_at, updated_at"#,
+           WHERE id = $1 AND tenant_id = $6
+           RETURNING id, downstream_id, path_pattern, enabled, max_body_bytes, audit_body, description, created_at, updated_at"#,
     )
     .bind(id)
     .bind(body.enabled)
-    .bind(body.rate_limit_rpm.flatten())
     .bind(body.max_body_bytes)
     .bind(body.audit_body)
     .bind(body.description.as_ref().and_then(|d| d.as_deref()))
     .bind(db.tenant_uuid())
-    .bind(body.rate_limit_rpm.is_some()) // $8
-    .bind(body.description.is_some()) // $9
+    .bind(body.description.is_some()) // $7
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {

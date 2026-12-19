@@ -335,7 +335,7 @@ pub struct MintWsAutomationKeyResponse {
     responses(
         (status = 201, description = "Portal key minted (plaintext returned once)", body = MintWsAutomationKeyResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
-        (status = 403, description = "Not a manager of this workspace", body = ApiErrorResponse),
+        (status = 403, description = "Not a manager of this workspace, or the caller is itself an automation key", body = ApiErrorResponse),
         (status = 404, description = "Account not found in this workspace", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -348,6 +348,11 @@ pub async fn mint_automation_key(
     Path((workspace_id, sa_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<MintWsAutomationKeyRequest>,
 ) -> Result<(StatusCode, Json<MintWsAutomationKeyResponse>), ApiError> {
+    // A key made by a key would outlive the revocation of the one that leaked.
+    if user.key_id.is_some() {
+        return Err(ApiError::forbidden("an automation key cannot create automation keys: a manager does it in the portal")
+            .code(ApiErrorCode::PermissionDenied));
+    }
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
     require_sa_in_workspace(&mut db, workspace_id, sa_id).await?;
 

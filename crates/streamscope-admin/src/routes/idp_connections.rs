@@ -48,6 +48,7 @@
 //! re-read before it, and the tenant's public URLs are resolved before a
 //! tenant connection is taken (each resolution takes connections of its own).
 
+use streamscope_core::auth::provenance::SandboxRequirement;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -553,6 +554,14 @@ async fn check_against_tenant(
             }
         }
         IdpConnectionMode::EachUser => {
+            let asks = super::client_access_profiles::sandbox_requirement_of(conn, workspace_id).await.map_err(db_err)?;
+            if asks == SandboxRequirement::Enforce {
+                return Err(ApiError::bad_request(
+                    "this workspace only accepts people's requests from the sandbox, and an app is outside it: \
+                     put the app connection in another workspace, or set the sandbox to Observe",
+                )
+                .code(ApiErrorCode::IdpSandboxRequired));
+            }
             let sign_in: Option<(String, Option<String>, String, bool)> = sqlx::query_as(
                 "SELECT auth_mode, oidc_issuer_url, oidc_email_claim, oidc_allow_unverified_email \
                  FROM tenant_auth_configs",

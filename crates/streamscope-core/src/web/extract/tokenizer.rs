@@ -447,19 +447,18 @@ mod tests {
     /// A page of comments tokenizes in linear time.
     #[test]
     fn many_comments_are_linear() {
-        let page = "<!---->".repeat(500_000);
-        let started = std::time::Instant::now();
-        assert_eq!(Tokenizer::new(&page).count(), 0);
-        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        crate::web::extract::assert_linear(125_000, |comments| {
+            assert_eq!(Tokenizer::new(&"<!---->".repeat(comments)).count(), 0);
+        });
     }
 
     /// Many distinct attributes on one tag tokenize in linear time.
     #[test]
     fn a_tag_with_many_attributes_is_linear() {
-        let tag: String = format!("<p {}>", (0..200_000).map(|i| format!("a{i}")).collect::<Vec<_>>().join(" "));
-        let started = std::time::Instant::now();
-        assert_eq!(Tokenizer::new(&tag).count(), 1);
-        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        crate::web::extract::assert_linear(50_000, |attributes| {
+            let names: Vec<String> = (0..attributes).map(|i| format!("a{i}")).collect();
+            assert_eq!(Tokenizer::new(&format!("<p {}>", names.join(" "))).count(), 1);
+        });
     }
 
     #[test]

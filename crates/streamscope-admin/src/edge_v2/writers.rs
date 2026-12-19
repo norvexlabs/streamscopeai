@@ -1723,7 +1723,7 @@ macro_rules! gateway_audit_insert {
         "INSERT INTO gateway_audit (
         request_id, timestamp, tenant_id, workspace_id, user_id, key_id, app_id, session_id,
         user_agent, ip, client_ip, end_user, end_user_groups, detection_method, kind, source,
-        latency_total_ms, status_code, error_category, error_detail, limit_bucket
+        latency_total_ms, status_code, error_category, error_detail, limit_bucket, run_id, attestation
     )
     SELECT
         (j->>'request_id')::uuid,
@@ -1749,7 +1749,9 @@ macro_rules! gateway_audit_insert {
         (j->>'status_code')::smallint,
         j->>'error_category',
         j->>'error_detail',
-        j->>'limit_bucket'
+        j->>'limit_bucket',
+        (j->'provenance'->>'run_id')::uuid,
+        j->'provenance'->'attestation'
     FROM jsonb_array_elements($1) AS j
     ON CONFLICT (tenant_id, request_id, timestamp) DO NOTHING"
     };

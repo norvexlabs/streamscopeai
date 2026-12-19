@@ -16,7 +16,8 @@
   // so the audit list opens on exactly what this overview shows.
   const linkScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
-  import { formatBytes, formatCount } from '#lib/formatters.js';
+  import { LatestRead, readFailure } from '#lib/latestRead.js';
+  import { formatBytes, formatCount, formatShare } from '#lib/formatters.js';
   import { auditLossByEdge, cacheHitRatio } from '#lib/edgeHealth.js';
 
   type ApplianceDisk = components['schemas']['ApplianceDisk'];
@@ -25,6 +26,8 @@
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
+  import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
+  import DataTable from '#lib/components/dashboard/DataTable.svelte';
   import Callout from '#lib/components/Callout.svelte';
   import TimeSeriesChart, { type ChartRow, type ChartSeries } from '#lib/components/charts/TimeSeriesChart.svelte';
   import { seriesColor } from '#lib/chartHelpers.js';
@@ -54,6 +57,7 @@
   let auditError = $state('');
 
   const series = $derived<EdgeStatsSeries[]>(edgeStats?.edges ?? []);
+  const period = $derived(`${consoleScope.periodDays}d`);
   const isHourly = $derived(edgeStats?.interval === 'hour');
   const chartSeries = $derived<ChartSeries[]>(
     series.map((e, i) => ({ key: e.edge_name, label: e.edge_name, color: seriesColor(i) })),
@@ -132,46 +136,19 @@
   const totalErrors = $derived(
     series.reduce((sum, e) => sum + e.buckets.reduce((s, b) => s + b.errors, 0), 0),
   );
-  // Mean p95 platform overhead across the window — the metric-card headline.
-  const p95LatencyMs = $derived.by(() => {
-    let sum = 0;
-    let n = 0;
-    for (const e of series) {
-      for (const b of e.buckets) {
-        sum += b.p95_overhead_ms;
-        n++;
-      }
-    }
-    return n > 0 ? sum / n : 0;
-  });
+  // The window's p95 over every request of every edge; none measured, no figure.
+  const p95LatencyMs = $derived(edgeStats?.overhead?.p95_ms);
 
-  /** Platform latency rows — p50/p95/p99 averaged across edges per bucket.
-   *  For the typical single-edge deployment the mean-of-one is exact. */
-  const latencyRows = $derived.by(() => {
-    const rows: ChartRow[] = [];
-    if (series.length === 0) return rows;
-    const len = series[0].buckets.length;
-    for (let i = 0; i < len; i++) {
-      let p50 = 0, p95 = 0, p99 = 0, n = 0;
-      for (const e of series) {
-        const b = e.buckets[i];
-        // Skip edges with no traffic this bucket — a zero would dilute the
-        // cross-edge mean (each edge already drops its own idle windows).
-        if (!b || b.p95_overhead_ms <= 0) continue;
-        p50 += b.p50_overhead_ms;
-        p95 += b.p95_overhead_ms;
-        p99 += b.p99_overhead_ms;
-        n++;
-      }
-      rows.push({
-        timestamp: new Date(series[0].buckets[i].bucket_start),
-        p50: n > 0 ? p50 / n : 0,
-        p95: n > 0 ? p95 / n : 0,
-        p99: n > 0 ? p99 / n : 0,
-      });
-    }
-    return rows;
-  });
+  /** Platform latency per bucket, every edge together. A bucket with no request
+   *  measured is a gap, not a fast hour. */
+  const latencyRows = $derived<ChartRow[]>(
+    (edgeStats?.overhead_buckets ?? []).map((o, i) => ({
+      timestamp: new Date(series[0]?.buckets[i]?.bucket_start ?? 0),
+      p50: o?.p50_ms ?? null,
+      p95: o?.p95_ms ?? null,
+      p99: o?.p99_ms ?? null,
+    })),
+  );
 
   /** Pivot the per-edge series into chart rows keyed by edge name. Every
    *  edge shares the same bucket axis (the backend fills it), so bucket `i`
@@ -212,9 +189,10 @@
     return `${(ms / 1000).toFixed(1)}s`;
   }
 
+  const reads = new LatestRead();
   async function load() {
     loading = true;
-    statsError = tenantsError = auditError = '';
+    const settled = reads.begin({ ...currentPeriodQuery(), ...currentWorkspaceQuery() });
     // Edge telemetry counts ALL proxy load — the agent's own traffic stresses
     // the infrastructure too. The cross-tenant overview excludes agent self-
     // traffic server-side (it's a per-tenant axis, not selectable here); the
@@ -232,14 +210,18 @@
         params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery(), kind: 'all', limit: 10 } },
       }),
     ]);
-    if (statsRes.error) statsError = 'Failed to load edge telemetry.';
-    if (tenantsRes.error) tenantsError = 'Failed to load tenant load.';
-    if (auditRes.error) auditError = 'Failed to load platform events.';
-    edgeStats = statsRes.data ?? null;
+    const read = settled();
+    if (!read) return;
+    edgeStats = read.settle(statsRes.data, edgeStats, null);
+    statsError = readFailure([statsRes, edgeRes], read.kept);
+    // Live state, of no period: an edge list that could not be read is unknown,
+    // never the last one.
     edges = edgeRes.data?.items ?? [];
     edgesLoaded = !edgeRes.error;
-    tenants = tenantsRes.data?.tenants ?? [];
-    events = auditRes.data?.items ?? [];
+    tenants = read.settle(tenantsRes.data?.tenants, tenants, []);
+    tenantsError = readFailure([tenantsRes], read.kept);
+    events = read.settle(auditRes.data?.items, events, []);
+    auditError = readFailure([auditRes], read.kept);
     // Appliance disk is pulled live from the host daemon — but ONLY on the VM
     // appliance. Elsewhere the route 404s; gating on the appliance flag keeps a
     // 404 off the page (it would surface as a browser console error) and the
@@ -256,10 +238,6 @@
   }
 
   usePeriodicLoad(load);
-
-  function openTenant(tenantSlug: string) {
-    void goto(thref(slug, `/admin/tenants/${tenantSlug}`));
-  }
 
   // Storage tile derivations. `platformDisk` is null off the VM appliance, or
   // when the host daemon cannot read the disk. The daemon's own reading comes
@@ -326,7 +304,7 @@
         : '—',
   );
   const memorySubtitle = $derived.by(() => {
-    if (!memoryPressure) return edges.length === 0 ? 'No edges connected' : 'No limit reported';
+    if (!memoryPressure) return !edgesLoaded ? undefined : edges.length === 0 ? 'No edges connected' : 'No limit reported';
     if (memoryPressure.limit == null) return `${formatBytes(memoryPressure.used)} · no limit`;
     return `${formatBytes(memoryPressure.used)} / ${formatBytes(memoryPressure.limit)}`;
   });
@@ -383,7 +361,7 @@
   <MetricGrid class="mb-6">
     <MetricCard
       label="Edge Nodes"
-      value={`${connectedEdges}/${edges.length}`}
+      value={edgesLoaded ? `${connectedEdges}/${edges.length}` : '--'}
       subtitle="connected"
       icon="edge"
       valueColor={edgeColor}
@@ -393,31 +371,34 @@
     />
     <MetricCard
       label="Requests"
-      value={formatCount(totalRequests)}
-      subtitle="served this period"
+      value={edgeStats ? formatCount(totalRequests) : '--'}
+      {period}
+      subtitle="every organisation, agent traffic included"
       icon="requests"
       trendValue={edgeStats ? totalRequests : undefined}
       {loading}
     />
     <MetricCard
       label="Platform Latency"
-      value={p95LatencyMs > 0 ? formatLatency(p95LatencyMs) : '—'}
-      subtitle="p95 proxy overhead"
+      period={period}
+      value={p95LatencyMs != null ? formatLatency(p95LatencyMs) : '--'}
+      subtitle="P95 time added by the gateway"
       icon="clock"
-      trendValue={p95LatencyMs > 0 ? p95LatencyMs : undefined}
+      trendValue={p95LatencyMs}
       {loading}
     />
     <MetricCard
       label="Errors"
-      value={formatCount(totalErrors)}
-      subtitle="this period"
+      value={edgeStats ? formatCount(totalErrors) : '--'}
+      {period}
+      subtitle={edgeStats ? `${formatShare(totalErrors, totalRequests)} of requests` : undefined}
       icon="errorCircle"
       valueColor={totalErrors > 0 ? 'var(--error)' : 'var(--text-primary)'}
       trendValue={edgeStats ? totalErrors : undefined}
       {loading}
     />
     <MetricCard
-      label="Memory"
+      label="Memory now"
       value={memoryValue}
       subtitle={memorySubtitle}
       subtitle2={memorySubtitle2}
@@ -427,7 +408,7 @@
       {loading}
     />
     <MetricCard
-      label="Storage"
+      label="Storage now"
       value={storageValue}
       subtitle={storageSubtitle}
       subtitle2={storageSubtitle2}
@@ -536,7 +517,7 @@
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
     <Panel
       title="Top Tenants"
-      subtitle="by request volume"
+      subtitle="By request volume, without each tenant's agent traffic"
       flush
       {loading}
       error={tenantsError}
@@ -545,131 +526,76 @@
       action="Manage"
       actionHref={thref(slug, '/admin/tenants')}
     >
-      <table class="w-full text-sm">
-        <thead>
-          <tr class="border-b border-(--border)">
-            <th class="px-5 py-2.5 text-left text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Tenant</th
-            >
-            <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Requests</th
-            >
-            <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Errors</th
-            >
-            <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Active Users</th
-            >
-          </tr>
-        </thead>
-        <tbody>
-          {#each tenants.slice(0, 8) as t (t.tenant_id)}
-            {@const errRate = t.total_requests > 0 ? (t.error_count / t.total_requests) * 100 : 0}
-            <tr
-              class="border-b border-(--border) last:border-0 hover:bg-(--bg-elevated) cursor-pointer transition-colors"
-              role="button"
-              tabindex="0"
-              onclick={() => openTenant(t.slug)}
-              onkeydown={(e) => {
-                if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
-                  e.preventDefault();
-                  openTenant(t.slug);
-                }
-              }}
-            >
-              <td class="px-5 py-3">
-                <span class="font-medium text-(--text-primary)">{t.tenant_name}</span>
-                <span class="ml-2 text-xs font-mono text-(--text-secondary)">{t.slug}</span>
-              </td>
-              <td class="px-5 py-3 text-right font-mono text-(--text-primary)"
-                >{formatCount(t.total_requests)}</td
-              >
-              <td
-                class="px-5 py-3 text-right font-mono {errRate > 5
-                  ? 'text-(--error)'
-                  : 'text-(--text-secondary)'}"
-              >
-                {formatCount(t.error_count)}{#if errRate > 0}
-                  <span class="text-xs">({errRate.toFixed(1)}%)</span>{/if}
-              </td>
-              <td class="px-5 py-3 text-right font-mono text-(--text-secondary)"
-                >{t.active_users}</td
-              >
-            </tr>
-          {/each}
-        </tbody>
-      </table>
+      {#snippet headerExtra()}<PeriodBadge {period} />{/snippet}
+      <DataTable
+        columns={[
+          { key: 'tenant', label: 'Tenant' },
+          { key: 'requests', label: 'Requests', numeric: true },
+          { key: 'errors', label: 'Errors', numeric: true },
+          { key: 'users', label: 'Active users', numeric: true },
+        ]}
+        items={tenants.slice(0, 8)}
+        getKey={(t) => t.tenant_id}
+        getHref={(t) => `/admin/tenants/${t.slug}`}
+      >
+        {#snippet cell(t, column)}
+          {#if column === 'tenant'}<span class="font-medium">{t.tenant_name}</span> <span class="ml-1 text-xs font-mono text-(--text-secondary)">{t.slug}</span>
+          {:else if column === 'requests'}<span class="text-(--text-primary)">{formatCount(t.total_requests)}</span>
+          {:else if column === 'errors'}
+            <span class={t.total_requests > 0 && t.error_count / t.total_requests > 0.05 ? 'text-(--error)' : ''}>
+              {formatCount(t.error_count)}{#if t.error_count > 0} <span class="text-xs">({formatShare(t.error_count, t.total_requests)})</span>{/if}
+            </span>
+          {:else}{formatCount(t.active_users)}{/if}
+        {/snippet}
+      </DataTable>
     </Panel>
 
     <Panel
       title="Response Cache"
-      subtitle="per edge, from its latest heartbeat"
+      subtitle="Per edge, from its latest heartbeat; ratios and evictions since it started"
       flush
       {loading}
       empty={cacheByEdge.length === 0}
       emptyMessage="No edge is reporting cached responses."
     >
-      <table class="w-full text-sm">
-        <thead>
-          <tr class="border-b border-(--border)">
-            <th class="px-5 py-2.5 text-left text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Edge</th
-            >
-            <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Entries</th
-            >
-            <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Used</th
-            >
-            <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Hit ratio</th
-            >
-            <th class="px-5 py-2.5 text-right text-xs font-medium text-(--text-secondary) uppercase tracking-wider"
-              >Evicted since start</th
-            >
-          </tr>
-        </thead>
-        <tbody>
-          {#each cacheByEdge as e (e.name)}
-            <tr class="border-b border-(--border) last:border-0">
-              <td class="px-5 py-2.5 font-mono text-(--text-primary)">
-                {e.name}
-                {#if e.leakedVectors > 0}
-                  <span
-                    class="ml-2 text-xs font-mono"
-                    style="color: var(--warning);"
-                    title="Indexed prompt vectors outnumber cached entries — vectors are outliving the answers they point at."
-                  >{formatCount(e.leakedVectors)} orphan vectors</span>
-                {/if}
-              </td>
-              <td class="px-5 py-2.5 text-right font-mono tabular-nums text-(--text-secondary)">
-                {formatCount(e.entries)}
-              </td>
-              <td class="px-5 py-2.5 text-right font-mono tabular-nums text-(--text-secondary)">
-                {formatBytes(e.bytes)}{#if e.pct != null}<span
-                    style="color: {e.pct >= 90 ? 'var(--error)' : e.pct >= 75 ? 'var(--warning)' : 'var(--text-tertiary)'}"
-                  >
-                    · {e.pct.toFixed(0)}%</span
-                  >{/if}
-              </td>
-              <td
-                class="px-5 py-2.5 text-right font-mono tabular-nums text-(--text-secondary)"
-                title={e.hitRatio
-                  ? `Since this replica started: ${formatCount(e.hitRatio.served)} served from the cache, ${formatCount(e.hitRatio.observed)} matched under observe (not served), ${formatCount(e.hitRatio.missed)} missed. ${formatCount(e.hitRatio.bypassed)} bypassed by the client are left out.`
-                  : 'No request under a cache policy since this replica started.'}
-              >
-                {e.hitRatio ? `${(e.hitRatio.ratio * 100).toFixed(0)}%` : '—'}
-              </td>
-              <td
-                class="px-5 py-2.5 text-right font-mono tabular-nums text-(--text-secondary)"
-                title="Entries given up to make room, since this replica started. The live signal for a cache that is too small is the Used column — this is the lifetime total behind it."
-              >
-                {formatCount(e.evictions)}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
+      {#snippet headerExtra()}<PeriodBadge period="now" />{/snippet}
+      <DataTable
+        columns={[
+          { key: 'edge', label: 'Edge' },
+          { key: 'entries', label: 'Entries', numeric: true },
+          { key: 'used', label: 'Used', numeric: true },
+          { key: 'ratio', label: 'Hit ratio', numeric: true },
+          { key: 'evicted', label: 'Evicted', numeric: true },
+        ]}
+        items={cacheByEdge}
+        getKey={(e) => e.name}
+      >
+        {#snippet cell(e, column)}
+          {#if column === 'edge'}
+            <span class="font-mono">{e.name}</span>
+            {#if e.leakedVectors > 0}
+              <span
+                class="ml-2 text-xs font-mono"
+                style="color: var(--warning);"
+                title="Indexed prompt vectors outnumber cached entries — vectors are outliving the answers they point at."
+              >{formatCount(e.leakedVectors)} orphan vectors</span>
+            {/if}
+          {:else if column === 'entries'}{formatCount(e.entries)}
+          {:else if column === 'used'}
+            {formatBytes(e.bytes)}{#if e.pct != null}<span
+                style="color: {e.pct >= 90 ? 'var(--error)' : e.pct >= 75 ? 'var(--warning)' : 'var(--text-tertiary)'}"
+              > · {e.pct.toFixed(0)}%</span>{/if}
+          {:else if column === 'ratio'}
+            <span
+              title={e.hitRatio
+                ? `${formatCount(e.hitRatio.served)} served from the cache, ${formatCount(e.hitRatio.observed)} matched under observe (not served), ${formatCount(e.hitRatio.missed)} missed. ${formatCount(e.hitRatio.bypassed)} bypassed by the client are left out.`
+                : 'No request under a cache policy since this replica started.'}
+            >{e.hitRatio ? `${(e.hitRatio.ratio * 100).toFixed(0)}%` : '--'}</span>
+          {:else}
+            <span title="Entries given up to make room. The live signal for a cache that is too small is the Used column.">{formatCount(e.evictions)}</span>
+          {/if}
+        {/snippet}
+      </DataTable>
     </Panel>
 
     <Panel

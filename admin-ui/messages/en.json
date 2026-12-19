@@ -634,6 +634,7 @@
   "portal_qs_intro": "Connect your AI tools to the gateway. The ssai CLI sets up every tool installed on your machine in one go — models, MCP servers and its key; the web wizard gives a copy-paste config for one tool. A key the wizard mints goes to your clipboard only, never onto the page.",
   "portal_qs_key_only_instructions": "This client reads its key from the environment, not from the config file above. Copy it now and set it as described in the instructions — the gateway keeps only a hash, so this is the only time the key can be read.",
   "portal_qs_key_only_title": "Your gateway key",
+  "portal_qs_key_made_by_other": "Someone else made this key for you, so it does not use the accounts you connected under MCP sign-ins. For those servers, create a new key.",
   "portal_qs_key_standard": "standard",
   "portal_qs_loading": "Loading…",
   "portal_qs_mcp_only": "MCP servers only",
@@ -784,7 +785,7 @@
   "spend_unit_embedding": "embeddings",
   "spend_unit_image_output": "images",
   "spend_unit_input_character": "speech text",
-  "spend_unit_input_token": "in",
+  "spend_unit_input_token": "uncached in",
   "spend_unit_output_token": "out",
   "spend_unit_video_second": "video",
   "spend_unit_web_search_request": "web search",
@@ -1275,5 +1276,14 @@
   "session_export_err_disabled": "Session export is not allowed for your workspaces.",
   "session_export_err_failed": "The export failed.",
   "session_export_err_too_large_metadata": "This session is too large to export, even as metadata.",
-  "session_export_err_busy": "Too many exports are under way. Try again in a moment."
+  "session_export_err_busy": "Too many exports are under way. Try again in a moment.",
+  "badge_help_unattested": "Not sent from a sandboxed run, and this workspace asks for one. Start the tool with `ssai run`; a tool set up before needs `ssai sync` first.",
+  "audit_detail_run": "Run",
+  "audit_run_sandbox": "Sandbox · {tier} · {os}",
+  "audit_run_outside": "Outside the sandbox",
+  "audit_run_id": "Run {id}, as stated by the developer's ssai",
+  "portal_qs_sandbox_enforced_title": "A key copied from here is refused in this workspace",
+  "portal_qs_sandbox_enforced_body": "This workspace only accepts requests from tools started with ssai run. Use the CLI setup instead: it configures your tools, and each run gets its own key.",
+  "portal_qs_sandbox_observed_title": "Your administrator asks you to use the sandbox",
+  "portal_qs_sandbox_observed_body": "A tool set up by hand works, but its requests are marked as sent from outside the sandbox. With the CLI setup and ssai run they are not."
 }

@@ -29,6 +29,16 @@ pub struct McpAuditRecord {
     pub user_id: uuid::Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<uuid::Uuid>,
+    /// Where the request came from ([`crate::auth::provenance`]) — written to
+    /// `gateway_audit.run_id` and `gateway_audit.attestation`. `None`: its
+    /// workspace asks nothing and it named no run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::auth::provenance::RecordedProvenance>,
+    /// Whose stream a server-initiated event belongs to when it is not the
+    /// user's (`UserContext::mcp_account`). Not stored: the other gateways are
+    /// told it with the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_account: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
     /// Hashed session id used by `gateway_audit.session_id` — same scheme as

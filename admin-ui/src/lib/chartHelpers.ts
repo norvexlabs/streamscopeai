@@ -6,7 +6,7 @@
  * doesn't reinvent the wheel.
  */
 
-export type BucketState = 'settled' | 'partial' | 'future';
+type BucketState = 'settled' | 'partial' | 'future';
 
 /** Width of one bucket in milliseconds. Anything that isn't `"hour"` is treated as `"day"`. */
 function intervalMs(interval: string | undefined): number {
@@ -21,7 +21,7 @@ function intervalMs(interval: string | undefined): number {
  *
  * `now` is parameterized for testability; defaults to `Date.now()`.
  */
-export function bucketState(
+function bucketState(
   start: string | Date,
   interval: string | undefined,
   now: number = Date.now(),
@@ -40,13 +40,6 @@ export function trailingIncomplete(
 ): boolean {
   if (bucketStarts.length === 0) return false;
   return bucketState(bucketStarts[bucketStarts.length - 1], interval, now) !== 'settled';
-}
-
-/** Short, user-facing label suffix for a bucket state (empty string for settled). */
-export function bucketStateLabel(state: BucketState): string {
-  if (state === 'future') return ' (upcoming)';
-  if (state === 'partial') return ' (partial)';
-  return '';
 }
 
 /**
@@ -114,13 +107,6 @@ export function chartYMax(
   let max = Math.max(floor, 0);
   for (const rows of plots) for (const r of rows) for (const s of series) max = Math.max(max, plotted(r, s.key));
   return niceMax(max, 4, counts);
-}
-
-/** The top of a three-label axis (top, midpoint, zero): twice one nice step,
- *  so the midpoint is a nice number too — for a count, a whole one. */
-export function niceMaxWithMidpoint(max: number, counts = false): number {
-  if (!Number.isFinite(max) || max <= 0) return 10;
-  return 2 * niceStep(max / 2, counts);
 }
 
 /** The references a plot's scale should reach: those near the data (within

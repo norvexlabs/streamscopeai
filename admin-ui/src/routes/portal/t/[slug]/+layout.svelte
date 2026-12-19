@@ -125,7 +125,7 @@
   </nav>
 
   <div class="flex-1 flex flex-col min-w-0 transition-all duration-300" style="margin-left: {collapsed ? '4.5rem' : '16rem'}">
-    <header class="h-16 border-b border-(--border) bg-(--bg-secondary)/50 backdrop-blur-xs flex items-center justify-end px-8 sticky top-0 z-20 gap-3">
+    <header class="min-h-16 border-b border-(--border) bg-(--bg-secondary)/50 backdrop-blur-xs flex flex-wrap items-center justify-end px-8 py-2 sticky top-0 z-20 gap-x-3 gap-y-1">
       <PortalWorkspaceSelector />
       <!-- No auto-refresh on the portal: many members, each refreshes by hand. -->
       <RefreshButton label={m.portal_layout_refresh()} title={m.portal_layout_refresh_title()} />

@@ -11,11 +11,13 @@
   import type { components } from '#lib/generated/api-types.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { onRefresh, usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { LatestRead } from '#lib/latestRead.js';
   import { refreshCycle } from '#lib/refreshCycle.svelte.js';
   import { thref } from '#lib/tenant.js';
   import { formatCount, formatDuration, formatShare, formatTimeAgo, formatTokens } from '#lib/formatters.js';
   import { ENDPOINT_STATUS, SERVER_HEALTH, breakerTitle, endpointStatus, isOutOfRotation, sentOf, serverHealthReason } from '#lib/endpoints.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
+  import ReadError from '#lib/components/dashboard/ReadError.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
@@ -62,6 +64,7 @@
   // effect below tracks only the param.
   let loadedFor = '';
   let loadGen = 0;
+  const dashRead = new LatestRead();
   $effect(() => {
     const id = serverId;
     if (loadedFor && id !== loadedFor) void load();
@@ -70,6 +73,8 @@
   async function load() {
     const id = serverId;
     const gen = ++loadGen;
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
+    const settled = dashRead.begin(query);
     if (id !== loadedFor) {
       server = null;
       dash = null;
@@ -82,7 +87,7 @@
       adminApi.GET('/api/v1/admin/servers/{id}', { params: { path: { id } } }),
       adminApi.GET('/api/v1/admin/servers/{id}/endpoints', { params: { path: { id }, query: { limit: 500 } } }),
       adminApi.GET('/api/v1/admin/analytics/servers/{id}', {
-        params: { path: { id }, query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
+        params: { path: { id }, query },
       }),
       adminApi.GET('/api/v1/admin/qos-classes', {}),
     ]);
@@ -95,7 +100,8 @@
     error = failed && !notFound ? extractError(failed) : '';
     if (!s.error) server = s.data ?? null;
     if (!e.error) endpoints = e.data?.items ?? [];
-    if (!d.error) dash = d.data ?? null;
+    // `dash` was dropped above when the server changed.
+    dash = settled()?.settle(d.data, dash, null) ?? null;
     if (!c.error) classes = c.data?.items ?? [];
     loading = false;
   }
@@ -257,10 +263,13 @@
 
   const cards = $derived([
     {
-      label: 'Requests',
+      // What was sent here and what its pool refused; a request that moved on to
+      // another server counts at both.
+      label: 'Attempts',
       period: `${consoleScope.periodDays}d`,
       value: t ? formatCount(t.requests) : '--',
-      subtitle: t ? `${formatTokens(t.prompt_tokens)} in · ${formatTokens(t.completion_tokens)} out` : undefined,
+      subtitle: t ? `${formatCount(sentOf(t))} sent · ${formatCount(t.refusals)} refused` : undefined,
+      subtitle2: t ? `${formatTokens(t.prompt_tokens)} tokens in · ${formatTokens(t.completion_tokens)} out` : undefined,
       icon: 'requests' as const,
       trendValue: t?.requests,
     },
@@ -757,7 +766,6 @@
   const formatKv = (v: number) => formatShare(v, 1);
   // A gauge the engine does not publish is absent, never a zero.
   const gauge = (v: number | null | undefined, fmt: (n: number) => string) => (v == null ? '--' : fmt(v));
-  const refusalTotal = $derived((dash?.refusals ?? []).reduce((n, r) => n + r.count, 0));
   // Engine charts beyond the queue: shown once any throughput was derived.
   const engineCounters = $derived(eitherHas((s) => s.engine_generation_tokens_per_s));
   const observed = $derived(gated || (server?.engine_metrics ?? false) || hasLoadHistory);
@@ -872,11 +880,7 @@
   {#if notFound}
     <EmptyState title="Server not found" body="It may have been removed, or it belongs to another tenant." />
   {:else}
-    {#if error}
-      <div class="bg-(--error-bg) border border-(--error-border) rounded-lg p-3 mb-4 text-sm text-(--error-text)">
-        {error}
-      </div>
-    {/if}
+    <ReadError {error} />
 
     <MetricGrid class="mb-6">
       {#each cards as card (card.label)}
@@ -1182,8 +1186,9 @@
         loading={loading && dash == null}
         items={dash?.classes ?? []}
         getKey={(c) => c.qos_class_id ?? 'none'}
+        period={consoleScope.periodDays}
         getValue={(c) => c.traffic.requests}
-        getRow={(c, max) => ({
+        getRow={(c) => ({
           label: className(c.qos_class_id),
           value: formatCount(c.traffic.requests),
           sub: [
@@ -1193,7 +1198,6 @@
               ? c.refusals.map((r) => `${formatCount(r.count)} ${r.reason.replace(/_/g, ' ')}`).join(', ')
               : null,
           ].filter(Boolean).join(' · '),
-          percent: (c.traffic.requests / max) * 100,
           barColor: 'var(--chart-2)',
         })}
       >
@@ -1210,11 +1214,11 @@
         loading={loading && dash == null}
         items={dash?.refusals ?? []}
         getKey={(r) => r.reason}
-        maxValue={refusalTotal}
-        getRow={(r, max) => ({
+        getValue={(r) => r.count}
+        period={consoleScope.periodDays}
+        getRow={(r) => ({
           label: REFUSAL_LABEL[r.reason] ?? r.reason,
           value: formatCount(r.count),
-          percent: (r.count / max) * 100,
           // No drill-down: a refusal a request moved on from is on the row of
           // the target it moved to, which names another server.
           barColor: 'var(--warning)',
@@ -1232,11 +1236,11 @@
         items={dash?.top_waiters ?? []}
         getKey={(w) => w.user_id}
         getValue={(w) => w.wait_ms_total}
-        getRow={(w, max) => ({
+        period={consoleScope.periodDays}
+        getRow={(w) => ({
           label: w.label,
           value: formatDuration(w.wait_ms_total),
           sub: `${formatCount(w.queued)} of ${formatCount(w.requests)} waited${w.queue_wait_p95_ms != null ? ` · P95 ${formatDuration(w.queue_wait_p95_ms)}` : ''}`,
-          percent: (w.wait_ms_total / max) * 100,
           // No drill-down: a wait here before an attempt the request moved on
           // from is on the row of the target it moved to, which names another
           // server.

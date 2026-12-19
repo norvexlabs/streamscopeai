@@ -136,9 +136,26 @@ impl<'c> AsyncHttpClient<'c> for GuardedOauthHttpClient {
     }
 }
 
-/// A `reqwest` client builder carrying the shared MCP egress guard: the
-/// connect-time resolver, a bounded redirect policy that re-vets every hop,
-/// and the caller's trusted-CA bundle.
+/// Where a guarded client may be sent by a 3xx.
+///
+/// **Invariant: there is no "any origin" choice.** Every guarded client may
+/// carry a credential. On a hop to another origin reqwest drops only its own
+/// credential headers (`Authorization`, `Cookie`), so a provider key in
+/// `x-api-key` or a header declared per upstream would reach a host nobody
+/// configured; and a 307 or 308 resends the body, which on a token call is the
+/// credential itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redirects {
+    /// No hop is followed: the 3xx is the answer the caller reads.
+    Refuse,
+    /// Up to this many hops, all within the origin the request started from, or
+    /// up to https on the same host. A hop to another origin fails the request.
+    SameOrigin(usize),
+}
+
+/// A `reqwest` client builder carrying the shared egress guard: the
+/// connect-time resolver, a redirect policy that re-vets every hop, and the
+/// caller's trusted-CA bundle.
 ///
 /// `custom_ca` is a parameter rather than a lookup because the two callers
 /// legitimately differ: the proxy has no admin DB and reads the env bundle,
@@ -153,36 +170,33 @@ impl<'c> AsyncHttpClient<'c> for GuardedOauthHttpClient {
 /// policy must stay paired. Dropping either one leaves a client that looks
 /// guarded and is not — the resolver alone still follows a 3xx to an internal
 /// address, and the policy alone cannot see a DNS rebind.
-pub fn guarded_egress_builder(
+pub fn guarded_client_builder(
     egress: Egress,
-    max_redirects: usize,
+    redirects: Redirects,
     custom_ca: Option<&str>,
-) -> reqwest::ClientBuilder {
-    guarded_builder(egress, max_redirects, custom_ca, false)
-}
-
-/// [`guarded_egress_builder`] for a client that stamps headers declared per
-/// upstream (an MCP server's admin, user and client inputs): a redirect is
-/// followed only within the origin it started from. reqwest drops only its
-/// own credential headers on a hop to another origin, so a declared header (a
-/// user's access token in `X-Api-Token`) would otherwise reach a host nobody
-/// configured.
-pub fn guarded_same_origin_builder(
-    egress: Egress,
-    max_redirects: usize,
-    custom_ca: Option<&str>,
-) -> reqwest::ClientBuilder {
-    guarded_builder(egress, max_redirects, custom_ca, true)
-}
-
-fn guarded_builder(
-    egress: Egress,
-    max_redirects: usize,
-    custom_ca: Option<&str>,
-    same_origin_only: bool,
 ) -> reqwest::ClientBuilder {
     let (resolver, _handle) = streamscope_mcp_auth::ssrf::GuardedResolver::pair(egress);
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+    let policy = match redirects {
+        Redirects::Refuse => reqwest::redirect::Policy::none(),
+        Redirects::SameOrigin(max) => same_origin_policy(egress, max),
+    };
+    let builder = reqwest::Client::builder().redirect(policy).dns_resolver(resolver);
+    crate::tls::add_custom_roots(builder, custom_ca)
+}
+
+/// Whether a hop stays with the host the request was configured for: the same
+/// origin, or that host's https address from its http one (default ports) — the
+/// redirect a front makes of every plain request. Also what a stored secret's
+/// address may change to without the secret being entered again.
+pub fn stays_home(from: &url::Url, to: &url::Url) -> bool {
+    from.origin() == to.origin()
+        || (from.host() == to.host()
+            && (from.scheme(), from.port_or_known_default()) == ("http", Some(80))
+            && (to.scheme(), to.port_or_known_default()) == ("https", Some(443)))
+}
+
+fn same_origin_policy(egress: Egress, max_redirects: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > max_redirects {
             return attempt.error(format!("redirect limit ({max_redirects}) exceeded"));
         }
@@ -201,31 +215,31 @@ fn guarded_builder(
             let target = attempt.url().to_string();
             return attempt.error(streamscope_mcp_auth::ssrf::AddressRefused(format!("redirect to {target}")));
         }
-        if same_origin_only
-            && let Some(first) = attempt.previous().first()
-            && first.origin() != attempt.url().origin()
+        if let Some(first) = attempt.previous().first()
+            && !stays_home(first, attempt.url())
         {
             let target = attempt.url().to_string();
-            return attempt.error(format!("redirect to another origin refused: {target}"));
+            return attempt.error(streamscope_mcp_auth::ssrf::OriginRefused(target));
         }
         attempt.follow()
-    });
-    let builder = reqwest::Client::builder().redirect(policy).dns_resolver(resolver);
-    crate::tls::add_custom_roots(builder, custom_ca)
+    })
 }
 
-/// A guarded client for admin-api's outbound MCP/OAuth calls.
+/// A guarded client for admin-api's outbound OAuth calls (code exchange,
+/// revocation). Like the proxy's refresh of the same tokens, it follows a
+/// redirect only within the server's own origin: the form body is the
+/// credential.
 ///
 /// Admin-api builds these per user-triggered action rather than caching one,
 /// so a live custom-CA change takes effect without a restart. The proxy, whose
 /// egress is hot-path, keeps its own process-cached clients on top of
-/// [`guarded_egress_builder`] instead.
+/// [`guarded_client_builder`] instead.
 pub fn build_guarded_client(
     egress: Egress,
     custom_ca: Option<&str>,
     timeout: Option<Duration>,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = guarded_egress_builder(egress, 3, custom_ca);
+    let mut builder = guarded_client_builder(egress, Redirects::SameOrigin(3), custom_ca);
     if let Some(t) = timeout {
         builder = builder.timeout(t);
     }
@@ -265,7 +279,7 @@ mod tests {
 
     fn client(egress: Egress) -> GuardedOauthHttpClient {
         GuardedOauthHttpClient::new(
-            guarded_egress_builder(egress, 3, None)
+            guarded_client_builder(egress, Redirects::SameOrigin(3), None)
                 .build()
                 .expect("build guarded client"),
             egress,
@@ -328,7 +342,7 @@ mod tests {
         // than refused, so the test cannot hang a build.
         let egress = list_every_private_address();
         let c = GuardedOauthHttpClient::new(
-            guarded_egress_builder(egress, 3, None).build().expect("build guarded client"),
+            guarded_client_builder(egress, Redirects::SameOrigin(3), None).build().expect("build guarded client"),
             egress,
             Some(Duration::from_secs(2)),
         );
@@ -358,15 +372,34 @@ mod tests {
         (format!("http://{addr}"), hits)
     }
 
-    /// On a same-origin client a redirect to another origin is never followed
-    /// — a declared header would ride it to a host nobody configured — while a
-    /// redirect within the origin still is; the general egress client (LLM
-    /// providers, token endpoints) still follows the cross-origin hop.
+    #[test]
+    fn only_the_configured_host_is_home() {
+        let home = |from: &str, to: &str| stays_home(&from.parse().unwrap(), &to.parse().unwrap());
+        assert!(home("https://p.example/a", "https://p.example/b"));
+        assert!(home("https://p.example/a", "https://p.example:443/b"));
+        assert!(home("http://p.example/a", "https://p.example/a"));
+        for (from, to) in [
+            ("https://p.example/a", "https://q.example/a"),
+            ("https://p.example/a", "https://p.example.evil/a"),
+            ("https://p.example/a", "https://sub.p.example/a"),
+            ("https://p.example/a", "https://p.example:8443/a"),
+            ("https://p.example/a", "http://p.example/a"),
+            ("http://p.example/a", "https://q.example/a"),
+            ("http://p.example/a", "https://p.example:8443/a"),
+            ("http://p.example:8080/a", "https://p.example/a"),
+        ] {
+            assert!(!home(from, to), "{from} -> {to}");
+        }
+    }
+
+    /// A redirect to another origin is never followed — a declared header or a
+    /// provider key would ride it to a host nobody configured — while one within
+    /// the origin is, unless the client refuses every hop.
     #[tokio::test]
     async fn a_redirect_to_another_origin_is_refused_and_one_within_it_is_followed() {
         let egress = list_every_private_address();
-        let http = guarded_same_origin_builder(egress, 3, None).build().expect("build guarded client");
-        let general = guarded_egress_builder(egress, 3, None).build().expect("build guarded client");
+        let http = guarded_client_builder(egress, Redirects::SameOrigin(3), None).build().expect("build guarded client");
+        let direct = guarded_client_builder(egress, Redirects::Refuse, None).build().expect("build guarded client");
         let (sink, sink_hits) = serve("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
         let to_sink: &'static str = Box::leak(
             format!("HTTP/1.1 302 Found\r\nlocation: {sink}/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
@@ -374,11 +407,15 @@ mod tests {
         );
         let (origin, _) = serve(to_sink).await;
         let refused = http.get(format!("{origin}/mcp")).header("x-api-token", "secret").send().await;
-        assert!(refused.is_err(), "a cross-origin hop must not be followed");
+        let refused = refused.expect_err("a cross-origin hop must not be followed");
+        assert_eq!(
+            streamscope_mcp_auth::ssrf::refusal(&refused),
+            Some(streamscope_mcp_auth::ssrf::Refusal::Origin)
+        );
         assert_eq!(sink_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let followed = general.get(format!("{origin}/mcp")).send().await.expect("the general client follows");
-        assert!(followed.status().is_success());
-        assert_eq!(sink_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let answered = direct.get(format!("{origin}/mcp")).send().await.expect("the 3xx is the answer");
+        assert_eq!(answered.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(sink_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let followed = http.get(format!("{sink}/start")).send().await.expect("same origin answers");
         assert!(followed.status().is_success());
@@ -391,6 +428,9 @@ mod tests {
         // Within one origin the hops are followed until the redirect limit.
         assert!(http.get(format!("{looping}/a")).send().await.is_err());
         assert_eq!(looping_hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let answered = direct.get(format!("{looping}/a")).send().await.expect("the 3xx is the answer");
+        assert_eq!(answered.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(looping_hits.load(std::sync::atomic::Ordering::SeqCst), 5);
     }
 
     #[test]

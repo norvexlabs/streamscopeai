@@ -418,11 +418,33 @@ pub async fn require_portal_session(
     Ok(PortalUser {
         user_id,
         session_iat: Some(claims.iat),
+        cli_login: None,
         email: claims.email,
         tenant_id: user_tenant,
         key_id: None,
         key_workspace_id: None,
     })
+}
+
+/// Hold the user's row until this transaction ends, and refuse a session ended
+/// since [`require_tenant_portal_session`] read it. Every approval writes its
+/// code under this: a password change holds the row while it spends the codes not
+/// yet exchanged, so an approval either comes first and is spent, or comes after
+/// and is refused here.
+pub async fn hold_portal_session(tx: &mut Scoped, portal: &PortalUser) -> Result<(), ApiError> {
+    let row: Option<(bool, Option<chrono::DateTime<chrono::Utc>>)> =
+        sqlx::query_as("SELECT is_active, sessions_valid_after FROM users WHERE id = $1 FOR SHARE")
+            .bind(portal.user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!("hold portal session: {e}");
+                ApiError::internal("failed to verify account")
+            })?;
+    let live = row.is_some_and(|(active, valid_after)| {
+        active && portal.session_iat.is_some_and(|iat| !super::admin_auth::session_is_revoked(iat, valid_after))
+    });
+    if live { Ok(()) } else { Err(super::rejected_credential()) }
 }
 
 /// The consent-backend gate every `/authorize/*` and `/device/*` endpoint

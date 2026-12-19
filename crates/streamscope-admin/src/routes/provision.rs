@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use streamscope_client_templates::render::set_run_keys;
 use streamscope_client_templates::{ClientProfileTemplate, Value};
+use streamscope_core::auth::provenance::SandboxRequirement;
 
 use crate::AdminState;
 use crate::db::tenant::TenantConn;
@@ -64,6 +66,11 @@ pub struct ProvisionBundleRequest {
     /// every selected template that has a form for one.
     #[serde(default)]
     pub mcp_local_servers: Vec<McpLocalServerSelection>,
+    /// The caller has `ssai run-key`: where the workspace asks for a sandboxed
+    /// run, each config then asks it for the key instead of holding one only.
+    /// Absent: configs as an `ssai` without the command needs them.
+    #[serde(default)]
+    pub run_keys: bool,
 }
 
 /// The gateway key the bundle embeds (sans plaintext — that rides once in
@@ -161,6 +168,11 @@ pub async fn bundle(
     // so a bad selection fails before any key is minted.
     let profiles = load_profiles(&mut tx).await?;
     let access = super::client_access_profiles::effective_client_access(&mut tx, member).await?;
+    // A service account's key is never asked where it comes from.
+    let requirement = match user.cli_login {
+        Some(_) => access.sandbox.settings.requirement,
+        None => SandboxRequirement::Off,
+    };
     let mut selected: Vec<(String, String, Option<String>, usize, ClientProfileTemplate)> =
         Vec::new();
     let mut seen: HashSet<(String, usize)> = HashSet::new();
@@ -231,7 +243,7 @@ pub async fn bundle(
     // is handed the same local servers.
     let local_servers = load_local_selection(&mut tx, &body.mcp_local_servers, member).await?;
     for (client_id, label, launch_command, template_index, template) in selected {
-        let (placeholders, warnings) = populate_template_placeholders(
+        let (mut placeholders, warnings) = populate_template_placeholders(
             &mut tx,
             &ctx,
             &template,
@@ -241,6 +253,15 @@ pub async fn bundle(
             &mut route_cache,
         )
         .await?;
+        // A pass-through config holds a `vk-` key, which a run key never
+        // stands in for.
+        let gateway_key = !matches!(placeholders.get("forward_auth"), Some(Value::Bool(true)));
+        set_run_keys(
+            &mut placeholders,
+            requirement != SandboxRequirement::Off && gateway_key && body.run_keys,
+            requirement == SandboxRequirement::Enforce,
+            &body.workspace_id.to_string(),
+        );
         let (rendered_body, rendered_instructions) =
             render_template_with(&template, &placeholders)?;
         clients.push(ProvisionClientBundle {

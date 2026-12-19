@@ -48,6 +48,7 @@ pub mod portal_mcp;
 pub mod portal_mcp_connections;
 pub mod portal_mcp_test;
 pub mod portal_pages;
+pub mod run_keys;
 pub mod session_export;
 pub mod cli_dist;
 pub mod cli_floor;
@@ -60,6 +61,7 @@ pub mod route_policies;
 pub mod runtime_config;
 pub mod egress;
 pub mod catalog;
+pub(crate) mod stored_secret;
 pub mod service_accounts;
 pub mod settings;
 pub mod tenants;
@@ -663,6 +665,15 @@ pub enum ApiErrorCode {
     /// provisioning allowlist (or tried to approve an OAuth consent grant —
     /// only an interactive portal session may consent). Append-only.
     ProvisionScopeForbidden,
+    /// A run key was asked for and the login behind it is older than the
+    /// workspace allows: sign in again. Append-only.
+    SignInTooOld,
+    /// A run key was asked for a key that cannot have one: gone, another
+    /// person's, another workspace's, or a pass-through key. Append-only.
+    RunKeyParentRefused,
+    /// A run key was asked for a sandbox the workspace does not accept.
+    /// Append-only.
+    RunKeySandboxRefused,
     /// CLI OAuth surface: `client_id` is not the well-known CLI public
     /// client. Append-only.
     OauthClientNotFound,
@@ -1026,9 +1037,18 @@ pub enum ApiErrorCode {
     /// accept the account claim without a verification statement (an access
     /// token carries none). Append-only.
     IdpAccountClaimUnvouched,
+    /// A connection for each user, in a workspace that refuses people's
+    /// requests from outside a sandboxed run. Append-only.
+    IdpSandboxRequired,
     /// The app connection changed while the request ran (it was disabled
     /// between the read and the write); send the request again. Append-only.
     IdpConnectionChanged,
+    /// The new address is on another host and the write does not bring the
+    /// stored credential again. Append-only.
+    StoredSecretReentryRequired,
+    /// The A2A agent changed while the request ran; reload it and send the
+    /// request again. Append-only.
+    A2aAgentChanged,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.
@@ -1489,14 +1509,47 @@ pub fn billed_unit_columns_forwarded() -> &'static str {
     &COLUMNS
 }
 
+/// How many currencies the spend of a group of `llm_audit a` rows is in: 0 (no
+/// row), 1, or 2 for "several" — all a reader asks, since no figure is stated
+/// for more than one. A row that cost nothing is zero in any currency, so it
+/// never makes a group "several": a refused request recorded in US dollars says
+/// nothing about a spend in euros.
+/// Not `COUNT(DISTINCT …)`, which sorts every row of the group and keeps the
+/// whole aggregate out of a parallel plan.
+macro_rules! currencies_held {
+    () => {
+        "(CASE WHEN COUNT(a.cost_currency) = 0 THEN 0 \
+         WHEN MIN(a.cost_currency) FILTER (WHERE a.cost <> 0) \
+         < MAX(a.cost_currency) FILTER (WHERE a.cost <> 0) THEN 2 ELSE 1 END)"
+    };
+}
+
+/// The one currency such a group's spend is in, meaningful when
+/// [`currencies_held!`] is 1: that of the rows that cost something, else of any.
+macro_rules! currency_held {
+    () => {
+        "COALESCE(MIN(a.cost_currency) FILTER (WHERE a.cost <> 0), MIN(a.cost_currency))"
+    };
+}
+
+/// [`currency_held!`] for an aggregate that names its own columns.
+pub(crate) const CURRENCY_HELD: &str = currency_held!();
+
+/// [`currencies_held!`] for an aggregate that names its own columns.
+pub(crate) const CURRENCIES_HELD: &str = currencies_held!();
+
 /// Aggregate columns that state a spend total together with the currency it is
-/// in: the amount, how many distinct currencies the group holds, and which one
-/// (meaningful only when that count is 1). `a` must be the `llm_audit` alias.
+/// in: the amount, how many currencies the group holds (`currencies_held!`), and
+/// which one (meaningful only when that count is 1). `a` must be the `llm_audit` alias.
 ///
 /// Pair with [`spend_total`], which turns the three back into a figure.
-pub const SPEND_TOTAL_COLUMNS: &str = "COALESCE(SUM(a.cost), 0.0)::double precision AS amount\
-     , COUNT(DISTINCT a.cost_currency)::bigint AS currency_count\
-     , MIN(a.cost_currency) AS currency";
+pub const SPEND_TOTAL_COLUMNS: &str = concat!(
+    "COALESCE(SUM(a.cost), 0.0)::double precision AS amount, ",
+    currencies_held!(),
+    "::bigint AS currency_count, ",
+    currency_held!(),
+    " AS currency"
+);
 
 /// Turn a [`SPEND_TOTAL_COLUMNS`] aggregate into a figure.
 ///
@@ -1634,14 +1687,16 @@ impl SpendRank {
 /// currency's code bound at `$current_bind`. Follow it with the caller's
 /// tiebreaks.
 ///
+/// A row that cost nothing is in no currency, so a group of free rows alone has
+/// no key and comes after every group that spent, whichever currency it spent in.
 /// Only same-currency amounts are compared: the first key sums one currency,
 /// and the last is NULL for a group of more than one. Only an integer is
 /// spliced; the rest is a constant.
 pub(crate) fn spend_rank_order_sql(current_bind: u32) -> String {
     format!(
-        "SUM(a.cost) FILTER (WHERE a.cost_currency = ${current_bind}) DESC NULLS LAST, \
-         MIN(a.cost_currency), \
-         CASE WHEN COUNT(DISTINCT a.cost_currency) = 1 THEN SUM(a.cost) END DESC NULLS LAST"
+        "SUM(a.cost) FILTER (WHERE a.cost_currency = ${current_bind} AND a.cost <> 0) DESC NULLS LAST, \
+         MIN(a.cost_currency) FILTER (WHERE a.cost <> 0), \
+         CASE WHEN {CURRENCIES_HELD} = 1 THEN SUM(a.cost) END DESC NULLS LAST"
     )
 }
 
@@ -1712,6 +1767,10 @@ pub fn read_spend_breakdown(row: &sqlx::postgres::PgRow, tenant: Uuid) -> Option
 pub fn read_spend_breakdowns(rows: &[sqlx::postgres::PgRow], tenant: Uuid) -> Vec<SpendBreakdown> {
     let mut out: Vec<SpendBreakdown> =
         rows.iter().filter_map(|row| read_spend_breakdown(row, tenant)).collect();
+    // A currency in which nothing was spent is no part of a spend in others.
+    if out.iter().any(|s| s.amount != 0.0) {
+        out.retain(|s| s.amount != 0.0);
+    }
     out.sort_by(|a, b| b.amount.total_cmp(&a.amount));
     out
 }
@@ -2642,6 +2701,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         .route("/users", post(users::create_user))
         .route("/users", get(users::list_users))
         .route("/users/{id}", get(users::get_user).patch(users::update_user).delete(users::delete_user))
+        .route("/users/{id}/actions/sign-out", post(users::sign_out_user))
         .route("/users/{id}/usage", get(users::get_user_usage))
         // API Keys — revoke is an action on the retained row, not a destroy
         .route("/keys", post(keys::create_key))
@@ -3216,6 +3276,7 @@ pub fn portal_router() -> Router<Arc<AdminState>> {
             "/mcp/connections/{upstream_id}/actions/connect",
             post(portal_mcp_connections::connect_init),
         )
+        .route("/mcp/connections/actions/complete", post(portal_mcp_connections::complete_connection))
         .route(
             "/mcp/connections/{upstream_id}/actions/revoke",
             post(portal_mcp_connections::revoke_connection),
@@ -3238,6 +3299,7 @@ pub fn portal_router() -> Router<Arc<AdminState>> {
         // --- CLI client provisioning (bundle = raw templates + typed placeholders) ---
         .route("/provision/actions/bundle", post(provision::bundle))
         .route("/client-access", get(provision::client_access))
+        .route("/run-keys/actions/issue", post(run_keys::create_run_key))
         // --- Workspace manager (elevated workspace role) ---
         .route(
             "/workspaces/{id}/members",
@@ -3360,10 +3422,9 @@ pub fn portal_auth_router() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/auth/login", post(portal_auth::portal_login))
         .route("/auth/logout", post(portal_auth::portal_logout))
-        // OAuth callback — must be reachable WITHOUT a portal
-        // session token because the browser arrives via an external IdP
-        // redirect. Authentication of the request is bound to the
-        // pending-authorization `state` parameter (random nonce + DB row).
+        // OAuth callback — reachable WITHOUT a portal session, because the
+        // browser arrives from the provider. It only forwards the answer to the
+        // portal page; `actions/complete` finishes as the signed-in user.
         .route(
             "/mcp/connections/oauth/callback",
             get(portal_mcp_connections::oauth_callback),
@@ -3576,15 +3637,14 @@ mod spend_tests {
     #[test]
     fn the_sql_ranking_states_the_same_keys() {
         let sql = spend_rank_order_sql(7);
-        let keys: Vec<&str> = sql.split(", ").map(str::trim).collect();
         assert_eq!(
-            keys,
-            vec![
-                "SUM(a.cost) FILTER (WHERE a.cost_currency = $7) DESC NULLS LAST",
-                "MIN(a.cost_currency)",
-                "CASE WHEN COUNT(DISTINCT a.cost_currency) = 1 THEN SUM(a.cost) END DESC NULLS LAST",
-            ],
-            "{sql}"
+            sql,
+            [
+                "SUM(a.cost) FILTER (WHERE a.cost_currency = $7 AND a.cost <> 0) DESC NULLS LAST".to_owned(),
+                "MIN(a.cost_currency) FILTER (WHERE a.cost <> 0)".to_owned(),
+                format!("CASE WHEN {CURRENCIES_HELD} = 1 THEN SUM(a.cost) END DESC NULLS LAST"),
+            ]
+            .join(", ")
         );
     }
 

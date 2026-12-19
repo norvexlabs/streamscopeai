@@ -255,7 +255,7 @@ mod tests {
                 profile_modes: Vec::new(),
                 tool_profile_enforcement: Vec::new(),
                 loop_guard: Default::default(),
-                workspace_loop_guard: Default::default(),
+                workspace_loop_guard: Default::default(), workspace_sandbox: Default::default(),
             },
         );
 

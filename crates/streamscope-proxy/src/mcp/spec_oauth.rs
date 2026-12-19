@@ -131,8 +131,12 @@ fn serialize_metadata(m: &ProtectedResourceMetadata) -> Response<Body> {
 /// dot-separated segments.) The handler dispatches to [`validate_jwt_bearer`]
 /// when this is true; otherwise it authenticates an `sk-*`/`vk-*` key.
 /// Proxy-issued keys are base58 with no `.`, so the segment count alone
-/// distinguishes them from a JWT.
+/// distinguishes them from a JWT; a run key has a JWT after its prefix, and is
+/// a key.
 pub fn looks_like_jwt(bearer: &str) -> bool {
+    if streamscope_mcp_auth::run_key::is_run_key(bearer) {
+        return false;
+    }
     let parts: Vec<&str> = bearer.split('.').collect();
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty())
 }
@@ -350,6 +354,9 @@ pub async fn validate_jwt_bearer(
         // which `QosTable::effective_class` resolves from the config snapshot.
         qos_class_id: None,
         qos_class_elevated: false,
+        made_by_other: false,
+        service_principal: false,
+        provenance: Default::default(),
     };
     Ok(TenantRequestCtx { user, config: cfg })
 }
@@ -503,6 +510,7 @@ mod tests {
         // and authenticate as a key instead of the JWT validator.
         assert!(!looks_like_jwt("sk-abcdefghijklmnopqrstuvwx"));
         assert!(!looks_like_jwt("vk-abcdefghijklmnopqrstuvwx"));
+        assert!(!looks_like_jwt("rk-eyJhbGciOiJFUzM4NCJ9.eyJzdWIiOiIxIn0.signature"));
     }
 
     #[test]

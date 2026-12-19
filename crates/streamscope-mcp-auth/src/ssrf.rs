@@ -350,6 +350,19 @@ impl std::fmt::Display for DowngradeRefused {
 
 impl std::error::Error for DowngradeRefused {}
 
+/// A redirect hop to another origin, refused whatever a list says: the hop would
+/// carry the request's credential to a host nobody configured.
+#[derive(Debug)]
+pub struct OriginRefused(pub String);
+
+impl std::fmt::Display for OriginRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "redirect to another origin refused: {}", self.0)
+    }
+}
+
+impl std::error::Error for OriginRefused {}
+
 /// What the guard refused, found inside a failed request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -358,6 +371,22 @@ pub enum Refusal {
     Address,
     /// A redirect from https down to plain http: [`DowngradeRefused`].
     Downgrade,
+    /// A redirect to another origin: [`OriginRefused`].
+    Origin,
+}
+
+/// Where a hop refused by [`OriginRefused`] led, for a caller that can ask there
+/// without the credential. The address was vetted like any hop's before the
+/// refusal.
+pub fn moved_to<'e>(e: &'e (dyn std::error::Error + 'static)) -> Option<&'e str> {
+    let mut source = Some(e);
+    while let Some(s) = source {
+        if let Some(OriginRefused(url)) = s.downcast_ref::<OriginRefused>() {
+            return Some(url);
+        }
+        source = s.source();
+    }
+    None
 }
 
 /// The guard's refusal carried by `e` or an error it wraps — a policy
@@ -370,6 +399,9 @@ pub fn refusal(e: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
         }
         if s.downcast_ref::<DowngradeRefused>().is_some() {
             return Some(Refusal::Downgrade);
+        }
+        if s.downcast_ref::<OriginRefused>().is_some() {
+            return Some(Refusal::Origin);
         }
         source = s.source();
     }

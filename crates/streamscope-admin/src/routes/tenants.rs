@@ -922,6 +922,21 @@ pub(crate) async fn accept_invite(
         return Err(ApiError::conflict("invite was already claimed", ApiErrorCode::InviteAlreadyUsed));
     }
 
+    // One identity, one password: the person's portal sign-in takes it too.
+    // Only where the administrator named the address — on an open invite the
+    // address is the invitee's to type, and theirs alone must not set a
+    // colleague's password. Before the account exists, so the sign-ins this ends
+    // do not include the one returned below.
+    let sibling = super::admin_auth::existing_password_hash_for_email(&mut tx, tenant_id, &req.email).await?;
+    if invite_email.is_some() {
+        super::admin_auth::sync_password_for_email(&mut tx, tenant_id, &req.email, &password_hash).await?;
+    } else if sibling.is_some() {
+        return Err(ApiError::conflict(
+            "this address already has a portal account: ask the administrator for an invite to this address",
+            ApiErrorCode::AccountEmailTaken,
+        ));
+    }
+
     // Step 2: Create admin account inside the same transaction.
     let account = sqlx::query_as::<_, AdminAccountResponse>(
         "INSERT INTO admin_accounts (email, password_hash, role, auth_source, tenant_id, last_login) \

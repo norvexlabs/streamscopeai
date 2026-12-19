@@ -172,6 +172,31 @@ pub struct LaunchSpec {
     /// client's.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(dead_code, reason = "no native sandbox backend on this system"))]
     pub tool_clients: Vec<ToolClient>,
+    /// The run's keys, where its workspace asks for a sandboxed run.
+    pub run_keys: Option<std::sync::Arc<crate::run_keys::RunKeys>>,
+    /// The MCP servers OpenCode is given above its file for this run, sending
+    /// the run's key ([`crate::run_keys::opencode_override`]). Put into the
+    /// run's environment by [`give_opencode_servers`] once everything else that
+    /// writes that variable has.
+    pub opencode_servers: Option<serde_json::Value>,
+    /// The settings Claude Code is given above its files for this run: its MCP
+    /// servers then send the run's key where it does not run their header
+    /// command (a folder not trusted yet) or where they have none (a server
+    /// added by `claude mcp add`). Holds the key: a private file, never an
+    /// argument.
+    #[cfg_attr(windows, allow(dead_code, reason = "the sandbox account reads no file of the developer's"))]
+    pub claude_settings: Option<String>,
+}
+
+/// Add the run's OpenCode servers to `env`: into the configuration it already
+/// carries, else as one of their own.
+pub fn give_opencode_servers(servers: Option<&serde_json::Value>, env: &mut Vec<(String, String)>) {
+    let Some(over) = servers else { return };
+    let var = crate::run_keys::OPENCODE_INLINE;
+    match env.iter_mut().rev().find(|(k, _)| k == var) {
+        Some((_, held)) => *held = crate::run_keys::with_servers(held, over),
+        None => env.push((var.to_string(), over.to_string())),
+    }
 }
 
 /// A provisioned file under the developer's home, with its record.
@@ -1733,6 +1758,8 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
         };
         (ready.record.account_sid, ready.record.owner_sid, std::sync::Arc::new(account), project, dirs.copies)
     };
+    // After `prepare`, which names the skills store in the same variable.
+    give_opencode_servers(spec.opencode_servers.take().as_ref(), &mut spec.env);
     // Windows: what the account left running or scheduled (a run killed
     // before its own cleanup) is ended before this one starts — only when no
     // other run of the developer's is live, since it ends every process of
@@ -1776,9 +1803,19 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
         let path = scratch.write_ca_bundle(&pem)?;
         point_at_ca_bundle(&mut spec, &path);
     }
+    // Windows has no such file (the account reads none of the developer's):
+    // there a folder is trusted once, and the header command then runs.
+    #[cfg(not(windows))]
+    if let Some(settings) = spec.claude_settings.take() {
+        let path = scratch.path().join("claude-settings.json");
+        let mut file = crate::state::create_new_private_file(&path).context("create the run's Claude Code settings")?;
+        std::io::Write::write_all(&mut file, settings.as_bytes()).context("write the run's Claude Code settings")?;
+        spec.args.splice(0..0, ["--settings".to_string(), path.to_string_lossy().into_owned()]);
+    }
     let egress = guard::EgressPolicy {
         gateway: allow_targets(&spec.proxy_origins)?,
         destinations: spec.destinations.clone(),
+        run_keys: spec.run_keys.clone(),
     };
     #[cfg(not(any(windows, target_os = "freebsd")))]
     let guard = guard::start(egress, verbose).await?;
@@ -1805,7 +1842,10 @@ async fn launch_confined(mut spec: LaunchSpec, verbose: bool, learn: bool, ui: b
     #[cfg(unix)]
     let mut signals = RunSignals::take()?;
     let mut env = sandbox_env(&spec, guard_port, &|k| inherited_value(&spec.cwd, k));
-    for dir in &tool_dirs {
+    // A client's config asks `ssai run-key` by name: this very program, found
+    // whatever folder it was started from.
+    let own_dir = spec.run_keys.as_ref().and_then(|_| std::env::current_exe().ok()?.parent().map(std::path::Path::to_path_buf));
+    for dir in tool_dirs.iter().chain(&own_dir) {
         let given = env.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| std::ffi::OsString::from(v));
         let path = pinned::path_with_last(given.or_else(|| std::env::var_os("PATH")).as_deref(), dir)?;
         env.push(("PATH".to_string(), path.to_string_lossy().into_owned()));
@@ -2773,6 +2813,9 @@ mod tests {
 
     fn spec_env(env: &[(&str, &str)]) -> LaunchSpec {
         LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
@@ -2871,8 +2914,17 @@ mod tests {
         let connect: forward::Connector = std::sync::Arc::new(|_| Err(std::io::Error::other("unused")));
         let e = forward_ui_port("opencode", port, connect.clone()).await.err().expect("the port is taken").to_string();
         assert!(e.contains(&format!("127.0.0.1:{port} for opencode's web UI")), "{e}");
-        drop(held);
-        assert!(forward_ui_port("opencode", port, connect).await.is_ok());
+        // The control: a free port is taken. Other tests bind ports at the same
+        // time and may win any one just freed, so a lost one is picked again.
+        let mut listens = false;
+        for _ in 0..20 {
+            let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+            listens = forward_ui_port("opencode", free, connect.clone()).await.is_ok();
+            if listens {
+                break;
+            }
+        }
+        assert!(listens, "no free port was accepted");
     }
 
     /// A container's server: one that asks for no password is not ours, and
@@ -2972,6 +3024,9 @@ mod tests {
     #[test]
     fn a_ca_bundle_answers_every_trust_store_variable_unless_the_user_set_one() {
         let mut spec = LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "claude".into(),
             args: vec![],

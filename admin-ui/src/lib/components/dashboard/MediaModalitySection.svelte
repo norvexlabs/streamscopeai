@@ -1,20 +1,22 @@
 <script lang="ts">
   import { useLoadView } from '#lib/loadView.svelte.js';
-  import { toast } from '#lib/toast.svelte.js';
-  import { goto } from '$app/navigation';
   import { adminApi } from '#lib/api-client.js';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
   import { drillLink, type DrillDown } from '#lib/drillLinks.svelte.js';
 
   let slug = $derived(page.params.slug ?? '');
-  import { extractError } from '#lib/api-helpers.js';
   import { formatDuration, formatCount, formatSpend, type Spend } from '#lib/formatters.js';
-  import { sumSpend } from '#lib/spend.js';
+  import { amountBeside, sumSpend } from '#lib/spend.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
-  import { currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { LatestRead, readFailure } from '#lib/latestRead.js';
   import Icon from '#lib/components/Icon.svelte';
+  import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
+  import ReadError from '#lib/components/dashboard/ReadError.svelte';
+  import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
+  import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import type { IconName } from '#lib/icons.js';
   import { tagMarkColor } from '#lib/components/TagBadge.svelte';
 
@@ -39,6 +41,7 @@
     audio_requests: number;
     embedding_requests: number;
     video_requests: number;
+    document_requests: number;
     /** The media requests `total_requests` counts. */
     drill_down: DrillDown | null;
   }
@@ -77,13 +80,21 @@
     }
   }
 
+  const reads = new LatestRead();
+  let error = $state('');
+  /** Whether the figures below answer the period and workspace selected. */
+  let loaded = $state(false);
   async function loadMediaData() {
     loading = true;
-    const { data, error: err } = await adminApi.GET('/api/v1/admin/analytics/media', {
-      params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-    });
-    if (err) {
-      toast.error(extractError(err, 'unknown'));
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
+    const settled = reads.begin(query);
+    const res = await adminApi.GET('/api/v1/admin/analytics/media', { params: { query } });
+    const read = settled();
+    if (!read) return;
+    const { data } = res;
+    error = readFailure([res], read.kept);
+    loaded = data != null || (read.kept && loaded);
+    if (!data && !read.kept) {
       directions = [];
       userStats = [];
       totalRequests = 0;
@@ -108,6 +119,7 @@
         audio_requests: u.audio_requests,
         embedding_requests: u.embedding_requests,
         video_requests: u.video_requests,
+        document_requests: u.document_requests,
         drill_down: u.drill_down ?? null,
       }));
     }
@@ -130,35 +142,35 @@
     return [...grouped.entries()].filter(([, dirs]) => dirs.length > 0);
   });
 
+  const period = $derived(`${consoleScope.periodDays}d`);
+  const leader = $derived(userStats.find((u) => u.spend)?.spend);
+  /** The kinds of media a user's requests carried; one request can carry several. */
+  const kinds = (u: MediaUserStat) =>
+    ([['image', u.image_requests], ['audio', u.audio_requests], ['embedding', u.embedding_requests], ['video', u.video_requests], ['document', u.document_requests]] as const)
+      .filter(([, n]) => n > 0)
+      .map(([kind, n]) => ({ text: `${formatCount(n)} ${kind}`, accent: getColor(kind).text }));
+
   function capitalize(s: string): string {
     return s.charAt(0).toUpperCase() + s.slice(1);
   }
 </script>
 
-<section class="space-y-4">
-  <div class="flex items-center justify-between">
-    <h2 class="text-lg font-semibold text-(--text-primary)">Media modalities</h2>
-    <p class="text-xs text-(--text-secondary)">
-      Image / audio / embedding / video traffic across endpoints and chat attachments
-    </p>
-  </div>
-
-  <div class="grid grid-cols-2 gap-4">
-    <div class="bg-(--bg-card) rounded-xl p-4 border border-(--border)">
-      <div class="text-2xl font-bold text-(--text-primary)">{formatCount(totalRequests)}</div>
-      <div class="text-xs text-(--text-secondary) uppercase tracking-wider mt-1">Media requests</div>
-    </div>
-    <div class="bg-(--bg-card) rounded-xl p-4 border border-(--border)">
-      <div class="text-2xl font-bold text-(--text-primary)">{formatSpend(totalCost)}</div>
-      <div class="text-xs text-(--text-secondary) uppercase tracking-wider mt-1">Media cost</div>
-    </div>
-  </div>
+<section class="space-y-6">
+  <ReadError {error} />
+  <MetricGrid>
+    <MetricCard {loading} label="Media requests" {period} value={loaded ? formatCount(totalRequests) : '--'} icon="image" trendValue={loaded ? totalRequests : undefined} />
+    <!-- A chat request's own media cannot be priced apart from its text, so the
+         whole request is counted, and the card says so. -->
+    <MetricCard {loading} label="Cost" {period} value={loaded ? formatSpend(totalCost) : '--'} subtitle="a chat counts whole, its text included" icon="cost" trendValue={loaded ? totalCost?.amount : undefined} />
+  </MetricGrid>
 
   {#if view.skeleton}
     <div class="flex items-center gap-3 py-12 justify-center text-(--text-secondary)">
       <div class="w-5 h-5 border-2 border-(--accent) border-t-transparent rounded-full animate-spin"></div>
       Loading media data…
     </div>
+  {:else if !loaded}
+    <!-- The banner above says why. -->
   {:else if totalRequests === 0}
     <div class="bg-(--bg-card) rounded-xl border border-(--border) py-8 text-center">
       <p class="text-sm text-(--text-secondary)">No media requests in this window</p>
@@ -214,53 +226,23 @@
       </div>
     {/each}
 
-    <div>
-      <h3 class="text-base font-semibold text-(--text-primary) mb-3">Top users by media spend</h3>
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
-        <table class="w-full text-sm">
-          <thead>
-            <tr class="border-b border-(--border) bg-(--bg-primary)/50">
-              <th class="px-4 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">User</th>
-              <th class="px-4 py-3 text-right text-xs uppercase tracking-wider font-medium" style="color: {categoryColors.image.text}">Image</th>
-              <th class="px-4 py-3 text-right text-xs uppercase tracking-wider font-medium" style="color: {categoryColors.audio.text}">Audio</th>
-              <th class="px-4 py-3 text-right text-xs uppercase tracking-wider font-medium" style="color: {categoryColors.embedding.text}">Embed</th>
-              <th class="px-4 py-3 text-right text-xs uppercase tracking-wider font-medium" style="color: {categoryColors.video.text}">Video</th>
-              <th class="px-4 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Cost</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each userStats as user}
-              {@const link = drillLink(user.drill_down)}
-              {@const href = link ? thref(slug, link) : undefined}
-              <tr
-                class="border-b border-(--border) {href ? 'hover:bg-(--bg-elevated) cursor-pointer' : ''} transition-colors"
-                role={href ? 'link' : undefined}
-                tabindex={href ? 0 : undefined}
-                onclick={href ? () => goto(href) : undefined}
-                onkeydown={(e) => {
-                  if (!href) return;
-                  if (e.target !== e.currentTarget) return;
-                  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goto(href); }
-                }}
-              >
-                <td class="px-4 py-3">
-                  <span class="text-sm text-(--text-primary)">{user.user_email}</span>
-                </td>
-                <td class="px-4 py-3 text-right font-mono text-sm {user.image_requests > 0 ? 'text-(--text-primary)' : 'text-(--text-secondary)'}">{user.image_requests}</td>
-                <td class="px-4 py-3 text-right font-mono text-sm {user.audio_requests > 0 ? 'text-(--text-primary)' : 'text-(--text-secondary)'}">{user.audio_requests}</td>
-                <td class="px-4 py-3 text-right font-mono text-sm {user.embedding_requests > 0 ? 'text-(--text-primary)' : 'text-(--text-secondary)'}">{user.embedding_requests}</td>
-                <td class="px-4 py-3 text-right font-mono text-sm {user.video_requests > 0 ? 'text-(--text-primary)' : 'text-(--text-secondary)'}">{user.video_requests}</td>
-                <td class="px-4 py-3 text-right font-mono text-sm text-(--text-primary)">{formatSpend(user.spend)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-        {#if userStats.length === 0}
-          <div class="py-8 text-center">
-            <p class="text-sm text-(--text-secondary)">No user data available</p>
-          </div>
-        {/if}
-      </div>
-    </div>
+    <BreakdownPanel
+      title="Top Users by Cost"
+      {loading}
+      emptyMessage="No media requests in this period"
+      items={userStats}
+      period={consoleScope.periodDays}
+      getKey={(u) => u.user_id}
+      getValue={(u) => (u.spend ? amountBeside(u.spend, leader) : null)}
+      getRow={(u) => ({
+        label: u.user_email,
+        value: formatSpend(u.spend),
+        meta: [{ text: `${formatCount(u.total_requests)} req` }, ...kinds(u)],
+        href: drillLink(u.drill_down),
+        title: `Media requests of ${u.user_email}`,
+        mono: true,
+        barColor: 'var(--chart-2)',
+      })}
+    />
   {/if}
 </section>

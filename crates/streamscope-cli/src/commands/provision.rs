@@ -862,6 +862,8 @@ pub async fn run(mut args: ProvisionArgs) -> Result<()> {
 
             let bundle = api
                 .provision_bundle(&BundleRequest {
+                    // Not for a key or a config `ssai run-key` could not look up.
+                    run_keys: external_key.is_none() && !args.print,
                     workspace_id: workspace.id,
                     clients: group_clients
                         .iter()
@@ -1250,13 +1252,22 @@ pub(crate) fn provision_one(
             "keep the file out of git, or provision {} in the other scope (`--global` or `--dir`)",
             cb.label
         );
-        for p in pending.iter().filter(|p| p.outcome.contents.contains(key)) {
+        for p in &pending {
+            // A file that asks this computer's `ssai` for the key is no one
+            // else's either: a teammate's tool would find no key there.
+            let holds = if p.outcome.contents.contains(key) {
+                "your gateway key"
+            } else if asks_for_a_run_key(&p.outcome.contents) {
+                "the command that asks ssai for your key"
+            } else {
+                continue;
+            };
             let left_to_gitignore = paths
                 .project_root()
                 .is_some_and(|root| crate::state::covered_by_project_gitignore(root, &p.path));
             crate::state::keep_out_of_git(
                 crate::state::GitTarget::File(&p.path),
-                "your gateway key",
+                holds,
                 &remedy,
                 left_to_gitignore,
                 mode.dry_run,
@@ -1273,6 +1284,9 @@ pub(crate) fn provision_one(
     }
     let local_entries =
         local_entries_written(cb, &placeholders, plaintext, paths, &pending, prev_local, &written_local)?;
+    if pending.iter().any(|p| asks_for_a_run_key(&p.outcome.contents)) {
+        warn_if_ssai_is_not_on_path();
+    }
     let mut files: Vec<ManagedFile> = Vec::new();
     for p in pending {
         files.push(p.write(run_stamp, paths.base())?);
@@ -4203,6 +4217,35 @@ mod scope_split_tests {
     }
 }
 
+/// Whether a config asks `ssai run-key` for its key. Codex holds the command
+/// and its argument apart.
+fn asks_for_a_run_key(contents: &str) -> bool {
+    contents.contains("ssai") && contents.contains(crate::run_keys::COMMAND)
+}
+
+#[cfg(test)]
+#[test]
+fn a_config_that_asks_for_the_key_is_known_however_it_writes_the_command() {
+    assert!(asks_for_a_run_key(r#"{"apiKeyHelper": "ssai run-key claude-code --workspace w"}"#));
+    assert!(asks_for_a_run_key("command = \"ssai\"\nargs = [\"run-key\", \"codex\"]"));
+    assert!(!asks_for_a_run_key(r#"{"env": {"ANTHROPIC_AUTH_TOKEN": "sk-x"}}"#));
+}
+
+/// Such a config names `ssai` alone, and a tool started directly finds it only
+/// on its `PATH` (`ssai run` adds it for its own). Said once.
+fn warn_if_ssai_is_not_on_path() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if crate::program::find("ssai").is_some() {
+        return;
+    }
+    SAID.call_once(|| {
+        let folder = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.display().to_string())).unwrap_or_default();
+        crate::ui::warn("", format_args!(
+            "ssai is not on your PATH, and your tools ask it for their key: one you start without `ssai run` gets none — add {folder} to your PATH"
+        ));
+    });
+}
+
 #[cfg(test)]
 mod splice_tests {
     use super::*;
@@ -5147,6 +5190,7 @@ mod splice_tests {
             mcp_auth_mode: Default::default(),
             key_delivery: Default::default(),
             companions: vec![streamscope_client_templates::CompanionTemplate {
+                omit_empty: false,
                 path: Some(path.into()),
                 project_path: None,
                 format,

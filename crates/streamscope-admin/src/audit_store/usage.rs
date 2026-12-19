@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::db::tenant::Scoped;
 use crate::routes::portal::PortalDataScope;
 use super::filters::{AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder, window_sql};
-use crate::routes::SPEND_TOTAL_COLUMNS;
+use crate::routes::{CURRENCIES_HELD, CURRENCY_HELD, SPEND_TOTAL_COLUMNS};
 
 type Window = (DateTime<Utc>, DateTime<Utc>);
 
@@ -143,8 +143,8 @@ pub(crate) async fn portal_totals(
         r#"SELECT COUNT(*)::bigint AS requests,
                   COALESCE(SUM(prompt_tokens + completion_tokens), 0)::bigint AS tokens,
                   COALESCE(SUM(cost), 0.0)::float8 AS amount,
-                  COUNT(DISTINCT a.cost_currency)::bigint AS currency_count,
-                  MIN(a.cost_currency) AS currency
+                  {CURRENCIES_HELD}::bigint AS currency_count,
+                  {CURRENCY_HELD} AS currency
            FROM {AUDIT_LOG_JOIN}
            WHERE ($1::uuid IS NULL OR g.user_id = $1){window}
              AND ($4::uuid IS NULL OR g.workspace_id = $4)"#,
@@ -189,8 +189,8 @@ pub(crate) async fn portal_daily(
         r#"SELECT date_trunc('day', g.timestamp, 'UTC') AS day,
                   COUNT(*)::bigint AS requests,
                   COALESCE(SUM(cost), 0.0)::float8 AS amount,
-                  COUNT(DISTINCT a.cost_currency)::bigint AS currency_count,
-                  MIN(a.cost_currency) AS currency
+                  {CURRENCIES_HELD}::bigint AS currency_count,
+                  {CURRENCY_HELD} AS currency
            FROM {AUDIT_LOG_JOIN}
            WHERE ($1::uuid IS NULL OR g.user_id = $1){window}
              AND ($4::uuid IS NULL OR g.workspace_id = $4)
@@ -231,8 +231,8 @@ pub(crate) async fn portal_per_key(
                   COUNT(a.request_id)::bigint as requests,
                   COALESCE(SUM(a.prompt_tokens + a.completion_tokens), 0)::bigint as tokens,
                   COALESCE(SUM(a.cost), 0.0)::float8 as amount,
-                  COUNT(DISTINCT a.cost_currency)::bigint as currency_count,
-                  MIN(a.cost_currency) as currency,
+                  {CURRENCIES_HELD}::bigint as currency_count,
+                  {CURRENCY_HELD} as currency,
                   MAX(g.timestamp) as last_used
            FROM api_keys k
            LEFT JOIN gateway_audit g ON g.key_id = k.id{gateway_window}

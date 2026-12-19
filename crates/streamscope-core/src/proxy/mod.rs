@@ -373,6 +373,8 @@ pub struct RequestMeta {
     /// cannot advance.
     pub tenant_budget_capped: bool,
     pub key_id: Option<uuid::Uuid>,
+    /// Where the request came from.
+    pub provenance: crate::auth::provenance::Provenance,
     pub app_id: Option<String>,
     /// Gateway-side session id: the client's `X-Session-Id` header hashed
     /// through `content::session_id_from_client(raw, tenant_id, user_id)`.
@@ -494,6 +496,10 @@ struct ErrorAuditContext<'a> {
     /// workspace-scoped spend view.
     workspace_id: uuid::Uuid,
     key_id: Option<uuid::Uuid>,
+    provenance: crate::auth::provenance::Provenance,
+    /// The tenant's accounting currency once authenticated: what any cost on the
+    /// row is in, and the one currency its group of rows should hold.
+    currency: crate::pricing::Currency,
     model_requested: &'a str,
     model_used: Option<&'a str>,
     provider: Option<&'a str>,
@@ -618,8 +624,10 @@ async fn send_error_audit(state: &AppState, ctx: &ErrorAuditContext<'_>, error: 
         ctx.tenant_id,
         ctx.workspace_id,
         ctx.key_id,
+        ctx.currency,
         error,
     );
+    record.provenance = ctx.provenance.record().or(record.provenance);
     record.model_requested = ctx.model_requested.to_string();
     if let Some(m) = ctx.model_used {
         record.model_used = m.to_string();
@@ -1143,6 +1151,8 @@ async fn proxy_handler_inner(
         tenant_id: uuid::Uuid::from_u128(1),
         workspace_id: uuid::Uuid::nil(),
         key_id: None,
+        provenance: Default::default(),
+        currency: crate::pricing::Currency::USD,
         model_requested: "",
         model_used: None,
         provider: None,
@@ -1192,6 +1202,8 @@ async fn proxy_handler_inner(
     err_ctx.tenant_id = ctx.user.tenant_id;
     err_ctx.workspace_id = ctx.user.workspace_id;
     err_ctx.key_id = ctx.user.key_id;
+    err_ctx.provenance = ctx.user.provenance;
+    err_ctx.currency = ctx.config.pricing.accounting_currency;
 
     // 2. Rate limit check (RPM + TPM). A bucket with no configured cap (the
     // unlimited default) short-circuits inside the check, so these run for every
@@ -1234,7 +1246,9 @@ async fn proxy_handler_inner(
 
     let parsed = ApiRequest::parse(client_api_version, &body_bytes).and_then(|r| match &r {
         ApiRequest::AnthropicMessages(m) => m.unsupported().map_or(Ok(r), Err),
-        _ => Ok(r),
+        ApiRequest::Responses(m) => m.unsupported().map_or(Ok(r), Err),
+        ApiRequest::GoogleGemini(m) => m.unsupported().map_or(Ok(r), Err),
+        ApiRequest::ChatCompletions(_) => Ok(r),
     });
     let mut api_request = match parsed {
         Ok(r) => r,
@@ -2313,6 +2327,7 @@ async fn proxy_handler_inner(
         key_budget_capped: ctx.user.key_budget.is_some(),
         tenant_budget_capped: ctx.user.tenant_budget.is_some(),
         key_id: ctx.user.key_id,
+        provenance: ctx.user.provenance,
         app_id: attr.app_id,
         // Hash the raw `X-Session-Id` into the gateway session UUID — the same
         // form the MCP and A2A handlers store — so `gateway_audit.session_id`
@@ -3670,6 +3685,7 @@ pub(crate) mod tests {
             key_budget_capped: false,
             tenant_budget_capped: false,
             key_id: None,
+            provenance: Default::default(),
             app_id: None,
             session_id: None,
             user_agent: None,
@@ -3775,6 +3791,22 @@ pub(crate) mod tests {
             .badges
             .iter()
             .any(|b| matches!(b, crate::audit::AuditBadge::Modified)));
+    }
+
+    /// Hanging up is not an upstream that delivered nothing: what the provider
+    /// counted before the client left is charged.
+    #[test]
+    fn a_client_that_hangs_up_still_pays_what_the_provider_counted() {
+        for (left, failed, cost) in [(false, false, 0.0), (true, false, 0.05), (true, true, 0.0)] {
+            let mut state = TransformState::new(ApiVersion::AnthropicMessages);
+            state.usage.prompt_tokens = 100;
+            state.client_disconnected = left;
+            state.error_message = failed.then(|| "overloaded".to_string());
+            let mut meta = make_meta(vec![]);
+            let record = crate::pipeline::response_pipeline::assemble_audit_record(&state, &mut meta, false, make_billing());
+            assert!((record.cost - cost).abs() < 1e-12, "left: {left}, failed: {failed}, cost {}", record.cost);
+            assert_eq!(record.zero_completion, cost == 0.0);
+        }
     }
 
     #[test]

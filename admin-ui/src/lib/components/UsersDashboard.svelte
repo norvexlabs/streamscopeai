@@ -6,7 +6,6 @@
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
   import KeyListPanel from '#lib/components/dashboard/KeyListPanel.svelte';
-  import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
   import type { IconName, Tone } from '#lib/icons.js';
   import type { UsersKeysDashboardResponse } from '#lib/api-types.js';
   import { tagMarkColor } from '#lib/components/TagBadge.svelte';
@@ -56,43 +55,37 @@
 
   const metricCards: Array<{
     label: string;
+    period?: string;
     value: string;
     subtitle: string;
     icon: IconName;
     iconTone: Tone;
-    trendValue: number;
+    trendValue: number | undefined;
   }> = $derived([
     {
-      label: 'Total Users',
-      value: formatCount(summary.total_users),
-      subtitle: `${summary.active_users} active / ${summary.disabled_users} disabled`,
+      label: 'Spend',
+      period: `${periodDays}d`,
+      value: data ? formatSpend(summary.spend) : '--',
+      subtitle: data ? `${formatCount(summary.total_requests)} model requests` : '',
+      icon: 'cost',
+      iconTone: 'info',
+      trendValue: data ? summary.spend?.amount : undefined,
+    },
+    {
+      label: 'Users',
+      value: data ? formatCount(summary.total_users) : '--',
+      subtitle: data ? `${formatCount(summary.active_users)} enabled · ${formatCount(summary.disabled_users)} disabled` : '',
       icon: 'users',
       iconTone: 'info',
-      trendValue: summary.total_users,
+      trendValue: data ? summary.total_users : undefined,
     },
     {
-      label: 'Active Keys',
-      value: formatCount(summary.active_keys),
-      subtitle: 'Currently valid',
+      label: 'Valid keys',
+      value: data ? formatCount(summary.active_keys) : '--',
+      subtitle: data ? `${formatCount(summary.expired_keys)} expired · ${formatCount(summary.revoked_keys)} revoked` : '',
       icon: 'key',
       iconTone: 'success',
-      trendValue: summary.active_keys,
-    },
-    {
-      label: 'Expired Keys',
-      value: formatCount(summary.expired_keys),
-      subtitle: 'Past expiry date',
-      icon: 'clock',
-      iconTone: 'error',
-      trendValue: summary.expired_keys,
-    },
-    {
-      label: 'Revoked Keys',
-      value: formatCount(summary.revoked_keys),
-      subtitle: 'Manually disabled',
-      icon: 'blocked',
-      iconTone: 'warning',
-      trendValue: summary.revoked_keys,
+      trendValue: data ? summary.active_keys : undefined,
     },
   ]);
 
@@ -127,30 +120,18 @@
     emptyMessage="No usage in this window"
     items={topUsersByCost}
     getKey={(u) => u.user_id}
-    getValue={(u) => amountBeside(u.spend, costLeader)}
-    getRow={(item, max) => ({
+    getValue={(u) => (u.spend ? amountBeside(u.spend, costLeader) : null)}
+    period={periodDays}
+    getRow={(item) => ({
       label: item.email ?? item.user_id,
       value: formatSpend(item.spend),
-      sub: `${formatCount(item.request_count)} requests`,
-      // A user whose window straddles a currency change has no one figure:
-      // a full-width neutral bar marks its place (the server's order, by its
-      // spend in today's currency) without measuring it against the others.
-      percent: item.spend
-        ? max > 0
-          ? (amountBeside(item.spend, costLeader) / max) * 100
-          : 0
-        : 100,
+      meta: [{ text: `${formatCount(item.request_count)} req` }],
       // The user's model requests, by id: an email filter matches a fragment.
       href: drillLink(item.drill_down),
       title: item.display_name ?? undefined,
-      barColor: item.spend ? 'var(--chart-2)' : 'var(--text-tertiary)',
-      animateBar: true,
+      barColor: 'var(--chart-2)',
     })}
-  >
-    {#snippet headerExtra()}
-      <PeriodBadge period={periodDays} />
-    {/snippet}
-  </BreakdownPanel>
+  />
 
   <BreakdownPanel
     title="Top Keys by Requests"
@@ -161,26 +142,22 @@
     items={topKeysByRequests}
     getKey={(k) => k.key_id}
     getValue={(k) => k.request_count ?? 0}
-    getRow={(item, max) => ({
+    period={periodDays}
+    getRow={(item) => ({
       label: formatKeyLabel(item.key_name, item.key_prefix),
       value: formatCount(item.request_count),
-      percent: (item.request_count / max) * 100,
       // The key's model requests, which the figure counts.
       href: drillLink(item.drill_down),
       title: `${item.key_prefix}…`,
       meta: keyMeta(item),
       barColor: tagMarkColor('teal'),
-      animateBar: true,
     })}
-  >
-    {#snippet headerExtra()}
-      <PeriodBadge period={periodDays} />
-    {/snippet}
-  </BreakdownPanel>
+  />
 
   <KeyListPanel
     title="Dormant Keys"
     {loading}
+    subtitle="Over 30 days old, with no request in the period"
     emptyMessage="No dormant keys"
     {periodDays}
     items={dormantKeys}
@@ -194,7 +171,7 @@
       {#if item.last_used_at}
         <span>Last used {formatTimeAgo(item.last_used_at)}</span>
       {:else}
-        <span class="text-(--warning)">Never used</span>
+        <span class="text-(--warning)" title="No request in the records this organisation still keeps">No recorded use</span>
       {/if}
     {/snippet}
     {#snippet trailing(item)}
@@ -207,9 +184,9 @@
 
   <KeyListPanel
     title="Expiring Soon"
+    subtitle="In the next 30 days"
     {loading}
     emptyMessage="No keys expiring soon"
-    {periodDays}
     items={expiringSoon}
     getKeyId={(i) => i.key_id}
     getName={(i) => formatKeyLabel(i.key_name, i.key_prefix)}

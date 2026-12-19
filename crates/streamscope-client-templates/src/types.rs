@@ -201,6 +201,10 @@ pub struct CompanionTemplate {
     /// [`ClientProfileTemplate::keyed_arrays`]. Omitted from the wire when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub keyed_arrays: BTreeMap<String, String>,
+    /// Leave the file out of a render that gives it no content. Without it a
+    /// shell or text file is written empty, for the lines the CLI may add.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_empty: bool,
     pub body: String,
 }
 

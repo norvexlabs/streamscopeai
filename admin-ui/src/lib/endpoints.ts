@@ -130,7 +130,7 @@ export function upstreamAttention(u: AttentionUpstreams): {
   const parts: string[] = [];
   if (u.down > 0) parts.push(`${u.down} down`);
   if (u.degraded > 0) parts.push(`${u.degraded} degraded`);
-  if (u.refused > 0) parts.push(`${u.refused} refused`);
+  if (u.refused > 0) parts.push(`${u.refused} refused in the period`);
   if (u.engines_silent > 0) parts.push(`${u.engines_silent} engine${u.engines_silent === 1 ? '' : 's'} silent`);
   const subtitle =
     parts.length > 0

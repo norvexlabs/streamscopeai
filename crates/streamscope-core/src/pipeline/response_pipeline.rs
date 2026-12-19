@@ -1177,6 +1177,7 @@ impl ResponsePipeline {
         let ws_workspace_id = self.meta.workspace_id;
         let ws_user_id = self.meta.user_id;
         let ws_key_id = self.meta.key_id;
+        let ws_provenance = self.meta.provenance;
         let ws_app_id = self.meta.app_id.clone();
         let ws_session_id = self.meta.session_id;
         let ws_user_agent = self.meta.user_agent.clone();
@@ -2087,6 +2088,7 @@ impl ResponsePipeline {
                         user_id: ws_user_id,
                         upstream_server_id: ws_upstream_id,
                         key_id: ws_key_id,
+                        provenance: ws_provenance,
                         app_id: ws_app_id.clone(),
                         session_id: ws_session_id,
                         user_agent: ws_user_agent.clone(),
@@ -3248,6 +3250,7 @@ impl ResponsePipeline {
                         user_id: self.meta.user_id,
                         upstream_server_id: ws_upstream_id,
                         key_id: self.meta.key_id,
+                        provenance: self.meta.provenance,
                         app_id: self.meta.app_id.clone(),
                         session_id: self.meta.session_id,
                         user_agent: self.meta.user_agent.clone(),
@@ -5467,7 +5470,12 @@ pub async fn finalize_audit(
     // The embedding the response cache bought is charged to this row too, so a
     // charge it could not state makes this row's total a floor just as surely as
     // an unpriced completion does — and nothing else on the row would show it.
-    if (!cost.is_known() && !billed.is_empty()) || !meta.embedding_priced {
+    // So does a client that hung up before the provider counted the answer it was
+    // reading: nothing is estimated, and the row says its total is a floor.
+    let uncounted = left_before_the_count(transform_state)
+        && transform_state.event_count > 0
+        && !meta.pricing.zero_rated;
+    if (!cost.is_known() && !billed.is_empty()) || !meta.embedding_priced || uncounted {
         transform_state.badges.add(crate::audit::AuditBadge::Unpriced);
     }
 
@@ -9373,6 +9381,12 @@ fn turn_fingerprints(state: &TransformState, content: Option<&ContentMeta>) -> T
     }
 }
 
+/// The client hung up on an answer whose completion tokens the provider had not
+/// counted yet. Not when the provider had failed it: a client closes on that too.
+fn left_before_the_count(state: &TransformState) -> bool {
+    state.client_disconnected && state.error_message.is_none() && state.usage.total().completion_tokens == 0
+}
+
 /// Assemble an audit record from transform state and request metadata.
 pub fn assemble_audit_record(
     state: &TransformState,
@@ -9391,10 +9405,14 @@ pub fn assemble_audit_record(
         })
         .unwrap_or_else(|| "unknown".to_string());
 
-    // Zero Completion Insurance: if completion_tokens == 0, charge nothing.
+    // Zero Completion Insurance: an upstream that delivered no completion is
+    // charged nothing. A client that hung up is not its case: the provider
+    // counts completion tokens last, so none were reported yet although the
+    // client read what came — what it did report is charged.
     // The request's counts: every call's (`Usage::total`).
     let usage = state.usage.total();
-    let zero_completion = usage.completion_tokens == 0;
+    let no_completion = usage.completion_tokens == 0;
+    let zero_completion = no_completion && !left_before_the_count(state);
     let charged = if zero_completion {
         cost.zeroed()
     } else {
@@ -9430,7 +9448,7 @@ pub fn assemble_audit_record(
     // operators can still spot upstreams that are over-promising their
     // context window without conflating these with real 5xx failures.
     let upstream_truncated = matches!(state.finish_reason, Some(FinishReason::Length))
-        && zero_completion
+        && no_completion
         && state.event_count > 0;
 
     // Merge request-side and response-side badges into a single typed array.
@@ -9504,6 +9522,7 @@ pub fn assemble_audit_record(
         tenant_id: meta.tenant_id,
         workspace_id: meta.workspace_id,
         key_id: meta.key_id,
+        provenance: meta.provenance.record(),
         app_id: meta.app_id.clone(),
         session_id: meta.session_id,
         user_agent: meta.user_agent.clone(),
@@ -9755,7 +9774,7 @@ pub fn assemble_audit_record(
             Some(502)
         } else if upstream_truncated {
             Some(200)
-        } else if zero_completion && !analyze_replay {
+        } else if no_completion && !analyze_replay {
             Some(502)
         } else {
             Some(200)
@@ -9769,7 +9788,7 @@ pub fn assemble_audit_record(
         } else if upstream_truncated {
             Some("upstream_truncated".to_string())
         } else if matches!(state.finish_reason, Some(FinishReason::Error))
-            || (zero_completion && !analyze_replay)
+            || (no_completion && !analyze_replay)
         {
             Some("stream_error".to_string())
         } else {
@@ -9784,7 +9803,7 @@ pub fn assemble_audit_record(
                 "upstream stream truncated mid-generation — the client was told it was cut short"
                     .to_string(),
             )
-        } else if zero_completion && !analyze_replay && state.error_message.is_none() {
+        } else if no_completion && !analyze_replay && state.error_message.is_none() {
             Some("upstream returned no completion tokens".to_string())
         } else {
             state.error_message.as_ref().map(|msg| crate::error::truncate_error_detail(msg, 500))
@@ -10255,6 +10274,7 @@ mod tests {
             user_id: uuid::Uuid::nil(),
             upstream_server_id: uuid::Uuid::nil(),
             key_id: None,
+            provenance: Default::default(),
             app_id: None,
             session_id: None,
             user_agent: None,

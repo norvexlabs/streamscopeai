@@ -31,6 +31,8 @@
 		 *  bodies that own their own row padding. */
 		flush?: boolean;
 		loading?: boolean;
+		/** What could not be read. Takes the body's place when `empty`; else it
+		 *  stands above the last answer, which stays. */
 		error?: string;
 		empty?: boolean;
 		emptyMessage?: string;
@@ -89,8 +91,8 @@
 					></div>
 				</div>
 			{/if}
-		{:else if error}
-			<p class="text-sm text-(--error-text) py-4">{error}</p>
+		{:else if error && shownEmpty}
+			<p class="text-sm text-(--error-text) py-4 {flush ? 'px-5' : ''}">{error}</p>
 		{:else if shownEmpty}
 			{#if emptySlot}
 				{@render emptySlot()}
@@ -98,6 +100,7 @@
 				<p class="text-sm text-(--text-secondary) py-4 text-center">{emptyMessage}</p>
 			{/if}
 		{:else}
+			{#if error}<p class="text-xs text-(--error-text) mb-3 {flush ? 'px-5 pt-3' : ''}">{error}</p>{/if}
 			{@render children()}
 		{/if}
 	</div>

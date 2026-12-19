@@ -5,6 +5,7 @@
 
 import { consoleScope, dashboardWorkspaceParam } from '#lib/scope.svelte.js';
 import { drillTargetHref, type DrillDown } from '#lib/deeplinks.js';
+import type { CallSort } from '#lib/callList.js';
 
 export type { DrillDown };
 
@@ -16,4 +17,15 @@ export function drillHref(drill: DrillDown): string {
 /** `drillHref` of a figure that may have no drill (no key to filter on). */
 export function drillLink(drill: DrillDown | null | undefined): string | undefined {
   return drill ? drillHref(drill) : undefined;
+}
+
+/** The link of a row in a calls list: the rows behind its headline figure — the
+ *  failed calls when the list is ordered by errors, else every call. */
+export function callLink(
+  row: { drill_down?: DrillDown | null; errors_drill_down?: DrillDown | null },
+  sort: CallSort,
+  name: string,
+): { href: string | undefined; title: string } {
+  const failed = sort === 'errors' ? row.errors_drill_down : null;
+  return { href: drillLink(failed ?? row.drill_down), title: `View ${failed ? 'failed calls' : 'calls'} for ${name}` };
 }

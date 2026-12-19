@@ -101,7 +101,8 @@ renders the same templates. `ssai sync` keeps every tool current as the admin ch
 servers, and gives a tool whose key was revoked a new one. `ssai run --sandbox` then confines the agent to its project (on Linux, macOS, Windows and FreeBSD). Inside, it reaches the gateway plus
 only what the admin's destination lists allow, and it can commit, from a linked worktree too. The
 admin chooses which clients the portal and the CLI offer — one a new release adds arrives switched
-off until enabled — and can require the sandbox, so `ssai run` will not launch an agent unconfined.
+off until enabled — and can require the sandbox, so `ssai run` will not launch an agent unconfined. The gateway can check it too:
+each run gets its own short-lived key, and a request from outside the sandbox is marked, or refused.
 
 | Sandbox | How it confines the agent | Git hooks, git config and `.streamscopeai/` |
 |---|---|---|

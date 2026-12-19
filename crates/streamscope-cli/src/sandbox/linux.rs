@@ -672,6 +672,9 @@ mod learn_tests {
         let home = PathBuf::from("/home/u");
         let scratch = PathBuf::from("/home/u/.cache/streamscopeai/tmp/42-ab");
         let spec = LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
@@ -727,6 +730,9 @@ mod learn_tests {
         for agent in profiles::AGENTS {
             for command in agent.names {
                 let spec = LaunchSpec {
+                    run_keys: None,
+                    opencode_servers: None,
+                    claude_settings: None,
                     forward: Vec::new(),
                     command: command.to_string(),
                     args: vec![],
@@ -811,6 +817,9 @@ mod learn_tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("proj")).unwrap();
         let spec = LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
@@ -858,6 +867,9 @@ mod learn_tests {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
         let spec = LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "claude".into(),
             args: vec![],
@@ -933,6 +945,9 @@ mod learn_tests {
             home_files: vec![],
         };
         let spec = |tool_clients| LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],
@@ -989,6 +1004,9 @@ mod learn_tests {
         std::fs::create_dir_all(home.join(".local/share/uv/python/cpython-3.13")).unwrap();
         for command in ["codex", "opencode", "aider"] {
             let spec = LaunchSpec {
+                run_keys: None,
+                opencode_servers: None,
+                claude_settings: None,
                 forward: Vec::new(),
                 command: command.into(),
                 args: vec![],
@@ -1049,6 +1067,9 @@ mod learn_tests {
         // uv's Pythons made a link onto `~/.ssh`: not granted either; a real one is.
         std::os::unix::fs::symlink(home.join(".ssh"), home.join(".local/share/uv/python")).unwrap();
         let spec = |home: &Path| LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "codex".into(),
             args: vec![],
@@ -1107,6 +1128,9 @@ mod learn_tests {
         std::fs::write(home.join(".config/configstore/firebase-tools.json"), "{}").unwrap();
         std::fs::write(home.join(".config/gh/hosts.yml"), "oauth_token: t").unwrap();
         let spec = LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "opencode".into(),
             args: vec![],

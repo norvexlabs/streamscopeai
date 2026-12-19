@@ -123,6 +123,10 @@ pub enum UpstreamError {
     /// the portal connections page.
     #[error("per-user oauth: user has not authorized this upstream")]
     UserCredentialMissing,
+    /// The upstream uses the member's own account and someone else made the
+    /// key, so it reaches none. Surfaces as JSON-RPC `-32501`.
+    #[error("the key was made by someone other than its user, so it uses no connected account")]
+    KeyMadeByOther,
     /// Per-user OAuth — stored credential expired and refresh failed
     /// (refresh_token revoked, IdP rejected `invalid_grant`, etc.).
     /// Surfaces as JSON-RPC `-32502`; the user must reconnect.
@@ -391,9 +395,9 @@ fn guarded_builder(egress: Egress, streaming: bool) -> reqwest::ClientBuilder {
 /// with admin-api's upstream OAuth hop, so there is one definition of what
 /// "guarded MCP egress" means. Only the deadline shape and pool sizing are local.
 fn guard_only(egress: Egress) -> reqwest::ClientBuilder {
-    streamscope_core::mcp::oauth_http::guarded_same_origin_builder(
+    streamscope_core::mcp::oauth_http::guarded_client_builder(
         egress,
-        MCP_MAX_REDIRECTS,
+        streamscope_core::mcp::oauth_http::Redirects::SameOrigin(MCP_MAX_REDIRECTS),
         streamscope_core::settings::core_settings().custom_ca_bundle.as_deref(),
     )
 }
@@ -411,14 +415,12 @@ pub(crate) fn guarded_agent_client(streaming: bool) -> Result<reqwest::Client, r
     static SLOTS: [Cached<reqwest::Client>; 2] = [const { Cached::new() }; 2];
     let egress = crate::a2a::upstream::A2A_EGRESS;
     SLOTS[usize::from(streaming)].get_or_try_build(egress, || {
-        // The shared guard; a later `redirect` replaces its policy.
         with_deadlines(
-            streamscope_core::mcp::oauth_http::guarded_egress_builder(
+            streamscope_core::mcp::oauth_http::guarded_client_builder(
                 egress,
-                0,
+                streamscope_core::mcp::oauth_http::Redirects::Refuse,
                 streamscope_core::settings::core_settings().custom_ca_bundle.as_deref(),
-            )
-            .redirect(reqwest::redirect::Policy::none()),
+            ),
             streaming,
         )
         .build()

@@ -181,6 +181,7 @@ pub(crate) fn badges_without_content(badges: &mut [AuditBadge]) {
             | AuditBadge::Queued { .. }
             | AuditBadge::Spilled
             | AuditBadge::Unpriced
+            | AuditBadge::Unattested
             | AuditBadge::UpstreamAdapted { .. }
             | AuditBadge::SessionAlert { .. } => {}
         }
@@ -219,6 +220,9 @@ impl WithoutContent for AuditLogEntry {
             conversation_session_id: _,
             user_agent: _,
             detection_method: _,
+            // Where it was sent from, never what it said.
+            run_id: _,
+            attestation: _,
             client_ip: _,
             end_user: _,
             end_user_groups: _,
@@ -315,6 +319,8 @@ impl WithoutContent for McpAuditLogEntry {
             request_bytes: _,
             response_bytes: _,
             protocol_version: _,
+            run_id: _,
+            attestation: _,
         } = &mut self;
         *resource_uri = None;
         *error_message = None;
@@ -329,6 +335,8 @@ impl WithoutContent for McpAuditLogEntry {
 impl WithoutContent for WebAuditLogEntry {
     fn without_content(mut self) -> Self {
         let WebAuditLogEntry {
+            run_id: _,
+            attestation: _,
             // CONTENT — withheld.
             // The search query or the URL fetched.
             query,
@@ -424,6 +432,8 @@ impl WithoutContent for A2aAuditLogEntry {
             request_bytes: _,
             response_bytes: _,
             protocol_version: _,
+            run_id: _,
+            attestation: _,
         } = &mut self;
         *error_detail = None;
         *error_message = None;
@@ -540,6 +550,8 @@ mod tests {
             conversation_session_id: Some(uuid::Uuid::from_u128(5)),
             user_agent: Some("agent/1".into()),
             detection_method: Some("header".into()),
+            run_id: None,
+            attestation: None,
             client_ip: None,
             end_user: None,
             end_user_groups: Vec::new(),
@@ -618,6 +630,8 @@ mod tests {
     #[test]
     fn an_mcp_row_without_content_keeps_the_tool_called_and_carries_none_of_its_arguments() {
         let entry = McpAuditLogEntry {
+            run_id: None,
+            attestation: None,
             request_id: uuid::Uuid::from_u128(1),
             timestamp: chrono::DateTime::UNIX_EPOCH,
             user_id: None,
@@ -668,6 +682,8 @@ mod tests {
         let transform_diff: streamscope_core::proxy::content::TransformDiff =
             serde_json::from_value(serde_json::json!({ "injected_system_prompt": SECRET })).unwrap();
         let entry = WebAuditLogEntry {
+            run_id: None,
+            attestation: None,
             request_id: uuid::Uuid::from_u128(1),
             timestamp: chrono::DateTime::UNIX_EPOCH,
             user_id: None,
@@ -724,6 +740,8 @@ mod tests {
     #[test]
     fn an_a2a_row_without_content_keeps_the_agent_and_carries_no_message_or_reply() {
         let entry = A2aAuditLogEntry {
+            run_id: None,
+            attestation: None,
             request_id: uuid::Uuid::from_u128(1),
             timestamp: chrono::DateTime::UNIX_EPOCH,
             user_id: None,

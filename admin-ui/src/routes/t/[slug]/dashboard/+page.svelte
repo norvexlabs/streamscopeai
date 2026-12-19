@@ -1,9 +1,8 @@
 <script lang="ts">
 	import { adminApi } from '#lib/api-client.js';
-	import { extractError } from '#lib/api-helpers.js';
 	import { thref } from '#lib/tenant.js';
 	import { auditHref } from '#lib/deeplinks.js';
-	import { drillHref } from '#lib/drillLinks.svelte.js';
+	import { drillHref, drillLink } from '#lib/drillLinks.svelte.js';
 	import type { PageProps } from './$types';
 
 	let { params }: PageProps = $props();
@@ -12,14 +11,20 @@
 	import type { components } from '#lib/generated/api-types.js';
 	import { consoleScope, currentPeriodQuery, currentWorkspaceQuery, dashboardWorkspaceParam } from '#lib/scope.svelte.js';
 	import { usePeriodicLoad } from '#lib/hooks.svelte.js';
-	import { formatCount, formatCost, formatSpend } from '#lib/formatters.js';
-	import { accountingCurrency } from '#lib/currency.svelte.js';
+	import { LatestRead, readFailure } from '#lib/latestRead.js';
+	import { formatCount, formatCost, formatErrorCategory, formatShare, formatSpend, formatTokens } from '#lib/formatters.js';
+	import { amountBeside } from '#lib/spend.js';
+	import { periodChange, rateChange } from '#lib/periodChange.js';
+	import { callRow } from '#lib/callList.js';
+	import Callout from '#lib/components/Callout.svelte';
 	import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
 	import Panel from '#lib/components/dashboard/Panel.svelte';
 	import AttentionCard from '#lib/components/dashboard/AttentionCard.svelte';
 	import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
-	import Sparkline from '#lib/components/Sparkline.svelte';
-	import { bucketState, bucketStateLabel, niceMaxWithMidpoint, trailingIncomplete } from '#lib/chartHelpers.js';
+	import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
+	import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
+	import TimeSeriesChart, { type ChartRow, type ChartSeries } from '#lib/components/charts/TimeSeriesChart.svelte';
+	import { trailingIncomplete } from '#lib/chartHelpers.js';
 	import { upstreamAttention } from '#lib/endpoints.js';
 	import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
 
@@ -31,7 +36,6 @@
 	const linkWorkspace = $derived(dashboardWorkspaceParam(consoleScope.workspace));
 
 	type CrossTimeseriesResponse = components['schemas']['CrossTimeseriesResponse'];
-	type CrossTimeseriesBucket = components['schemas']['CrossTimeseriesBucket'];
 	type NotificationItem = components['schemas']['NotificationItem'];
 	type BreakdownEntry = components['schemas']['BreakdownEntry'];
 	type McpInvocationCount = components['schemas']['McpInvocationCount'];
@@ -59,7 +63,11 @@
 	let a2aInterval = $state<string>('day');
 	let timeseriesError = $state('');
 	let notificationsError = $state('');
-	let topUpstreamsError = $state('');
+	let llmError = $state('');
+	let mcpError = $state('');
+	let a2aError = $state('');
+	let overview = $state<components['schemas']['CrossOverview'] | null>(null);
+	let overviewError = $state('');
 	let cache = $state<components['schemas']['CacheAnalyticsResponse'] | null>(null);
 	let loading = $state(true);
 
@@ -78,14 +86,15 @@
 				: 'var(--success)',
 	);
 
+	const reads = new LatestRead();
 	async function loadAll() {
 		loading = true;
-		attentionError = timeseriesError = notificationsError = topUpstreamsError = '';
 		// Global workspace scope rides on every panel alongside the period. The
 		// default scope excludes the Agent workspace, so the agent's own traffic
 		// no longer inflates the attention counts.
 		const params = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
-		const [att, ts, er, llm, mcp, mcpServers, a2a, llmSpark, mcpSpark, a2aSpark, cacheRes] = await Promise.all([
+		const settled = reads.begin(params);
+		const [att, ts, er, llm, mcp, mcpServers, a2a, llmSpark, mcpSpark, a2aSpark, cacheRes, totalsRes] = await Promise.all([
 			adminApi.GET('/api/v1/admin/analytics/cross/attention', {
 				params: { query: { ...params, expiry_window_days: KEY_EXPIRY_WINDOW_DAYS } },
 			}),
@@ -94,7 +103,8 @@
 				params: { query: { ...currentWorkspaceQuery(), limit: 8 } },
 			}),
 			adminApi.GET('/api/v1/admin/analytics/breakdown', {
-				params: { query: { ...params, by: 'server' } },
+				// The LLM page's default order.
+				params: { query: { ...params, by: 'server', sort_by: 'cost' } },
 			}),
 			adminApi.GET('/api/v1/admin/mcp/dashboard/by-upstream', {
 				params: { query: { ...params, limit: 4 } },
@@ -106,7 +116,8 @@
 				params: { query: { ...params, limit: 4 } },
 			}),
 			adminApi.GET('/api/v1/admin/analytics/cross/upstream-timeseries', {
-				params: { query: { ...params, kind: 'llm', limit: 4 } },
+				// Busiest first, where the list is costliest first: enough to cover it.
+				params: { query: { ...params, kind: 'llm', limit: 12 } },
 			}),
 			adminApi.GET('/api/v1/admin/analytics/cross/upstream-timeseries', {
 				params: { query: { ...params, kind: 'mcp', limit: 4 } },
@@ -115,41 +126,38 @@
 				params: { query: { ...params, kind: 'a2a', limit: 4 } },
 			}),
 			adminApi.GET('/api/v1/admin/analytics/cache', { params: { query: params } }),
+			adminApi.GET('/api/v1/admin/analytics/cross/overview', { params: { query: params } }),
 		]);
-		if (att.error) attentionError = extractError(att.error);
-		else attention = att.data ?? null;
-		if (ts.error) timeseriesError = extractError(ts.error);
-		else timeseries = ts.data ?? null;
-		if (er.error) notificationsError = extractError(er.error);
-		else notifications = er.data?.items ?? [];
+		const read = settled();
+		if (!read) return;
+		overview = read.settle(totalsRes.data, overview, null);
+		overviewError = readFailure([totalsRes, cacheRes], read.kept);
+		attention = read.settle(att.data, attention, null);
+		attentionError = readFailure([att], read.kept);
+		timeseries = read.settle(ts.data, timeseries, null);
+		timeseriesError = readFailure([ts], read.kept);
+		notifications = read.settle(er.data?.items, notifications, []);
+		notificationsError = readFailure([er], read.kept);
 
-		const llmRows = llm.error ? [] : (llm.data?.entries ?? []);
-		topLlmUpstreams = llmRows
-			.slice()
-			.sort((a, b) => b.requests - a.requests)
-			.slice(0, 4);
-		const mcpPanel = mcp.error ? null : mcp.data;
-		topMcpUpstreams = mcpPanel?.items?.slice(0, 4) ?? [];
-		topA2aAgents = a2a.error ? [] : (a2a.data?.items?.slice(0, 4) ?? []);
-		const lookup: Record<string, McpUpstreamRow> = {};
-		for (const row of mcpServers.data?.items ?? []) lookup[row.id] = row;
-		mcpUpstreamLookup = lookup;
-		const llmSparkRows: UpstreamSparkline[] = llmSpark.error ? [] : (llmSpark.data?.upstreams ?? []);
-		llmSparklines = Object.fromEntries(llmSparkRows.map((r) => [r.key, r.buckets]));
-		llmBucketStarts = llmSpark.error ? [] : (llmSpark.data?.bucket_starts ?? []);
-		llmInterval = llmSpark.error ? 'day' : (llmSpark.data?.interval ?? 'day');
-		const mcpSparkRows: UpstreamSparkline[] = mcpSpark.error ? [] : (mcpSpark.data?.upstreams ?? []);
-		mcpSparklines = Object.fromEntries(mcpSparkRows.map((r) => [r.key, r.buckets]));
-		mcpBucketStarts = mcpSpark.error ? [] : (mcpSpark.data?.bucket_starts ?? []);
-		mcpInterval = mcpSpark.error ? 'day' : (mcpSpark.data?.interval ?? 'day');
-		const a2aSparkRows: UpstreamSparkline[] = a2aSpark.error ? [] : (a2aSpark.data?.upstreams ?? []);
-		a2aSparklines = Object.fromEntries(a2aSparkRows.map((r) => [r.key, r.buckets]));
-		a2aBucketStarts = a2aSpark.error ? [] : (a2aSpark.data?.bucket_starts ?? []);
-		a2aInterval = a2aSpark.error ? 'day' : (a2aSpark.data?.interval ?? 'day');
-		cache = cacheRes.error ? null : (cacheRes.data ?? null);
-		if (llm.error || mcp.error || a2a.error) {
-			topUpstreamsError = extractError(llm.error ?? mcp.error ?? a2a.error);
-		}
+		topLlmUpstreams = read.settle(llm.data?.entries.slice(0, 4), topLlmUpstreams, []);
+		topMcpUpstreams = read.settle(mcp.data?.items.slice(0, 4), topMcpUpstreams, []);
+		topA2aAgents = read.settle(a2a.data?.items.slice(0, 4), topA2aAgents, []);
+		llmError = readFailure([llm], read.kept);
+		mcpError = readFailure([mcp], read.kept);
+		a2aError = readFailure([a2a], read.kept);
+		// Names only: without one, a row shows its id.
+		if (mcpServers.data) mcpUpstreamLookup = Object.fromEntries(mcpServers.data.items.map((row) => [row.id, row]));
+		const byKey = (rows: UpstreamSparkline[] | undefined) => rows && Object.fromEntries(rows.map((r) => [r.key, r.buckets]));
+		llmSparklines = read.settle(byKey(llmSpark.data?.upstreams), llmSparklines, {});
+		llmBucketStarts = read.settle(llmSpark.data?.bucket_starts, llmBucketStarts, []);
+		llmInterval = read.settle(llmSpark.data?.interval, llmInterval, 'day');
+		mcpSparklines = read.settle(byKey(mcpSpark.data?.upstreams), mcpSparklines, {});
+		mcpBucketStarts = read.settle(mcpSpark.data?.bucket_starts, mcpBucketStarts, []);
+		mcpInterval = read.settle(mcpSpark.data?.interval, mcpInterval, 'day');
+		a2aSparklines = read.settle(byKey(a2aSpark.data?.upstreams), a2aSparklines, {});
+		a2aBucketStarts = read.settle(a2aSpark.data?.bucket_starts, a2aBucketStarts, []);
+		a2aInterval = read.settle(a2aSpark.data?.interval, a2aInterval, 'day');
+		cache = read.settle(cacheRes.data, cache, null);
 		loading = false;
 	}
 
@@ -218,15 +226,6 @@
 		return parts.join(' · ');
 	});
 
-	const errorsSeverity = $derived<'critical' | 'warning' | 'info' | 'ok'>(
-		!attention || attention.errors.total === 0 ? 'ok' : 'warning',
-	);
-	const errorsSubtitle = $derived(
-		attention && attention.errors.top_error_category
-			? `top: ${attention.errors.top_error_category}`
-			: undefined,
-	);
-
 	// The activity tiles count over the header period, labelled as every other
 	// period-scoped card of the dashboards is.
 	const attentionPeriod = $derived(`${consoleScope.periodDays}d`);
@@ -269,38 +268,81 @@
 	// Alerts tile click-through: the sessions it counts, major and minor.
 	const alertsHref = $derived(attention ? thref(slug, drillHref(attention.alerts.drill_down)) : undefined);
 
-	// Stacked bar geometry for the timeseries chart.
+	// The headline figures of the period, each against the one before it.
+	const before = $derived(overview?.previous);
+	const period = $derived(`${consoleScope.periodDays}d`);
+	const headline = $derived([
+		{
+			label: 'Spend',
+			value: overview ? formatSpend(overview.spend) : '--',
+			subtitle: overview ? `${formatTokens(overview.total_tokens)} tokens` : undefined,
+			icon: 'cost' as const,
+			trendValue: overview?.spend?.amount,
+			change:
+				overview?.spend && before?.spend?.currency === overview.spend.currency
+					? periodChange(overview.spend.amount, before.spend.amount)
+					: null,
+			href: '/dashboard/llm',
+		},
+		{
+			label: 'Requests',
+			value: overview ? formatCount(overview.total_requests) : '--',
+			subtitle: overview ? `${formatCount(overview.total_sessions)} sessions` : undefined,
+			icon: 'requests' as const,
+			trendValue: overview?.total_requests,
+			change: periodChange(overview?.total_requests, before?.requests),
+		},
+		{
+			label: 'Error rate',
+			value: overview ? formatShare(overview.error_count, overview.total_requests) : '--',
+			subtitle: overview
+				? `${formatCount(overview.error_count)} failed${attention?.errors.top_error_category ? ` · mostly ${formatErrorCategory(attention.errors.top_error_category).toLowerCase()}` : ''}`
+				: undefined,
+			icon: 'errorCircle' as const,
+			valueColor: overview && overview.total_requests > 0 && overview.error_count / overview.total_requests > 0.05 ? 'var(--error)' : undefined,
+			trendValue: overview && overview.total_requests > 0 ? overview.error_count / overview.total_requests : undefined,
+			change: overview
+				? rateChange({ part: overview.error_count, whole: overview.total_requests }, before && { part: before.errors, whole: before.requests })
+				: null,
+			href: attention ? drillHref(attention.errors.drill_down) : undefined,
+		},
+		{
+			label: 'Active users',
+			value: overview ? formatCount(overview.active_users) : '--',
+			subtitle: 'with a request in the period',
+			icon: 'users' as const,
+			trendValue: overview?.active_users,
+			change: periodChange(overview?.active_users, before?.active_users),
+			href: '/dashboard/users',
+		},
+	]);
+
 	const buckets = $derived(timeseries?.buckets ?? []);
-	const stackTotal = (b: CrossTimeseriesBucket) =>
-		(b.llm_count ?? 0) + (b.mcp_count ?? 0) + (b.a2a_count ?? 0);
-	// The stack's axis: twice one nice whole step above the tallest bar, so its
-	// top and midpoint labels are both round counts (3 → 4, 12 → 20).
-	const maxStack = $derived(niceMaxWithMidpoint(Math.max(0, ...buckets.map(stackTotal)), true));
+	const volumeRows = $derived<ChartRow[]>(
+		buckets.map((b) => ({
+			timestamp: new Date(b.bucket_start),
+			llm: b.llm_count,
+			mcp: b.mcp_count,
+			web: b.web_count,
+			a2a: b.a2a_count,
+			total: b.llm_count + b.mcp_count + b.web_count + b.a2a_count,
+			errors: b.error_count,
+		})),
+	);
+	const VOLUME_SERIES: ChartSeries[] = [
+		{ key: 'llm', label: 'LLM', color: 'var(--chart-2)', fill: true },
+		{ key: 'mcp', label: 'MCP', color: 'var(--chart-3)' },
+		{ key: 'web', label: 'Web', color: 'var(--chart-4)' },
+		{ key: 'a2a', label: 'A2A', color: 'var(--chart-5)' },
+		{ key: 'errors', label: 'Errors', color: 'var(--error)', dashArray: '4,3' },
+		{ key: 'total', label: 'All requests', color: 'var(--text-secondary)', tooltipOnly: true },
+	];
 	const partialLastLlm = $derived(trailingIncomplete(llmBucketStarts, llmInterval));
 	const partialLastMcp = $derived(trailingIncomplete(mcpBucketStarts, mcpInterval));
 	const partialLastA2a = $derived(trailingIncomplete(a2aBucketStarts, a2aInterval));
-
-	// Hover state for the bar-chart popover tooltip — matches the LayerCake
-	// Tooltip UX used by /dashboard/llm and /dashboard/mcp.
-	let hoveredBarIdx = $state<number | null>(null);
-	let barChartEl = $state<HTMLDivElement | undefined>();
-	let hoverX = $state(0);
-	const hoveredBar = $derived(hoveredBarIdx !== null ? buckets[hoveredBarIdx] : null);
-	const popoverLeft = $derived.by(() => {
-		if (!barChartEl) return hoverX + 12;
-		const w = barChartEl.clientWidth;
-		return hoverX > w * 0.65 ? hoverX - 200 : hoverX + 12;
-	});
-
-	function formatTime(iso: string): string {
-		const d = new Date(iso);
-		if (timeseries?.interval === 'hour') {
-			const date = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-			const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
-			return `${date} · ${time}`;
-		}
-		return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-	}
+	/** A list row's trend, when the sparkline read carried it. */
+	const spark = (values: number[] | undefined, partialLast: boolean, name: string) =>
+		values ? { values, partialLast, title: `${name}: requests over the period` } : undefined;
 
 	function formatRelTime(iso: string): string {
 		const d = new Date(iso);
@@ -372,8 +414,8 @@
 	}
 </script>
 
-<DashboardScaffold title="Overview" subtitle="Cross-protocol health · LLM + MCP + A2A">
-	<!-- Attention queue: 7 tiles linking the operator to where they can act.
+<DashboardScaffold title="Overview" subtitle="What needs you, what it costs, and who uses it">
+	<!-- Attention queue: the tiles linking the operator to where they can act.
 	     Counts come from /analytics/cross/attention over the header period, like
 	     every other panel of the page; the tiles that are not about the period
 	     say what they cover instead (keys expiring ahead, the current
@@ -383,7 +425,7 @@
 		<AttentionCard
 			{loading}
 			label="Upstream health"
-			period={attentionPeriod}
+			period="now"
 			count={upstreams?.count}
 			severity={upstreams?.severity ?? 'ok'}
 			subtitle={upstreams?.subtitle}
@@ -433,18 +475,9 @@
 		/>
 		<AttentionCard
 			{loading}
-			label="Errors"
-			period={attentionPeriod}
-			count={attention?.errors.total}
-			severity={errorsSeverity}
-			subtitle={errorsSubtitle}
-			icon="errorCircle"
-			href={attention ? thref(slug, drillHref(attention.errors.drill_down)) : undefined}
-		/>
-		<AttentionCard
-			{loading}
-			label="Budget breaches"
-			count={attention?.budget.breached}
+			label="Budgets at risk"
+			period="now"
+			count={attention ? attention.budget.breached + attention.budget.approaching : undefined}
 			severity={budgetSeverity}
 			subtitle={budgetSubtitle}
 			icon="cost"
@@ -455,262 +488,115 @@
 		<p class="text-xs text-(--error) mb-4">{attentionError}</p>
 	{/if}
 
-	<!-- Stacked LLM × MCP timeseries -->
+	{#if overviewError}
+		<p class="text-xs text-(--error) mb-4">{overviewError}</p>
+	{/if}
+	<MetricGrid class="mb-6">
+		{#each headline as card (card.label)}
+			<MetricCard {loading} {period} {...card} />
+		{/each}
+	</MetricGrid>
+
+	<!-- Trend -->
 	<div class="mb-6">
-		<Panel
-			title="Request volume"
-			subtitle="LLM × MCP × A2A, stacked"
-			loading={loading && buckets.length === 0}
-			error={timeseriesError}
-			empty={!loading && buckets.length === 0}
-		>
-			{#snippet headerExtra()}
-				<!-- Cache savings ride here rather than the attention grid above:
-				     those tiles are things to act on, and money saved is not one. -->
-				{#if cacheActive}
-					<a
-						href={thref(slug, '/dashboard/llm')}
-						class="text-xs font-mono px-1.5 py-0.5 rounded-full border hover:opacity-80"
-						style="color: {cacheNetColor}; border-color: {cacheNetColor};"
-						title="Response cache savings — open the LLM dashboard for the per-alias breakdown"
-					>{cache?.savings
-						? formatCost(cache.savings.net_saved, cache.savings.currency)
-						: cache
-							? formatSpend(null)
-							: formatCost(0, accountingCurrency())} cache</a>
-				{/if}
-			{/snippet}
-			<!-- svelte-ignore a11y_no_static_element_interactions -->
-			<div class="flex items-stretch h-48 mb-2">
-				<!-- Y-axis scale: a nice-number max, midpoint, and zero. Makes the
-				     bar heights legible and explains why the scale jumps when the
-				     active scope (e.g. workspace) changes the request volume. -->
-				<div
-					class="relative w-10 shrink-0 text-[10px] font-mono text-(--text-tertiary)"
-					aria-hidden="true"
-				>
-					<span class="absolute right-1.5 top-0 -translate-y-1/2">{formatCount(maxStack)}</span>
-					<span class="absolute right-1.5 top-1/2 -translate-y-1/2">{formatCount(maxStack / 2)}</span>
-					<span class="absolute right-1.5 bottom-0 translate-y-1/2">0</span>
-				</div>
-				<div
-					bind:this={barChartEl}
-					class="flex items-stretch gap-1 flex-1 relative"
-					onmouseleave={() => (hoveredBarIdx = null)}
-				>
-					<!-- Gridlines aligned to the Y-axis ticks (max / mid). -->
-					<div class="absolute inset-x-0 top-0 border-t border-(--border) opacity-50 pointer-events-none"></div>
-					<div class="absolute inset-x-0 top-1/2 border-t border-(--border) opacity-30 pointer-events-none"></div>
-					{#each buckets as b, i (b.bucket_start)}
-					{@const total = stackTotal(b)}
-					{@const ratio = total / maxStack}
-					{@const llmRatio = total > 0 ? (b.llm_count ?? 0) / total : 0}
-					{@const mcpRatio = total > 0 ? (b.mcp_count ?? 0) / total : 0}
-					{@const a2aRatio = total > 0 ? (b.a2a_count ?? 0) / total : 0}
-					{@const state = bucketState(b.bucket_start, timeseries?.interval)}
-					{@const incomplete = state !== 'settled'}
-					<!-- svelte-ignore a11y_no_static_element_interactions -->
-					<div
-						class="flex-1 min-w-1.5 flex flex-col-reverse rounded-xs overflow-hidden bg-(--bg-secondary) relative cursor-crosshair"
-						onmousemove={(e) => {
-							hoveredBarIdx = i;
-							const rect = barChartEl?.getBoundingClientRect();
-							if (rect) hoverX = e.clientX - rect.left;
-						}}
-					>
-						<div class="absolute inset-x-0 bottom-0 h-0.5 bg-(--bg-elevated)"></div>
-						{#if total > 0}
-							<div class="bg-(--chart-2)" style="height: {ratio * llmRatio * 100}%;"></div>
-							<div class="bg-(--chart-3)" style="height: {ratio * mcpRatio * 100}%;"></div>
-							<div class="bg-(--chart-5)" style="height: {ratio * a2aRatio * 100}%;"></div>
-						{/if}
-						{#if incomplete}
-							<div
-								class="absolute inset-0 pointer-events-none"
-								style="background: repeating-linear-gradient(45deg, transparent 0 4px, var(--bg-elevated) 4px 5px);"
-							></div>
-						{/if}
-						{#if hoveredBarIdx === i}
-							<div class="absolute inset-0 bg-(--bg-elevated) opacity-40 pointer-events-none"></div>
-						{/if}
-					</div>
-				{/each}
-				{#if hoveredBar}
-					{@const hovTotal = stackTotal(hoveredBar)}
-					{@const hovState = bucketState(hoveredBar.bucket_start, timeseries?.interval)}
-					<div
-						class="absolute bg-(--bg-card) border border-(--border) rounded-lg shadow-lg px-3 py-2 pointer-events-none"
-						style="left: {popoverLeft}px; top: 8px; min-width: 180px; z-index: 20;"
-					>
-						<p class="text-[10px] text-(--text-secondary) font-mono mb-1.5">
-							{formatTime(hoveredBar.bucket_start)}{bucketStateLabel(hovState)}
-						</p>
-						<div class="flex items-center gap-2 py-0.5">
-							<span class="w-2 h-2 rounded-full shrink-0 bg-(--chart-2)"></span>
-							<span class="text-[10px] text-(--text-secondary)">LLM</span>
-							<span class="text-xs text-(--text-primary) font-mono ml-auto">{formatCount(hoveredBar.llm_count ?? 0)}</span>
-						</div>
-						<div class="flex items-center gap-2 py-0.5">
-							<span class="w-2 h-2 rounded-full shrink-0 bg-(--chart-3)"></span>
-							<span class="text-[10px] text-(--text-secondary)">MCP</span>
-							<span class="text-xs text-(--text-primary) font-mono ml-auto">{formatCount(hoveredBar.mcp_count ?? 0)}</span>
-						</div>
-						<div class="flex items-center gap-2 py-0.5">
-							<span class="w-2 h-2 rounded-full shrink-0 bg-(--chart-5)"></span>
-							<span class="text-[10px] text-(--text-secondary)">A2A</span>
-							<span class="text-xs text-(--text-primary) font-mono ml-auto">{formatCount(hoveredBar.a2a_count ?? 0)}</span>
-						</div>
-						<div class="flex items-center gap-2 py-0.5 mt-1 pt-1 border-t border-(--border)">
-							<span class="text-[10px] text-(--text-secondary) ml-4">Total</span>
-							<span class="text-xs text-(--text-primary) font-mono ml-auto">{formatCount(hovTotal)}</span>
-						</div>
-					</div>
-				{/if}
-				</div>
-			</div>
-			{#if buckets.length > 0}
-				<div class="flex items-center justify-between text-[10px] font-mono text-(--text-tertiary) mb-2 ml-10">
-					<span>{formatTime(buckets[0].bucket_start)}</span>
-					<span>{formatTime(buckets[buckets.length - 1].bucket_start)}</span>
-				</div>
-			{/if}
-			<div class="flex items-center gap-4 text-xs text-(--text-secondary)">
-				<span class="inline-flex items-center gap-1.5">
-					<span class="w-2 h-2 rounded-xs bg-(--chart-2)"></span>LLM
-				</span>
-				<span class="inline-flex items-center gap-1.5">
-					<span class="w-2 h-2 rounded-xs bg-(--chart-3)"></span>MCP
-				</span>
-				<span class="inline-flex items-center gap-1.5">
-					<span class="w-2 h-2 rounded-xs bg-(--chart-5)"></span>A2A
-				</span>
-				<span class="ml-auto font-mono text-[10px]">
-					{timeseries?.interval ?? '—'} buckets · {buckets.length}
-				</span>
-			</div>
-		</Panel>
+		{#if timeseriesError}
+			<div class="mb-3"><Callout severity="error" title={timeseriesError} /></div>
+		{/if}
+		{#if timeseries || !timeseriesError}
+			<TimeSeriesChart
+				title="Requests"
+				{loading}
+				empty={volumeRows.length === 0}
+				rows={volumeRows}
+				series={VOLUME_SERIES}
+				formatY={formatCount}
+				hourly={timeseries?.interval === 'hour'}
+				nowRule
+				legend
+				counts
+			/>
+		{/if}
+		{#if cacheActive && cache?.savings?.net_saved !== 0}
+			<a
+				href={thref(slug, '/dashboard/llm')}
+				class="inline-block mt-2 text-xs hover:underline"
+				style="color: {cacheNetColor};"
+			>
+				{cache?.savings
+					? cache.savings.net_saved < 0
+						? `The response cache cost ${formatCost(-cache.savings.net_saved, cache.savings.currency)} more than it saved`
+						: `The response cache saved ${formatCost(cache.savings.net_saved, cache.savings.currency)}`
+					: 'Response cache: results in several currencies'} →
+			</a>
+		{/if}
 	</div>
 
-	<!-- Top upstreams: rank-by-volume snapshot for the period, one panel per
-	     protocol (an LLM server, an MCP server, an A2A agent — each protocol's
-	     notion of "who we called out to"). Distinct from /dashboard/llm,
-	     /dashboard/mcp and /dashboard/a2a which present full tables ranked by
-	     error / latency / cost. -->
-	<div class="grid grid-cols-1 lg:grid-cols-3 gap-5 mb-6">
-		<Panel
-			title="Top LLM upstreams"
-			subtitle="By request volume"
+	<!-- Where requests go, one list per protocol -->
+	<div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
+		<BreakdownPanel
+			title="Top LLM Servers"
+			subtitle="By cost"
 			action="View all"
-			actionHref={thref(slug, '/dashboard/servers')}
-			loading={loading && topLlmUpstreams.length === 0}
-			error={topUpstreamsError}
-			empty={!loading && topLlmUpstreams.length === 0}
-			emptyMessage="No LLM traffic in the selected period."
-		>
-			<ul class="space-y-2.5 -mx-1">
-				{#each topLlmUpstreams as u (u.key)}
-					<li class="flex items-center gap-3 px-1">
-						<span class="w-1.5 h-1.5 rounded-full bg-(--chart-2) shrink-0"></span>
-						<!-- The server's own dashboard, addressed by id like every server page. -->
-						<a
-							href={u.server_id ? thref(slug, `/dashboard/servers/${u.server_id}`) : undefined}
-							class="flex-1 min-w-0 text-sm text-(--text-primary) hover:text-(--accent) transition-colors truncate"
-						>
-							{u.key}
-						</a>
-						<Sparkline
-							values={llmSparklines[u.key] ?? []}
-							partialLast={partialLastLlm}
-							color="var(--chart-2)"
-							title={`${u.key} request volume`}
-						/>
-						<span class="text-xs text-(--text-secondary) tabular-nums">
-							{formatCount(u.requests)} req
-						</span>
-						<span class="text-xs text-(--text-secondary) tabular-nums w-16 text-right">
-							{formatSpend(u.spend)}
-						</span>
-					</li>
-				{/each}
-			</ul>
-		</Panel>
-
-		<Panel
-			title="Top MCP upstreams"
-			subtitle="By call volume"
+			actionHref="/dashboard/servers"
+			{loading}
+			error={llmError}
+			emptyMessage="No LLM traffic in this period."
+			items={topLlmUpstreams}
+			period={consoleScope.periodDays}
+			getKey={(u) => u.key}
+			getValue={(u) => amountBeside(u.spend, topLlmUpstreams.find((x) => x.spend)?.spend)}
+			getRow={(u) => ({
+				label: u.key,
+				value: formatSpend(u.spend),
+				meta: [{ text: `${formatCount(u.requests)} req` }, { text: u.error_count > 0 ? `${formatShare(u.error_count, u.requests)} errors` : '', accent: 'var(--error)' }],
+				spark: spark(llmSparklines[u.key], partialLastLlm, u.key),
+				href: u.server_id ? `/dashboard/servers/${u.server_id}` : undefined,
+				mono: true,
+				barColor: 'var(--chart-2)',
+			})}
+		/>
+		<BreakdownPanel
+			title="Top MCP Servers"
+			subtitle="By calls"
 			action="View all"
-			actionHref={thref(slug, '/dashboard/mcp')}
-			loading={loading && topMcpUpstreams.length === 0}
-			error={topUpstreamsError}
-			empty={!loading && topMcpUpstreams.length === 0}
-			emptyMessage="No MCP traffic in the selected period."
-		>
-			<ul class="space-y-2.5 -mx-1">
-				{#each topMcpUpstreams as u (u.key)}
-					{@const server = mcpUpstreamLookup[u.key]}
-					<li class="flex items-center gap-3 px-1">
-						<span class="w-1.5 h-1.5 rounded-full bg-(--chart-3) shrink-0"></span>
-						<!-- The audit log of every call to this upstream — what the panel
-						     counts. -->
-						<a
-							href={u.drill_down ? thref(slug, drillHref(u.drill_down)) : undefined}
-							class="flex-1 min-w-0 text-sm text-(--text-primary) hover:text-(--accent) transition-colors truncate"
-						>
-							{server?.name ?? u.key.slice(0, 8)}
-						</a>
-						<Sparkline
-							values={mcpSparklines[u.key] ?? []}
-							partialLast={partialLastMcp}
-							color="var(--chart-3)"
-							title={`${server?.name ?? u.key} call volume`}
-						/>
-						<span class="text-xs text-(--text-secondary) tabular-nums">
-							{formatCount(u.call_count)} calls
-						</span>
-						<span class="text-xs text-(--text-secondary) w-16 text-right truncate">
-							{server?.auth_mode ?? '—'}
-						</span>
-					</li>
-				{/each}
-			</ul>
-		</Panel>
-
-		<Panel
-			title="Top A2A agents"
-			subtitle="By call volume"
+			actionHref="/dashboard/mcp"
+			{loading}
+			error={mcpError}
+			emptyMessage="No MCP traffic in this period."
+			items={topMcpUpstreams}
+			period={consoleScope.periodDays}
+			getKey={(u) => u.key}
+			getValue={(u) => u.call_count}
+			getRow={(u) => ({
+				label: mcpUpstreamLookup[u.key]?.name ?? u.key.slice(0, 8),
+				...callRow({ calls: u.call_count, errors: u.error_count, p95_ms: u.p95_latency_ms }, 'count'),
+				spark: spark(mcpSparklines[u.key], partialLastMcp, mcpUpstreamLookup[u.key]?.name ?? u.key),
+				href: drillLink(u.drill_down),
+				mono: true,
+				barColor: 'var(--chart-3)',
+			})}
+		/>
+		<BreakdownPanel
+			title="Top A2A Agents"
+			subtitle="By calls"
 			action="View all"
-			actionHref={thref(slug, '/dashboard/a2a')}
-			loading={loading && topA2aAgents.length === 0}
-			error={topUpstreamsError}
-			empty={!loading && topA2aAgents.length === 0}
-			emptyMessage="No agent-to-agent traffic in the selected period."
-		>
-			<ul class="space-y-2.5 -mx-1">
-				{#each topA2aAgents as a (a.key)}
-					<li class="flex items-center gap-3 px-1">
-						<span class="w-1.5 h-1.5 rounded-full bg-(--chart-5) shrink-0"></span>
-						<a
-							href={a.drill_down ? thref(slug, drillHref(a.drill_down)) : undefined}
-							class="flex-1 min-w-0 text-sm text-(--text-primary) hover:text-(--accent) transition-colors truncate"
-						>
-							{a.key}
-						</a>
-						<Sparkline
-							values={a2aSparklines[a.key] ?? []}
-							partialLast={partialLastA2a}
-							color="var(--chart-5)"
-							title={`${a.key} call volume`}
-						/>
-						<span class="text-xs text-(--text-secondary) tabular-nums">
-							{formatCount(a.call_count)} calls
-						</span>
-						<span class="text-xs w-16 text-right tabular-nums {a.error_count > 0 ? 'text-(--error)' : 'text-(--text-secondary)'}">
-							{a.error_count > 0 ? `${formatCount(a.error_count)} err` : '—'}
-						</span>
-					</li>
-				{/each}
-			</ul>
-		</Panel>
+			actionHref="/dashboard/a2a"
+			{loading}
+			error={a2aError}
+			emptyMessage="No agent-to-agent traffic in this period."
+			items={topA2aAgents}
+			period={consoleScope.periodDays}
+			getKey={(u) => u.key}
+			getValue={(u) => u.call_count}
+			getRow={(u) => ({
+				label: u.key,
+				...callRow({ calls: u.call_count, errors: u.error_count, p95_ms: u.p95_latency_ms }, 'count'),
+				spark: spark(a2aSparklines[u.key], partialLastA2a, u.key),
+				href: drillLink(u.drill_down),
+				mono: true,
+				barColor: 'var(--chart-5)',
+			})}
+		/>
 	</div>
 
 	<!-- Notifications feed — budget crossings, major session alerts, expiring

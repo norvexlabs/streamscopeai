@@ -19,11 +19,39 @@ use crate::state::{host_key, HostEntry, HostsFile};
 
 use super::session::{ask_text, jwt_email};
 
+/// Where a sign-in tells the person what to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tell {
+    Stdout,
+    Stderr,
+}
+
+macro_rules! tell {
+    ($to:expr, $($arg:tt)*) => {
+        match $to {
+            Tell::Stdout => println!($($arg)*),
+            Tell::Stderr => eprintln!($($arg)*),
+        }
+    };
+}
+
 pub async fn run(
     portal_url: Option<String>,
     no_browser: bool,
     device: bool,
     device_name: Option<String>,
+) -> Result<()> {
+    sign_in(portal_url, no_browser, device, device_name, Tell::Stdout).await?;
+    println!("{} {}", crate::ui::muted("Next:"), crate::ui::accent("ssai provision"));
+    Ok(())
+}
+
+pub async fn sign_in(
+    portal_url: Option<String>,
+    no_browser: bool,
+    device: bool,
+    device_name: Option<String>,
+    to: Tell,
 ) -> Result<()> {
     // No URL on the command line: ask for it (an empty stdin is an error).
     let portal_url = match portal_url {
@@ -53,14 +81,15 @@ pub async fn run(
     let device_name = device_name.unwrap_or_else(default_device_name);
 
     let pair = if device {
-        device_login(&metadata, &device_name).await?
+        device_login(&metadata, &device_name, to).await?
     } else {
-        loopback_login(&metadata, &device_name, no_browser).await?
+        loopback_login(&metadata, &device_name, no_browser, to).await?
     };
 
     let email = jwt_email(&pair.access_token);
+    let held = crate::state::lock_beside(&HostsFile::path()?)?;
     let mut hosts = HostsFile::load()?;
-    hosts.hosts.insert(
+    let replaced = hosts.hosts.insert(
         host_key(&origin, &slug),
         HostEntry {
             origin: origin.clone(),
@@ -74,16 +103,23 @@ pub async fn run(
         },
     );
     hosts.save()?;
+    drop(held);
+    // The sign-in this one replaces ends: left live, it would keep the keys of
+    // this computer's tools, and revoking the new one would not reach them.
+    if let Some(old) = replaced
+        && let Err(e) = api::revoke(&old.api_origin, &old.tenant_slug, &old.refresh_token).await
+    {
+        crate::ui::warn("", format_args!("the previous sign-in of this computer could not be ended ({e:#}); it ends by itself after 30 days"));
+    }
 
     match email {
-        Some(email) => println!(
+        Some(email) => tell!(to, 
             "{} Logged in to {} (organization {slug}) as {email}.",
             crate::ui::check(),
             crate::ui::accent(&origin)
         ),
-        None => println!("{} Logged in to {} (organization {slug}).", crate::ui::check(), crate::ui::accent(&origin)),
+        None => tell!(to, "{} Logged in to {} (organization {slug}).", crate::ui::check(), crate::ui::accent(&origin)),
     }
-    println!("{} {}", crate::ui::muted("Next:"), crate::ui::accent("ssai provision"));
     Ok(())
 }
 
@@ -93,6 +129,7 @@ async fn loopback_login(
     metadata: &api::ServerMetadata,
     device_name: &str,
     no_browser: bool,
+    to: Tell,
 ) -> Result<api::TokenResponse> {
     let pkce = oauth::generate_pkce();
     let state = oauth::generate_state();
@@ -113,17 +150,17 @@ async fn loopback_login(
     let authorize_url = authorize.to_string();
 
     if no_browser {
-        println!("Open this URL in your browser to log in:");
+        tell!(to, "Open this URL in your browser to log in:");
     } else if oauth::open_browser(&authorize_url) {
-        println!("Opening your browser to log in…");
+        tell!(to, "Opening your browser to log in…");
     } else {
         // Headless box: the loopback redirect only resolves on THIS machine,
         // so a printed URL can't complete from anywhere else — switch grants.
-        println!("No browser available here — switching to device login.");
-        return device_login(metadata, device_name).await;
+        tell!(to, "No browser available here — switching to device login.");
+        return device_login(metadata, device_name, to).await;
     }
-    println!("\n  {}\n", crate::ui::accent(&authorize_url));
-    println!("Waiting for the login to complete…");
+    tell!(to, "\n  {}\n", crate::ui::accent(&authorize_url));
+    tell!(to, "Waiting for the login to complete…");
 
     let code = listener.receive_code(&state, &metadata.issuer).await?;
     api::exchange_code(&metadata.token_endpoint, &code, &redirect_uri, &pkce.verifier)
@@ -136,16 +173,13 @@ async fn loopback_login(
 async fn device_login(
     metadata: &api::ServerMetadata,
     device_name: &str,
+    to: Tell,
 ) -> Result<api::TokenResponse> {
     let auth =
         api::device_authorization(&metadata.device_authorization_endpoint, device_name).await?;
-    println!("On any device, open:\n\n  {}\n", crate::ui::accent(&auth.verification_uri));
-    println!("and enter the code:    {}\n", crate::ui::accent(&auth.user_code).bold());
-    println!(
-        "{}",
-        crate::ui::muted(format!("(or open {} directly)", auth.verification_uri_complete))
-    );
-    println!("Waiting for approval…");
+    tell!(to, "On any device, open:\n\n  {}\n", crate::ui::accent(&auth.verification_uri));
+    tell!(to, "and enter the code:    {}\n", crate::ui::accent(&auth.user_code).bold());
+    tell!(to, "Waiting for approval…");
 
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(auth.expires_in.max(0) as u64);

@@ -50,6 +50,8 @@
   // Confirm dialogs: card Disable confirms its consequences; a Save that
   // removes access ("No access" picked in the modal) previews its impact.
   let confirmDisable = $state<{ identity: Identity; plane: 'console' | 'gateway' } | null>(null);
+  let confirmEnable = $state<Identity | null>(null);
+  let signOutOnEnable = $state(false);
   let impactModal = $state<{
     open: boolean; title: string; message: string; affectedKeys: number; affectedUsers: number;
     affectedSessions: number; confirmLabel: string; onconfirm: () => void;
@@ -247,13 +249,22 @@
       const nameChanged = formDisplayName !== (editing?.displayName ?? '');
       const consoleRole = formConsole === 'read_only' || formConsole === 'admin' ? formConsole : undefined;
 
+      const gatewayKept = hasGateway && !removeGateway;
+      const consoleKept = hasConsole && !removeConsole;
+      // A new password signs the person out everywhere, so on an account that
+      // stays it is set last, on its own: an administrator editing their own
+      // account would lose the steps after it. A grant takes it along only when
+      // no other row is left to carry it.
+      const passwordLast = gatewayKept || consoleKept ? password : undefined;
+      const passwordWithGrant = passwordLast ? undefined : password;
+
       // Grants (new capability rows).
       if (!hasConsole && formConsole !== 'none') {
         const { error: err } = await adminApi.POST('/api/v1/admin/admin-accounts', {
           body: {
             email,
             display_name: formDisplayName || undefined,
-            password,
+            password: passwordWithGrant,
             role: consoleRole,
           },
         });
@@ -261,7 +272,7 @@
       }
       if (!hasGateway && formGateway === 'granted') {
         const { error: err } = await adminApi.POST('/api/v1/admin/users', {
-          body: { email, display_name: formDisplayName || undefined, password },
+          body: { email, display_name: formDisplayName || undefined, password: passwordWithGrant },
         });
         if (err) throw new Error(extractError(err, 'Failed to grant gateway access'));
       }
@@ -269,25 +280,19 @@
       // Updates on existing capability rows (merged: one request per plane).
       // Profile edits ride the plane that SURVIVES this Save — a plane being
       // removed below must not be the carrier, or the edit is silently lost.
-      const gatewayKept = hasGateway && !removeGateway;
-      const consoleKept = hasConsole && !removeConsole;
-      if (gatewayKept && (nameChanged || password)) {
+      if (gatewayKept && nameChanged) {
         const { error: err } = await adminApi.PATCH('/api/v1/admin/users/{id}', {
           params: { path: { id: editing!.gateway!.id } },
-          body: {
-            display_name: nameChanged ? formDisplayName || null : undefined,
-            password,
-          },
+          body: { display_name: formDisplayName || null },
         });
         if (err) throw new Error(extractError(err, 'Failed to save'));
       }
       const roleChanged = hasConsole && !!consoleRole && consoleRole !== editing!.console!.role;
-      if (consoleKept && (roleChanged || (!gatewayKept && (nameChanged || password)))) {
+      if (consoleKept && (roleChanged || (!gatewayKept && nameChanged))) {
         const { error: err } = await adminApi.PATCH('/api/v1/admin/admin-accounts/{id}', {
           params: { path: { id: editing!.console!.id } },
           body: {
             display_name: !gatewayKept && nameChanged ? formDisplayName || null : undefined,
-            password: gatewayKept ? undefined : password,
             role: roleChanged ? consoleRole : undefined,
           },
         });
@@ -306,6 +311,18 @@
           params: { path: { id: editing!.gateway!.id } },
         });
         if (err) throw new Error(extractError(err, 'Failed to remove gateway access'));
+      }
+      if (passwordLast) {
+        const { error: err } = gatewayKept
+          ? await adminApi.PATCH('/api/v1/admin/users/{id}', {
+              params: { path: { id: editing!.gateway!.id } },
+              body: { password: passwordLast },
+            })
+          : await adminApi.PATCH('/api/v1/admin/admin-accounts/{id}', {
+              params: { path: { id: editing!.console!.id } },
+              body: { password: passwordLast },
+            });
+        if (err) throw new Error(extractError(err, 'Failed to set the password'));
       }
 
       if (modalMode === 'add' && formGateway === 'granted' && !isSystemTenant) {
@@ -330,13 +347,17 @@
   }
 
   // ---- Capability actions (from the card list) ----
-  // Disabling confirms (the gateway side stops the user's keys); enabling is
-  // immediate. Busy is scoped per identity.
+  // Disabling confirms (the gateway side stops the user's keys). Enabling a
+  // gateway user asks what becomes of the sign-ins they had open; enabling a
+  // console account is immediate. Busy is scoped per identity.
   function askToggle(identity: Identity, plane: 'console' | 'gateway') {
     const cap = plane === 'console' ? identity.console : identity.gateway;
     if (!cap) return;
     if (cap.isActive) {
       confirmDisable = { identity, plane };
+    } else if (plane === 'gateway') {
+      signOutOnEnable = false;
+      confirmEnable = identity;
     } else {
       void runToggle(identity, plane);
     }
@@ -360,6 +381,23 @@
     } finally {
       busyEmail = null;
     }
+  }
+
+  async function runConfirmedEnable() {
+    const identity = confirmEnable;
+    confirmEnable = null;
+    if (!identity) return;
+    // Signed out first: enabled first, an old sign-in would work in between.
+    if (signOutOnEnable) {
+      const { error: err } = await adminApi.POST('/api/v1/admin/users/{id}/actions/sign-out', {
+        params: { path: { id: identity.gateway!.id } },
+      });
+      if (err) {
+        toast.error(extractError(err, 'Failed to sign the user out — the account is still disabled'));
+        return;
+      }
+    }
+    await runToggle(identity, 'gateway');
   }
 
   async function runConfirmedDisable() {
@@ -479,13 +517,26 @@
   title={confirmDisable?.plane === 'gateway' ? 'Disable gateway access' : 'Disable console access'}
   message={confirmDisable
     ? confirmDisable.plane === 'gateway'
-      ? `Disable gateway access for ${confirmDisable.identity.email}? Their API keys stop authenticating but are kept — enabling restores them.`
+      ? `Disable gateway access for ${confirmDisable.identity.email}? Their API keys stop authenticating and their sign-ins pause; both are kept, and enabling restores them.`
       : `Disable console access for ${confirmDisable.identity.email}? They can no longer sign in to this console until re-enabled.`
     : ''}
   confirmLabel="Disable"
   destructive
   onconfirm={runConfirmedDisable}
   oncancel={() => (confirmDisable = null)}
+/>
+
+<ConfirmDialog
+  open={confirmEnable !== null}
+  title="Enable gateway access"
+  message={confirmEnable
+    ? `Enable gateway access for ${confirmEnable.email}? Their API keys work again, and so do the portal, ssai and MCP sign-ins they had open.`
+    : ''}
+  option="Sign them out everywhere first (for example after a lost computer)"
+  bind:optionChecked={signOutOnEnable}
+  confirmLabel="Enable"
+  onconfirm={runConfirmedEnable}
+  oncancel={() => (confirmEnable = null)}
 />
 
 <ImpactModal

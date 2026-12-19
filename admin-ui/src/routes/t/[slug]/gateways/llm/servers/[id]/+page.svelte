@@ -475,6 +475,9 @@
   let addUrl = $state('');
   let addWeight = $state<number | undefined>(1);
   let addForce = $state(false);
+  /** The server's key again: asked for once the gateway says the host is new. */
+  let addKey = $state('');
+  let addNeedsKey = $state(false);
   let adding = $state(false);
   let addError = $state('');
   let preview = $state<Preview | null>(null);
@@ -484,6 +487,8 @@
     addUrl = '';
     addWeight = 1;
     addForce = false;
+    addKey = '';
+    addNeedsKey = false;
     addError = '';
     preview = null;
     addOpen = true;
@@ -494,11 +499,12 @@
     preview = null;
     const { data, error } = await adminApi.POST('/api/v1/admin/servers/{id}/endpoints/actions/discover', {
       params: { path: { id } },
-      body: { url: addUrl.trim() },
+      body: { url: addUrl.trim(), api_key: addKey || undefined },
     });
     previewing = false;
     if (error || !data) {
       addError = extractError(error, 'Discovery failed');
+      if (extractErrorCode(error) === 'stored_secret_reentry_required') addNeedsKey = true;
       return;
     }
     addError = '';
@@ -509,11 +515,12 @@
     adding = true;
     const { error } = await adminApi.POST('/api/v1/admin/servers/{id}/endpoints', {
       params: { path: { id } },
-      body: { url: addUrl.trim(), weight: addWeight ?? 1, force: addForce },
+      body: { url: addUrl.trim(), weight: addWeight ?? 1, api_key: addKey || undefined, force: addForce },
     });
     adding = false;
     if (error) {
       addError = extractError(error, 'Failed to add the endpoint');
+      if (extractErrorCode(error) === 'stored_secret_reentry_required') addNeedsKey = true;
       // A URL the check objected to can still be saved on purpose.
       if (isOverridableUpstreamError(extractErrorCode(error))) addForce = true;
       return;
@@ -563,6 +570,8 @@
   let editWaiting = $state<number | undefined>(undefined);
   let editError = $state('');
   let editForce = $state(false);
+  let editKey = $state('');
+  let editNeedsKey = $state(false);
   let saving = $state(false);
 
   /** Open an endpoint's editor; `suggestedInFlight` pre-fills its limit with
@@ -575,6 +584,8 @@
     editWaiting = e.waiting_threshold ?? undefined;
     editError = '';
     editForce = false;
+    editKey = '';
+    editNeedsKey = false;
   }
 
   async function saveEdit() {
@@ -587,6 +598,7 @@
       // opened before another save cannot write back a stale limit.
       body: {
         url: changedUrl ? editUrl.trim() : undefined,
+        api_key: (changedUrl && editKey) || undefined,
         weight: editWeight,
         max_in_flight: (editMaxInFlight ?? null) !== (editing.max_in_flight ?? null) ? (editMaxInFlight ?? null) : undefined,
         waiting_threshold:
@@ -599,6 +611,7 @@
       editError = extractError(error, 'Failed to save the endpoint');
       // A URL the check objected to can still be saved on purpose.
       if (isOverridableUpstreamError(extractErrorCode(error))) editForce = true;
+      if (extractErrorCode(error) === 'stored_secret_reentry_required') editNeedsKey = true;
       return;
     }
     editing = null;
@@ -1248,6 +1261,11 @@
     <FormField label="URL" for="endpoint-url">
       <TextInput id="endpoint-url" bind:value={addUrl} oninput={() => (addForce = false)} placeholder="http://vllm-2:8000" mono />
     </FormField>
+    {#if addNeedsKey}
+      <FormField label="Server API key" for="endpoint-key" help="This host is new to the server. Its key is sent there only if you enter it again.">
+        <TextInput id="endpoint-key" type="password" bind:value={addKey} />
+      </FormField>
+    {/if}
     <FormField label="Weight" for="endpoint-weight" help="Relative share of new conversations. Give a larger GPU a larger weight.">
       <NumberInput id="endpoint-weight" bind:value={addWeight} min={1} max={1000} />
     </FormField>
@@ -1288,6 +1306,11 @@
     <FormField label="URL" for="edit-endpoint-url" help="A new URL starts the endpoint over: it is assumed to serve every model until discovery answers from the new host.">
       <TextInput id="edit-endpoint-url" bind:value={editUrl} oninput={() => (editForce = false)} mono />
     </FormField>
+    {#if editNeedsKey}
+      <FormField label="Server API key" for="edit-endpoint-key" help="This host is new to the server. Its key is sent there only if you enter it again.">
+        <TextInput id="edit-endpoint-key" type="password" bind:value={editKey} />
+      </FormField>
+    {/if}
     <FormField label="Weight" for="edit-endpoint-weight">
       <NumberInput id="edit-endpoint-weight" bind:value={editWeight} min={1} max={1000} />
     </FormField>

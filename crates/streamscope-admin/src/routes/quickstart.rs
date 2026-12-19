@@ -466,6 +466,9 @@ pub struct QuickstartKey {
     pub workspace_id: Uuid,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// A manager or an administrator made it, so MCP servers that use the
+    /// member's own account do not work with it.
+    pub made_by_other: bool,
 }
 
 #[utoipa::path(
@@ -475,7 +478,7 @@ pub struct QuickstartKey {
     operation_id = "portal_quickstart_list_keys",
     params(QuickstartKeysQuery),
     responses(
-        (status = 200, description = "Existing non-revoked keys the user can reuse, newest first", body = OffsetPage<QuickstartKey>),
+        (status = 200, description = "Existing non-revoked keys the user can reuse: those they made first, then newest first", body = OffsetPage<QuickstartKey>),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -496,7 +499,9 @@ pub async fn list_keys(
                   forward_auth,
                   workspace_id,
                   created_at,
-                  expires_at
+                  expires_at,
+                  (COALESCE(minted_by IN ('manager', 'admin'), false)
+                   OR COALESCE(minted_by_user_id <> user_id, false)) AS made_by_other
            FROM api_keys
            WHERE tenant_id = $1
              AND user_id = $2
@@ -504,7 +509,7 @@ pub async fn list_keys(
              AND revoked_at IS NULL
              AND (expires_at IS NULL OR expires_at > now())
              AND ($4::bool IS NULL OR forward_auth = $4)
-           ORDER BY created_at DESC, id
+           ORDER BY made_by_other, created_at DESC, id
            LIMIT $5 OFFSET $6"#,
     )
     .bind(tenant_uuid)
@@ -1214,6 +1219,13 @@ pub(crate) async fn build_render_context(
                 ApiError::bad_request("reuse_key_id is not a usable key in this workspace")
                     .code(ApiErrorCode::ValidationFailed)
             })?;
+            // The key follows the sign-in of the device that holds it: a device
+            // that signed in again would otherwise keep keys no revocation of it
+            // reaches. Only from a sign-in that is over: one device's key reused on
+            // another still goes when the first is revoked.
+            if let Some(login) = &user.cli_login {
+                super::cli_oauth::key_follows_login(tx, tenant_uuid, reuse_id, login).await?;
+            }
             forward_auth = fa;
             key_name = name.unwrap_or_default();
             key_id = Some(reuse_id);
@@ -1282,11 +1294,15 @@ pub(crate) async fn build_render_context(
                 principal,
             )
             .await?;
+            if let Some(login) = &user.cli_login {
+                super::cli_oauth::hold_live_login(tx, login).await?;
+            }
             sqlx::query(
                 r#"INSERT INTO api_keys
                     (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name,
-                     forward_auth, expires_at, created_at, downstream_provider_id, qos_class_id)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), $10, $11)"#,
+                     forward_auth, expires_at, created_at, downstream_provider_id, qos_class_id,
+                     minted_by, cli_login_chain, cli_device_name)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), $10, $11, 'owner', $12, $13)"#,
             )
             .bind(id)
             .bind(tenant_uuid)
@@ -1299,6 +1315,8 @@ pub(crate) async fn build_render_context(
             .bind(key.expires_at)
             .bind(bound_downstream_id)
             .bind(qos_class_id)
+            .bind(user.cli_login.as_ref().map(|l| l.chain))
+            .bind(user.cli_login.as_ref().and_then(|l| l.device_name.as_deref()))
             .execute(&mut *tx)
             .await
             .map_err(|e| {

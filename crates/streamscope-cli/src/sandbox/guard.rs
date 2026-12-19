@@ -30,6 +30,8 @@ use streamscope_client_templates::destination::{host_ip, is_imds_ip, is_local_ad
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::run_keys::RUN_KEY_HOST;
+
 /// The longest request head read.
 const MAX_HEAD: usize = 8192;
 /// How long a name may take to resolve.
@@ -47,6 +49,9 @@ pub struct EgressPolicy {
     pub gateway: Vec<(String, u16)>,
     /// The tenant's destination lists for this workspace's sandbox.
     pub destinations: Policy,
+    /// The run's keys, for the client's key command: asked at
+    /// [`RUN_KEY_HOST`]. `None`: the run has none, and the name answers 404.
+    pub run_keys: Option<Arc<crate::run_keys::RunKeys>>,
 }
 
 /// A destination the guard refused: `host:port` (an IPv6 host bracketed),
@@ -394,6 +399,26 @@ where
     };
     let (host, port) = (request.host(), request.port());
 
+    // The client's key command. Plain HTTP only, and before any policy: a
+    // CONNECT to the name goes on to the policy, which refuses it.
+    if matches!(&request, Request::Forward { .. }) && host.eq_ignore_ascii_case(RUN_KEY_HOST) {
+        let (status, body) = match &policy.run_keys {
+            None => ("404 Not Found", String::new()),
+            Some(keys) if !keys.is_from_this_run(header(&head, crate::run_keys::SECRET_HEADER)) => ("403 Forbidden", String::new()),
+            Some(keys) => match keys.for_helper(header(&head, crate::run_keys::WORKSPACE_HEADER)).await {
+                Ok(key) => ("200 OK", key),
+                // The sentence the developer reads: the command prints it.
+                Err(e) => ("503 Service Unavailable", format!("{e:#}")),
+            },
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = client.write_all(reply.as_bytes()).await;
+        return Ok(());
+    }
+
     // The host is the confined process's text: never written raw to the
     // developer's terminal.
     let dial = match policy.decide(host, port, resolve).await {
@@ -469,6 +494,11 @@ async fn connect_first(addrs: &[SocketAddr]) -> Option<TcpStream> {
 /// `s` with every control character replaced by `?`, and at most 255 chars.
 fn printable(s: &str) -> String {
     s.chars().take(255).map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// The value of header `name` in a request head.
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
 }
 
 /// A request the guard serves.
@@ -643,6 +673,7 @@ mod tests {
                 allow: DestinationSet::parse(allow).unwrap(),
                 block: DestinationSet::parse(block).unwrap(),
             },
+            run_keys: None,
         }
     }
 
@@ -675,7 +706,7 @@ mod tests {
         assert_eq!(decide(&p, "gw.example", 443, &[]).await, Ok(Dial::Gateway("gw.example".into(), 443)));
         assert_eq!(decide(&p, "GW.example.", 443, &[]).await, Ok(Dial::Gateway("GW.example.".into(), 443)));
         assert_eq!(decide(&p, "gw.example", 8443, &["203.0.113.5"]).await, BLOCKED, "another port is not the gateway");
-        let v6 = EgressPolicy { gateway: vec![("[::1]".into(), 8443)], destinations: Policy::default() };
+        let v6 = EgressPolicy { gateway: vec![("[::1]".into(), 8443)], destinations: Policy::default(), run_keys: None };
         assert_eq!(decide(&v6, "::1", 8443, &[]).await, Ok(Dial::Gateway("::1".into(), 8443)), "a bracketed gateway host");
     }
 
@@ -842,6 +873,7 @@ mod tests {
                     allow: DestinationSet::parse(&[format!("127.0.0.1:{up_port}")]).unwrap(),
                     block: DestinationSet::default(),
                 },
+                run_keys: None,
             },
             false,
         )
@@ -881,6 +913,7 @@ mod tests {
                 allow: DestinationSet::parse(&[format!("127.0.0.1:{up_port}")]).unwrap(),
                 block: DestinationSet::default(),
             },
+            run_keys: None,
         };
         let guard = start_guard(policy).await;
         let mut s = TcpStream::connect(("127.0.0.1", guard.port)).await.unwrap();
@@ -957,6 +990,7 @@ mod tests {
                 allow: DestinationSet::parse(&[format!("127.0.0.1:{up_port}")]).unwrap(),
                 block: DestinationSet::default(),
             },
+            run_keys: None,
         };
         let dir = std::env::temp_dir().join(format!("ssai-guard-test-{}-{up_port}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -983,5 +1017,41 @@ mod tests {
         let refused = ask(other).await;
         assert!(refused.starts_with("HTTP/1.1 403") && !refused.contains("hello"), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The proxy request the client's key command makes, raw.
+    async fn ask(port: u16, request: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn the_key_command_is_answered_and_a_tunnel_to_its_name_is_not() {
+        let keys = crate::run_keys::RunKeys::parent("sk-of-the-config".into(), None);
+        let get_as = |secret: &str| format!("GET http://{RUN_KEY_HOST}/ HTTP/1.1\r\nHost: {RUN_KEY_HOST}\r\nX-Ssai-Run: {secret}\r\n\r\n");
+        let get = get_as(keys.secret());
+        let connect = format!("CONNECT {RUN_KEY_HOST}:443 HTTP/1.1\r\n\r\n");
+        let with = start(EgressPolicy {
+            run_keys: Some(keys.clone()),
+            ..Default::default()
+        }, false)
+        .await
+        .unwrap();
+        let reply = ask(with.port, &get).await;
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.ends_with("\r\n\r\nsk-of-the-config"), "{reply}");
+        assert!(with.refused().is_empty(), "it is no refused destination");
+        // Another account of the computer reaches the guard, not the secret.
+        for other in [get_as(""), get_as(&"0".repeat(64)), format!("GET http://{RUN_KEY_HOST}/ HTTP/1.1\r\nHost: {RUN_KEY_HOST}\r\n\r\n")] {
+            let refused = ask(with.port, &other).await;
+            assert!(refused.starts_with("HTTP/1.1 403") && !refused.contains("sk-of-the-config"), "{refused}");
+        }
+        let tunnel = ask(with.port, &connect).await;
+        assert!(!tunnel.contains("sk-of-the-config") && !tunnel.starts_with("HTTP/1.1 200"), "{tunnel}");
+
+        let without = start(EgressPolicy::default(), false).await.unwrap();
+        assert!(ask(without.port, &get).await.starts_with("HTTP/1.1 404"));
     }
 }

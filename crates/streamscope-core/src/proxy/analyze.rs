@@ -462,6 +462,9 @@ fn passthrough_meta_base(
         key_budget_capped: ctx.user.key_budget.is_some(),
         tenant_budget_capped: ctx.user.tenant_budget.is_some(),
         key_id: ctx.user.key_id,
+        // Never a run: an analyze call comes from an inline gateway, in a
+        // workspace whose requirement is `off`.
+        provenance: ctx.user.provenance,
         app_id: app.app_id,
         // The end client's raw session id hashed into the canonical
         // cross-protocol form, like every other `gateway_audit.session_id`.
@@ -649,8 +652,10 @@ async fn analyze_request(
                 ctx.user.tenant_id,
                 ctx.user.workspace_id,
                 ctx.user.key_id,
+                ctx.config.pricing.accounting_currency,
                 &e,
             );
+            record.provenance = ctx.user.provenance.record();
             record.app_id = client_app.app_id.clone();
             record.detection_method = client_app.detection_method.clone();
             record.user_agent = envelope.client.user_agent.clone();

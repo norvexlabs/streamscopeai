@@ -332,6 +332,15 @@ mod tenant_settings_tests {
         assert_eq!(save(serde_json::json!({ "loop_guard_mode": "stop", "loop_guard_nudge_at": 3, "loop_guard_stop_at": 5 })), Ok(()));
     }
 
+    #[test]
+    fn the_space_saved_is_the_part_of_the_copies_not_stored() {
+        assert_eq!(savings_pct(25, 100), 75.0);
+        assert_eq!(savings_pct(100, 100), 0.0);
+        assert_eq!(savings_pct(0, 0), 0.0);
+        // A store that still holds bodies nothing names saves nothing, not less.
+        assert_eq!(savings_pct(120, 100), 0.0);
+    }
+
     /// `api_public_url` round-trips through the typed shape alongside the
     /// other two public URLs. Regression guard for the field being silently
     /// dropped on serialize/deserialize.
@@ -354,6 +363,7 @@ mod tenant_settings_tests {
 #[derive(Serialize, ToSchema)]
 pub struct TableStats {
     pub name: String,
+    /// The planner's estimate, over every organisation's rows.
     pub rows: i64,
     pub size_bytes: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -369,13 +379,20 @@ pub struct ContentDedupStats {
     pub savings_pct: f64,
 }
 
+/// Media dedup stats, the same shape as [`ContentDedupStats`]: `savings_pct` is
+/// what `stored_bytes` saves of `projected_bytes`.
 #[derive(Serialize, ToSchema)]
 pub struct MediaDedupStats {
+    /// Stored blobs, each once however many requests carry it.
     pub total_blobs: i64,
+    /// Distinct contents among them: one content kept under two blob types is
+    /// two blobs.
     pub unique_hashes: i64,
     /// References to stored blobs from live audit rows.
     pub total_refs: i64,
     pub stored_bytes: i64,
+    /// What a copy per reference would take.
+    pub projected_bytes: i64,
     pub savings_pct: f64,
 }
 
@@ -391,6 +408,15 @@ pub struct ToolsDedupStats {
     pub stored_bytes: i64,
     pub projected_bytes: i64,
     pub savings_pct: f64,
+}
+
+/// How much of `projected` bytes storing `stored` saves, as a percentage: never
+/// negative, and 0 of nothing.
+fn savings_pct(stored: i64, projected: i64) -> f64 {
+    if projected <= 0 {
+        return 0.0;
+    }
+    ((1.0 - stored as f64 / projected as f64) * 100.0).max(0.0)
 }
 
 #[derive(Serialize, ToSchema)]
@@ -957,17 +983,12 @@ pub async fn get_db_stats(
         if unique == 0 {
             None
         } else {
-            let savings_pct = if projected > 0 {
-                (1.0 - stored as f64 / projected as f64) * 100.0
-            } else {
-                0.0
-            };
             Some(ContentDedupStats {
                 unique_messages: unique,
                 total_message_refs: refs,
                 stored_bytes: stored,
                 projected_bytes: projected,
-                savings_pct,
+                savings_pct: savings_pct(stored, projected),
             })
         }
     });
@@ -978,23 +999,15 @@ pub async fn get_db_stats(
     let media_dedup = crate::audit_store::stats::media_dedup(db.conn())
     .await
     .ok()
-    .and_then(|(total, unique, refs, stored)| {
-        if total == 0 {
-            None
-        } else {
-            let savings_pct = if unique > 0 && total > unique {
-                (1.0 - unique as f64 / total as f64) * 100.0
-            } else {
-                0.0
-            };
-            Some(MediaDedupStats {
-                total_blobs: total,
-                unique_hashes: unique,
-                total_refs: refs,
-                stored_bytes: stored,
-                savings_pct,
-            })
-        }
+    .and_then(|(total, unique, refs, stored, projected)| {
+        (total > 0).then(|| MediaDedupStats {
+            total_blobs: total,
+            unique_hashes: unique,
+            total_refs: refs,
+            stored_bytes: stored,
+            projected_bytes: projected,
+            savings_pct: savings_pct(stored, projected),
+        })
     });
 
     // Tool-definition dedup stats — unions ref counts across both
@@ -1008,17 +1021,12 @@ pub async fn get_db_stats(
         if unique == 0 {
             None
         } else {
-            let savings_pct = if projected > 0 {
-                (1.0 - stored as f64 / projected as f64) * 100.0
-            } else {
-                0.0
-            };
             Some(ToolsDedupStats {
                 unique_tool_sets: unique,
                 total_tool_set_refs: refs,
                 stored_bytes: stored,
                 projected_bytes: projected,
-                savings_pct,
+                savings_pct: savings_pct(stored, projected),
             })
         }
     });

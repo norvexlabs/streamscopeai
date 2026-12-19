@@ -978,10 +978,10 @@ mod tests {
     /// A link holding ninety thousand line breaks is written in linear time.
     #[test]
     fn an_inline_run_is_linear() {
-        let html = format!("<a href=/x>{}end</a>", " <br>".repeat(90_000));
-        let started = std::time::Instant::now();
-        assert_eq!(md(&html), "[end](https://example.com/x)");
-        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        crate::web::extract::assert_linear(22_500, |breaks| {
+            let html = format!("<a href=/x>{}end</a>", " <br>".repeat(breaks));
+            assert_eq!(md(&html), "[end](https://example.com/x)");
+        });
     }
 
     #[test]

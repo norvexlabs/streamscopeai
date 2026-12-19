@@ -37,7 +37,7 @@ pub async fn open(selector: Option<&str>) -> Result<ActiveSession> {
         crate::ui::warn("", format_args!("{e:#}"));
     }
 
-    if entry.access_expires_at - chrono::Utc::now() < chrono::Duration::seconds(60) {
+    if !is_fresh(&entry) {
         refresh_entry(&mut hosts, &key, &mut entry).await?;
     }
 
@@ -85,13 +85,36 @@ async fn open_ci(selector: Option<&str>, ak: &str) -> Result<ActiveSession> {
     Ok(ActiveSession { key, api, ci: true })
 }
 
+/// Whether the access token outlives the next minute.
+fn is_fresh(entry: &HostEntry) -> bool {
+    entry.access_expires_at - chrono::Utc::now() >= chrono::Duration::seconds(60)
+}
+
 /// Rotate the refresh token and persist the new pair. Refresh failure means
 /// the session is dead (revoked / 30d idle) — exit code 2.
+///
+/// One command of this computer at a time: a refresh token works once, and the
+/// gateway reads a second use as theft. A command that waited takes the pair the
+/// other one got.
 pub async fn refresh_entry(
     hosts: &mut HostsFile,
     key: &HostKey,
     entry: &mut HostEntry,
 ) -> Result<()> {
+    let _held = crate::state::lock_beside(&HostsFile::path()?)?;
+    *hosts = HostsFile::load()?;
+    // Gone while this command waited: a logout removed it, and refreshing the
+    // copy read before would sign this computer in again.
+    let Some(stored) = hosts.hosts.get(key) else {
+        return Err(anyhow::Error::new(crate::AuthRequired(format!(
+            "not logged in to {} any more — run: ssai login {0}/portal/t/{}",
+            entry.origin, entry.tenant_slug
+        ))));
+    };
+    *entry = stored.clone();
+    if is_fresh(entry) {
+        return Ok(());
+    }
     let pair = api::refresh(&entry.api_origin, &entry.tenant_slug, &entry.refresh_token)
         .await
         .map_err(|e| {

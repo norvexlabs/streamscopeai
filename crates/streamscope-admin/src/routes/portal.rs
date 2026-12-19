@@ -494,12 +494,20 @@ pub async fn create_key(
         }
     };
 
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("portal create key begin: {e}");
+        ApiError::internal("internal error")
+    })?;
+    if let Some(login) = &user.cli_login {
+        super::cli_oauth::hold_live_login(&mut tx, login).await?;
+    }
     sqlx::query(
-        r#"INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, downstream_provider_id, qos_class_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#,
+        r#"INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, downstream_provider_id, qos_class_id, minted_by, cli_login_chain, cli_device_name)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'owner', $13, $14)"#,
     )
     .bind(id)
-    .bind(db.tenant_uuid())
+    .bind(tenant_id)
     .bind(body.workspace_id)
     .bind(user.user_id)
     .bind(&key_hash)
@@ -510,13 +518,19 @@ pub async fn create_key(
     .bind(now)
     .bind(bound_downstream_id)
     .bind(qos_class_id)
-    .execute(db.conn())
+    .bind(user.cli_login.as_ref().map(|l| l.chain))
+    .bind(user.cli_login.as_ref().and_then(|l| l.device_name.as_deref()))
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         if crate::routes::bound_passthrough_gone(&e) {
             return crate::routes::byok_binding_refused();
         }
         tracing::error!("portal create key: {e}");
+        ApiError::internal("internal error")
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("portal create key commit: {e}");
         ApiError::internal("internal error")
     })?;
 

@@ -1278,3 +1278,18 @@ async fn a_model_list_does_not_move_the_heartbeat_request_figure() {
     let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
     assert_eq!(rig.stats.snapshot().requests_total, 1, "a chat is one");
 }
+
+/// The catch-all refuses every other spelling of an endpoint the gateway serves
+/// itself, so each one the router names is on that list.
+#[test]
+fn every_endpoint_the_gateway_serves_is_kept_off_the_catch_all() {
+    let routed: std::collections::BTreeSet<&str> = include_str!("main.rs")
+        .split(".route(")
+        .skip(1)
+        .filter_map(|call| call.split('"').nth(1))
+        .filter(|path| path.starts_with("/v1/") && !path.contains('{'))
+        .collect();
+    let listed: std::collections::BTreeSet<&str> =
+        streamscope_core::config::forward_path::SERVED_ENDPOINTS.iter().copied().collect();
+    assert_eq!(routed, listed);
+}

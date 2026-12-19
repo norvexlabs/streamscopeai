@@ -104,6 +104,16 @@ pub struct PortalUser {
     /// token in a header rather than through the portal router — so it cannot
     /// inherit that middleware's watermark check and needs the claim itself.
     pub session_iat: Option<usize>,
+    /// The `ssai login` a provisioning token belongs to; `None` for a browser
+    /// session and an `ak-` key. A key this caller makes records it.
+    pub cli_login: Option<CliLogin>,
+}
+
+/// One `ssai login`, as the device's live token names it.
+#[derive(Debug, Clone)]
+pub struct CliLogin {
+    pub chain: Uuid,
+    pub device_name: Option<String>,
 }
 
 /// Present on a request authenticated with a CLI-provisioning token
@@ -259,10 +269,12 @@ pub async fn portal_auth(
         Err(e) => return Ok(lookup_failed("connection", &e)),
     };
 
-    // Verify user exists and is active.
-    type UserRow = (Uuid, bool, Option<chrono::DateTime<chrono::Utc>>);
+    // The account and its organisation, as they are now: the token says only
+    // what was true when it was minted.
+    type UserRow = (Uuid, bool, Option<chrono::DateTime<chrono::Utc>>, bool);
     let user_row: Result<Option<UserRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT tenant_id, is_active, sessions_valid_after FROM users WHERE id = $1",
+        "SELECT u.tenant_id, u.is_active, u.sessions_valid_after, t.is_active \
+         FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1",
     )
     .bind(user_id)
     .fetch_optional(db.conn())
@@ -272,7 +284,11 @@ pub async fn portal_auth(
         Err(e) => return Ok(lookup_failed("user read", &e)),
     };
 
-    let (tenant_id, is_active, sessions_valid_after) = user_row.ok_or_else(rejected_credential)?;
+    let (tenant_id, is_active, sessions_valid_after, tenant_active) =
+        user_row.ok_or_else(rejected_credential)?;
+    if !tenant_active {
+        return Err(ApiError::forbidden("tenant suspended").code(ApiErrorCode::TenantInactive));
+    }
     if !is_active {
         return Err(ApiError::forbidden("this account is disabled").code(ApiErrorCode::UserInactive));
     }
@@ -292,6 +308,7 @@ pub async fn portal_auth(
     // live (non-revoked, non-expired) jti row — the DB row is what makes
     // `ssai logout` / admin revocation take effect instantly instead
     // of at access-token expiry.
+    let mut cli_login = None;
     match claims.scope.as_str() {
         SCOPE_PORTAL => {}
         SCOPE_PROVISION => {
@@ -318,8 +335,8 @@ pub async fn portal_auth(
                 .ok_or_else(rejected_credential)?;
             // Fail-closed: the row must exist and be live. Every provision
             // access token gets a `surface = 'cli'` row at mint time.
-            let live: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
-                "SELECT true FROM oauth_issued_tokens \
+            let live: Result<Option<(Uuid, Option<String>)>, sqlx::Error> = sqlx::query_as(
+                "SELECT login_chain, device_name FROM oauth_issued_tokens \
                  WHERE jti = $1 AND surface = 'cli' \
                    AND revoked_at IS NULL AND expires_at > NOW()",
             )
@@ -330,9 +347,10 @@ pub async fn portal_auth(
                 Ok(live) => live,
                 Err(e) => return Ok(lookup_failed("token read", &e)),
             };
-            if live != Some(true) {
+            let Some((chain, device_name)) = live else {
                 return Err(rejected_credential());
-            }
+            };
+            cli_login = Some(CliLogin { chain, device_name });
             // Best-effort last-used stamp, throttled to ~1/min per token — the
             // shape `automation_keys` already uses, for the same reason: a CLI
             // polls, and this sits on the auth hot path, so 59 of every 60
@@ -380,6 +398,7 @@ pub async fn portal_auth(
     let user = PortalUser {
         user_id,
         session_iat: Some(claims.iat),
+        cli_login,
         email: claims.email,
         tenant_id,
         key_id: None,
@@ -461,6 +480,7 @@ const PROVISION_ALLOWED: &[(&str, &str)] = &[
     ("GET", "/quickstart/keys"),
     ("POST", "/provision/actions/bundle"),
     ("GET", "/client-access"),
+    ("POST", "/run-keys/actions/issue"),
 ];
 
 pub(crate) fn provision_scope_allows(method: &axum::http::Method, path: &str) -> bool {
@@ -519,6 +539,7 @@ pub async fn authenticate_portal_key(
     };
     Ok(Some(PortalUser {
         session_iat: None,
+        cli_login: None,
         user_id: key.service_account_id,
         email: key.email,
         tenant_id: key.tenant_id.as_uuid(),
@@ -671,15 +692,10 @@ pub async fn portal_login(
     // Generate portal JWT (includes tenant_id for efficient middleware lookup).
     let token = generate_portal_jwt(&id, &email, found_tenant_id)?;
 
-    // Update last_login using a tenant-scoped connection to satisfy RLS.
-    if let Ok(mut tdb) = crate::db::tenant::TenantConn::acquire(
-        &state.db,
-        crate::db::tenant::TenantId::from_row(found_tenant_id),
-    ).await {
-        let _ = sqlx::query("UPDATE users SET last_login_at = NOW() WHERE id = $1")
-            .bind(id)
-            .execute(tdb.conn())
-            .await;
+    if !super::admin_auth::record_login(db.conn(), super::admin_auth::LoginPlane::Portal, id, password_hash.as_deref())
+        .await?
+    {
+        return Err(ApiError::unauthorized("invalid credentials"));
     }
 
     tracing::info!(email = %email, "portal login successful");

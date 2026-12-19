@@ -320,3 +320,14 @@ fn a_depth_bomb_says_what_it_lost() {
     assert_eq!(out.text, "shallow");
     assert!(out.notice.as_deref().is_some_and(|n| n.contains(NOTICE_TOO_DEEP)), "{:?}", out.notice);
 }
+
+/// The linearity check refuses a quadratic run and accepts a linear one.
+#[test]
+fn a_quadratic_run_is_not_linear() {
+    let spin = |steps: usize| {
+        std::hint::black_box((0..steps).fold(0usize, |sum, i| sum.wrapping_add(std::hint::black_box(i))));
+    };
+    super::assert_linear(200_000, spin);
+    let refused = std::panic::catch_unwind(|| super::assert_linear(500, |n| spin(n * n)));
+    assert!(refused.is_err(), "a quadratic run passed as linear");
+}

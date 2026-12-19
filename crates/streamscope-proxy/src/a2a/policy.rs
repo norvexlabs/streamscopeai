@@ -184,7 +184,7 @@ fn rewrite_slots(
     targets: RuleTargets,
 ) -> Vec<PartsSlot> {
     if !targets.content {
-        return Vec::new();
+        return slots.to_vec();
     }
     slots
         .iter()
@@ -210,6 +210,9 @@ fn rewrite_slots(
         .collect()
 }
 
+/// Every string comes back, the others as they were: the guardrail reads the
+/// result, and one left out would reach the other side unscreened.
+///
 /// Apply a `Replace` action to the non-part strings the rule targets: prose
 /// (an artifact's or card's own description — the `content` space) and metadata
 /// leaves (the `data` space). A metadata leaf is a string like any other, so the
@@ -222,12 +225,10 @@ fn rewrite_texts(
 ) -> Vec<TextSlot> {
     texts
         .iter()
-        .filter(|slot| if slot.prose { targets.content } else { targets.data })
-        .map(|slot| TextSlot {
-            pointer: slot.pointer.clone(),
-            text: tool_rules::apply_replacement(action, &slot.text)
-                .unwrap_or_else(|| slot.text.clone()),
-            prose: slot.prose,
+        .map(|slot| {
+            let targeted = if slot.prose { targets.content } else { targets.data };
+            let rewritten = targeted.then(|| tool_rules::apply_replacement(action, &slot.text)).flatten();
+            TextSlot { text: rewritten.unwrap_or_else(|| slot.text.clone()), ..slot.clone() }
         })
         .collect()
 }
@@ -315,6 +316,24 @@ mod tests {
 
     fn params(text: &str) -> serde_json::Value {
         json!({"message": {"messageId": "m", "role": "ROLE_USER", "parts": [{"text": text}]}})
+    }
+
+    #[test]
+    fn a_masking_rule_hands_on_everything_it_did_not_touch() {
+        // The guardrail reads what the policy returns: a string left out of it
+        // would reach the other side unscreened.
+        let result = json!({ "message": { "parts": [{ "text": "prose" }], "metadata": { "customer": "ACME-1" } } });
+        let (slots, texts) = (domain::reply_slots(&result), domain::reply_text_slots(&result));
+        for (target, prose, customer) in [("data", "prose", "[masked]"), ("content", "[masked]", "ACME-1")] {
+            let mask = RuleAction::Replace { regex: None, with: Some("[masked]".into()), drop: false };
+            let word = if target == "data" { "ACME-1" } else { "prose" };
+            let rules = vec![rule(Phase::Response, mask, target, Op::ContainsWordAny, json!([word]))];
+            let PolicyDecision::Replace { slots, texts, .. } = evaluate(&ctx(&rules, "x"), Phase::Response, &slots, &texts) else {
+                panic!("the {target} rule fires");
+            };
+            assert_eq!(domain::slots_text(&slots), prose, "{target}");
+            assert_eq!(texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), [customer], "{target}");
+        }
     }
 
     #[test]

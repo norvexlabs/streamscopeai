@@ -168,7 +168,9 @@ pub async fn transform_request(
         // with no profile resolve to `None` and skip every tool_id rule —
         // the operator sees them as "unclassified" elsewhere.
         let field_profiles = field_profiles_arg;
-        let find_block_rule = |name: &str| -> Option<&Rule> {
+        let find_block_rule = |name: &str, server_type: Option<&str>| -> Option<&Rule> {
+            // A tool named by its type alone is read without the type's date.
+            let name = if server_type == Some(name) { tool_rules::undated(name) } else { name };
             // Split the client's MCP naming off the name so a gateway tool
             // resolves through its upstream's profiles, and meets its
             // upstream's server filter, as it does on the MCP path
@@ -181,8 +183,8 @@ pub async fn transform_request(
                     field_profiles,
                 );
             let tool_id = field_profiles
-                .and_then(|set| set.resolve_tool_id(effective, app_id, mcp_server))
-                .map(|s| s.to_string());
+                .and_then(|set| set.resolve_tool_id_for_definition(effective, app_id, mcp_server, server_type))
+                .map(|m| m.tool_id);
             let resolver = ToolDefinitionResolver {
                 tool_id: tool_id.as_deref(),
             };
@@ -193,14 +195,18 @@ pub async fn transform_request(
         // Each name's matching rule, recorded as the removal decides it, so the
         // notice and the audit below name the rule that removed it.
         let mut matched: std::collections::HashMap<String, &Rule> = std::collections::HashMap::new();
-        let would_block = |name: &str| find_block_rule(name).is_some();
+        let mut would_block = |name: &str, server_type: Option<&str>| {
+            find_block_rule(name, server_type).inspect(|rule| {
+                matched.insert(name.to_string(), rule);
+            }).is_some()
+        };
         // Observing: the declarations stay; the names a block would remove are
         // only recorded.
         let enforce = !tool_enforcement.observes();
         let mut removed = if enforce {
-            request.remove_tools(would_block)
+            request.remove_tools(&mut would_block)
         } else {
-            request.tools_remove_would_take(would_block)
+            request.tools_remove_would_take(&mut would_block)
         };
         // An Anthropic system message may add a tool by value or name one by
         // reference (`tool_addition` / `tool_removal`). A blocked tool is
@@ -209,15 +215,13 @@ pub async fn transform_request(
         // client's changes came in, and whoever runs the tool (a server tool
         // runs on the provider, before the gateway sees the answer).
         if let ApiRequest::AnthropicMessages(req) = &mut *request {
-            for name in req.strip_system_tool_changes(would_block, enforce) {
+            // Also one the declarations lost by its type, which a reference here
+            // does not state.
+            let taken = removed.clone();
+            for name in req.strip_system_tool_changes(|name| taken.iter().any(|t| t == name) || would_block(name, None), enforce) {
                 if !removed.contains(&name) {
                     removed.push(name);
                 }
-            }
-        }
-        for name in &removed {
-            if let Some(rule) = find_block_rule(name) {
-                matched.insert(name.clone(), rule);
             }
         }
         // A tool the client lists as deferred is not declared yet, so the
@@ -231,7 +235,7 @@ pub async fn transform_request(
                 .into_iter()
                 .filter(|name| {
                     !removed.contains(name)
-                        && find_block_rule(name).inspect(|rule| {
+                        && find_block_rule(name, None).inspect(|rule| {
                             matched.insert(name.clone(), rule);
                         }).is_some()
                 })
@@ -360,6 +364,8 @@ pub async fn transform_request(
         // `Some` carries the tool's `tool_id` and the MCP server its name
         // resolves to, which a rule's server filter is tested against.
         let resolve_for = |name: &str, server_type: Option<&str>| -> Option<(Option<String>, Option<String>)> {
+            // As for a block: a tool named by its type, without the type's date.
+            let name = if server_type == Some(name) { tool_rules::undated(name) } else { name };
             let crate::config::tool_names::ToolName { local: effective, mcp_server, gateway } =
                 crate::config::tool_names::resolve_tool_name(
                     name,
@@ -1545,6 +1551,9 @@ mod tests {
             inline_ai: false,
             qos_class_id: None,
             qos_class_elevated: false,
+            made_by_other: false,
+            service_principal: false,
+            provenance: Default::default(),
             user_id: uuid::Uuid::nil(),
             tenant_id: uuid::Uuid::nil(),
             email: None,

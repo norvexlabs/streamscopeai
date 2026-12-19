@@ -178,8 +178,9 @@
 
   <!-- Main area -->
   <div class="flex-1 flex flex-col min-w-0 transition-all duration-300" style="margin-left: {collapsed ? '4.5rem' : '16rem'}">
-    <!-- Header bar -->
-    <header class="h-16 border-b border-(--border) bg-(--bg-secondary)/50 backdrop-blur-xs flex items-center justify-between px-8 sticky top-0 z-20">
+    <!-- Header bar: one row where it fits, and as many as it takes where it does
+         not — it never makes the page wider than the screen. -->
+    <header class="min-h-16 border-b border-(--border) bg-(--bg-secondary)/50 backdrop-blur-xs flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-8 py-2 sticky top-0 z-20">
       <nav class="flex items-center gap-2 text-sm">
         {#each breadcrumbs as crumb, i (crumb.href)}
           {#if i > 0}
@@ -195,7 +196,9 @@
         {/each}
       </nav>
 
-      <div class="flex items-center gap-2">
+      <!-- The two selectors say what they are by their values: their captions are
+           for a screen with room to spare, and for a screen reader. -->
+      <div class="flex flex-wrap items-center gap-2 max-2xl:**:data-scope-caption:sr-only">
         {#if data.user?.role === 'read_only'}
           <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[10px] font-medium text-(--warning-text) bg-(--warning-bg) border border-(--warning-border)" title="Your account is read-only — changes are disabled.">
             <Icon name="lock" size="sm" tone="warning" />

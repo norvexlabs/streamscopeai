@@ -10,7 +10,9 @@
     label,
     inbound,
     outbound,
+    period,
     subtitle,
+    subtitle2,
     icon,
     iconTone,
     loading = false,
@@ -19,7 +21,9 @@
     label: string;
     inbound: string | number;
     outbound: string | number;
+    period?: string;
     subtitle?: string;
+    subtitle2?: string;
     icon: IconName;
     /** Override the icon's default category tone. Each protocol picks a tone
      *  to stay visually distinct across the four-card row. */
@@ -31,7 +35,7 @@
   const compact = useStatCompact();
 </script>
 
-<StatCard {label} {icon} {iconTone} {subtitle} {href} {loading}>
+<StatCard {label} {period} {icon} {iconTone} {subtitle} {subtitle2} {href} {loading}>
   <!-- Two co-equal stats: each stays whole on one line; on a narrow card the
        outbound figure moves under the inbound one rather than being cut off. -->
   <div class="flex flex-wrap gap-x-4 text-(--text-primary)">

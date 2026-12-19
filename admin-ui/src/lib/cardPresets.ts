@@ -21,6 +21,7 @@
  */
 
 import { formatDuration, formatCount } from './formatters';
+import { rateChange } from './periodChange';
 
 /** Reliability score color — green/yellow/red based on error rate (%). */
 function reliabilityColor(errorRatePct: number): string {
@@ -35,6 +36,9 @@ function reliabilityColor(errorRatePct: number): string {
 // ---------------------------------------------------------------------------
 
 export type LatencyInput = {
+  /** How many requests the percentiles are of. A median of 0 ms is a reading
+   *  (an answer the gateway gave itself); none of them measured is not. */
+  measured: number;
   p50_ms: number | null | undefined;
   p95_ms: number | null | undefined;
   p99_ms: number | null | undefined;
@@ -48,13 +52,12 @@ export type LatencyInput = {
 export function latencyCard(input: LatencyInput) {
   return {
     label: 'Latency P50',
-    value: formatDuration(input.p50_ms ?? 0),
-    subtitle: `P95 ${formatDuration(input.p95_ms ?? 0)} · P99 ${formatDuration(input.p99_ms ?? 0)}`,
+    value: input.measured > 0 ? formatDuration(input.p50_ms ?? 0) : '--',
+    subtitle: input.measured > 0 ? `P95 ${formatDuration(input.p95_ms ?? 0)} · P99 ${formatDuration(input.p99_ms ?? 0)}` : 'No request measured',
     subtitle2: input.subtitle2,
     icon: 'clock' as const,
-    // p95 drives the trend chip — more stable than p50 (catches tail-latency
-    // creep) without being as noisy as p99.
-    trendValue: input.p95_ms ?? undefined,
+    // The chip sits beside the P50 figure, so it follows P50.
+    trendValue: input.measured > 0 ? (input.p50_ms ?? undefined) : undefined,
     period: input.periodDays != null ? `${input.periodDays}d` : undefined,
   };
 }
@@ -69,6 +72,10 @@ export type ReliabilityInput = {
   /** Optional second subtitle line — same shape as `latencyCard`. */
   subtitle2?: string;
   periodDays?: number;
+  /** The failed requests' own list. */
+  href?: string;
+  /** The previous period's counts, when there is one to compare with. */
+  previous?: { requests: number; errors: number } | null;
 };
 
 export function reliabilityCard(input: ReliabilityInput) {
@@ -86,12 +93,16 @@ export function reliabilityCard(input: ReliabilityInput) {
     subtitle: subtitleParts.join(' · '),
     subtitle2: input.subtitle2,
     icon: 'reliability' as const,
-    valueColor: reliabilityColor(errorRate),
-    // Error count drives the trend chip — a rising arrow on a reliability
-    // tile signals "more errors than last refresh" (actionable), independent
-    // of the success-rate digit. No reading without traffic (the page passes
-    // placeholder zeros before its summary loads).
-    trendValue: input.totalRequests > 0 ? input.errorCount : undefined,
+    href: input.href,
+    valueColor: input.totalRequests > 0 ? reliabilityColor(errorRate) : undefined,
+    // The chip sits beside the success rate, so it follows it: down is worse.
+    // No reading without traffic (the page passes placeholder zeros before its
+    // summary loads).
+    trendValue: input.totalRequests > 0 ? successRate : undefined,
+    change: rateChange(
+      { part: input.totalRequests - input.errorCount, whole: input.totalRequests },
+      input.previous && { part: input.previous.requests - input.previous.errors, whole: input.previous.requests },
+    ),
     period: input.periodDays != null ? `${input.periodDays}d` : undefined,
   };
 }

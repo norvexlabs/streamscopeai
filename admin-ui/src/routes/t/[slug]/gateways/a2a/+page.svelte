@@ -14,6 +14,9 @@
   import EmptyState from '#lib/components/EmptyState.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
+  import Modal from '#lib/components/Modal.svelte';
+  import FormField from '#lib/components/forms/FormField.svelte';
+  import TextInput from '#lib/components/forms/TextInput.svelte';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import RawJsonBlock from '#lib/components/RawJsonBlock.svelte';
   import A2aAgentEditModal from '#lib/components/a2a/A2aAgentEditModal.svelte';
@@ -130,12 +133,24 @@
     void loadAgents();
   }
 
-  async function refreshCard(row: A2aAgentRow) {
+  /** A refresh whose card gives an address on another host: the gateway's words,
+   *  and the credential to enter again. */
+  let movedAgent = $state<{ row: A2aAgentRow; message: string } | null>(null);
+  let movedCredential = $state('');
+
+  async function refreshCard(row: A2aAgentRow, credential?: string) {
     refreshingId = row.id;
     const { error } = await adminApi.POST('/api/v1/admin/a2a/agents/{id}/actions/refresh-card', {
       params: { path: { id: row.id } },
+      body: { credential },
     });
     refreshingId = null;
+    if (extractErrorCode(error) === 'stored_secret_reentry_required') {
+      movedCredential = '';
+      movedAgent = { row, message: extractError(error) };
+      return;
+    }
+    movedAgent = null;
     if (error) {
       reportError(`Failed to refresh card for "${row.name}"`, error);
       return;
@@ -352,6 +367,23 @@
   onclose={() => (showModal = false)}
   onsaved={() => { showModal = false; void loadAgents(); }}
 />
+
+<Modal open={movedAgent !== null} title="The agent moved to another host" onclose={() => (movedAgent = null)} maxWidth="max-w-lg">
+  <div class="space-y-4">
+    <p class="text-sm text-(--text-secondary)">{movedAgent?.message}</p>
+    <FormField label="Credential" for="moved-credential">
+      <TextInput id="moved-credential" type="password" bind:value={movedCredential} />
+    </FormField>
+  </div>
+  {#snippet footer()}
+    <button onclick={() => (movedAgent = null)} class="px-4 py-2 text-sm text-(--text-secondary)">Cancel</button>
+    <button
+      onclick={() => movedAgent && refreshCard(movedAgent.row, movedCredential)}
+      disabled={!movedCredential || refreshingId !== null}
+      class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-sm font-medium disabled:opacity-50"
+    >Use this address</button>
+  {/snippet}
+</Modal>
 
 <ConfirmDialog
   open={pendingDelete !== null}

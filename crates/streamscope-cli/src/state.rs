@@ -273,6 +273,7 @@ pub enum GitTarget<'a> {
 /// certificates beside them are not its to judge).
 const GLOBAL_STATE: &[&str] = &[
     "hosts.json",
+    "hosts.json.lock",
     "tool-keys.json",
     "tool-keys.json.lock",
     "manifest.json",
@@ -586,6 +587,24 @@ pub fn keep_out_of_git(target: GitTarget, what: &str, remedy: &str, left_to_giti
             Ok(())
         }
     }
+}
+
+/// Hold `file` (a `….json` of the CLI's) against the other `ssai` commands of
+/// this computer until the returned handle drops: an exclusive lock on
+/// `….json.lock` beside it, since the file itself is replaced when written.
+pub fn lock_beside(file: &Path) -> Result<std::fs::File> {
+    let path = file.with_extension("json.lock");
+    if let Some(dir) = path.parent() {
+        ensure_dir(dir)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    lock.lock().with_context(|| format!("lock {}", path.display()))?;
+    Ok(lock)
 }
 
 /// Keep the CLI's global state directory — sign-in tokens, the device's
@@ -1500,17 +1519,7 @@ impl ToolKeys {
         // Read-modify-write under an exclusive lock: another `provision`/`sync`
         // running at the same time may record a key, and rewriting a stale copy
         // would drop that key's only plaintext. The lock is released on drop.
-        let lock_path = Self::path()?.with_extension("json.lock");
-        if let Some(dir) = lock_path.parent() {
-            ensure_dir(dir)?;
-        }
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .with_context(|| format!("open {}", lock_path.display()))?;
-        lock.lock().with_context(|| format!("lock {}", lock_path.display()))?;
+        let _held = lock_beside(&Self::path()?)?;
         // A store that does not PARSE (a bad write) is set aside as `.corrupt`
         // and started afresh, so one bad write does not stop reuse for good; a
         // read error is returned — a transient one must not drop every key.

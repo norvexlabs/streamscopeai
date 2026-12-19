@@ -14,6 +14,7 @@
   import Tabs from '#lib/components/Tabs.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
+  import SandboxRequirementEditor from '#lib/components/clients/SandboxRequirementEditor.svelte';
   import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
   import AttachmentsEditor from '#lib/components/destinations/AttachmentsEditor.svelte';
   import DefaultImageEditor from '#lib/components/clients/DefaultImageEditor.svelte';
@@ -83,9 +84,10 @@
     lists = all.data?.items ?? [];
   }
 
-  async function update(body: Body, done: string) {
+  /** Saves one change; whether it was saved. */
+  async function update(body: Body, done: string): Promise<boolean> {
     const id = shown.key;
-    if (loading || saving || !id) return;
+    if (loading || saving || !id) return false;
     const visit = shown.visit;
     saving = true;
     const { data, error } = await adminApi.PATCH('/api/v1/admin/profiles/{id}/client-access', {
@@ -94,13 +96,14 @@
     });
     saving = false;
     // The view has moved on: this answer is an earlier visit's content.
-    if (!shown.isCurrent(visit)) return;
+    if (!shown.isCurrent(visit)) return !error;
     if (error) {
       toast.error('Failed to save the profile', { body: extractError(error), code: extractErrorCode(error) ?? undefined });
-      return;
+      return false;
     }
     if (data) shown.land(visit, data);
     toast.success(done);
+    return true;
   }
 
   function setOffered(id: string, on: boolean) {
@@ -315,6 +318,13 @@
         onsave={(next) => update({ presets: next }, 'Network presets saved')}
       />
     {/key}
+    {#key `${shown.key}:${JSON.stringify(content.settings)}`}
+      <SandboxRequirementEditor
+        settings={content.settings}
+        disabled={saving}
+        onsave={(settings) => update({ settings }, 'Sandbox setting saved')}
+      />
+    {/key}
     <div class="rounded-lg border border-(--border) bg-(--bg-card) px-5 divide-y divide-(--border)">
       <ToggleSetting
         label="Let developers add their own network profiles"
@@ -324,10 +334,10 @@
         onValueChange={(v: boolean) => update({ settings: { local_profiles: v } }, 'Sandbox setting saved')}
       />
       <ToggleSetting
-        label="Require the sandbox"
-        description="Refuse `ssai run --sandbox off` in the workspaces on this profile. On Windows a developer first runs `ssai sandbox setup` once. A guard against mistakes on a developer's machine, not against its owner."
+        label="Refuse `ssai run --sandbox off`"
+        description="`ssai run` starts a tool only in a sandbox in the workspaces on this profile; always on while the mode above is Enforce. On Windows a developer first runs `ssai sandbox setup` once. A guard against mistakes on a developer's machine, not against its owner."
         value={content.settings.require_sandbox}
-        disabled={saving}
+        disabled={saving || content.settings.requirement === 'enforce'}
         onValueChange={(v: boolean) => update({ settings: { require_sandbox: v } }, 'Sandbox setting saved')}
       />
       <ToggleSetting

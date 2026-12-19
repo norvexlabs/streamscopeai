@@ -2,9 +2,10 @@
   import type { ProxyDashboardData } from '#lib/api-types.js';
   import { drillLink } from '#lib/drillLinks.svelte.js';
   import { adminApi } from '#lib/api-client.js';
-  import { formatCount } from '#lib/formatters.js';
-  import { currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
+  import { formatCount, formatShare, formatSpend, formatTokens } from '#lib/formatters.js';
+  import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { LatestRead, readFailure } from '#lib/latestRead.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import ProtocolCard from '#lib/components/dashboard/ProtocolCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
@@ -56,19 +57,24 @@
     }
   }
 
+  const reads = new LatestRead();
+  let error = $state('');
   async function loadDashboard() {
     loading = true;
-    const res = await adminApi.GET('/api/v1/admin/analytics/proxy', {
-      params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-    });
-    data = res.data ?? null;
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
+    const settled = reads.begin(query);
+    const res = await adminApi.GET('/api/v1/admin/analytics/proxy', { params: { query } });
+    const read = settled();
+    if (!read) return;
+    data = read.settle(res.data, data, null);
+    error = readFailure([res], read.kept);
     loading = false;
   }
 
   usePeriodicLoad(loadDashboard);
 </script>
 
-<DashboardScaffold title="Proxy" subtitle="Per-protocol throughput and translation pairs">
+<DashboardScaffold {error} title="Proxy" subtitle="Which protocols clients speak, what each costs, and what the gateway translates">
   <!-- Per-protocol metric cards -->
   <MetricGrid class="mb-8">
     <!-- Placeholders on the first load only: a refresh keeps the real cards,
@@ -79,12 +85,13 @@
       {/each}
     {:else if data}
       {#each data.protocol_stats as proto (proto.api_version)}
-        {@const errRate = proto.inbound_count > 0 ? (proto.error_count / proto.inbound_count) * 100 : 0}
         <ProtocolCard
           label={protocolLabel(proto.api_version)}
           inbound={formatCount(proto.inbound_count)}
           outbound={formatCount(proto.outbound_count)}
-          subtitle={`${errRate.toFixed(1)}% errors`}
+          period={`${consoleScope.periodDays}d`}
+          subtitle={`${formatSpend(proto.spend)} · ${formatTokens(proto.total_tokens)} tok`}
+          subtitle2={proto.inbound_count > 0 ? `${formatShare(proto.error_count, proto.inbound_count)} errors` : 'No requests'}
           icon={protocolIcon(proto.api_version)}
           iconTone={protocolTone(proto.api_version)}
           href={drillLink(proto.drill_down)}
@@ -100,11 +107,12 @@
         title="Protocol Translation"
         emptyMessage="No cross-protocol translations"
         items={translation.pairs}
-        maxValue={translation.total_translated}
-        getRow={(pair, max) => ({
+        period={consoleScope.periodDays}
+        getKey={(pair) => `${pair.from_protocol}>${pair.to_protocol}`}
+        getValue={(pair) => pair.count}
+        getRow={(pair) => ({
           label: `${protocolLabel(pair.from_protocol)} → ${protocolLabel(pair.to_protocol)}`,
           value: formatCount(pair.count),
-          percent: max > 0 ? (pair.count / max) * 100 : 0,
           barColor: 'var(--accent)',
         })}
       >

@@ -1141,6 +1141,10 @@ struct MediaErrorAuditCtx<'a> {
     /// The key's workspace once authenticated; nil before.
     workspace_id: uuid::Uuid,
     key_id: Option<uuid::Uuid>,
+    provenance: crate::auth::provenance::Provenance,
+    /// The tenant's accounting currency once authenticated: what any cost on the
+    /// row is in, and the one currency its group of rows should hold.
+    currency: crate::pricing::Currency,
     model_requested: &'a str,
     model_used: Option<&'a str>,
     provider: Option<&'a str>,
@@ -1164,8 +1168,10 @@ async fn send_media_error_audit(state: &AppState, ctx: &MediaErrorAuditCtx<'_>, 
         ctx.tenant_id,
         ctx.workspace_id,
         ctx.key_id,
+        ctx.currency,
         error,
     );
+    record.provenance = ctx.provenance.record().or(record.provenance);
     record.model_requested = ctx.model_requested.to_string();
     if let Some(m) = ctx.model_used {
         record.model_used = m.to_string();
@@ -1284,6 +1290,8 @@ async fn media_handler_inner(
         tenant_id: uuid::Uuid::from_u128(1), // SYSTEM default for pre-auth errors
         workspace_id: uuid::Uuid::nil(),
         key_id: None,
+        provenance: Default::default(),
+        currency: crate::pricing::Currency::USD,
         model_requested: "",
         model_used: None,
         provider: None,
@@ -1323,6 +1331,8 @@ async fn media_handler_inner(
     err_ctx.tenant_id = ctx.user.tenant_id;
     err_ctx.workspace_id = ctx.user.workspace_id;
     err_ctx.key_id = ctx.user.key_id;
+    err_ctx.provenance = ctx.user.provenance;
+    err_ctx.currency = ctx.config.pricing.accounting_currency;
 
     // --- Rate limit (RPM only for media) — no-op unless a cap is configured ---
     if let Err(e) = crate::middleware::rate_limit::check_rate_limit(&ctx.user, &state.usage, crate::middleware::rate_limit::RateSurface::Llm) {
@@ -1763,6 +1773,9 @@ async fn media_handler_inner(
         tenant_id: ctx.user.tenant_id,
         workspace_id: ctx.user.workspace_id,
         key_id: ctx.user.key_id,
+        provenance: ctx.user.provenance.record(),
+        // A failed call books nothing, in the same currency as the rest.
+        cost_currency: ctx.config.pricing.accounting_currency,
         app_id: attr.app_id,
         user_agent: attr.user_agent,
         client_ip: attr.client_ip,
@@ -1992,6 +2005,10 @@ struct CatchallErrorAuditCtx {
     /// The key's workspace once authenticated; nil before.
     workspace_id: uuid::Uuid,
     key_id: Option<uuid::Uuid>,
+    provenance: crate::auth::provenance::Provenance,
+    /// The tenant's accounting currency once authenticated: what any cost on the
+    /// row is in, and the one currency its group of rows should hold.
+    currency: crate::pricing::Currency,
     path: String,
     method: String,
     /// The upstream the request was sent to, once it was.
@@ -2006,8 +2023,10 @@ async fn send_catchall_error_audit(state: &AppState, ctx: &CatchallErrorAuditCtx
         ctx.tenant_id,
         ctx.workspace_id,
         ctx.key_id,
+        ctx.currency,
         error,
     );
+    record.provenance = ctx.provenance.record().or(record.provenance);
     ctx.attempted.stamp(&mut record);
     record.badges = vec![crate::audit::AuditBadge::Catchall];
     record.catchall_path = Some(ctx.path.clone());
@@ -2095,6 +2114,8 @@ async fn catchall_handler_inner(
         tenant_id: uuid::Uuid::from_u128(1), // SYSTEM default for pre-auth errors
         workspace_id: uuid::Uuid::nil(),
         key_id: None,
+        provenance: Default::default(),
+        currency: crate::pricing::Currency::USD,
         path: canonical_path.clone(),
         method: method.to_string(),
         attempted: super::AttemptedUpstream::default(),
@@ -2128,6 +2149,20 @@ async fn catchall_handler_inner(
     err_ctx.tenant_id = ctx.user.tenant_id;
     err_ctx.workspace_id = ctx.user.workspace_id;
     err_ctx.key_id = ctx.user.key_id;
+    err_ctx.provenance = ctx.user.provenance;
+    err_ctx.currency = ctx.config.pricing.accounting_currency;
+
+    // A path the provider could read as another one is refused before any rule
+    // sees it.
+    let canonical_path = match crate::config::ForwardPath::parse(&canonical_path) {
+        Ok(path) => path,
+        Err(why) => {
+            let e = AppError::BadRequest(why.to_string());
+            send_catchall_error_audit(&state, &err_ctx, &e).await;
+            state.proxy_stats.inc_errors();
+            return Err(e);
+        }
+    };
 
     // --- Route policy check ---
     // A workspace key may reach several providers; pick the allowed provider
@@ -2181,7 +2216,7 @@ async fn catchall_handler_inner(
         }
     };
 
-    // --- Rate limit (RPM from policy or key default) — no-op unless capped ---
+    // --- Rate limit — no-op unless capped ---
     if let Err(e) = crate::middleware::rate_limit::check_rate_limit(&ctx.user, &state.usage, crate::middleware::rate_limit::RateSurface::Llm) {
         send_catchall_error_audit(&state, &err_ctx, &e).await;
         state.proxy_stats.inc_errors();
@@ -2273,7 +2308,7 @@ async fn catchall_handler_inner(
     // A sign-in pass-through serves model requests only: no forwarded path
     // reaches it, whatever its route policy says.
     let resolved = resolved.and_then(|r| match r.4.sign_in() {
-        Some(backend) => Err(super::client::sign_in_unserved(backend, &canonical_path)),
+        Some(backend) => Err(super::client::sign_in_unserved(backend, canonical_path.as_str())),
         None => Ok(r),
     });
     let (upstream_url, upstream_api_key, upstream_server_id, target_has_stored_cred, transport, endpoint_id) =
@@ -2388,6 +2423,8 @@ async fn catchall_handler_inner(
         tenant_id: ctx.user.tenant_id,
         workspace_id: ctx.user.workspace_id,
         key_id: ctx.user.key_id,
+        provenance: ctx.user.provenance.record(),
+        cost_currency: ctx.config.pricing.accounting_currency,
         app_id: attr.app_id,
         // How the app was named and the evidence it was named from.
         detection_method: attr.detection_method,
@@ -2398,7 +2435,7 @@ async fn catchall_handler_inner(
         latency_total_ms,
         latency_ttft_ms: latency_total_ms,
         badges: vec![crate::audit::AuditBadge::Catchall],
-        catchall_path: Some(canonical_path.clone()),
+        catchall_path: Some(canonical_path.to_string()),
         catchall_method: Some(method.to_string()),
         upstream_server_id: upstream_server_id
             .as_deref()
@@ -3055,18 +3092,21 @@ data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3}}\n\n",
 
     // ── Route policy matching tests ──
 
+    fn forward_path(path: &str) -> crate::config::ForwardPath {
+        crate::config::ForwardPath::parse(path).unwrap()
+    }
+
     #[test]
     fn route_policy_exact_match() {
         let policy = crate::config::RoutePolicy {
             path_pattern: "/v1/completions".to_string(),
             enabled: true,
-            rate_limit_rpm: None,
             max_body_bytes: 1024,
             audit_body: false,
         };
-        assert!(policy.matches("/v1/completions"));
-        assert!(!policy.matches("/v1/completions/extra"));
-        assert!(!policy.matches("/v1/complete"));
+        assert!(policy.matches(&forward_path("/v1/completions")));
+        assert!(!policy.matches(&forward_path("/v1/completions/extra")));
+        assert!(!policy.matches(&forward_path("/v1/complete")));
     }
 
     #[test]
@@ -3074,14 +3114,13 @@ data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3}}\n\n",
         let policy = crate::config::RoutePolicy {
             path_pattern: "/v1/batches/*".to_string(),
             enabled: true,
-            rate_limit_rpm: None,
             max_body_bytes: 1024,
             audit_body: false,
         };
-        assert!(policy.matches("/v1/batches/123"));
-        assert!(policy.matches("/v1/batches/123/cancel"));
-        assert!(!policy.matches("/v1/batches"));  // No trailing slash
-        assert!(!policy.matches("/v1/batch/123"));
+        assert!(policy.matches(&forward_path("/v1/batches/123")));
+        assert!(policy.matches(&forward_path("/v1/batches/123/cancel")));
+        assert!(!policy.matches(&forward_path("/v1/batches")));  // No trailing slash
+        assert!(!policy.matches(&forward_path("/v1/batch/123")));
     }
 
     #[test]
@@ -3089,11 +3128,10 @@ data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3}}\n\n",
         let policy = crate::config::RoutePolicy {
             path_pattern: "/v1/completions".to_string(),
             enabled: false,
-            rate_limit_rpm: None,
             max_body_bytes: 1024,
             audit_body: false,
         };
-        assert!(!policy.matches("/v1/completions"));
+        assert!(!policy.matches(&forward_path("/v1/completions")));
     }
 
     #[test]
@@ -3102,27 +3140,25 @@ data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3}}\n\n",
             crate::config::RoutePolicy {
                 path_pattern: "/v1/batches/*".to_string(),
                 enabled: true,
-                rate_limit_rpm: Some(10),
                 max_body_bytes: 1024,
                 audit_body: false,
             },
             crate::config::RoutePolicy {
                 path_pattern: "/v1/files".to_string(),
                 enabled: true,
-                rate_limit_rpm: Some(30),
                 max_body_bytes: 2048,
                 audit_body: true,
             },
         ];
-        let p = crate::config::find_matching_policy(&policies, "/v1/batches/abc");
+        let p = crate::config::find_matching_policy(&policies, &forward_path("/v1/batches/abc"));
         assert!(p.is_some());
-        assert_eq!(p.unwrap().rate_limit_rpm, Some(10));
+        assert_eq!(p.unwrap().max_body_bytes, 1024);
 
-        let p2 = crate::config::find_matching_policy(&policies, "/v1/files");
+        let p2 = crate::config::find_matching_policy(&policies, &forward_path("/v1/files"));
         assert!(p2.is_some());
-        assert_eq!(p2.unwrap().rate_limit_rpm, Some(30));
+        assert_eq!(p2.unwrap().max_body_bytes, 2048);
 
-        let p3 = crate::config::find_matching_policy(&policies, "/v1/unknown");
+        let p3 = crate::config::find_matching_policy(&policies, &forward_path("/v1/unknown"));
         assert!(p3.is_none());
     }
 }

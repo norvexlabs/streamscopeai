@@ -440,8 +440,8 @@ pub async fn provision_agent_key(conn: &mut Scoped) -> Result<(), String> {
     let key_prefix = &virtual_key[..std::cmp::min(12, virtual_key.len())];
 
     sqlx::query(
-        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, name, key_hash, key_prefix) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, name, key_hash, key_prefix, minted_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'admin')",
     )
     .bind(uuid::Uuid::new_v4())
     .bind(tenant_id)

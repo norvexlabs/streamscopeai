@@ -307,6 +307,29 @@ pub(crate) async fn update_auth_config(
             .code(ApiErrorCode::OidcIssuerRequiresHttps));
     }
 
+    // The row stays held from this check to the write: another edit may bring a
+    // secret for an issuer of its own in between.
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("update auth config begin: {e}");
+        ApiError::internal("failed to update auth config")
+    })?;
+    if let Some(Some(issuer)) = req.oidc_issuer_url.as_ref()
+        && !issuer.is_empty()
+    {
+        let stored: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT oidc_issuer_url, encrypted_oidc_client_secret IS NOT NULL FROM tenant_auth_configs \
+             WHERE tenant_id = current_tenant_id() FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!("update auth config read: {e}");
+            ApiError::internal("failed to update auth config")
+        })?;
+        let (home, has_secret) = stored.unwrap_or_default();
+        super::stored_secret::require_reentry(home.as_deref(), issuer, has_secret, req.oidc_client_secret.is_some())?;
+    }
+
     let groups_claim = claim_name("oidc_groups_claim", req.oidc_groups_claim.as_ref())?;
     let email_claim = claim_name("oidc_email_claim", req.oidc_email_claim.as_ref())?;
     if let Some(mode) = req.oidc_response_mode.as_deref()
@@ -399,7 +422,7 @@ pub(crate) async fn update_auth_config(
     .bind(DEFAULT_GROUPS_CLAIM)
     .bind(DEFAULT_EMAIL_CLAIM)
     .bind(RESPONSE_MODE_QUERY)
-    .execute(db.conn())
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         // `chk_oidc_email_claim_needs_opt_in`: a claim other than `email` carries
@@ -414,6 +437,10 @@ pub(crate) async fn update_auth_config(
             .code(ApiErrorCode::ValidationFailed);
         }
         tracing::error!("update auth config: {e}");
+        ApiError::internal("failed to update auth config")
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("update auth config commit: {e}");
         ApiError::internal("failed to update auth config")
     })?;
 

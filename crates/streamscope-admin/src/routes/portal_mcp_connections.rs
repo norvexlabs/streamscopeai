@@ -12,9 +12,12 @@
 //! - `POST /portal/mcp/connections/{upstream_id}/actions/connect` — generate
 //!   a PKCE-protected authorization URL + persist a `mcp_pending_authorizations`
 //!   row.
-//! - `GET  /portal/mcp/connections/oauth/callback` — exchange the OAuth `code`
-//!   for tokens, encrypt + UPSERT into `mcp_user_credentials`, redirect back
-//!   to the tenant-prefixed portal connections page.
+//! - `GET  /portal/mcp/connections/oauth/callback` — the address registered at
+//!   the provider: hands its answer to the tenant-prefixed portal connections
+//!   page and changes nothing.
+//! - `POST /portal/mcp/connections/actions/complete` — that page, as the signed-in
+//!   user: exchange the OAuth `code` for tokens, encrypt + UPSERT into
+//!   `mcp_user_credentials`. Only the user who started the connection completes it.
 //! - `POST /portal/mcp/connections/{upstream_id}/actions/revoke` — delete
 //!   the user's stored credential (best-effort revocation_endpoint call) and
 //!   filled inputs.
@@ -664,7 +667,7 @@ pub async fn connect_init(
     };
 
     // The callback is a machine-shaped `/api/v1/*` endpoint (no portal
-    // session — tenant context rides the `state` parameter), so the
+    // session — the tenant rides the `state` parameter), so the
     // registered redirect URI MUST live on the API origin: on split-vhost
     // deploys the UI origin never routes `/api/v1/*`.
     let origins = crate::tenant_public_url::resolve_oauth_discovery_origins(
@@ -732,73 +735,51 @@ struct UpstreamConnectRow {
 }
 
 // ===========================================================================
-// CALLBACK — exchange code, store credential, redirect
+// CALLBACK — hand the provider's answer to the portal page
 // ===========================================================================
 
-/// OAuth provider redirects here after user consent. The handler:
-///   1. validates the `state` (binds to the requesting user + upstream),
-///   2. exchanges the `code` at the IdP token endpoint with the PKCE verifier,
-///   3. encrypts + UPSERTs into `mcp_user_credentials`,
-///   4. deletes the pending row,
-///   5. redirects the browser to `/portal/t/<slug>/mcp/connections?connected=...`.
+/// The provider redirects the browser here after consent. The browser carries
+/// no portal session on this path, so nothing says who it belongs to: someone
+/// can start a connection and have another person consent to it. The answer is
+/// therefore only handed to the portal page, which finishes as the signed-in
+/// user ([`complete_connection`]).
 ///
-/// On any failure, the user is redirected to the connections page with
-/// `?error=<short-code>` so the portal UI can show a toast.
+/// It travels in the URL's fragment, which a browser sends to no server: the
+/// code reaches no access log and no `Referer`.
 #[utoipa::path(
     get,
     path = "/api/v1/portal/mcp/connections/oauth/callback",
     tag = "Portal MCP",
     params(OauthCallbackQuery),
     responses(
-        (status = 302, description = "Redirect to /portal/t/<slug>/mcp/connections with success or error code"),
+        (status = 302, description = "Redirect to /portal/t/<slug>/mcp/connections, with the provider's answer in the fragment or an error in the query"),
         (status = 400, description = "Invalid state / missing code", body = ApiErrorResponse),
     ),
-    // Public — IdP redirects the browser here without a portal session;
-    // tenant scoping is decoded from the state nonce.
+    // Public — the provider redirects the browser here; the tenant is decoded
+    // from the state.
 )]
 pub async fn oauth_callback(
     State(state): State<Arc<AdminState>>,
     Query(q): Query<OauthCallbackQuery>,
 ) -> Result<Redirect, ApiError> {
-    // The state encodes tenant_id (hex simple-form, 32 chars, no dashes)
-    // followed by `.` and a random nonce. Decode the prefix first so the
-    // post-callback redirect resolves through the tenant's `admin_public_url`
-    // (per-tenant override or SYSTEM default). Without `state` we have no
-    // tenant context — return a hard 400 instead of redirecting blindly.
-    //
-    // Security model: `state` is an opaque join key into
-    // `mcp_pending_authorizations`. The `<tenant_simple>.<nonce>` prefix is a
-    // tenant disambiguator (so we can pick the right `TenantConn` without first
-    // doing a global lookup), NOT a security boundary — forging the prefix
-    // alone is harmless because the join requires the unguessable nonce.
-    //
-    // Single use is enforced by the atomic claim below (`UPDATE … WHERE
-    // consumed_at IS NULL … RETURNING`), which runs before the row is used for
-    // anything — so a leaked `state` (e.g. via referer from the IdP page) is
-    // spendable at most once, and only inside its `mcp_oauth_pending_ttl_secs`
-    // window. Treat the full `state` as a single-use credential: do not log it
-    // and do not expose it in error redirects.
+    // `<tenant_simple>.<nonce>`: the prefix says whose portal to go to and
+    // grants nothing. Never logged: the whole value is a single-use credential.
     let oauth_state = q
         .state
-        .clone()
         .ok_or_else(|| ApiError::bad_request("missing state").code(ApiErrorCode::ValidationFailed))?;
-    let (tenant_prefix, _) = oauth_state.split_once('.').ok_or_else(|| {
-        ApiError::bad_request("invalid state format")
-            .code(ApiErrorCode::McpPendingAuthorizationInvalid)
-    })?;
-    let tenant_id = Uuid::parse_str(tenant_prefix).map_err(|_| {
-        ApiError::bad_request("invalid tenant in state")
-            .code(ApiErrorCode::McpPendingAuthorizationInvalid)
-    })?;
+    let invalid = || {
+        ApiError::bad_request("invalid state").code(ApiErrorCode::McpPendingAuthorizationInvalid)
+    };
+    let (tenant_prefix, _) = oauth_state.split_once('.').ok_or_else(invalid)?;
+    let tenant_id = Uuid::parse_str(tenant_prefix).map_err(|_| invalid())?;
     let admin_origin = crate::tenant_public_url::resolve_public_url(
         &state.db,
         tenant_id,
         crate::tenant_public_url::PublicUrlKey::Admin,
     )
     .await?;
-    // The browser redirect must land under the tenant-prefixed portal path —
-    // the path-scoped `portal_session` cookie only travels under
-    // `/portal/t/<slug>`. The browser arrives here without a session.
+    // Under the tenant prefix: the path-scoped `portal_session` cookie travels
+    // nowhere else.
     let tenant_slug: String =
         sqlx::query_scalar("SELECT slug FROM tenants WHERE id = $1 AND is_active = true")
             .bind(tenant_id)
@@ -808,10 +789,7 @@ pub async fn oauth_callback(
                 tracing::error!("oauth_callback tenant slug lookup: {e}");
                 ApiError::internal("internal error")
             })?
-            .ok_or_else(|| {
-                ApiError::bad_request("invalid tenant in state")
-                    .code(ApiErrorCode::McpPendingAuthorizationInvalid)
-            })?;
+            .ok_or_else(invalid)?;
     let portal_url = format!("{admin_origin}/portal/t/{tenant_slug}/mcp/connections");
 
     if let Some(err) = q.error {
@@ -824,48 +802,84 @@ pub async fn oauth_callback(
     let code = q
         .code
         .ok_or_else(|| ApiError::bad_request("missing code").code(ApiErrorCode::ValidationFailed))?;
+    let mut answer = format!("state={}&code={}", urlencode(&oauth_state), urlencode(&code));
+    if let Some(iss) = q.iss {
+        answer.push_str(&format!("&iss={}", urlencode(&iss)));
+    }
+    Ok(Redirect::to(&format!("{portal_url}#{answer}")))
+}
 
-    // Use a tenant-scoped DB session — the callback isn't bound to a portal
-    // session yet (the browser arrived via IdP redirect), so we acquire one
-    // with the tenant_id we just decoded from the state token.
-    let mut db = crate::db::tenant::TenantConn::acquire(
-        &state.db,
-        crate::db::tenant::TenantId::from_credential(tenant_id),
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!("oauth_callback acquire tenant db: {e}");
-        ApiError::internal("failed to scope tenant")
-    })?;
+// ===========================================================================
+// COMPLETE — exchange the code and store the credential
+// ===========================================================================
+
+#[derive(Deserialize, ToSchema)]
+pub struct PortalCompleteConnection {
+    /// The `state` the provider returned.
+    pub state: String,
+    /// The authorization code the provider returned.
+    pub code: String,
+    /// The issuer the provider named, when it named one (RFC 9207).
+    #[serde(default)]
+    pub iss: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PortalConnectionCompleted {
+    pub upstream_server_id: Uuid,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/portal/mcp/connections/actions/complete",
+    tag = "Portal MCP",
+    operation_id = "portal_complete_mcp_connection",
+    request_body = PortalCompleteConnection,
+    responses(
+        (status = 200, description = "The caller's account is connected", body = PortalConnectionCompleted),
+        (status = 400, description = "The state is unknown, spent, expired or another user's, or the provider's identity does not match", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 502, description = "The provider refused the code", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn complete_connection(
+    mut db: TenantConn,
+    Extension(user): Extension<PortalUser>,
+    Json(body): Json<PortalCompleteConnection>,
+) -> Result<Json<PortalConnectionCompleted>, ApiError> {
     // CLAIM the row rather than read it: one statement marks it consumed and
-    // hands back its contents, so a `state` is spendable exactly once. Two
-    // concurrent callbacks race on the same UPDATE and only one sees a row —
-    // and because the claim happens here rather than on the success path, an
-    // exchange that FAILS below cannot be replayed for the rest of the TTL.
-    // Expiry is folded into the predicate, so a stale row simply doesn't match.
+    // hands back its contents, so a `state` is spendable exactly once, and an
+    // exchange that fails below cannot be replayed. The user is part of the
+    // claim: another user's attempt neither completes the connection nor
+    // spends it.
     let pending: PendingRow = sqlx::query_as::<_, PendingRow>(
         r#"UPDATE mcp_pending_authorizations
               SET consumed_at = NOW()
             WHERE state = $1
+              AND user_id = $2
               AND consumed_at IS NULL
               AND expires_at > NOW()
         RETURNING id, tenant_id, user_id, upstream_server_id, code_verifier, redirect_uri"#,
     )
-    .bind(&oauth_state)
+    .bind(&body.state)
+    .bind(user.user_id)
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
-        tracing::error!("oauth_callback claim pending: {e}");
+        tracing::error!("complete connection: claim pending: {e}");
         ApiError::internal("failed to validate state")
     })?
     .ok_or_else(|| {
-        ApiError::bad_request("invalid or expired state")
-            .code(ApiErrorCode::McpPendingAuthorizationInvalid)
+        ApiError::bad_request(
+            "this sign-in has expired, was already used, or was started by another user — start it again here",
+        )
+        .code(ApiErrorCode::McpPendingAuthorizationInvalid)
     })?;
 
     // Resolve upstream config so we can call the IdP token endpoint.
     let upstream: UpstreamConnectRowWithSecret = sqlx::query_as::<_, UpstreamConnectRowWithSecret>(
-        r#"SELECT id, oauth_issuer_url, oauth_token_url, oauth_client_id,
+        r#"SELECT id, upstream_url, oauth_issuer_url, oauth_token_url, oauth_client_id,
                   convert_from(encrypted_oauth_client_secret, 'UTF8') AS encrypted_oauth_client_secret,
                   COALESCE(oauth_default_scopes, ARRAY[]::TEXT[]) AS oauth_default_scopes
            FROM mcp_upstream_servers
@@ -875,7 +889,7 @@ pub async fn oauth_callback(
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
-        tracing::error!("oauth_callback upstream lookup: {e}");
+        tracing::error!("complete connection: upstream lookup: {e}");
         ApiError::internal("failed to load upstream")
     })?
     .ok_or_else(|| {
@@ -895,7 +909,7 @@ pub async fn oauth_callback(
     // is a URL, and `https://idp.example.com` and `https://idp.example.com/`
     // are the same authorization server written two ways. Anything beyond
     // that is a genuine difference and is refused.
-    if let Some(returned) = q.iss.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(returned) = body.iss.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let recorded = upstream
             .oauth_issuer_url
             .as_deref()
@@ -910,7 +924,7 @@ pub async fn oauth_callback(
             // Discovery fills the field in automatically.
             None => tracing::warn!(
                 upstream_id = %pending.upstream_server_id,
-                "oauth_callback: authorization server returned an iss but this upstream records no issuer URL; cannot validate it"
+                "complete connection: authorization server returned an iss but this upstream records no issuer URL; cannot validate it"
             ),
             Some(recorded)
                 if recorded.trim_end_matches('/') != returned.trim_end_matches('/') =>
@@ -918,12 +932,12 @@ pub async fn oauth_callback(
                 tracing::warn!(
                     upstream_id = %pending.upstream_server_id,
                     returned_iss = %returned,
-                    "oauth_callback: authorization response iss does not match the recorded issuer; refusing to redeem"
+                    "complete connection: authorization response iss does not match the recorded issuer; refusing to redeem"
                 );
-                return Ok(Redirect::to(&format!(
-                    "{portal_url}?error={}",
-                    urlencode("the authorization server's identity did not match the one configured for this connection")
-                )));
+                return Err(ApiError::bad_request(
+                    "the authorization server's identity did not match the one configured for this connection",
+                )
+                .code(ApiErrorCode::McpPendingAuthorizationInvalid));
             }
             Some(_) => {}
         }
@@ -967,7 +981,7 @@ pub async fn oauth_callback(
         token_url,
         client_id,
         client_secret.as_deref(),
-        &code,
+        &body.code,
         &pending.code_verifier,
         &pending.redirect_uri,
     )
@@ -975,10 +989,10 @@ pub async fn oauth_callback(
     let tokens = match exchange {
         Ok(t) => t,
         Err(detail) => {
-            tracing::warn!(error = %detail, "oauth_callback token exchange failed");
-            return Ok(Redirect::to(&format!(
-                "{portal_url}?error={}",
-                urlencode(&detail.chars().take(160).collect::<String>())
+            tracing::warn!(error = %detail, "complete connection: token exchange failed");
+            return Err(ApiError::bad_gateway(format!(
+                "the provider refused the sign-in: {}",
+                detail.chars().take(160).collect::<String>()
             )));
         }
     };
@@ -1013,16 +1027,26 @@ pub async fn oauth_callback(
             Some(upstream.oauth_default_scopes.join(" "))
         });
 
-    sqlx::query(
+    // Only for the server the code was exchanged with: an administrator may have
+    // changed it meanwhile, and the next refresh would hand these tokens to the new
+    // one. The shared lock orders this with that change, which deletes the tokens.
+    // `created_at` starts over with each connection: it is what tells a renewal of
+    // an earlier one apart (`McpUserCredential::connected_at`).
+    let stored = sqlx::query(
         r#"INSERT INTO mcp_user_credentials
                (tenant_id, user_id, upstream_server_id,
                 encrypted_access_token, encrypted_refresh_token, expires_at, scope, last_used_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+           SELECT $1, $2, u.id, $4, $5, $6, $7, NOW()
+             FROM (SELECT id FROM mcp_upstream_servers
+                    WHERE tenant_id = $1 AND id = $3 AND oauth_token_url = $8 AND oauth_client_id = $9
+                      AND upstream_url = $10
+                      FOR SHARE) u
            ON CONFLICT (tenant_id, user_id, upstream_server_id) DO UPDATE SET
                encrypted_access_token = EXCLUDED.encrypted_access_token,
                encrypted_refresh_token = EXCLUDED.encrypted_refresh_token,
                expires_at = EXCLUDED.expires_at,
                scope = EXCLUDED.scope,
+               created_at = NOW(),
                updated_at = NOW(),
                last_used_at = NOW()"#,
     )
@@ -1033,12 +1057,19 @@ pub async fn oauth_callback(
     .bind(encrypted_refresh)
     .bind(tokens.expires_at)
     .bind(scope)
+    .bind(token_url)
+    .bind(client_id)
+    .bind(&upstream.upstream_url)
     .execute(db.conn())
     .await
     .map_err(|e| {
-        tracing::error!("oauth_callback upsert credential: {e}");
+        tracing::error!("complete connection: upsert credential: {e}");
         ApiError::internal("failed to store credential")
     })?;
+    if stored.rows_affected() == 0 {
+        return Err(ApiError::bad_request("this server's sign-in settings changed meanwhile — start the sign-in again")
+            .code(ApiErrorCode::McpPendingAuthorizationInvalid));
+    }
 
     // Tidy-up only — the claim above already made this row unusable. Best
     // effort: the expiry sweeper reaps anything left behind.
@@ -1047,11 +1078,7 @@ pub async fn oauth_callback(
         .execute(db.conn())
         .await;
 
-
-    Ok(Redirect::to(&format!(
-        "{portal_url}?connected={}",
-        pending.upstream_server_id
-    )))
+    Ok(Json(PortalConnectionCompleted { upstream_server_id: pending.upstream_server_id }))
 }
 
 /// Build the upstream authorization URL for the code flow.
@@ -1107,6 +1134,7 @@ struct PendingRow {
 
 #[derive(sqlx::FromRow)]
 struct UpstreamConnectRowWithSecret {
+    upstream_url: String,
     #[allow(dead_code)]
     id: Uuid,
     /// The authorization server this connection was configured against.
@@ -1127,8 +1155,8 @@ struct ExchangedTokens {
 
 /// Exchange the authorization code for the user's tokens.
 ///
-/// Every error this returns is surfaced to the user in a redirect query
-/// parameter, so it must never carry a live credential —
+/// Every error this returns is shown to the user, so it must never carry a live
+/// credential —
 /// `classify_token_error` redacts the code and the client secret out of
 /// anything the IdP echoed back.
 async fn exchange_code_for_tokens(
@@ -1279,8 +1307,10 @@ pub async fn revoke_connection(
                 .and_then(|ct| streamscope_core::crypto::decrypt(ct, &key).ok());
             // Fresh CA read for the same per-replica reason as the exchange.
             crate::custom_ca::refresh_from_conn(db.conn()).await;
-            // Best-effort, fire-and-forget — RFC 7009 says servers MAY ignore.
-            let _ = call_revoke(url, cid, secret.as_deref(), &refresh_token).await;
+            // Best effort: the local credential goes whatever the provider says.
+            if let Err(e) = call_revoke(url, cid, secret.as_deref(), &refresh_token).await {
+                tracing::warn!(%upstream_id, "the provider did not revoke a disconnected account's token: {e}");
+            }
         }
     }
 
@@ -1366,13 +1396,16 @@ async fn call_revoke(
         .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    let _ = http
+    let answer = http
         .post(url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if !answer.status().is_success() {
+        return Err(format!("the provider answered {}", answer.status()));
+    }
     Ok(())
 }
 

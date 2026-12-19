@@ -971,36 +971,16 @@ impl ApiRequest {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|t| {
-                    let server_type = if t.r#type != "function" && !t.r#type.is_empty() {
-                        Some(t.r#type.clone())
-                    } else {
-                        None
-                    };
-                    let name = match t.function_name() {
-                        Some(f) => f.to_string(),
-                        None => server_type.clone()?,
-                    };
-                    Some((name, server_type))
-                })
+                .filter(|t| t.function_name().is_some() || t.server_type().is_some())
+                .map(|t| (t.label().to_string(), t.server_type().map(String::from)))
                 .collect(),
             Self::Responses(req) => req
                 .tools
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|t| {
-                    let server_type = if t.r#type != "function" && !t.r#type.is_empty() {
-                        Some(t.r#type.clone())
-                    } else {
-                        None
-                    };
-                    let name = match t.function_name() {
-                        Some(f) => f.to_string(),
-                        None => server_type.clone()?,
-                    };
-                    Some((name, server_type))
-                })
+                .filter(|t| t.function_name().is_some() || t.server_type().is_some())
+                .map(|t| (t.label().to_string(), t.server_type().map(String::from)))
                 .collect(),
             Self::AnthropicMessages(req) => req
                 .tools
@@ -1148,114 +1128,88 @@ impl ApiRequest {
         serde_json::to_vec(&Value::Object(body)).ok().map(Bytes::from)
     }
 
-    /// Remove tools whose names match the predicate. Returns names of removed tools.
-    pub fn remove_tools(&mut self, should_remove: impl FnMut(&str) -> bool) -> Vec<String> {
+    /// Remove the tools the predicate names. It is asked about each by what it
+    /// is called and, for a tool the provider runs, its type
+    /// (`web_search_preview`): such a tool may declare no name, and a rule
+    /// reaches it by its type. Returns the names of the removed tools.
+    pub fn remove_tools(&mut self, should_remove: impl FnMut(&str, Option<&str>) -> bool) -> Vec<String> {
         self.walk_tool_removal(should_remove, true)
     }
 
     /// The names [`Self::remove_tools`] would remove with this predicate, read
     /// by the same walk and left in place — what an observing tool policy
     /// records, named exactly as enforcing it removes.
-    pub fn tools_remove_would_take(&mut self, should_remove: impl FnMut(&str) -> bool) -> Vec<String> {
+    pub fn tools_remove_would_take(&mut self, should_remove: impl FnMut(&str, Option<&str>) -> bool) -> Vec<String> {
         self.walk_tool_removal(should_remove, false)
     }
 
     /// One walk over the declarations for both: `apply` removes what the
     /// predicate names, otherwise it only lists it.
-    fn walk_tool_removal(&mut self, mut should_remove: impl FnMut(&str) -> bool, apply: bool) -> Vec<String> {
+    fn walk_tool_removal(
+        &mut self,
+        mut should_remove: impl FnMut(&str, Option<&str>) -> bool,
+        apply: bool,
+    ) -> Vec<String> {
         let mut removed = Vec::new();
+        // Whether an entry stays; one that goes is listed.
+        let mut keeps = |name: &str, server_type: Option<&str>| {
+            let take = should_remove(name, server_type);
+            if take {
+                removed.push(name.to_string());
+            }
+            !(take && apply)
+        };
         match self {
-            Self::ChatCompletions(req) => {
-                if let Some(tools) = &mut req.tools {
-                    let mut i = 0;
-                    while i < tools.len() {
-                        let name = tools[i].function_name().unwrap_or("");
-                        if should_remove(name) {
-                            removed.push(name.to_string());
-                            if apply {
-                                tools.remove(i);
-                            } else {
-                                i += 1;
-                            }
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    if apply && tools.is_empty() {
-                        req.tools = None;
+            Self::ChatCompletions(ChatCompletionsRequest { tools, extra, .. }) => {
+                if let Some(list) = tools {
+                    list.retain(|t| keeps(t.label(), t.server_type()));
+                    if apply && list.is_empty() {
+                        *tools = None;
                     }
                 }
+                // Chat turns the provider's own search on with a parameter, not
+                // with a tool.
+                extra.retain(|member, v| {
+                    member != "web_search_options" || v.is_null() || keeps("web_search", Some("web_search"))
+                });
             }
             Self::Responses(req) => {
-                if let Some(tools) = &mut req.tools {
-                    let mut i = 0;
-                    while i < tools.len() {
-                        let name = tools[i].function_name().unwrap_or("");
-                        if should_remove(name) {
-                            removed.push(name.to_string());
-                            if apply {
-                                tools.remove(i);
-                            } else {
-                                i += 1;
-                            }
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    if apply && tools.is_empty() {
+                if let Some(list) = &mut req.tools {
+                    list.retain(|t| keeps(t.label(), t.server_type()));
+                    if apply && list.is_empty() {
                         req.tools = None;
                     }
                 }
+                req.retain_input_tools(&mut keeps);
             }
-            Self::AnthropicMessages(req) => {
-                if let Some(tools) = &mut req.tools {
-                    let mut i = 0;
-                    while i < tools.len() {
-                        let name = tools[i].label();
-                        if should_remove(name) {
-                            removed.push(name.to_string());
-                            if apply {
-                                tools.remove(i);
-                            } else {
-                                i += 1;
-                            }
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    if apply && tools.is_empty() {
-                        req.tools = None;
+            Self::AnthropicMessages(MessagesRequest { tools, .. }) => {
+                if let Some(list) = tools {
+                    list.retain(|t| keeps(t.label(), t.server_type()));
+                    if apply && list.is_empty() {
+                        *tools = None;
                     }
                 }
             }
             Self::GoogleGemini(req) => {
-                if let Some(tools) = &mut req.tools {
-                    for tool in tools.iter_mut() {
-                        if let Some(decls) = &mut tool.function_declarations {
-                            let mut i = 0;
-                            while i < decls.len() {
-                                let name = decls[i].name.as_str();
-                                if should_remove(name) {
-                                    removed.push(name.to_string());
-                                    if apply {
-                                        decls.remove(i);
-                                    } else {
-                                        i += 1;
-                                    }
-                                } else {
-                                    i += 1;
-                                }
-                            }
+                if let Some(list) = &mut req.tools {
+                    for tool in list.iter_mut() {
+                        if let Some(declared) = &mut tool.function_declarations {
+                            declared.retain(|d| keeps(&d.name, None));
                         }
+                        // Each member of an entry is a built-in tool of its own.
+                        tool.extra.retain(|member, _| {
+                            let name = gemini::builtin_name(member);
+                            keeps(&name, Some(&name))
+                        });
                     }
-                    // Drop an entry whose declarations were all removed; a
-                    // built-in tool entry (`google_search`, …) declares no
-                    // functions and is not this pass's to remove.
+                    // Drop an entry that offers nothing any more.
                     if apply {
-                        tools.retain(|t| t.function_declarations.as_ref().is_none_or(|d| !d.is_empty()));
-                    }
-                    if apply && tools.is_empty() {
-                        req.tools = None;
+                        list.retain(|t| {
+                            !t.extra.is_empty() || t.function_declarations.as_ref().is_some_and(|d| !d.is_empty())
+                        });
+                        if list.is_empty() {
+                            req.tools = None;
+                        }
                     }
                 }
             }
@@ -1316,7 +1270,7 @@ impl ApiRequest {
                 req.parallel_tool_calls = None;
                 return;
             }
-            Self::Responses(req) if req.tools.is_none() => {
+            Self::Responses(req) if req.offers_no_tool() => {
                 req.tool_choice = None;
                 req.parallel_tool_calls = None;
                 return;
@@ -1336,7 +1290,12 @@ impl ApiRequest {
             }
             _ => {}
         }
-        let names_removed = |entry: &Value| wire_choice_name(entry).is_some_and(|n| removed.iter().any(|r| r == n));
+        // A choice forcing a provider-run tool names it by type alone.
+        let names_removed = |entry: &Value| {
+            wire_choice_name(entry)
+                .or_else(|| entry.get("type").and_then(Value::as_str))
+                .is_some_and(|n| removed.iter().any(|r| r == n))
+        };
         let retire = |choice: &mut Value, protocol: ApiVersion| {
             let none = || match protocol {
                 ApiVersion::AnthropicMessages => serde_json::json!({"type": "none"}),
@@ -2399,6 +2358,103 @@ fn responses_wire(req: &responses::ResponsesRequest) -> Result<Value, serde_json
     Ok(value)
 }
 
+    /// A block rule reaches every tool on every protocol: a function by its
+    /// name, a tool the provider runs by its type, which is all it declares. A
+    /// forced choice of a removed one goes with it.
+    #[test]
+    fn every_kind_of_tool_can_be_removed_on_every_protocol() {
+        use crate::api::sse::ApiVersion as V;
+        let input = serde_json::json!({"model": "m", "input": "hi"});
+        let chat = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let messages = serde_json::json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
+        let gemini = serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]});
+        let kept = |v: V| match v {
+            V::ChatCompletions => serde_json::json!({"type": "function", "function": {"name": "kept", "parameters": {}}}),
+            V::Responses => serde_json::json!({"type": "function", "name": "kept", "parameters": {}}),
+            V::AnthropicMessages => serde_json::json!({"name": "kept", "input_schema": {"type": "object"}}),
+            V::GoogleGemini => serde_json::json!({"functionDeclarations": [{"name": "kept"}]}),
+        };
+        let cases = [
+            (V::ChatCompletions, &chat, serde_json::json!({"type": "function", "function": {"name": "f", "parameters": {}}}), "f", None),
+            (V::ChatCompletions, &chat, serde_json::json!({"type": "custom", "custom": {"name": "c"}}), "c", None),
+            (V::ChatCompletions, &chat, serde_json::json!({"type": "web_search"}), "web_search", Some("web_search")),
+            (V::Responses, &input, serde_json::json!({"type": "function", "name": "f", "parameters": {}}), "f", None),
+            (V::Responses, &input, serde_json::json!({"type": "custom", "name": "c"}), "c", None),
+            (V::Responses, &input, serde_json::json!({"type": "web_search_preview"}), "web_search_preview", Some("web_search_preview")),
+            (V::Responses, &input, serde_json::json!({"type": "code_interpreter", "container": {"type": "auto"}}), "code_interpreter", Some("code_interpreter")),
+            (V::Responses, &input, serde_json::json!({"type": "file_search", "vector_store_ids": ["v"]}), "file_search", Some("file_search")),
+            (V::AnthropicMessages, &messages, serde_json::json!({"name": "f", "input_schema": {"type": "object"}}), "f", None),
+            (V::AnthropicMessages, &messages, serde_json::json!({"type": "web_search_20250305", "name": "web_search"}), "web_search", Some("web_search_20250305")),
+            (V::GoogleGemini, &gemini, serde_json::json!({"functionDeclarations": [{"name": "f"}]}), "f", None),
+            (V::GoogleGemini, &gemini, serde_json::json!({"googleSearch": {}}), "google_search", Some("google_search")),
+            (V::GoogleGemini, &gemini, serde_json::json!({"code_execution": {}}), "code_execution", Some("code_execution")),
+        ];
+        for (version, base, tool, name, server_type) in cases {
+            let mut body = base.clone();
+            body["tools"] = serde_json::json!([tool, kept(version)]);
+            let mut request = ApiRequest::parse(version, &bytes::Bytes::from(body.to_string())).unwrap();
+            let removed = request.remove_tools(|n, t| {
+                if n == "kept" {
+                    return false;
+                }
+                assert_eq!((n, t), (name, server_type), "{version:?}");
+                true
+            });
+            assert_eq!(removed, [name], "{version:?}");
+            let sent: Value = serde_json::from_slice(&request.serialize().unwrap()).unwrap();
+            assert_eq!(sent["tools"], serde_json::json!([kept(version)]), "{version:?} {name}");
+        }
+
+        // Offered outside `tools`: by a parameter on Chat, by an input item on
+        // Responses.
+        let mut search = ApiRequest::parse(V::ChatCompletions, &bytes::Bytes::from(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "web_search_options": {},
+        }).to_string())).unwrap();
+        assert_eq!(search.remove_tools(|n, t| n == "web_search" && t.is_some()), ["web_search"]);
+        let sent: Value = serde_json::from_slice(&search.serialize().unwrap()).unwrap();
+        assert!(sent.get("web_search_options").is_none());
+        let mut added = ApiRequest::parse(V::Responses, &bytes::Bytes::from(serde_json::json!({
+            "model": "m", "input": [
+                {"type": "additional_tools", "role": "developer", "tools": [{"type": "web_search"}, kept(V::Responses)]},
+                {"role": "user", "content": "hi"},
+            ],
+        }).to_string())).unwrap();
+        assert_eq!(added.remove_tools(|n, _| n == "web_search"), ["web_search"]);
+        let sent: Value = serde_json::from_slice(&added.serialize().unwrap()).unwrap();
+        assert_eq!(sent["input"][0]["tools"], serde_json::json!([kept(V::Responses)]));
+        // Grouped, beside a `content` member, and with a choice that still has a
+        // tool to govern.
+        let mut grouped = ApiRequest::parse(V::Responses, &bytes::Bytes::from(serde_json::json!({
+            "model": "m", "tool_choice": "none", "input": [
+                {"type": "additional_tools", "role": "developer", "content": "", "tools": [
+                    {"type": "namespace", "name": "mcp__web", "tools": [{"type": "function", "name": "web_fetch"}]},
+                    {"type": "namespace", "name": "mcp__x", "tools": [
+                        {"type": "function", "name": "web_fetch"}, {"type": "function", "name": "run"},
+                    ]},
+                ]},
+                {"role": "user", "content": "hi"},
+            ],
+        }).to_string())).unwrap();
+        assert_eq!(
+            grouped.remove_tools(|n, _| n.ends_with("__web_fetch")),
+            ["mcp__web__web_fetch", "mcp__x__web_fetch"]
+        );
+        let sent: Value = serde_json::from_slice(&grouped.serialize().unwrap()).unwrap();
+        assert_eq!(
+            sent["input"][0]["tools"],
+            serde_json::json!([{"type": "namespace", "name": "mcp__x", "tools": [{"type": "function", "name": "run"}]}])
+        );
+        assert_eq!(sent["tool_choice"], "none");
+
+        let mut forced = ApiRequest::parse(V::Responses, &bytes::Bytes::from(serde_json::json!({
+            "model": "m", "input": "hi", "tools": [{"type": "web_search_preview"}, kept(V::Responses)],
+            "tool_choice": {"type": "web_search_preview"},
+        }).to_string())).unwrap();
+        forced.remove_tools(|_, t| t.is_some());
+        let sent: Value = serde_json::from_slice(&forced.serialize().unwrap()).unwrap();
+        assert_eq!(sent["tool_choice"], "none");
+    }
+
 #[cfg(test)]
 mod tests {
     /// The listing walk names exactly what the removal removes, on every
@@ -2417,8 +2473,8 @@ mod tests {
             (crate::api::sse::ApiVersion::GoogleGemini, serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
                 "tools": [{"functionDeclarations": [{"name": "a"}, {"name": "b"}]}, {"googleSearch": {}}]})),
         ];
-        // Every name, the empty one a hosted tool reads as included.
-        for take in [|n: &str| n == "a", |n: &str| n.is_empty(), |_: &str| true] {
+        // By name, by being run by the provider, and every one.
+        for take in [|n: &str, _: Option<&str>| n == "a", |_: &str, t: Option<&str>| t.is_some(), |_: &str, _: Option<&str>| true] {
             for (version, body) in &bodies {
                 let parse = || ApiRequest::parse(*version, &bytes::Bytes::from(body.to_string())).unwrap();
                 let mut listed = parse();
@@ -2670,7 +2726,7 @@ mod tests {
         };
         assert_eq!(parse().tool_names(), ["shell"]);
         let mut req = parse();
-        assert_eq!(req.remove_tools(|n| n == "shell"), ["shell"]);
+        assert_eq!(req.remove_tools(|n, _| n == "shell"), ["shell"]);
         assert_eq!(req.tool_names(), Vec::<&str>::new());
 
         let mut odd = ApiRequest::parse(
@@ -2826,7 +2882,7 @@ mod tests {
             "tools": [{"type": "custom", "name": "apply_patch"}, {"type": "function", "name": "shell", "parameters": {}}],
             "tool_choice": {"type": "custom", "name": "apply_patch"},
         }));
-        assert_eq!(codex.remove_tools(|n| n == "apply_patch"), ["apply_patch"]);
+        assert_eq!(codex.remove_tools(|n, _| n == "apply_patch"), ["apply_patch"]);
         assert_eq!(codex.tool_names(), ["shell"]);
         assert_eq!(choice_of(&codex), serde_json::json!("none"));
 
@@ -2834,7 +2890,7 @@ mod tests {
             "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
             "tools": [{"googleSearch": {}}, {"functionDeclarations": [{"name": "bash"}]}],
         }));
-        gemini.remove_tools(|n| n == "bash");
+        gemini.remove_tools(|n, _| n == "bash");
         let body: serde_json::Value = serde_json::from_slice(&gemini.serialize().unwrap()).unwrap();
         assert_eq!(body["tools"].as_array().map(Vec::len), Some(1), "{body}");
         assert!(body["tools"][0].get("googleSearch").is_some(), "{body}");
@@ -2846,7 +2902,7 @@ mod tests {
             "tools": [{"googleSearch": {}}, {"functionDeclarations": [{"name": "bash"}]}],
             "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
         }));
-        configured.remove_tools(|n| n == "bash");
+        configured.remove_tools(|n, _| n == "bash");
         let body: serde_json::Value = serde_json::from_slice(&configured.serialize().unwrap()).unwrap();
         assert!(body.get("toolConfig").is_none(), "{body}");
         assert!(body["tools"][0].get("googleSearch").is_some(), "{body}");
@@ -2857,7 +2913,7 @@ mod tests {
             "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
             "tools": [{"function_declarations": [{"name": "bash"}, {"name": "read"}]}],
         }));
-        assert_eq!(snake.remove_tools(|n| n == "bash"), ["bash"]);
+        assert_eq!(snake.remove_tools(|n, _| n == "bash"), ["bash"]);
         assert_eq!(snake.tool_names(), ["read"]);
 
         // A built-in tool survives the domain round trip a substitution round
@@ -2902,7 +2958,7 @@ mod tests {
     /// call becomes "call nothing", an allowlist loses the entry.
     #[test]
     fn a_removed_tool_retires_the_choice_that_named_it() {
-        let blocked = |name: &str| name == "bash";
+        let blocked = |name: &str, _: Option<&str>| name == "bash";
         let mut forced = parsed(ApiVersion::ChatCompletions, serde_json::json!({
             "model": "m", "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}},

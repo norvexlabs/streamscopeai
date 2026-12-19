@@ -5,6 +5,130 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.44]
+
+### Added
+
+- **Ask for the sandbox** (Portal & clients, Sandbox tab): the gateway sees whether a request comes
+  from `ssai run` in a sandbox. **Observe** marks a request from outside, **Enforce** refuses it.
+  Each run gets its own short-lived key, tied to a recent sign-in. Service accounts are not asked.
+- Requests and Sessions: a request shows its **Run** (sandbox and system), and the badge **Outside
+  the sandbox** can be filtered.
+
+### Changed
+
+- A profile that required the sandbox now starts on Observe: nothing more is refused, and requests
+  from outside the sandbox are marked. **Require the sandbox** is now called **Refuse `ssai run
+  --sandbox off`**.
+- To use a key for each run, a developer runs `ssai update` and `ssai sync` once. An older `ssai`
+  keeps working where the mode is Off or Observe.
+
+## [2026.12.43]
+
+### Changed
+
+- **BREAKING** (MCP): the gateway issues `Mcp-Session-Id`; one a client made up is a 404. Open
+  sessions start again after the update. To group MCP calls with a conversation, send the
+  `X-Session-Id` of its model calls.
+- **BREAKING** (MCP): a key a manager or an administrator makes for a member no longer uses the
+  member's connected accounts. The member creates a key in the portal. Keys made before this version
+  keep working; the Keys page shows their maker as not recorded.
+- **BREAKING** (LLM): an OpenAI Responses request with an `mcp` tool is refused, as on Anthropic.
+  Connect the server through the gateway's MCP endpoint.
+- **BREAKING** (API): an automation key (`ak-`) cannot create automation keys. It still creates
+  gateway keys and rotates itself.
+- **BREAKING** (API): an MCP sign-in is completed by `POST
+  /api/v1/portal/mcp/connections/actions/complete`.
+- **BREAKING** (API): a forwarded path's `rate_limit_rpm` is gone. It was stored and never applied.
+  A forwarded-path pattern must be a path under `/v1/`.
+- A provider that redirects to another host is refused. Set the server's URL to the address it
+  redirects to. Still followed: http to https on the same host, and a forwarded download to its
+  storage, without the key.
+- Moving an LLM server, an endpoint, an A2A agent or the single sign-on issuer to another host asks
+  for the stored credential again. Changing an MCP server's issuer, token or revocation URL asks for
+  a new client ID and secret, and members connect again.
+- CLI Sessions: revoking a device also revokes the gateway keys it made, unless you choose to keep
+  them. The list shows how many work, and the real sign-in date.
+- Accounts: enabling a user asks whether to sign them out everywhere first.
+- `ssai login --device`: the code is typed on the approval page; a link no longer carries it.
+
+### Security
+
+- Changing a password signs the person out everywhere: console, portal, `ssai` and MCP clients. API
+  keys stay.
+- `ssai logout`, and disconnecting an MCP client, end the whole sign-in, with every copy of its
+  token. A copied `ssai` token that was used ends the keys of that sign-in too.
+- An MCP session, its events and their replay serve only the user who opened it. Connecting an
+  account completes only for the user who started it.
+- A block rule also removes the tools a provider runs itself, and those a request offers inside its
+  input.
+- Forwarded paths: a path that leads out of its rule, or that is another spelling of an endpoint the
+  gateway serves itself, is refused.
+- Stored credentials are never sent to another host on a redirect.
+- A suspended organisation's open portal sessions stop at their next request.
+- The CLI install scripts accept only a host name or address as their origin and are never cached.
+
+### Fixed
+
+- A request whose client hangs up is charged what the provider had reported, and is marked unpriced
+  when the answer was never counted.
+- Disconnecting an MCP account stops its use at once, also on a gateway that had renewed its token.
+- A virtual server with several stateful servers keeps the client on one session.
+- `ssai` commands that start together no longer end the sign-in, and a logout no longer disturbs the
+  sign-in of another gateway.
+- Guides: what to do about a lost computer, and what PII detection does not scan.
+
+CLIs that must update: none. Updating `ssai` avoids being signed out by commands that start together.
+
+## [2026.12.42]
+
+### Added
+
+- Dashboards: the Overview opens with **Spend**, **Requests**, **Error rate** and **Active users**.
+  Headline figures say how they moved from the previous period, while your retention still keeps all
+  of it. The LLM page adds the cost over time and **Top Workspaces**.
+- Dashboards: one switch, **Order by**, orders all the lists of a page: by cost or requests (LLM), by
+  calls, errors or P95 latency (MCP, Web, A2A), by risk, calls or users (Tools).
+- Tool Calls: the **Result** filter shows only the failed or only the successful MCP and web calls.
+
+### Changed
+
+- Dashboards: every page follows the same rules. A page's lists count the same requests as its cards,
+  bars compare with the first row, and an error is the same thing on every card, chart and list. The
+  **Reliability** card, and the rows of a list ordered by errors, open exactly the failed requests.
+- When a figure cannot be read, the page says so, and never shows another period's or workspace's
+  figure in its place.
+- The LLM dashboard's lists start with what costs most.
+- Costs are shown in full up to $999.99 (`$250.00`, not `$0.3K`).
+- MCP and A2A calls that an upstream refused over HTTP without a protocol error, such as a bare 401,
+  are recorded with the error category `upstream`. Calls recorded before this version keep no
+  category and are no longer counted as errors, so reliability on the MCP and A2A pages can seem to
+  drop until they leave the period.
+
+### Fixed
+
+- Users dashboard: **Dormant Keys** listed keys in use, with a Revoke button, and said "Never used" of
+  keys used before the period. It lists only keys with no request in the period, with the date of
+  their last one.
+- Users dashboard: on a busy organisation it could take more than 40 seconds to open over two weeks.
+- Users dashboard: a person who belongs to two workspaces was counted twice.
+- LLM dashboard: Top Clients and Top Models left out failed requests, some of which are billed, so
+  they did not add up to the cost shown above.
+- An organisation whose books are not in US dollars: a failed request was recorded in US dollars,
+  which could turn the cost of a session, a user or a period into "mixed".
+- MCP dashboard: the number of active sign-ins counted each sign-in at least twice.
+- A2A dashboard: a reply stream that broke, or that the caller ended early, was counted as a success.
+- Platform Overview: the latency figure counted hours without traffic, so it read too low.
+- Database Statistics: the space saved on media was wrong, and the bars showed the space used.
+- The Overview's chart left out web calls.
+
+### Security
+
+- A2A: an agent that sent an empty `result` beside its error message could get that message past the
+  guardrail and the tool policy. Both are now screened.
+- A2A: when a policy rule replaced text in a message, the guardrail did not check the parts the rule
+  had left alone.
+
 ## [2026.12.41]
 
 ### Added

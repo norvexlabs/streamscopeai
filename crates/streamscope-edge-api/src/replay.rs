@@ -14,6 +14,9 @@ pub const REPLAY_REQUEST_MAX_BYTES: usize = 16 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct ReplayRequest {
     pub tenant_id: uuid::Uuid,
+    /// The user the events were recorded for: an upstream chooses its session
+    /// ids, so one alone does not say whose session it is.
+    pub user_id: uuid::Uuid,
     pub mcp_session_id: String,
     pub after_sequence: i64,
     /// Held to `1..=`[`REPLAY_MAX_EVENTS`].

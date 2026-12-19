@@ -418,6 +418,37 @@ pub struct GeminiTool {
     pub extra: std::collections::BTreeMap<String, Value>,
 }
 
+impl GeminiRequest {
+    /// The refusal of a request asking for what the gateway does not carry: a
+    /// remote MCP server Google would connect to itself (`mcpServers`), whose
+    /// tools run outside the gateway's MCP grants, egress allowlist and tool
+    /// policy — as on the other protocols.
+    pub fn unsupported(&self) -> Option<crate::error::AppError> {
+        let names_server = |t: &GeminiTool| {
+            t.extra.iter().any(|(member, v)| {
+                builtin_name(member) == "mcp_servers" && !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty())
+            })
+        };
+        self.tools.iter().flatten().any(names_server).then_some(crate::error::AppError::UnsupportedFeature {
+            feature: "A remote MCP server the provider connects to (`mcpServers`)",
+            remedy: "connect the MCP server through the gateway's MCP endpoint, or call its tools from the client",
+        })
+    }
+}
+
+/// A built-in tool's name in the one spelling tool rules use: `googleSearch`
+/// and `google_search` are both `google_search`.
+pub fn builtin_name(member: &str) -> String {
+    let mut out = String::with_capacity(member.len() + 4);
+    for c in member.chars() {
+        if c.is_ascii_uppercase() && !out.is_empty() {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
 /// A single function declaration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

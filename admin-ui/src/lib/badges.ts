@@ -136,6 +136,8 @@ const ATTENTION_BADGE_CODES: ReadonlySet<AuditBadge['code']> = new Set([
   // indistinguishable from a request that was genuinely free — the one place
   // the difference has to be visible without opening the row.
   'unpriced',
+  // The workspace asks for the sandbox and this request came from outside it.
+  'unattested',
   // An agent stuck repeating the same tool calls burns turns until something
   // stops it.
   'tool_loop',
@@ -1000,6 +1002,15 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Something this request consumed had no rate, or its cost could not be stated in the accounting currency — so the recorded cost is a floor of zero, which is not the same as free. A zero-cost request never accrues against a budget, so any budget covering it will not enforce. Set a price list on the model under its provider (or link it to a catalog entry), and add a conversion rate under Settings → Accounting for any currency it is priced in.',
+    classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
+    iconName: 'alert',
+  },
+  unattested: {
+    label: 'Outside the sandbox',
+    help: () => m.badge_help_unattested(),
+    family: 'policy',
+    surfaces: ['llm', 'mcp', 'web', 'a2a'],
+    tooltip: () => m.badge_help_unattested(),
     classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
     iconName: 'alert',
   },

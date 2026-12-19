@@ -15,6 +15,8 @@ use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use super::appliance::OptionalJson;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -587,6 +589,14 @@ pub async fn update_a2a_agent(
     // Switching to no_auth clears the stored credential (it is meaningless
     // there and keeping it would silently re-arm on a later mode flip).
     let clear_credential = auth_mode == "no_auth" && current.auth_mode != "no_auth";
+    if let Some((_, fetched)) = &refreshed {
+        super::stored_secret::require_reentry(
+            [current.agent_url.as_str()],
+            &fetched.agent_url,
+            current.has_credential && !clear_credential,
+            body.credential.as_deref().is_some_and(|c| !c.is_empty()),
+        )?;
+    }
     let encrypted_credential = encrypt_mcp_credential(body.credential.as_deref())?;
     // Three-state: outer `None` leaves the column, `Some(None)` clears it. A
     // blank value clears too — a form's empty field means "none".
@@ -614,7 +624,7 @@ pub async fn update_a2a_agent(
                                         ELSE credential_header END,
                enabled = COALESCE($12, enabled),
                updated_at = NOW()
-           WHERE id = $1
+           WHERE id = $1 AND agent_url = $15 AND (encrypted_credential IS NOT NULL) = $16
            RETURNING {ROW_COLUMNS}"#
     )))
     .bind(id)
@@ -631,10 +641,12 @@ pub async fn update_a2a_agent(
     .bind(body.enabled)
     .bind(description.is_some()) // $13
     .bind(credential_header.is_some()) // $14
+    .bind(&current.agent_url) // $15
+    .bind(current.has_credential) // $16
     .fetch_optional(db.conn())
     .await
     .map_err(|e| map_insert_error(e, "update"))?
-    .ok_or_else(|| ApiError::not_found("A2A agent not found", ApiErrorCode::A2aAgentNotFound))?;
+    .ok_or_else(agent_changed)?;
 
     Ok(Json(row))
 }
@@ -668,13 +680,29 @@ pub async fn delete_a2a_agent(
     Ok(Json(ActionResponse::ok().with_message("A2A agent deleted")))
 }
 
+#[derive(Deserialize, Default, ToSchema)]
+pub struct RefreshA2aCard {
+    /// The agent's credential again, needed when its card now gives an address on
+    /// another host.
+    #[serde(default)]
+    pub credential: Option<String>,
+}
+
+/// The answer of a write that found the agent at another address, or with a
+/// credential where there was none, than when it checked the two together.
+fn agent_changed() -> ApiError {
+    ApiError::conflict("the agent was changed meanwhile — reload and try again", ApiErrorCode::A2aAgentChanged)
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/admin/a2a/agents/{id}/actions/refresh-card",
     tag = "A2A Agents",
     params(("id" = Uuid, Path, description = "Agent ID")),
+    request_body = Option<RefreshA2aCard>,
     responses(
         (status = 200, description = "Card re-fetched", body = A2aAgentRow),
+        (status = 409, description = "The agent was changed meanwhile", body = ApiErrorResponse),
         (status = 400, description = "Card fetch failed or card unusable", body = ApiErrorResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
     ),
@@ -683,27 +711,50 @@ pub async fn delete_a2a_agent(
 pub async fn refresh_a2a_agent_card(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
+    OptionalJson(body): OptionalJson<RefreshA2aCard>,
 ) -> Result<Json<A2aAgentRow>, ApiError> {
     let current = fetch_agent(&mut db, id).await?;
     let fetched = fetch_and_validate_card(&current.card_url).await?;
+    // The card is the agent's own text: it must not choose where the stored
+    // credential goes. The address is named, so whoever enters the credential
+    // again sees where it will go.
+    let credential = body.and_then(|b| b.credential).filter(|c| !c.is_empty());
+    super::stored_secret::require_reentry(
+        [current.agent_url.as_str()],
+        &fetched.agent_url,
+        current.has_credential,
+        credential.is_some(),
+    )
+    .map_err(|e| {
+        ApiError::bad_request(format!(
+            "The agent's card now gives the address {}, on another host. Enter the agent's credential again to use it there.",
+            fetched.agent_url
+        ))
+        .code(e.code)
+    })?;
+    let encrypted_credential = encrypt_mcp_credential(credential.as_deref())?;
     let tenant_id = db.tenant_uuid();
     screen_card(db.conn(), tenant_id, &fetched.card).await?;
     let row = sqlx::query_as::<_, A2aAgentRow>(sqlx::AssertSqlSafe(format!(
         r#"UPDATE a2a_upstream_agents
-           SET agent_card = $2, agent_url = $3, card_fetched_at = NOW(), updated_at = NOW()
-           WHERE id = $1
+           SET agent_card = $2, agent_url = $3, card_fetched_at = NOW(), updated_at = NOW(),
+               encrypted_credential = COALESCE($4, encrypted_credential)
+           WHERE id = $1 AND agent_url = $5 AND (encrypted_credential IS NOT NULL) = $6
            RETURNING {ROW_COLUMNS}"#
     )))
     .bind(id)
     .bind(&fetched.card)
     .bind(&fetched.agent_url)
+    .bind(encrypted_credential)
+    .bind(&current.agent_url)
+    .bind(current.has_credential)
     .fetch_optional(db.conn())
     .await
     .map_err(|e| {
         tracing::error!("refresh a2a agent card: {e}");
         ApiError::internal("failed to refresh agent card")
     })?
-    .ok_or_else(|| ApiError::not_found("A2A agent not found", ApiErrorCode::A2aAgentNotFound))?;
+    .ok_or_else(agent_changed)?;
 
     Ok(Json(row))
 }

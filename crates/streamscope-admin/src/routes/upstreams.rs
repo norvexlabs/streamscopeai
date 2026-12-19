@@ -1370,6 +1370,10 @@ async fn apply_server_update(
     })?;
     let (stored_transport, stored_encrypted_key, stored_provider) =
         stored.ok_or_else(|| ApiError::not_found("server not found", ApiErrorCode::ServerNotFound))?;
+    let brings_key = req.api_key.as_deref().is_some_and(|k| !k.is_empty());
+    if !is_byok {
+        super::upstream_endpoints::require_key_at_home(db.conn(), id, &upstream_url, brings_key).await?;
+    }
     let stored = StoredCredential {
         transport: stored_transport,
         has_credential: stored_encrypted_key.is_some(),
@@ -1651,6 +1655,11 @@ async fn apply_server_update(
     // The server's `upstream_url` is its primary endpoint's URL; the response
     // reads it back below.
     if mask.upstream_url {
+        // Again, now that the server's row is held: another edit may have moved
+        // the server, with a key of its own, since the check above.
+        if !is_byok {
+            super::upstream_endpoints::require_key_at_home(&mut tx, id, &upstream_url, brings_key).await?;
+        }
         super::upstream_endpoints::write_primary_url(&mut tx, db_tenant, id, &upstream_url)
             .await
             .map_err(|e| {
@@ -4154,12 +4163,26 @@ pub(crate) const PROVIDER_NOT_LISTED: &str = "This address is internal and the p
 pub(crate) const PROVIDER_DOWNGRADED: &str =
     "This server redirected from https down to plain http, which is never followed — give its https address.";
 
+/// The same, for a redirect to another host.
+pub(crate) const PROVIDER_MOVED: &str =
+    "This server redirected to another host, which is never followed because the request carries its key — \
+    give the address it redirects to.";
+
 /// A probe's failed send that is the guard's refusal — the address a
-/// provider's host name resolved to, or a redirect hop: refused, never
-/// "unreachable", which would offer "Save anyway" for a server the gateway
-/// will always refuse. Never names the address the name resolved to.
+/// provider's host name resolved to, or a redirect hop. Never names the address
+/// the name resolved to.
+///
+/// An address is refused, never "unreachable", which would offer "Save anyway"
+/// for a server the gateway will always refuse. A redirect to another host is
+/// about the one path a probe asks for (a model list that sends a browser to
+/// the documentation), so it does offer it: model requests may well be served.
 pub(crate) fn egress_refusal(e: &reqwest::Error) -> Option<ApiError> {
-    egress_refusal_message(e).map(|m| ApiError::bad_request(m).code(ApiErrorCode::EgressRefused))
+    use streamscope_mcp_auth::ssrf::{Refusal, refusal};
+    let message = egress_refusal_message(e)?;
+    Some(match refusal(e)? {
+        Refusal::Origin => ApiError::bad_gateway(message),
+        _ => ApiError::bad_request(message).code(ApiErrorCode::EgressRefused),
+    })
 }
 
 /// The message of [`egress_refusal`], for a probe reporting in its own shape.
@@ -4168,6 +4191,7 @@ pub(crate) fn egress_refusal_message(e: &reqwest::Error) -> Option<&'static str>
     Some(match streamscope_mcp_auth::ssrf::refusal(e)? {
         Refusal::Address => PROVIDER_NOT_LISTED,
         Refusal::Downgrade => PROVIDER_DOWNGRADED,
+        Refusal::Origin => PROVIDER_MOVED,
     })
 }
 

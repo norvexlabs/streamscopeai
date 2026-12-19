@@ -9,6 +9,8 @@
 //!   invalidating live sessions.
 //! * [`jwt`] — issue + verify MCP access tokens on top of that ring. Adds the
 //!   [`McpAccessClaims`] shape.
+//! * [`run_key`] — issue + verify the short-lived key of one `ssai run`, on the
+//!   same ring.
 //! * [`metadata`] — RFC 9728 protected-resource-metadata + RFC 8414 authz
 //!   server metadata serialisers. Plus a helper to build the RFC 8707
 //!   audience URI from a slug.
@@ -24,6 +26,7 @@ pub mod jwt;
 pub mod keys;
 pub mod metadata;
 pub mod pkce;
+pub mod run_key;
 pub mod ssrf;
 
 pub use jwt::{McpAccessClaims, McpJwtError, SURFACE_CLI, SURFACE_MCP, TOKEN_ISSUER};

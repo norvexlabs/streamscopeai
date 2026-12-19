@@ -4170,6 +4170,22 @@ export interface paths {
         patch: operations["update_user"];
         trace?: never;
     };
+    "/api/v1/admin/users/{id}/actions/sign-out": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["sign_out_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/users/{id}/usage": {
         parameters: {
             query?: never;
@@ -5515,6 +5531,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/mcp/connections/actions/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["portal_complete_mcp_connection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/mcp/connections/oauth/callback": {
         parameters: {
             query?: never;
@@ -5523,14 +5555,13 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * OAuth provider redirects here after user consent. The handler:
-         *       1. validates the `state` (binds to the requesting user + upstream),
-         *       2. exchanges the `code` at the IdP token endpoint with the PKCE verifier,
-         *       3. encrypts + UPSERTs into `mcp_user_credentials`,
-         *       4. deletes the pending row,
-         *       5. redirects the browser to `/portal/t/<slug>/mcp/connections?connected=...`.
-         * @description On any failure, the user is redirected to the connections page with
-         *     `?error=<short-code>` so the portal UI can show a toast.
+         * The provider redirects the browser here after consent. The browser carries
+         *     no portal session on this path, so nothing says who it belongs to: someone
+         *     can start a connection and have another person consent to it. The answer is
+         *     therefore only handed to the portal page, which finishes as the signed-in
+         *     user ([`complete_connection`]).
+         * @description It travels in the URL's fragment, which a browser sends to no server: the
+         *     code reaches no access log and no `Referer`.
          */
         get: operations["oauth_callback"];
         put?: never;
@@ -5727,6 +5758,22 @@ export interface paths {
         get: operations["portal_quickstart_list_routes"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/run-keys/actions/issue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["create_run_key"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6158,6 +6205,7 @@ export interface components {
             agent_name?: string | null;
             agent_slug?: string | null;
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /** @description Typed audit badges — same `AuditBadge` enum as LLM/MCP rows. */
             badges: components["schemas"]["AuditBadge"][];
             /**
@@ -6200,6 +6248,11 @@ export interface components {
             result?: Record<string, never> | null;
             /**
              * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
+            /**
+             * Format: uuid
              * @description Hashed session id from `gateway_audit.session_id` — cross-protocol
              *     correlation with LLM/MCP rows sharing the client's `X-Session-Id`.
              */
@@ -6232,6 +6285,7 @@ export interface components {
             drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             error_count: number;
+            errors_drill_down?: components["schemas"]["DrillDown"] | null;
             /**
              * @description The value a deep-link filters on, when it differs from the displayed
              *     `key`. The user pivot displays a name but filters by `user_id`; every
@@ -6279,9 +6333,10 @@ export interface components {
             contexts: number;
             /**
              * Format: int64
-             * @description HTTP 4xx/5xx or a JSON-RPC error code.
+             * @description Calls that failed: the rows the audit's `error_category=_any` lists.
              */
             errors: number;
+            errors_drill_down?: components["schemas"]["DrillDown"] | null;
             /** @description The calls `guardrail_flagged` counts. */
             guardrail_drill_down: components["schemas"]["DrillDown"];
             /**
@@ -6295,6 +6350,7 @@ export interface components {
             p95_latency_ms: number;
             /** Format: double */
             p99_latency_ms: number;
+            previous?: components["schemas"]["PreviousCalls"] | null;
             /**
              * Format: int64
              * @description Streamed calls (`SendStreamingMessage` / `SubscribeToTask`).
@@ -6808,7 +6864,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_connection_changed";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -7588,6 +7644,9 @@ export interface components {
             /** @enum {string} */
             code: "unpriced";
         } | {
+            /** @enum {string} */
+            code: "unattested";
+        } | {
             adapted?: string[];
             /** @enum {string} */
             code: "upstream_adapted";
@@ -7625,7 +7684,7 @@ export interface components {
          *     (locked by `a_badge_code_spells_the_stored_tag_of_every_variant`).
          * @enum {string}
          */
-        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "unpriced" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error";
+        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "unpriced" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error";
         /**
          * @description The audit list's response-cache filter (LLM rows).
          * @enum {string}
@@ -7686,6 +7745,7 @@ export interface components {
         AuditLogEntry: {
             api_version: string;
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /**
              * @description Typed audit badges (`streamscope_core::audit::AuditBadge`, codes
              *     append-only): the LLM row's own, plus a `session_alert` read from its session's
@@ -7823,6 +7883,11 @@ export interface components {
             reasoning_tokens?: number | null;
             /** Format: uuid */
             request_id: string;
+            /**
+             * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
             /**
              * Format: uuid
              * @description Raw client-facing session id from `gateway_audit.session_id` — the
@@ -7870,6 +7935,7 @@ export interface components {
         AuditLogRow: ({
             api_version: string;
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /**
              * @description Typed audit badges (`streamscope_core::audit::AuditBadge`, codes
              *     append-only): the LLM row's own, plus a `session_alert` read from its session's
@@ -8009,6 +8075,11 @@ export interface components {
             request_id: string;
             /**
              * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
+            /**
+             * Format: uuid
              * @description Raw client-facing session id from `gateway_audit.session_id` — the
              *     hashed X-Session-Id value used for cross-stream correlation in the
              *     session detection layer. This is NOT the conversation id used by
@@ -8054,6 +8125,7 @@ export interface components {
              *     matched. Stored on `gateway_audit.app_id`.
              */
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /**
              * @description Typed audit badges — same `AuditBadge` enum as LLM rows. Codes are
              *     append-only; UI consumer is the shared `BADGE_REGISTRY`. DB column
@@ -8106,6 +8178,11 @@ export interface components {
             result?: Record<string, never> | null;
             /**
              * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
+            /**
+             * Format: uuid
              * @description Hashed session id from `gateway_audit.session_id` — same shape the
              *     LLM `AuditLogEntry` carries. Cross-protocol correlation pivots on
              *     this when an MCP `sampling/createMessage` was intercepted by the
@@ -8139,6 +8216,7 @@ export interface components {
         }) | ({
             /** @description Three-tier app id (mirrors LLM rows). */
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /** @description Configured backend code (`"searxng"` | `"staan"`; a fetch: `"builtin"`). */
             backend: string;
             badges: components["schemas"]["AuditBadge"][];
@@ -8181,6 +8259,11 @@ export interface components {
              * @description search → hits returned to caller (post-filter); fetch → 1 on success.
              */
             result_count?: number | null;
+            /**
+             * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
             /**
              * Format: uuid
              * @description Hashed session id from `gateway_audit.session_id`.
@@ -8227,6 +8310,7 @@ export interface components {
             agent_name?: string | null;
             agent_slug?: string | null;
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /** @description Typed audit badges — same `AuditBadge` enum as LLM/MCP rows. */
             badges: components["schemas"]["AuditBadge"][];
             /**
@@ -8267,6 +8351,11 @@ export interface components {
              *     polymorphic per method). NULL on error replies.
              */
             result?: Record<string, never> | null;
+            /**
+             * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
             /**
              * Format: uuid
              * @description Hashed session id from `gateway_audit.session_id` — cross-protocol
@@ -8815,7 +8904,18 @@ export interface components {
              *     without an email on file.
              */
             user_id?: string | null;
+            /**
+             * Format: uuid
+             * @description The workspace's id, when grouped by `workspace` — the console links to
+             *     its page.
+             */
+            workspace_id?: string | null;
         };
+        /**
+         * @description The figure a usage breakdown is ordered by.
+         * @enum {string}
+         */
+        BreakdownSort: "requests" | "cost";
         BulkUpdateModelsRequest: {
             enabled: boolean;
             /** @description If provided, only update these model IDs (overrides server_id). */
@@ -9394,8 +9494,8 @@ export interface components {
         };
         CliRevokeRequest: {
             /**
-             * @description The refresh token to revoke. Its paired access token (`original_jti`)
-             *     is revoked with it.
+             * @description The refresh token to revoke. The whole sign-in it belongs to ends with
+             *     it, whichever of its tokens is presented.
              */
             token: string;
         };
@@ -9416,7 +9516,8 @@ export interface components {
             device_name?: string | null;
             /**
              * Format: date-time
-             * @description How long the machine can keep refreshing before it must sign in again.
+             * @description When the sign-in ends if the machine does not use it: every refresh
+             *     moves it 30 days ahead.
              */
             expires_at: string;
             /**
@@ -9436,6 +9537,12 @@ export interface components {
              */
             last_used_at?: string | null;
             /**
+             * Format: int64
+             * @description Gateway keys this machine made that still work. Revoking the machine
+             *     revokes them too, unless asked to keep them.
+             */
+            live_keys: number;
+            /**
              * Format: date-time
              * @description When the machine was deliberately cut off — by an operator here, or by
              *     its own `ssai logout`. Read from the chain's NEWEST generation,
@@ -9447,10 +9554,7 @@ export interface components {
             scope: string;
             /**
              * Format: date-time
-             * @description When the machine signed in, from the oldest generation still on record.
-             *     The sweeper eventually purges long-expired generations, so on a chain
-             *     older than the retention window this walks forward rather than pinning
-             *     the original login.
+             * @description When the machine signed in.
              */
             signed_in_at: string;
             user_display_name?: string | null;
@@ -9750,6 +9854,11 @@ export interface components {
             keyed_arrays?: {
                 [key: string]: string;
             };
+            /**
+             * @description Leave the file out of a render that gives it no content. Without it a
+             *     shell or text file is written empty, for the lines the CLI may add.
+             */
+            omit_empty?: boolean;
             /**
              * @description Destination path, `~/`-anchored. The CLI writes here; the quickstart
              *     shows it as the snippet's filename. `None` ⇒ no file outside a
@@ -10311,6 +10420,8 @@ export interface components {
             token: string;
         };
         CreateEndpointRequest: {
+            /** @description The server's key again, needed for a host the server does not use yet. */
+            api_key?: string | null;
             /** @description Default true. */
             enabled?: boolean | null;
             /** @description Skip the reachability probe ("Save anyway"). */
@@ -10789,8 +10900,6 @@ export interface components {
             /** Format: int64 */
             max_body_bytes?: number | null;
             path_pattern: string;
-            /** Format: int32 */
-            rate_limit_rpm?: number | null;
         };
         CreateRouteRequest: {
             alias: string;
@@ -10838,6 +10947,40 @@ export interface components {
             tags?: string[] | null;
             /** Format: int32 */
             weight?: number | null;
+        };
+        CreateRunKeyRequest: {
+            /**
+             * Format: uuid
+             * @description The caller's own gateway key this run stands in for.
+             */
+            key_id: string;
+            os: components["schemas"]["RunSystem"];
+            /**
+             * @description Whether the client asks for a new key by itself before this one ends.
+             *     Such a key lives 1 hour; another lives as long as the workspace's
+             *     `run_key_hours`.
+             */
+            refreshed: boolean;
+            /**
+             * Format: uuid
+             * @description The run. Keys asked for during one run name the same.
+             */
+            run_id: string;
+            sandbox: components["schemas"]["RunSandbox"];
+            /**
+             * Format: uuid
+             * @description The workspace of the key the run uses.
+             */
+            workspace_id: string;
+        };
+        CreateRunKeyResponse: {
+            /**
+             * Format: int64
+             * @description How many seconds it lives from now.
+             */
+            expires_in: number;
+            /** @description The key (`rk-…`), shown once. */
+            key: string;
         };
         CreateServerRequest: {
             api_key?: string | null;
@@ -10997,7 +11140,15 @@ export interface components {
             models: components["schemas"]["ModelResponse"][];
         };
         CrossOverview: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Distinct users with a request in the window.
+             */
+            active_users: number;
+            /**
+             * Format: int64
+             * @description Requests that failed: the rows the audit's `error_category=_any` lists.
+             */
             error_count: number;
             /** Format: double */
             p50_latency_ms: number;
@@ -11005,10 +11156,20 @@ export interface components {
             p95_latency_ms: number;
             /** Format: double */
             p99_latency_ms: number;
-            /** Format: int64 */
+            previous?: components["schemas"]["PeriodTotals"] | null;
+            spend?: components["schemas"]["SpendTotal"] | null;
+            /**
+             * Format: int64
+             * @description The window's requests of every protocol.
+             */
             total_requests: number;
             /** Format: int64 */
             total_sessions: number;
+            /**
+             * Format: int64
+             * @description Prompt and completion tokens of the window's model requests.
+             */
+            total_tokens: number;
         };
         /**
          * @description One cross-session issue — a cluster/anomaly finding that spans several
@@ -11040,6 +11201,8 @@ export interface components {
             llm_count: number;
             /** Format: int64 */
             mcp_count: number;
+            /** Format: int64 */
+            web_count: number;
         };
         CrossTimeseriesResponse: {
             buckets: components["schemas"]["CrossTimeseriesBucket"][];
@@ -11047,13 +11210,12 @@ export interface components {
             interval: string;
         };
         /**
-         * @description Sort dimension for top-N panels. `count` is the default (busiest); `p95`
-         *     flips to slowest-by-P95-latency. Honored on every panel — answers "which
-         *     X is slowest" for tools, resources, prompts, endpoints, upstreams, users,
-         *     apps, and methods alike.
+         * @description The figure a top-N panel of the MCP, web and A2A dashboards is ordered by,
+         *     largest first: `count` (the default, busiest), `p95` (slowest) or `errors`
+         *     (the most failures).
          * @enum {string}
          */
-        DashboardSortBy: "count" | "p95";
+        DashboardSortBy: "count" | "p95" | "errors";
         DbStatsResponse: {
             content_dedup?: components["schemas"]["ContentDedupStats"] | null;
             media_dedup?: components["schemas"]["MediaDedupStats"] | null;
@@ -11261,6 +11423,8 @@ export interface components {
             reason: string;
         };
         DiscoverEndpointRequest: {
+            /** @description The server's key again, needed for a host the server does not use yet. */
+            api_key?: string | null;
             /** @description The URL to ask, with this server's credential. */
             url: string;
         };
@@ -12640,7 +12804,7 @@ export interface components {
             by_category: components["schemas"]["ErrorCategoryEntry"][];
             by_model: components["schemas"]["ModelErrorEntry"][];
             by_status_code: components["schemas"]["StatusCodeEntry"][];
-            /** @description The failed requests `total_errors` counts, of every kind. */
+            /** @description The failed model requests `total_errors` counts. */
             drill_down: components["schemas"]["DrillDown"];
             /** Format: int64 */
             total_errors: number;
@@ -12994,6 +13158,9 @@ export interface components {
             edges: components["schemas"]["EdgeStatsSeries"][];
             /** @description Bucket granularity — `hour` or `day`. */
             interval: string;
+            overhead?: components["schemas"]["OverheadPercentiles"] | null;
+            /** @description Each bucket's, every edge together, on the axis every series shares. */
+            overhead_buckets: (components["schemas"]["OverheadPercentiles"] | null)[];
         };
         /**
          * @description One row in `GET /api/v1/admin/global/portal-audit` — `PortalAuditRow` plus
@@ -13719,6 +13886,8 @@ export interface components {
              *     set.
              */
             budget_mode?: string | null;
+            /** @description The device whose CLI sign-in made the key, as that device named itself. */
+            cli_device_name?: string | null;
             /** Format: date-time */
             created_at: string;
             /**
@@ -13750,6 +13919,12 @@ export interface components {
             kind: string;
             /** Format: date-time */
             last_used_at?: string | null;
+            /**
+             * @description Who made the key: `owner` | `manager` | `admin`. A key made by a manager
+             *     or an administrator never uses its user's connected accounts. `null` when
+             *     not recorded (made before this was) and for automation keys.
+             */
+            minted_by?: string | null;
             /**
              * Format: double
              * @description Per-key monthly budget in the tenant's accounting currency (`null` = no
@@ -14120,6 +14295,7 @@ export interface components {
              *     matched. Stored on `gateway_audit.app_id`.
              */
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /**
              * @description Typed audit badges — same `AuditBadge` enum as LLM rows. Codes are
              *     append-only; UI consumer is the shared `BADGE_REGISTRY`. DB column
@@ -14170,6 +14346,11 @@ export interface components {
              *     only — error responses populate `error_code` / `error_message`).
              */
             result?: Record<string, never> | null;
+            /**
+             * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
             /**
              * Format: uuid
              * @description Hashed session id from `gateway_audit.session_id` — same shape the
@@ -14306,6 +14487,12 @@ export interface components {
             calls: number;
             /** Format: int64 */
             errors: number;
+            errors_drill_down?: components["schemas"]["DrillDown"] | null;
+            /**
+             * Format: int64
+             * @description The sign-ins behind those tokens, each once however many it holds.
+             */
+            live_sign_ins: number;
             /**
              * Format: int64
              * @description Snapshot count of MCP-surface `oauth_issued_tokens WHERE revoked_at IS
@@ -14320,6 +14507,11 @@ export interface components {
             p99_latency_ms: number;
             /** @description Same metrics for the prior equivalent period (for delta UI). */
             previous: components["schemas"]["McpDashboardSummaryPrevious"];
+            /**
+             * @description Whether every row of the prior period is still retained: when `false`,
+             *     `previous` counts part of it and is nothing to compare with.
+             */
+            previous_retained: boolean;
             /** Format: int64 */
             sessions: number;
             /** Format: int64 */
@@ -14366,14 +14558,14 @@ export interface components {
             total_errors: number;
         };
         McpErrorsByMethodRow: {
+            drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             error_count: number;
             method: string;
             /**
              * Format: int32
              * @description Most common JSON-RPC `error_code` for this method, when one exists.
-             *     Null when all errors came from the HTTP path (`g.status_code >= 400`)
-             *     without a JSON-RPC error code.
+             *     Null when every failure was an HTTP one, without a JSON-RPC error code.
              */
             top_error_code?: number | null;
         };
@@ -14388,6 +14580,7 @@ export interface components {
              *     or HTTP 4xx/5xx (`gateway_audit.status_code >= 400`). Either side counts.
              */
             error_count: number;
+            errors_drill_down?: components["schemas"]["DrillDown"] | null;
             /**
              * @description Pivot value: `tool_id`, `prompt_id`, `resource_uri`, or a UUID/string
              *     identifier (virtual_server_id, upstream_server_id, user_id, app_id).
@@ -14924,19 +15117,35 @@ export interface components {
             /** @description Top users with per-type request counts */
             users: components["schemas"]["MediaUserStat"][];
         };
+        /**
+         * @description Media dedup stats, the same shape as [`ContentDedupStats`]: `savings_pct` is
+         *     what `stored_bytes` saves of `projected_bytes`.
+         */
         MediaDedupStats: {
+            /**
+             * Format: int64
+             * @description What a copy per reference would take.
+             */
+            projected_bytes: number;
             /** Format: double */
             savings_pct: number;
             /** Format: int64 */
             stored_bytes: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Stored blobs, each once however many requests carry it.
+             */
             total_blobs: number;
             /**
              * Format: int64
              * @description References to stored blobs from live audit rows.
              */
             total_refs: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Distinct contents among them: one content kept under two blob types is
+             *     two blobs.
+             */
             unique_hashes: number;
         };
         MediaDirectionStat: {
@@ -14967,6 +15176,11 @@ export interface components {
         MediaUserStat: {
             /** Format: int64 */
             audio_requests: number;
+            /**
+             * Format: int64
+             * @description Chat requests that carried a document or a file.
+             */
+            document_requests: number;
             drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             embedding_requests: number;
@@ -15514,6 +15728,7 @@ export interface components {
             items: (({
                 api_version: string;
                 app_id?: string | null;
+                attestation?: components["schemas"]["RecordedAttestation"] | null;
                 /**
                  * @description Typed audit badges (`streamscope_core::audit::AuditBadge`, codes
                  *     append-only): the LLM row's own, plus a `session_alert` read from its session's
@@ -15653,6 +15868,11 @@ export interface components {
                 request_id: string;
                 /**
                  * Format: uuid
+                 * @description The `ssai run` the request was sent from.
+                 */
+                run_id?: string | null;
+                /**
+                 * Format: uuid
                  * @description Raw client-facing session id from `gateway_audit.session_id` — the
                  *     hashed X-Session-Id value used for cross-stream correlation in the
                  *     session detection layer. This is NOT the conversation id used by
@@ -15698,6 +15918,7 @@ export interface components {
                  *     matched. Stored on `gateway_audit.app_id`.
                  */
                 app_id?: string | null;
+                attestation?: components["schemas"]["RecordedAttestation"] | null;
                 /**
                  * @description Typed audit badges — same `AuditBadge` enum as LLM rows. Codes are
                  *     append-only; UI consumer is the shared `BADGE_REGISTRY`. DB column
@@ -15750,6 +15971,11 @@ export interface components {
                 result?: Record<string, never> | null;
                 /**
                  * Format: uuid
+                 * @description The `ssai run` the request was sent from.
+                 */
+                run_id?: string | null;
+                /**
+                 * Format: uuid
                  * @description Hashed session id from `gateway_audit.session_id` — same shape the
                  *     LLM `AuditLogEntry` carries. Cross-protocol correlation pivots on
                  *     this when an MCP `sampling/createMessage` was intercepted by the
@@ -15783,6 +16009,7 @@ export interface components {
             }) | ({
                 /** @description Three-tier app id (mirrors LLM rows). */
                 app_id?: string | null;
+                attestation?: components["schemas"]["RecordedAttestation"] | null;
                 /** @description Configured backend code (`"searxng"` | `"staan"`; a fetch: `"builtin"`). */
                 backend: string;
                 badges: components["schemas"]["AuditBadge"][];
@@ -15825,6 +16052,11 @@ export interface components {
                  * @description search → hits returned to caller (post-filter); fetch → 1 on success.
                  */
                 result_count?: number | null;
+                /**
+                 * Format: uuid
+                 * @description The `ssai run` the request was sent from.
+                 */
+                run_id?: string | null;
                 /**
                  * Format: uuid
                  * @description Hashed session id from `gateway_audit.session_id`.
@@ -15871,6 +16103,7 @@ export interface components {
                 agent_name?: string | null;
                 agent_slug?: string | null;
                 app_id?: string | null;
+                attestation?: components["schemas"]["RecordedAttestation"] | null;
                 /** @description Typed audit badges — same `AuditBadge` enum as LLM/MCP rows. */
                 badges: components["schemas"]["AuditBadge"][];
                 /**
@@ -15911,6 +16144,11 @@ export interface components {
                  *     polymorphic per method). NULL on error replies.
                  */
                 result?: Record<string, never> | null;
+                /**
+                 * Format: uuid
+                 * @description The `ssai run` the request was sent from.
+                 */
+                run_id?: string | null;
                 /**
                  * Format: uuid
                  * @description Hashed session id from `gateway_audit.session_id` — cross-protocol
@@ -16085,7 +16323,8 @@ export interface components {
                 device_name?: string | null;
                 /**
                  * Format: date-time
-                 * @description How long the machine can keep refreshing before it must sign in again.
+                 * @description When the sign-in ends if the machine does not use it: every refresh
+                 *     moves it 30 days ahead.
                  */
                 expires_at: string;
                 /**
@@ -16105,6 +16344,12 @@ export interface components {
                  */
                 last_used_at?: string | null;
                 /**
+                 * Format: int64
+                 * @description Gateway keys this machine made that still work. Revoking the machine
+                 *     revokes them too, unless asked to keep them.
+                 */
+                live_keys: number;
+                /**
                  * Format: date-time
                  * @description When the machine was deliberately cut off — by an operator here, or by
                  *     its own `ssai logout`. Read from the chain's NEWEST generation,
@@ -16116,10 +16361,7 @@ export interface components {
                 scope: string;
                 /**
                  * Format: date-time
-                 * @description When the machine signed in, from the oldest generation still on record.
-                 *     The sweeper eventually purges long-expired generations, so on a chain
-                 *     older than the retention window this walks forward rather than pinning
-                 *     the original login.
+                 * @description When the machine signed in.
                  */
                 signed_in_at: string;
                 user_display_name?: string | null;
@@ -17131,6 +17373,11 @@ export interface components {
                 id: string;
                 /** @description First few characters of the key — a recognition hint, not the secret. */
                 key_prefix: string;
+                /**
+                 * @description A manager or an administrator made it, so MCP servers that use the
+                 *     member's own account do not work with it.
+                 */
+                made_by_other: boolean;
                 name: string;
                 /** Format: uuid */
                 workspace_id: string;
@@ -17456,6 +17703,7 @@ export interface components {
                  *     matched. Stored on `gateway_audit.app_id`.
                  */
                 app_id?: string | null;
+                attestation?: components["schemas"]["RecordedAttestation"] | null;
                 /**
                  * @description Typed audit badges — same `AuditBadge` enum as LLM rows. Codes are
                  *     append-only; UI consumer is the shared `BADGE_REGISTRY`. DB column
@@ -17508,6 +17756,11 @@ export interface components {
                 result?: Record<string, never> | null;
                 /**
                  * Format: uuid
+                 * @description The `ssai run` the request was sent from.
+                 */
+                run_id?: string | null;
+                /**
+                 * Format: uuid
                  * @description Hashed session id from `gateway_audit.session_id` — same shape the
                  *     LLM `AuditLogEntry` carries. Cross-protocol correlation pivots on
                  *     this when an MCP `sampling/createMessage` was intercepted by the
@@ -17541,6 +17794,7 @@ export interface components {
             }) | ({
                 /** @description Three-tier app id (mirrors LLM rows). */
                 app_id?: string | null;
+                attestation?: components["schemas"]["RecordedAttestation"] | null;
                 /** @description Configured backend code (`"searxng"` | `"staan"`; a fetch: `"builtin"`). */
                 backend: string;
                 badges: components["schemas"]["AuditBadge"][];
@@ -17583,6 +17837,11 @@ export interface components {
                  * @description search → hits returned to caller (post-filter); fetch → 1 on success.
                  */
                 result_count?: number | null;
+                /**
+                 * Format: uuid
+                 * @description The `ssai run` the request was sent from.
+                 */
+                run_id?: string | null;
                 /**
                  * Format: uuid
                  * @description Hashed session id from `gateway_audit.session_id`.
@@ -17882,6 +18141,7 @@ export interface components {
             items: {
                 /** @description Three-tier app id (mirrors LLM rows). */
                 app_id?: string | null;
+                attestation?: components["schemas"]["RecordedAttestation"] | null;
                 /** @description Configured backend code (`"searxng"` | `"staan"`; a fetch: `"builtin"`). */
                 backend: string;
                 badges: components["schemas"]["AuditBadge"][];
@@ -17924,6 +18184,11 @@ export interface components {
                  * @description search → hits returned to caller (post-filter); fetch → 1 on success.
                  */
                 result_count?: number | null;
+                /**
+                 * Format: uuid
+                 * @description The `ssai run` the request was sent from.
+                 */
+                run_id?: string | null;
                 /**
                  * Format: uuid
                  * @description Hashed session id from `gateway_audit.session_id`.
@@ -18255,7 +18520,22 @@ export interface components {
          * @enum {string}
          */
         Outcome: "enforced" | "removed" | "default" | "user";
+        /**
+         * @description The gateway's own time on a request (ms), over every edge: percentiles of
+         *     the requests themselves, read from the edges' summed histograms. `null`
+         *     when no request was measured — an idle hour is not a fast one.
+         */
+        OverheadPercentiles: {
+            /** Format: double */
+            p50_ms: number;
+            /** Format: double */
+            p95_ms: number;
+            /** Format: double */
+            p99_ms: number;
+        };
         PatchEndpointRequest: {
+            /** @description The server's key again, needed for a host the server does not use yet. */
+            api_key?: string | null;
             /**
              * @description Take the endpoint out of traffic (false) or put it back (true). The last
              *     enabled endpoint of a server cannot be disabled.
@@ -18356,6 +18636,30 @@ export interface components {
             upstream_url?: string | null;
             /** Format: int32 */
             waiting_threshold?: number | null;
+        };
+        /**
+         * @description The headline totals of one window, beside which a dashboard states how the
+         *     selected window changed.
+         */
+        PeriodTotals: {
+            /**
+             * Format: int64
+             * @description Distinct users with a request in the window.
+             */
+            active_users: number;
+            /**
+             * Format: int64
+             * @description Requests that failed: the rows the audit's `error_category=_any` lists.
+             */
+            errors: number;
+            /** Format: int64 */
+            requests: number;
+            spend?: components["schemas"]["SpendTotal"] | null;
+            /**
+             * Format: int64
+             * @description Prompt and completion tokens of the window's model requests.
+             */
+            tokens: number;
         };
         /** @enum {string} */
         Phase: "request" | "response";
@@ -18558,6 +18862,14 @@ export interface components {
             /** @description The version it last reported on this host. */
             version: string;
         };
+        PortalCompleteConnection: {
+            /** @description The authorization code the provider returned. */
+            code: string;
+            /** @description The issuer the provider named, when it named one (RFC 9207). */
+            iss?: string | null;
+            /** @description The `state` the provider returned. */
+            state: string;
+        };
         PortalConnectInitResponse: {
             authorization_url: string;
             /** Format: date-time */
@@ -18567,6 +18879,10 @@ export interface components {
              * @description `mcp_pending_authorizations.id` — the portal can poll status by this id.
              */
             pending_id: string;
+        };
+        PortalConnectionCompleted: {
+            /** Format: uuid */
+            upstream_server_id: string;
         };
         /** @description One input a user fills, as its upstream declares it. */
         PortalConnectionInput: {
@@ -19207,6 +19523,15 @@ export interface components {
         } & {
             companions: components["schemas"]["PreviewedFile"][];
         };
+        /** @description A protocol's calls in the window of the same length just before. */
+        PreviousCalls: {
+            /** Format: int64 */
+            calls: number;
+            /** Format: int64 */
+            errors: number;
+            /** Format: int64 */
+            unique_users: number;
+        };
         /**
          * @description Tenant-wide accounting settings: the currency the books are kept in, and the
          *     table for converting a provider's quote into it.
@@ -19356,8 +19681,8 @@ export interface components {
             top_unprofiled: components["schemas"]["UnprofiledTool"][];
             /**
              * Format: int64
-             * @description Equals `summary.total_calls` — duplicated here for self-contained
-             *     rendering of the coverage panel.
+             * @description The calls that ran, each classified: `summary.total_calls` less the ones
+             *     policy stopped.
              */
             total_calls: number;
         };
@@ -19614,6 +19939,12 @@ export interface components {
             /** @description MCP virtual servers to wire into every MCP-capable selected template. */
             mcp_servers?: components["schemas"]["McpServerSelection"][];
             /**
+             * @description The caller has `ssai run-key`: where the workspace asks for a sandboxed
+             *     run, each config then asks it for the key instead of holding one only.
+             *     Absent: configs as an `ssai` without the command needs them.
+             */
+            run_keys?: boolean;
+            /**
              * Format: uuid
              * @description Workspace every rendered config draws on; the shared key is bound to
              *     it and the chosen provider + MCP servers must be granted by it.
@@ -19829,6 +20160,11 @@ export interface components {
             id: string;
             /** @description First few characters of the key — a recognition hint, not the secret. */
             key_prefix: string;
+            /**
+             * @description A manager or an administrator made it, so MCP servers that use the
+             *     member's own account do not work with it.
+             */
+            made_by_other: boolean;
             name: string;
             /** Format: uuid */
             workspace_id: string;
@@ -19959,6 +20295,20 @@ export interface components {
          */
         RecordKind: "llm_audit" | "mcp_audit" | "a2a_audit" | "web_audit" | "mcp_sse_event" | "credential_rotation";
         /**
+         * @description [`Provenance`] as an audit record carries it and `gateway_audit.attestation`
+         *     stores it.
+         */
+        RecordedAttestation: {
+            assurance: string;
+            /** @enum {string} */
+            kind: "sandbox";
+            os: string;
+            tier: string;
+        } | {
+            /** @enum {string} */
+            kind: "unattested";
+        };
+        /**
          * @description Info about a tool_result redacted by request-phase policy — mirrors
          *     `BlockedToolInfo` for the result side. Captures both the original and
          *     redacted content so the audit UI can surface the diff.
@@ -19985,6 +20335,13 @@ export interface components {
              */
             tool_name?: string | null;
             tool_use_id: string;
+        };
+        RefreshA2aCard: {
+            /**
+             * @description The agent's credential again, needed when its card now gives an address on
+             *     another host.
+             */
+            credential?: string | null;
         };
         RefusalCount: {
             /** Format: int64 */
@@ -20169,6 +20526,12 @@ export interface components {
             mcp_session_id: string;
             /** Format: uuid */
             tenant_id: string;
+            /**
+             * Format: uuid
+             * @description The user the events were recorded for: an upstream chooses its session
+             *     ids, so one alone does not say whose session it is.
+             */
+            user_id: string;
         };
         ReplayResponse: {
             /** @description Oldest first. */
@@ -20243,8 +20606,6 @@ export interface components {
             /** Format: int64 */
             max_body_bytes: number;
             path_pattern: string;
-            /** Format: int32 */
-            rate_limit_rpm?: number | null;
             /** Format: date-time */
             updated_at: string;
         };
@@ -20451,6 +20812,16 @@ export interface components {
             tool_count_window: number;
         };
         /**
+         * @description The sandbox a run is in.
+         * @enum {string}
+         */
+        RunSandbox: "native" | "docker";
+        /**
+         * @description The operating system of the developer's machine.
+         * @enum {string}
+         */
+        RunSystem: "linux" | "macos" | "windows" | "freebsd";
+        /**
          * @description `GET /api/v1/admin/global/runtime-config` response — the catalog plus
          *     desired (override) and actual (per-edge) state.
          */
@@ -20497,6 +20868,11 @@ export interface components {
             /** @description The workspace profile: the lists this profile attaches, by handle. */
             workspace: components["schemas"]["WorkspaceLists"];
         };
+        /**
+         * @description What a workspace asks of its people's requests.
+         * @enum {string}
+         */
+        SandboxRequirement: "off" | "observe" | "enforce";
         /** @description The sandbox settings, resolved (an unset setting reads its default). */
         SandboxSettings: {
             default_image?: components["schemas"]["DefaultImage"] | null;
@@ -20507,8 +20883,30 @@ export interface components {
              *     beside the workspace profile and the presets. Default `true`.
              */
             local_profiles: boolean;
-            /** @description Refuse `ssai run --sandbox off` (and `learn`). Default `false`. */
+            /**
+             * @description `ssai run` refuses `--sandbox off` (and `learn`). Default `false`;
+             *     read as `true` while `requirement` is `enforce`.
+             */
             require_sandbox: boolean;
+            /**
+             * @description What the gateway asks of where a person's requests come from: `off`,
+             *     `observe` (a request from outside a sandboxed run passes and is marked)
+             *     or `enforce` (it is refused). Default `off`,
+             *     and `observe` where `require_sandbox` is on and no mode was ever chosen.
+             */
+            requirement: components["schemas"]["SandboxRequirement"];
+            /**
+             * Format: int32
+             * @description How many hours a run key lives for a client that reads its key once, at
+             *     start. 1 to 12, default 12.
+             */
+            run_key_hours: number;
+            /**
+             * Format: int32
+             * @description How many hours after a sign-in `ssai run` asks for a new one. 1 to 720,
+             *     default 24.
+             */
+            sign_in_hours: number;
         };
         /**
          * @description The sandbox settings to change; a field absent is unchanged. An unknown
@@ -20520,6 +20918,11 @@ export interface components {
             docker_tier?: boolean | null;
             local_profiles?: boolean | null;
             require_sandbox?: boolean | null;
+            requirement?: components["schemas"]["SandboxRequirement"] | null;
+            /** Format: int32 */
+            run_key_hours?: number | null;
+            /** Format: int32 */
+            sign_in_hours?: number | null;
         };
         /** @enum {string} */
         Scope: "tool_definitions" | "tool_results" | "tool_calls" | "resource_reads" | "prompt_invocations" | "agent_calls";
@@ -21773,7 +22176,10 @@ export interface components {
             name: string;
             /** Format: int64 */
             partitions?: number | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description The planner's estimate, over every organisation's rows.
+             */
             rows: number;
             /** Format: int64 */
             size_bytes: number;
@@ -22360,6 +22766,7 @@ export interface components {
              *     matched. Stored on `gateway_audit.app_id`.
              */
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /**
              * @description Typed audit badges — same `AuditBadge` enum as LLM rows. Codes are
              *     append-only; UI consumer is the shared `BADGE_REGISTRY`. DB column
@@ -22412,6 +22819,11 @@ export interface components {
             result?: Record<string, never> | null;
             /**
              * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
+            /**
+             * Format: uuid
              * @description Hashed session id from `gateway_audit.session_id` — same shape the
              *     LLM `AuditLogEntry` carries. Cross-protocol correlation pivots on
              *     this when an MCP `sampling/createMessage` was intercepted by the
@@ -22445,6 +22857,7 @@ export interface components {
         }) | ({
             /** @description Three-tier app id (mirrors LLM rows). */
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /** @description Configured backend code (`"searxng"` | `"staan"`; a fetch: `"builtin"`). */
             backend: string;
             badges: components["schemas"]["AuditBadge"][];
@@ -22489,6 +22902,11 @@ export interface components {
             result_count?: number | null;
             /**
              * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
+            /**
+             * Format: uuid
              * @description Hashed session id from `gateway_audit.session_id`.
              */
             session_id?: string | null;
@@ -22529,6 +22947,8 @@ export interface components {
             app_id?: string | null;
             /** Format: date-time */
             end: string;
+            /** @description `_any`: the calls that failed. */
+            error_category?: string | null;
             kind: components["schemas"]["ToolCallKind"];
             outcome?: components["schemas"]["ToolCallOutcome"] | null;
             prompt_id?: string | null;
@@ -22671,7 +23091,11 @@ export interface components {
              * @description Calls that matched no risk rule.
              */
             unknown_count: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description The users whose requests called it, stopped calls included; not those
+             *     whose requests policy only removed it from.
+             */
             user_count: number;
             /**
              * Format: int64
@@ -22923,14 +23347,16 @@ export interface components {
             rules: components["schemas"]["Rule"][];
         };
         ToolSummary: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Calls policy stopped in an answer.
+             */
             blocked_count: number;
             caution_count: number;
             danger_count: number;
             /**
              * Format: int64
-             * @description Entries policy would have blocked and nothing stopped: not in
-             *     `blocked_count`.
+             * @description Calls policy would have stopped and did not: not in `blocked_count`.
              */
             not_applied_count: number;
             /**
@@ -22938,11 +23364,27 @@ export interface components {
              * @description Total tool_result blocks rewritten by `replace` rules in the same window.
              */
             redacted_count: number;
+            /**
+             * Format: int64
+             * @description Times policy removed a tool from a request: no call was made, so none
+             *     is in `total_calls`.
+             */
+            removed_count: number;
             safe_count: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description The calls models made: those that ran (`safe` + `caution` + `danger` +
+             *     `unknown`) and those policy stopped (`blocked_count`) — the sum of every
+             *     tool's own calls.
+             */
             total_calls: number;
             total_tools: number;
             unknown_count: number;
+            /**
+             * Format: int64
+             * @description Times policy would have removed a tool from a request and did not.
+             */
+            would_remove_count: number;
         };
         /**
          * @description Kind of `ToolsChanged` event. `between_turns` signals the available tool
@@ -23274,6 +23716,8 @@ export interface components {
                  *     set.
                  */
                 budget_mode?: string | null;
+                /** @description The device whose CLI sign-in made the key, as that device named itself. */
+                cli_device_name?: string | null;
                 /** Format: date-time */
                 created_at: string;
                 /**
@@ -23305,6 +23749,12 @@ export interface components {
                 kind: string;
                 /** Format: date-time */
                 last_used_at?: string | null;
+                /**
+                 * @description Who made the key: `owner` | `manager` | `admin`. A key made by a manager
+                 *     or an administrator never uses its user's connected accounts. `null` when
+                 *     not recorded (made before this was) and for automation keys.
+                 */
+                minted_by?: string | null;
                 /**
                  * Format: double
                  * @description Per-key monthly budget in the tenant's accounting currency (`null` = no
@@ -23986,8 +24436,6 @@ export interface components {
                 /** Format: int64 */
                 max_body_bytes: number;
                 path_pattern: string;
-                /** Format: int32 */
-                rate_limit_rpm?: number | null;
                 /** Format: date-time */
                 updated_at: string;
             }[];
@@ -25158,11 +25606,6 @@ export interface components {
              * @description Not clearable: `0` falls back to the deployment-wide body limit.
              */
             max_body_bytes?: number | null;
-            /**
-             * Format: int32
-             * @description Absent leaves it; `null` removes the limit.
-             */
-            rate_limit_rpm?: number | null;
         };
         UpdateRouteRequest: {
             alias?: string | null;
@@ -25481,6 +25924,7 @@ export interface components {
             p95_ttft_ms: number;
             /** Format: double */
             p99_latency_ms: number;
+            previous?: components["schemas"]["PeriodTotals"] | null;
             /** Format: int64 */
             response_buffered: number;
             /** Format: int64 */
@@ -25726,6 +26170,7 @@ export interface components {
         WebAuditLogEntry: {
             /** @description Three-tier app id (mirrors LLM rows). */
             app_id?: string | null;
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
             /** @description Configured backend code (`"searxng"` | `"staan"`; a fetch: `"builtin"`). */
             backend: string;
             badges: components["schemas"]["AuditBadge"][];
@@ -25768,6 +26213,11 @@ export interface components {
              * @description search → hits returned to caller (post-filter); fetch → 1 on success.
              */
             result_count?: number | null;
+            /**
+             * Format: uuid
+             * @description The `ssai run` the request was sent from.
+             */
+            run_id?: string | null;
             /**
              * Format: uuid
              * @description Hashed session id from `gateway_audit.session_id`.
@@ -25817,6 +26267,7 @@ export interface components {
             drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             errors: number;
+            errors_drill_down?: components["schemas"]["DrillDown"] | null;
             /** @description Pivot value: host (fetch), normalized query (search), or display name (user). */
             key: string;
             /** Format: date-time */
@@ -25857,9 +26308,10 @@ export interface components {
             domain_filter_denies: number;
             /**
              * Format: int64
-             * @description HTTP 4xx/5xx or non-null `error_category`.
+             * @description Calls that failed: the rows the audit's `error_category=_any` lists.
              */
             errors: number;
+            errors_drill_down?: components["schemas"]["DrillDown"] | null;
             /** Format: int64 */
             fetches: number;
             /** Format: double */
@@ -25868,6 +26320,7 @@ export interface components {
             p95_latency_ms: number;
             /** Format: double */
             p99_latency_ms: number;
+            previous?: components["schemas"]["PreviousCalls"] | null;
             /** Format: int64 */
             requests: number;
             /** Format: int64 */
@@ -26662,7 +27115,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RefreshA2aCard"] | null;
+            };
+        };
         responses: {
             /** @description Card re-fetched */
             200: {
@@ -26691,6 +27148,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description The agent was changed meanwhile */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     a2a_dashboard_by_agent: {
@@ -26704,6 +27170,8 @@ export interface operations {
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
                 workspace_ids?: string;
             };
@@ -26753,6 +27221,8 @@ export interface operations {
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
                 workspace_ids?: string;
             };
@@ -26802,6 +27272,8 @@ export interface operations {
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
                 workspace_ids?: string;
             };
@@ -26851,6 +27323,8 @@ export interface operations {
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
                 workspace_ids?: string;
             };
@@ -26900,6 +27374,8 @@ export interface operations {
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
                 workspace_ids?: string;
             };
@@ -26949,6 +27425,8 @@ export interface operations {
                 user_id?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
                 workspace_ids?: string;
             };
@@ -27372,6 +27850,8 @@ export interface operations {
                 user_id?: string;
                 /** @description Dimension to group by. Defaults to the model used. */
                 by?: components["schemas"]["BreakdownBy"];
+                /** @description What the groups are ordered by, largest first. Defaults to `requests`. */
+                sort_by?: components["schemas"]["BreakdownSort"];
                 /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
                 workspace_ids?: string;
             };
@@ -29286,7 +29766,13 @@ export interface operations {
     };
     revoke_cli_session: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Leave the gateway keys this device made working. By default they are
+                 *     revoked with it: whoever holds the device holds them.
+                 */
+                keep_keys?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Login chain of the CLI session */
@@ -41543,6 +42029,8 @@ export interface operations {
                 prompt_id?: string;
                 virtual_server_id?: string;
                 upstream_server_id?: string;
+                /** @description One error category, `_any` (every failed call) or `_none`. */
+                error_category?: string;
                 /** @description `mcp` | `substitution` | `admin_test`. */
                 surface?: string;
                 /** @description `search` | `fetch`. */
@@ -43687,6 +44175,56 @@ export interface operations {
             };
         };
     };
+    sign_out_user: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Console, portal, CLI and MCP sign-ins ended; keys kept */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description User not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_user_usage: {
         parameters: {
             query?: {
@@ -43805,6 +44343,8 @@ export interface operations {
                 end?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /**
                  * @description Narrow to one user — admin-side capability, not surfaced in the
                  *     dashboard UI but needed for cross-tenant audit drilldowns and
@@ -43862,6 +44402,8 @@ export interface operations {
                 end?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /**
                  * @description Narrow to one user — admin-side capability, not surfaced in the
                  *     dashboard UI but needed for cross-tenant audit drilldowns and
@@ -43919,6 +44461,8 @@ export interface operations {
                 end?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /**
                  * @description Narrow to one user — admin-side capability, not surfaced in the
                  *     dashboard UI but needed for cross-tenant audit drilldowns and
@@ -43976,6 +44520,8 @@ export interface operations {
                 end?: string;
                 /** @description Top-N rows. Default 20, max 100. */
                 limit?: number;
+                /** @description What the panels are ordered by. Defaults to `count`. */
+                sort_by?: components["schemas"]["DashboardSortBy"];
                 /**
                  * @description Narrow to one user — admin-side capability, not surfaced in the
                  *     dashboard UI but needed for cross-tenant audit drilldowns and
@@ -47847,6 +48393,57 @@ export interface operations {
             };
         };
     };
+    portal_complete_mcp_connection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PortalCompleteConnection"];
+            };
+        };
+        responses: {
+            /** @description The caller's account is connected */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortalConnectionCompleted"];
+                };
+            };
+            /** @description The state is unknown, spent, expired or another user's, or the provider's identity does not match */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The provider refused the code */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     oauth_callback: {
         parameters: {
             query?: {
@@ -47872,7 +48469,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Redirect to /portal/t/<slug>/mcp/connections with success or error code */
+            /** @description Redirect to /portal/t/<slug>/mcp/connections, with the provider's answer in the fragment or an error in the query */
             302: {
                 headers: {
                     [name: string]: unknown;
@@ -48443,7 +49040,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Existing non-revoked keys the user can reuse, newest first */
+            /** @description Existing non-revoked keys the user can reuse: those they made first, then newest first */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -48488,6 +49085,57 @@ export interface operations {
             };
             /** @description Unauthorized */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_run_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRunKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description The run's key */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateRunKeyResponse"];
+                };
+            };
+            /** @description Malformed request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The sign-in is too old, the workspace does not accept this sandbox, the key cannot have a run key, the caller is not a member of the workspace, or the caller is not `ssai` */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -49117,7 +49765,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Not a manager of this workspace */
+            /** @description Not a manager of this workspace, or the caller is itself an automation key */
             403: {
                 headers: {
                     [name: string]: unknown;

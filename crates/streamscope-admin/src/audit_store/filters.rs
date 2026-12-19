@@ -16,6 +16,13 @@ use uuid::Uuid;
 pub const AUDIT_LOG_JOIN: &str =
     "gateway_audit g JOIN llm_audit a USING (request_id, timestamp, tenant_id)";
 
+/// A request that failed, over any audit join (`g` is its `gateway_audit`): the
+/// one definition every dashboard figure, chart and list counts by, and what the
+/// audit list's `error_category=_any` filter opens — so a figure and the rows
+/// behind its link are the same set. The gateway names a category on every
+/// failing record, whichever protocol it speaks.
+pub const FAILED: &str = "g.error_category IS NOT NULL";
+
 /// FROM-clause fragment for the MCP audit join. Sibling of `AUDIT_LOG_JOIN`.
 /// `gateway_audit g` is on the left so columns named bare resolve identically
 /// across the two consts (status_code, latency_total_ms, user_id, etc. all

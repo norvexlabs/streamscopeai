@@ -1,7 +1,9 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
   import { extractSettings, extractError, updateSettings } from '#lib/api-helpers.js';
-  import { formatBytes } from '#lib/formatters.js';
+  import { formatBytes, formatCount } from '#lib/formatters.js';
+  import DataTable from '#lib/components/dashboard/DataTable.svelte';
+  import SavingsMeter from '#lib/components/dashboard/SavingsMeter.svelte';
   import type { DbStatsResponse } from '#lib/api-types.js';
   import { onMount } from 'svelte';
 
@@ -22,18 +24,23 @@
   let mediaStorageEnabled = $state(false);
   let mediaBlobMaxSizeMb = $state(10);
 
+  // Every table the statistics name, in words.
   const TABLE_LABELS: Record<string, string> = {
-    audit_log: 'Audit Log',
-    conversation_turns: 'Conversation Turns',
-    conversation_messages: 'Messages Store',
-    tool_definitions: 'Tool Definitions',
+    gateway_audit: 'Requests',
+    llm_audit: 'Model requests',
+    mcp_audit: 'MCP calls',
+    a2a_audit: 'Agent calls',
+    web_audit: 'Web calls',
+    conversation_turns: 'Conversation turns',
+    conversation_messages: 'Messages',
+    turn_history_chunks: 'Conversation histories',
+    system_prompts: 'System prompts',
+    conversation_session_messages: 'Session message index',
+    tool_definitions: 'Tool definitions',
     sessions: 'Sessions',
-    generation_records: 'Generations',
+    audit_media_blobs: 'Images, audio and files',
   };
-
-  function formatNumber(n: number): string {
-    return n.toLocaleString();
-  }
+  const tablesBySize = $derived([...(dbStats?.tables ?? [])].sort((a, b) => b.size_bytes - a.size_bytes));
 
   async function loadConfig() {
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings');
@@ -268,9 +275,7 @@
       <div class="flex items-center justify-between mb-4">
         <div>
           <p class="font-medium text-(--text-primary)">Database Statistics</p>
-          {#if dbStats}
-            <p class="text-xs text-(--text-secondary) mt-0.5">Total database size: {formatBytes(dbStats.total_db_size_bytes)}</p>
-          {/if}
+          <p class="text-xs text-(--text-secondary) mt-0.5">What deduplication saves this organisation, and the size of the whole database</p>
         </div>
         <button
           onclick={loadDbStats}
@@ -279,111 +284,49 @@
         >{dbStatsLoading ? 'Loading…' : 'Refresh'}</button>
       </div>
       {#if dbStats}
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-          {#each dbStats.tables as table}
-            <div class="bg-(--bg-primary) rounded-lg p-4 border border-(--border)">
-              <p class="text-xs text-(--text-secondary) uppercase tracking-wider">{TABLE_LABELS[table.name] || table.name}</p>
-              <p class="text-xl font-semibold text-(--text-primary) mt-1">{formatNumber(table.rows)}</p>
-              <div class="flex items-center gap-3 mt-1">
-                <span class="text-xs text-(--text-secondary)">{formatBytes(table.size_bytes)}</span>
-                {#if table.partitions != null}
-                  <span class="text-xs text-(--text-secondary)">{table.partitions} partition{table.partitions !== 1 ? 's' : ''}</span>
-                {/if}
-              </div>
-            </div>
-          {/each}
+        <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider mb-2">This organisation: stored once, used many times</h4>
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          {#if dbStats.content_dedup}
+            {@const d = dbStats.content_dedup}
+            <SavingsMeter title="Messages" noun="messages" unique={d.unique_messages} references={d.total_message_refs}
+              storedBytes={d.stored_bytes} projectedBytes={d.projected_bytes} savingsPct={d.savings_pct} />
+          {/if}
+          {#if dbStats.tools_dedup}
+            {@const d = dbStats.tools_dedup}
+            <SavingsMeter title="Tool definitions" noun="tool sets" unique={d.unique_tool_sets} references={d.total_tool_set_refs}
+              storedBytes={d.stored_bytes} projectedBytes={d.projected_bytes} savingsPct={d.savings_pct} />
+          {/if}
+          {#if dbStats.media_dedup}
+            {@const d = dbStats.media_dedup}
+            <SavingsMeter title="Images, audio and files" noun="files" unique={d.total_blobs} references={d.total_refs}
+              storedBytes={d.stored_bytes} projectedBytes={d.projected_bytes} savingsPct={d.savings_pct} />
+          {/if}
         </div>
-        {#if dbStats.content_dedup}
-          {@const d = dbStats.content_dedup}
-          {@const reuse = d.total_message_refs > 0 ? (d.total_message_refs / d.unique_messages).toFixed(1) : '0'}
-          <div class="mt-4 bg-(--bg-primary) rounded-lg p-4 border border-(--border)">
-            <p class="text-xs text-(--text-secondary) uppercase tracking-wider mb-3">Message Deduplication</p>
-            <div class="flex flex-wrap items-baseline gap-x-6 gap-y-2">
-              <div>
-                <span class="text-xl font-semibold text-(--text-primary)">{formatNumber(d.unique_messages)}</span>
-                <span class="text-xs text-(--text-secondary) ml-1">unique messages</span>
-              </div>
-              <div>
-                <span class="text-xl font-semibold text-(--text-primary)">{formatNumber(d.total_message_refs)}</span>
-                <span class="text-xs text-(--text-secondary) ml-1">references ({reuse}x reuse)</span>
-              </div>
-              <div>
-                <span class="text-xl font-semibold text-(--success)">{d.savings_pct.toFixed(1)}%</span>
-                <span class="text-xs text-(--text-secondary) ml-1">space saved</span>
-              </div>
-            </div>
-            <div class="mt-3 flex items-center gap-3">
-              <div class="flex-1 h-2 bg-(--bg-card) rounded-full overflow-hidden">
-                <div
-                  class="h-full bg-(--success) rounded-full transition-all"
-                  style="width: {d.projected_bytes > 0 ? ((d.stored_bytes / d.projected_bytes) * 100).toFixed(1) : 100}%"
-                ></div>
-              </div>
-              <span class="text-xs text-(--text-secondary) whitespace-nowrap">{formatBytes(d.stored_bytes)} / {formatBytes(d.projected_bytes)}</span>
-            </div>
-          </div>
+        {#if !dbStats.content_dedup && !dbStats.tools_dedup && !dbStats.media_dedup}
+          <p class="text-sm text-(--text-secondary)">No conversation content is stored yet.</p>
         {/if}
-        {#if dbStats.tools_dedup}
-          {@const td = dbStats.tools_dedup}
-          {@const reuse = td.total_tool_set_refs > 0 && td.unique_tool_sets > 0 ? (td.total_tool_set_refs / td.unique_tool_sets).toFixed(1) : '0'}
-          <div class="mt-4 bg-(--bg-primary) rounded-lg p-4 border border-(--border)">
-            <p class="text-xs text-(--text-secondary) uppercase tracking-wider mb-3">Tool Definition Deduplication</p>
-            <div class="flex flex-wrap items-baseline gap-x-6 gap-y-2">
-              <div>
-                <span class="text-xl font-semibold text-(--text-primary)">{formatNumber(td.unique_tool_sets)}</span>
-                <span class="text-xs text-(--text-secondary) ml-1">unique tool sets</span>
-              </div>
-              <div>
-                <span class="text-xl font-semibold text-(--text-primary)">{formatNumber(td.total_tool_set_refs)}</span>
-                <span class="text-xs text-(--text-secondary) ml-1">references ({reuse}x reuse)</span>
-              </div>
-              <div>
-                <span class="text-xl font-semibold text-(--success)">{td.savings_pct.toFixed(1)}%</span>
-                <span class="text-xs text-(--text-secondary) ml-1">space saved</span>
-              </div>
-            </div>
-            <div class="mt-3 flex items-center gap-3">
-              <div class="flex-1 h-2 bg-(--bg-card) rounded-full overflow-hidden">
-                <div
-                  class="h-full bg-(--chart-3) rounded-full transition-all"
-                  style="width: {td.projected_bytes > 0 ? ((td.stored_bytes / td.projected_bytes) * 100).toFixed(1) : 100}%"
-                ></div>
-              </div>
-              <span class="text-xs text-(--text-secondary) whitespace-nowrap">{formatBytes(td.stored_bytes)} / {formatBytes(td.projected_bytes)}</span>
-            </div>
-          </div>
-        {/if}
-        {#if dbStats.media_dedup}
-          {@const md = dbStats.media_dedup}
-          {@const dedupRatio = md.total_blobs > 0 ? (md.total_refs / md.total_blobs).toFixed(1) : '0'}
-          {@const projectedBytes = md.total_blobs > 0 && md.unique_hashes > 0 ? Math.round(md.stored_bytes * md.total_refs / md.total_blobs) : md.stored_bytes}
-          <div class="mt-4 bg-(--bg-primary) rounded-lg p-4 border border-(--border)">
-            <p class="text-xs text-(--text-secondary) uppercase tracking-wider mb-3">Media Blob Storage</p>
-            <div class="flex flex-wrap items-baseline gap-x-6 gap-y-2">
-              <div>
-                <span class="text-xl font-semibold text-(--text-primary)">{formatNumber(md.unique_hashes)}</span>
-                <span class="text-xs text-(--text-secondary) ml-1">unique blobs</span>
-              </div>
-              <div>
-                <span class="text-xl font-semibold text-(--text-primary)">{formatNumber(md.total_refs)}</span>
-                <span class="text-xs text-(--text-secondary) ml-1">references ({dedupRatio}x reuse)</span>
-              </div>
-              <div>
-                <span class="text-xl font-semibold text-(--success)">{md.savings_pct.toFixed(1)}%</span>
-                <span class="text-xs text-(--text-secondary) ml-1">space saved</span>
-              </div>
-            </div>
-            <div class="mt-3 flex items-center gap-3">
-              <div class="flex-1 h-2 bg-(--bg-card) rounded-full overflow-hidden">
-                <div
-                  class="h-full bg-(--chart-2) rounded-full transition-all"
-                  style="width: {projectedBytes > 0 ? ((md.stored_bytes / projectedBytes) * 100).toFixed(1) : 100}%"
-                ></div>
-              </div>
-              <span class="text-xs text-(--text-secondary) whitespace-nowrap">{formatBytes(md.stored_bytes)} / {formatBytes(projectedBytes)}</span>
-            </div>
-          </div>
-        {/if}
+
+        <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider mt-6 mb-1">
+          Whole database, every organisation: {formatBytes(dbStats.total_db_size_bytes)}
+        </h4>
+        <p class="text-xs text-(--text-secondary) mb-2">Largest first. Row counts are the database's own estimates.</p>
+        <div class="rounded-lg border border-(--border) overflow-hidden">
+          <DataTable
+            columns={[
+              { key: 'name', label: 'Data' },
+              { key: 'size', label: 'Size', numeric: true },
+              { key: 'rows', label: 'Rows (estimate)', numeric: true },
+            ]}
+            items={tablesBySize}
+            getKey={(t) => t.name}
+          >
+            {#snippet cell(t, column)}
+              {#if column === 'name'}<span title={t.name}>{TABLE_LABELS[t.name] ?? t.name}</span>
+              {:else if column === 'size'}{formatBytes(t.size_bytes)}
+              {:else}{t.rows > 0 ? `~${formatCount(t.rows)}` : '--'}{/if}
+            {/snippet}
+          </DataTable>
+        </div>
       {:else if dbStatsLoading}
         <p class="text-sm text-(--text-secondary)">Loading stats…</p>
       {:else}

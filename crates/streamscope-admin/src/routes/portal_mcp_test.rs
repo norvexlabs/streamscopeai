@@ -609,12 +609,11 @@ async fn mcp_rpc(
 /// cross-origin hop — a custom credential header would ride along to wherever
 /// the 3xx points. A redirect is reported (`redirected`), never followed.
 fn guarded_test_client() -> Result<reqwest::Client, RpcError> {
-    streamscope_core::mcp::oauth_http::guarded_egress_builder(
+    streamscope_core::mcp::oauth_http::guarded_client_builder(
         super::mcp::MCP_EGRESS,
-        0,
+        streamscope_core::mcp::oauth_http::Redirects::Refuse,
         crate::custom_ca::current().as_deref(),
     )
-    .redirect(reqwest::redirect::Policy::none())
     .build()
     .map_err(|e| {
         tracing::error!("build guarded portal test client: {e}");

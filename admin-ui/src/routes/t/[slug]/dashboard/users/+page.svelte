@@ -3,6 +3,7 @@
   import type { UsersKeysDashboardResponse } from '#lib/api-types.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { LatestRead, readFailure } from '#lib/latestRead.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import UsersDashboard from '#lib/components/UsersDashboard.svelte';
 
@@ -11,19 +12,18 @@
 
   // Only the latest read lands: a refresh read before a revoke must not list
   // the revoked key again after the revoke's own re-read.
-  let loadGen = 0;
+  const reads = new LatestRead();
+  let error = $state('');
   async function loadDashboard() {
-    const gen = ++loadGen;
     loading = true;
-    try {
-      const res = await adminApi.GET('/api/v1/admin/analytics/users-keys', {
-        params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-      });
-      if (gen !== loadGen) return;
-      if (res.data) data = res.data;
-    } finally {
-      if (gen === loadGen) loading = false;
-    }
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
+    const settled = reads.begin(query);
+    const res = await adminApi.GET('/api/v1/admin/analytics/users-keys', { params: { query } });
+    const read = settled();
+    if (!read) return;
+    data = read.settle(res.data, data, null);
+    error = readFailure([res], read.kept);
+    loading = false;
   }
 
   async function revokeDormantKey(keyId: string) {
@@ -36,6 +36,6 @@
   usePeriodicLoad(loadDashboard);
 </script>
 
-<DashboardScaffold title="Users" subtitle="Per-user activity, key usage, dormant keys">
+<DashboardScaffold {error} title="Users" subtitle="Who spends the most, and which keys are idle or about to expire">
   <UsersDashboard {data} {loading} periodDays={consoleScope.periodDays} onRevokeDormantKey={revokeDormantKey} />
 </DashboardScaffold>

@@ -169,6 +169,11 @@ pub enum AuthError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    /// The key's workspace takes a person's requests only from a sandboxed
+    /// run. Surfaces as 403.
+    #[error("this workspace only accepts requests from a sandboxed run: start your client with `ssai run` (an older setup needs `ssai sync` first)")]
+    AttestationRequired(Box<RefusedCaller>),
+
     #[error("cache error: {0}")]
     Cache(String),
 
@@ -195,6 +200,29 @@ pub enum AuthError {
     /// side credential problem (which renders 401).
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
+}
+
+/// Who a request refused for its provenance is from. The key proved it, so the
+/// refusal is recorded as theirs: their administrator must see who the
+/// requirement stops. Nothing of it reaches the client.
+#[derive(Debug, Clone)]
+pub struct RefusedCaller {
+    pub tenant_id: uuid::Uuid,
+    pub workspace_id: uuid::Uuid,
+    pub user_id: uuid::Uuid,
+    pub key_id: Option<uuid::Uuid>,
+    pub currency: crate::pricing::Currency,
+}
+
+impl AppError {
+    /// The caller, when they were known and refused for where the request
+    /// comes from.
+    pub fn refused_caller(&self) -> Option<&RefusedCaller> {
+        match self {
+            AppError::Auth(AuthError::AttestationRequired(who)) => Some(who),
+            _ => None,
+        }
+    }
 }
 
 impl IntoResponse for AppError {
@@ -254,6 +282,9 @@ impl AppError {
             }
             AppError::Auth(AuthError::InvalidKey(_) | AuthError::KeyRevoked(_) | AuthError::KeyExpired(_)) => {
                 (StatusCode::UNAUTHORIZED, "auth_error", self.to_string())
+            }
+            AppError::Auth(AuthError::AttestationRequired(_)) => {
+                (StatusCode::FORBIDDEN, "attestation_required", self.to_string())
             }
             AppError::Auth(AuthError::Forbidden(_)) => {
                 (StatusCode::FORBIDDEN, "auth_error", self.to_string())
@@ -471,6 +502,13 @@ impl AppError {
                     "the provider redirected from https down to plain http, which is never followed".to_string(),
                 );
             }
+            Some(streamscope_mcp_auth::ssrf::Refusal::Origin) => {
+                return AppError::EgressRefused(
+                    "the provider redirected to another host, which is never followed: \
+                     set its URL to the address it redirects to"
+                        .to_string(),
+                );
+            }
             None => {}
         }
         let kind = if e.is_timeout() {
@@ -545,6 +583,7 @@ impl AppError {
                 else if matches!(
                     e,
                     AuthError::Forbidden(_)
+                        | AuthError::AttestationRequired(_)
                         | AuthError::WorkspaceMcpAccessDenied { .. }
                         | AuthError::WorkspaceA2aAccessDenied { .. }
                 ) { 403 }
@@ -762,9 +801,9 @@ mod tests {
     /// nothing listens, is an upstream that did not answer.
     #[tokio::test]
     async fn a_refusal_by_the_egress_guard_is_typed_and_a_dead_upstream_is_not() {
-        let client = crate::mcp::oauth_http::guarded_egress_builder(
+        let client = crate::mcp::oauth_http::guarded_client_builder(
             streamscope_mcp_auth::ssrf::Egress::PublicOnly,
-            0,
+            crate::mcp::oauth_http::Redirects::Refuse,
             None,
         )
         .connect_timeout(std::time::Duration::from_millis(300))
@@ -776,9 +815,9 @@ mod tests {
         assert_eq!(e.client_error().status, StatusCode::BAD_GATEWAY);
         assert!(crate::proxy::routing::another_replica_may_answer(&e), "another replica may be listed");
         crate::test_egress::install();
-        let listed = crate::mcp::oauth_http::guarded_egress_builder(
+        let listed = crate::mcp::oauth_http::guarded_client_builder(
             streamscope_mcp_auth::ssrf::Egress::Surface(streamscope_mcp_auth::egress::Surface::Mcp),
-            0,
+            crate::mcp::oauth_http::Redirects::Refuse,
             None,
         )
         .build()

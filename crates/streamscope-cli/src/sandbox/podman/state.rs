@@ -197,8 +197,17 @@ pub fn plan(spec: &LaunchSpec, project_key: &str, home: &str, run: &Path, places
             out.carried.extend(tool.home_files.iter().map(|f| (f.path.clone(), String::new())));
         }
     }
+    // Beside the gateway's settings and read after them (by name): of one
+    // variable in both, this file's value is the one.
+    if let Some(settings) = &spec.claude_settings {
+        let (_, inside) = write_layer(run, "claude", "run-settings.json", settings)?;
+        out.layers.push(LayerCopy { from: inside, to: CLAUDE_RUN_SETTINGS.to_string() });
+    }
     Ok(out)
 }
+
+/// Where a run's own Claude Code settings go.
+const CLAUDE_RUN_SETTINGS: &str = "/etc/claude-code/managed-settings.d/ssai.run.json";
 
 /// Whether the client's row sets `name` itself: a variable moving its state,
 /// or one naming a settings layer.
@@ -262,14 +271,18 @@ fn plan_client(profile: &AgentProfile, files: &[HomeFile], project_key: &str, ho
     }
     // A client whose gateway settings ARE a file mounted over its volume
     // (`Bound`) gets its state only with that file: without it, the mount
-    // point a past run left there would stand in for its configuration. A
+    // point a past run left there would stand in for its configuration. That
+    // file is the row's first: one after it (the key Continue's names as a
+    // secret) is written only where the configuration asks for it. A
     // client of copied files gets its state with any of them provisioned;
     // every one of its copied files is then given (below), so no mount point
     // a past run left ever stands in for one. Without any, its state stays in
     // the project's home, as for any client not provisioned.
-    let bound_missing = row.layers.iter().any(|(named, layer)| {
-        matches!(layer, Layer::Bound(_)) && !files.iter().any(|f| f.named == *named && !f.owned.is_empty())
-    });
+    let bound_missing = row
+        .layers
+        .iter()
+        .find(|(_, layer)| matches!(layer, Layer::Bound(_)))
+        .is_some_and(|(named, _)| !files.iter().any(|f| f.named == *named && !f.owned.is_empty()));
     let has_copied = row.layers.iter().any(|(_, layer)| matches!(layer, Layer::Copied(_)));
     let copied_given = row
         .layers
@@ -1003,6 +1016,9 @@ mod tests {
 
     fn spec(command: &str, home_files: Vec<HomeFile>, tools: Vec<(&str, Vec<HomeFile>)>) -> LaunchSpec {
         LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: command.into(),
             args: vec![],
@@ -1203,6 +1219,16 @@ mod tests {
         let managed: Value = serde_json::from_str(&read(&run, &managed.from)).unwrap();
         assert_eq!(managed, serde_json::json!({"providers": {"gw": {"api_key": "k"}}}));
         assert_eq!(p.bound, [(cn.path.clone(), "/ssai-state/cn/config.yaml".to_string())]);
+        // With the key its configuration names as a secret, both; the key
+        // alone is no configuration.
+        let secret = provisioned(&dir, "~/.continue/.env", TemplateFormat::Shell, "", "SSAI_KEY=k\n");
+        let p = plan(&spec("cn", vec![cn.clone(), secret.clone()], vec![]), key, "/h", &run, &Places::default()).unwrap();
+        assert_eq!(
+            p.bound,
+            [(cn.path.clone(), "/ssai-state/cn/config.yaml".to_string()), (secret.path.clone(), "/ssai-state/cn/.env".to_string())]
+        );
+        let p = plan(&spec("cn", vec![secret], vec![]), key, "/h", &run, &Places::default()).unwrap();
+        assert!(p.bound.is_empty() && p.volumes.is_empty(), "{:?}", p.bound);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1662,6 +1688,22 @@ mod tests {
     /// repository a folder is in, else the folder), is written under the
     /// container paths FreeHand gives the same folder — and nothing else is:
     /// no answer, an answer it does not give, an object that is not one.
+    #[test]
+    fn the_runs_claude_settings_are_read_after_the_gateways() {
+        let gateways = super::super::super::profiles::agent_for("claude").unwrap().container.unwrap().layers[0].1;
+        let Layer::Managed(gateways) = gateways else { panic!("claude's settings are a managed file") };
+        assert!(CLAUDE_RUN_SETTINGS > gateways, "{CLAUDE_RUN_SETTINGS} sorts after {gateways}");
+        let dir = temp("claude-run-settings");
+        let mut spec = spec("claude", vec![], vec![]);
+        let p = plan(&spec, "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
+        assert!(!p.layers.iter().any(|l| l.to == CLAUDE_RUN_SETTINGS));
+        spec.claude_settings = Some(crate::run_keys::claude_settings("rk-a"));
+        let p = plan(&spec, "0123456789abcdef", "/h", &dir, &Places::default()).unwrap();
+        let layer = p.layers.iter().find(|l| l.to == CLAUDE_RUN_SETTINGS).expect("the run's settings");
+        assert!(read(&dir, &layer.from).contains("rk-a"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_trust_answer_is_carried_only_as_given_for_the_runs_folder() {
         let trust = profiles::TrustCarry { file: "config.json", key: "projects", values: &["trusted", "untrusted"] };

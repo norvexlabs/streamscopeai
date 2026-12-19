@@ -90,7 +90,8 @@ function withSymbol(symbol: string, magnitude: string): string {
   return /^[A-Za-z]{2,}$/.test(symbol) ? `${symbol} ${magnitude}` : `${symbol}${magnitude}`;
 }
 
-/** Format a cost: <$0.01, $0.42, $12.50, $1.2K — and the negatives of each.
+/** Format a cost: <$0.01, $0.42, $12.50, $250.00, $1.2K — and the negatives of
+ *  each. A figure is abbreviated from a thousand on.
  *
  *  Sign is handled before the magnitude bands. Cache net savings is the one
  *  figure here that can legitimately go negative (a semantic alias buying
@@ -106,7 +107,8 @@ export function formatCost(cost: number | null | undefined, currency?: string | 
   const sign = cost < 0 ? '-' : '';
   const n = Math.abs(cost);
   if (n < 0.01) return `${sign}<${withSymbol(s, '0.01')}`;
-  if (n < 100) return sign + withSymbol(s, n.toFixed(2));
+  // 999.995 rounds to 1000.00, which belongs to the next band.
+  if (n < 999.995) return sign + withSymbol(s, n.toFixed(2));
   if (n < 10_000) return sign + withSymbol(s, (n / 1_000).toFixed(1) + 'K');
   return sign + withSymbol(s, (n / 1_000).toFixed(0) + 'K');
 }

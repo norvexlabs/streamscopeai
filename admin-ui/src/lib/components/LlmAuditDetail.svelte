@@ -16,6 +16,7 @@
   import Badge from '#lib/components/Badge.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import RequestParamsPanel from '#lib/components/RequestParamsPanel.svelte';
+  import { runOrigin } from '#lib/runOrigin.js';
   import DetailField from '#lib/components/audit/DetailField.svelte';
   import MetricChip from '#lib/components/audit/MetricChip.svelte';
   import {
@@ -192,6 +193,11 @@
         <span class="ml-2 text-(--text-tertiary) italic">{m.audit_detail_unknown()}</span>
       {/if}
     </DetailField>
+    {#if runOrigin(row.attestation)}
+      <DetailField label={m.audit_detail_run()}>
+        <span class="text-(--text-primary)" title={row.run_id ? m.audit_run_id({ id: row.run_id }) : undefined}>{runOrigin(row.attestation)}</span>
+      </DetailField>
+    {/if}
     {#if row.user_agent}
       <DetailField label={m.audit_detail_user_agent()} colSpan={2}>
         <span class="font-mono text-(--text-primary) block truncate" title={row.user_agent}>{row.user_agent}</span>

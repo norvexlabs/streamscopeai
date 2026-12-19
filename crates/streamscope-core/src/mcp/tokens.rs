@@ -98,16 +98,19 @@ pub enum TokenError {
     TemplateSchemeHasPlus,
 }
 
-/// What we recover from a session-id token — the per-session state needed
-/// for header substitution, audit emission, and reverse-path routing on
-/// any proxy replica.
+/// One MCP session a client opened through the gateway, as its signed id states
+/// it: who opened it, on which virtual server, and the upstream's own session
+/// behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedSession {
-    pub upstream_session_id: String,
-    pub upstream_id: Uuid,
+    pub tenant_id: Uuid,
+    /// The account that opened it ([`crate::auth::UserContext::mcp_account`]).
+    pub account: Uuid,
     pub virtual_server_id: Uuid,
-    pub protocol_version: String,
-    pub minted_at_secs: u64,
+    /// The upstream whose session it is, and that session's id there. Never
+    /// sent to another upstream.
+    pub upstream_id: Uuid,
+    pub upstream_session_id: String,
 }
 
 /// What we recover from a server-initiated-request id token. Used to route
@@ -236,23 +239,13 @@ struct EventPayloadOwned {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SessionPayload<'a> {
+struct SessionPayload {
     v: u8,
-    u: &'a str,
-    s: Uuid,
+    n: Uuid,
+    o: Uuid,
     g: Uuid,
-    p: &'a str,
-    t: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SessionPayloadOwned {
-    v: u8,
+    s: Uuid,
     u: String,
-    s: Uuid,
-    g: Uuid,
-    p: String,
-    t: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -310,60 +303,45 @@ fn verify(secret: &[u8; 32], payload: &[u8], tag: &[u8]) -> bool {
     mac.verify_slice(tag).is_ok()
 }
 
-/// Mint a gateway session id for `(upstream_session_id, upstream_id, vs_id,
-/// protocol_version)`. Returns a string of the form `sssid.<b64>.<b64>`.
-pub fn encode_session_id(
-    upstream_session_id: &str,
-    upstream_id: Uuid,
-    virtual_server_id: Uuid,
-    protocol_version: &str,
-) -> Result<String, TokenError> {
+/// The `Mcp-Session-Id` a client is given for `session`:
+/// `sssid.<b64>.<b64>`, signed, so it can be neither guessed nor altered.
+///
+/// It carries no expiry: the session lives as long as the upstream keeps it.
+pub fn encode_session_id(session: &DecodedSession) -> Result<String, TokenError> {
     let payload = SessionPayload {
         v: SCHEMA_VERSION,
-        u: upstream_session_id,
-        s: upstream_id,
-        g: virtual_server_id,
-        p: protocol_version,
-        t: now_secs(),
+        n: session.tenant_id,
+        o: session.account,
+        g: session.virtual_server_id,
+        s: session.upstream_id,
+        u: session.upstream_session_id.clone(),
     };
     let json = serde_json::to_vec(&payload).map_err(|_| TokenError::Payload)?;
-    let secret = token_secret(SESSION_DOMAIN)?;
-    let tag = sign(&secret, &json);
-    Ok(format!(
-        "{SESSION_PREFIX}{}.{}",
-        B64.encode(&json),
-        B64.encode(&tag)
-    ))
+    let tag = sign(&token_secret(SESSION_DOMAIN)?, &json);
+    Ok(format!("{SESSION_PREFIX}{}.{}", B64.encode(&json), B64.encode(&tag)))
 }
 
-/// Decode a gateway session id minted by [`encode_session_id`]. Validates the
-/// HMAC tag, schema version, and TTL. `ttl_secs == 0` disables the TTL check.
-pub fn decode_session_id(token: &str, ttl_secs: u64) -> Result<DecodedSession, TokenError> {
+/// The session a client's `Mcp-Session-Id` names. Every id [`encode_session_id`]
+/// did not mint is an error. The caller still compares the session with who is
+/// asking: the signature says the gateway issued it, not to whom.
+pub fn decode_session_id(token: &str) -> Result<DecodedSession, TokenError> {
     let body = token.strip_prefix(SESSION_PREFIX).ok_or(TokenError::MissingPrefix)?;
     let (payload_b64, sig_b64) = body.split_once('.').ok_or(TokenError::Malformed)?;
     let payload = B64.decode(payload_b64).map_err(|_| TokenError::Base64)?;
     let tag = B64.decode(sig_b64).map_err(|_| TokenError::Base64)?;
-    let secret = token_secret(SESSION_DOMAIN)?;
-    if !verify(&secret, &payload, &tag) {
+    if !verify(&token_secret(SESSION_DOMAIN)?, &payload, &tag) {
         return Err(TokenError::Signature);
     }
-    let parsed: SessionPayloadOwned =
-        serde_json::from_slice(&payload).map_err(|_| TokenError::Payload)?;
+    let parsed: SessionPayload = serde_json::from_slice(&payload).map_err(|_| TokenError::Payload)?;
     if parsed.v != SCHEMA_VERSION {
         return Err(TokenError::UnknownVersion(parsed.v));
     }
-    if ttl_secs > 0 {
-        let now = now_secs();
-        if now > parsed.t.saturating_add(ttl_secs) {
-            return Err(TokenError::Expired);
-        }
-    }
     Ok(DecodedSession {
-        upstream_session_id: parsed.u,
-        upstream_id: parsed.s,
+        tenant_id: parsed.n,
+        account: parsed.o,
         virtual_server_id: parsed.g,
-        protocol_version: parsed.p,
-        minted_at_secs: parsed.t,
+        upstream_id: parsed.s,
+        upstream_session_id: parsed.u,
     })
 }
 
@@ -713,18 +691,25 @@ mod tests {
         f()
     }
 
+    fn a_session() -> DecodedSession {
+        DecodedSession {
+            tenant_id: Uuid::new_v4(),
+            account: Uuid::new_v4(),
+            virtual_server_id: Uuid::new_v4(),
+            upstream_id: Uuid::new_v4(),
+            upstream_session_id: "upstream-sid-abc".into(),
+        }
+    }
+
     #[test]
     fn session_round_trip() {
         with_test_secret(|| {
-            let up_id = Uuid::new_v4();
-            let vs_id = Uuid::new_v4();
-            let token = encode_session_id("upstream-sid-abc", up_id, vs_id, "2025-11-25").unwrap();
+            let session = a_session();
+            let token = encode_session_id(&session).unwrap();
             assert!(token.starts_with("sssid."));
-            let decoded = decode_session_id(&token, DEFAULT_TOKEN_TTL_SECS).unwrap();
-            assert_eq!(decoded.upstream_session_id, "upstream-sid-abc");
-            assert_eq!(decoded.upstream_id, up_id);
-            assert_eq!(decoded.virtual_server_id, vs_id);
-            assert_eq!(decoded.protocol_version, "2025-11-25");
+            // The spec allows visible ASCII only, and the header carries it.
+            assert!(token.bytes().all(|b| (0x21..=0x7e).contains(&b)), "{token}");
+            assert_eq!(decode_session_id(&token).unwrap(), session);
         });
     }
 
@@ -813,14 +798,14 @@ mod tests {
     #[test]
     fn session_signature_tamper_rejected() {
         with_test_secret(|| {
-            let token = encode_session_id("u", Uuid::nil(), Uuid::nil(), "v").unwrap();
+            let token = encode_session_id(&a_session()).unwrap();
             // Flip last char of the payload segment.
             let (lhs, sig) = token.rsplit_once('.').unwrap();
             let mut tampered_payload = lhs.to_string();
             let last = tampered_payload.pop().unwrap();
             tampered_payload.push(if last == 'A' { 'B' } else { 'A' });
             let tampered = format!("{tampered_payload}.{sig}");
-            let err = decode_session_id(&tampered, 0).unwrap_err();
+            let err = decode_session_id(&tampered).unwrap_err();
             // Tamper either lands on the b64 boundary (decode fails) or on
             // payload bytes (signature fails). Both are rejection paths.
             assert_matches!(
@@ -833,29 +818,8 @@ mod tests {
     #[test]
     fn session_missing_prefix_rejected() {
         with_test_secret(|| {
-            let err = decode_session_id("nope.payload.sig", 0).unwrap_err();
+            let err = decode_session_id("nope.payload.sig").unwrap_err();
             assert_matches!(err, TokenError::MissingPrefix);
-        });
-    }
-
-    #[test]
-    fn session_ttl_expired_rejected() {
-        with_test_secret(|| {
-            let mut token = encode_session_id("u", Uuid::nil(), Uuid::nil(), "v").unwrap();
-            // Reach into the payload and rewrite `t` to far past.
-            let body = token.strip_prefix("sssid.").unwrap();
-            let (payload_b64, _) = body.split_once('.').unwrap();
-            let payload = B64.decode(payload_b64).unwrap();
-            let mut parsed: SessionPayloadOwned = serde_json::from_slice(&payload).unwrap();
-            parsed.t = 1; // 1970
-            let new_json = serde_json::to_vec(&parsed).unwrap();
-            let secret = token_secret(SESSION_DOMAIN).unwrap();
-            let tag = sign(&secret, &new_json);
-            token = format!("sssid.{}.{}", B64.encode(&new_json), B64.encode(&tag));
-            let err = decode_session_id(&token, DEFAULT_TOKEN_TTL_SECS).unwrap_err();
-            assert_matches!(err, TokenError::Expired);
-            // ttl=0 disables the check.
-            decode_session_id(&token, 0).expect("ttl=0 disables expiry check");
         });
     }
 

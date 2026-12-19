@@ -408,7 +408,7 @@ const REDACT_KEYS: &[&str] = &[
 /// is still audited, and nothing here knows which inputs the server declares
 /// secret — so the whole map is redacted (`secret_inputs` already is, by name).
 /// The upstream row it answers with is not a request body and keeps them.
-const REQUEST_ONLY_REDACT_KEYS: &[&str] = &["code", "inputs"];
+const REQUEST_ONLY_REDACT_KEYS: &[&str] = &["code", "state", "inputs"];
 
 /// True when a *path parameter name* holds a secret. Broader than
 /// [`is_redact_key`] by exactly [`REQUEST_ONLY_REDACT_KEYS`]: `code` is scoped
@@ -695,6 +695,7 @@ pub(crate) const CONTROL_PLANE_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     (Method::POST, "/keys", "portal_key.create"),
     (Method::GET, "/sessions/{id}/export", "portal_session.export"),
     (Method::POST, "/mcp/connections/{upstream_id}/actions/connect", "portal_mcp.connect"),
+    (Method::POST, "/mcp/connections/actions/complete", "portal_mcp.complete_connection"),
     (Method::POST, "/mcp/connections/{upstream_id}/actions/revoke", "portal_mcp.revoke_connection"),
     (Method::PATCH, "/mcp/connections/{upstream_id}/inputs", "portal_mcp.update_inputs"),
     (Method::POST, "/mcp/virtual-servers/{virtual_server_id}/actions/test", "portal_mcp.test"),
@@ -708,7 +709,6 @@ pub(crate) const CONTROL_PLANE_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     (Method::POST, "/setup", "auth.setup"),
     (Method::POST, "/oidc-exchange", "auth.oidc_exchange"),
     (Method::POST, "/auth/login", "portal_auth.login"),
-    (Method::GET, "/mcp/connections/oauth/callback", "portal_mcp.oauth_callback"),
     (Method::POST, "/{token}/accept", "invite.accept"),
     (Method::POST, "/{tenant_slug}/authorize/approve", "mcp_oauth.authorize_approve"),
     (Method::POST, "/{tenant_slug}/token", "mcp_oauth.token"),

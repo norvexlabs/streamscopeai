@@ -1,8 +1,8 @@
 <script lang="ts">
   /**
-   * Device-grant approval UI (RFC 8628): the user confirms the code their
+   * Device-grant approval UI (RFC 8628): the user types the code their
    * terminal shows, then approves or denies. The +page.server.ts previews
-   * the code server-side; Approve / Deny submit through SvelteKit form
+   * the code server-side; every step submits through SvelteKit form
    * actions — no client-side state, no JS required.
    */
   import ConsentShell from '#lib/components/portal/ConsentShell.svelte';
@@ -31,21 +31,21 @@
     <div data-testid="device-denied" class="bg-(--bg-primary) border border-(--border) text-(--text-secondary) p-3 rounded-lg text-sm">
       {m.portal_cli_device_denied_message()}
     </div>
-  {:else if data.preview}
+  {:else if form?.preview}
     <div class="space-y-4">
       <p class="text-sm text-(--text-primary) leading-snug">
         {m.portal_cli_device_intro_a_device()}
-        {#if data.preview.device_name}
-          {m.portal_cli_device_intro_claiming()} <span class="font-semibold">{data.preview.device_name}</span>
+        {#if form.preview.device_name}
+          {m.portal_cli_device_intro_claiming()} <span class="font-semibold">{form.preview.device_name}</span>
         {/if}
         {m.portal_cli_device_intro_provision()}
-        <span class="font-semibold">{data.preview.user_email}</span>.
+        <span class="font-semibold">{form.preview.user_email}</span>.
       </p>
 
       <div class="bg-(--bg-primary) border border-(--border) rounded-lg p-4 text-center">
         <div class="text-[10px] uppercase tracking-wide text-(--text-secondary) mb-1">{m.portal_cli_device_code_label()}</div>
         <div data-testid="device-user-code" class="text-2xl font-mono font-semibold text-(--text-primary) tracking-widest">
-          {data.preview.user_code}
+          {form.preview.user_code}
         </div>
       </div>
 
@@ -53,14 +53,8 @@
         {m.portal_cli_device_warning_before()} <code class="font-mono">ssai login</code> {m.portal_cli_device_warning_after()}
       </p>
 
-      {#if form?.error}
-        <div class="bg-(--error)/10 border border-(--error) text-(--error) p-2 rounded-lg text-xs">
-          {form.error}
-        </div>
-      {/if}
-
       <form method="POST" action="?/approve">
-        <input type="hidden" name="user_code" value={data.preview.user_code} />
+        <input type="hidden" name="user_code" value={form.preview.user_code} />
         <button
           data-testid="device-approve"
           type="submit"
@@ -69,7 +63,7 @@
         </button>
       </form>
       <form method="POST" action="?/deny">
-        <input type="hidden" name="user_code" value={data.preview.user_code} />
+        <input type="hidden" name="user_code" value={form.preview.user_code} />
         <button
           data-testid="device-deny"
           type="submit"
@@ -81,19 +75,21 @@
   {:else}
     <div class="space-y-4">
       {#if data.error}
-        <ConsentError error={data.error} errorCode={data.errorCode} />
+        <ConsentError error={data.error} />
+      {:else if form?.error}
+        <ConsentError error={form.error} errorCode={form.errorCode} />
       {/if}
       {#if data.slug}
         <p class="text-sm text-(--text-primary) leading-snug">
           {m.portal_cli_device_enter_code_before()}
           <code class="font-mono">ssai login --device</code>.
         </p>
-        <form method="GET" class="space-y-3">
+        <form method="POST" action="?/preview" class="space-y-3">
           <input
             data-testid="device-code-input"
             type="text"
             name="user_code"
-            value={data.userCode ?? ''}
+            value={form?.userCode ?? ''}
             placeholder="XXXX-XXXX"
             autocomplete="off"
             spellcheck="false"

@@ -325,6 +325,7 @@ fn build_ctx<'a>(
         user_id: auth.user_id,
         upstream_server_id: upstream.id,
         key_id: auth.key_id,
+        provenance: auth.provenance,
         app_id: None,
         session_id: None,
         user_agent: None,

@@ -166,7 +166,7 @@ fn finish_reason_display(raw: &str) -> &'static str {
 }
 
 const ALL_COLUMNS: &str = "\
-    g.request_id, g.timestamp, g.user_id, g.tenant_id, g.app_id, g.session_id, \
+    g.request_id, g.timestamp, g.user_id, g.tenant_id, g.app_id, g.session_id, g.run_id, g.attestation, \
     ct.session_id AS conversation_session_id, \
     g.user_agent, g.detection_method, \
     g.client_ip, g.end_user, g.end_user_groups, \
@@ -741,7 +741,7 @@ pub(crate) async fn list_audit_logs_mcp(
 
 /// An MCP list row, whole.
 const MCP_COLUMNS: &str = "\
-    request_id, timestamp, g.user_id, g.app_id, g.session_id, \
+    request_id, timestamp, g.user_id, g.app_id, g.session_id, g.run_id, g.attestation, \
     m.mcp_session_id, m.virtual_server_id, vs.slug AS virtual_server_slug, \
     m.upstream_server_id, up.name AS upstream_server_name, \
     m.method, m.tool_id, m.prompt_id, m.resource_uri, \
@@ -979,7 +979,7 @@ pub(crate) async fn list_audit_logs_web(
 /// A web list row, whole.
 const WEB_COLUMNS: &str = "\
     request_id, timestamp, g.user_id, u.email AS user_email, \
-    g.app_id, g.session_id, \
+    g.app_id, g.session_id, g.run_id, g.attestation, \
     w.upstream_server_id, up.name AS upstream_server_name, \
     w.operation, w.backend, w.query, w.result_count, \
     w.bytes_in, w.bytes_out, \
@@ -1213,7 +1213,7 @@ pub(crate) async fn list_audit_logs_a2a(
 
 /// An A2A list row, whole.
 const A2A_COLUMNS: &str = "\
-    request_id, timestamp, g.user_id, g.app_id, g.session_id, \
+    request_id, timestamp, g.user_id, g.app_id, g.session_id, g.run_id, g.attestation, \
     a2.agent_id, ag.slug AS agent_slug, ag.name AS agent_name, \
     a2.method, a2.a2a_context_id, a2.a2a_task_id, a2.task_state, \
     g.status_code, g.error_category, g.error_detail, \

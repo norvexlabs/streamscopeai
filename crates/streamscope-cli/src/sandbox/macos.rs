@@ -508,6 +508,9 @@ mod tests {
 
     fn sample_spec() -> LaunchSpec {
         LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "claude".into(),
             args: vec![],

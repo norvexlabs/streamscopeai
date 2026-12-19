@@ -11,22 +11,22 @@ use uuid::Uuid;
 
 use crate::audit_store::filters::{
     A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder,
-    MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW, window_sql,
+    FAILED, MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW, window_sql,
 };
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::routes::audit::{AuditCacheFilter, AuditCacheMode, AuditKind};
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope};
 use crate::routes::{
-    AnalyticsScope, ApiError, SPEND_TOTAL_COLUMNS, SpendBreakdown, SpendTotal, WindowWorkspacesQuery,
+    AnalyticsScope, ApiError, CURRENCIES_HELD, CURRENCY_HELD, SPEND_TOTAL_COLUMNS, SpendBreakdown, SpendTotal, WindowWorkspacesQuery,
     billed_unit_columns, billed_unit_columns_forwarded, read_spend_units, SpendRank,
     spend_rank_order_sql, spend_total,
 };
 use crate::routes::analytics::{
-    BreakdownBy, BreakdownEntry, CacheAliasSavings, CacheAliasStat, CacheAnalyticsResponse,
+    BreakdownBy, BreakdownEntry, BreakdownSort, CacheAliasSavings, CacheAliasStat, CacheAnalyticsResponse,
     CacheSavings, CacheSkipStat, CrossOverview,
     CrossTimeseriesBucket, CrossTimeseriesResponse, DormantKeyEntry, ErrorAnalytics,
     ErrorCategoryEntry, ExpiringKeyEntry, MediaAnalyticsResponse, MediaDirectionStat,
-    MediaUserStat, ModelErrorEntry, ProtocolStats, ProxyDashboard, StatusCodeEntry,
+    MediaUserStat, ModelErrorEntry, PeriodTotals, ProtocolStats, ProxyDashboard, StatusCodeEntry,
     TimeseriesBucket, TimeseriesResponse, TopKeyEntry, TopUserEntry, TranslationPair,
     TranslationStats, UpstreamSparkline, UpstreamTimeseriesKind, UpstreamTimeseriesQuery,
     UpstreamTimeseriesResponse, UsageBreakdown, UsageSummary, UserKeysSummary,
@@ -58,11 +58,7 @@ pub(crate) async fn usage_summary(
         COALESCE(AVG(NULLIF(latency_ttft_ms, 0)), 0.0)::double precision as avg_ttft_ms,
         COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY NULLIF(latency_ttft_ms, 0)), 0)::double precision as p50_ttft_ms,
         COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY NULLIF(latency_ttft_ms, 0)), 0)::double precision as p95_ttft_ms,
-        -- Observe/analyze rows (pipeline_path='analyze') are not completions: they
-        -- carry an empty finish_reason and zero_completion by design, so the
-        -- completion-based error heuristic must not treat them as errors. A real
-        -- error on such a row still surfaces via error_category.
-        COALESCE(SUM(CASE WHEN error_category IS NOT NULL OR (pipeline_path IS DISTINCT FROM 'analyze' AND (finish_reason IN ('error', '') OR zero_completion = true)) THEN 1 ELSE 0 END), 0)::bigint as error_count,
+        COUNT(*) FILTER (WHERE {FAILED})::bigint as error_count,
         COALESCE(SUM(CASE WHEN NULLIF(latency_ttft_ms, 0) > 10000 THEN 1 ELSE 0 END), 0)::bigint as high_latency_count, -- HIGH_LATENCY_THRESHOLD_MS
         COALESCE(SUM(CASE WHEN (media_call->>'endpoint') = 'embeddings' THEN 1 ELSE 0 END), 0)::bigint as total_embedding_requests,
         COALESCE(SUM(CASE WHEN (media_call->>'endpoint') IN ('audio_speech','audio_transcription','audio_translation') THEN 1 ELSE 0 END), 0)::bigint as total_audio_requests,
@@ -188,6 +184,8 @@ pub(crate) async fn usage_summary(
         spend
     };
 
+    let previous = previous_totals(&mut *conn, tenant_id, (start_ts, end_ts), &scope, Some("llm")).await?;
+
     let summary = match row {
         Some(r) => UsageSummary {
             total_requests: r.total_requests.unwrap_or(0),
@@ -215,14 +213,126 @@ pub(crate) async fn usage_summary(
             total_audio_requests: r.total_audio_requests.unwrap_or(0),
             total_image_requests: r.total_image_requests.unwrap_or(0),
             total_video_requests: r.total_video_requests.unwrap_or(0),
+            previous,
         },
-        None => UsageSummary { total_sessions: session_count, spend, ..Default::default() },
+        None => UsageSummary { total_sessions: session_count, spend, previous, ..Default::default() },
     };
 
     Ok(summary)
 }
 
-/// Usage of the window grouped by one dimension, largest groups first.
+/// The headline totals of one window: of every protocol's requests, or of the
+/// model requests alone (`kind`). Two reads, one fact each — the counts from the
+/// gateway rows, the tokens and the spend from the model rows — and never their
+/// join, which costs several times both.
+async fn period_totals(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    scope: &AnalyticsScope,
+    kind: Option<&'static str>,
+) -> Result<PeriodTotals, ApiError> {
+    let (requests, errors, active_users) =
+        gateway_counts(&mut *conn, tenant_id, window, scope, kind).await.map_err(|e| {
+            tracing::error!("period counts: {e}");
+            ApiError::internal("database query failed")
+        })?;
+    let spent = llm_spend(conn, tenant_id, window, scope).await?;
+    Ok(PeriodTotals { requests, errors, active_users, ..spent })
+}
+
+/// `(requests, failed, distinct users)` of every protocol, or of one `kind`,
+/// from the gateway rows alone.
+async fn gateway_counts(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    scope: &AnalyticsScope,
+    kind: Option<&'static str>,
+) -> sqlx::Result<(i64, i64, i64)> {
+    let mut filters = AnalyticsFilterBuilder::new(2);
+    filters.push_time_window(&["g.timestamp"], window);
+    if let Some(kind) = kind {
+        filters.push_eq_str("g.kind", kind);
+    }
+    if let Some(uid) = scope.user_id {
+        filters.push_eq_uuid("g.user_id", uid);
+    }
+    if let Some(ws) = &scope.workspace_ids {
+        filters.push_workspaces("g.workspace_id", ws);
+    }
+    let sql = format!(
+        "SELECT COALESCE(SUM(u.requests), 0)::bigint, COALESCE(SUM(u.errors), 0)::bigint, COUNT(u.user_id)::bigint \
+         FROM (SELECT g.user_id, COUNT(*) AS requests, COUNT(*) FILTER (WHERE {FAILED}) AS errors \
+               FROM gateway_audit g WHERE g.tenant_id = $1{} GROUP BY g.user_id) u",
+        filters.where_sql()
+    );
+    // Grouped by user, then added up: a hash of the users, where
+    // `COUNT(DISTINCT user_id)` beside the counts would sort every request.
+    filters
+        .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id))
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// The tokens and the spend of the window's model requests; the counts are
+/// left at zero. Both are on `llm_audit`, which carries the workspace too, so
+/// the join to the gateway rows is paid for only when a user narrows the
+/// scope (it costs several times the read).
+async fn llm_spend(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    scope: &AnalyticsScope,
+) -> Result<PeriodTotals, ApiError> {
+    let mut filters = AnalyticsFilterBuilder::new(2);
+    let from = if let Some(uid) = scope.user_id {
+        filters.push_time_window(AUDIT_LOG_WINDOW, window);
+        filters.push_eq_uuid("g.user_id", uid);
+        AUDIT_LOG_JOIN
+    } else {
+        filters.push_time_window(&["a.timestamp"], window);
+        "llm_audit a"
+    };
+    if let Some(ws) = &scope.workspace_ids {
+        filters.push_workspaces("a.workspace_id", ws);
+    }
+    let sql = format!(
+        "SELECT COALESCE(SUM(a.prompt_tokens + a.completion_tokens), 0)::bigint AS tokens, {SPEND_TOTAL_COLUMNS} \
+         FROM {from} WHERE a.tenant_id = $1{}",
+        filters.where_sql()
+    );
+    let (tokens, amount, currency_count, currency): (i64, f64, i64, Option<String>) = filters
+        .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id))
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("period spend: {e}");
+            ApiError::internal("database query failed")
+        })?;
+    let spend = crate::routes::denominated_spend(&mut *conn, currency_count, currency, amount).await;
+    Ok(PeriodTotals { tokens, spend, ..PeriodTotals::default() })
+}
+
+/// The totals of the window of the same length just before `window`, or `None`
+/// when retention has removed part of it ([`previous_window`]).
+async fn previous_totals(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    window: (DateTime<Utc>, DateTime<Utc>),
+    scope: &AnalyticsScope,
+    kind: Option<&'static str>,
+) -> Result<Option<PeriodTotals>, ApiError> {
+    match super::previous_window(&mut *conn, window).await {
+        Some(previous) => period_totals(conn, tenant_id, previous, scope, kind).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Usage of the window grouped by one dimension, ordered by `sort`, largest
+/// groups first. Every dimension counts the requests the summary counts, failed
+/// ones included (an answer cut short is billed); only the server dimensions
+/// leave some out: a request no server was chosen for, and a response-cache hit.
 pub(crate) async fn usage_breakdown(
     conn: &mut Scoped,
     tenant_id: Uuid,
@@ -230,6 +340,7 @@ pub(crate) async fn usage_breakdown(
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
     group_by: BreakdownBy,
+    sort: BreakdownSort,
 ) -> Result<UsageBreakdown, ApiError> {
     // Shared aggregate columns used by all branches. The money columns carry
     // the currency each group was written in — one distinct value is the
@@ -240,8 +351,8 @@ pub(crate) async fn usage_breakdown(
                 COALESCE(SUM(a.prompt_tokens), 0)::bigint as prompt_tokens,
                 COALESCE(SUM(a.completion_tokens), 0)::bigint as completion_tokens,
                 COALESCE(SUM(a.cost), 0.0)::double precision as cost,
-                COUNT(DISTINCT a.cost_currency)::bigint as currency_count,
-                MIN(a.cost_currency) as currency,
+                {CURRENCIES_HELD}::bigint as currency_count,
+                {CURRENCY_HELD} as currency,
                 COALESCE(SUM(CASE WHEN a.media_call IS NOT NULL THEN a.cost ELSE 0 END), 0.0)::double precision as media_cost,
                 COALESCE(SUM(a.embedding_cost), 0.0)::double precision as embedding_cost{spend_units},
                 COALESCE(SUM(a.cache_creation_tokens), 0)::bigint as cache_creation_tokens,
@@ -250,7 +361,7 @@ pub(crate) async fn usage_breakdown(
                 COALESCE(SUM(CASE WHEN a.stream = true THEN 1 ELSE 0 END), 0)::bigint as streaming_count,
                 COALESCE(AVG(g.latency_total_ms) FILTER (WHERE g.error_category IS NULL), 0.0)::double precision as avg_latency_ms,
                 COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) FILTER (WHERE g.error_category IS NULL), 0)::double precision as p95_latency_ms,
-                COALESCE(SUM(CASE WHEN g.error_category IS NOT NULL OR (a.pipeline_path IS DISTINCT FROM 'analyze' AND (a.finish_reason IN ('error', '') OR a.zero_completion = true)) THEN 1 ELSE 0 END), 0)::bigint as error_count,
+                COUNT(*) FILTER (WHERE {FAILED})::bigint as error_count,
                 COALESCE(SUM(CASE WHEN NULLIF(a.latency_ttft_ms, 0) > 10000 THEN 1 ELSE 0 END), 0)::bigint as high_latency_count"#,
         spend_units = billed_unit_columns()
     );
@@ -270,6 +381,17 @@ pub(crate) async fn usage_breakdown(
         filters.push_workspaces("g.workspace_id", ws);
     }
     let where_extra = filters.where_sql();
+
+    // The order decides which groups the LIMIT keeps, so it is applied inside
+    // the aggregate and carried out as `place`.
+    let current = match sort {
+        BreakdownSort::Cost => Some(crate::routes::pricing::accounting_currency(&mut *conn).await),
+        BreakdownSort::Requests => None,
+    };
+    let order = match sort {
+        BreakdownSort::Cost => format!("{}, COUNT(*) DESC", spend_rank_order_sql(filters.next_bind_idx())),
+        BreakdownSort::Requests => "COUNT(*) DESC".to_owned(),
+    };
 
     // Variants that group by an audit-side column AND join a small side table
     // (users / upstream_servers / workspaces) for the
@@ -292,15 +414,16 @@ pub(crate) async fn usage_breakdown(
                 u.email as user_email,
                 agg.user_id as user_id
             FROM (
-                SELECT g.user_id,{agg_cols}
+                SELECT g.user_id,{agg_cols},
+                    ROW_NUMBER() OVER (ORDER BY {order}, g.user_id) AS place
                 FROM {AUDIT_LOG_JOIN}
                 WHERE a.tenant_id = $1{where_extra}
                 GROUP BY g.user_id
-                ORDER BY requests DESC, g.user_id
+                ORDER BY place
                 LIMIT 20
             ) agg
             LEFT JOIN users u ON u.id = agg.user_id
-            ORDER BY agg.requests DESC, agg.user_id"#)
+            ORDER BY agg.place"#)
         }
         BreakdownBy::Server => {
             format!(r#"SELECT
@@ -313,16 +436,17 @@ pub(crate) async fn usage_breakdown(
                 agg.error_count, agg.high_latency_count,
                 agg.upstream_server_id as server_id
             FROM (
-                SELECT a.upstream_server_id,{agg_cols}
+                SELECT a.upstream_server_id,{agg_cols},
+                    ROW_NUMBER() OVER (ORDER BY {order}, a.upstream_server_id) AS place
                 FROM {AUDIT_LOG_JOIN}
                 WHERE a.tenant_id = $1 AND a.upstream_server_id IS NOT NULL
                   AND a.cache_outcome IS DISTINCT FROM 'hit'{where_extra}
                 GROUP BY a.upstream_server_id
-                ORDER BY requests DESC, a.upstream_server_id
+                ORDER BY place
                 LIMIT 20
             ) agg
             LEFT JOIN upstream_servers s ON s.id = agg.upstream_server_id
-            ORDER BY agg.requests DESC, agg.upstream_server_id"#)
+            ORDER BY agg.place"#)
         }
         BreakdownBy::ServerModel => {
             format!(r#"SELECT
@@ -335,16 +459,17 @@ pub(crate) async fn usage_breakdown(
                 agg.error_count, agg.high_latency_count,
                 agg.upstream_server_id as server_id
             FROM (
-                SELECT a.upstream_server_id, a.model_used,{agg_cols}
+                SELECT a.upstream_server_id, a.model_used,{agg_cols},
+                    ROW_NUMBER() OVER (ORDER BY {order}, a.upstream_server_id, a.model_used) AS place
                 FROM {AUDIT_LOG_JOIN}
-                WHERE a.tenant_id = $1 AND a.upstream_server_id IS NOT NULL AND g.error_category IS NULL
+                WHERE a.tenant_id = $1 AND a.upstream_server_id IS NOT NULL
                   AND a.cache_outcome IS DISTINCT FROM 'hit'{where_extra}
                 GROUP BY a.upstream_server_id, a.model_used
-                ORDER BY requests DESC, a.upstream_server_id, a.model_used
+                ORDER BY place
                 LIMIT 100
             ) agg
             LEFT JOIN upstream_servers s ON s.id = agg.upstream_server_id
-            ORDER BY parent_key, agg.upstream_server_id, agg.requests DESC, agg.model_used"#)
+            ORDER BY parent_key, agg.upstream_server_id, agg.place"#)
         }
         BreakdownBy::Workspace => {
             // gateway_audit carries workspace_id directly, so aggregation groups
@@ -356,17 +481,19 @@ pub(crate) async fn usage_breakdown(
                 {agg_out},
                 agg.cache_creation_tokens, agg.cache_read_tokens, agg.reasoning_tokens,
                 agg.streaming_count, agg.avg_latency_ms, agg.p95_latency_ms,
-                agg.error_count, agg.high_latency_count
+                agg.error_count, agg.high_latency_count,
+                agg.workspace_id as workspace_id
             FROM (
-                SELECT g.workspace_id,{agg_cols}
+                SELECT g.workspace_id,{agg_cols},
+                    ROW_NUMBER() OVER (ORDER BY {order}, g.workspace_id) AS place
                 FROM {AUDIT_LOG_JOIN}
                 WHERE a.tenant_id = $1{where_extra}
                 GROUP BY g.workspace_id
-                ORDER BY requests DESC, g.workspace_id
+                ORDER BY place
                 LIMIT 20
             ) agg
             LEFT JOIN workspaces ws ON ws.id = agg.workspace_id
-            ORDER BY agg.requests DESC, agg.workspace_id"#)
+            ORDER BY agg.place"#)
         }
         BreakdownBy::WorkspaceModel => {
             format!(r#"SELECT
@@ -378,24 +505,25 @@ pub(crate) async fn usage_breakdown(
                 agg.streaming_count, agg.avg_latency_ms, agg.p95_latency_ms,
                 agg.error_count, agg.high_latency_count
             FROM (
-                SELECT g.workspace_id, a.model_requested,{agg_cols}
+                SELECT g.workspace_id, a.model_requested,{agg_cols},
+                    ROW_NUMBER() OVER (ORDER BY {order}, g.workspace_id, a.model_requested) AS place
                 FROM {AUDIT_LOG_JOIN}
-                WHERE a.tenant_id = $1 AND g.error_category IS NULL{where_extra}
+                WHERE a.tenant_id = $1{where_extra}
                 GROUP BY g.workspace_id, a.model_requested
-                ORDER BY requests DESC, g.workspace_id, a.model_requested
+                ORDER BY place
                 LIMIT 100
             ) agg
             LEFT JOIN workspaces ws ON ws.id = agg.workspace_id
-            ORDER BY parent_key, agg.workspace_id, agg.requests DESC, agg.model_requested"#)
+            ORDER BY parent_key, agg.workspace_id, agg.place"#)
         }
         BreakdownBy::Provider => {
             format!(r#"SELECT
                 a.provider as key,
                 NULL::text as parent_key,{agg_cols}
             FROM {AUDIT_LOG_JOIN}
-            WHERE a.tenant_id = $1 AND g.error_category IS NULL{where_extra}
+            WHERE a.tenant_id = $1{where_extra}
             GROUP BY a.provider
-            ORDER BY requests DESC, key
+            ORDER BY {order}, key
             LIMIT 20"#)
         }
         BreakdownBy::App => {
@@ -403,9 +531,9 @@ pub(crate) async fn usage_breakdown(
                 COALESCE(g.app_id, '_none') as key,
                 NULL::text as parent_key,{agg_cols}
             FROM {AUDIT_LOG_JOIN}
-            WHERE a.tenant_id = $1 AND g.error_category IS NULL{where_extra}
+            WHERE a.tenant_id = $1{where_extra}
             GROUP BY g.app_id
-            ORDER BY requests DESC, key
+            ORDER BY {order}, key
             LIMIT 20"#)
         }
         BreakdownBy::Model => {
@@ -414,15 +542,18 @@ pub(crate) async fn usage_breakdown(
                 a.model_used as key,
                 NULL::text as parent_key,{agg_cols}
             FROM {AUDIT_LOG_JOIN}
-            WHERE a.tenant_id = $1 AND g.error_category IS NULL{where_extra}
+            WHERE a.tenant_id = $1{where_extra}
             GROUP BY a.model_used
-            ORDER BY requests DESC, key
+            ORDER BY {order}, key
             LIMIT 20"#)
         }
     };
 
-    let sqlx_query =
+    let mut sqlx_query =
         filters.apply_query(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id));
+    if let Some(currency) = current {
+        sqlx_query = sqlx_query.bind(currency.as_str().to_owned());
+    }
     let rows = sqlx_query.fetch_all(&mut *conn).await
         .map_err(|e| {
             tracing::error!("usage breakdown: {e}");
@@ -451,7 +582,6 @@ fn breakdown_drill(
 ) -> Option<DrillDown> {
     use sqlx::Row;
     let llm = AuditDrill { kind: Some(AuditKind::Llm), ..scope.audit() };
-    let no_error = Some("_none".to_owned());
     let filters = match group_by {
         BreakdownBy::User => AuditDrill { user_id: Some(entry.user_id?), ..llm },
         BreakdownBy::Server => AuditDrill {
@@ -461,10 +591,11 @@ fn breakdown_drill(
         },
         // `COALESCE(g.app_id, '_none')`: `_none` is the App filter's value for
         // the requests no client was detected on.
-        BreakdownBy::App => AuditDrill { app: Some(entry.key.clone()), error_category: no_error, ..llm },
+        BreakdownBy::App => AuditDrill { app: Some(entry.key.clone()), ..llm },
         BreakdownBy::Model => AuditDrill {
-            model_used: Some(row.try_get::<Option<String>, _>("key").ok().flatten()?),
-            error_category: no_error,
+            // A request refused before any model served it has none: no list
+            // filter names "no model".
+            model_used: Some(row.try_get::<Option<String>, _>("key").ok().flatten().filter(|m| !m.is_empty())?),
             ..llm
         },
         BreakdownBy::ServerModel | BreakdownBy::Workspace | BreakdownBy::WorkspaceModel | BreakdownBy::Provider => {
@@ -510,7 +641,7 @@ pub(crate) async fn usage_timeseries(
             SELECT
                 date_trunc('{trunc}', a.timestamp) AS bucket_ts,
                 COUNT(*)::bigint AS request_count,
-                COALESCE(SUM(CASE WHEN a.pipeline_path IS DISTINCT FROM 'analyze' AND (a.finish_reason IN ('error', '') OR a.zero_completion = true) THEN 1 ELSE 0 END), 0)::bigint AS error_count,
+                COUNT(*) FILTER (WHERE {FAILED})::bigint AS error_count,
                 COALESCE(SUM(a.prompt_tokens), 0)::bigint AS prompt_tokens,
                 COALESCE(SUM(a.completion_tokens), 0)::bigint AS completion_tokens,
                 COALESCE(SUM(a.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
@@ -679,19 +810,25 @@ pub(crate) async fn users_keys_dashboard(
             if let Some(ws) = &workspace_ids {
                 filters.push_workspaces("g.workspace_id", ws);
             }
+            // Grouped first, named after: joining the names before the grouping
+            // lets a misestimated audit count cascade into a nested loop over
+            // every (request, user) pair, as in `usage_breakdown`.
             // Ranked by `SpendRank`: never two amounts in different
             // denominations compared, and a user whose window straddles a
             // currency change keeps its place by what it spent today.
             let sql = format!(
-                "SELECT u.id AS user_id, u.email, u.display_name, COUNT(*)::bigint AS request_count, \
-                    {SPEND_TOTAL_COLUMNS} \
-                 FROM {AUDIT_LOG_JOIN} JOIN users u ON u.id = g.user_id \
-                 WHERE u.tenant_id = $1{} \
-                 GROUP BY u.tenant_id, u.id, u.email, u.display_name \
-                 ORDER BY {}, COUNT(*) DESC, u.id \
-                 LIMIT 10",
-                filters.where_sql(),
-                spend_rank_order_sql(filters.next_bind_idx()),
+                "WITH spent AS MATERIALIZED ( \
+                    SELECT g.user_id, COUNT(*)::bigint AS request_count, {SPEND_TOTAL_COLUMNS}, \
+                        ROW_NUMBER() OVER (ORDER BY {order}, COUNT(*) DESC, g.user_id) AS place \
+                    FROM {AUDIT_LOG_JOIN} \
+                    WHERE a.tenant_id = $1{scope} \
+                    GROUP BY g.user_id) \
+                 SELECT u.id AS user_id, u.email, u.display_name, s.request_count, s.amount, \
+                    s.currency_count, s.currency \
+                 FROM spent s JOIN users u ON u.tenant_id = $1 AND u.id = s.user_id \
+                 ORDER BY s.place LIMIT 10",
+                scope = filters.where_sql(),
+                order = spend_rank_order_sql(filters.next_bind_idx()),
             );
             let q = filters.apply_query_as(
                 sqlx::query_as::<_, TopUserRow>(sqlx::AssertSqlSafe(&*sql))
@@ -720,18 +857,22 @@ pub(crate) async fn users_keys_dashboard(
                 filters.push_workspaces("g.workspace_id", ws);
             }
             let sql = format!(
-                "SELECT k.id AS key_id, k.name AS key_name, \
+                "WITH used AS MATERIALIZED ( \
+                    SELECT g.key_id, COUNT(*)::bigint AS request_count, {SPEND_TOTAL_COLUMNS}, \
+                        MAX(a.timestamp) AS last_used_at \
+                    FROM {AUDIT_LOG_JOIN} \
+                    WHERE a.tenant_id = $1 AND g.key_id IS NOT NULL{} \
+                    GROUP BY g.key_id) \
+                 SELECT k.id AS key_id, k.name AS key_name, \
                     COALESCE(k.key_prefix, LEFT(k.key_hash, 8)) AS key_prefix, k.user_id, \
                     u.email AS user_email, u.display_name AS user_display_name, \
-                    COUNT(*)::bigint AS request_count, {SPEND_TOTAL_COLUMNS}, \
-                    MAX(a.timestamp) AS last_used_at, ws.name AS workspace_name \
-                 FROM {AUDIT_LOG_JOIN} \
-                 JOIN api_keys k ON k.id = g.key_id \
-                 JOIN users u ON u.id = k.user_id \
-                 LEFT JOIN workspaces ws ON ws.id = k.workspace_id \
-                 WHERE g.key_id IS NOT NULL AND u.tenant_id = $1{} \
-                 GROUP BY k.tenant_id, k.id, k.name, k.key_prefix, k.key_hash, k.user_id, u.email, u.display_name, ws.name \
-                 ORDER BY COUNT(*) DESC, k.id \
+                    s.request_count, s.amount, s.currency_count, s.currency, s.last_used_at, \
+                    ws.name AS workspace_name \
+                 FROM used s \
+                 JOIN api_keys k ON k.tenant_id = $1 AND k.id = s.key_id \
+                 JOIN users u ON u.tenant_id = $1 AND u.id = k.user_id \
+                 LEFT JOIN workspaces ws ON ws.tenant_id = $1 AND ws.id = k.workspace_id \
+                 ORDER BY s.request_count DESC, k.id \
                  LIMIT 10",
                 filters.where_sql()
             );
@@ -755,29 +896,35 @@ pub(crate) async fn users_keys_dashboard(
                     tracing::error!("users-keys dormant acquire: {e}");
                     ApiError::internal("database query failed")
                 })?;
-            // The key_usage CTE is bounded by the same time window as the
-            // other audit aggregates — without it the CTE scans all
-            // partitions every call and the endpoint scales with total
-            // audit_log size.
+            // Dormant: live, over 30 days old, and no request in the window.
+            // Both probes ride `(tenant_id, key_id, timestamp DESC)`; the last
+            // use is read over every retained week (no window: it is before
+            // this one by definition), one index descent per listed key, so a
+            // key is "never used" only when no retained request names it.
             let ws_clause = if workspace_ids.is_some() { " AND k.workspace_id = ANY($4)" } else { "" };
             let dormant_sql = format!(
-                "WITH key_usage AS ( \
-                    SELECT key_id, MAX(timestamp) as last_used \
-                    FROM gateway_audit \
-                    WHERE key_id IS NOT NULL \
-                      AND timestamp >= $1 \
-                      AND timestamp < $2 \
-                    GROUP BY key_id \
+                "WITH dormant AS MATERIALIZED ( \
+                    SELECT k.id, k.name, COALESCE(k.key_prefix, LEFT(k.key_hash, 8)) AS prefix, \
+                        k.created_at, k.user_id, k.workspace_id \
+                    FROM api_keys k \
+                    WHERE k.tenant_id = $3 AND k.revoked_at IS NULL \
+                        AND (k.expires_at IS NULL OR k.expires_at > NOW()) \
+                        AND k.created_at < NOW() - INTERVAL '30 days'{ws_clause} \
+                        AND NOT EXISTS ( \
+                            SELECT 1 FROM gateway_audit g \
+                            WHERE g.tenant_id = k.tenant_id AND g.key_id = k.id \
+                              AND g.timestamp >= $1 AND g.timestamp < $2) \
                 ) \
-                SELECT k.id, k.name, COALESCE(k.key_prefix, LEFT(k.key_hash, 8)), u.email, \
-                    ku.last_used, k.created_at, ws.name, k.user_id \
-                FROM api_keys k \
-                JOIN users u ON u.id = k.user_id \
-                LEFT JOIN key_usage ku ON ku.key_id = k.id \
-                LEFT JOIN workspaces ws ON ws.id = k.workspace_id \
-                WHERE k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > NOW()) \
-                    AND k.created_at < NOW() - INTERVAL '30 days' AND u.tenant_id = $3{ws_clause} \
-                ORDER BY ku.last_used ASC NULLS FIRST, k.id \
+                SELECT d.id, d.name, d.prefix, u.email, used.last_used, d.created_at, ws.name, d.user_id \
+                FROM dormant d \
+                JOIN users u ON u.id = d.user_id \
+                LEFT JOIN workspaces ws ON ws.id = d.workspace_id \
+                LEFT JOIN LATERAL ( \
+                    SELECT g.timestamp AS last_used FROM gateway_audit g \
+                    WHERE g.tenant_id = $3 AND g.key_id = d.id \
+                    ORDER BY g.timestamp DESC LIMIT 1 \
+                ) used ON true \
+                ORDER BY used.last_used ASC NULLS FIRST, d.id \
                 LIMIT 20"
             );
             let mut dormant_q = sqlx::query_as::<_, (Uuid, Option<String>, String, Option<String>, Option<DateTime<Utc>>, DateTime<Utc>, Option<String>, Uuid)>(sqlx::AssertSqlSafe(&*dormant_sql))
@@ -800,12 +947,13 @@ pub(crate) async fn users_keys_dashboard(
     // user_counts and expiring don't touch the audit tables, so they
     // run on the inbound `db` connection. user_counts goes first
     // because expiring borrows the same conn.
-    // Workspace scope: users count by membership (`workspace_members`), key
+    // Workspace scope: users count by membership (`workspace_members`), each once
+    // however many of the selected workspaces they are in, key
     // counts by the key's `workspace_id`. `$2` is the workspace when set.
     let (users_total_sql, users_active_sql) = if workspace_ids.is_some() {
         (
-            "(SELECT COUNT(*) FROM workspace_members wm WHERE wm.workspace_id = ANY($2))",
-            "(SELECT COUNT(*) FROM workspace_members wm JOIN users u ON u.id = wm.user_id WHERE wm.workspace_id = ANY($2) AND u.is_active = true)",
+            "(SELECT COUNT(DISTINCT wm.user_id) FROM workspace_members wm WHERE wm.workspace_id = ANY($2))",
+            "(SELECT COUNT(DISTINCT wm.user_id) FROM workspace_members wm JOIN users u ON u.id = wm.user_id WHERE wm.workspace_id = ANY($2) AND u.is_active = true)",
         )
     } else {
         (
@@ -987,7 +1135,7 @@ pub(crate) async fn proxy_dashboard(
         "SELECT api_version, \
                 COUNT(*) as request_count, \
                 SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)) as total_tokens, \
-                SUM(CASE WHEN finish_reason IN ('error', 'timeout') THEN 1 ELSE 0 END) as error_count, \
+                COUNT(*) FILTER (WHERE {FAILED}) as error_count, \
                 {SPEND_TOTAL_COLUMNS} \
          FROM {AUDIT_LOG_JOIN} \
          WHERE tenant_id = $1{llm_window}{ws_filter} \
@@ -1121,7 +1269,7 @@ pub(crate) async fn proxy_dashboard(
     })
 }
 
-/// Errors of the window: by category, by model and over time.
+/// The failed model requests of the window: by category, by status and by model.
 pub(crate) async fn error_analytics(
     conn: &mut Scoped,
     tenant_id: Uuid,
@@ -1137,6 +1285,8 @@ pub(crate) async fn error_analytics(
     if let Some(ws) = &scope.workspace_ids {
         filters.push_workspaces("g.workspace_id", ws);
     }
+    // The LLM page's errors: the failed requests its reliability figure counts.
+    filters.push_eq_str("g.kind", "llm");
     let where_extra = filters.where_sql().to_string();
 
     let cat_sql = format!(
@@ -1158,10 +1308,9 @@ pub(crate) async fn error_analytics(
             ApiError::internal("database query failed")
         })?;
 
-    // Every kind's failures: `gateway_audit` alone, the shared error column.
     let drill = DrillScope::window(start_ts, end_ts);
     let failed = |category: &str| AuditDrill {
-        kind: Some(AuditKind::All),
+        kind: Some(AuditKind::Llm),
         error_category: Some(category.to_owned()),
         ..drill.audit()
     };
@@ -1274,7 +1423,8 @@ pub(crate) async fn media_analytics(
     let direction_sql = format!(
         r#"SELECT category, direction, SUM(req_count)::bigint as requests,
             SUM(units)::bigint as units, COALESCE(SUM(cost), 0.0)::double precision as amount,
-            COUNT(DISTINCT cost_currency)::bigint as currency_count, MIN(cost_currency) as currency,
+            COUNT(DISTINCT cost_currency) FILTER (WHERE cost <> 0)::bigint as currency_count,
+            MIN(cost_currency) FILTER (WHERE cost <> 0) as currency,
             COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY p95_val), 0)::double precision as p95_latency
         FROM (
             SELECT {cat} as category, {dir} as direction,
@@ -1393,6 +1543,12 @@ pub(crate) async fn media_analytics(
         " THEN 1 ELSE 0 END)"
     );
 
+    let document_count = concat!(
+        "SUM(CASE WHEN ",
+        chat_media_of!("'chat_document','chat_file'"),
+        " THEN 1 ELSE 0 END)"
+    );
+
     // Ranked by `SpendRank`: never two amounts in different denominations
     // compared. The current currency's code binds after the workspace filter.
     let user_sql = format!(
@@ -1401,7 +1557,8 @@ pub(crate) async fn media_analytics(
             COALESCE({img}, 0)::bigint AS image_requests,
             COALESCE({aud}, 0)::bigint AS audio_requests,
             COALESCE({emb}, 0)::bigint AS embedding_requests,
-            COALESCE({vid}, 0)::bigint AS video_requests
+            COALESCE({vid}, 0)::bigint AS video_requests,
+            COALESCE({doc}, 0)::bigint AS document_requests
         FROM {AUDIT_LOG_JOIN} LEFT JOIN users u ON g.user_id = u.id
         WHERE a.tenant_id = $1{scope}
             AND (a.media_call IS NOT NULL OR a.chat_media_summary IS NOT NULL)
@@ -1410,6 +1567,7 @@ pub(crate) async fn media_analytics(
         aud = audio_count,
         emb = embedding_count,
         vid = video_count,
+        doc = document_count,
         rank = spend_rank_order_sql(current_bind),
     );
 
@@ -1443,6 +1601,7 @@ pub(crate) async fn media_analytics(
             audio_requests: r.audio_requests,
             embedding_requests: r.embedding_requests,
             video_requests: r.video_requests,
+            document_requests: r.document_requests,
         })
         .collect();
 
@@ -1720,18 +1879,16 @@ pub(crate) async fn cross_overview(
 
     let sql = format!(
         "SELECT \
-            COUNT(*)::bigint as total_requests, \
-            COALESCE(SUM(CASE WHEN error_category IS NOT NULL THEN 1 ELSE 0 END), 0)::bigint as error_count, \
             COALESCE(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY latency_total_ms), 0)::double precision as p50_latency_ms, \
             COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_total_ms), 0)::double precision as p95_latency_ms, \
             COALESCE(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY latency_total_ms), 0)::double precision as p99_latency_ms \
-         FROM gateway_audit WHERE tenant_id = $1{}",
+         FROM gateway_audit g WHERE tenant_id = $1{}",
         filters.where_sql()
     );
     let q = filters.apply_query_as(
         sqlx::query_as::<_, CrossOverviewRow>(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id),
     );
-    let row = q.fetch_optional(&mut *conn).await.map_err(|e| {
+    let r = q.fetch_one(&mut *conn).await.map_err(|e| {
         tracing::error!("cross overview: {e}");
         ApiError::internal("database query failed")
     })?;
@@ -1758,18 +1915,19 @@ pub(crate) async fn cross_overview(
             0
         });
 
-    let r = row.unwrap_or(CrossOverviewRow {
-        total_requests: None,
-        error_count: None,
-        p50_latency_ms: None,
-        p95_latency_ms: None,
-        p99_latency_ms: None,
-    });
+    // Read apart from the percentiles above: those sort every request, and
+    // counting distinct users beside them would sort them a second time.
+    let totals = period_totals(&mut *conn, tenant_id, (start_ts, end_ts), &scope, None).await?;
+    let previous = previous_totals(&mut *conn, tenant_id, (start_ts, end_ts), &scope, None).await?;
 
     Ok(CrossOverview {
-        total_requests: r.total_requests.unwrap_or(0),
+        total_requests: totals.requests,
         total_sessions,
-        error_count: r.error_count.unwrap_or(0),
+        error_count: totals.errors,
+        active_users: totals.active_users,
+        total_tokens: totals.tokens,
+        spend: totals.spend,
+        previous,
         p50_latency_ms: r.p50_latency_ms.unwrap_or(0.0),
         p95_latency_ms: r.p95_latency_ms.unwrap_or(0.0),
         p99_latency_ms: r.p99_latency_ms.unwrap_or(0.0),
@@ -1802,6 +1960,7 @@ pub(crate) async fn cross_timeseries(
             SUM(CASE WHEN kind = 'llm' THEN 1 ELSE 0 END)::bigint AS llm_count, \
             SUM(CASE WHEN kind = 'mcp' THEN 1 ELSE 0 END)::bigint AS mcp_count, \
             SUM(CASE WHEN kind = 'a2a' THEN 1 ELSE 0 END)::bigint AS a2a_count, \
+            SUM(CASE WHEN kind = 'web' THEN 1 ELSE 0 END)::bigint AS web_count, \
             SUM(CASE WHEN error_category IS NOT NULL THEN 1 ELSE 0 END)::bigint AS error_count \
          FROM gateway_audit WHERE tenant_id = $1{} \
          GROUP BY bucket ORDER BY bucket",
@@ -1815,7 +1974,7 @@ pub(crate) async fn cross_timeseries(
         ApiError::internal("database query failed")
     })?;
 
-    let by_bucket: std::collections::HashMap<DateTime<Utc>, (i64, i64, i64, i64)> = rows
+    let by_bucket: std::collections::HashMap<DateTime<Utc>, (i64, i64, i64, i64, i64)> = rows
         .into_iter()
         .filter_map(|r| {
             r.bucket.map(|b| {
@@ -1825,6 +1984,7 @@ pub(crate) async fn cross_timeseries(
                         r.llm_count.unwrap_or(0),
                         r.mcp_count.unwrap_or(0),
                         r.a2a_count.unwrap_or(0),
+                        r.web_count.unwrap_or(0),
                         r.error_count.unwrap_or(0),
                     ),
                 )
@@ -1834,12 +1994,13 @@ pub(crate) async fn cross_timeseries(
     let buckets: Vec<CrossTimeseriesBucket> = build_bucket_axis(start_ts, end_ts, interval)
         .into_iter()
         .map(|ts| {
-            let (llm, mcp, a2a, err) = by_bucket.get(&ts).copied().unwrap_or_default();
+            let (llm, mcp, a2a, web, err) = by_bucket.get(&ts).copied().unwrap_or_default();
             CrossTimeseriesBucket {
                 bucket_start: ts,
                 llm_count: llm,
                 mcp_count: mcp,
                 a2a_count: a2a,
+                web_count: web,
                 error_count: err,
             }
         })
@@ -2172,6 +2333,7 @@ struct MediaUserRow {
     audio_requests: i64,
     embedding_requests: i64,
     video_requests: i64,
+    document_requests: i64,
 }
 
 /// One user of the users & keys dashboard's spend ranking.
@@ -2268,6 +2430,7 @@ fn read_breakdown_entry(row: &sqlx::postgres::PgRow) -> BreakdownEntry {
         user_email: row.try_get("user_email").ok().flatten(),
         user_id: row.try_get("user_id").ok().flatten(),
         server_id: row.try_get("server_id").ok().flatten(),
+        workspace_id: row.try_get("workspace_id").ok().flatten(),
         drill_down: None,
     }
 }
@@ -2339,8 +2502,6 @@ fn collect_skips(totals: HashMap<String, i64>) -> Vec<CacheSkipStat> {
 
 #[derive(sqlx::FromRow)]
 struct CrossOverviewRow {
-    total_requests: Option<i64>,
-    error_count: Option<i64>,
     p50_latency_ms: Option<f64>,
     p95_latency_ms: Option<f64>,
     p99_latency_ms: Option<f64>,
@@ -2352,6 +2513,7 @@ struct CrossTimeseriesRow {
     llm_count: Option<i64>,
     mcp_count: Option<i64>,
     a2a_count: Option<i64>,
+    web_count: Option<i64>,
     error_count: Option<i64>,
 }
 

@@ -8,6 +8,10 @@ use crate::api;
 use crate::state::HostsFile;
 
 pub async fn run(selector: Option<&str>) -> Result<()> {
+    // Held from the read to the save: another command may be refreshing the
+    // sign-in of another gateway, and saving an older copy would put its spent
+    // token back.
+    let held = crate::state::lock_beside(&HostsFile::path()?)?;
     let mut hosts = HostsFile::load()?;
     let (key, entry) = hosts.select(selector)?;
 
@@ -19,6 +23,7 @@ pub async fn run(selector: Option<&str>) -> Result<()> {
 
     hosts.hosts.remove(&key);
     hosts.save()?;
+    drop(held);
     super::update::forget_switch(&entry.api_origin, &key);
     crate::ui::success_out(
         "",

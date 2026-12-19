@@ -1,11 +1,14 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
-  import { drillLink } from '#lib/drillLinks.svelte.js';
+  import { callLink, drillLink } from '#lib/drillLinks.svelte.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { formatCount, formatDuration, formatBytes } from '#lib/formatters.js';
+  import { formatCount, formatBytes } from '#lib/formatters.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { latencyCard, reliabilityCard } from '#lib/cardPresets.js';
+  import { periodChange } from '#lib/periodChange.js';
+  import { CALL_SORTS, callRow, callValue, type CallSort } from '#lib/callList.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { LatestRead, readFailure } from '#lib/latestRead.js';
   import { operationColor } from '#lib/colormaps/web.js';
   import { tagMarkColor } from '#lib/components/TagBadge.svelte';
 
@@ -13,6 +16,7 @@
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
+  import RankedLists from '#lib/components/dashboard/RankedLists.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
 
   type Summary = components['schemas']['WebDashboardSummary'];
@@ -29,33 +33,52 @@
   let topQueries = $state<Panel_ | null>(null);
   let topUsers = $state<Panel_ | null>(null);
   let loading = $state(true);
-  let error = $state('');
+
+  // One order for every list.
+  let sortBy = $state<CallSort>('count');
+  function sortLists(by: CallSort) {
+    sortBy = by;
+    void loadLists();
+  }
+  const figures = (x: Panel_['items'][number]) => ({ calls: x.requests, errors: x.errors, p95_ms: x.p95_latency_ms });
 
 
-  function baseQuery() {
-    return {
-      ...currentPeriodQuery(), ...currentWorkspaceQuery(),
-      limit: 10,
-    };
+  const summaryRead = new LatestRead();
+  const listsRead = new LatestRead();
+  let summaryError = $state('');
+  let listsError = $state('');
+  const error = $derived(summaryError || listsError);
+
+  async function loadSummary() {
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
+    const settled = summaryRead.begin(query);
+    const res = await adminApi.GET('/api/v1/admin/web/dashboard/summary', { params: { query } });
+    const read = settled();
+    if (!read) return;
+    summary = read.settle(res.data, summary, null);
+    summaryError = readFailure([res], read.kept);
+  }
+
+  async function loadLists() {
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery(), limit: 5, sort_by: sortBy };
+    const settled = listsRead.begin(query);
+    const [topHostsRes, topQueriesRes, topUsersRes] = await Promise.all([
+      adminApi.GET('/api/v1/admin/web/dashboard/by-host', { params: { query } }),
+      adminApi.GET('/api/v1/admin/web/dashboard/by-query', { params: { query } }),
+      adminApi.GET('/api/v1/admin/web/dashboard/by-user', { params: { query } }),
+    ]);
+    const read = settled();
+    if (!read) return;
+    topHosts = read.settle(topHostsRes.data, topHosts, null);
+    topQueries = read.settle(topQueriesRes.data, topQueries, null);
+    topUsers = read.settle(topUsersRes.data, topUsers, null);
+    listsError = readFailure([topHostsRes, topQueriesRes, topUsersRes], read.kept);
   }
 
   async function loadAll() {
     loading = true;
-    error = '';
-    const q = baseQuery();
     try {
-      const [s, hosts, queries, users] = await Promise.all([
-        adminApi.GET('/api/v1/admin/web/dashboard/summary', { params: { query: q } }),
-        adminApi.GET('/api/v1/admin/web/dashboard/by-host', { params: { query: q } }),
-        adminApi.GET('/api/v1/admin/web/dashboard/by-query', { params: { query: q } }),
-        adminApi.GET('/api/v1/admin/web/dashboard/by-user', { params: { query: q } }),
-      ]);
-      summary = s.data ?? null;
-      topHosts = hosts.data ?? null;
-      topQueries = queries.data ?? null;
-      topUsers = users.data ?? null;
-    } catch (e: unknown) {
-      error = e instanceof Error ? e.message : 'failed to load web dashboard';
+      await Promise.all([loadSummary(), loadLists()]);
     } finally {
       loading = false;
     }
@@ -73,23 +96,27 @@
         ? `${formatCount(summary.searches)} search · ${formatCount(summary.fetches)} fetch`
         : undefined,
       subtitle2: summary && summary.unique_users > 0
-        ? `${formatCount(summary.unique_users)} ${summary.unique_users === 1 ? 'user' : 'users'}`
+        ? `${formatCount(summary.unique_users)} ${summary.unique_users === 1 ? 'user' : 'users'} · ${formatCount(summary.unique_hosts)} ${summary.unique_hosts === 1 ? 'host' : 'hosts'}`
         : undefined,
       icon: 'requests' as const,
       trendValue: summary?.requests,
+      change: periodChange(summary?.requests, summary?.previous?.calls),
     },
     latencyCard({
+      measured: summary?.requests ?? 0,
       p50_ms: summary?.p50_latency_ms,
       p95_ms: summary?.p95_latency_ms,
       p99_ms: summary?.p99_latency_ms,
       periodDays: consoleScope.periodDays,
     }),
     reliabilityCard({
+      href: drillLink(summary?.errors_drill_down),
       totalRequests: summary?.requests ?? 0,
       errorCount: summary?.errors ?? 0,
       slowCount: summary?.slow_count ?? 0,
       slowLabel: 'slow (>10s)',
       periodDays: consoleScope.periodDays,
+      previous: summary?.previous && { requests: summary.previous.calls, errors: summary.previous.errors },
     }),
     {
       // The value slot holds the figure; what it counts lives in the label.
@@ -97,11 +124,11 @@
       period: `${consoleScope.periodDays}d`,
       value: summary ? formatCount(summary.blocked) : '--',
       subtitle: summary
-        ? `${formatCount(summary.ssrf_blocks)} SSRF · ${formatCount(summary.domain_filter_denies)} domain`
+        ? `${formatCount(summary.domain_filter_denies)} URL rules · ${formatCount(summary.ssrf_blocks)} private IP`
         : undefined,
-      subtitle2: summary
-        ? `${formatCount(summary.unique_hosts)} unique hosts`
-        : undefined,
+      // The two named parts can overlap on one call and are not all of them:
+      // schemes, rate limits and emptied result lists are blocked too.
+      subtitle2: summary && summary.blocked > 0 ? 'among other reasons' : undefined,
       icon: 'filtered' as const,
       valueColor: summary && summary.blocked > 0 ? 'var(--warning)' : 'var(--text-primary)',
       trendValue: summary?.blocked,
@@ -112,14 +139,9 @@
 
 <DashboardScaffold
   title="Web"
-  subtitle="Search + fetch activity across MCP, substitution, and admin tests"
+  subtitle="Where agents go on the web, what fails, and what is blocked"
+  {error}
 >
-  {#if error}
-    <div class="bg-(--error-bg) border border-(--error-border) rounded-lg p-3 mb-4 text-sm text-(--error-text)">
-      {error}
-    </div>
-  {/if}
-
   <!-- ── 4 KPI tiles — the "model card on top" strip ─────────────────────── -->
   <MetricGrid class="mb-6">
     {#each metricCards as card}
@@ -127,25 +149,26 @@
     {/each}
   </MetricGrid>
 
-  <!-- ── Top hosts (fetch) · Top queries (search) ────────────────────────── -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+  <RankedLists sortOptions={CALL_SORTS} {sortBy} onSort={sortLists}>
     <BreakdownPanel
-      title="Top hosts"
-      subtitle="Fetch destinations"
-      loading={loading && topHosts == null}
-      skeletonCount={6}
+      title="Top Hosts"
+      subtitle="Pages fetched"
+      {loading}
       items={topHosts?.items ?? []}
-      getValue={(h) => h.requests}
-      getRow={(h, max) => ({
-        label: h.key || '(blank)',
-        value: formatCount(h.requests),
-        sub: h.bytes_out != null ? formatBytes(h.bytes_out) : undefined,
-        percent: (h.requests / max) * 100,
-        mono: true,
-        title: h.p95_latency_ms != null ? `P95 ${formatDuration(h.p95_latency_ms)}` : undefined,
-        barColor: tagMarkColor(operationColor('fetch')),
-        href: drillLink(h.drill_down),
-      })}
+      period={consoleScope.periodDays}
+      getKey={(x) => x.user_id ?? x.key}
+      getValue={(x) => callValue(figures(x), sortBy)}
+      getRow={(x) => {
+        const row = callRow(figures(x), sortBy);
+        return {
+          label: x.key || '(blank)',
+          mono: true,
+          barColor: tagMarkColor(operationColor('fetch')),
+          ...callLink(x, sortBy, x.key),
+          value: row.value,
+          meta: [...row.meta, { text: x.bytes_out != null ? formatBytes(x.bytes_out) : '' }],
+        };
+      }}
     >
       {#snippet emptySlot()}
         <EmptyState
@@ -154,23 +177,25 @@
         />
       {/snippet}
     </BreakdownPanel>
-
     <BreakdownPanel
-      title="Top queries"
-      subtitle="Search inputs"
-      loading={loading && topQueries == null}
-      skeletonCount={6}
+      title="Top Queries"
+      subtitle="Searches made"
+      {loading}
       items={topQueries?.items ?? []}
-      getValue={(q) => q.requests}
-      getRow={(q, max) => ({
-        label: `"${q.key}"`,
-        value: formatCount(q.requests),
-        sub: q.avg_result_count != null ? `${q.avg_result_count.toFixed(0)} avg hits` : undefined,
-        percent: (q.requests / max) * 100,
-        title: q.p95_latency_ms != null ? `P95 ${formatDuration(q.p95_latency_ms)}` : undefined,
-        barColor: tagMarkColor(operationColor('search')),
-        href: drillLink(q.drill_down),
-      })}
+      period={consoleScope.periodDays}
+      getKey={(x) => x.user_id ?? x.key}
+      getValue={(x) => callValue(figures(x), sortBy)}
+      getRow={(x) => {
+        const row = callRow(figures(x), sortBy);
+        return {
+          label: `"${x.key}"`,
+          mono: true,
+          barColor: tagMarkColor(operationColor('search')),
+          ...callLink(x, sortBy, x.key),
+          value: row.value,
+          meta: [...row.meta, { text: x.avg_result_count != null ? `${x.avg_result_count.toFixed(0)} results on average` : '' }],
+        };
+      }}
     >
       {#snippet emptySlot()}
         <EmptyState
@@ -179,30 +204,32 @@
         />
       {/snippet}
     </BreakdownPanel>
-  </div>
-
-  <!-- ── Top users ──────────────────────────────────────────────────────── -->
-  <BreakdownPanel
-    title="Top users"
-    subtitle="By web request volume"
-    loading={loading && topUsers == null}
-    skeletonCount={6}
-    items={topUsers?.items ?? []}
-    getValue={(u) => u.requests}
-    getRow={(u, max) => ({
-      label: u.key,
-      value: formatCount(u.requests),
-      sub: u.p95_latency_ms != null ? `P95 ${formatDuration(u.p95_latency_ms)}` : undefined,
-      percent: (u.requests / max) * 100,
-      href: drillLink(u.drill_down),
-      title: "View this user's web audit",
-    })}
-  >
-    {#snippet emptySlot()}
-      <EmptyState
-        title="No user-attributed web activity"
-        body="No web calls in this window carried a resolved user."
-      />
-    {/snippet}
-  </BreakdownPanel>
+    <BreakdownPanel
+      title="Top Users"
+      subtitle="Who searched and fetched"
+      {loading}
+      items={topUsers?.items ?? []}
+      period={consoleScope.periodDays}
+      getKey={(x) => x.user_id ?? x.key}
+      getValue={(x) => callValue(figures(x), sortBy)}
+      getRow={(x) => {
+        const row = callRow(figures(x), sortBy);
+        return {
+          label: x.key,
+          mono: true,
+          barColor: 'var(--chart-3)',
+          ...callLink(x, sortBy, x.key),
+          value: row.value,
+          meta: [...row.meta],
+        };
+      }}
+    >
+      {#snippet emptySlot()}
+        <EmptyState
+          title="No user-attributed web activity"
+          body="No web calls in this window carried a resolved user."
+        />
+      {/snippet}
+    </BreakdownPanel>
+  </RankedLists>
 </DashboardScaffold>

@@ -440,7 +440,9 @@ Addresses are stored in lower case (letters A–Z only; characters from other al
 as they are).
 
 - **Internal** (default) — email + password. One password covers both the console and the portal for
-  the same email.
+  the same email. **Changing it signs the person out everywhere**: console, portal, the `ssai` CLI
+  and the MCP clients they approved. Their API keys keep working; revoke those separately if the
+  account was misused.
 - **OIDC** — fill **Issuer URL, Client ID, Client Secret, Scopes**, click **Test
   Connection** (a built-in SSRF guard refuses an issuer on a private address unless a platform
   super-admin listed it on the **Identity providers** egress list, and the cloud metadata address
@@ -644,7 +646,9 @@ as they are).
 
    **Replica endpoints — one server, several URLs.** A self-hosted engine often runs as several
    identical replicas, for example one vLLM process per GPU. Add them as **endpoints** of ONE server
-   rather than as separate servers: open the server and use **Endpoints → + Add endpoint**. Every endpoint shares the server's credential, provider,
+   rather than as separate servers: open the server and use **Endpoints → + Add endpoint**. If the server
+   has a key and the endpoint is on a new host, the form asks for that key again
+   ([why](#a-stored-credential-stays-with-its-host)). Every endpoint shares the server's credential, provider,
    protocol and transport; a replica needing a different credential is a different server. Only a
    server on the standard transport has replicas — a cloud platform (Azure, Bedrock, Vertex)
    addresses one deployment, and a bring-your-own-key pass-through server has exactly one endpoint.
@@ -1104,7 +1108,7 @@ above which a response is served but not stored, and the **embedding alias** and
 Semantic mode uses.
 
 **What it saved.** Once cached traffic has actually flowed, the **LLM dashboard** grows a *Response
-cache* panel and the Dashboard's request-volume panel shows a running total. Both are scoped to the
+cache* panel and the Overview says what the cache saved. Both are scoped to the
 period and workspace you have selected, so they appear when that window contains requests through a
 cached alias — attaching a preset alone shows nothing until the first request goes through it. Read
 them in this order:
@@ -1265,6 +1269,7 @@ turn it off, or un-grant it from the workspaces that hold it.
     side can stop it working until Streamscope is updated.
 - **Forwarded paths.** A card's **Forwarded paths** section (on every downstream provider, not
   only pass-throughs) lists extra API paths forwarded as-is, without analysis or filtering.
+  They record no cost and do not count towards a budget. A path with a `..` step in it is refused.
 - **How members use it.** Once granted, a member picks the BYOK provider in the portal **quickstart**
   wizard (it sets the client up host-only — only the base URL changes) or binds a **BYOK (`vk-`) key**
   to it on the **Create API Key** form. From the `ssai` CLI they choose per client:
@@ -2056,6 +2061,37 @@ be shared or bookmarked.
    server its workspace allows. For service accounts the same flow also offers admin
    automation (`ak-…`) keys.
 
+Each key shows **who made it**: its user, a manager, an administrator, or `ssai` on a named
+computer. The computer gives its own name, so read it as a hint, not as proof.
+
+**A key made for someone does not use their connected accounts.** Some MCP servers act with a
+member's own account ([per-user OAuth](#5-mcp-gateway--mcp-gateway-page), or values the member
+enters). The person who makes a key sees it first, so a key made by a manager or an administrator
+reaches every other server of the workspace but none of these accounts. The member makes a key in the
+portal for them. Keys of service accounts are not affected.
+
+**Maker not recorded** means that the key is older than this record. Such a key still uses its user's
+connected accounts. If you or a manager made it, revoke it and let the member make a new one.
+
+#### A stored credential stays with its host
+
+**The idea.** You can enter a credential, but nobody can read it back. If a change of address kept the
+credential, anyone who may edit the address could send it to a host of their own and read it there. So
+a stored credential stays with the host it was entered for.
+
+**Example.** You move an LLM server from `https://llm-1.example.com` to `https://llm-2.example.com`.
+The save is refused until you enter the server's key again. A new path on `llm-1.example.com`, or a
+change from `http` to `https` on the same host, needs nothing.
+
+| What you change | What you enter again |
+|---|---|
+| An LLM server's address | its API key |
+| A new endpoint, or an endpoint's address, on a host the server does not use yet | the server's API key |
+| An A2A agent's card, when it gives an address on another host | the agent's credential |
+| The single sign-on **Issuer URL** | the client secret |
+| An MCP server's address, when you filled in a secret value for it | the secret values |
+| An MCP server's sign-in addresses (issuer, token or revocation URL) | the client ID and secret; members connect again |
+
 ### 4b. Service accounts & automation — **Auth → Service Accounts** tab
 
 A **service account** is a non-human identity for an agent, application, or
@@ -2108,7 +2144,8 @@ scopes are refused there.
 **Workspace managers can self-serve automation keys.** On the portal's **Members & limits** page,
 under **Automation**, a manager creates an *automation account* and mints `ak-…` keys under it that
 call the portal API for that one workspace only
-([Portal Guide § 11](PORTAL_GUIDE.md#automation-accounts)). Each action is recorded in the portal audit
+([Portal Guide § 11](PORTAL_GUIDE.md#automation-accounts)). Only a person can make these keys: a key
+cannot make another one, so revoking a leaked key is enough. Each action is recorded in the portal audit
 log against the automation account and the specific key, and removing an automation account revokes
 its keys in that workspace. These accounts appear on the Service Accounts page like any other
 service account, and you can manage them there.
@@ -2118,7 +2155,10 @@ service account, and you can manage them there.
 These show the two most common automation tasks end-to-end with an admin
 automation key. Every admin-API call carries `Authorization: Bearer ak-…` — the
 key identifies its own tenant and acts only within it, so no tenant header is
-needed. Set these once:
+needed. An automation key creates gateway keys, but no other automation key: a person
+does that in the console, so revoking a leaked key leaves no second one behind. A leaked key with the
+**Admin** scope can still have added people, so after a leak also check **Auth → Accounts** and the
+open invites. Set these once:
 
 ```sh
 BASE=https://<your-admin-api>     # admin API base URL
@@ -2504,7 +2544,8 @@ page holds the tenant's registry of remote agents, each reachable through the ga
   (fail-open accepts the card unscreened; fail-closed refuses it — retry later).
 - The agent's **advertised skills** (from its card) are shown on its entry — skills are
   the agent's own description of what it can do. **Refresh card** re-fetches the card
-  when the remote agent changes.
+  when the remote agent changes. If the new card gives an address on another host, the
+  console shows the new address and asks for the credential again before it uses it ([why](#a-stored-credential-stays-with-its-host)).
 - **Upstream auth**: agents that need no credential, or a **service account** credential
   stored encrypted and sent on every call — as an `Authorization: Bearer` token by
   default, or in a custom header you name (for API-key-style agents).
@@ -2540,8 +2581,8 @@ the audit trail keeps the original: you always see what was really said.
 **A2A has its own dashboard** (Observability → Dashboard → A2A), next to the LLM, MCP and Web
 ones: which agents were called and how often, which operations, how their tasks ended, who called
 them, and how many calls policy refused or the guardrail flagged. Every row is a link into the
-matching audit view. Agent traffic also shows up on the **Overview**: the request-volume chart
-stacks A2A alongside LLM and MCP, and a **Top A2A agents** panel ranks the agents your users
+matching audit view. Agent traffic also shows up on the **Overview**: the **Requests** chart
+draws A2A beside LLM, MCP and Web, and a **Top A2A Agents** list ranks the agents your users
 reached in the period.
 
 **The audit feed filters on what an agent call actually has.** Choose the **A2A** kind and you can
@@ -2836,7 +2877,7 @@ and choose: **mode** (observe badges and records the finding; enforce masks each
 place, e.g. `[REDACTED:US_SSN]`); whether to **scan requests** (the user's own messages, each
 the first time a gateway sees it, before it leaves for the model — in enforce a masked message is
 masked again whenever the client sends it back as history; a request that cannot be screened message
-by message is forwarded and flagged with a guardrail error) and/or **scan responses** (what the model sends back — every answer of a reply that holds
+by message is forwarded and flagged with a guardrail error; see **What is not scanned** below) and/or **scan responses** (what the model sends back — every answer of a reply that holds
 several, as when a client asks for more than one; a finding in another answer is named by its
 place, such as `choices[1]`); which **entity
 types** to look for; a **sensitivity**; and the **redaction placeholder** used in enforce. One caveat for responses: a streaming reply is flagged and
@@ -2845,6 +2886,13 @@ non-streaming. Detected PII shows up inline in the session and audit views — t
 banner reads as a PII finding and lists the entity types it matched — and the request carries
 a "pii" badge (or "pii redacted" in enforce). Bake it in observe first to judge the
 false-positive rate on your traffic.
+
+**What is not scanned.** AI tools add their own blocks to a user's message, for example
+`<system-reminder>…</system-reminder>`. These blocks repeat in almost every request, so PII detection
+leaves them out. The gateway cannot tell who wrote such a block: personal data that a user puts inside
+one, with the tag at the start of a line, is **not found and not masked**. Text around the block is
+scanned as usual. Treat PII detection as protection against mistakes, not against a user who wants to
+get data past it.
 
 Detections roll up beyond the individual request. The **Overview** dashboard shows a
 **Guardrail** tile counting what the screening turned up in the period — detections plus
@@ -2869,7 +2917,10 @@ A unified risk-rule engine gates LLM tool calls, MCP `tools/call` / `resources/r
 
 - **Risk Rules tab** — review/edit rules. A rule can **classify** (tag risk), **block**
   (strip a tool before the model sees it, or refuse a call), or **replace** (rewrite
-  matched arguments). A rule targets a tool by its logical identity, so one rule covers
+  matched arguments). A block also covers the tools a provider runs itself, such as OpenAI's
+  `web_search_preview` or `code_interpreter` and Gemini's `google_search`: name the tool by its type.
+  An MCP server that the provider would connect to itself is always refused, with or without a rule,
+  because its tools would run outside your MCP grants. A rule targets a tool by its logical identity, so one rule covers
   every client of the same conceptual tool, plus optional argument patterns. A rule with an
   **MCP server filter** applies only to the tools of matching servers — on the MCP gateway and
   on the model's calls alike (a gateway virtual server's tool by its upstream server, a local
@@ -3087,7 +3138,10 @@ A unified risk-rule engine gates LLM tool calls, MCP `tools/call` / `resources/r
 - **Settings** (`/settings`) — per-tenant knobs, edited live:
   - **Defaults** — `proxy_public_url` / `admin_public_url` / `api_public_url` (used by
     quickstart snippets, OIDC callbacks, MCP OAuth metadata, CORS).
-  - **Audit Retention** — how long audit rows are kept before auto-purge.
+  - **Audit Retention** — how long audit rows are kept before auto-purge. **Database Statistics**
+    below it shows what deduplication saves your organisation (each message, tool definition and file
+    is stored once, however often it is used) and the size of the whole database, which every
+    organisation shares.
   - **Accounting** — the **currency you keep your books in**. Every budget cap, every spend
     figure on the dashboards, and every cost on an audit row is expressed in it. It is US
     dollars unless you change it.
@@ -3149,12 +3203,47 @@ A unified risk-rule engine gates LLM tool calls, MCP `tools/call` / `resources/r
 Configuration is half the job; the other half is watching what flows through. These views are
 admin-console only (read-only accounts see them too).
 
-- **Dashboard** (`/dashboard`) — the at-a-glance plane, with a global period + workspace selector.
-  The **Overview** sub-tab shows request volume, tokens, and cost, an error breakdown, the top users
-  / clients / models, and the operator **notifications** feed (newest first; each links to where you
-  act). Dedicated sub-views drill in by surface: **LLM**, **Media**, **MCP**, **Web**, and **A2A**
-  traffic; **Users** and **Tools** breakdowns; **Transforms** and **Experts** activity; and **Proxy**
-  (the gateway's own throughput and latency).
+- **Dashboard** (`/dashboard`) — the figures of your organisation, for the period and the workspace
+  you choose in the header. Start with the **Overview**; each other page answers one question:
+
+  | Page | The question it answers |
+  |---|---|
+  | **Overview** | Does something need me? What do we spend, and who uses it? |
+  | **LLM** | What drives the cost of model requests, and do they succeed? |
+  | **Servers** | Can my model servers keep up? |
+  | **Media** | What do images, audio, video and embeddings cost? |
+  | **MCP**, **Web**, **A2A** | Which tools, sites and agents are used, by whom, and which fail? |
+  | **Users** | Who spends the most? Which keys are idle or about to expire? |
+  | **Tools** | Which tool calls are risky, and what did policy stop? |
+  | **Transforms**, **Experts** | Which programs fail? What did the experts find? |
+  | **Proxy** | Which protocols do clients use, and what does the gateway translate? |
+
+  **How to read a dashboard.** The same rules hold on every page:
+  - **One count.** The lists of a page count the same requests as its cards. A list that leaves some
+    out says which under its title.
+  - **One meaning of "error".** A request failed when the audit log gives it an error category. A
+    model answer that was cut short counts as failed, and it is still billed. So does a call that the
+    client ended early. To open exactly the
+    failed requests, select the **Reliability** card, or order the lists by **Errors** and select
+    a row.
+  - **Bars compare with the first row.** In a ranked list, the top row fills its bar and the others
+    are measured against it. They are not shares of a total.
+  - **You choose the order.** One switch above the lists, **Order by**, reorders them all: **Cost** or **Requests** on the LLM page; **Calls**, **Errors** or **P95** on the MCP, Web
+    and A2A pages; **Risk**, **Calls** or **Users** on the Tools page. The bars follow the order.
+  - **Change from the previous period.** A card says how its figure moved, for example
+    `+12% vs previous period`: the last 7 days against the 7 days before. A period that is not over yet is compared with the
+    same part of the one before. Nothing is shown when your
+    retention has already removed part of the earlier period.
+  - **A failed read never shows old figures under a new label.** When the gateway cannot read a
+    figure, the page says so at the top. After a refresh, the last figures stay. After you change
+    the period, the workspace or the order, the figures that could not be read show `--` or an
+    empty list.
+  - **Cached input has its own name.** On the LLM page, *uncached in* is the input the provider read
+    in full, and *cache read* is the input it took from its cache at a lower price.
+
+  **Idle keys.** The Users page lists **Dormant Keys**: keys more than 30 days old that made no
+  request in the period, with the date of their last one. *No recorded use* means that no request
+  you still keep was made with the key. Choose a long period before you revoke a key.
 
   **Refresh and auto-refresh.** The refresh button in the header — or the **R** key anywhere outside
   a text field — reloads what the page shows, once, on every page that shows live data; in the
@@ -3185,8 +3274,8 @@ admin-console only (read-only accounts see them too).
   breaker opening also posts a notification — the tile is the state now, the notification the
   history.
 
-  **Servers** (Dashboard → Servers) lists every LLM upstream server: its health, requests, the
-  share that failed, how many were refused for capacity, and its P95 latency, time to first token
+  **Servers** (Dashboard → Servers) lists every LLM upstream server: its health, its
+  **Attempts** (the requests sent to it and those refused for capacity), the share that failed, how many were refused for capacity, and its P95 latency, time to first token
   and wait for capacity — latency here excludes the wait, which is shown on its own, so a busy
   queue is never mistaken for a slow engine. A refusal is not counted as a failure: it is the
   gateway declining to send a request the server had no room for. Where the gateway gates a server
@@ -3413,9 +3502,16 @@ Identifies the **AI clients/apps** hitting the gateway and serves them per-app o
   device name it reported, who it belongs to, when it was **last active**, and how long it has left.
   Last-active is recorded about once a minute rather than on every request, so it answers which
   machines are still in use — which stale laptop to cut off — rather than giving the exact time of a
-  call; a device that hasn't called since this was first recorded shows a dash. **Revoke** cuts off that one
-  device at its next request and leaves the same user's other machines working — the answer to a lost
-  laptop that does not require disabling the person's whole account. Filter by lifecycle (active,
+  call; a device that hasn't called since this was first recorded shows a dash.
+
+  **Revoke** cuts off that one device at its next request. It also revokes the gateway keys that this
+  device made, unless you clear that choice. The user's other machines keep working.
+
+  **For a lost laptop**, revoke the device and leave the choice on. Then open **Governance → Keys** and
+  revoke any other key that was on it: the device is not linked to keys made before version 2026.12.43,
+  or to keys the person copied there from the portal. To stop everything at once, disable the user.
+
+  Filter by lifecycle (active,
   revoked, expired) to audit what is still live.
 
 ### 9c. Portal & clients, and destinations — **Governance → Portal & clients** / **Destinations**
@@ -3488,7 +3584,7 @@ Choosing the Default in a workspace's **Portal & clients** selector is the same 
 Default: the workspace follows whichever profile is the Default later.
 
 For example: the Default offers every client with the sandbox optional. You create **Finance** (a copy
-of the Default), keep only Claude Code, turn on **Require the sandbox**, and pick **Finance** on the
+of the Default), keep only Claude Code, turn on **Refuse `ssai run --sandbox off`**, and pick **Finance** on the
 Finance workspace. A Finance member's Quickstart and `ssai provision` then offer only Claude Code, and
 `ssai run --sandbox off` is refused there. Someone in both Finance and Platform gets Claude Code and
 the required sandbox when working in Finance, and every client when working in Platform.
@@ -3561,7 +3657,8 @@ Open a profile to edit it:
   packages as allow, and the paste sites as block — each stays detachable; the other seeded lists
   (GitLab.com, Debian and Alpine packages, Microsoft and Quay registries, Kubernetes, Dev Container
   features) are yours to attach. Add your own internal services (registry, git server, artifact mirror) as a list of
-  your own and attach it beside them — or offer it in a preset, for the teams that need it. **Require the sandbox** refuses `ssai run --sandbox off` and `--sandbox learn`
+  your own and attach it beside them — or offer it in a preset, for the teams that need it. **Ask for the sandbox** makes the gateway look at where each request
+  comes from: [Ask for the sandbox](#ask-for-the-sandbox), below. **Refuse `ssai run --sandbox off`** refuses that and `--sandbox learn`
   (which leaves the filesystem unconfined); on Windows and FreeBSD the developer first runs `ssai sandbox setup` once
   (see [The Windows sandbox](PORTAL_GUIDE.md#the-windows-sandbox) and [The FreeBSD sandbox](PORTAL_GUIDE.md#the-freebsd-sandbox) in the Portal Guide). **Allow the container sandbox** (on by default) lets developers
   run `ssai run --sandbox docker`, which starts the agent in a container on their Linux machine; turned
@@ -3645,6 +3742,79 @@ copy is an hour old. A CLI that has never received the settings — or, just upd
 and cannot reach the gateway runs
 with the gateway as its only destination, and cannot apply the client and sandbox requirements until
 it reaches it — nor can the tool reach its model.
+
+#### Ask for the sandbox
+
+**The idea.** `ssai run` starts a tool in a sandbox on the developer's computer. But a developer can
+also start the same tool directly, with no sandbox, and the gateway would not see the difference.
+With this setting it does. `ssai run` asks the gateway for a short-lived key for each run. The key
+says who runs the tool, and in which sandbox. A request without such a key came from outside.
+
+Set it in the profile's **Sandbox** tab:
+
+| Mode | A request from a sandboxed run | A person's request from outside |
+|---|---|---|
+| **Off** (the default) | accepted | accepted |
+| **Observe** | accepted | accepted, and marked **Outside the sandbox** |
+| **Enforce** | accepted | refused (403) with a message that names `ssai run` |
+
+**Example.** You want the Finance team to use its tools only in the sandbox.
+
+1. Open the **Finance** profile, then **Sandbox**, and choose **Observe**.
+2. Ask each developer to run `ssai update`, then `ssai sync`, once. Their tools' files then take the
+   key of each run. They start their tools with `ssai run`, as before.
+3. In **Requests**, filter on the badge **Outside the sandbox**. Each request names the person and
+   the tool. Open one: **Run** says where it came from.
+4. When no new request is marked, choose **Enforce**.
+
+**Who is asked:**
+
+| What sends the request | Observe | Enforce |
+|---|---|---|
+| a person's gateway key (`sk-`), used directly | marked | refused |
+| an [app connection](#3c-app-connections-apps-that-send-your-users-sign-in) that sends each user's sign-in | marked | refused, and a new one cannot be created in the workspace |
+| a person's pass-through key (`vk-`) | marked | marked |
+| a service account's key, or an app connection that acts as the app | not asked | not asked |
+| an app where a person signs in to your MCP servers | not asked | not asked |
+
+A CI job has no sandbox: give it a service account.
+
+**Two times you can set**, once the mode is not Off:
+
+- **A run lasts at most** (1 to 12 hours, 12 by default). Some tools read their key only when they
+  start. Such a tool stops working after this time, and the developer runs `ssai run` again. Claude
+  Code, Crush and Pi ask for a new key by themselves, every hour. So does Codex for its model; its
+  MCP servers follow this time.
+- **Ask developers to sign in again after** (24 hours by default). When the last sign-in is older,
+  `ssai run` opens the sign-in page before it starts the tool. This keeps a run tied to a person who
+  signed in recently.
+
+**What ends a run's key early.** Revoking the developer's key, or disabling the user, ends it within
+seconds. `ssai logout` does not: the key of a run in progress lives until its own end.
+
+**What it does not prove.** `ssai` states the sandbox, and the gateway believes it. A developer who
+controls the computer and knows how can ask for such a key without a sandbox. The setting catches a
+tool started directly, a run without the sandbox, and a key copied to another place. It is not a
+barrier against the owner of the computer.
+
+**Good to know:**
+
+- A profile that already refused `--sandbox off` before this version starts on **Observe**. Nothing
+  is refused that was accepted before.
+- With Observe, the MCP requests of FreeHand and open-code-review are marked even in a sandboxed run:
+  these two tools cannot keep a second key for use outside it. With Enforce they use the run's key.
+- The Agent and Inline AI workspaces are never asked.
+- An MCP server that takes the developer's own `Authorization` header is reached with the gateway key in
+  its address. Only Claude Code can put the run's key there. From the other tools, Observe marks such a
+  call and Enforce refuses it. Give the server a credential of its own instead, or leave the workspace on
+  Observe.
+- A tool that `ssai run` does not start (Cursor, Cline, Claude Desktop, Zed) is always outside the
+  sandbox. Enforce refuses it.
+- A client profile you changed yourself on the **Clients** page keeps its own template, which writes
+  the normal key. Under Enforce its tool is refused. Reset the profile, or add `run_keys` to it as the
+  shipped template does; the editor lists `run_keys` with the other placeholders.
+- A refused model or MCP request is listed in **Requests** with the person, status 403 and the badge
+  **Outside the sandbox**. Still, find out who is affected with Observe, before you choose Enforce.
 
 ### 10. Hand off to end users — the **Portal**
 

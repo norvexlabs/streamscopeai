@@ -608,6 +608,21 @@ async fn admin_key_api_base_url(
     .await
 }
 
+/// An automation key gets no second one: a key it made would outlive the
+/// revocation of the one that leaked. It may replace itself (`rotates`), which
+/// leaves one key as before, and it makes gateway keys, which reach no
+/// administration.
+pub(crate) fn refuse_key_made_by_key(
+    ctx: &AdminTenantCtx,
+    rotates: Option<Uuid>,
+) -> Result<(), ApiError> {
+    if ctx.actor_key_id.is_none() || ctx.actor_key_id == rotates {
+        return Ok(());
+    }
+    Err(ApiError::forbidden("an automation key cannot create automation keys: a person does it in the console")
+        .code(ApiErrorCode::PermissionDenied))
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/admin/service-accounts/{id}/keys",
@@ -668,6 +683,7 @@ pub async fn mint_service_account_key(
 
     match req.key_type.as_str() {
         "admin" => {
+            refuse_key_made_by_key(&ctx, None)?;
             let scope = req
                 .admin_scope
                 .as_deref()
@@ -787,8 +803,8 @@ pub async fn mint_service_account_key(
             )
             .await?;
             sqlx::query(
-                "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, qos_class_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, qos_class_id, minted_by) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'admin')",
             )
             .bind(key_id)
             .bind(tenant_uuid)
@@ -927,6 +943,7 @@ pub async fn revoke_service_account_key(
 )]
 pub async fn rotate_service_account_key(
     State(state): State<Arc<AdminState>>,
+    Extension(ctx): Extension<AdminTenantCtx>,
     mut db: TenantConn,
     Path((id, key_id)): Path<(Uuid, Uuid)>,
 ) -> Result<(StatusCode, Json<MintServiceAccountKeyResponse>), ApiError> {
@@ -997,6 +1014,7 @@ pub async fn rotate_service_account_key(
     };
 
     if let Some((plane, admin_scope_val, workspace_id, name, created_at, expires_at)) = ak_row {
+        refuse_key_made_by_key(&ctx, Some(key_id))?;
         let plaintext = generate_admin_key();
         let key_hash = hash_key(&plaintext);
         let key_prefix = &plaintext[..plaintext.len().min(12)];
@@ -1006,6 +1024,19 @@ pub async fn rotate_service_account_key(
             tracing::error!("rotate automation key begin tx: {e}");
             ApiError::internal("failed to rotate key")
         })?;
+        // Spent first, and only while live: of two rotations at once, one replaces
+        // the key and the other finds it gone, so a key never becomes two.
+        let spent = sqlx::query("UPDATE automation_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL")
+            .bind(key_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!("rotate automation key revoke: {e}");
+                ApiError::internal("failed to rotate key")
+            })?;
+        if spent.rows_affected() == 0 {
+            return Err(ApiError::not_found("live key not found", ApiErrorCode::KeyNotFound));
+        }
         sqlx::query(
             "INSERT INTO automation_keys (id, tenant_id, plane, service_account_id, key_hash, key_prefix, name, admin_scope, workspace_id, expires_at, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
@@ -1027,14 +1058,6 @@ pub async fn rotate_service_account_key(
             tracing::error!("rotate automation key insert: {e}");
             ApiError::internal("failed to rotate key")
         })?;
-        sqlx::query("UPDATE automation_keys SET revoked_at = NOW() WHERE id = $1")
-            .bind(key_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("rotate automation key revoke: {e}");
-                ApiError::internal("failed to rotate key")
-            })?;
         tx.commit().await.map_err(|e| {
             tracing::error!("rotate automation key commit: {e}");
             ApiError::internal("failed to rotate key")
@@ -1100,11 +1123,24 @@ pub async fn rotate_service_account_key(
         tracing::error!("rotate gateway key begin tx: {e}");
         ApiError::internal("failed to rotate key")
     })?;
+    // Spent first, and only while live: of two rotations at once, one replaces
+    // the key and the other finds it gone, so a key never becomes two.
+    let spent = sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL")
+        .bind(key_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!("rotate gateway key revoke: {e}");
+            ApiError::internal("failed to rotate key")
+        })?;
+    if spent.rows_affected() == 0 {
+        return Err(ApiError::not_found("live key not found", ApiErrorCode::KeyNotFound));
+    }
     // A rotation replaces a credential, it does not re-decide what the key is:
     // an admin may have set its class deliberately, so it travels with it.
     sqlx::query(
-        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, qos_class_id, qos_class_elevated) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, qos_class_id, qos_class_elevated, minted_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'admin')",
     )
     .bind(new_id)
     .bind(tenant_uuid)
@@ -1127,14 +1163,6 @@ pub async fn rotate_service_account_key(
         tracing::error!("rotate gateway key insert: {e}");
         ApiError::internal("failed to rotate key")
     })?;
-    sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE id = $1")
-        .bind(key_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("rotate gateway key revoke: {e}");
-            ApiError::internal("failed to rotate key")
-        })?;
     tx.commit().await.map_err(|e| {
         tracing::error!("rotate gateway key commit: {e}");
         ApiError::internal("failed to rotate key")

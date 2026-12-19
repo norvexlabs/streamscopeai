@@ -1528,7 +1528,8 @@ struct RotatedRow {
 /// Tenant-scoped explicitly via `w.tenant_id` (FK validation alone would bypass
 /// RLS on a superuser connection).
 async fn resolve_mcp_workspace(
-    db: &mut TenantConn,
+    tenant_id: Uuid,
+    db: &mut Scoped,
     user_id: Uuid,
     vs_id: Uuid,
 ) -> Result<Option<Uuid>, ApiError> {
@@ -1547,9 +1548,9 @@ async fn resolve_mcp_workspace(
             LIMIT 1"#,
     )
     .bind(user_id)
-    .bind(db.tenant_uuid())
+    .bind(tenant_id)
     .bind(vs_id)
-    .fetch_optional(db.conn())
+    .fetch_optional(&mut *db)
     .await
     .map_err(|e| {
         tracing::error!("resolve_mcp_workspace: {e}");
@@ -1628,7 +1629,7 @@ pub async fn authorize_preview(
     // Checked here as well as on approve so a non-member is told before being
     // shown an Approve button that cannot work — rendered, not redirected, for
     // the reason spelled out at the approve site.
-    if resolve_mcp_workspace(&mut db, portal.user_id, vs.id)
+    if resolve_mcp_workspace(db.tenant_uuid(), db.conn(), portal.user_id, vs.id)
         .await?
         .is_none()
     {
@@ -1803,7 +1804,7 @@ pub async fn authorize_approve(
     // user*, and only they (or their admin) can act on it. A redirect would
     // hand the client an `access_denied` whose reason the person standing at
     // the consent page never sees.
-    if resolve_mcp_workspace(&mut db, portal.user_id, vs.id)
+    if resolve_mcp_workspace(db.tenant_uuid(), db.conn(), portal.user_id, vs.id)
         .await?
         .is_none()
     {
@@ -1818,6 +1819,11 @@ pub async fn authorize_approve(
     let code = generate_authorization_code();
     let expires_at = Utc::now() + Duration::seconds(AUTH_CODE_TTL_SECS);
 
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("authorize_approve: begin: {e}");
+        ApiError::internal("failed to issue authorization code")
+    })?;
+    super::oauth_common::hold_portal_session(&mut tx, &portal).await?;
     sqlx::query(
         r#"INSERT INTO oauth_authorization_codes
                (code, tenant_id, surface, client_id, user_id, virtual_server_id,
@@ -1825,7 +1831,7 @@ pub async fn authorize_approve(
            VALUES ($1, $2, 'mcp', $3, $4, $5, $6, $7, $8, $9, $10)"#,
     )
     .bind(&code)
-    .bind(db.tenant_uuid())
+    .bind(tenant_id)
     .bind(&client.client_id)
     .bind(portal.user_id)
     .bind(vs.id)
@@ -1834,10 +1840,14 @@ pub async fn authorize_approve(
     .bind(&body.redirect_uri)
     .bind(&scope)
     .bind(expires_at)
-    .execute(db.conn())
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         tracing::error!("authorize_approve: insert code: {e}");
+        ApiError::internal("failed to issue authorization code")
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("authorize_approve: commit: {e}");
         ApiError::internal("failed to issue authorization code")
     })?;
 
@@ -2444,6 +2454,26 @@ async fn token_authorization_code(
             super::db_read_error(&e, "the database did not answer")
         })?;
 
+    // The user's row before the code's: the order a password change takes them in.
+    // Under it, consuming the code and minting for it are one step to that change.
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("token: begin: {e}");
+        ApiError::internal("failed to consume authorization code")
+    })?;
+    let holder: Option<(Uuid, Option<Uuid>)> =
+        sqlx::query_as("SELECT user_id, virtual_server_id FROM oauth_authorization_codes WHERE code = $1 AND surface = 'mcp'")
+            .bind(&code)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!("token: resolve code: {e}");
+                ApiError::internal("failed to consume authorization code")
+            })?;
+    if let Some((user, server)) = holder {
+        super::cli_oauth::lock_subject(&mut tx, user).await?;
+        hold_virtual_server(&mut tx, server).await?;
+    }
+
     // Atomically consume the code in one statement so concurrent /token calls
     // can't both pass the "not yet consumed" check. The RETURNING clause
     // gives us back exactly the row we marked, or no row if some other
@@ -2460,7 +2490,7 @@ async fn token_authorization_code(
                       expires_at, consumed_at"#,
     )
     .bind(&code)
-    .fetch_optional(db.conn())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         tracing::error!("token: consume code: {e}");
@@ -2484,29 +2514,40 @@ async fn token_authorization_code(
                 .code(ApiErrorCode::McpOauthInvalidGrant),
         );
     };
-    if stored_client_id != body.client_id {
-        return Err(
-            ApiError::bad_request("client_id mismatch")
-                .code(ApiErrorCode::McpOauthInvalidGrant),
-        );
-    }
-    if redirect_uri != body_redirect_uri {
-        return Err(
-            ApiError::bad_request("redirect_uri mismatch")
-                .code(ApiErrorCode::McpOauthRedirectUriMismatch),
-        );
-    }
-    verify_requested_resource(body.resource.as_deref(), &audience)?;
-    if !verify_s256_challenge(&code_verifier, &code_challenge) {
-        return Err(
-            ApiError::bad_request("PKCE verification failed")
-                .code(ApiErrorCode::McpOauthInvalidVerifier),
-        );
+    let checked = (|| {
+        if stored_client_id != body.client_id {
+            return Err(
+                ApiError::bad_request("client_id mismatch")
+                    .code(ApiErrorCode::McpOauthInvalidGrant),
+            );
+        }
+        if redirect_uri != body_redirect_uri {
+            return Err(
+                ApiError::bad_request("redirect_uri mismatch")
+                    .code(ApiErrorCode::McpOauthRedirectUriMismatch),
+            );
+        }
+        verify_requested_resource(body.resource.as_deref(), &audience)?;
+        if !verify_s256_challenge(&code_verifier, &code_challenge) {
+            return Err(
+                ApiError::bad_request("PKCE verification failed")
+                    .code(ApiErrorCode::McpOauthInvalidVerifier),
+            );
+        }
+        Ok(())
+    })();
+    if let Err(refused) = checked {
+        // Spent all the same: one code, one attempt.
+        tx.commit().await.map_err(|e| {
+            tracing::error!("token: commit: {e}");
+            ApiError::internal("failed to consume authorization code")
+        })?;
+        return Err(refused);
     }
 
     // Re-resolve the access-granting workspace (membership may have changed
     // since the code was issued); reject if the subject no longer has a path.
-    let workspace_id = resolve_mcp_workspace(&mut db, user_id, virtual_server_id)
+    let workspace_id = resolve_mcp_workspace(tenant_id, &mut tx, user_id, virtual_server_id)
         .await?
         .ok_or_else(|| {
             ApiError::forbidden("no workspace grants access to this MCP server")
@@ -2558,7 +2599,7 @@ async fn token_authorization_code(
            VALUES ($1, $2, 'mcp', $3, $4, $5, $6, $7, $8, $9)"#,
     )
     .bind(jti_uuid)
-    .bind(db.tenant_uuid())
+    .bind(tenant_id)
     .bind(user_id)
     .bind(&stored_client_id)
     .bind(virtual_server_id)
@@ -2566,7 +2607,7 @@ async fn token_authorization_code(
     .bind(&scope)
     .bind(expires_at)
     .bind(login_chain)
-    .execute(db.conn())
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         tracing::error!("token: persist issued: {e}");
@@ -2574,7 +2615,8 @@ async fn token_authorization_code(
     })?;
 
     let (refresh_token, refresh_expires_in) = mint_refresh_token(
-        &mut db,
+        tenant_id,
+        &mut tx,
         &ring,
         &claims,
         &jti,
@@ -2583,7 +2625,10 @@ async fn token_authorization_code(
         now,
     )
     .await?;
-
+    tx.commit().await.map_err(|e| {
+        tracing::error!("token: commit: {e}");
+        ApiError::internal("failed to record issued token")
+    })?;
 
     Ok(Json(TokenResponse {
         access_token: token,
@@ -2593,6 +2638,21 @@ async fn token_authorization_code(
         refresh_token,
         refresh_token_expires_in: refresh_expires_in,
     }))
+}
+
+/// Keep a virtual server's row until this transaction ends, before touching a
+/// token or code that names it: deleting the server takes its row first and
+/// theirs after, and minting needs the server's row for its foreign key.
+async fn hold_virtual_server(conn: &mut Scoped, server: Option<Uuid>) -> Result<(), ApiError> {
+    sqlx::query("SELECT 1 FROM mcp_virtual_servers WHERE id = $1 FOR KEY SHARE")
+        .bind(server)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            tracing::error!("token: hold virtual server: {e}");
+            ApiError::internal("failed to issue the token")
+        })?;
+    Ok(())
 }
 
 /// Refresh-token grant: validate the presented refresh JWT, look up its
@@ -2655,6 +2715,32 @@ async fn token_refresh(
         ApiError::bad_request("invalid refresh token")
             .code(ApiErrorCode::McpOauthInvalidGrant)
     })?;
+    // One transaction: a refusal below must not spend the token. A user disabled
+    // for an hour keeps the sign-in they had; a rotation that spent the token and
+    // then refused would turn their next refresh into a replay.
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("refresh: begin: {e}");
+        ApiError::internal("failed to rotate refresh token")
+    })?;
+    // The chain, then the user, before any token row — the order every writer of
+    // a sign-in takes them in, so a password change is never half seen.
+    let holder: Option<(Uuid, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("SELECT login_chain, user_id, virtual_server_id FROM oauth_issued_tokens WHERE jti = $1 AND surface = 'mcp'")
+            .bind(presented_jti)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!("refresh: resolve chain: {e}");
+                ApiError::internal("failed to rotate refresh token")
+            })?;
+    if let Some((chain, subject, server)) = holder {
+        super::cli_oauth::lock_login_chain(&mut tx, chain, "mcp refresh").await?;
+        // Absent once the user was deleted: the token is revoked then.
+        if let Some(subject) = subject {
+            super::cli_oauth::lock_subject(&mut tx, subject).await?;
+        }
+        hold_virtual_server(&mut tx, server).await?;
+    }
     // Atomically revoke the presented refresh-jti — same race-safety pattern
     // as the authorization-code consume path. If RETURNING is empty, the
     // refresh was already used / revoked / never issued.
@@ -2668,7 +2754,7 @@ async fn token_refresh(
             RETURNING tenant_id, user_id, client_id, virtual_server_id, audience, scope, login_chain"#,
     )
     .bind(presented_jti)
-    .fetch_optional(db.conn())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| {
         tracing::error!("refresh: revoke old jti: {e}");
@@ -2692,8 +2778,12 @@ async fn token_refresh(
         // the loser's client simply re-consents onto a fresh chain and reports
         // itself healthy — so the theft ends with the attacker holding the only
         // working credential and nobody alerted. Retire the whole lineage.
-        let tenant = db.tenant_uuid();
-        retire_chain_on_reuse(db.conn(), tenant, presented_jti, SURFACE_MCP).await?;
+        retire_chain_on_reuse(&mut tx, token_tenant_id, presented_jti, SURFACE_MCP).await?;
+        // Committed before the refusal, which would otherwise undo it.
+        tx.commit().await.map_err(|e| {
+            tracing::error!("refresh: commit retirement: {e}");
+            ApiError::internal("failed to revoke refresh token")
+        })?;
         return Err(
             ApiError::bad_request("refresh token revoked, expired, or not recognised")
                 .code(ApiErrorCode::McpOauthInvalidGrant),
@@ -2718,7 +2808,7 @@ async fn token_refresh(
     // renews forever.
     let subject_active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
         .bind(user_id)
-        .fetch_optional(db.conn())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| {
             tracing::error!("refresh: subject lookup: {e}");
@@ -2730,7 +2820,7 @@ async fn token_refresh(
 
     // Re-resolve the workspace on rotation so a member moved between workspaces
     // (or stripped of access) gets a token reflecting current state.
-    let workspace_id = resolve_mcp_workspace(&mut db, user_id, virtual_server_id)
+    let workspace_id = resolve_mcp_workspace(token_tenant_id, &mut tx, user_id, virtual_server_id)
         .await?
         .ok_or_else(|| {
             ApiError::forbidden("no workspace grants access to this MCP server")
@@ -2781,7 +2871,7 @@ async fn token_refresh(
     .bind(&scope)
     .bind(access_expires)
     .bind(login_chain)
-    .execute(db.conn())
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         tracing::error!("refresh: persist new access: {e}");
@@ -2789,7 +2879,8 @@ async fn token_refresh(
     })?;
 
     let (new_refresh_token, refresh_expires_in) = mint_refresh_token(
-        &mut db,
+        token_tenant_id,
+        &mut tx,
         &ring,
         &access_claims,
         &new_access_jti,
@@ -2798,7 +2889,10 @@ async fn token_refresh(
         now,
     )
     .await?;
-
+    tx.commit().await.map_err(|e| {
+        tracing::error!("refresh: commit: {e}");
+        ApiError::internal("failed to record issued token")
+    })?;
 
     Ok(Json(TokenResponse {
         access_token,
@@ -2820,8 +2914,10 @@ async fn token_refresh(
 /// is what lets a replayed refresh token retire everything descended from the
 /// same consent instead of only itself — see
 /// [`super::oauth_common::retire_chain_on_reuse`].
+#[allow(clippy::too_many_arguments)]
 async fn mint_refresh_token(
-    db: &mut TenantConn,
+    tenant_id: Uuid,
+    db: &mut Scoped,
     ring: &Keyring,
     access_claims: &McpAccessClaims,
     access_jti: &str,
@@ -2862,7 +2958,7 @@ async fn mint_refresh_token(
            VALUES ($1, $2, 'mcp', $3, $4, $5, $6, $7, $8, $9)"#,
     )
     .bind(refresh_jti_uuid)
-    .bind(db.tenant_uuid())
+    .bind(tenant_id)
     .bind(Uuid::parse_str(&access_claims.sub).unwrap_or(Uuid::nil()))
     .bind(&access_claims.client_id)
     .bind(virtual_server_id)
@@ -2870,7 +2966,7 @@ async fn mint_refresh_token(
     .bind(&access_claims.scope)
     .bind(refresh_expires_at)
     .bind(login_chain)
-    .execute(db.conn())
+    .execute(&mut *db)
     .await
     .map_err(|e| {
         tracing::error!("refresh: persist refresh jti: {e}");
@@ -2916,8 +3012,6 @@ struct RevocableClaims {
     jti: String,
     typ: String,
     surface: String,
-    #[serde(default)]
-    original_jti: Option<String>,
 }
 
 impl super::oauth_common::RefreshClaims for RevocableClaims {
@@ -2947,7 +3041,6 @@ fn decode_revocable_mcp_token(token: &str, ring: &Keyring) -> Option<RevocableCl
             jti: access.jti,
             typ: access.typ,
             surface: access.surface,
-            original_jti: None,
         });
     }
     let claims =
@@ -3000,33 +3093,43 @@ pub async fn revoke_endpoint(
     let Ok(jti) = Uuid::parse_str(&claims.jti) else {
         return done;
     };
-    // A refresh token names the access token it was paired with; revoking one
-    // without the other would leave a live bearer behind.
-    let paired = claims
-        .original_jti
-        .as_deref()
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .unwrap_or(jti);
-
     let Ok(mut db) = TenantConn::acquire(&state.db, TenantId::from_credential(token_tenant_id)).await else {
         tracing::error!("mcp revoke: failed to acquire tenant connection");
         return Err(OauthError::server_error("failed to revoke token"));
     };
-    sqlx::query(
-        r#"UPDATE oauth_issued_tokens
-              SET revoked_at = NOW()
-            WHERE jti IN ($1, $2)
-              AND surface = 'mcp'
-              AND revoked_at IS NULL"#,
-    )
-    .bind(jti)
-    .bind(paired)
-    .execute(db.conn())
-    .await
-    .map_err(|e| {
+    let failed = |e: sqlx::Error| {
         tracing::error!("mcp revoke: {e}");
         OauthError::server_error("failed to revoke token")
-    })?;
+    };
+    if claims.typ != REFRESH_TOKEN_TYP {
+        sqlx::query("UPDATE oauth_issued_tokens SET revoked_at = NOW() WHERE jti = $1 AND surface = 'mcp' AND revoked_at IS NULL")
+            .bind(jti)
+            .execute(db.conn())
+            .await
+            .map_err(failed)?;
+        return done;
+    }
+    // A refresh token ends its whole chain, as on the CLI's side: if a copy was
+    // refreshed first, this client holds an old token, and only ending the chain
+    // ends the copy.
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    let chain: Option<Uuid> =
+        sqlx::query_scalar("SELECT login_chain FROM oauth_issued_tokens WHERE jti = $1 AND surface = 'mcp'")
+            .bind(jti)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failed)?;
+    let Some(chain) = chain else {
+        return done;
+    };
+    super::cli_oauth::lock_login_chain(&mut tx, chain, "mcp revoke").await?;
+    super::cli_oauth::lock_chain_subject(&mut tx, chain).await?;
+    sqlx::query("UPDATE oauth_issued_tokens SET revoked_at = NOW() WHERE login_chain = $1 AND surface = 'mcp' AND revoked_at IS NULL")
+        .bind(chain)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
 
     done
 }

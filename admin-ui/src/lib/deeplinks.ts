@@ -94,6 +94,8 @@ export const TOOLCALLS_FILTER_KEYS = [
   'tool_name', 'tool', 'risk', 'outcome',
   // MCP-only.
   'tool_id', 'resource_uri', 'resource', 'prompt_id', 'virtual_server_id', 'upstream_server_id',
+  // MCP and web.
+  'error_category',
   // Web-only.
   'surface', 'operation',
 ] as const;

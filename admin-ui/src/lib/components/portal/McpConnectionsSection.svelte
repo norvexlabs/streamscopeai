@@ -7,7 +7,8 @@
    * their own values for declared inputs (`inputs`), or both
    * (`oauth_inputs`). The connect button kicks off the authorization
    * round-trip — the browser is redirected to the upstream IdP and lands back
-   * on this page via the public callback endpoint; the settings button opens
+   * on this page with the provider's answer in the URL fragment, which this
+   * page completes as the signed-in user; the settings button opens
    * a form generated from the declared inputs. Disconnect deletes both.
    */
   import { portalApi } from '#lib/portal-client.js';
@@ -17,8 +18,11 @@
   import McpInputsModal from '#lib/components/portal/McpInputsModal.svelte';
   import { toast } from '#lib/toast.svelte.js';
   import { page } from '$app/state';
+  import { replaceState } from '$app/navigation';
+  import { onMount } from 'svelte';
   import type { components } from '#lib/generated/api-types.js';
   import { m } from '#lib/paraglide/messages.js';
+  import { signInAnswer } from '#lib/mcp/signInAnswer.js';
   import { connectionPlan, hasSignIn as hasOauth, hasValues as hasInputs, missingValueCount as missingCount } from '#lib/mcp/connectionState.js';
 
   type Connection = components['schemas']['PortalConnectionItem'];
@@ -30,7 +34,7 @@
   let connectingUpstreamId = $state<string | null>(null);
   let editingInputs = $state<Connection | null>(null);
 
-  let connectedFlash = $derived(page.url.searchParams.get('connected'));
+  let connectedFlash = $state('');
   let connectErrorFlash = $derived(page.url.searchParams.get('error'));
 
   async function loadConnections() {
@@ -45,8 +49,21 @@
     loading = false;
   }
 
-  $effect(() => {
-    void loadConnections();
+  onMount(async () => {
+    const answer = signInAnswer(window.location.hash);
+    if (answer) {
+      // Out of the address bar and the history before anything else.
+      replaceState(page.url.pathname, {});
+      const { data, error } = await portalApi.POST('/api/v1/portal/mcp/connections/actions/complete', { body: answer });
+      await loadConnections();
+      if (error || !data) {
+        pageError = extractError(error, m.portal_comp_failed_start_oauth());
+      } else {
+        connectedFlash = items.find((it) => it.upstream_server_id === data.upstream_server_id)?.upstream_name ?? data.upstream_server_id;
+      }
+      return;
+    }
+    await loadConnections();
   });
 
   async function startConnect(upstreamId: string) {
@@ -65,8 +82,8 @@
     }
     // Hand the browser off to the upstream IdP. The callback handler at
     // /api/v1/portal/mcp/connections/oauth/callback redirects back to this
-    // page (tenant-prefixed) with ?connected=<upstream_id> on success or
-    // ?error=... on failure (format fixed in portal_mcp_connections.rs).
+    // page (tenant-prefixed) with the answer in the fragment, or ?error=...
+    // when the provider refused (format fixed in portal_mcp_connections.rs).
     window.location.href = data.authorization_url;
   }
 

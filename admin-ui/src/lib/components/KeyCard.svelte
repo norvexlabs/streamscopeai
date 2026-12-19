@@ -2,7 +2,7 @@
   import type { KeyListItem } from '#lib/api-types.js';
   import { formatTimeAgo, formatSpend, type Spend } from '#lib/formatters.js';
   import { budgetSummary } from '#lib/keyBudget.js';
-  import { keyKindLabel, scopeLabel } from '#lib/keyScopes.js';
+  import { keyKindLabel, keyOriginLabel, scopeLabel } from '#lib/keyScopes.js';
   import Icon from '#lib/components/Icon.svelte';
   import TagBadge from '#lib/components/TagBadge.svelte';
 
@@ -110,6 +110,10 @@
           <span class="text-(--warning)">(alert only)</span>
         {/if}
       </span>
+    {/if}
+    {#if isGateway}
+      <span class="opacity-40">&middot;</span>
+      <span class="truncate" data-testid="key-origin">{keyOriginLabel(key_data.minted_by, key_data.cli_device_name)}</span>
     {/if}
   </div>
 

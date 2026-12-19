@@ -425,11 +425,11 @@ fn gemini_upstream_url(
 pub const LLM_EGRESS: Egress = Egress::Surface(Surface::Llm);
 
 /// A client builder for every other call to a provider (liveness probes, model
-/// discovery, engine gauges): the [`LLM_EGRESS`] resolver and a
-/// redirect policy re-vetting each hop, with the caller's trusted CAs. A
-/// request to an IP-literal URL is vetted with [`check_provider_url`] first.
+/// discovery, engine gauges): the [`LLM_EGRESS`] resolver, redirects followed
+/// only within the provider's own origin (the request carries the provider's
+/// key), and the caller's trusted CAs. A request to an IP-literal URL is vetted with [`check_provider_url`] first.
 pub fn provider_client_builder(custom_ca: Option<&str>) -> reqwest::ClientBuilder {
-    crate::mcp::oauth_http::guarded_egress_builder(LLM_EGRESS, 10, custom_ca)
+    crate::mcp::oauth_http::guarded_client_builder(LLM_EGRESS, crate::mcp::oauth_http::Redirects::SameOrigin(10), custom_ca)
 }
 
 /// The provider URL check a write and a probe apply: an http(s) URL with a
@@ -808,13 +808,14 @@ impl UpstreamClient {
         method: reqwest::Method,
         body: Bytes,
         original_headers: &HeaderMap,
-        path: &str,
+        path: &crate::config::ForwardPath,
         content_type: &str,
         auth_override: Option<&super::ForwardAuthContext>,
     ) -> Result<reqwest::Response, AppError> {
-        endpoint.admit_sign_in(path, false, auth_override)?;
-        let url = endpoint.url_for(path);
+        endpoint.admit_sign_in(path.as_str(), false, auth_override)?;
+        let url = endpoint.url_for(path.as_str());
         guard_literal(&url)?;
+        let is_download = method == reqwest::Method::GET;
 
         let mut req = self
             .client()?
@@ -850,9 +851,22 @@ impl UpstreamClient {
             }
         }
 
-        let resp = req.send().await.map_err(|e| AppError::upstream_send_error(&e))?;
-
-        Ok(resp)
+        let sent = req.send().await;
+        // A download often answers with the address of the bytes in storage,
+        // signed for anyone who holds it. It is fetched with nothing of the
+        // request's: no key, no client header.
+        let sent = match &sent {
+            Err(e) if is_download => match streamscope_mcp_auth::ssrf::moved_to(e) {
+                Some(storage) => {
+                    let fetched = self.client()?.get(storage).timeout(Self::non_streaming_timeout()).send().await;
+                    // The address opens the file for whoever reads it in a log.
+                    fetched.map_err(reqwest::Error::without_url)
+                }
+                None => sent,
+            },
+            _ => sent,
+        };
+        sent.map_err(|e| AppError::upstream_send_error(&e))
     }
 
     /// Forward a catch-all request with configurable retry and exponential backoff.
@@ -865,13 +879,13 @@ impl UpstreamClient {
         method: reqwest::Method,
         body: Bytes,
         original_headers: &HeaderMap,
-        path: &str,
+        path: &crate::config::ForwardPath,
         content_type: &str,
         max_retries: u32,
         auth_override: Option<&super::ForwardAuthContext>,
     ) -> Result<reqwest::Response, AppError> {
         // A refusal is the same on every attempt: never retried.
-        endpoint.admit_sign_in(path, false, auth_override)?;
+        endpoint.admit_sign_in(path.as_str(), false, auth_override)?;
         let mut last_err = None;
         let mut retry_after: Option<Duration> = None;
         for attempt in 0..=max_retries {
@@ -1181,7 +1195,7 @@ mod tests {
             .await
             .unwrap();
         client
-            .forward_catchall(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, "/v1/pooling", "application/json", None)
+            .forward_catchall(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, &crate::config::ForwardPath::parse("/v1/pooling").unwrap(), "application/json", None)
             .await
             .unwrap();
 
@@ -1191,6 +1205,99 @@ mod tests {
             assert!(!head.contains("x-vllm-priority"), "{path}: forwarded x-vllm-priority:\n{head}");
             assert!(!head.contains("x-data-parallel-rank"), "{path}: forwarded x-data-parallel-rank:\n{head}");
         }
+    }
+
+    /// A provider's redirect to another host is a refusal, never followed and
+    /// never retried: reqwest keeps `x-api-key` on such a hop, so the key would
+    /// reach a host nobody configured. Within the provider's origin it is followed.
+    #[tokio::test]
+    async fn a_provider_key_never_follows_a_redirect_to_another_host() {
+        use axum::http::{StatusCode, header};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::test_egress::install();
+        async fn serve(app: axum::Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            url
+        }
+        let elsewhere_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits = elsewhere_hits.clone();
+        let elsewhere = serve(axum::Router::new().fallback(move || {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async { "{}" }
+        }))
+        .await;
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let away = serve(axum::Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let to = format!("{elsewhere}/v1/messages");
+            async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]) }
+        }))
+        .await;
+        let within = serve(
+            axum::Router::new()
+                .route("/moved", axum::routing::post(|| async { "{}" }))
+                .fallback(|| async { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/moved")]) }),
+        )
+        .await;
+
+        let client = UpstreamClient::new().unwrap();
+        let headers = HeaderMap::new();
+        let send = |url: String| {
+            let (client, headers) = (&client, &headers);
+            async move {
+                let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+                client
+                    .forward_with_retry(endpoint, Bytes::from_static(b"{}"), headers, ApiVersion::AnthropicMessages, None, 1, None, None, false, &[])
+                    .await
+            }
+        };
+        let refused = send(away).await;
+        assert!(
+            matches!(&refused, Err(AppError::EgressRefused(m)) if m.contains("redirected to another host")),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!((asked.load(Ordering::SeqCst), elsewhere_hits.load(Ordering::SeqCst)), (1, 0));
+        assert!(send(within).await.unwrap().status().is_success());
+    }
+
+    /// A forwarded download that moved to storage is fetched there with nothing
+    /// of the request's; a write that moved is refused.
+    #[tokio::test]
+    async fn a_forwarded_download_follows_to_storage_without_the_key() {
+        use axum::http::{StatusCode, header};
+        crate::test_egress::install();
+        let serve = |app: axum::Router| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            url
+        };
+        let storage = serve(axum::Router::new().fallback(|headers: HeaderMap| async move {
+            let carried: Vec<String> =
+                headers.keys().map(|k| k.to_string()).filter(|k| !matches!(k.as_str(), "host" | "accept")).collect();
+            carried.join(",")
+        }))
+        .await;
+        let provider = serve(axum::Router::new().fallback(move || {
+            let to = format!("{storage}/signed?sig=1");
+            async move { (StatusCode::FOUND, [(header::LOCATION, to)]) }
+        }))
+        .await;
+        let client = UpstreamClient::new().unwrap();
+        let endpoint = UpstreamEndpoint { url: &provider, api_key: "k", transport: UpstreamTransport::Default };
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "client/1".parse().unwrap());
+        let path = crate::config::ForwardPath::parse("/v1/files/f1/content").unwrap();
+        let call = |method| client.forward_catchall(endpoint, method, Bytes::new(), &headers, &path, "application/json", None);
+        let got = call(reqwest::Method::GET).await.unwrap();
+        assert_eq!(got.status(), reqwest::StatusCode::OK);
+        let carried = crate::http_body::read_body_capped(got, 1024).await.unwrap();
+        assert!(carried.is_empty(), "storage was sent {carried:?}");
+        assert!(matches!(call(reqwest::Method::POST).await, Err(AppError::EgressRefused(_))));
     }
 
     /// A loopback upstream that refuses every request with `429` and `body`.
@@ -1255,7 +1362,7 @@ mod tests {
             .forward_media_with_retry(endpoint, Bytes::from_static(b"{}"), &headers, "/v1/embeddings", "application/json", 1, None)
             .await;
         let catchall = client
-            .forward_catchall_with_retry(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, "/v1/pooling", "application/json", 1, None)
+            .forward_catchall_with_retry(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, &crate::config::ForwardPath::parse("/v1/pooling").unwrap(), "application/json", 1, None)
             .await;
 
         for (path, result) in [("forward", llm), ("media", media), ("catchall", catchall)] {
@@ -1355,7 +1462,7 @@ mod tests {
             assert!(started.elapsed() >= floor, "media waited the ask {asked}");
             let started = std::time::Instant::now();
             let catchall = client
-                .forward_catchall_with_retry(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, "/v1/pooling", "application/json", 1, None)
+                .forward_catchall_with_retry(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, &crate::config::ForwardPath::parse("/v1/pooling").unwrap(), "application/json", 1, None)
                 .await;
             assert!(catchall.is_err());
             assert_eq!(seen.swap(0, std::sync::atomic::Ordering::SeqCst), attempts, "catchall, asked {asked}");
@@ -1387,7 +1494,7 @@ mod tests {
                         .forward_media_with_retry(endpoint, Bytes::from_static(b"{}"), &headers, "/v1/embeddings", "application/json", 1, None)
                         .await,
                     client
-                        .forward_catchall_with_retry(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, "/v1/pooling", "application/json", 1, None)
+                        .forward_catchall_with_retry(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, &crate::config::ForwardPath::parse("/v1/pooling").unwrap(), "application/json", 1, None)
                         .await,
                 )
             };
@@ -1621,10 +1728,10 @@ mod tests {
         named(e, "/v1/embeddings");
         // Served on the model path, never as a forwarded one.
         let e = client
-            .forward_catchall_with_retry(endpoint, reqwest::Method::GET, Bytes::new(), &headers, "/v1/models", "application/json", 1, Some(&own))
+            .forward_catchall_with_retry(endpoint, reqwest::Method::GET, Bytes::new(), &headers, &crate::config::ForwardPath::parse("/v1/files").unwrap(), "application/json", 1, Some(&own))
             .await
             .unwrap_err();
-        named(e, "/v1/models");
+        named(e, "/v1/files");
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "a refused request reached the upstream");
 
         // The served path is admitted on the backend's own host (the positive

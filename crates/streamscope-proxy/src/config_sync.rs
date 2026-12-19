@@ -557,6 +557,7 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         api_public_url: resp.api_public_url.clone(),
         default_workspace_id: resp.default_workspace_id,
         loop_guard: resp.loop_guard,
+        workspace_sandbox: resp.workspace_sandbox.clone(),
         workspace_loop_guard: resp.workspace_loop_guard.clone(),
         keys: tenant_keys(resp),
         idp_connections: resp
@@ -709,6 +710,7 @@ fn build_mcp_config(resp: &ConfigResponse) -> streamscope_core::config::mcp::Mcp
             encrypted_refresh_token: c.encrypted_refresh_token.clone(),
             expires_at: c.expires_at,
             scope: c.scope.clone(),
+            connected_at: c.connected_at,
         })
         .collect();
 
@@ -1208,7 +1210,7 @@ pub(crate) mod tests {
             profile_modes: Vec::new(),
             tool_profile_enforcement: Vec::new(),
             loop_guard: Default::default(),
-            workspace_loop_guard: Default::default(),
+            workspace_loop_guard: Default::default(), workspace_sandbox: Default::default(),
         }
     }
 
@@ -1267,7 +1269,7 @@ pub(crate) mod tests {
         let tenant = LoopGuardSettings { mode: LoopGuardMode::Nudge, nudge_at: 4, stop_at: 9 };
         let resp = ConfigResponse {
             loop_guard: tenant,
-            workspace_loop_guard: [(ws, LoopGuardSettings::OFF)].into_iter().collect(),
+            workspace_loop_guard: [(ws, LoopGuardSettings::OFF)].into_iter().collect(), workspace_sandbox: Default::default(),
             ..make_response(vec![])
         };
         let cfg = build_tenant_config(&resp);
@@ -1435,7 +1437,7 @@ pub(crate) mod tests {
             profile_modes: Vec::new(),
             tool_profile_enforcement: Vec::new(),
             loop_guard: Default::default(),
-            workspace_loop_guard: Default::default(),
+            workspace_loop_guard: Default::default(), workspace_sandbox: Default::default(),
         };
         let mut updates = HashMap::new();
         updates.insert(tenant.to_string(), resp_with);
@@ -1709,7 +1711,7 @@ pub(crate) mod tests {
             profile_modes: Vec::new(),
             tool_profile_enforcement: Vec::new(),
             loop_guard: Default::default(),
-            workspace_loop_guard: Default::default(),
+            workspace_loop_guard: Default::default(), workspace_sandbox: Default::default(),
         };
         apply_multi_tenant_snapshot(&registry, &wrap_system(resp_with));
         assert!(load_system_config(&registry).debug_mode);
@@ -1836,7 +1838,7 @@ pub(crate) mod tests {
             profile_modes: Vec::new(),
             tool_profile_enforcement: Vec::new(),
             loop_guard: Default::default(),
-            workspace_loop_guard: Default::default(),
+            workspace_loop_guard: Default::default(), workspace_sandbox: Default::default(),
         };
 
         apply_multi_tenant_snapshot(&registry, &wrap_system(resp));
@@ -1897,7 +1899,7 @@ pub(crate) mod tests {
             profile_modes: Vec::new(),
             tool_profile_enforcement: Vec::new(),
             loop_guard: Default::default(),
-            workspace_loop_guard: Default::default(),
+            workspace_loop_guard: Default::default(), workspace_sandbox: Default::default(),
         };
 
         apply_multi_tenant_snapshot(&registry, &wrap_system(resp));

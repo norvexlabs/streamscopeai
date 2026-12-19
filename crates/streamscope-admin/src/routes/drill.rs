@@ -55,6 +55,20 @@ impl DrillDown {
     pub fn portal_requests(count: i64, filters: PortalRequestsDrill) -> Self {
         DrillDown { count, target: DrillTarget::PortalRequests(filters) }
     }
+    /// The `errors` failed rows among this drill's own: the same list, narrowed
+    /// to them. `None` when there are none, or on a list without that filter.
+    pub fn failed(&self, errors: i64) -> Option<Self> {
+        if errors <= 0 {
+            return None;
+        }
+        let any = || Some("_any".to_owned());
+        let target = match self.target.clone() {
+            DrillTarget::Audit(d) => DrillTarget::Audit(Box::new(AuditDrill { error_category: any(), ..*d })),
+            DrillTarget::ToolCalls(d) => DrillTarget::ToolCalls(ToolCallsDrill { error_category: any(), ..d }),
+            DrillTarget::Sessions(_) | DrillTarget::PortalRequests(_) => return None,
+        };
+        Some(DrillDown { count: errors, target })
+    }
 }
 
 /// The scope a dashboard counted under: its resolved window and the scope
@@ -216,6 +230,9 @@ pub struct ToolCallsDrill {
     pub resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_id: Option<String>,
+    /// `_any`: the calls that failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
 }
 
 /// A query of the portal's Requests list over the caller's own rows.
@@ -360,10 +377,27 @@ mod tests {
             tool_id: s("t"),
             resource: s("file:///x"),
             prompt_id: s("p"),
+            error_category: s("_any"),
             ..scope().tool_calls(ToolCallKind::Mcp)
         };
         assert_every_field_set::<ToolCallsDrill, _>(&drill);
         assert_parses_as::<super::super::analytics::ToolCallsQuery, _>(&drill, "tool calls");
+    }
+
+    #[test]
+    fn the_failed_rows_of_a_figure_are_its_own_list_narrowed() {
+        let scope = DrillScope::window(DateTime::UNIX_EPOCH, DateTime::UNIX_EPOCH);
+        let calls = DrillDown::audit(9, AuditDrill { kind: Some(AuditKind::Web), ..scope.audit() });
+        let failed = calls.failed(2).expect("two failed");
+        let expected = AuditDrill { kind: Some(AuditKind::Web), error_category: Some("_any".to_owned()), ..scope.audit() };
+        assert_eq!(failed, DrillDown::audit(2, expected));
+
+        let tools = DrillDown::tool_calls(9, scope.tool_calls(ToolCallKind::Mcp));
+        let expected = ToolCallsDrill { error_category: Some("_any".to_owned()), ..scope.tool_calls(ToolCallKind::Mcp) };
+        assert_eq!(tools.failed(1), Some(DrillDown::tool_calls(1, expected)));
+
+        assert_eq!(calls.failed(0), None);
+        assert_eq!(DrillDown::sessions(9, scope.sessions()).failed(2), None, "the sessions list has no such filter");
     }
 
     #[test]

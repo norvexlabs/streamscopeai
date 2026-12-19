@@ -1,29 +1,24 @@
 <script lang="ts">
-  import { useLoadView } from '#lib/loadView.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import { extractError } from '#lib/api-helpers.js';
   import type { AppInfo, ToolInventoryTool, ToolInventorySummary } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
-  import { thref } from '#lib/tenant.js';
   import { toolCallsHref as toolCallsListHref } from '#lib/deeplinks.js';
-  import { drillHref, drillLink, type DrillDown } from '#lib/drillLinks.svelte.js';
-  import type { PageProps } from './$types';
-
-  let { params }: PageProps = $props();
-
-  let slug = $derived(params.slug);
+  import { drillHref, drillLink } from '#lib/drillLinks.svelte.js';
   import { fetchAllPages } from '#lib/api-helpers.js';
-  import { appName, formatCount, formatTimeAgo } from '#lib/formatters.js';
+  import { appName, formatCount, formatShare } from '#lib/formatters.js';
   import { consoleScope, currentWorkspaceQuery, dashboardScopeParams, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { LatestRead, readFailure } from '#lib/latestRead.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
-  import Skeleton from '#lib/components/Skeleton.svelte';
-  import EmptyState from '#lib/components/EmptyState.svelte';
-  import Icon from '#lib/components/Icon.svelte';
+  import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
+  import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
+  import RankedLists from '#lib/components/dashboard/RankedLists.svelte';
+  import { callRow } from '#lib/callList.js';
   import type { IconName, Tone } from '#lib/icons.js';
 
   type McpDashboardPanel = components['schemas']['McpDashboardPanel'];
@@ -34,8 +29,12 @@
   let resourcePanel = $state<McpDashboardPanel>({ items: [], total_calls: 0 });
   let promptPanel = $state<McpDashboardPanel>({ items: [], total_calls: 0 });
 
+  const NO_CALLS: ToolSummary = {
+    total_tools: 0, total_calls: 0, blocked_count: 0, not_applied_count: 0, removed_count: 0, would_remove_count: 0,
+    safe_count: 0, caution_count: 0, danger_count: 0, unknown_count: 0, redacted_count: 0,
+  };
   let tools = $state<ToolEntry[]>([]);
-  let summary = $state<ToolSummary>({ total_tools: 0, total_calls: 0, blocked_count: 0, not_applied_count: 0, safe_count: 0, caution_count: 0, danger_count: 0, unknown_count: 0, redacted_count: 0 });
+  let summary = $state<ToolSummary>(NO_CALLS);
   // Whether `summary` holds a reading — a failed fetch zeroes it, which the
   // trend chip must not read as a drop.
   let summaryLoaded = $state(false);
@@ -43,88 +42,58 @@
   let appRegistry = $state<Map<string, AppInfo>>(new Map());
   let loading = $state(true);
 
-  // Top-20 by call count — the dashboard is a summary view, /tool-calls owns
-  // search-and-browse.
-  const TOP_N = 20;
-  let topTools = $derived(
-    // Most attempted first: the figure each card shows and links.
-    tools.slice().sort((a, b) => b.drill_downs.calls.count - a.drill_downs.calls.count).slice(0, TOP_N),
+  // What an administrator looks for first: the tools whose calls were dangerous
+  // or stopped; the other orders are traffic and reach.
+  type Sort = 'risk' | 'calls' | 'users';
+  const SORTS: { value: Sort; label: string }[] = [
+    { value: 'risk', label: 'Risk' },
+    { value: 'calls', label: 'Calls' },
+    { value: 'users', label: 'Users' },
+  ];
+  const TOP_N = 10;
+  let sortBy = $state<Sort>('risk');
+  const callsOf = (t: ToolEntry) => t.drill_downs.calls.count;
+  // Dangerous calls ran and blocked ones did not, so no call is in both. One a
+  // policy would have blocked ran too, and may be among the dangerous already:
+  // it is a chip on the row, never added here.
+  const riskyOf = (t: ToolEntry) => t.danger_count + t.blocked_count;
+  const sortValue = (t: ToolEntry) => (sortBy === 'risk' ? riskyOf(t) : sortBy === 'users' ? t.user_count : callsOf(t));
+  const rankedTools = $derived(
+    tools
+      .filter((t) => sortBy !== 'risk' || riskyOf(t) > 0)
+      .sort((a, b) => sortValue(b) - sortValue(a) || callsOf(b) - callsOf(a)),
   );
 
-  let coveragePct = $derived.by(() => {
-    if (coverage.total_calls <= 0) return 0;
-    return Math.round((coverage.profiled_calls / coverage.total_calls) * 100);
-  });
-  let unprofiledGapCalls = $derived.by(() =>
-    coverage.top_unprofiled.reduce((acc, t) => acc + t.call_count, 0)
-  );
-  let unprofiledGapPct = $derived.by(() => {
-    const gap = coverage.total_calls - coverage.profiled_calls;
-    if (gap <= 0) return 0;
-    return Math.round((unprofiledGapCalls / gap) * 100);
-  });
-
-  function appDescription(id: string): string {
-    return appRegistry.get(id)?.description || id;
-  }
-
-  async function loadMcpPanels() {
-    const baseQuery = {
-      ...currentPeriodQuery(), ...currentWorkspaceQuery(),
-      limit: 10,
-    };
-    const [r, p] = await Promise.all([
-      adminApi.GET('/api/v1/admin/mcp/dashboard/by-resource', { params: { query: baseQuery } }),
-      adminApi.GET('/api/v1/admin/mcp/dashboard/by-prompt', { params: { query: baseQuery } }),
-    ]);
-    resourcePanel = r.data ?? { items: [], total_calls: 0 };
-    promptPanel = p.data ?? { items: [], total_calls: 0 };
-  }
-
+  const NO_COVERAGE: ProfileCoverage = { profiled_calls: 0, total_calls: 0, top_unprofiled: [] };
+  const NO_PANEL: McpDashboardPanel = { items: [], total_calls: 0 };
+  const reads = new LatestRead();
+  let error = $state('');
   async function loadTools() {
     loading = true;
-    // Started beside the tools query and awaited with it, so an older reload's
-    // panels can never land after a newer one's (the loader is single-flight).
-    // Its own failures leave empty panels, never a rejected loader.
-    const panels = loadMcpPanels().catch(() => {});
-    try {
-      const { data, error: err } = await adminApi.GET('/api/v1/admin/analytics/tools', {
-        params: { query: {
-          ...currentPeriodQuery(), ...currentWorkspaceQuery(),
-        } },
-      });
-      if (err) {
-        toast.error(extractError(err));
-        summaryLoaded = false;
-        tools = [];
-        summary = { total_tools: 0, total_calls: 0, blocked_count: 0, not_applied_count: 0, safe_count: 0, caution_count: 0, danger_count: 0, unknown_count: 0, redacted_count: 0 };
-        coverage = { profiled_calls: 0, total_calls: 0, top_unprofiled: [] };
-      } else if (data) {
-        summaryLoaded = true;
-        tools = data.tools || [];
-        summary = data.summary || { total_tools: 0, total_calls: 0, blocked_count: 0, not_applied_count: 0, safe_count: 0, caution_count: 0, danger_count: 0, unknown_count: 0, redacted_count: 0 };
-        coverage = data.coverage || { profiled_calls: 0, total_calls: 0, top_unprofiled: [] };
-      }
-    } catch (e) {
-      toast.error(extractError(e));
-      summaryLoaded = false;
-      tools = [];
-      summary = { total_tools: 0, total_calls: 0, blocked_count: 0, not_applied_count: 0, safe_count: 0, caution_count: 0, danger_count: 0, unknown_count: 0, redacted_count: 0 };
-      coverage = { profiled_calls: 0, total_calls: 0, top_unprofiled: [] };
-    } finally {
-      await panels;
-      loading = false;
-    }
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
+    const settled = reads.begin(query);
+    const results = await Promise.all([
+      adminApi.GET('/api/v1/admin/analytics/tools', { params: { query } }),
+      adminApi.GET('/api/v1/admin/mcp/dashboard/by-resource', { params: { query: { ...query, limit: 10 } } }),
+      adminApi.GET('/api/v1/admin/mcp/dashboard/by-prompt', { params: { query: { ...query, limit: 10 } } }),
+    ]);
+    const read = settled();
+    if (!read) return;
+    const [toolsRes, resources, prompts] = results;
+    tools = read.settle(toolsRes.data?.tools, tools, []);
+    summary = read.settle(toolsRes.data?.summary, summary, NO_CALLS);
+    coverage = read.settle(toolsRes.data?.coverage, coverage, NO_COVERAGE);
+    summaryLoaded = toolsRes.data != null || (read.kept && summaryLoaded);
+    resourcePanel = read.settle(resources.data, resourcePanel, NO_PANEL);
+    promptPanel = read.settle(prompts.data, promptPanel, NO_PANEL);
+    error = readFailure(results, read.kept);
+    loading = false;
   }
 
   // The apps registry (names for client ids) is near-static: loaded once on
   // mount, not on every refresh. `loadTools` is awaited — the refresh cycle
   // settles when the loader returns, and the cards' readings must have
   // landed by then.
-  // Skeleton on the first load and after a scope change only (`#lib/loadView.js`):
-  // a refresh keeps what is shown, the empty state included.
-  const topView = useLoadView(() => loading);
-
   usePeriodicLoad(async () => {
     try {
       const appsList = await fetchAllPages<AppInfo>((offset, limit) =>
@@ -138,12 +107,8 @@
 
   function riskColor(risk: string): string {
     switch (risk) {
-      case 'danger':
-      case 'blocked':
-      case 'removed': return 'var(--error)';
-      case 'caution':
-      case 'would block':
-      case 'would remove': return 'var(--warning)';
+      case 'danger': return 'var(--error)';
+      case 'caution': return 'var(--warning)';
       case 'unknown': return 'var(--text-secondary)';
       default: return 'var(--success)';
     }
@@ -158,268 +123,177 @@
   function riskValueColor(count: number, color: string): string {
     return count > 0 ? color : 'var(--text-primary)';
   }
+  const classified = $derived(summary.safe_count + summary.caution_count + summary.danger_count + summary.unknown_count);
   const summaryCards = $derived<Array<{
     label: string;
     value: string;
+    subtitle?: string;
+    subtitle2?: string;
     icon: IconName;
     iconTone?: Tone;
     valueColor?: string;
     trendValue: number | undefined;
   }>>([
-    { label: 'Unique Tools', value: formatCount(summary.total_tools), icon: 'wrench', trendValue: summaryLoaded ? summary.total_tools : undefined },
-    { label: 'Total Calls', value: formatCount(summary.total_calls), icon: 'requests', trendValue: summaryLoaded ? summary.total_calls : undefined },
-    { label: 'Safe', value: formatCount(summary.safe_count), icon: 'check', iconTone: 'success', valueColor: riskValueColor(summary.safe_count, 'var(--success)'), trendValue: summaryLoaded ? summary.safe_count : undefined },
-    { label: 'Caution', value: formatCount(summary.caution_count), icon: 'alert', iconTone: 'warning', valueColor: riskValueColor(summary.caution_count, 'var(--warning)'), trendValue: summaryLoaded ? summary.caution_count : undefined },
-    { label: 'Danger', value: formatCount(summary.danger_count), icon: 'errorCircle', iconTone: 'error', valueColor: riskValueColor(summary.danger_count, 'var(--error)'), trendValue: summaryLoaded ? summary.danger_count : undefined },
-    { label: 'Blocked', value: formatCount(summary.blocked_count), icon: 'blocked', iconTone: 'error', valueColor: riskValueColor(summary.blocked_count, 'var(--error)'), trendValue: summaryLoaded ? summary.blocked_count : undefined },
-    { label: 'Would block', value: formatCount(summary.not_applied_count), icon: 'blocked', iconTone: 'warning', valueColor: riskValueColor(summary.not_applied_count, 'var(--warning)'), trendValue: summaryLoaded ? summary.not_applied_count : undefined },
-    { label: 'Unknown', value: formatCount(summary.unknown_count), icon: 'info', iconTone: 'neutral', trendValue: summaryLoaded ? summary.unknown_count : undefined },
-    { label: 'Redacted', value: formatCount(summary.redacted_count), icon: 'lock', iconTone: 'info', trendValue: summaryLoaded ? summary.redacted_count : undefined },
+    {
+      label: 'Tool calls',
+      value: summaryLoaded ? formatCount(summary.total_calls) : '--',
+      subtitle: `${formatCount(summary.total_tools)} tools`,
+      icon: 'requests',
+      trendValue: summaryLoaded ? summary.total_calls : undefined,
+    },
+    {
+      label: 'Dangerous',
+      value: summaryLoaded ? formatCount(summary.danger_count) : '--',
+      subtitle: classified > 0 ? `${formatShare(summary.danger_count, classified)} of calls that ran` : undefined,
+      subtitle2: classified === 0 ? undefined : `${formatCount(summary.caution_count)} caution · ${formatCount(summary.safe_count)} safe · ${formatCount(summary.unknown_count)} unknown`,
+      icon: 'errorCircle',
+      iconTone: 'error',
+      valueColor: riskValueColor(summary.danger_count, 'var(--error)'),
+      trendValue: summaryLoaded ? summary.danger_count : undefined,
+    },
+    {
+      label: 'Blocked',
+      value: summaryLoaded ? formatCount(summary.blocked_count) : '--',
+      // The calls an observing policy let through: what enforcing would change.
+      subtitle: summary.not_applied_count > 0 ? `${formatCount(summary.not_applied_count)} more if policy enforced` : undefined,
+      subtitle2: summary.removed_count > 0 ? `${formatCount(summary.removed_count)} tools removed from requests` : undefined,
+      icon: 'blocked',
+      iconTone: 'error',
+      valueColor: riskValueColor(summary.blocked_count, 'var(--error)'),
+      trendValue: summaryLoaded ? summary.blocked_count : undefined,
+    },
+    {
+      label: 'Redacted results',
+      value: summaryLoaded ? formatCount(summary.redacted_count) : '--',
+      subtitle: 'rewritten by a policy rule',
+      icon: 'lock',
+      iconTone: 'info',
+      trendValue: summaryLoaded ? summary.redacted_count : undefined,
+    },
   ]);
 
-  function riskBg(risk: string): string {
-    switch (risk) {
-      case 'danger': return 'var(--error-bg)';
-      case 'caution':
-      case 'would block':
-      case 'would remove': return 'var(--warning-bg)';
-      case 'removed': return 'var(--error-bg)';
-      case 'unknown': return 'var(--bg-elevated)';
-      default: return 'var(--success-bg)';
-    }
+  /** A tool's figures by outcome, worst first, the zero ones left out. */
+  function outcomes(t: ToolEntry) {
+    return [
+      { text: t.danger_count, word: 'dangerous', accent: 'var(--error)' },
+      { text: t.blocked_count, word: 'blocked', accent: 'var(--error)' },
+      { text: t.not_applied_count, word: 'would be blocked', accent: 'var(--warning)' },
+      { text: t.caution_count, word: 'caution', accent: 'var(--warning)' },
+      { text: t.unknown_count, word: 'unknown', accent: undefined },
+      { text: t.removed_count, word: 'times removed from a request', accent: undefined },
+      { text: t.would_remove_count, word: 'times it would be removed', accent: undefined },
+    ]
+      .filter((o) => o.text > 0)
+      .map((o) => ({ text: `${formatCount(o.text)} ${o.word}`, accent: o.accent }));
   }
-
-  // Per-card chip rows: one chip per risk level with a non-zero count.
-  // Order is fixed worst-first for the eye to catch danger / blocked first.
-  // Each chip links the tool-call rows it counts (its `drill_down`); a tool
-  // removed from requests has no call to list, so its chips link nowhere.
-  type ChipLevel = 'safe' | 'caution' | 'danger' | 'unknown' | 'blocked' | 'would block' | 'removed' | 'would remove';
-  type Chip = { level: ChipLevel; count: number; drill?: DrillDown };
-  function chipsFor(tool: ToolEntry): Chip[] {
-    const d = tool.drill_downs;
-    const rows: Chip[] = [
-      { level: 'danger', count: tool.danger_count, drill: d.danger },
-      { level: 'blocked', count: tool.blocked_count, drill: d.blocked },
-      { level: 'would block', count: tool.not_applied_count, drill: d.would_block },
-      { level: 'removed', count: tool.removed_count },
-      { level: 'would remove', count: tool.would_remove_count },
-      { level: 'caution', count: tool.caution_count, drill: d.caution },
-      { level: 'unknown', count: tool.unknown_count, drill: d.unknown },
-      { level: 'safe', count: tool.safe_count, drill: d.safe },
-    ];
-    return rows.filter((c) => c.count > 0);
+  /** The list a tool opens: exactly the rows its figure counts. Ordered by risk
+   *  the figure can add up both kinds, which no one list holds — then it is all
+   *  the tool's calls. */
+  function toolHref(t: ToolEntry) {
+    const d = t.drill_downs;
+    if (sortBy === 'risk') {
+      const kinds = [d.danger, d.blocked].filter((x) => x.count > 0);
+      if (kinds.length === 1) return drillHref(kinds[0]);
+    }
+    return drillHref(d.calls);
   }
 
   // The feed link carries the dashboard's scope: the calls of its window.
   const feedScope = $derived(dashboardScopeParams(consoleScope.period, consoleScope.workspace));
-
-  // Card click handler — keyboard handler mirrors `<a>` Enter/Space semantics
-  // for the surrounding `<div role="link">` (Svelte can't nest `<a>` inside
-  // `<a>` for the chip drill-downs, so the outer card is a clickable div).
-  function activateCardOn(href: string) {
-    return (e: KeyboardEvent) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        window.location.assign(href);
-      }
-    };
-  }
 </script>
 
-<DashboardScaffold title="Tools">
+<DashboardScaffold {error} title="Tools" subtitle="What tools agents call, which calls are risky, and what policy stopped">
   <MetricGrid class="mb-6">
     {#each summaryCards as card (card.label)}
-      <MetricCard {...card} {loading} />
+      <MetricCard {...card} period={`${consoleScope.periodDays}d`} {loading} />
     {/each}
   </MetricGrid>
 
-  <div class="bg-(--bg-card) rounded-xl p-4 border border-(--border) mb-6">
-    <div class="flex items-center justify-between mb-2">
-      <h3 class="text-sm font-semibold text-(--text-primary)">Profile Coverage</h3>
-      <span class="text-xs font-mono text-(--text-secondary)">{coveragePct}%</span>
+  <RankedLists sortOptions={SORTS} {sortBy} onSort={(by) => (sortBy = by)}>
+    <div class="xl:col-span-2">
+      <BreakdownPanel
+        title="Top Tools"
+        subtitle={sortBy === 'risk' ? 'Most dangerous and blocked calls first' : undefined}
+        action="All tool calls"
+        actionHref={toolCallsListHref({ kind: 'llm', ...feedScope }) /* drilldown-ok: the whole LLM feed, no figure */}
+        {loading}
+        emptyMessage={sortBy === 'risk' ? 'No dangerous or blocked call in this period.' : 'No tool calls in this period.'}
+        skeletonCount={TOP_N}
+        items={rankedTools}
+        limit={TOP_N}
+        period={consoleScope.periodDays}
+        getKey={(t) => t.tool_name}
+        getValue={sortValue}
+        getRow={(t) => ({
+          label: t.tool_name,
+          value:
+            sortBy === 'risk'
+              ? `${formatCount(riskyOf(t))} risky`
+              : sortBy === 'users'
+                ? `${formatCount(t.user_count)} ${t.user_count === 1 ? 'user' : 'users'}`
+                : `${formatCount(callsOf(t))} calls`,
+          meta: [
+            { text: sortBy === 'calls' ? '' : `${formatCount(callsOf(t))} calls` },
+            { text: sortBy === 'users' ? '' : `${formatCount(t.user_count)} ${t.user_count === 1 ? 'user' : 'users'}` },
+            ...outcomes(t),
+            { text: t.app_ids.map((id) => appName(appRegistry, id)).slice(0, 3).join(', ') },
+          ],
+          href: toolHref(t),
+          title: t.rule_title ?? `View the calls of ${t.tool_name}`,
+          mono: true,
+          barColor: riskColor(t.risk_level),
+        })}
+      />
     </div>
-    <div class="h-2 bg-(--bg-primary) rounded-full overflow-hidden border border-(--border)">
-      <div class="h-full bg-(--accent) transition-all" style="width: {coveragePct}%"></div>
-    </div>
-    <p class="text-xs text-(--text-secondary) mt-2">
-      {coverage.profiled_calls.toLocaleString()} of {coverage.total_calls.toLocaleString()} calls resolved to a canonical tool_id
-    </p>
-    {#if coverage.top_unprofiled.length > 0}
-      <div class="flex items-center justify-between mt-1 text-xs">
-        <span class="text-(--text-secondary)">
-          → {coverage.top_unprofiled.length} unprofiled wire name{coverage.top_unprofiled.length !== 1 ? 's' : ''} drive {unprofiledGapPct}% of the gap
-        </span>
-        <a
-          href={thref(slug, '/policy?tab=field-profiles')}
-          class="text-(--accent) hover:underline"
-        >Open Field Profiles ›</a>
-      </div>
-    {/if}
-  </div>
 
-  <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+    <Panel
+      title="Recognised Tools"
+      subtitle="Calls whose tool the gateway knows, so rules can match them"
+      action="Field profiles"
+      actionHref="/policy?tab=field-profiles"
+      {loading}
+      empty={!loading && coverage.total_calls === 0}
+      emptyMessage="No tool calls in this period."
+    >
+      {#snippet headerExtra()}<PeriodBadge period={consoleScope.periodDays} />{/snippet}
+      <p class="text-2xl font-semibold text-(--text-primary)">{formatShare(coverage.profiled_calls, coverage.total_calls)}</p>
+      <p class="text-xs text-(--text-secondary) mt-1">{formatCount(coverage.profiled_calls)} of {formatCount(coverage.total_calls)} calls that ran</p>
+      {#if coverage.top_unprofiled.length > 0}
+        <p class="text-xs text-(--text-secondary) mt-4 mb-2">Not recognised, by calls</p>
+        <ul class="space-y-1">
+          {#each coverage.top_unprofiled.slice(0, 8) as t (t.tool_name)}
+            <li class="flex justify-between gap-3 text-xs font-mono">
+              <span class="truncate text-(--text-primary)" title={t.tool_name}>{t.tool_name}</span>
+              <span class="text-(--text-secondary)">{formatCount(t.call_count)}</span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </Panel>
+  </RankedLists>
+
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
     {#each [
-      { panel: resourcePanel, title: 'By Resource', subtitle: 'Top resources by `resources/read`' },
-      { panel: promptPanel, title: 'By Prompt', subtitle: 'Top prompts by `prompts/get`' },
-    ] as { panel, title, subtitle } (title)}
-      <Panel
-        flush
+      { panel: resourcePanel, title: 'Top MCP Resources' },
+      { panel: promptPanel, title: 'Top MCP Prompts' },
+    ] as { panel, title } (title)}
+      <BreakdownPanel
         {title}
-        {subtitle}
-        loading={loading && panel.items.length === 0}
-        empty={!loading && panel.items.length === 0}
-        emptyMessage="No data for this period"
-      >
-        {#snippet headerExtra()}
-          <span class="text-xs font-mono text-(--text-secondary)">
-            {panel.total_calls.toLocaleString()} call{panel.total_calls === 1 ? '' : 's'}
-          </span>
-        {/snippet}
-        {#snippet skeleton()}
-          <div class="p-4"><Skeleton variant="row" count={5} /></div>
-        {/snippet}
-        <table class="w-full text-xs">
-          <thead>
-            <tr class="border-b border-(--border) text-(--text-secondary)">
-              <th class="text-left font-normal py-2 px-4">Key</th>
-              <th class="text-right font-normal py-2 px-4">Calls</th>
-              <th class="text-right font-normal py-2 px-4">Errors</th>
-              <th class="text-right font-normal py-2 px-4">Last</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each panel.items as row (row.key)}
-              {@const link = drillLink(row.drill_down)}
-              {@const href = link ? thref(slug, link) : undefined}
-              <tr
-                class="border-b border-(--border) last:border-b-0 hover:bg-(--bg-elevated) {href ? 'cursor-pointer' : ''} transition-colors"
-                onclick={() => { if (href) window.location.assign(href); }}
-              >
-                <td class="py-2 px-4 font-mono text-(--text-primary) truncate max-w-[18rem]" title={row.key}>
-                  {#if href}
-                    <a href={href} class="hover:text-(--accent)" onclick={(e) => e.stopPropagation()}>{row.key}</a>
-                  {:else}
-                    {row.key}
-                  {/if}
-                </td>
-                <td class="py-2 px-4 text-right font-mono text-(--text-primary)">{row.call_count.toLocaleString()}</td>
-                <td class="py-2 px-4 text-right font-mono {row.error_count > 0 ? 'text-(--error)' : 'text-(--text-secondary)'}">{row.error_count}</td>
-                <td class="py-2 px-4 text-right text-(--text-secondary)">{formatTimeAgo(row.last_used)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </Panel>
+        {loading}
+        emptyMessage="None read in this period."
+        items={panel.items}
+        period={consoleScope.periodDays}
+        getKey={(x) => x.key}
+        getValue={(x) => x.call_count}
+        getRow={(x) => ({
+          label: x.key,
+          href: drillLink(x.drill_down),
+          title: x.key,
+          mono: true,
+          barColor: 'var(--chart-5)',
+          ...callRow({ calls: x.call_count, errors: x.error_count, p95_ms: x.p95_latency_ms }, 'count'),
+        })}
+      />
     {/each}
   </div>
-
-  <div class="flex items-center justify-between mb-3">
-    <h3 class="text-sm font-semibold text-(--text-primary)">Top {TOP_N} tools by frequency</h3>
-    <a
-      href={thref(slug, toolCallsListHref({ kind: 'llm', ...feedScope }) /* drilldown-ok: the whole LLM feed, no figure */)}
-      class="text-xs font-medium text-(--accent) hover:text-(--accent-hover) transition-colors"
-    >Browse invocation feed →</a>
-  </div>
-
-  {#if topView.skeleton}
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-      <Skeleton variant="card" count={8} />
-    </div>
-  {:else if topTools.length === 0}
-    <EmptyState
-      title="No tool calls in this period"
-      body="Activity from any LLM client that calls a tool will appear here."
-    >
-      {#snippet icon()}<Icon name="wrench" size="lg" tone="neutral" />{/snippet}
-    </EmptyState>
-  {:else}
-    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-      {#each topTools as tool (tool.tool_name)}
-        {@const chips = chipsFor(tool)}
-        {@const cardHref = thref(slug, drillHref(tool.drill_downs.calls))}
-        <!-- Outer container is a `<div role="link">` (not `<a>`) so the
-             inner per-risk chips can be their own `<a>` tags without
-             nesting. Keyboard activation routes through `activateCardOn`
-             which mirrors `<a>` Enter/Space semantics. Clicking a chip
-             still bubbles to the card click handler — `stopPropagation` on
-             each chip's onclick keeps the navigation single-target. -->
-        <div
-          role="link"
-          tabindex="0"
-          aria-label="View tool calls for {tool.tool_name}"
-          onclick={() => window.location.assign(cardHref)}
-          onkeydown={activateCardOn(cardHref)}
-          class="block bg-(--bg-card) rounded-lg p-3 border border-(--border) border-l-4 hover:bg-(--bg-elevated) hover:border-(--accent) transition-colors cursor-pointer"
-          style="border-left-color: {riskColor(tool.risk_level)}"
-        >
-          <div class="flex items-start justify-between gap-2 mb-2">
-            <span
-              class="font-mono text-sm text-(--text-primary) truncate"
-              title={tool.tool_name}
-            >{tool.tool_name}</span>
-          </div>
-
-          {#if chips.length > 0}
-            <div class="flex flex-wrap gap-1 mb-2">
-              {#each chips as chip (chip.level)}
-                {#if chip.drill}
-                  <a
-                    href={thref(slug, drillHref(chip.drill))}
-                    onclick={(e) => e.stopPropagation()}
-                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase hover:ring-1 hover:ring-(--accent) transition-shadow"
-                    style="color: {riskColor(chip.level)}; background: {riskBg(chip.level)}"
-                    title="View {chip.level} calls for {tool.tool_name}"
-                  >
-                    <span>{chip.level}</span>
-                    <span class="font-mono normal-case">{chip.count.toLocaleString()}</span>
-                  </a>
-                {:else}
-                  <span
-                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[10px] font-semibold uppercase"
-                    style="color: {riskColor(chip.level)}; background: {riskBg(chip.level)}"
-                    title="Times policy {chip.level === 'removed' ? 'removed' : 'would have removed'} {tool.tool_name} from a request — no call reached the model"
-                  >
-                    <span>{chip.level}</span>
-                    <span class="font-mono normal-case">{chip.count.toLocaleString()}</span>
-                  </span>
-                {/if}
-              {/each}
-            </div>
-          {/if}
-
-          <div class="grid grid-cols-2 gap-1.5 text-xs">
-            <div>
-              <!-- The rows the card opens: the calls that ran and those policy stopped. -->
-              <div class="font-mono text-sm text-(--text-primary)">{(tool.call_count + tool.blocked_count).toLocaleString()}</div>
-              <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider">calls</div>
-            </div>
-            <div>
-              <div class="font-mono text-sm text-(--text-secondary)">{tool.user_count}</div>
-              <div class="text-[10px] text-(--text-secondary) uppercase tracking-wider">users</div>
-            </div>
-          </div>
-
-          {#if tool.app_ids.length > 0}
-            <div class="flex flex-wrap gap-1 mt-2">
-              {#each tool.app_ids.slice(0, 3) as appId (appId)}
-                <span
-                  class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-medium bg-(--bg-primary) text-(--text-secondary) border border-(--border)"
-                  title={appDescription(appId)}
-                >{appName(appRegistry, appId)}</span>
-              {/each}
-              {#if tool.app_ids.length > 3}
-                <span class="text-[10px] text-(--text-secondary) px-1">+{tool.app_ids.length - 3}</span>
-              {/if}
-            </div>
-          {/if}
-        </div>
-      {/each}
-    </div>
-
-    {#if tools.length > TOP_N}
-      <p class="text-xs text-(--text-secondary) mt-3 text-center">
-        Showing top {TOP_N} of {tools.length} tools by call frequency
-      </p>
-    {/if}
-  {/if}
 </DashboardScaffold>

@@ -44,6 +44,17 @@ pub async fn run(clients: &[String], selector: Option<&str>) -> Result<()> {
         .collect();
     kept_keys.sort();
     kept_keys.dedup();
+    let asking: Vec<String> = ws
+        .clients
+        .iter()
+        .filter(|c| clients.contains(&c.client_id))
+        .filter(|c| {
+            c.files.iter().filter_map(|f| crate::state::expand_tilde(&f.path).ok()).any(|p| {
+                std::fs::read_to_string(p).is_ok_and(|text| text.contains("run-key"))
+            })
+        })
+        .map(|c| c.client_id.clone())
+        .collect();
     ws.clients.retain(|c| !clients.contains(&c.client_id));
     // The stored group etags no longer describe the managed set; clear them so
     // the next sync re-evaluates from scratch rather than short-circuiting, and
@@ -60,6 +71,13 @@ pub async fn run(clients: &[String], selector: Option<&str>) -> Result<()> {
             clients.join(", ")
         ),
     );
+    // Such a file holds no key: it asks ssai for one, by a record now gone.
+    for client in clients.iter().filter(|c| asking.contains(c)) {
+        crate::ui::warn("", format_args!(
+            "{client} asks `ssai run-key` for its key, and ssai no longer has it: the tool stops working until you \
+             put a key in its config yourself (`ssai provision --print --client {client}` prints one) or provision it again"
+        ));
+    }
     if !kept_keys.is_empty() {
         println!(
             "  The gateway key {} still works (those files hold it, and other projects may use it) — \

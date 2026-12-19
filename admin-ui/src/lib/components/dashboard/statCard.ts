@@ -3,6 +3,10 @@
 // which <MetricGrid> tells its cards to render compact.
 import { getContext, setContext } from 'svelte';
 
+/** A line of figures under the value: wrapped, never cut — a cost broken into its
+ *  parts must not lose one to the card's width. */
+export const STAT_LINE_FIT = 'wrap-break-word';
+
 /** A single line with an ellipsis where a pointer can hover for the full text
  *  (every line carries a `title`). A touch screen has no hover, so there the
  *  line wraps instead — nothing is ever cut off where it cannot be read. */

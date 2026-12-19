@@ -259,6 +259,18 @@ impl Tool {
         }
     }
 
+    /// What the entry is called where a tool is named: the function's name, or
+    /// for a tool the provider runs (`web_search`, `code_interpreter`, …),
+    /// which declares none, its `type`.
+    pub fn label(&self) -> &str {
+        self.function_name().unwrap_or(&self.r#type)
+    }
+
+    /// The provider-run tool this declares, if it is one.
+    pub fn server_type(&self) -> Option<&str> {
+        Some(self.r#type.as_str()).filter(|t| !matches!(*t, "" | "function" | "custom"))
+    }
+
     /// Rename the declared function, in whichever spelling it uses.
     pub fn set_function_name(&mut self, name: String) {
         match &mut self.function {

@@ -9,6 +9,7 @@
 pub mod a2a;
 pub mod credentials;
 pub mod endpoints;
+pub mod forward_path;
 pub mod loop_guard;
 pub mod qos;
 pub mod mcp;
@@ -80,7 +81,9 @@ pub enum ProfileKind {
     /// sandboxes may reach, and what the portal hides from its members — four
     /// sections (`client_access_members`, `client_access_destinations`,
     /// `client_access_sandbox`, `client_access_portal`). Admin-side only, and
-    /// never in a config body ([`Self::on_edge`]).
+    /// never in a config body ([`Self::on_edge`]) but for one resolved value
+    /// per workspace, its sandbox requirement
+    /// ([`TenantConfig::sandbox_requirement`]).
     ClientAccess,
 }
 
@@ -197,6 +200,8 @@ pub struct AppPattern {
     pub prompt_patterns: Vec<String>,
 }
 
+pub use forward_path::ForwardPath;
+
 /// Route policy for the catch-all proxy — controls which `/v1/*` paths are forwarded
 /// for a given downstream provider.
 ///
@@ -209,8 +214,6 @@ pub struct RoutePolicy {
     pub path_pattern: String,
     /// Whether this route is enabled. Disabled policies are ignored during matching.
     pub enabled: bool,
-    /// Optional per-route rate limit (requests per minute). `None` = use key's default RPM.
-    pub rate_limit_rpm: Option<i32>,
     /// Maximum request body size in bytes for this route.
     pub max_body_bytes: i64,
     /// Whether to capture the request/response body in audit records.
@@ -219,10 +222,11 @@ pub struct RoutePolicy {
 
 impl RoutePolicy {
     /// Check if this policy matches the given canonical path (e.g. `/v1/batches/123`).
-    pub fn matches(&self, path: &str) -> bool {
+    pub fn matches(&self, path: &ForwardPath) -> bool {
         if !self.enabled {
             return false;
         }
+        let path = path.as_str();
         if let Some(prefix) = self.path_pattern.strip_suffix("/*") {
             // Wildcard: `/v1/batches/*` matches `/v1/batches/` and deeper.
             path.starts_with(prefix) && path.len() > prefix.len() && path.as_bytes()[prefix.len()] == b'/'
@@ -234,7 +238,7 @@ impl RoutePolicy {
 }
 
 /// Find the first matching route policy for a given path from a list of policies.
-pub fn find_matching_policy<'a>(policies: &'a [RoutePolicy], path: &str) -> Option<&'a RoutePolicy> {
+pub fn find_matching_policy<'a>(policies: &'a [RoutePolicy], path: &ForwardPath) -> Option<&'a RoutePolicy> {
     policies.iter().find(|p| p.matches(path))
 }
 
@@ -438,6 +442,10 @@ pub struct TenantConfig {
     /// The tenant's default agent loop guard. Read through
     /// [`Self::loop_guard_for`], never directly.
     pub loop_guard: crate::config::loop_guard::LoopGuardSettings,
+    /// The workspaces that ask for a sandboxed run, with what they ask. One
+    /// resolved value per workspace: nothing else of a client-access profile
+    /// reaches an edge. Read through [`Self::sandbox_requirement`].
+    pub workspace_sandbox: HashMap<uuid::Uuid, crate::auth::provenance::SandboxRequirement>,
     /// The workspaces whose guard differs from [`Self::loop_guard`]: an own
     /// setting, or the Agent workspace baked to
     /// [`LoopGuardSettings::OFF`](crate::config::loop_guard::LoopGuardSettings::OFF).
@@ -492,6 +500,7 @@ impl Default for TenantConfig {
             idp_connections: HashMap::new(),
             credentials: crate::config::credentials::ServerCredentials::default(),
             loop_guard: crate::config::loop_guard::LoopGuardSettings::default(),
+            workspace_sandbox: HashMap::new(),
             workspace_loop_guard: HashMap::new(),
         }
     }
@@ -503,6 +512,11 @@ impl TenantConfig {
     /// `ScriptFailMode::Open` — safer default, preserves request flow.
     pub fn rhai_fail_mode_enum(&self) -> crate::scripting::ScriptFailMode {
         crate::scripting::ScriptFailMode::parse(&self.rhai_fail_mode)
+    }
+
+    /// What the workspace asks of where its people's requests come from.
+    pub fn sandbox_requirement(&self, workspace_id: uuid::Uuid) -> crate::auth::provenance::SandboxRequirement {
+        self.workspace_sandbox.get(&workspace_id).copied().unwrap_or_default()
     }
 
     /// The guard for a request of this workspace — its override, else the tenant default.

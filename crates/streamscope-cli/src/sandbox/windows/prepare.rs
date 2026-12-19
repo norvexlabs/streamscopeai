@@ -307,7 +307,7 @@ fn reach_tools(spec: &mut LaunchSpec, host: &Host, dirs: &mut RunDirs) -> Result
             continue;
         }
         let Some(config) = tool.files.first() else { continue };
-        match std::fs::read(config).map_err(|e| e.to_string()).and_then(|bytes| ocr_env(&bytes)) {
+        match std::fs::read(config).map_err(|e| e.to_string()).and_then(|bytes| ocr_env(&bytes, last(&spec.env, crate::run_keys::KEY_VAR))) {
             Ok(env) => carried.extend(env.into_iter().filter(|(k, _)| last(&spec.env, k).is_none())),
             Err(why) => crate::ui::warn(
                 "",
@@ -331,20 +331,21 @@ fn reach_tools(spec: &mut LaunchSpec, host: &Host, dirs: &mut RunDirs) -> Result
 /// config file, from the config its template writes: the literal `provider`
 /// naming an entry of `custom_providers` that holds a string `url`,
 /// `api_key`, `model` and `protocol` (and its `models` list) and nothing
-/// else; plus `OCR_NO_UPDATE`. Any other provider shape — a command producing
-/// the key, a preset provider, the legacy `llm` section, a provider setting
+/// else; plus `OCR_NO_UPDATE`. Where its key is asked of `ssai run-key`, the
+/// run's (`run_key`) is handed over in its place. Any other provider shape —
+/// another command producing the key, a preset provider, the legacy `llm` section, a provider setting
 /// the variables cannot carry — is refused with why: carried half, the run
 /// would use another endpoint than the file names. The file's other
 /// top-level settings (its gateway `mcp_servers`) have no variable form and
 /// are not carried: the tool reaches the model, not its MCP servers.
-fn ocr_env(config: &[u8]) -> std::result::Result<Vec<(String, String)>, String> {
+fn ocr_env(config: &[u8], run_key: Option<&str>) -> std::result::Result<Vec<(String, String)>, String> {
     use serde_json::Value;
     let doc: Value = serde_json::from_slice(config).map_err(|e| format!("not JSON: {e}"))?;
     let provider = doc.get("provider").and_then(Value::as_str).ok_or("no `provider` names the endpoint")?;
     let Some(entry) = doc.get("custom_providers").and_then(|p| p.get(provider)).and_then(Value::as_object) else {
         return Err(format!("`{provider}` is not one of its `custom_providers`"));
     };
-    if let Some(other) = entry.keys().find(|k| !["url", "api_key", "model", "protocol", "models"].contains(&k.as_str())) {
+    if let Some(other) = entry.keys().find(|k| !["url", "api_key", "api_key_cmd", "model", "protocol", "models"].contains(&k.as_str())) {
         return Err(format!("its provider sets `{other}`"));
     }
     let field = |name: &str| {
@@ -355,7 +356,14 @@ fn ocr_env(config: &[u8]) -> std::result::Result<Vec<(String, String)>, String> 
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("its provider has no `{name}`"))
     };
-    let (url, token, model, protocol) = (field("url")?, field("api_key")?, field("model")?, field("protocol")?);
+    let token = match entry.get("api_key_cmd").and_then(Value::as_str) {
+        Some(cmd) if cmd == "ssai run-key open-code-review" || cmd.starts_with("ssai run-key open-code-review --workspace ") => {
+            run_key.ok_or("it asks this run for its key, and the run has none")?
+        }
+        Some(_) => return Err("its provider sets `api_key_cmd`".to_string()),
+        None => field("api_key")?,
+    };
+    let (url, model, protocol) = (field("url")?, field("model")?, field("protocol")?);
     if !["anthropic", "openai", "openai-responses"].contains(&protocol) {
         return Err(format!("its provider speaks `{protocol}`"));
     }
@@ -831,6 +839,9 @@ mod tests {
         let root = profile.join("project");
         std::fs::create_dir_all(&root).unwrap();
         let spec = LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: command.into(),
             args: vec!["--resume".into()],
@@ -1278,14 +1289,20 @@ mod tests {
     #[test]
     fn only_the_provisioned_config_shape_becomes_the_endpoint_variables() {
         for protocol in ["anthropic", "openai", "openai-responses"] {
-            let env = ocr_env(ocr_config(protocol).as_bytes()).unwrap();
+            let env = ocr_env(ocr_config(protocol).as_bytes(), None).unwrap();
             assert!(env.contains(&("OCR_LLM_PROTOCOL".to_string(), protocol.to_string())), "{env:?}");
             assert!(env.contains(&("OCR_LLM_TOKEN".to_string(), "sk-ocr".to_string())), "{env:?}");
         }
+        // The config of a workspace that asks for the sandbox.
+        let asks = ocr_config("openai").replace(r#""api_key":"sk-ocr""#, r#""api_key_cmd":"ssai run-key open-code-review --workspace w""#);
+        assert!(asks.contains("api_key_cmd"), "{asks}");
+        let env = ocr_env(asks.as_bytes(), Some("rk-run")).unwrap();
+        assert!(env.contains(&("OCR_LLM_TOKEN".to_string(), "rk-run".to_string())), "{env:?}");
+        assert!(ocr_env(asks.as_bytes(), None).is_err());
         let edited = |edit: &dyn Fn(&mut serde_json::Value)| {
             let mut doc: serde_json::Value = serde_json::from_str(&ocr_config("openai")).unwrap();
             edit(&mut doc);
-            ocr_env(doc.to_string().as_bytes())
+            ocr_env(doc.to_string().as_bytes(), None)
         };
         let entry = |doc: &mut serde_json::Value| doc["custom_providers"]["streamscope"].as_object_mut().unwrap().clone();
         type Edit<'a> = &'a dyn Fn(&mut serde_json::Value);
@@ -1308,7 +1325,7 @@ mod tests {
         for (what, edit) in refused {
             assert!(edited(edit).is_err(), "{what} was accepted");
         }
-        assert!(ocr_env(b"not json").is_err());
+        assert!(ocr_env(b"not json", None).is_err());
     }
 
     /// The variable carries the address Open Code Review would post to from
@@ -1329,7 +1346,7 @@ mod tests {
         ] {
             assert_eq!(anthropic_messages_url(base), posted, "{base}");
         }
-        let env = ocr_env(ocr_config("openai").as_bytes()).unwrap();
+        let env = ocr_env(ocr_config("openai").as_bytes(), None).unwrap();
         assert!(env.contains(&("OCR_LLM_URL".to_string(), "https://gw.example/v1".to_string())), "{env:?}");
     }
 

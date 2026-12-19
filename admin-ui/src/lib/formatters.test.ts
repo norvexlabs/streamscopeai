@@ -36,8 +36,10 @@ describe('formatCost', () => {
 	});
 
 	it('pins the two-decimal / thousands boundary on both sides', () => {
-		expect(formatCost(99.99)).toBe('$99.99');
-		expect(formatCost(100)).toBe('$0.1K');
+		expect(formatCost(100)).toBe('$100.00');
+		expect(formatCost(999.99)).toBe('$999.99');
+		expect(formatCost(999.996)).toBe('$1.0K');
+		expect(formatCost(1000)).toBe('$1.0K');
 	});
 
 	it('pins the one-decimal / no-decimal boundary on both sides', () => {
@@ -50,7 +52,8 @@ describe('formatCost', () => {
 		// before the magnitude bands, a -$3.47 loss reads as "<$0.01".
 		expect(formatCost(-3.47)).toBe('-$3.47');
 		expect(formatCost(-0.001)).toBe('-<$0.01');
-		expect(formatCost(-250)).toBe('-$0.3K');
+		expect(formatCost(-250)).toBe('-$250.00');
+		expect(formatCost(-2500)).toBe('-$2.5K');
 	});
 
 	it('renders a figure in the currency it was stated in, not the tenant default', () => {

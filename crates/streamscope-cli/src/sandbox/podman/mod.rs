@@ -476,6 +476,12 @@ fn remove_run_dirs(dirs: &[&Path]) {
     }
 }
 
+/// `path` with the folder of the container's `ssai` added last.
+fn path_with_ssai(path: &str) -> String {
+    let dir = Path::new(plan::INIT_BINARY).parent().map(|d| d.to_string_lossy()).unwrap_or_default();
+    if path.split(':').any(|d| d == dir) { path.to_string() } else { format!("{path}:{dir}") }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_container(
     spec: &LaunchSpec,
@@ -551,6 +557,7 @@ async fn run_container(
     let egress = guard::EgressPolicy {
         gateway: super::allow_targets(&spec.proxy_origins)?,
         destinations: spec.destinations.clone(),
+        run_keys: spec.run_keys.clone(),
     };
     let guard = guard::start_unix(egress, verbose, &socket, admit).await?;
     // The host's end of each forward, listening before the container starts
@@ -656,6 +663,13 @@ async fn run_container(
         .filter(|(k, _)| lookup(&user_env, k).is_none() && !planned.env.iter().any(|(own, _)| own == k))
         .cloned();
     env.splice(0..0, planned.env.iter().cloned().chain(defaults));
+    super::give_opencode_servers(spec.opencode_servers.as_ref(), &mut env);
+    // A client's config asks `ssai run-key` by name: the binary the container
+    // is given, last on the path the agent has.
+    let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| lookup(&user_env, "PATH"));
+    if let (Some(_), Some(path)) = (&spec.run_keys, path) {
+        env.push(("PATH".into(), path_with_ssai(&path)));
+    }
     // A compose service is reached directly, by its name (the stub answers it
     // with its own address): a client honouring the proxy variables would
     // otherwise send `http://api:8080` to the guard, never to the service.
@@ -1739,6 +1753,9 @@ mod tests {
 
     fn spec(home_files: Vec<PathBuf>) -> LaunchSpec {
         LaunchSpec {
+            run_keys: None,
+            opencode_servers: None,
+            claude_settings: None,
             forward: Vec::new(),
             command: "codex".into(),
             args: vec![],
@@ -1905,6 +1922,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn the_containers_ssai_is_last_on_the_path_once() {
+        let path = path_with_ssai("/usr/bin:/bin");
+        assert_eq!(path, "/usr/bin:/bin:/run/ssai-bin");
+        assert_eq!(path_with_ssai(&path), path);
+    }
 
     #[test]
     fn the_exit_file_is_read_only_as_a_short_regular_file() {

@@ -128,6 +128,10 @@ pub struct ConfigResponse {
     /// The tenant's default agent loop guard (its `system_settings` keys,
     /// resolved; an unset key takes the built-in default).
     pub loop_guard: streamscope_core::config::loop_guard::LoopGuardSettings,
+    /// Each workspace that asks for a sandboxed run, with what it asks: the one
+    /// value of a client-access profile an edge is given. A workspace absent
+    /// here asks nothing.
+    pub workspace_sandbox: HashMap<uuid::Uuid, streamscope_core::auth::provenance::SandboxRequirement>,
     /// Each workspace whose guard differs from [`Self::loop_guard`]: its own
     /// setting, or the Agent workspace, which is never guarded. A workspace
     /// absent here runs the tenant default.
@@ -223,6 +227,9 @@ pub struct EdgeMcpUserCredential {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// When the user connected: which connection the tokens belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One user's filled header inputs for one upstream (`mcp_user_inputs`).
@@ -603,6 +610,7 @@ mod tests {
             "profile_modes": [[uuid(5), "tools", true], [uuid(4), "tools", false]],
             "tool_profile_enforcement": [[uuid(7), "observe"], [uuid(5), "enforce"]],
             "loop_guard": { "mode": "observe", "nudge_at": 3, "stop_at": 8 },
+            "workspace_sandbox": { uuid(1).to_string(): "observe", uuid(2).to_string(): "enforce" },
             "workspace_loop_guard": { uuid(2).to_string(): { "mode": "off", "nudge_at": 3, "stop_at": 8 } },
             "qos": { "route_classes": { uuid(1).to_string(): [uuid(3), uuid(1), uuid(2)] } },
             "web_destinations": { "allow": ["b.lan:443", "a.lan:443"], "block": ["c.lan:443"] },

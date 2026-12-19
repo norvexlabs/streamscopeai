@@ -45,7 +45,7 @@ shown comes from real runs, with those names put in.
 - [13. Troubleshooting](#13-troubleshooting)
 - [Advanced topics](#advanced-topics) — [how programs in the sandbox reach the network](#how-programs-in-the-sandbox-reach-the-network),
   [SSH](#ssh-from-a-sandboxed-run), [servers the agent starts](#servers-the-agent-starts),
-  [which sandbox a run uses](#which-sandbox-a-run-uses), [network profiles](#network-profiles-in-depth),
+  [a key for each run](#a-key-for-each-run), [which sandbox a run uses](#which-sandbox-a-run-uses), [network profiles](#network-profiles-in-depth),
   [private certificate](#a-gateway-with-a-private-certificate), [OpenCode's web UI](#opencodes-web-ui-in-the-sandbox),
   [per-client notes](#per-client-notes),
   [the container sandbox](#the-container-sandbox-linux)
@@ -274,7 +274,9 @@ configurations. It also says what the CLI cannot do: manage teams or budgets, or
 console. Click **Approve** or **Deny**.
 
 With `ssai login --device`, the portal's **Approve a device** page first asks for the code your
-terminal shows. Approve only if the code is the same. An approved device signs in within a few
+terminal shows. Type it yourself, and only a code from your own terminal: a code that someone sends
+you signs in **their** computer as you. The page also shows the computer's name, but the computer
+chooses that name itself. An approved device signs in within a few
 seconds. A denied device stops at its next check, with nothing given. To take back a computer's
 access, run `ssai logout` on it ([section 6](#6-keep-your-setup-current)).
 
@@ -388,7 +390,8 @@ A tool configuration can hold your gateway key. So `provision` adds the `./.stre
 and each tool file it writes to the project's `.gitignore`. A `git add .` never commits your key.
 
 A file that git already tracks (for example, a team's committed `.claude/settings.json`) cannot be
-ignored. The CLI then refuses to write your key into it, and names the file. Keep that file out of
+ignored. The CLI then refuses to write your key, or the command that asks `ssai` for it, into the file,
+and names it. Keep that file out of
 git, or provision the tool in the other scope. Special cases:
 [Keeping your key out of git](#keeping-your-key-out-of-git).
 
@@ -483,6 +486,10 @@ The sandbox is **fail-closed**: if the computer cannot apply it, `run` refuses t
 never starts a tool without limits by accident. `--sandbox off` turns the sandbox off on purpose. A
 tool your administrator disabled is refused. When your administrator requires the sandbox,
 `--sandbox off` and `--sandbox learn` are refused too.
+
+**When your administrator asks for the sandbox**, always start your tools with `ssai run`. Each run
+then gets its own short-lived key, and you have nothing to do for it. A tool you start directly may
+be refused by the gateway ([A key for each run](#a-key-for-each-run)).
 
 The sandbox protects against an agent's mistakes and against instructions injected into it. It is
 not built to stop an agent that was made to break out.
@@ -874,9 +881,18 @@ The current state is saved first, so you can undo a restore too. Inside a projec
 on the project's runs. `restore --global` reaches the runs in your home folder. More:
 [Restore in depth](#restore-in-depth).
 
-**A lost device.** The CLI's session can only read the list of tool configurations and make keys in
-your workspaces. An administrator can revoke that one device under **Clients → CLI Sessions**. Your
-other computers keep working. CLI sessions also end after 30 days without use.
+**A lost device.** Two things on that computer still work: the CLI's session, which can make keys in
+your workspaces, and the keys in its tools. End both, in this order:
+
+1. **Ask an administrator to revoke the device** under **Clients → CLI Sessions**. This ends the
+   session and, unless they choose otherwise, the keys that the device made. Your other computers stay
+   signed in.
+2. **Revoke any other key that was on it.** On the **API keys** page, look for keys you copied there
+   yourself, and for keys made before version 2026.12.43: these are not linked to a device. If you do
+   not know which ones, revoke them all, then run `ssai provision` again on your other computers.
+
+A session also ends after 30 days without use, but each use starts the 30 days again. Do not wait
+for it to end.
 
 ### Command reference
 
@@ -980,6 +996,11 @@ Before an agent can use such a server, you connect your account once. **Sign-ins
   Values your administrator set are not shown, and you cannot change them.
 - **Changes work within seconds.** You connect once. The page shows what you connected and the
   permissions given. **Disconnect** also deletes the values you entered.
+- **Only your own keys use your accounts.** A key that a manager or an administrator made for you
+  does not, because they saw it first. Make a key yourself ([section 9](#9-keys-and-tools-set-up-without-the-cli))
+  and use that one with these servers.
+- **Finish the sign-in in the browser where you started it**, signed in to the portal as yourself.
+  The portal refuses a sign-in that another person started.
 
 While a server waits for you, Home's **To do** card and the Quickstart page's banner link here. An
 agent that calls that server gets this page's address in the answer.
@@ -1244,7 +1265,9 @@ portal sign-in. Managers cannot make themselves or others managers.
 - **Make keys for any member** — on **Portal → Members & limits** (`/portal/team`), make an
   `sk-`/`vk-` key for another member, with an optional **budget on the key** (a daily or monthly
   limit, which either blocks or only alerts). The key is shown once, and the member can use it at
-  once. Members who make their own keys cannot set a budget on them.
+  once. Members who make their own keys cannot set a budget on them. A key you make for someone does
+  not use the accounts they connected under **Sign-ins**: for those servers, they make a key
+  themselves.
 - **Revoke any member's key** — for example when someone leaves the team or a key may have leaked.
 - **See the members and their usage** — who is in the workspace, how much each member spent against
   the workspace budget, and every limit that applies to each member.
@@ -1280,7 +1303,8 @@ On **Members & limits**, under **Automation**, a manager creates an automation a
 `ak-…` keys for it.
 
 - Such a key calls the **portal API for that one workspace only**, with the manager's rights there
-  (manage members' keys, see the workspace's usage) and nothing else. Used for another workspace, it
+  (manage members' keys, see the workspace's usage) and nothing else. It cannot make another `ak-…`
+  key: only a person can. Used for another workspace, it
   is refused.
 - The key is shown once. Keys can have an expiry and can be revoked. Removing an automation account
   revokes its keys in that workspace.
@@ -1322,6 +1346,9 @@ In this mode:
 | Home's **To do** names a computer with an older `ssai` | run `ssai update` on it (a computer the gateway no longer supports is not newly listed: its refused calls record nothing) |
 | *this ssai (v…) is older than the oldest this gateway supports* (exit code 4 in scripts) | run `ssai update` (with `--host <portal URL>` when you are signed in to several gateways); in a terminal, `ssai` offers it |
 | `ssai run` refuses to start the tool | the computer cannot apply the sandbox, and `run` never starts a tool without it; `--sandbox off` and `--sandbox learn` are refused when your administrator requires the sandbox ([section 5](#5-run-an-agent-in-the-sandbox)) |
+| *this workspace only accepts requests from a sandboxed run* (403) | start the tool with `ssai run`; if you did, run `ssai sync` once and start it again ([A key for each run](#a-key-for-each-run)) |
+| a tool in a long `ssai run` starts to answer 401 | the key of the run ended: stop the tool and run `ssai run` again ([A key for each run](#a-key-for-each-run)) |
+| *this run has no key of its own* | `ssai` could not get the run's key and started the tool with your normal one; the message says why |
 | `ssai run` stops on a `noexec` mount | set `STREAMSCOPE_TMPDIR` to a folder of your own on a disk that allows programs to run |
 | `! warning: the sandbox blocked network access to …` | run `ssai network check <host:port>` to see why; choose a profile that allows it, add it to one of yours, or ask your administrator, then `ssai sync` ([Network sandboxing](#network-sandboxing)) |
 | in the sandbox, `ssh` says *Could not resolve hostname* or cannot connect | `ssh` does not use proxy settings: [SSH from a sandboxed run](#ssh-from-a-sandboxed-run) |
@@ -1330,7 +1357,7 @@ In this mode:
 | the Windows sandbox agent cannot open a file | `ssai sandbox doctor`, then `--fix` ([When the agent cannot open a file](#when-the-agent-cannot-open-a-file)) |
 | the installer does not trust the gateway's certificate | [A gateway with a private certificate](#a-gateway-with-a-private-certificate) |
 | a container sandbox run fails | [Container sandbox troubleshooting](#container-sandbox-troubleshooting) |
-| a lost or stolen computer | an administrator revokes that one device; run `ssai logout` on a computer you still have |
+| a lost or stolen computer | an administrator revokes that one device with its keys, and you revoke any other key it used: [Undo a provisioning, and lost devices](#undo-a-provisioning-and-lost-devices) |
 
 ## Advanced topics
 
@@ -1562,6 +1589,56 @@ In a jail or a container, the server may listen on `127.0.0.1`, on `::1` (a serv
   sandbox it cannot: only the forward reaches it.
 - **From another computer**, forward the port over SSH yourself:
   `ssh -L 5173:127.0.0.1:5173 you@this-computer`.
+
+### A key for each run
+
+**The idea.** Your administrator can ask that tools run only in the sandbox. The gateway must then
+know where a request comes from. So `ssai run` asks the gateway for a key that belongs to this run
+only. The key says that it is you, and which sandbox the tool runs in. It ends by itself after a few
+hours. Your normal key stays in place, and your sign-in never enters the sandbox.
+
+**Example.** Your administrator just turned this on:
+
+```sh
+ssai update
+ssai sync                 # once: your tools' files now use the key of each run
+ssai run claude-code      # every day, as before
+```
+
+**Sign in again.** When your last sign-in is too old (24 hours, unless your administrator chose
+another time), `ssai run` opens the sign-in page, then starts the tool. While your administrator only
+observes, it asks first, and you can start the tool without. If that time passes during a
+run, run `ssai login` in another terminal: the tool goes on.
+
+**How long a run can last:**
+
+| Tool | What happens when its key ends |
+|---|---|
+| Crush, Pi | nothing: the tool gets a new key by itself |
+| Claude Code | nothing for its model, and for its MCP servers in a folder you trust; other MCP servers stop after the time below |
+| Codex | its model keeps working; its MCP servers stop after the time below |
+| the other tools | the tool starts to answer 401 after 12 hours, or the shorter time your administrator chose: stop it and run `ssai run` again |
+
+**When something is different from usual:**
+
+| What you did | Your administrator only observes | Your administrator enforces |
+|---|---|---|
+| you started the tool directly | it works, and your administrator sees that it was outside the sandbox | refused: start it with `ssai run` |
+| `ssai run` cannot reach the gateway for the key | the tool starts with your normal key, and `ssai` says so | `ssai run` stops and says why |
+
+Goose and Qwen Code read their key from `OPENAI_API_KEY`. In a run, the commands they start see the
+run's key there too. To keep your own, start the run with `-e OPENAI_API_KEY=<your key>` — the tool then
+uses that key as well.
+
+Some tools' files hold no key: they ask `ssai` for it. After `ssai forget`, such a tool stops working
+until you put a key in its file. `ssai forget` tells you when this is the case. Such a tool finds `ssai`
+through your `PATH`: if the folder of `ssai` is not there, `ssai sync` warns you and names the folder.
+
+On Windows, Claude Code's MCP servers use the run's key only in a folder you trust. Claude Code asks
+this the first time you start it in the folder.
+
+A tool's file can name the command `ssai run-key`. That is how the tool asks for its key. You never
+need to run it yourself.
 
 ### Which sandbox a run uses
 

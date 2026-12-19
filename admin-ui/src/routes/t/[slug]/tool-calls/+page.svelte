@@ -167,6 +167,7 @@
         prompt_id: filterKind === 'mcp' ? (filters.values.prompt_id || undefined) : undefined,
         virtual_server_id: filterKind === 'mcp' ? (filters.values.virtual_server_id || undefined) : undefined,
         upstream_server_id: filterKind === 'mcp' ? (filters.values.upstream_server_id || undefined) : undefined,
+        error_category: filterKind === 'mcp' || filterKind === 'web' ? (filters.values.error_category || undefined) : undefined,
         surface: filterKind === 'web' ? (filters.values.surface || undefined) : undefined,
         operation: filterKind === 'web' ? (filters.values.operation || undefined) : undefined,
         start: narrowed ? undefined : start,
@@ -336,6 +337,17 @@
             <option value="args_modified">Args modified</option>
             <option value="would_block">Would block</option>
             <option value="not_applied">Not applied</option>
+          </SelectInput>
+        </FilterField>
+      {/if}
+
+      <!-- ── MCP and web ── -->
+      {#if filterKind === 'mcp' || filterKind === 'web'}
+        <FilterField label="Result" class="min-w-32.5">
+          <SelectInput bind:value={filters.values.error_category} onchange={applyFilters} data-testid="filter-failed">
+            <option value="">All calls</option>
+            <option value="_any">Failed</option>
+            <option value="_none">Succeeded</option>
           </SelectInput>
         </FilterField>
       {/if}

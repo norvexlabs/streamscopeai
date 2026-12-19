@@ -15,6 +15,7 @@
   import StatCard from '#lib/components/dashboard/StatCard.svelte';
   import TrendingValue from '#lib/components/dashboard/TrendingValue.svelte';
   import type { IconName, Tone } from '#lib/icons.js';
+  import type { PeriodChange } from '#lib/periodChange.js';
 
   let {
     label,
@@ -28,6 +29,7 @@
     loading = false,
     href,
     trendValue,
+    change,
   }: {
     label: string;
     period?: string;
@@ -46,6 +48,9 @@
      *  it moved in the latest refresh. `undefined` while the reading is
      *  missing — never a placeholder `0`. */
     trendValue?: number;
+    /** Against the previous period of the same length; `null` when there is
+     *  none to compare with. */
+    change?: PeriodChange | null;
   } = $props();
 
 </script>
@@ -59,6 +64,7 @@
   {subtitle2}
   {href}
   {loading}
+  {change}
 >
   <TrendingValue {value} {trendValue} color={valueColor} />
 </StatCard>

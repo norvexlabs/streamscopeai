@@ -62,7 +62,7 @@ RUN wget -qO /NODEJS_LICENSE "https://raw.githubusercontent.com/nodejs/node/$(no
 
 # Plain Alpine, the base every runtime image shares, with the node binary of the
 # builder's own image (built for this musl) and the two libraries it links.
-FROM alpine:3.24.4@sha256:93b41ef40b1677fce8fcc64ff4af09daddfacf5040afde618bc46c1e2d1cc7d4
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # zlib 1.4, OpenSSL 3.5.10 and BusyBox 1.37.0-r34: the pinned base carries zlib 1.3.2 (critical
 # CVE-2026-4738), OpenSSL 3.5.9-r0 (high CVE-2026-107493, -107494, -121482, -124709, -84786 and

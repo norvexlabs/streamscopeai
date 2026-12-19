@@ -19,7 +19,7 @@
 #
 # The workspace TESTS run in `Dockerfile.proxy` only — see its test step for why
 # that run is a superset of the one this image would make.
-FROM rust:1.99-trixie@sha256:931c2c0531a8b143e044f0f3914dfe802f15bb3d1955f0b657e9359327ac2ffc AS builder
+FROM rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
 
 RUN rustup component add clippy && cargo install cargo-audit && \
     cargo install cargo-about --locked --version 0.9.2 --features cli && \
@@ -264,7 +264,7 @@ RUN if [ "$COVERAGE" = "1" ]; then \
 # packages. The file passes to `staged` only if it is signed; with none staged,
 # nothing passes. `winsig-tool` is also what the publisher's signing step signs
 # and checks with (`--target winsig-tool`): one pin for both.
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS winsig-tool
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS winsig-tool
 RUN apt-get update -qq && \
     apt-get install -y -qq --no-install-recommends osslsigncode openssl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
@@ -350,7 +350,7 @@ RUN mkdir /macos /macos-sbom /windows && a=/tmp/streamscope-cli-artifacts && \
             /windows/ssai-windows-x86_64.exe; \
     fi && rm -rf "$a"
 
-FROM alpine:3.24.4@sha256:93b41ef40b1677fce8fcc64ff4af09daddfacf5040afde618bc46c1e2d1cc7d4
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 # The gate: this image cannot be produced unless `checks` built — see the top of
 # this file.

@@ -837,6 +837,7 @@ mod tests {
             encrypted_refresh_token: None,
             expires_at: None,
             scope: None,
+            connected_at: None,
         };
         let (old, new) = (cred("old-account"), cred("new-account"));
         assert_ne!(

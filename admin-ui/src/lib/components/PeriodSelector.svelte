@@ -87,7 +87,7 @@
 </script>
 
 <div class="relative flex items-center gap-1">
-  <span class="text-xs text-(--text-secondary) uppercase tracking-wider mr-2">{m.period_label()}</span>
+  <span data-scope-caption class="text-xs text-(--text-secondary) uppercase tracking-wider mr-2">{m.period_label()}</span>
   {#each PRESET_DAYS as d}
     <button
       type="button"

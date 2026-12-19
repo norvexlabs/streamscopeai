@@ -40,7 +40,7 @@ pub(crate) async fn a2a_dashboard_summary(
          WHERE TRUE{window}",
         join = crate::audit_store::filters::A2A_AUDIT_JOIN,
         window = window_sql(A2A_AUDIT_WINDOW, 1, 2),
-        errors = A2A_ERROR_PREDICATE,
+        errors = crate::audit_store::filters::FAILED,
         blocked = A2A_BLOCKED_PREDICATE,
         guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("a2"),
     );
@@ -58,24 +58,32 @@ pub(crate) async fn a2a_dashboard_summary(
             ApiError::internal("failed to query A2A dashboard summary")
         })?;
 
+    let previous = super::previous_calls(&mut *conn, (start, end), "a2a", scope_filters(query, 3)).await.map_err(|e| {
+        tracing::error!("a2a dashboard previous window: {e}");
+        ApiError::internal("failed to query the previous window")
+    })?;
+
     let guardrail_flagged = row.guardrail_flagged.unwrap_or(0);
+    let (calls, errors) = (row.calls.unwrap_or(0), row.errors.unwrap_or(0));
     Ok(A2aDashboardSummary {
         guardrail_drill_down: DrillDown::audit(
             guardrail_flagged,
             AuditDrill { has_guardrail: Some(true), ..a2a_drill(query, start, end) },
         ),
-        calls: row.calls.unwrap_or(0),
+        calls,
         agents: row.agents.unwrap_or(0),
         tasks: row.tasks.unwrap_or(0),
         contexts: row.contexts.unwrap_or(0),
         unique_users: row.unique_users.unwrap_or(0),
-        errors: row.errors.unwrap_or(0),
+        errors,
+        errors_drill_down: DrillDown::audit(calls, a2a_drill(query, start, end)).failed(errors),
         blocked: row.blocked.unwrap_or(0),
         guardrail_flagged,
         streamed: row.streamed.unwrap_or(0),
         p50_latency_ms: row.p50_latency_ms.unwrap_or(0.0),
         p95_latency_ms: row.p95_latency_ms.unwrap_or(0.0),
         p99_latency_ms: row.p99_latency_ms.unwrap_or(0.0),
+        previous,
     })
 }
 
@@ -172,13 +180,14 @@ pub(crate) async fn a2a_dashboard_panel(
            AND {pivot_column} IS NOT NULL",
         join = crate::audit_store::filters::A2A_AUDIT_JOIN,
         window = window_sql(A2A_AUDIT_WINDOW, 1, 2),
-        errors = A2A_ERROR_PREDICATE,
+        errors = crate::audit_store::filters::FAILED,
     );
     let filters = scope_filters(query, 3);
     sql.push_str(filters.where_sql());
     let next_idx = filters.next_bind_idx();
+    let order = query.sort_by.unwrap_or_default().order_sql();
     sql.push_str(&format!(
-        " {group_by} ORDER BY call_count DESC, key, filter_id LIMIT ${next_idx}"
+        " {group_by} ORDER BY {order}, key, filter_id LIMIT ${next_idx}"
     ));
 
     let q = sqlx::query_as::<_, A2aPanelRow>(sqlx::AssertSqlSafe(&*sql))
@@ -197,29 +206,30 @@ pub(crate) async fn a2a_dashboard_panel(
     Ok(A2aDashboardPanel {
         items: rows
             .into_iter()
-            .map(|r| A2aBreakdownItem {
-                drill_down: a2a_row_drill(
+            .map(|r| {
+                let calls = a2a_row_drill(
                     pivot_column,
                     &r.key,
                     r.filter_id.as_deref(),
                     r.call_count,
                     a2a_drill(query, start, end),
-                ),
-                key: r.key,
-                filter_id: r.filter_id,
-                call_count: r.call_count,
-                error_count: r.error_count,
-                p95_latency_ms: r.p95_latency_ms,
-                last_used: r.last_used,
+                );
+                A2aBreakdownItem {
+                    errors_drill_down: calls.as_ref().and_then(|d| d.failed(r.error_count)),
+                    drill_down: calls,
+                    key: r.key,
+                    filter_id: r.filter_id,
+                    call_count: r.call_count,
+                    error_count: r.error_count,
+                    p95_latency_ms: r.p95_latency_ms,
+                    last_used: r.last_used,
+                }
             })
             .collect(),
         total_calls,
     })
 }
 
-/// A call that failed, whichever layer failed it. Kept as one predicate so the
-/// summary, the panels, and the timeseries can never disagree on what an error is.
-const A2A_ERROR_PREDICATE: &str = "(g.status_code >= 400 OR a2.error_code IS NOT NULL)";
 
 /// Tool policy refused the call — the same `tool_blocked` chip the LLM and MCP
 /// paths stamp.

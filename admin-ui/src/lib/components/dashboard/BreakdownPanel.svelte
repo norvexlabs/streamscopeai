@@ -1,20 +1,19 @@
 <script module lang="ts">
-  import type { RowMeta } from './BreakdownRow.svelte';
+  import type { RowMeta, RowSpark } from './BreakdownRow.svelte';
 
   /** Spec returned by `getRow` for each item — mirrors BreakdownRow's props
-   *  one-for-one. */
+   *  one-for-one, but the bar: the panel draws it from `getValue`. */
   export interface BreakdownRowSpec {
     label: string;
     value: string;
     sub?: string;
     valueColor?: string;
     meta?: RowMeta[];
-    percent: number;
+    spark?: RowSpark;
     href?: string;
     title?: string;
     mono?: boolean;
     barColor?: string;
-    animateBar?: boolean;
   }
 </script>
 
@@ -23,11 +22,14 @@
   import Panel from './Panel.svelte';
   import BreakdownRow from './BreakdownRow.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
-  import { niceMax } from '#lib/chartHelpers.js';
+  import PeriodBadge from './PeriodBadge.svelte';
+  import { barLengths } from '#lib/ranking.js';
 
-  // Panel wrapped around a list of BreakdownRow. Folds the
-  // header / skeleton / space-y wrapper / nice-number max boilerplate
-  // that was duplicated ~19 times across the dashboards.
+  // The one ranked list of the dashboards. Its bars are relative to the top row
+  // (`barLengths`), computed here from `getValue` so no page picks a scale of
+  // its own: `getValue` is the figure the list is ordered by, and the figure a
+  // row shows. Where a page's lists can be reordered, <RankedLists> holds the
+  // one switch for all of them.
 
   interface Props {
     // ── Panel passthrough ───────────────────────────────────────────────
@@ -51,17 +53,17 @@
     /** Optional row cap. */
     limit?: number;
 
-    /** Build the BreakdownRow spec for each item. Receives the panel-wide
-     *  `max` so `getRow` can compute its own `percent`. */
-    getRow: (item: T, max: number) => BreakdownRowSpec;
+    /** Build the BreakdownRow spec for each item. */
+    getRow: (item: T) => BreakdownRowSpec;
 
-    /** Used to compute panel max via `niceMax(Math.max(0, ...items.map(getValue)))`.
-     *  Skip if `maxValue` is set or `getRow` builds its own percent. */
-    getValue?: (item: T) => number;
-    /** Explicit max override (e.g. a totals counter). Wins over getValue. */
-    maxValue?: number;
+    /** The figure the list is ordered by, which the bars draw. `null` for a row
+     *  that states none (a spend in two currencies): it gets no bar. */
+    getValue: (item: T) => number | null | undefined;
 
-    /** Stable per-row identity. REQUIRED on panels with `animateBar: true`,
+    /** Days the figures cover, shown as the period chip. */
+    period?: number;
+
+    /** Stable per-row identity. REQUIRED on a list that reorders,
      *  otherwise period-driven reorders animate bar widths between rows
      *  representing different entities (slot 0 bar morphs from userA's
      *  percent to userB's percent over 500ms). Defaults to index for
@@ -82,21 +84,19 @@
     error,
     empty,
     emptyMessage,
-    headerExtra,
+    headerExtra: extra,
     emptySlot,
     items,
     limit,
     getRow,
     getValue,
-    maxValue,
+    period,
     getKey,
     skeletonCount = 5,
   }: Props = $props();
 
   const rows = $derived(limit != null ? items.slice(0, limit) : items);
-  const max = $derived(
-    maxValue ?? (getValue ? niceMax(Math.max(0, ...items.map(getValue))) : 0)
-  );
+  const bars = $derived(barLengths(rows.map(getValue)));
   const isEmpty = $derived(empty ?? (!loading && items.length === 0));
 </script>
 
@@ -110,16 +110,18 @@
   {error}
   empty={isEmpty}
   {emptyMessage}
-  {headerExtra}
   {emptySlot}
 >
+  {#snippet headerExtra()}
+    {#if extra}{@render extra()}{/if}
+    {#if period != null}<PeriodBadge {period} />{/if}
+  {/snippet}
   {#snippet skeleton()}
     <Skeleton variant="row" count={skeletonCount} />
   {/snippet}
   <div class="space-y-3">
     {#each rows as item, i (getKey ? getKey(item, i) : i)}
-      {@const spec = getRow(item, max)}
-      <BreakdownRow {...spec} />
+      <BreakdownRow {...getRow(item)} percent={bars[i]} />
     {/each}
   </div>
 </Panel>

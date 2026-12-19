@@ -32,6 +32,7 @@ pub const BODY_TABLES: &[&str] = &[
     "api_keys",
     "apps",
     "cache_presets",
+    "client_access_sandbox",
     "destination_lists",
     "downstream_providers",
     "downstream_routes",
@@ -256,14 +257,15 @@ pub async fn build_tenant_body(
     // `forward_auth` projects the per-key flag (`vk-*` → `true`, `sk-*` → `false`)
     // so the key's `UserContext` lands on the mount the route layer expects:
     // `sk-*` on `/v1/*` + `/mcp/<slug>`, `vk-*` on `/fwd/{key}/...`.
-    #[allow(clippy::type_complexity)]
-    let api_key_rows: Vec<(String, uuid::Uuid, uuid::Uuid, Option<String>, Option<String>, Option<String>, Option<chrono::DateTime<chrono::Utc>>, uuid::Uuid, uuid::Uuid, bool, Option<f64>, Option<f64>, String, Option<uuid::Uuid>, Option<uuid::Uuid>, bool)> = sqlx::query_as(
+    let api_key_rows: Vec<KeyRow> = sqlx::query_as(
         r#"SELECT k.key_hash,
                   u.id as user_id, u.tenant_id, u.email, u.display_name, u.auth_source,
                   k.expires_at, k.id as key_id, k.workspace_id, k.forward_auth,
                   k.daily_budget, k.monthly_budget, k.budget_mode,
-                  k.downstream_provider_id,
-                  k.qos_class_id, k.qos_class_elevated
+                  k.downstream_provider_id AS bound_downstream_id,
+                  k.qos_class_id, k.qos_class_elevated,
+                  (COALESCE(k.minted_by IN ('manager', 'admin'), false)
+                   OR COALESCE(k.minted_by_user_id <> k.user_id, false)) AS made_by_other
            FROM api_keys k
            JOIN users u ON u.id = k.user_id
            WHERE k.revoked_at IS NULL
@@ -417,6 +419,8 @@ pub async fn build_tenant_body(
     let loop_guard = crate::limits::load_tenant_loop_guard(&mut *conn).await?;
     let workspace_loop_guard = crate::limits::load_workspace_loop_guards(&mut *conn, loop_guard).await?;
 
+    let workspace_sandbox = crate::routes::client_access_profiles::load_sandbox_requirements(&mut *conn).await?;
+
     // Replica endpoints: each enabled server's enabled endpoints once, and a
     // member list only for a model not every one of them serves.
     let upstream_endpoints = crate::routes::upstream_endpoints::load_endpoint_table(&mut *conn).await?;
@@ -518,28 +522,10 @@ pub async fn build_tenant_body(
     // no wildcard. The agent is governed exactly like a normal workspace.
     let api_keys: Vec<EdgeApiKey> = api_key_rows
         .into_iter()
-        .map(
-            |(key_hash, user_id, tenant_id, email, display_name, auth_source, expires_at, key_id, workspace_id, forward_auth, daily_budget, monthly_budget, budget_mode, bound_downstream_id, qos_class_id, qos_class_elevated)| {
-                let user_context = bake.context(Credential {
-                    user_id,
-                    tenant_id,
-                    email,
-                    display_name,
-                    auth_source,
-                    expires_at,
-                    key_id,
-                    workspace_id,
-                    forward_auth,
-                    daily_budget,
-                    monthly_budget,
-                    budget_mode,
-                    bound_downstream_id,
-                    qos_class_id,
-                    qos_class_elevated,
-                });
-                EdgeApiKey { key_hash, user_context }
-            },
-        )
+        .map(|KeyRow { key_hash, credential }| EdgeApiKey {
+            key_hash,
+            user_context: bake.context(credential),
+        })
         .collect();
 
     // Load system settings for edge config sync. A key only admin-api reads
@@ -631,8 +617,8 @@ pub async fn build_tenant_body(
     // Fetch route policies and inject into settings as JSON.
     // Format: {"<downstream_provider_id>": [{"path_pattern": "...", ...}, ...]}
     // The proxy reads this from settings["route_policies"].
-    let route_policy_rows: Vec<(sqlx::types::Uuid, String, bool, Option<i32>, i64, bool)> = sqlx::query_as(
-        r#"SELECT downstream_id, path_pattern, enabled, rate_limit_rpm, max_body_bytes, audit_body
+    let route_policy_rows: Vec<(sqlx::types::Uuid, String, bool, i64, bool)> = sqlx::query_as(
+        r#"SELECT downstream_id, path_pattern, enabled, max_body_bytes, audit_body
            FROM route_policies
            WHERE tenant_id = $1
            ORDER BY downstream_id, path_pattern"#,
@@ -643,14 +629,13 @@ pub async fn build_tenant_body(
 
     if !route_policy_rows.is_empty() {
         let mut by_downstream: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
-        for (downstream_id, path_pattern, enabled, rate_limit_rpm, max_body_bytes, audit_body) in route_policy_rows {
+        for (downstream_id, path_pattern, enabled, max_body_bytes, audit_body) in route_policy_rows {
             by_downstream
                 .entry(downstream_id.to_string())
                 .or_default()
                 .push(serde_json::json!({
                     "path_pattern": path_pattern,
                     "enabled": enabled,
-                    "rate_limit_rpm": rate_limit_rpm,
                     "max_body_bytes": max_body_bytes,
                     "audit_body": audit_body,
                 }));
@@ -713,7 +698,7 @@ pub async fn build_tenant_body(
         r#"SELECT tenant_id, user_id, upstream_server_id,
                   convert_from(encrypted_access_token,  'UTF8') AS encrypted_access_token,
                   convert_from(encrypted_refresh_token, 'UTF8') AS encrypted_refresh_token,
-                  expires_at, scope
+                  expires_at, scope, created_at AS connected_at
            FROM mcp_user_credentials
            WHERE tenant_id = $1"#,
     )
@@ -914,6 +899,7 @@ pub async fn build_tenant_body(
         profile_modes,
         tool_profile_enforcement,
         loop_guard,
+        workspace_sandbox,
         workspace_loop_guard,
     };
     body.canonicalize();
@@ -937,8 +923,17 @@ struct CredentialBake<'a> {
     inline_ai_workspace_id: Option<uuid::Uuid>,
 }
 
+/// One `api_keys` row as the builder reads it.
+#[derive(sqlx::FromRow)]
+struct KeyRow {
+    key_hash: String,
+    #[sqlx(flatten)]
+    credential: Credential,
+}
+
 /// One credential of a workspace: an `api_keys` row (with its user), or an app
 /// connection (its id as `key_id`, its service account or no user yet).
+#[derive(sqlx::FromRow)]
 struct Credential {
     user_id: uuid::Uuid,
     tenant_id: uuid::Uuid,
@@ -955,6 +950,8 @@ struct Credential {
     bound_downstream_id: Option<uuid::Uuid>,
     qos_class_id: Option<uuid::Uuid>,
     qos_class_elevated: bool,
+    /// A manager or an administrator made it, not its user.
+    made_by_other: bool,
 }
 
 impl CredentialBake<'_> {
@@ -978,6 +975,7 @@ impl CredentialBake<'_> {
             bound_downstream_id,
             qos_class_id,
             qos_class_elevated,
+            made_by_other,
         } = credential;
             let granted = self.providers_by_workspace
                 .get(&workspace_id)
@@ -1143,6 +1141,12 @@ impl CredentialBake<'_> {
                 // re-ranking a class or moving a workspace re-bakes nothing.
                 qos_class_id,
                 qos_class_elevated,
+                // A service account has no one to make its keys or to sign in
+                // for it but the people who run it.
+                made_by_other: made_by_other
+                    && auth_source.as_deref() != Some(crate::service_account::SERVICE_AUTH_SOURCE),
+                service_principal: auth_source.as_deref() == Some(crate::service_account::SERVICE_AUTH_SOURCE),
+                provenance: Default::default(),
             }
     }
 }
@@ -1455,6 +1459,7 @@ fn bake_idp_connections(
             bound_downstream_id: None,
             qos_class_id: None,
             qos_class_elevated: false,
+            made_by_other: false,
         });
         let members = match mode {
             IdpMode::App => Vec::new(),
@@ -1716,6 +1721,7 @@ mod tests {
                 bound_downstream_id: None,
                 qos_class_id: None,
                 qos_class_elevated: false,
+                made_by_other: false,
             });
             let ctx = &baked[0].context;
             assert_eq!(serde_json::to_value(ctx).unwrap(), serde_json::to_value(&key).unwrap());

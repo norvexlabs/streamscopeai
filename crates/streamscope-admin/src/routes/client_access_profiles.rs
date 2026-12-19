@@ -38,6 +38,7 @@ use streamscope_client_templates::network_profile::{
 use streamscope_client_templates::sandbox_image::DefaultImage;
 use super::portal_auth::PortalUser;
 use super::portal_manager::MemberOf;
+use streamscope_core::auth::provenance::SandboxRequirement;
 use super::portal_pages::{HiddenPages, PortalPage};
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse};
 use crate::db::tenant::{Scoped, TenantConn};
@@ -75,8 +76,22 @@ pub struct AttachedDestinationList {
 /// The sandbox settings, resolved (an unset setting reads its default).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct SandboxSettings {
-    /// Refuse `ssai run --sandbox off` (and `learn`). Default `false`.
+    /// `ssai run` refuses `--sandbox off` (and `learn`). Default `false`;
+    /// read as `true` while `requirement` is `enforce`.
     pub require_sandbox: bool,
+    /// What the gateway asks of where a person's requests come from: `off`,
+    /// `observe` (a request from outside a sandboxed run passes and is marked)
+    /// or `enforce` (it is refused). Default `off`,
+    /// and `observe` where `require_sandbox` is on and no mode was ever chosen.
+    pub requirement: SandboxRequirement,
+    /// How many hours a run key lives for a client that reads its key once, at
+    /// start. 1 to 12, default 12.
+    #[schema(minimum = 1, maximum = 12)]
+    pub run_key_hours: i32,
+    /// How many hours after a sign-in `ssai run` asks for a new one. 1 to 720,
+    /// default 24.
+    #[schema(minimum = 1, maximum = 720)]
+    pub sign_in_hours: i32,
     /// Allow `ssai run --sandbox docker`. Default `true`.
     pub docker_tier: bool,
     /// Let developers add network profiles of their own (`network.json`),
@@ -90,7 +105,15 @@ pub struct SandboxSettings {
 
 impl Default for SandboxSettings {
     fn default() -> Self {
-        Self { require_sandbox: false, docker_tier: true, local_profiles: true, default_image: None }
+        Self {
+            require_sandbox: false,
+            requirement: SandboxRequirement::Off,
+            run_key_hours: 12,
+            sign_in_hours: 24,
+            docker_tier: true,
+            local_profiles: true,
+            default_image: None,
+        }
     }
 }
 
@@ -179,6 +202,14 @@ pub struct UpdateClientAccessRequest {
 pub struct SandboxSettingsPatch {
     #[serde(default)]
     pub require_sandbox: Option<bool>,
+    #[serde(default)]
+    pub requirement: Option<SandboxRequirement>,
+    #[serde(default)]
+    #[schema(minimum = 1, maximum = 12)]
+    pub run_key_hours: Option<i32>,
+    #[serde(default)]
+    #[schema(minimum = 1, maximum = 720)]
+    pub sign_in_hours: Option<i32>,
     #[serde(default)]
     pub docker_tier: Option<bool>,
     #[serde(default)]
@@ -360,10 +391,20 @@ pub async fn update_profile_client_access(
     // NULL when it is removed.
     if let Some(settings) = &body.settings
         && (settings.require_sandbox.is_some()
+            || settings.requirement.is_some()
+            || settings.run_key_hours.is_some()
+            || settings.sign_in_hours.is_some()
             || settings.docker_tier.is_some()
             || settings.local_profiles.is_some()
             || settings.default_image.is_some())
     {
+        for (name, value, range) in
+            [("run_key_hours", settings.run_key_hours, 1..=12), ("sign_in_hours", settings.sign_in_hours, 1..=720)]
+        {
+            if value.is_some_and(|v| !range.contains(&v)) {
+                return Err(ApiError::bad_request(format!("{name}: {} to {}", range.start(), range.end())));
+            }
+        }
         let image = settings.default_image.as_ref().map(Option::as_ref);
         if let Some(Some(image)) = image {
             image.validate().map_err(|e| {
@@ -373,8 +414,8 @@ pub async fn update_profile_client_access(
         let set = image.flatten();
         sqlx::query(
             "INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, local_profiles, \
-               default_image, default_docker, default_memory, default_cpus) \
-             VALUES ($1, $2, $3, $4, $5, $7, $8, $9, $10) \
+               default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours) \
+             VALUES ($1, $2, $3, $4, $5, $7, $8, $9, $10, $11, $12, $13) \
              ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
                require_sandbox = CASE WHEN $3::boolean IS NULL THEN client_access_sandbox.require_sandbox \
                                       ELSE $3 END, \
@@ -384,6 +425,9 @@ pub async fn update_profile_client_access(
                default_docker = CASE WHEN $6 THEN $8 ELSE client_access_sandbox.default_docker END, \
                default_memory = CASE WHEN $6 THEN $9 ELSE client_access_sandbox.default_memory END, \
                default_cpus = CASE WHEN $6 THEN $10 ELSE client_access_sandbox.default_cpus END, \
+               requirement = CASE WHEN $11::text IS NULL THEN client_access_sandbox.requirement ELSE $11 END, \
+               run_key_hours = CASE WHEN $12::integer IS NULL THEN client_access_sandbox.run_key_hours ELSE $12 END, \
+               sign_in_hours = CASE WHEN $13::integer IS NULL THEN client_access_sandbox.sign_in_hours ELSE $13 END, \
                updated_at = now()",
         )
         .bind(tenant_id)
@@ -396,6 +440,9 @@ pub async fn update_profile_client_access(
         .bind(set.map(|d| d.docker))
         .bind(set.and_then(|d| d.memory.as_deref()))
         .bind(set.and_then(|d| d.cpus))
+        .bind(settings.requirement.map(SandboxRequirement::as_str))
+        .bind(settings.run_key_hours)
+        .bind(settings.sign_in_hours)
         .execute(&mut *tx)
         .await
         .map_err(write_failed("write sandbox settings"))?;
@@ -874,26 +921,111 @@ async fn ensure_client_access_profile(conn: &mut Scoped, id: Uuid) -> Result<boo
     }
 }
 
-type SettingsRow =
-    (Option<bool>, Option<bool>, Option<bool>, Option<String>, Option<bool>, Option<String>, Option<f64>);
+#[derive(sqlx::FromRow, Default)]
+struct SettingsRow {
+    require_sandbox: Option<bool>,
+    requirement: Option<String>,
+    run_key_hours: Option<i32>,
+    sign_in_hours: Option<i32>,
+    docker_tier: Option<bool>,
+    local_profiles: Option<bool>,
+    default_image: Option<String>,
+    default_docker: Option<bool>,
+    default_memory: Option<String>,
+    default_cpus: Option<f64>,
+}
 
 async fn load_settings(conn: &mut Scoped, profile_id: Uuid) -> Result<SandboxSettings, ApiError> {
     let row: Option<SettingsRow> = sqlx::query_as(
-        "SELECT require_sandbox, docker_tier, local_profiles, default_image, default_docker, default_memory, default_cpus \
+        "SELECT require_sandbox, requirement, run_key_hours, sign_in_hours, docker_tier, local_profiles, \
+                default_image, default_docker, default_memory, default_cpus \
          FROM client_access_sandbox WHERE profile_id = $1",
     )
     .bind(profile_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(read_failed("load sandbox settings"))?;
-    let (require_sandbox, docker_tier, local_profiles, image, docker, memory, cpus) = row.unwrap_or_default();
-    let default = SandboxSettings::default();
-    Ok(SandboxSettings {
-        require_sandbox: require_sandbox.unwrap_or(default.require_sandbox),
-        docker_tier: docker_tier.unwrap_or(default.docker_tier),
-        local_profiles: local_profiles.unwrap_or(default.local_profiles),
-        default_image: image.map(|image| DefaultImage { image, docker: docker.unwrap_or(false), memory, cpus }),
-    })
+    Ok(SandboxSettings::resolve(row.unwrap_or_default()))
+}
+
+impl SandboxSettings {
+    fn resolve(row: SettingsRow) -> Self {
+        let default = Self::default();
+        let requirement = stored_requirement(row.requirement.as_deref(), row.require_sandbox);
+        Self {
+            // A workspace the gateway refuses unsandboxed requests for has no
+            // use for an unsandboxed run: it stops before the client starts.
+            require_sandbox: row.require_sandbox.unwrap_or(default.require_sandbox)
+                || requirement == SandboxRequirement::Enforce,
+            requirement,
+            run_key_hours: row.run_key_hours.unwrap_or(default.run_key_hours),
+            sign_in_hours: row.sign_in_hours.unwrap_or(default.sign_in_hours),
+            docker_tier: row.docker_tier.unwrap_or(default.docker_tier),
+            local_profiles: row.local_profiles.unwrap_or(default.local_profiles),
+            default_image: row.default_image.map(|image| DefaultImage {
+                image,
+                docker: row.default_docker.unwrap_or(false),
+                memory: row.default_memory,
+                cpus: row.default_cpus,
+            }),
+        }
+    }
+}
+
+/// The stored mode (the column's CHECK admits no other text). Never chosen, a
+/// profile whose `ssai run` refuses an unsandboxed run observes, so the console
+/// shows who goes round it; any other is off.
+fn stored_requirement(stored: Option<&str>, require_sandbox: Option<bool>) -> SandboxRequirement {
+    match stored.and_then(SandboxRequirement::parse) {
+        Some(chosen) => chosen,
+        None if require_sandbox == Some(true) => SandboxRequirement::Observe,
+        None => SandboxRequirement::Off,
+    }
+}
+
+/// What each workspace asks of where its people's requests come from, for the
+/// config body: only the workspaces that ask something.
+///
+/// **This resolved value is the only part of a client-access profile an edge
+/// is given.** The Agent and Inline AI workspaces are never asked, whatever the
+/// Default says: their keys serve the gateway itself and inline gateways,
+/// neither of which runs in a sandbox.
+pub(crate) async fn load_sandbox_requirements(
+    conn: &mut Scoped,
+) -> Result<std::collections::HashMap<Uuid, SandboxRequirement>, sqlx::Error> {
+    let rows: Vec<(Uuid, Option<String>, Option<bool>)> = sqlx::query_as(concat!(
+        "SELECT ws.id, s.requirement, s.require_sandbox FROM workspaces ws \
+         JOIN client_access_sandbox s ON s.profile_id = ",
+        resolved_profile_sql!("ws.id"),
+        " WHERE ws.role NOT IN ('agent', 'inline')"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, stored, require)| (id, stored_requirement(stored.as_deref(), require)))
+        .filter(|(_, r)| *r != SandboxRequirement::Off)
+        .collect())
+}
+
+/// What one workspace asks, as [`load_sandbox_requirements`] resolves it for
+/// the edges.
+pub(crate) async fn sandbox_requirement_of(
+    conn: &mut Scoped,
+    workspace_id: Uuid,
+) -> Result<SandboxRequirement, sqlx::Error> {
+    Ok(load_sandbox_requirements(conn).await?.get(&workspace_id).copied().unwrap_or_default())
+}
+
+/// The sandbox settings of the member's workspace.
+pub(crate) async fn effective_sandbox_settings(
+    conn: &mut Scoped,
+    member: MemberOf,
+) -> Result<SandboxSettings, ApiError> {
+    match resolve_profile(conn, member.workspace_id()).await? {
+        Some(profile) => load_settings(conn, profile).await,
+        None => Ok(SandboxSettings::default()),
+    }
 }
 
 async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<ClientAccessResponse, ApiError> {
@@ -1169,9 +1301,10 @@ pub(crate) async fn copy_content(
            SELECT $1, $3, name, document FROM client_access_presets \
            WHERE tenant_id = $1 AND profile_id = $2) \
          INSERT INTO client_access_sandbox (tenant_id, profile_id, require_sandbox, docker_tier, local_profiles, \
-           default_image, default_docker, default_memory, default_cpus) \
+           default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours) \
          SELECT $1, $3, require_sandbox, docker_tier, local_profiles, \
-           default_image, default_docker, default_memory, default_cpus FROM client_access_sandbox \
+           default_image, default_docker, default_memory, default_cpus, requirement, run_key_hours, sign_in_hours \
+         FROM client_access_sandbox \
          WHERE tenant_id = $1 AND profile_id = $2",
     )
     .bind(tenant_id)

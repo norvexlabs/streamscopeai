@@ -33,6 +33,12 @@
   let error = $state('');
   let status = $state<StatusFilter>('active');
   let pendingRevoke = $state<CliSessionRow | null>(null);
+  let revokeKeys = $state(true);
+
+  function askRevoke(session: CliSessionRow) {
+    revokeKeys = true;
+    pendingRevoke = session;
+  }
 
   async function load() {
     loading = true;
@@ -64,7 +70,7 @@
     pendingRevoke = null;
     const { error: err } = await adminApi.POST(
       '/api/v1/admin/cli/sessions/{id}/actions/revoke',
-      { params: { path: { id: session.id } } },
+      { params: { path: { id: session.id }, query: { keep_keys: !revokeKeys } } },
     );
     if (err) {
       toast.error('Failed to revoke the CLI session', {
@@ -100,8 +106,9 @@
     <div class="flex flex-wrap gap-3 items-end justify-between">
       <p class="text-sm text-(--text-secondary) max-w-2xl">
         Every <span class="font-mono text-(--text-primary)">ssai login</span> registers the
-        machine it ran on. Revoke one to cut that device off at its next call, without touching the
-        user's other devices or their account.
+        machine it ran on. Revoke one to cut that device off at its next call, with the gateway keys
+        it made, without touching the user's other devices or their account. A sign-in ends after 30
+        days without use.
       </p>
       <FilterField label="Status" class="min-w-35">
         <SelectInput bind:value={status}>
@@ -137,6 +144,7 @@
               <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">User</th>
               <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Signed in</th>
               <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Last active</th>
+              <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium" title="Gateway keys this device made that still work. Keys made before this was recorded are not counted.">Keys</th>
               <th class="px-5 py-3 text-left text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Status</th>
               <th class="px-5 py-3 text-right text-xs text-(--text-secondary) uppercase tracking-wider font-medium">Actions</th>
             </tr>
@@ -157,6 +165,7 @@
                     ? 'Recorded about once a minute, so this is when the device was last active rather than its exact last request.'
                     : 'This device has not called since last-activity was recorded.'}
                 >{session.last_used_at ? formatTimeAgo(session.last_used_at) : '—'}</td>
+                <td class="px-5 py-2.5 text-xs text-(--text-secondary)">{session.live_keys}</td>
                 <td class="px-5 py-2.5">
                   <span class="inline-flex items-center gap-1.5 text-xs text-(--text-secondary)">
                     <span class="w-1.5 h-1.5 rounded-full {DOT[lc.kind]}"></span>
@@ -164,9 +173,9 @@
                   </span>
                 </td>
                 <td class="px-5 py-2.5 text-right">
-                  {#if !session.revoked_at}
+                  {#if !session.revoked_at || session.live_keys > 0}
                     <button
-                      onclick={() => (pendingRevoke = session)}
+                      onclick={() => askRevoke(session)}
                       class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm"
                     >Revoke</button>
                   {/if}
@@ -185,8 +194,12 @@
   open={pendingRevoke !== null}
   title="Revoke CLI session"
   message={pendingRevoke
-    ? `Revoke ${pendingRevoke.device_name ?? 'this device'} for ${pendingRevoke.user_email}? It stops working on its next call and the user must run ssai login again.`
+    ? `Revoke ${pendingRevoke.device_name ?? 'this device'} for ${pendingRevoke.user_email}? It stops working on its next call and the user must run ssai login again. Keys it made before this version are not linked to it: check the Keys page.`
     : ''}
+  option={pendingRevoke && pendingRevoke.live_keys > 0
+    ? `Also revoke the ${pendingRevoke.live_keys} gateway ${pendingRevoke.live_keys === 1 ? 'key' : 'keys'} this device made`
+    : undefined}
+  bind:optionChecked={revokeKeys}
   confirmLabel="Revoke"
   destructive
   onconfirm={confirmRevoke}

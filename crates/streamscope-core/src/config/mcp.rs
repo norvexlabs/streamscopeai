@@ -210,6 +210,10 @@ pub struct McpUserCredential {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// When the user connected. A renewal carries the one it renewed, so that of
+    /// a connection since replaced is never taken for the new one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One user's filled inputs for one upstream: input id → AES-256-GCM

@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::audit_store::filters::{WEB_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
+use crate::audit_store::filters::{FAILED, WEB_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
 use crate::sql_pattern::contains_pattern;
 use crate::routes::audit::AuditKind;
@@ -34,7 +34,7 @@ pub(crate) async fn web_dashboard_summary(
                       AND split_part(split_part(w.query, '://', 2), '/', 1) != '' \
                 )::BIGINT AS unique_hosts, \
             COUNT(*) FILTER ( \
-                WHERE g.status_code >= 400 OR w.error_category IS NOT NULL \
+                WHERE {FAILED} \
             )::BIGINT AS errors, \
             COUNT(*) FILTER (WHERE {blocked_any})::BIGINT AS blocked, \
             COUNT(*) FILTER (WHERE {ssrf})::BIGINT AS ssrf_blocks, \
@@ -62,13 +62,20 @@ pub(crate) async fn web_dashboard_summary(
         ApiError::internal("failed to query web dashboard summary")
     })?;
 
+    let previous = super::previous_calls(&mut *conn, (start, end), "web", scope_filters(query, 3)).await.map_err(|e| {
+        tracing::error!("web dashboard previous window: {e}");
+        ApiError::internal("failed to query the previous window")
+    })?;
+
+    let (requests, errors) = (row.requests.unwrap_or(0), row.errors.unwrap_or(0));
     Ok(WebDashboardSummary {
-        requests: row.requests.unwrap_or(0),
+        requests,
         searches: row.searches.unwrap_or(0),
         fetches: row.fetches.unwrap_or(0),
         unique_users: row.unique_users.unwrap_or(0),
         unique_hosts: row.unique_hosts.unwrap_or(0),
-        errors: row.errors.unwrap_or(0),
+        errors,
+        errors_drill_down: DrillDown::audit(requests, web_drill(query, start, end)()).failed(errors),
         blocked: row.blocked.unwrap_or(0),
         ssrf_blocks: row.ssrf_blocks.unwrap_or(0),
         domain_filter_denies: row.domain_filter_denies.unwrap_or(0),
@@ -76,6 +83,7 @@ pub(crate) async fn web_dashboard_summary(
         p95_latency_ms: row.p95_latency_ms.unwrap_or(0.0),
         p99_latency_ms: row.p99_latency_ms.unwrap_or(0.0),
         slow_count: row.slow_count.unwrap_or(0),
+        previous,
     })
 }
 
@@ -97,7 +105,7 @@ pub(crate) async fn web_dashboard_by_host(
             {host_expr} AS key, \
             COUNT(*)::BIGINT AS requests, \
             COUNT(*) FILTER ( \
-                WHERE g.status_code >= 400 OR w.error_category IS NOT NULL \
+                WHERE {FAILED} \
             )::BIGINT AS errors, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
             MAX(timestamp) AS last_used, \
@@ -115,9 +123,10 @@ pub(crate) async fn web_dashboard_by_host(
     let filters = scope_filters(query, 3);
     sql.push_str(filters.where_sql());
     let next_idx = filters.next_bind_idx();
+    let order = query.sort_by.unwrap_or_default().order_sql();
     sql.push_str(&format!(
         " GROUP BY {host_expr} \
-          ORDER BY requests DESC, key \
+          ORDER BY {order}, key \
           LIMIT ${next_idx}"
     ));
 
@@ -133,20 +142,24 @@ pub(crate) async fn web_dashboard_by_host(
     let total_requests = rows.first().map(|r| r.panel_total).unwrap_or(0);
     let items = rows
         .into_iter()
-        .map(|r| WebDashboardItem {
-            drill_down: Some(DrillDown::audit(
+        .map(|r| {
+            let calls = DrillDown::audit(
                 r.requests,
                 AuditDrill { operation: Some("fetch".to_owned()), host: Some(r.key.clone()), ..web() },
-            )),
-            key: r.key,
-            requests: r.requests,
-            errors: r.errors,
-            p95_latency_ms: r.p95_latency_ms,
-            last_used: r.last_used,
-            bytes_out: Some(r.bytes_out),
-            avg_result_count: None,
-            user_email: None,
-            user_id: None,
+            );
+            WebDashboardItem {
+                errors_drill_down: calls.failed(r.errors),
+                drill_down: Some(calls),
+                key: r.key,
+                requests: r.requests,
+                errors: r.errors,
+                p95_latency_ms: r.p95_latency_ms,
+                last_used: r.last_used,
+                bytes_out: Some(r.bytes_out),
+                avg_result_count: None,
+                user_email: None,
+                user_id: None,
+            }
         })
         .collect();
     Ok(WebDashboardPanel { items, total_requests })
@@ -166,7 +179,7 @@ pub(crate) async fn web_dashboard_by_query(
             {query_key} AS key, \
             COUNT(*)::BIGINT AS requests, \
             COUNT(*) FILTER ( \
-                WHERE g.status_code >= 400 OR w.error_category IS NOT NULL \
+                WHERE {FAILED} \
             )::BIGINT AS errors, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
             MAX(timestamp) AS last_used, \
@@ -185,10 +198,11 @@ pub(crate) async fn web_dashboard_by_query(
     let filters = scope_filters(query, 3);
     sql.push_str(filters.where_sql());
     let next_idx = filters.next_bind_idx();
+    let order = query.sort_by.unwrap_or_default().order_sql();
     let query_key = crate::audit_store::filters::WEB_QUERY_KEY_SQL;
     sql.push_str(&format!(
         " GROUP BY {query_key} \
-          ORDER BY requests DESC, key \
+          ORDER BY {order}, key \
           LIMIT ${next_idx}"
     ));
 
@@ -204,20 +218,24 @@ pub(crate) async fn web_dashboard_by_query(
     let total_requests = rows.first().map(|r| r.panel_total).unwrap_or(0);
     let items = rows
         .into_iter()
-        .map(|r| WebDashboardItem {
-            drill_down: Some(DrillDown::audit(
+        .map(|r| {
+            let calls = DrillDown::audit(
                 r.requests,
                 AuditDrill { operation: Some("search".to_owned()), web_query: Some(r.key.clone()), ..web() },
-            )),
-            key: r.key,
-            requests: r.requests,
-            errors: r.errors,
-            p95_latency_ms: r.p95_latency_ms,
-            last_used: r.last_used,
-            bytes_out: None,
-            avg_result_count: r.avg_result_count,
-            user_email: None,
-            user_id: None,
+            );
+            WebDashboardItem {
+                errors_drill_down: calls.failed(r.errors),
+                drill_down: Some(calls),
+                key: r.key,
+                requests: r.requests,
+                errors: r.errors,
+                p95_latency_ms: r.p95_latency_ms,
+                last_used: r.last_used,
+                bytes_out: None,
+                avg_result_count: r.avg_result_count,
+                user_email: None,
+                user_id: None,
+            }
         })
         .collect();
     Ok(WebDashboardPanel { items, total_requests })
@@ -239,7 +257,7 @@ pub(crate) async fn web_dashboard_by_user(
             g.user_id AS user_id, \
             COUNT(*)::BIGINT AS requests, \
             COUNT(*) FILTER ( \
-                WHERE g.status_code >= 400 OR w.error_category IS NOT NULL \
+                WHERE {FAILED} \
             )::BIGINT AS errors, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
             MAX(timestamp) AS last_used, \
@@ -254,9 +272,10 @@ pub(crate) async fn web_dashboard_by_user(
     let filters = scope_filters(query, 3);
     sql.push_str(filters.where_sql());
     let next_idx = filters.next_bind_idx();
+    let order = query.sort_by.unwrap_or_default().order_sql();
     sql.push_str(&format!(
         " GROUP BY u.display_name, u.email, g.user_id \
-          ORDER BY requests DESC, key, g.user_id \
+          ORDER BY {order}, key, g.user_id \
           LIMIT ${next_idx}"
     ));
 
@@ -272,17 +291,21 @@ pub(crate) async fn web_dashboard_by_user(
     let total_requests = rows.first().map(|r| r.panel_total).unwrap_or(0);
     let items = rows
         .into_iter()
-        .map(|r| WebDashboardItem {
-            drill_down: r.user_id.map(|id| DrillDown::audit(r.requests, AuditDrill { user_id: Some(id), ..web() })),
-            key: r.key,
-            requests: r.requests,
-            errors: r.errors,
-            p95_latency_ms: r.p95_latency_ms,
-            last_used: r.last_used,
-            bytes_out: None,
-            avg_result_count: None,
-            user_email: r.user_email,
-            user_id: r.user_id,
+        .map(|r| {
+            let calls = r.user_id.map(|id| DrillDown::audit(r.requests, AuditDrill { user_id: Some(id), ..web() }));
+            WebDashboardItem {
+                errors_drill_down: calls.as_ref().and_then(|d| d.failed(r.errors)),
+                drill_down: calls,
+                key: r.key,
+                requests: r.requests,
+                errors: r.errors,
+                p95_latency_ms: r.p95_latency_ms,
+                last_used: r.last_used,
+                bytes_out: None,
+                avg_result_count: None,
+                user_email: r.user_email,
+                user_id: r.user_id,
+            }
         })
         .collect();
     Ok(WebDashboardPanel { items, total_requests })

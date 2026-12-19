@@ -512,6 +512,8 @@ async fn sync_once(args: &SyncArgs) -> Result<()> {
         // the selected subset.
         let bundle = api
             .provision_bundle(&BundleRequest {
+                // Not for a key `ssai run-key` could not look up.
+                run_keys: external_key.is_none(),
                 workspace_id,
                 clients: group_clients
                     .iter()

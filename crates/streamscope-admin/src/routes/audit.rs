@@ -472,6 +472,12 @@ pub struct AuditLogEntry {
     /// audit row).
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
+    /// The `ssai run` the request was sent from.
+    pub run_id: Option<Uuid>,
+    /// The sandbox that run stated, or that the workspace asks for one and the
+    /// request named none. Null where nothing was asked.
+    #[schema(value_type = Option<streamscope_core::auth::provenance::RecordedAttestation>)]
+    pub attestation: Option<sqlx::types::Json<streamscope_core::auth::provenance::RecordedAttestation>>,
     /// The row's session's alert level and the experts that raised it, folded
     /// into `badges`.
     #[serde(skip)]
@@ -799,6 +805,12 @@ pub struct McpAuditLogEntry {
     /// is `NOT NULL DEFAULT '[]'` so this is always present.
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
+    /// The `ssai run` the request was sent from.
+    pub run_id: Option<Uuid>,
+    /// The sandbox that run stated, or that the workspace asks for one and the
+    /// request named none. Null where nothing was asked.
+    #[schema(value_type = Option<streamscope_core::auth::provenance::RecordedAttestation>)]
+    pub attestation: Option<sqlx::types::Json<streamscope_core::auth::provenance::RecordedAttestation>>,
     /// Typed diff payload stamped by the MCP policy engine + multiplex pump.
     /// Each field corresponds to a key the proxy may stamp on a given row.
     /// Empty struct (`{}`) when nothing fired.
@@ -869,6 +881,12 @@ pub struct WebAuditLogEntry {
     pub parent_request_id: Option<Uuid>,
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
+    /// The `ssai run` the request was sent from.
+    pub run_id: Option<Uuid>,
+    /// The sandbox that run stated, or that the workspace asks for one and the
+    /// request named none. Null where nothing was asked.
+    #[schema(value_type = Option<streamscope_core::auth::provenance::RecordedAttestation>)]
+    pub attestation: Option<sqlx::types::Json<streamscope_core::auth::provenance::RecordedAttestation>>,
     /// Per-URL filter verdicts on every search hit / fetch target.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]
@@ -991,6 +1009,12 @@ pub struct A2aAuditLogEntry {
     /// Typed audit badges — same `AuditBadge` enum as LLM/MCP rows.
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
+    /// The `ssai run` the request was sent from.
+    pub run_id: Option<Uuid>,
+    /// The sandbox that run stated, or that the workspace asks for one and the
+    /// request named none. Null where nothing was asked.
+    #[schema(value_type = Option<streamscope_core::auth::provenance::RecordedAttestation>)]
+    pub attestation: Option<sqlx::types::Json<streamscope_core::auth::provenance::RecordedAttestation>>,
     /// What the policy engine and the inline guardrail did to this call.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[sqlx(default)]

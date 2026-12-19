@@ -44,3 +44,15 @@ export function ownerKindLabel(kind: string | null | undefined): string {
       return 'User';
   }
 }
+
+/** Who made a gateway key, as the inventory states it: `null` when that was not
+ *  recorded (a key made before it was). */
+export function keyOriginLabel(mintedBy: string | null | undefined, device: string | null | undefined): string {
+  if (device) return `Made by ssai on ${device}`;
+  switch (mintedBy) {
+    case 'owner': return 'Made by its user';
+    case 'manager': return 'Made by a manager';
+    case 'admin': return 'Made by an administrator';
+    default: return 'Maker not recorded';
+  }
+}

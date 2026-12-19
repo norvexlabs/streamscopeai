@@ -20,7 +20,6 @@ use crate::db::Global;
 use std::sync::Arc;
 
 use axum::extract::{MatchedPath, OriginalUri, Request, State};
-use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 use serde_json::Value;
@@ -49,21 +48,6 @@ const SECURITY_PREFIXES: &[&str] = &[
     "/api/v1/internal/oidc",
 ];
 
-/// Side-effecting GET routes that must be audited despite not being a mutating
-/// verb. The MCP-OAuth browser callback completes a per-user connection (stores
-/// upstream tokens) on a GET because the external IdP redirects the browser to
-/// it; auditing it is required for "no mutating surface without a row".
-const SIDE_EFFECT_GET_SUFFIXES: &[&str] = &["/mcp/connections/oauth/callback"];
-
-/// A GET that changes state (an OAuth callback spends its code and stores a
-/// connection): audited, and run to completion, like a mutating method.
-pub(crate) fn is_side_effect_get(method: &Method, path: &str, route_template: Option<&str>) -> bool {
-    *method == Method::GET
-        && SIDE_EFFECT_GET_SUFFIXES
-            .iter()
-            .any(|s| path.ends_with(s) || route_template.is_some_and(|t| t.ends_with(s)))
-}
-
 /// The security-audit writes in flight, detached from their requests, so
 /// graceful shutdown waits for them.
 pub static AUDIT_WRITES: std::sync::LazyLock<tokio_util::task::TaskTracker> =
@@ -86,9 +70,7 @@ pub async fn security_audit_mw(
         .get::<MatchedPath>()
         .map(|m| m.as_str().to_string());
 
-    let is_side_effect_get = is_side_effect_get(&method, &path, route_template.as_deref());
-
-    if !is_mutating(&method) && !is_side_effect_get {
+    if !is_mutating(&method) {
         return next.run(req).await;
     }
 

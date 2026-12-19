@@ -115,7 +115,7 @@ trait TenantKeyed {
     fn tenant(&self) -> Uuid;
 }
 
-impl TenantKeyed for (Uuid, String) {
+impl TenantKeyed for (Uuid, Uuid, String) {
     fn tenant(&self) -> Uuid {
         self.0
     }
@@ -289,10 +289,12 @@ pub struct McpSessionCounts {
 
 #[derive(Debug)]
 pub struct McpSessionMap {
-    map: Held<(Uuid, String), SessionEntry>,
+    /// Keyed `(tenant, account, session)`: an upstream chooses its session ids,
+    /// and two accounts may be given the same one.
+    map: Held<(Uuid, Uuid, String), SessionEntry>,
     /// Per-upstream `Mcp-Session-Id` map.
     ///
-    /// Key: `(tenant_id, downstream_session_id, upstream_server_id)` —
+    /// Key: `(tenant_id, account, downstream_session_id, upstream_server_id)` —
     /// the *downstream* session-id is the one the agent sends in
     /// subsequent requests. The *upstream* session-id stored as the
     /// value is what each upstream returned from its own `initialize`
@@ -307,7 +309,7 @@ pub struct McpSessionMap {
     /// once per [`use_refresh`]): the sweep keeps it while its session is in
     /// `map` or that use is recent, since a fan-out's parent need not be in
     /// `map`.
-    upstream_sessions: DashMap<(Uuid, String, Uuid), (String, Instant)>,
+    upstream_sessions: DashMap<(Uuid, Uuid, String, Uuid), (String, Instant)>,
     /// Gateway-owned upstream handshakes, for serving **modern** clients.
     ///
     /// A modern (`2026-07-28`) client sends no `initialize`, so there is
@@ -570,11 +572,11 @@ impl McpSessionMap {
     /// Touch a session id so the sweeper doesn't reap it and a subsequent
     /// `set_protocol_version` has an entry to land on. Called from the
     /// dispatch path right after a successful upstream call.
-    pub fn upsert(&self, tenant_id: Uuid, mcp_session_id: &str) {
+    pub fn upsert(&self, tenant_id: Uuid, account: Uuid, mcp_session_id: &str) {
         if mcp_session_id.is_empty() {
             return;
         }
-        let key = (tenant_id, mcp_session_id.to_string());
+        let key = (tenant_id, account, mcp_session_id.to_string());
         if self.refuses(CappedMap::Sessions, &self.map, &key, 1) {
             return;
         }
@@ -603,13 +605,14 @@ impl McpSessionMap {
     pub fn set_protocol_version(
         &self,
         tenant_id: Uuid,
+        account: Uuid,
         mcp_session_id: &str,
         version: &str,
     ) {
         if mcp_session_id.is_empty() || version.is_empty() {
             return;
         }
-        self.map.with_mut(&(tenant_id, mcp_session_id.to_string()), |entry| {
+        self.map.with_mut(&(tenant_id, account, mcp_session_id.to_string()), |entry| {
             entry.protocol_version = Some(version.to_string());
         });
     }
@@ -651,12 +654,12 @@ impl McpSessionMap {
     /// Convenience: look up the protocol version captured for this session.
     /// `None` when the entry doesn't exist or the version was never stamped
     /// (sibling instance handled `initialize`, etc.).
-    pub fn protocol_version(&self, tenant_id: Uuid, mcp_session_id: &str) -> Option<String> {
+    pub fn protocol_version(&self, tenant_id: Uuid, account: Uuid, mcp_session_id: &str) -> Option<String> {
         if mcp_session_id.is_empty() {
             return None;
         }
         self.map
-            .with(&(tenant_id, mcp_session_id.to_string()), |e| e.protocol_version.clone())
+            .with(&(tenant_id, account, mcp_session_id.to_string()), |e| e.protocol_version.clone())
             .flatten()
     }
 
@@ -664,8 +667,8 @@ impl McpSessionMap {
     /// the map's documented invariants promise. Production reverse-path uses
     /// `ssrid.…` tokens, not this map.
     #[cfg(test)]
-    pub fn lookup(&self, tenant_id: Uuid, mcp_session_id: &str) -> Option<SessionEntry> {
-        let key = (tenant_id, mcp_session_id.to_string());
+    pub fn lookup(&self, tenant_id: Uuid, account: Uuid, mcp_session_id: &str) -> Option<SessionEntry> {
+        let key = (tenant_id, account, mcp_session_id.to_string());
         self.map.with_mut(&key, |entry| {
             entry.last_activity = Instant::now();
             entry.clone()
@@ -679,6 +682,7 @@ impl McpSessionMap {
     pub fn set_upstream_session(
         &self,
         tenant_id: Uuid,
+        account: Uuid,
         downstream_session_id: &str,
         upstream_id: Uuid,
         upstream_session_id: &str,
@@ -687,7 +691,7 @@ impl McpSessionMap {
             return;
         }
         self.upstream_sessions.insert(
-            (tenant_id, downstream_session_id.to_string(), upstream_id),
+            (tenant_id, account, downstream_session_id.to_string(), upstream_id),
             (upstream_session_id.to_string(), Instant::now()),
         );
     }
@@ -700,13 +704,14 @@ impl McpSessionMap {
     pub fn upstream_session(
         &self,
         tenant_id: Uuid,
+        account: Uuid,
         downstream_session_id: &str,
         upstream_id: Uuid,
     ) -> Option<String> {
         if downstream_session_id.is_empty() {
             return None;
         }
-        let key = (tenant_id, downstream_session_id.to_string(), upstream_id);
+        let key = (tenant_id, account, downstream_session_id.to_string(), upstream_id);
         let (sid, used) = self.upstream_sessions.get(&key).map(|v| v.clone())?;
         // A use is recorded at most once a minute: a lookup otherwise takes
         // the shard's write lock on every call.
@@ -746,7 +751,7 @@ impl McpSessionMap {
         // were removed: an id of a session `map` refused at its cap, or of a
         // fan-out `initialize` whose parent was never touched, has no parent.
         self.upstream_sessions
-            .retain(|k, v| v.1 >= cutoff || self.map.contains_key(&(k.0, k.1.clone())));
+            .retain(|k, v| v.1 >= cutoff || self.map.contains_key(&(k.0, k.1, k.2.clone())));
         // A map still full after this sweep warns once more.
         for warned in &self.drops.warned {
             warned.store(false, Ordering::Relaxed);
@@ -895,6 +900,8 @@ impl McpSessionMap {
 mod tests {
     use super::*;
 
+    const ACCOUNT: Uuid = Uuid::nil();
+
     #[test]
     fn a_gateway_handshake_round_trips_and_is_scoped_to_its_user() {
         let m = McpSessionMap::new();
@@ -1037,15 +1044,15 @@ mod tests {
     fn upsert_and_lookup_round_trip() {
         let m = McpSessionMap::new();
         let tenant = Uuid::new_v4();
-        m.upsert(tenant, "abc");
-        assert!(m.lookup(tenant, "abc").is_some());
+        m.upsert(tenant, ACCOUNT, "abc");
+        assert!(m.lookup(tenant, ACCOUNT, "abc").is_some());
     }
 
     #[test]
     fn empty_session_id_is_a_noop() {
         let m = McpSessionMap::new();
         let tenant = Uuid::new_v4();
-        m.upsert(tenant, "");
+        m.upsert(tenant, ACCOUNT, "");
         assert_eq!(m.len(), 0);
     }
 
@@ -1054,27 +1061,27 @@ mod tests {
         let m = McpSessionMap::new();
         let t1 = Uuid::new_v4();
         let t2 = Uuid::new_v4();
-        m.upsert(t1, "shared");
-        assert!(m.lookup(t1, "shared").is_some());
-        assert!(m.lookup(t2, "shared").is_none());
+        m.upsert(t1, ACCOUNT, "shared");
+        assert!(m.lookup(t1, ACCOUNT, "shared").is_some());
+        assert!(m.lookup(t2, ACCOUNT, "shared").is_none());
     }
 
     #[test]
     fn protocol_version_round_trip_and_preserve_on_reupsert() {
         let m = McpSessionMap::new();
         let tenant = Uuid::new_v4();
-        m.upsert(tenant, "s1");
+        m.upsert(tenant, ACCOUNT, "s1");
         // Initially absent.
-        assert!(m.protocol_version(tenant, "s1").is_none());
-        m.set_protocol_version(tenant, "s1", "2025-11-25");
+        assert!(m.protocol_version(tenant, ACCOUNT, "s1").is_none());
+        m.set_protocol_version(tenant, ACCOUNT, "s1", "2025-11-25");
         assert_eq!(
-            m.protocol_version(tenant, "s1").as_deref(),
+            m.protocol_version(tenant, ACCOUNT, "s1").as_deref(),
             Some("2025-11-25")
         );
         // Re-upsert (e.g., a follow-up tools/call) must preserve the version.
-        m.upsert(tenant, "s1");
+        m.upsert(tenant, ACCOUNT, "s1");
         assert_eq!(
-            m.protocol_version(tenant, "s1").as_deref(),
+            m.protocol_version(tenant, ACCOUNT, "s1").as_deref(),
             Some("2025-11-25")
         );
     }
@@ -1085,17 +1092,17 @@ mod tests {
         let tenant = Uuid::new_v4();
         let up_a = Uuid::new_v4();
         let up_b = Uuid::new_v4();
-        m.set_upstream_session(tenant, "ds", up_a, "sid_a");
-        m.set_upstream_session(tenant, "ds", up_b, "sid_b");
-        assert_eq!(m.upstream_session(tenant, "ds", up_a).as_deref(), Some("sid_a"));
-        assert_eq!(m.upstream_session(tenant, "ds", up_b).as_deref(), Some("sid_b"));
+        m.set_upstream_session(tenant, ACCOUNT, "ds", up_a, "sid_a");
+        m.set_upstream_session(tenant, ACCOUNT, "ds", up_b, "sid_b");
+        assert_eq!(m.upstream_session(tenant, ACCOUNT, "ds", up_a).as_deref(), Some("sid_a"));
+        assert_eq!(m.upstream_session(tenant, ACCOUNT, "ds", up_b).as_deref(), Some("sid_b"));
         // Unknown downstream session → None.
-        assert!(m.upstream_session(tenant, "other", up_a).is_none());
+        assert!(m.upstream_session(tenant, ACCOUNT, "other", up_a).is_none());
         // Empty downstream session → None.
-        assert!(m.upstream_session(tenant, "", up_a).is_none());
+        assert!(m.upstream_session(tenant, ACCOUNT, "", up_a).is_none());
         // Empty upstream session is a no-op (no insert).
-        m.set_upstream_session(tenant, "ds", up_a, "");
-        assert_eq!(m.upstream_session(tenant, "ds", up_a).as_deref(), Some("sid_a"));
+        m.set_upstream_session(tenant, ACCOUNT, "ds", up_a, "");
+        assert_eq!(m.upstream_session(tenant, ACCOUNT, "ds", up_a).as_deref(), Some("sid_a"));
     }
 
     /// A minute ago: older than the cutoff of [`sweep_a_minute_later`], with
@@ -1115,21 +1122,21 @@ mod tests {
         let m = McpSessionMap::new();
         let tenant = Uuid::new_v4();
         let up = Uuid::new_v4();
-        m.upsert(tenant, "ds");
-        m.set_upstream_session(tenant, "ds", up, "sid");
-        assert!(m.upstream_session(tenant, "ds", up).is_some());
+        m.upsert(tenant, ACCOUNT, "ds");
+        m.set_upstream_session(tenant, ACCOUNT, "ds", up, "sid");
+        assert!(m.upstream_session(tenant, ACCOUNT, "ds", up).is_some());
         let old = a_minute_ago();
         for mut e in m.upstream_sessions.iter_mut() {
             e.value_mut().1 = old;
         }
         sweep_a_minute_later(&m);
-        assert!(m.upstream_session(tenant, "ds", up).is_some(), "kept while its session is held");
+        assert!(m.upstream_session(tenant, ACCOUNT, "ds", up).is_some(), "kept while its session is held");
         for mut e in m.upstream_sessions.iter_mut() {
             e.value_mut().1 = old;
         }
-        m.map.with_mut(&(tenant, "ds".to_string()), |e| e.last_activity = old).expect("held");
+        m.map.with_mut(&(tenant, ACCOUNT, "ds".to_string()), |e| e.last_activity = old).expect("held");
         sweep_a_minute_later(&m);
-        assert!(m.upstream_session(tenant, "ds", up).is_none(), "gone with its session");
+        assert!(m.upstream_session(tenant, ACCOUNT, "ds", up).is_none(), "gone with its session");
     }
 
     /// A per-upstream session id whose parent is not in `map` (refused at
@@ -1141,22 +1148,22 @@ mod tests {
         let tenant = Uuid::new_v4();
         let up = Uuid::new_v4();
         for sid in ["held", "a", "b"] {
-            m.upsert(tenant, sid);
+            m.upsert(tenant, ACCOUNT, sid);
         }
-        m.upsert(tenant, "refused");
+        m.upsert(tenant, ACCOUNT, "refused");
         assert_eq!(dropped(&m, CappedMap::Sessions), 1, "the session map is full");
-        m.set_upstream_session(tenant, "refused", up, "idle");
-        m.set_upstream_session(tenant, "used", up, "live");
+        m.set_upstream_session(tenant, ACCOUNT, "refused", up, "idle");
+        m.set_upstream_session(tenant, ACCOUNT, "used", up, "live");
         let old = a_minute_ago();
-        m.set_upstream_session(tenant, "held", up, "parented");
+        m.set_upstream_session(tenant, ACCOUNT, "held", up, "parented");
         for mut e in m.upstream_sessions.iter_mut() {
             e.value_mut().1 = old;
         }
-        assert_eq!(m.upstream_session(tenant, "used", up).as_deref(), Some("live"), "a lookup is a use");
+        assert_eq!(m.upstream_session(tenant, ACCOUNT, "used", up).as_deref(), Some("live"), "a lookup is a use");
         sweep_a_minute_later(&m);
-        assert!(m.upstream_session(tenant, "refused", up).is_none(), "the idle id is swept");
-        assert_eq!(m.upstream_session(tenant, "used", up).as_deref(), Some("live"));
-        assert_eq!(m.upstream_session(tenant, "held", up).as_deref(), Some("parented"), "an id of a held session is kept, used or not");
+        assert!(m.upstream_session(tenant, ACCOUNT, "refused", up).is_none(), "the idle id is swept");
+        assert_eq!(m.upstream_session(tenant, ACCOUNT, "used", up).as_deref(), Some("live"));
+        assert_eq!(m.upstream_session(tenant, ACCOUNT, "held", up).as_deref(), Some("parented"), "an id of a held session is kept, used or not");
     }
 
     fn dropped(m: &McpSessionMap, which: CappedMap) -> u64 {
@@ -1164,7 +1171,7 @@ mod tests {
     }
 
     fn last_activity(m: &McpSessionMap, tenant: Uuid, sid: &str) -> Instant {
-        m.map.with(&(tenant, sid.to_string()), |e| e.last_activity).expect("the session is held")
+        m.map.with(&(tenant, ACCOUNT, sid.to_string()), |e| e.last_activity).expect("the session is held")
     }
 
     /// At the cap a session the map already holds is still touched: its
@@ -1174,14 +1181,14 @@ mod tests {
         let m = McpSessionMap::with_cap(3);
         let tenant = Uuid::new_v4();
         for sid in ["a", "b", "c"] {
-            m.upsert(tenant, sid);
+            m.upsert(tenant, ACCOUNT, sid);
         }
         let before = last_activity(&m, tenant, "a");
         std::thread::sleep(Duration::from_millis(5));
-        m.upsert(tenant, "a");
+        m.upsert(tenant, ACCOUNT, "a");
         assert!(last_activity(&m, tenant, "a") > before, "the touch at the cap landed");
-        m.set_protocol_version(tenant, "a", "2025-11-25");
-        assert_eq!(m.protocol_version(tenant, "a").as_deref(), Some("2025-11-25"));
+        m.set_protocol_version(tenant, ACCOUNT, "a", "2025-11-25");
+        assert_eq!(m.protocol_version(tenant, ACCOUNT, "a").as_deref(), Some("2025-11-25"));
         assert_eq!(dropped(&m, CappedMap::Sessions), 0, "a touch is not a refusal");
     }
 
@@ -1191,18 +1198,18 @@ mod tests {
     fn a_new_session_is_stored_below_the_cap_and_refused_and_counted_at_it() {
         let m = McpSessionMap::with_cap(3);
         let tenant = Uuid::new_v4();
-        m.upsert(tenant, "a");
-        m.upsert(tenant, "b");
-        m.upsert(tenant, "c");
+        m.upsert(tenant, ACCOUNT, "a");
+        m.upsert(tenant, ACCOUNT, "b");
+        m.upsert(tenant, ACCOUNT, "c");
         assert_eq!(m.len(), 3, "the third (at cap - 1 held) is stored");
         assert_eq!(dropped(&m, CappedMap::Sessions), 0);
 
-        m.upsert(tenant, "d");
-        m.upsert(tenant, "e");
+        m.upsert(tenant, ACCOUNT, "d");
+        m.upsert(tenant, ACCOUNT, "e");
         assert_eq!(m.len(), 3);
-        assert!(m.lookup(tenant, "d").is_none());
+        assert!(m.lookup(tenant, ACCOUNT, "d").is_none());
         for sid in ["a", "b", "c"] {
-            assert!(m.lookup(tenant, sid).is_some(), "{sid} is still held");
+            assert!(m.lookup(tenant, ACCOUNT, sid).is_some(), "{sid} is still held");
         }
         assert_eq!(dropped(&m, CappedMap::Sessions), 2, "each refused write is counted");
         assert_eq!(dropped(&m, CappedMap::UpstreamHandshakes), 0, "per map");
@@ -1271,16 +1278,16 @@ mod tests {
     fn one_tenant_holds_at_most_its_share_of_a_map() {
         let m = McpSessionMap::with_cap_shared(4);
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        m.upsert(a, "a1");
-        m.upsert(a, "a2");
-        m.upsert(a, "a3");
-        assert!(m.lookup(a, "a3").is_none(), "past its share");
+        m.upsert(a, ACCOUNT, "a1");
+        m.upsert(a, ACCOUNT, "a2");
+        m.upsert(a, ACCOUNT, "a3");
+        assert!(m.lookup(a, ACCOUNT, "a3").is_none(), "past its share");
         assert_eq!(dropped(&m, CappedMap::Sessions), 1);
-        m.upsert(a, "a1");
+        m.upsert(a, ACCOUNT, "a1");
         assert_eq!(dropped(&m, CappedMap::Sessions), 1, "a touch is not a refusal");
-        m.upsert(b, "b1");
-        m.upsert(b, "b2");
-        assert!(m.lookup(b, "b2").is_some(), "the other tenant's share is whole");
+        m.upsert(b, ACCOUNT, "b1");
+        m.upsert(b, ACCOUNT, "b2");
+        assert!(m.lookup(b, ACCOUNT, "b2").is_some(), "the other tenant's share is whole");
         assert_eq!(m.len(), 4);
     }
 
@@ -1343,9 +1350,9 @@ mod tests {
     fn every_removal_gives_back_its_weight() {
         let m = McpSessionMap::with_cap_shared(64);
         let (t, user, up) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        m.upsert(t, "s");
-        m.upsert(t, "s");
-        m.set_protocol_version(t, "s", "2025-11-25");
+        m.upsert(t, ACCOUNT, "s");
+        m.upsert(t, ACCOUNT, "s");
+        m.set_protocol_version(t, ACCOUNT, "s", "2025-11-25");
         m.set_log_level(t, user, "info");
         m.set_log_level(t, user, "debug");
         m.set_upstream_era_support(t, up, UpstreamEraSupport::BOTH);
@@ -1375,13 +1382,13 @@ mod tests {
         let m = McpSessionMap::with_cap(1);
         let tenant = Uuid::new_v4();
         let warned = |m: &McpSessionMap| m.drops.warned[CappedMap::Sessions as usize].load(Ordering::Relaxed);
-        m.upsert(tenant, "a");
+        m.upsert(tenant, ACCOUNT, "a");
         assert!(!warned(&m));
-        m.upsert(tenant, "b");
+        m.upsert(tenant, ACCOUNT, "b");
         assert!(warned(&m));
         m.sweep();
         assert!(!warned(&m), "the sweep re-arms the warning");
-        m.upsert(tenant, "c");
+        m.upsert(tenant, ACCOUNT, "c");
         assert!(warned(&m), "a map still full warns again");
         assert_eq!(dropped(&m, CappedMap::Sessions), 2);
     }

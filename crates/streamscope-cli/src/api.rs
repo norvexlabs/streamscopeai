@@ -186,10 +186,43 @@ pub struct SandboxPolicy {
     pub settings: SandboxSettings,
 }
 
+/// What a workspace's gateway asks of where a person's requests come from.
+#[derive(Debug, Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Requirement {
+    #[default]
+    Off,
+    /// A request from outside a sandboxed run passes and is marked.
+    Observe,
+    /// It is refused.
+    Enforce,
+}
+
+/// `POST /portal/run-keys/actions/issue`.
+#[derive(Debug, serde::Serialize)]
+pub struct RunKeyRequest {
+    pub workspace_id: uuid::Uuid,
+    pub key_id: uuid::Uuid,
+    pub run_id: uuid::Uuid,
+    pub sandbox: &'static str,
+    pub os: &'static str,
+    pub refreshed: bool,
+}
+
+#[derive(Deserialize)]
+pub struct RunKeyAnswer {
+    pub key: String,
+    pub expires_in: i64,
+}
+
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 pub struct SandboxSettings {
     /// `ssai run --sandbox off` is refused.
     pub require_sandbox: bool,
+    /// What the gateway asks of where a request comes from. A record made
+    /// before it was asked reads `off`.
+    #[serde(default)]
+    pub requirement: Requirement,
     /// `ssai run --sandbox docker` is allowed.
     pub docker_tier: bool,
     /// The developer's own network profiles (`network.json`) are read.
@@ -203,7 +236,7 @@ pub struct SandboxSettings {
 impl Default for SandboxSettings {
     /// The server's default: the container sandbox is allowed.
     fn default() -> Self {
-        Self { require_sandbox: false, docker_tier: true, local_profiles: true, default_image: None }
+        Self { require_sandbox: false, requirement: Requirement::Off, docker_tier: true, local_profiles: true, default_image: None }
     }
 }
 
@@ -266,6 +299,8 @@ pub struct BundleRequest {
     pub llm_provider_id: Option<uuid::Uuid>,
     pub mcp_servers: Vec<McpSelection>,
     pub mcp_local_servers: Vec<McpLocalSelection>,
+    /// This `ssai` has `run-key`.
+    pub run_keys: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -490,6 +525,13 @@ impl ApiClient {
     /// What `workspace_id` is offered now.
     pub async fn client_access(&self, workspace_id: uuid::Uuid) -> Result<ClientAccess> {
         self.get_json(&self.portal_url(&format!("/client-access?workspace_id={workspace_id}"))).await
+    }
+
+    /// A short-lived key for one run.
+    pub async fn run_key(&self, req: &RunKeyRequest) -> Result<RunKeyAnswer> {
+        let url = self.portal_url("/run-keys/actions/issue");
+        let resp = self.http.post(&url).bearer_auth(&self.bearer).json(req).send().await.with_context(|| format!("POST {url}"))?;
+        decode_response(resp).await
     }
 
     pub async fn provision_bundle(&self, req: &BundleRequest) -> Result<BundleResponse> {
@@ -760,7 +802,6 @@ pub struct DeviceAuthorizationResponse {
     pub device_code: String,
     pub user_code: String,
     pub verification_uri: String,
-    pub verification_uri_complete: String,
     pub expires_in: i64,
     pub interval: i64,
 }

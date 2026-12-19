@@ -417,7 +417,7 @@ pub async fn run_purge_tenant_with_override(
     Ok(summary)
 }
 
-async fn load_retention_days_conn(conn: &mut Scoped) -> i64 {
+pub(crate) async fn load_retention_days_conn(conn: &mut Scoped) -> i64 {
     // A value that is not a positive number of days reads as unset: a zero or
     // negative window would put the cutoff at or past now and purge everything.
     // `retention_days_max()` (the partition sweep's window) ignores it the same way.

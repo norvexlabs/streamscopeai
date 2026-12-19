@@ -6,14 +6,14 @@ use std::collections::HashMap;
 use chrono::{DateTime, Timelike, Utc};
 use uuid::Uuid;
 
-use crate::audit_store::filters::{MCP_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
+use crate::audit_store::filters::{FAILED, MCP_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
 use crate::routes::analytics::ToolCallKind;
 use crate::routes::audit::AuditKind;
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope, ToolCallsDrill, exact_app, exact_method};
 use crate::routes::{ApiError, parse_workspace_ids};
 use crate::routes::analytics::{
-    DEFAULT_USAGE_DAYS, DashboardSortBy, McpDashboardPanel, McpDashboardQuery,
+    DEFAULT_USAGE_DAYS, McpDashboardPanel, McpDashboardQuery,
     McpDashboardSummary, McpDashboardSummaryPrevious, McpErrorsByMethodResponse,
     McpErrorsByMethodRow, McpInvocationCount, McpTimeseriesBucket, McpTimeseriesResponse,
 };
@@ -26,9 +26,7 @@ pub(crate) async fn mcp_dashboard_summary(
     end: DateTime<Utc>,
     query: &McpDashboardQuery,
 ) -> Result<McpDashboardSummary, ApiError> {
-    let prev_duration = end - start;
-    let prev_start = start - prev_duration;
-    let prev_end = start;
+    let (prev_start, prev_end) = super::window_before((start, end), Utc::now());
 
     // Single query computes both periods using FILTER (WHERE …) on each
     // aggregate. The outer WHERE narrows to the union of both windows, on both
@@ -44,7 +42,7 @@ pub(crate) async fn mcp_dashboard_summary(
             )::BIGINT AS tool_calls, \
             COUNT(*) FILTER ( \
                 WHERE timestamp >= $1 AND timestamp < $2 \
-                  AND (g.status_code >= 400 OR m.error_code IS NOT NULL) \
+                  AND {FAILED} \
             )::BIGINT AS errors, \
             PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY g.latency_total_ms) \
                 FILTER (WHERE timestamp >= $1 AND timestamp < $2) AS p50_latency_ms, \
@@ -64,7 +62,7 @@ pub(crate) async fn mcp_dashboard_summary(
             )::BIGINT AS prev_tool_calls, \
             COUNT(*) FILTER ( \
                 WHERE timestamp >= $3 AND timestamp < $4 \
-                  AND (g.status_code >= 400 OR m.error_code IS NOT NULL) \
+                  AND {FAILED} \
             )::BIGINT AS prev_errors, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) \
                 FILTER (WHERE timestamp >= $3 AND timestamp < $4) AS prev_p95_latency_ms \
@@ -86,9 +84,13 @@ pub(crate) async fn mcp_dashboard_summary(
         ApiError::internal("failed to query MCP dashboard summary")
     })?;
 
+    let previous_retained = super::previous_window(&mut *conn, (start, end)).await.is_some();
+
     // Live tokens — snapshot, not period-scoped.
-    let live_tokens: (Option<i64>,) = sqlx::query_as(
-        "SELECT COUNT(*)::BIGINT FROM oauth_issued_tokens \
+    // One sign-in (`login_chain`) holds an access and a refresh token, and more
+    // while a rotated one is still live.
+    let (live_tokens, live_sign_ins): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::BIGINT, COUNT(DISTINCT login_chain)::BIGINT FROM oauth_issued_tokens \
          WHERE surface = 'mcp' AND revoked_at IS NULL AND expires_at > NOW()",
     )
     .fetch_one(&mut *conn)
@@ -98,16 +100,24 @@ pub(crate) async fn mcp_dashboard_summary(
         ApiError::internal("failed to query live tokens")
     })?;
 
+    let errors = row.errors.unwrap_or(0);
     Ok(McpDashboardSummary {
         calls: row.calls.unwrap_or(0),
         sessions: row.sessions.unwrap_or(0),
         tool_calls: row.tool_calls.unwrap_or(0),
-        errors: row.errors.unwrap_or(0),
+        errors,
+        errors_drill_down: DrillDown::audit(
+            row.calls.unwrap_or(0),
+            AuditDrill { kind: Some(AuditKind::Mcp), ..drill_scope(query, start, end).audit() },
+        )
+        .failed(errors),
         p50_latency_ms: row.p50_latency_ms.unwrap_or(0.0),
         p95_latency_ms: row.p95_latency_ms.unwrap_or(0.0),
         p99_latency_ms: row.p99_latency_ms.unwrap_or(0.0),
         unique_users: row.unique_users.unwrap_or(0),
-        live_tokens: live_tokens.0.unwrap_or(0),
+        live_tokens,
+        live_sign_ins,
+        previous_retained,
         previous: McpDashboardSummaryPrevious {
             calls: row.prev_calls.unwrap_or(0),
             sessions: row.prev_sessions.unwrap_or(0),
@@ -293,7 +303,7 @@ pub(crate) async fn mcp_dashboard_errors_by_method(
                 (SUM(COUNT(*)) OVER ())::BIGINT AS panel_total \
          FROM {join} \
          WHERE TRUE{window} \
-           AND (g.status_code >= 400 OR m.error_code IS NOT NULL)",
+           AND {FAILED}",
         join = crate::audit_store::filters::MCP_AUDIT_JOIN,
         window = window_sql(MCP_AUDIT_WINDOW, 1, 2),
     );
@@ -315,10 +325,24 @@ pub(crate) async fn mcp_dashboard_errors_by_method(
     })?;
     // Every method's errors, counted before the LIMIT; no row means none.
     let total_errors = rows.first().map_or(0, |r| r.panel_total);
-    // No drill: the figure counts `status_code >= 400 OR error_code IS NOT
-    // NULL`, which no list filter states (`error_category` is not set on every
-    // such row) — a link would open another set.
-    let items = rows.into_iter().map(|r| r.item).collect();
+    let drill = drill_scope(query, start, end);
+    let items = rows
+        .into_iter()
+        .map(|r| McpErrorsByMethodRow {
+            drill_down: exact_method(&r.item.method).map(|method| {
+                DrillDown::audit(
+                    r.item.error_count,
+                    AuditDrill {
+                        kind: Some(AuditKind::Mcp),
+                        methods: Some(method),
+                        error_category: Some("_any".to_owned()),
+                        ..drill.audit()
+                    },
+                )
+            }),
+            ..r.item
+        })
+        .collect();
 
     Ok(McpErrorsByMethodResponse { items, total_errors })
 }
@@ -462,7 +486,7 @@ pub(crate) async fn mcp_dashboard_panel(
             COUNT(DISTINCT g.user_id)::BIGINT AS user_count, \
             MAX(timestamp) AS last_used, \
             COUNT(*) FILTER ( \
-                WHERE g.status_code >= 400 OR m.error_code IS NOT NULL \
+                WHERE {FAILED} \
             )::BIGINT AS error_count, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
             (SUM(COUNT(*)) OVER ())::BIGINT AS panel_total \
@@ -478,13 +502,10 @@ pub(crate) async fn mcp_dashboard_panel(
     }
     sql.push_str(filters.where_sql());
     let next_idx = filters.next_bind_idx();
-    let order_clause = match sort_by {
-        DashboardSortBy::Count => "ORDER BY call_count DESC, key, user_id",
-        DashboardSortBy::P95 => "ORDER BY p95_latency_ms DESC NULLS LAST, key, user_id",
-    };
+    let order = sort_by.order_sql();
     sql.push_str(&format!(
         " {group_by_clause} \
-          {order_clause} \
+          ORDER BY {order}, key, user_id \
           LIMIT ${next_idx}",
     ));
 
@@ -504,17 +525,21 @@ pub(crate) async fn mcp_dashboard_panel(
     let drill = drill_scope(query, start, end);
     let items = rows
         .into_iter()
-        .map(|r| McpInvocationCount {
-            drill_down: panel_row_drill(pivot_column, &r.key, r.user_id, r.call_count, &drill),
-            key: r.key,
-            call_count: r.call_count,
-            virtual_server_count: r.virtual_server_count,
-            user_count: r.user_count,
-            last_used: r.last_used,
-            error_count: r.error_count,
-            p95_latency_ms: r.p95_latency_ms,
-            user_email: r.user_email,
-            user_id: r.user_id,
+        .map(|r| {
+            let calls = panel_row_drill(pivot_column, &r.key, r.user_id, r.call_count, &drill);
+            McpInvocationCount {
+                errors_drill_down: calls.as_ref().and_then(|d| d.failed(r.error_count)),
+                drill_down: calls,
+                key: r.key,
+                call_count: r.call_count,
+                virtual_server_count: r.virtual_server_count,
+                user_count: r.user_count,
+                last_used: r.last_used,
+                error_count: r.error_count,
+                p95_latency_ms: r.p95_latency_ms,
+                user_email: r.user_email,
+                user_id: r.user_id,
+            }
         })
         .collect();
 

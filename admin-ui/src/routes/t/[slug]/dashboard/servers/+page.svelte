@@ -5,10 +5,11 @@
   // the server resource; traffic, latency, refusals and live load from
   // /analytics/servers, joined by id. A row opens the server's own dashboard.
   import { adminApi } from '#lib/api-client.js';
-  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { fetchAllPages } from '#lib/api-helpers.js';
   import type { components } from '#lib/generated/api-types.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { LatestRead, readFailure } from '#lib/latestRead.js';
   import { thref } from '#lib/tenant.js';
   import { formatCount, formatDuration, formatShare } from '#lib/formatters.js';
   import { trailingIncomplete } from '#lib/chartHelpers.js';
@@ -35,25 +36,31 @@
   let loading = $state(true);
   let error = $state('');
 
+  const reads = new LatestRead();
   async function load() {
     loading = true;
-    error = '';
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
+    const settled = reads.begin(query);
     try {
       const [all, analytics] = await Promise.all([
         fetchAllPages<Server>((offset, limit) =>
           adminApi.GET('/api/v1/admin/servers', { params: { query: { offset, limit } } }),
         ),
-        adminApi.GET('/api/v1/admin/analytics/servers', {
-          params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-        }),
+        adminApi.GET('/api/v1/admin/analytics/servers', { params: { query } }),
       ]);
+      const read = settled();
+      if (!read) return;
       // A pass-through server that is turned off does not exist for the
       // gateways, so it has nothing to show here.
       servers = all.filter((s) => !isOffPassthrough(s));
-      if (analytics.error) error = extractError(analytics.error);
-      else fleet = analytics.data ?? null;
+      fleet = read.settle(analytics.data, fleet, null);
+      error = readFailure([analytics], read.kept);
     } catch (e: unknown) {
-      error = e instanceof Error ? e.message : 'Failed to load servers';
+      // The list of servers failed: the figures may be another period's.
+      const read = settled();
+      if (!read) return;
+      fleet = read.settle(null, fleet, null);
+      error = readFailure([{ error: e }], read.kept);
     } finally {
       loading = false;
     }
@@ -106,37 +113,39 @@
       valueColor: count('down') > 0 ? 'var(--error)' : count('degraded') > 0 ? 'var(--warning)' : undefined,
     },
     {
-      label: 'Requests',
+      // Attempts: a request that moved on from one server to another counts at
+      // both, so this can exceed the requests the LLM page counts.
+      label: 'Attempts',
       period: `${consoleScope.periodDays}d`,
-      value: formatCount(totals.requests),
+      value: fleet ? formatCount(totals.requests) : '--',
       // Of what was sent: a refusal is not a failure.
-      subtitle: `${formatShare(totals.errors, sentOf(totals))} failed`,
+      subtitle: fleet ? `${formatShare(totals.errors, sentOf(totals))} failed` : undefined,
       icon: 'requests' as const,
-      trendValue: totals.requests,
+      trendValue: fleet ? totals.requests : undefined,
     },
     {
       label: 'Refused for capacity',
       period: `${consoleScope.periodDays}d`,
-      value: formatCount(totals.refusals),
-      subtitle: totals.passedOn > 0
+      value: fleet ? formatCount(totals.refusals) : '--',
+      subtitle: !fleet ? undefined : totals.passedOn > 0
         ? `${formatCount(totals.passedOn)} moved on to another target`
-        : `${formatShare(totals.refusals, totals.requests)} of requests`,
+        : `${formatShare(totals.refusals, totals.requests)} of attempts`,
       icon: 'blocked' as const,
       valueColor: totals.refusals > 0 ? 'var(--warning)' : undefined,
-      trendValue: totals.refusals,
+      trendValue: fleet ? totals.refusals : undefined,
     },
     {
       label: 'Waited for capacity',
       period: `${consoleScope.periodDays}d`,
-      value: formatCount(totals.queued),
-      subtitle: `${formatShare(totals.queued, sentOf(totals))} of requests sent`,
+      value: fleet ? formatCount(totals.queued) : '--',
+      subtitle: fleet ? `${formatShare(totals.queued, sentOf(totals))} of requests sent` : undefined,
       icon: 'clock' as const,
-      trendValue: totals.queued,
+      trendValue: fleet ? totals.queued : undefined,
     },
     {
       label: 'In flight now',
       value: totals.live > 0 ? formatCount(totals.inFlight) : '--',
-      subtitle: totals.live > 0 ? `${formatCount(totals.held)} held at the gateway` : 'No gated server reporting',
+      subtitle: totals.live > 0 ? `${formatCount(totals.held)} held at the gateway` : fleet ? 'No gated server reporting' : undefined,
       subtitle2: totals.live > 0 && totals.capacity != null ? `of ${formatCount(totals.capacity)} slots` : undefined,
       icon: 'bolt' as const,
     },
@@ -146,14 +155,9 @@
 
 <DashboardScaffold
   title="Servers"
+  {error}
   subtitle="Every LLM upstream server: whether it can serve now, its load, latency and scheduling"
 >
-  {#if error}
-    <div class="bg-(--error-bg) border border-(--error-border) rounded-lg p-3 mb-4 text-sm text-(--error-text)">
-      {error}
-    </div>
-  {/if}
-
   <MetricGrid class="mb-6">
     {#each cards as card (card.label)}
       <MetricCard {...card} loading={loading && fleet == null} />
@@ -162,7 +166,7 @@
 
   <Panel
     title="Servers"
-    subtitle="Down and degraded first, then by traffic. Latency excludes the wait for capacity."
+    subtitle="Down and degraded first, then by traffic. A request that moved on to another server counts at both. Latency excludes the wait for capacity."
     flush
     {loading}
     empty={!loading && rows.length === 0}
@@ -174,7 +178,7 @@
           <tr class="border-b border-(--border) text-xs text-(--text-secondary) uppercase tracking-wider">
             <th class="px-5 py-2.5 text-left font-medium">Server</th>
             <th class="px-3 py-2.5 text-left font-medium">Health</th>
-            <th class="px-3 py-2.5 text-right font-medium">Requests</th>
+            <th class="px-3 py-2.5 text-right font-medium" title="Requests sent to this server or refused for want of capacity. One that moved on to another server counts at both.">Attempts</th>
             <th class="px-3 py-2.5 text-right font-medium">Failed</th>
             <th class="px-3 py-2.5 text-right font-medium">Refused</th>
             <th class="px-3 py-2.5 text-right font-medium">P95 latency</th>

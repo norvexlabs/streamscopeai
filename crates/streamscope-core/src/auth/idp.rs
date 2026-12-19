@@ -339,8 +339,12 @@ pub fn has_own_mcp_kid(token: &str) -> bool {
 }
 
 /// Whether `credential` has a JWT's shape: three non-empty base64url segments.
-/// A gateway key (`sk-`/`vk-`, base58) never has one.
+/// A gateway key (`sk-`/`vk-`, base58) never has one; a run key would, and is
+/// told apart by its prefix.
 pub fn is_jwt_shaped(credential: &str) -> bool {
+    if streamscope_mcp_auth::run_key::is_run_key(credential) {
+        return false;
+    }
     let mut parts = 0;
     for part in credential.split('.') {
         parts += 1;
@@ -578,7 +582,10 @@ pub fn authenticate_idp(token: &str, registry: &crate::config::Registry) -> Resu
     }
     user.key_id = Some(spec.id);
     user.app_id = Some(client_id.to_string());
-    Ok(TenantRequestCtx { user, config: config.clone() })
+    // An each-user token is a person's credential, an app's a service account's;
+    // neither ever carries a run.
+    user.service_principal = spec.mode == IdpMode::App;
+    super::provenance::settle(TenantRequestCtx { user, config: config.clone() }, None)
 }
 
 /// Whether a verified token's `email_verified` lets its `email` name a

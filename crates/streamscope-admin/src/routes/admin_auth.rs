@@ -691,6 +691,12 @@ pub async fn create_admin_account(
         }
     };
 
+    // One transaction: a new password ends the identity's sign-ins under the
+    // user's row lock (`end_user_sign_ins`), which lasts only as long as it does.
+    let mut tx = db.conn().begin().await.map_err(|e| {
+        tracing::error!("create admin account begin: {e}");
+        ApiError::internal("internal error")
+    })?;
     let row = sqlx::query_as::<_, AdminAccountResponse>(
         "INSERT INTO admin_accounts (email, display_name, password_hash, tenant_id, is_super_admin, role) \
          VALUES ($1, $2, $3, $4, $5, $6) \
@@ -702,7 +708,7 @@ pub async fn create_admin_account(
     .bind(tenant_id)
     .bind(is_system)
     .bind(role.as_str())
-    .fetch_one(db.conn())
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         if super::is_unique_violation(&e) {
@@ -716,12 +722,17 @@ pub async fn create_admin_account(
     // One identity, one password: propagate to a sibling gateway user row if one
     // exists for this email (no-op otherwise).
     if let Some(hash) = &password_hash {
-        sync_password_for_email(db.conn(), tenant_id, &req.email, hash).await?;
+        sync_password_for_email(&mut tx, tenant_id, &req.email, hash).await?;
     }
     // Same for the display name.
     if let Some(name) = req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        sync_display_name_for_email(db.conn(), tenant_id, &req.email, Some(name)).await?;
+        sync_display_name_for_email(&mut tx, tenant_id, &req.email, Some(name)).await?;
     }
+
+    tx.commit().await.map_err(|e| {
+        tracing::error!("create admin account commit: {e}");
+        ApiError::internal("internal error")
+    })?;
 
     tracing::info!(email = %req.email, "admin account created");
     Ok((StatusCode::CREATED, Json(row)))
@@ -732,12 +743,36 @@ pub async fn create_admin_account(
 /// (whichever exist). Login still verifies against each plane's own row; the
 /// hashes are simply kept identical. OIDC accounts have NULL hashes and are
 /// untouched in practice because this only runs when a password is being set.
+///
+/// **Changing a password ends every sign-in of the identity**: console and portal
+/// sessions by their watermark, `ssai` and MCP sign-ins by retiring their tokens
+/// and the codes not yet exchanged. Someone who changes a password because it
+/// leaked expects nothing opened with it to go on. Gateway and `ak-` keys are
+/// credentials of their own and stay. A second plane created with the hash the
+/// identity already has changes nothing and ends nothing, so **no caller may
+/// write a new hash itself first**: the change would no longer be seen here.
 pub async fn sync_password_for_email(
     conn: &mut Scoped,
     tenant_id: Uuid,
     email: &str,
     hash: &str,
 ) -> Result<(), ApiError> {
+    let changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM admin_accounts \
+                         WHERE tenant_id = $1 AND email = $2 AND password_hash <> $3) \
+             OR EXISTS (SELECT 1 FROM users \
+                         WHERE tenant_id = $1 AND email = $2 AND password_hash <> $3 \
+                           AND auth_source IS DISTINCT FROM 'service')",
+    )
+    .bind(tenant_id)
+    .bind(email)
+    .bind(hash)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("sync password (compare): {e}");
+        ApiError::internal("internal error")
+    })?;
     sqlx::query("UPDATE admin_accounts SET password_hash = $3 WHERE tenant_id = $1 AND email = $2")
         .bind(tenant_id)
         .bind(email)
@@ -764,6 +799,99 @@ pub async fn sync_password_for_email(
             tracing::error!("sync password (users): {e}");
             ApiError::internal("internal error")
         })?;
+    if changed {
+        end_sign_ins(conn, tenant_id, email).await?;
+    }
+    Ok(())
+}
+
+/// Which account a password sign-in is recorded on.
+pub(crate) enum LoginPlane {
+    Console,
+    Portal,
+}
+
+/// Record a password sign-in on the account, if the password it was checked
+/// against is still the account's: `false` means it changed meanwhile.
+///
+/// Call it AFTER the session token is made. The write waits for a password
+/// change in progress, then sees the new hash and matches nothing; and a change
+/// that starts after it sets a watermark no earlier than the token. Either way no
+/// session opened with the old password outlives the change.
+pub(crate) async fn record_login(
+    conn: &mut Scoped,
+    plane: LoginPlane,
+    id: Uuid,
+    verified_hash: Option<&str>,
+) -> Result<bool, ApiError> {
+    let sql = match plane {
+        LoginPlane::Console => {
+            "UPDATE admin_accounts SET last_login = NOW() WHERE id = $1 AND password_hash IS NOT DISTINCT FROM $2 AND is_active"
+        }
+        LoginPlane::Portal => {
+            "UPDATE users SET last_login_at = NOW() WHERE id = $1 AND password_hash IS NOT DISTINCT FROM $2 AND is_active"
+        }
+    };
+    let done = sqlx::query(sql).bind(id).bind(verified_hash).execute(&mut *conn).await.map_err(|e| {
+        tracing::error!("record login: {e}");
+        super::db_read_error(&e, "sign-in could not be checked")
+    })?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// End every sign-in of the identity at `email`, console included (see
+/// [`sync_password_for_email`]).
+pub(crate) async fn end_sign_ins(conn: &mut Scoped, tenant_id: Uuid, email: &str) -> Result<(), ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("end sign-ins: {e}");
+        ApiError::internal("internal error")
+    };
+    // This process's clock, the one `iat` is minted from (see `logout`): between
+    // replicas it is as exact as their clocks agree.
+    sqlx::query("UPDATE admin_accounts SET sessions_valid_after = $3 WHERE tenant_id = $1 AND email = $2")
+        .bind(tenant_id)
+        .bind(email)
+        .bind(chrono::Utc::now())
+        .execute(&mut *conn)
+        .await
+        .map_err(failed)?;
+    let user: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE tenant_id = $1 AND email = $2 AND auth_source IS DISTINCT FROM 'service'",
+    )
+    .bind(tenant_id)
+    .bind(email)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(failed)?;
+    match user {
+        Some(user) => end_user_sign_ins(conn, tenant_id, user).await,
+        None => Ok(()),
+    }
+}
+
+/// End every sign-in of a gateway user: portal sessions, `ssai` and MCP tokens,
+/// and the codes not yet exchanged. Keys stay.
+///
+/// The watermark is written first: it takes the user's row lock, which a CLI
+/// token rotation shares before it decides (`cli_oauth::lock_subject`), so a
+/// rotation in flight either commits first and is retired below, or sees its
+/// token retired.
+pub(crate) async fn end_user_sign_ins(conn: &mut Scoped, tenant_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
+    let now = chrono::Utc::now();
+    for sql in [
+        "UPDATE users SET sessions_valid_after = $3 WHERE tenant_id = $1 AND id = $2",
+        "UPDATE oauth_issued_tokens SET revoked_at = $3 \
+         WHERE tenant_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > $3",
+        "UPDATE oauth_authorization_codes SET consumed_at = $3 \
+         WHERE tenant_id = $1 AND user_id = $2 AND consumed_at IS NULL",
+        "UPDATE oauth_device_codes SET consumed_at = $3 \
+         WHERE tenant_id = $1 AND approved_user_id = $2 AND consumed_at IS NULL",
+    ] {
+        sqlx::query(sql).bind(tenant_id).bind(user_id).bind(now).execute(&mut *conn).await.map_err(|e| {
+            tracing::error!("end user sign-ins: {e}");
+            ApiError::internal("internal error")
+        })?;
+    }
     Ok(())
 }
 
@@ -1545,11 +1673,9 @@ pub async fn login(
     let tenant_str = tenant_id.to_string();
     let token = generate_jwt(&ring, &id, &email, &role, &tenant_str, is_super_admin)?;
 
-    // Update last_login.
-    let _ = sqlx::query("UPDATE admin_accounts SET last_login = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(db.conn())
-        .await;
+    if !record_login(db.conn(), LoginPlane::Console, id, password_hash.as_deref()).await? {
+        return Err(ApiError::unauthorized("invalid credentials"));
+    }
 
     tracing::info!(email = %email, tenant = %req.tenant_slug, "admin login successful");
 

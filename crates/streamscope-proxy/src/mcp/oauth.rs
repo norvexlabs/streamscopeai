@@ -75,7 +75,10 @@ impl OauthState {
         Arc::new(Self::default())
     }
 
-    /// Lookup a user's credential — overlay wins until the snapshot has caught up.
+    /// Lookup a user's credential — overlay wins until the snapshot has caught
+    /// up. The overlay only ever renews a stored connection: with none in the
+    /// snapshot the user disconnected (or the server was reset), and the
+    /// renewed token goes with it.
     pub fn lookup(
         &self,
         tenant_id: Uuid,
@@ -84,21 +87,24 @@ impl OauthState {
         snapshot: Option<&McpUserCredential>,
     ) -> Option<McpUserCredential> {
         let key = (tenant_id, user_id, upstream_id);
+        let Some(snap) = snapshot else {
+            self.overlay.remove(&key);
+            return None;
+        };
         if let Some(overlay) = self.overlay.get(&key) {
             let overlay_cred = overlay.value().clone();
-            // Snapshot beats overlay if it's at least as fresh. Comparing
+            // A renewal of a connection the user has since replaced, or a snapshot
+            // at least as fresh as the overlay: the snapshot it is. Comparing
             // `expires_at` is the simplest correct signal — a successful
             // refresh always advances expires_at.
-            if let Some(snap) = snapshot
-                && snap.expires_at >= overlay_cred.expires_at
-            {
+            if snap.connected_at != overlay_cred.connected_at || snap.expires_at >= overlay_cred.expires_at {
                 drop(overlay);
                 self.overlay.remove(&key);
                 return Some(snap.clone());
             }
             return Some(overlay_cred);
         }
-        snapshot.cloned()
+        Some(snap.clone())
     }
 
     /// Insert or replace a refreshed credential into the overlay.
@@ -199,6 +205,7 @@ pub async fn resolve_user_bearer(
         encrypted_refresh_token: encrypted_refresh,
         expires_at: refreshed.expires_at,
         scope: refreshed.scope.clone().or(cred.scope.clone()),
+        connected_at: cred.connected_at,
     };
 
     // Local overlay first — guarantees the next request in this process sees
@@ -369,6 +376,7 @@ mod tests {
             encrypted_refresh_token: Some("stub".into()),
             expires_at,
             scope: None,
+            connected_at: None,
         }
     }
 
@@ -396,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_takes_precedence_when_no_snapshot() {
+    fn a_disconnected_account_takes_its_renewed_token_with_it() {
         let state = OauthState::new();
         let tenant = Uuid::new_v4();
         let user = Uuid::new_v4();
@@ -405,9 +413,32 @@ mod tests {
         c.tenant_id = tenant;
         c.user_id = user;
         c.upstream_server_id = upstream;
+        let mut stored = c.clone();
+        stored.expires_at = Some(Utc::now() - chrono::Duration::seconds(60));
+        stored.encrypted_access_token = "stored".into();
+        c.expires_at = Some(Utc::now() + chrono::Duration::seconds(3600));
         state.record_rotation(tenant, user, upstream, c.clone());
-        let got = state.lookup(tenant, user, upstream, None).unwrap();
-        assert_eq!(got.encrypted_access_token, c.encrypted_access_token);
+        let got = state.lookup(tenant, user, upstream, Some(&stored)).unwrap();
+        assert_eq!(got.encrypted_access_token, c.encrypted_access_token, "renewed wins while connected");
+        assert!(state.lookup(tenant, user, upstream, None).is_none());
+        assert!(state.overlay.is_empty());
+    }
+
+    /// Connected again, possibly at another server: the new connection's token is
+    /// used, also when it states no expiry to compare.
+    #[test]
+    fn a_renewed_token_never_outlives_the_connection_it_renewed() {
+        let state = OauthState::new();
+        let (tenant, user, upstream) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut renewed = cred(Some(Utc::now() + chrono::Duration::seconds(3600)));
+        renewed.connected_at = Some(Utc::now() - chrono::Duration::days(1));
+        state.record_rotation(tenant, user, upstream, renewed);
+        let mut again = cred(None);
+        again.connected_at = Some(Utc::now());
+        again.encrypted_access_token = "again".into();
+        let got = state.lookup(tenant, user, upstream, Some(&again)).unwrap();
+        assert_eq!(got.encrypted_access_token, "again");
+        assert!(state.overlay.is_empty());
     }
 
     #[test]

@@ -504,6 +504,13 @@ pub async fn placeholders() -> Json<PlaceholderReference> {
     // supplies it per pass, rendering each body under both values. Name it here
     // so the editor's reference is the whole vocabulary an author may use.
     phs.insert("forward_auth".into(), Value::Bool(false));
+    // Set by the provision bundle alone, and absent from the base dictionary
+    // for that reason: a template that writes the key and not these has every
+    // request of it refused where the sandbox is enforced.
+    for name in [streamscope_client_templates::render::RUN_KEYS, streamscope_client_templates::render::RUN_KEYS_ENFORCED] {
+        phs.insert(name.into(), Value::Bool(false));
+    }
+    phs.insert("workspace_id".into(), Value::String("00000000-0000-0000-0000-000000000000".into()));
     let placeholders = phs
         .into_iter()
         .map(|(name, v)| match v {

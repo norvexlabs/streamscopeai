@@ -249,6 +249,8 @@ const CLAUDE_STATE: &[&[&str]] = &[
     &["projects", ANY_KEY, "hasTrustDialogAccepted"],
 ];
 const CODEX_CONFIG: &[&[&str]] = &[
+    // A provider's `auth` runs a command.
+    &["model_providers"],
     &["mcp_servers"],
     &["notify"],
     &["profile"],
@@ -316,7 +318,8 @@ const AIDER_ENV: &[&[&str]] =
         &["AIDER_ENV_FILE"],
     ];
 const GOOSE_CONFIG: &[&[&str]] = &[&["extensions"], &["GOOSE_MODE"]];
-const CRUSH_CONFIG: &[&[&str]] = &[&["mcp"], &["lsp"], &["permissions"], &["hooks"]];
+/// `providers`: a key written `$(…)` runs a command.
+const CRUSH_CONFIG: &[&[&str]] = &[&["providers"], &["mcp"], &["lsp"], &["permissions"], &["hooks"]];
 
 /// One configuration variable of the Windows column: `var` is set to
 /// `value`, and `granted` (relative to it, `""` for the value itself) is the
@@ -690,12 +693,13 @@ const CRUSH_CONTAINER: ContainerState = ContainerState {
 };
 
 /// Continue (`cn`): `CONTINUE_GLOBAL_DIR`. Its config file is the only one
-/// it reads, so the gateway's settings are that file, mounted read-only.
+/// it reads, so the gateway's settings are that file, mounted read-only; the
+/// key that file names as a secret, in the `.env` mounted beside it.
 const CONTINUE_CONTAINER: ContainerState = ContainerState {
     vars: &[("CONTINUE_GLOBAL_DIR", "")],
     links: &[],
     file_links: &[],
-    layers: &[("~/.continue/config.yaml", Layer::Bound("config.yaml"))],
+    layers: &[("~/.continue/config.yaml", Layer::Bound("config.yaml")), ("~/.continue/.env", Layer::Bound(".env"))],
     seed: &[],
     run_home: None,
 };
@@ -1020,7 +1024,10 @@ pub const AGENTS: &[AgentProfile] = &[
         windows_args: &[],
         windows_seed: &[],
         windows_skills: None,
-        runs_commands: &[],
+        runs_commands: &[RunsCommands {
+            path: "~/.opencodereview/config.json",
+            keys: &[&["custom_providers"], &["providers"], &["llm"], &["mcp_servers"]],
+        }],
         container: Some(&OCR_CONTAINER),
     },
     AgentProfile {

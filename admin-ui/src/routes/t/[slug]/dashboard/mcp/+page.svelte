@@ -22,8 +22,10 @@
         adminApi.GET('/api/v1/admin/mcp/virtual-servers', { params: { query: { limit: 200 } } }),
         adminApi.GET('/api/v1/admin/mcp/upstream-servers', { params: { query: { limit: 200 } } }),
       ]);
-      virtualServers = vs.data?.items ?? [];
-      upstreams = up.data?.items ?? [];
+      // Names only: a failed read keeps the ones known, and a row without one
+      // shows its id.
+      virtualServers = vs.data?.items ?? virtualServers;
+      upstreams = up.data?.items ?? upstreams;
     } finally {
       loading = false;
     }
@@ -38,7 +40,7 @@
 
 <DashboardScaffold
   title="MCP"
-  subtitle="Method distribution, JSON-RPC errors, top tools/resources/prompts, OAuth health"
+  subtitle="Which tools and servers are used, by whom, and which fail"
 >
   {#if lookupView.skeleton}
     <div class="flex items-center justify-center py-16">

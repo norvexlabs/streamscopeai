@@ -397,9 +397,22 @@ impl PreparedShare {
 
 /// Add the `content_unavailable` badge to a record's JSON body, once.
 fn badge_content_unavailable(record: &mut serde_json::Value) {
-    let badge = streamscope_core::audit::AuditBadge::ContentUnavailable;
-    let (Ok(value), Some(fields)) = (serde_json::to_value(&badge), record.as_object_mut()) else {
-        tracing::error!("edge ingest: a record that is not a JSON object could not be badged content_unavailable");
+    add_badge(record, &streamscope_core::audit::AuditBadge::ContentUnavailable);
+}
+
+/// Badge an audit record whose request named no sandboxed run in a workspace
+/// that asks for one. Here, and not at the gateway's many producers, so that
+/// `gateway_audit.attestation` and the badge cannot disagree.
+fn badge_unattested(record: &mut serde_json::Value) {
+    if record.pointer("/provenance/attestation/kind").and_then(|k| k.as_str()) == Some("unattested") {
+        add_badge(record, &streamscope_core::audit::AuditBadge::Unattested);
+    }
+}
+
+/// Add `badge` to a record's JSON body, once.
+fn add_badge(record: &mut serde_json::Value, badge: &streamscope_core::audit::AuditBadge) {
+    let (Ok(value), Some(fields)) = (serde_json::to_value(badge), record.as_object_mut()) else {
+        tracing::error!("edge ingest: a record that is not a JSON object could not be badged {}", badge.code());
         return;
     };
     let badges = fields.entry("badges").or_insert_with(|| serde_json::Value::Array(Vec::new()));
@@ -753,7 +766,7 @@ async fn write_share_alone(
 
 /// A record's body in the JSON shape its writer reads.
 fn record_value(record: &Record) -> Result<serde_json::Value, serde_json::Error> {
-    match record {
+    let mut value = match record {
         Record::LlmAudit(r) => serde_json::to_value(r),
         // Its payloads are JSON text (`JsonText`): read from the record's text
         // under the edge wire's nesting bound, as the share itself was —
@@ -764,7 +777,9 @@ fn record_value(record: &Record) -> Result<serde_json::Value, serde_json::Error>
         Record::WebAudit(r) => serde_json::to_value(r),
         Record::McpSseEvent(r) => serde_json::to_value(r),
         Record::CredentialRotation(r) => serde_json::to_value(r),
-    }
+    }?;
+    badge_unattested(&mut value);
+    Ok(value)
 }
 
 /// The `mcp_audit` rows the writer inserted, by `request_id`. A row inserted by
@@ -804,7 +819,8 @@ async fn announce_mcp_events(
         let body = serde_json::json!({
             "type": "mcp_user_event",
             "tenant_id": v.get("tenant_id"),
-            "user_id": v.get("user_id"),
+            // Whose stream hears it: the key's own for a key someone else made.
+            "user_id": v.get("stream_account").or_else(|| v.get("user_id")),
             "method": method,
             "mcp_session_id": v.get("mcp_session_id"),
             "virtual_server_id": v.get("virtual_server_id"),
@@ -877,28 +893,23 @@ fn row_key(v: &serde_json::Value) -> Vec<String> {
 /// Store a rotated per-user MCP credential, keeping the one with the later
 /// `expires_at`: a rotation that arrives after a newer one (a redelivery, or a
 /// sibling replica's older refresh) changes nothing. Where either side has no
-/// expiry the two cannot be ordered, and the rotation is taken. A user or upstream deleted since the
-/// rotation makes it a no-op, never a foreign-key refusal. The tokens are
-/// ciphertext strings, stored as their bytes.
+/// expiry the two cannot be ordered, and the rotation is taken. A connection
+/// deleted since (the user disconnected, or the server moved) stays deleted, and
+/// one made since keeps its own tokens. The
+/// tokens are ciphertext strings, stored as their bytes.
 async fn upsert_rotated_credential(conn: &mut IngestConn, cred: &serde_json::Value) -> Result<(), sqlx::Error> {
     let cred: streamscope_core::config::mcp::McpUserCredential =
         serde_json::from_value(cred.clone()).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     sqlx::query(
-        "INSERT INTO mcp_user_credentials \
-             (tenant_id, user_id, upstream_server_id, encrypted_access_token, encrypted_refresh_token, expires_at, scope) \
-         SELECT $1, $2, $3, $4, $5, $6, $7 \
-          WHERE EXISTS (SELECT 1 FROM users WHERE tenant_id = $1 AND id = $2) \
-            AND EXISTS (SELECT 1 FROM mcp_upstream_servers WHERE tenant_id = $1 AND id = $3) \
-         ON CONFLICT (tenant_id, user_id, upstream_server_id) DO UPDATE \
-            SET encrypted_access_token = EXCLUDED.encrypted_access_token, \
-                encrypted_refresh_token = COALESCE(EXCLUDED.encrypted_refresh_token, \
-                                                   mcp_user_credentials.encrypted_refresh_token), \
-                expires_at = EXCLUDED.expires_at, \
-                scope = COALESCE(EXCLUDED.scope, mcp_user_credentials.scope), \
+        "UPDATE mcp_user_credentials \
+            SET encrypted_access_token = $4, \
+                encrypted_refresh_token = COALESCE($5, encrypted_refresh_token), \
+                expires_at = $6, \
+                scope = COALESCE($7, scope), \
                 updated_at = NOW() \
-          WHERE mcp_user_credentials.expires_at IS NULL \
-             OR EXCLUDED.expires_at IS NULL \
-             OR EXCLUDED.expires_at > mcp_user_credentials.expires_at",
+          WHERE tenant_id = $1 AND user_id = $2 AND upstream_server_id = $3 \
+            AND (expires_at IS NULL OR $6::timestamptz IS NULL OR $6 > expires_at) \
+            AND ($8::timestamptz IS NULL OR created_at = $8)",
     )
     .bind(cred.tenant_id)
     .bind(cred.user_id)
@@ -907,6 +918,7 @@ async fn upsert_rotated_credential(conn: &mut IngestConn, cred: &serde_json::Val
     .bind(cred.encrypted_refresh_token.as_deref().map(str::as_bytes))
     .bind(cred.expires_at)
     .bind(&cred.scope)
+    .bind(cred.connected_at)
     .execute(conn)
     .await
     .map(|_| ())

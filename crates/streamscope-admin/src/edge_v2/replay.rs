@@ -53,13 +53,14 @@ pub(crate) async fn replay_handler(State(state): State<Arc<AdminState>>, request
     };
     let rows: Vec<(String, i64, Vec<u8>)> = match sqlx::query_as(
         "SELECT event_id, sequence, event_data FROM mcp_sse_events \
-          WHERE tenant_id = $1 AND mcp_session_id = $2 AND sequence > $3 \
+          WHERE tenant_id = $1 AND mcp_session_id = $2 AND sequence > $3 AND user_id = $5 \
           ORDER BY sequence ASC LIMIT $4",
     )
     .bind(req.tenant_id)
     .bind(&req.mcp_session_id)
     .bind(req.after_sequence)
     .bind(req.limit.clamp(1, REPLAY_MAX_EVENTS))
+    .bind(req.user_id)
     .fetch_all(db.conn())
     .await
     {

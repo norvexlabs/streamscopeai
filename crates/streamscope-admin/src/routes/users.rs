@@ -19,7 +19,7 @@ use super::analytics::DEFAULT_USAGE_DAYS;
 use super::key_lifecycle::{self, DeletionResponse, DryRunQuery};
 use super::workspaces::WorkspaceRole;
 use super::{
-    ApiError, ApiErrorCode, ApiErrorResponse, PageQuery,
+    ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery,
     SpendTotal, TotalPage, WindowWorkspacesQuery,
 };
 use crate::db::tenant::TenantConn;
@@ -492,8 +492,7 @@ pub async fn update_user(
         r#"UPDATE users SET
             email = COALESCE($2, email),
             display_name = CASE WHEN $3 THEN $4 ELSE display_name END,
-            password_hash = COALESCE($5, password_hash),
-            is_active = COALESCE($6, is_active)
+            is_active = COALESCE($5, is_active)
         WHERE id = $1
         RETURNING id, email, display_name, tenant_id, is_active, created_at"#,
     )
@@ -501,7 +500,6 @@ pub async fn update_user(
     .bind(req.email.as_deref())
     .bind(req.display_name.is_some()) // flag: was display_name provided (value OR explicit null)?
     .bind(req.display_name.clone().flatten())
-    .bind(password_hash.as_deref())
     .bind(req.is_active)
     .fetch_optional(&mut *tx)
     .await
@@ -523,8 +521,8 @@ pub async fn update_user(
         super::admin_auth::sync_email_rename(&mut tx, row.tenant_id, &b.email, &row.email).await?;
     }
 
-    // Synced password (one identity ⇒ one credential): write to the sibling
-    // console admin row too. Uses the updated email so a same-call rename stays
+    // Synced password (one identity ⇒ one credential): the one writer of both
+    // rows, which also ends the identity's sign-ins. Uses the updated email so a same-call rename stays
     // consistent.
     if let Some(hash) = &password_hash {
         super::admin_auth::sync_password_for_email(&mut tx, row.tenant_id, &row.email, hash).await?;
@@ -586,6 +584,43 @@ pub async fn update_user(
 
 
     Ok(Json(row))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/users/{id}/actions/sign-out",
+    tag = "Users",
+    params(("id" = Uuid, Path, description = "User ID")),
+    responses(
+        (status = 200, description = "Console, portal, CLI and MCP sign-ins ended; keys kept", body = ActionResponse),
+        (status = 404, description = "User not found", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn sign_out_user(
+    mut db: TenantConn,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ActionResponse>, ApiError> {
+    let tenant_id = db.tenant_uuid();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("sign out user: {e}");
+        ApiError::internal("failed to sign the user out")
+    };
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    let found: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+    let Some(email) = found else {
+        return Err(ApiError::not_found("user not found", ApiErrorCode::UserNotFound));
+    };
+    // The person, not the row: a lost computer may hold a console session too.
+    super::admin_auth::end_sign_ins(&mut tx, tenant_id, &email).await?;
+    tx.commit().await.map_err(failed)?;
+    Ok(Json(ActionResponse::ok().with_message("Signed out everywhere.")))
 }
 
 #[utoipa::path(
@@ -684,6 +719,12 @@ pub async fn delete_user(
         tracing::error!("delete user begin: {e}");
         ApiError::internal("failed to delete user")
     })?;
+    // The user's row first, as every writer of their sign-ins takes it before the
+    // tokens and keys below (`cli_oauth::lock_subject`).
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await.map_err(|e| {
+        tracing::error!("delete user: lock: {e}");
+        ApiError::internal("failed to delete user")
+    })?;
 
     // Lock the subject FIRST, and do not remove this.
     //
@@ -760,6 +801,20 @@ pub async fn delete_user(
 
     // Workspace memberships and per-(workspace, user) rate-limit overrides drop
     // via `ON DELETE CASCADE` on `user_id` when the user row is deleted below.
+
+    // The keys they made for others, before that was recorded by kind, name them
+    // alone, and that reference goes with the row: keep what it said.
+    sqlx::query(
+        "UPDATE api_keys SET minted_by = 'manager' \
+          WHERE minted_by_user_id = $1 AND user_id <> $1 AND minted_by IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!("delete user: keep key origin: {e}");
+        ApiError::internal("failed to delete user")
+    })?;
 
     // Delete user.
     let result = sqlx::query("DELETE FROM users WHERE id = $1")

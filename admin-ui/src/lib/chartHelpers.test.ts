@@ -3,7 +3,6 @@ import {
   chartHasValue,
   chartYMax,
   niceMax,
-  niceMaxWithMidpoint,
   niceStep,
   niceTicks,
   referencesInReach,
@@ -91,13 +90,6 @@ describe('count axes', () => {
     expect(niceTicks(niceMax(12, 4, true), 4, true)).toEqual([0, 5, 10, 15]);
     // The positive control: an axis of fractions keeps its fine steps.
     expect(niceTicks(niceMax(1))).toEqual([0, 0.5, 1]);
-  });
-  it('a three-label axis has a nice, whole midpoint', () => {
-    for (const [max, top] of [[5, 10], [1, 2], [12, 20], [3, 4]] as const) {
-      const t = niceMaxWithMidpoint(max, true);
-      expect(t).toBe(top);
-      expect(Number.isInteger(t / 2)).toBe(true);
-    }
   });
 });
 

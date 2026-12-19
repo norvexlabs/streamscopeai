@@ -46,6 +46,7 @@ use streamscope_core::auth::{TenantRequestCtx, UserContext};
 use streamscope_core::config::mcp::McpVirtualServer;
 use streamscope_core::error::{AppError, AuthError};
 use streamscope_core::mcp::sse_events::McpSseEventRecord;
+use streamscope_core::mcp::tokens::DecodedSession;
 use streamscope_core::proxy::AppState;
 use streamscope_core::proxy::outcome::{McpMethod, OutcomeCell, Reason};
 use uuid::Uuid;
@@ -268,9 +269,21 @@ pub struct McpRouterState {
 pub struct AuthCtx {
     pub tenant_id: Uuid,
     pub workspace_id: Uuid,
+    /// Who the request is recorded as. Never a key to stored or live state —
+    /// that is `account`.
     pub user_id: Uuid,
+    /// Whose connected accounts, handshakes and streams the request uses
+    /// ([`UserContext::mcp_account`]).
+    pub account: Uuid,
     pub key_id: Option<Uuid>,
+    /// Where the request came from.
+    pub provenance: streamscope_core::auth::provenance::Provenance,
     pub virtual_server_id: Uuid,
+    /// The upstream whose session the client's `Mcp-Session-Id` is; `None` when
+    /// the request named none.
+    pub session_upstream: Option<Uuid>,
+    /// [`Identity::conversation_id`], for the rows of events no request carries.
+    pub conversation_id: Option<String>,
     pub oauth_state: Arc<OauthState>,
     pub rotation_sink: Option<Arc<dyn RotationSink>>,
     pub mcp_config: streamscope_core::config::mcp::McpConfig,
@@ -380,6 +393,17 @@ pub struct AuthCtx {
 }
 
 impl AuthCtx {
+    /// The session id to present to `upstream_id` within the client's session:
+    /// the one that upstream issued. Another upstream's id is never sent to it.
+    /// On a replica that did not serve `initialize`, only the upstream the
+    /// client's id names has one.
+    fn upstream_session(&self, session_id: Option<&str>, upstream_id: Uuid) -> Option<String> {
+        let sid = session_id.filter(|s| !s.is_empty())?;
+        self.session_map
+            .upstream_session(self.tenant_id, self.account, sid, upstream_id)
+            .or_else(|| (self.session_upstream == Some(upstream_id)).then(|| sid.to_string()))
+    }
+
     /// What an MRTR retry may carry to `upstream_id`.
     ///
     /// Checks the id rather than trusting the presence of the field: a
@@ -518,6 +542,12 @@ pub(crate) fn upstream_error_to_jsonrpc(err: &UpstreamError, sign_ins_url: Optio
             AnsweredCode::gateway(MCP_USER_CREDENTIAL_MISSING),
             format!("this MCP server needs you to sign in first — {}", where_to("sign in")),
         ),
+        UpstreamError::KeyMadeByOther => (
+            AnsweredCode::gateway(MCP_USER_CREDENTIAL_MISSING),
+            "this MCP server uses your own account, and this key was created for you by someone else — \
+             create a key yourself in the portal and use that one"
+                .to_string(),
+        ),
         UpstreamError::UserCredentialExpired => (
             AnsweredCode::gateway(MCP_USER_CREDENTIAL_EXPIRED),
             format!(
@@ -580,6 +610,10 @@ struct Identity {
     /// `None` until the headers are read, and when nothing names one.
     app_id: Option<String>,
     detection_method: Option<String>,
+    /// The conversation this request belongs to, when the client names one in
+    /// `X-Session-Id` as it does on its model calls. A label for the audit
+    /// trail only, inside the caller's own user.
+    conversation_id: Option<String>,
 }
 
 /// Resolve the VS addressed by `slug` and assert the key's workspace permits
@@ -682,9 +716,95 @@ impl Identity {
             declared_protocol_version: None,
             app_id: None,
             detection_method: None,
+            conversation_id: None,
+        }
+    }
+
+    /// The session an audit row of this request is grouped under: the
+    /// conversation the client named, else its MCP session. Hashed with the
+    /// user, never the key — see `session_id_from_client`.
+    fn audit_session_id(&self, mcp_session_id: Option<&str>) -> Option<Uuid> {
+        let raw = self.conversation_id.as_deref().or(mcp_session_id)?;
+        Some(streamscope_core::proxy::content::session_id_from_client(raw, self.tenant_id, self.user_id))
+    }
+
+    /// The account, where it is not the user.
+    fn stream_account(&self) -> Option<Uuid> {
+        Some(self.user.mcp_account()).filter(|a| *a != self.user_id)
+    }
+
+    fn session_owner(&self) -> SessionOwner {
+        SessionOwner {
+            tenant_id: self.tenant_id,
+            account: self.user.mcp_account(),
+            virtual_server_id: self.virtual_server_id,
         }
     }
 }
+
+/// Who a client's MCP session belongs to: an account, on one virtual server.
+#[derive(Clone, Copy)]
+struct SessionOwner {
+    tenant_id: Uuid,
+    account: Uuid,
+    virtual_server_id: Uuid,
+}
+
+impl SessionOwner {
+    /// The caller's own MCP session behind the `Mcp-Session-Id` they sent;
+    /// `None` for an id this gateway did not issue to this account on this
+    /// virtual server.
+    ///
+    /// **Invariant: no client-supplied id goes past this.** Everything after
+    /// it — the upstream's header, the per-upstream session map, the reverse
+    /// path — addresses a session by the id found here, so a guessed or copied
+    /// one reaches nobody else's.
+    fn open(&self, sent: &str) -> Option<DecodedSession> {
+        streamscope_core::mcp::tokens::decode_session_id(sent).ok().filter(|s| {
+            s.tenant_id == self.tenant_id
+                && s.account == self.account
+                && s.virtual_server_id == self.virtual_server_id
+        })
+    }
+
+    /// The `Mcp-Session-Id` a response gives the client: the signed name of the
+    /// session `upstream_id` just opened for them.
+    ///
+    /// Only a request that named no session is given one. An upstream may
+    /// repeat its id on every reply, and a client that adopts whatever a reply
+    /// carries would move from the session it opened to that of whichever
+    /// upstream answered last.
+    ///
+    /// Never for a modern client: that revision has no session ids, and the
+    /// value would be the gateway's own upstream session.
+    ///
+    /// Every response that can carry the header takes it from here: the
+    /// one-shot dispatch, the streaming path's JSON arm and its SSE arm.
+    fn issue(
+        &self,
+        downstream_is_modern: bool,
+        named: Option<&str>,
+        upstream_session_id: Option<&str>,
+        upstream_id: Option<Uuid>,
+    ) -> Option<String> {
+        if downstream_is_modern || named.is_some() {
+            return None;
+        }
+        streamscope_core::mcp::tokens::encode_session_id(&DecodedSession {
+            tenant_id: self.tenant_id,
+            account: self.account,
+            virtual_server_id: self.virtual_server_id,
+            upstream_id: upstream_id?,
+            upstream_session_id: upstream_session_id.filter(|s| !s.is_empty())?.to_string(),
+        })
+        .inspect_err(|e| tracing::error!("MCP session id not issued: {e}"))
+        .ok()
+    }
+}
+
+/// What a client is told about an `Mcp-Session-Id` that names no session of
+/// theirs. With the 404 the specification gives it, a client starts a new one.
+const SESSION_NOT_FOUND: &str = "session not found: send `initialize` again to start a new one";
 
 pub(crate) fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     let value = headers.get("authorization")?.to_str().ok()?;
@@ -1124,6 +1244,7 @@ async fn serve_get_channel(
                 Some(audit_detail),
                 status,
                 Reason::of_error(&e),
+                e.refused_caller(),
             )
             .await;
             return resp;
@@ -1147,6 +1268,10 @@ async fn serve_get_channel(
             );
         }
     };
+    if mcp_session_id.as_deref().is_some_and(|sent| !sent.is_empty() && identity.session_owner().open(sent).is_none()) {
+        streamscope_core::proxy::outcome::report(Reason::BadRequest);
+        return error_response(StatusCode::NOT_FOUND, RpcId::Null, INVALID_REQUEST, SESSION_NOT_FOUND);
+    }
     // The channel follows the POST path's mount rules: a server whose client
     // sends its own Authorization is reached on `/fwd` only, and a
     // pass-through key listens only where it may call.
@@ -1204,7 +1329,7 @@ async fn serve_get_channel(
             match streamscope_core::mcp::tokens::decode_event_id(id, ttl) {
                 Ok(decoded)
                     if decoded.tenant_id == identity.tenant_id
-                        && decoded.user_id == identity.user_id =>
+                        && decoded.user_id == identity.user.mcp_account() =>
                 {
                     Some(decoded)
                 }
@@ -1232,7 +1357,7 @@ async fn serve_get_channel(
     // past "best-effort live tail" semantics.
     let mut bus_rx = state.mcp.event_bus.subscribe(
         identity.tenant_id,
-        identity.user_id,
+        identity.user.mcp_account(),
         identity.virtual_server_id,
     );
     let downstream_capacity = crate::settings::proxy_settings()
@@ -1254,6 +1379,7 @@ async fn serve_get_channel(
     let edge_token = std::env::var("EDGE_TOKEN").unwrap_or_default();
     let replay_target_for_task = replay_target.clone();
     let request_id_for_replay = request_id;
+    let replay_user = identity.user.mcp_account();
     // Clone the shutdown token into the spawned task so SIGTERM races
     // bus events + keepalive in the select loop below.
     let shutdown_token = state.mcp.shutdown_token.clone();
@@ -1266,6 +1392,7 @@ async fn serve_get_channel(
             let url = format!("{admin_api_url}/api/v2/edge/mcp-sse-replay");
             let body = streamscope_edge_api::replay::ReplayRequest {
                 tenant_id: target.tenant_id,
+                user_id: replay_user,
                 mcp_session_id: target.mcp_session_id.clone(),
                 after_sequence: target.sequence as i64,
                 limit: replay_limit,
@@ -1482,6 +1609,7 @@ pub async fn mcp_handler(
                 Some(audit_detail),
                 status,
                 Reason::of_error(&e),
+                e.refused_caller(),
             )
             .await;
             return resp;
@@ -1570,6 +1698,7 @@ pub async fn mcp_fwd_handler(
                 Some(audit_detail),
                 status,
                 Reason::of_error(&e),
+                e.refused_caller(),
             )
             .await;
             return resp;
@@ -1625,6 +1754,20 @@ async fn handle_authenticated_request(
     );
     identity.app_id = attribution.app_id;
     identity.detection_method = attribution.detection_method;
+    identity.conversation_id = req_headers_for_attribution
+        .get("x-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    // From here on `mcp_session_id` is the upstream's own id, from the signed
+    // one the client sent. An id that is not the caller's is refused once the
+    // method is known: `initialize` opens a session, so what it sends is moot.
+    let sent_session_id = mcp_session_id.filter(|s| !s.is_empty());
+    let session = sent_session_id.as_deref().and_then(|sent| identity.session_owner().open(sent));
+    let session_refused = sent_session_id.is_some() && session.is_none();
+    let mcp_session_id = session.as_ref().map(|s| s.upstream_session_id.clone());
 
     // Read body once. Over the size cap, or not received within the body
     // deadline, the refusal is audited like any other: the caller is known.
@@ -1846,6 +1989,43 @@ async fn handle_authenticated_request(
         return resp;
     }
 
+    let opens_session = classify_method(&request.method) == McpScope::Initialize;
+    if session_refused && !opens_session {
+        streamscope_core::proxy::outcome::report(Reason::BadRequest);
+        let resp = error_response(
+            StatusCode::NOT_FOUND,
+            request.id.clone().unwrap_or(RpcId::Null),
+            INVALID_REQUEST,
+            SESSION_NOT_FOUND,
+        );
+        emit_audit(
+            &state,
+            &identity,
+            request_id,
+            &slug,
+            Some(virtual_server.id),
+            None,
+            request.method.clone(),
+            None,
+            None,
+            None,
+            Some(AnsweredCode::gateway(INVALID_REQUEST)),
+            Some(SESSION_NOT_FOUND.to_string()),
+            started,
+            Instant::now(),
+            request_bytes,
+            0,
+            user_agent.clone(),
+            None,
+            StatusCode::NOT_FOUND,
+            None,
+        )
+        .await;
+        return resp;
+    }
+    let (session, mcp_session_id) = if opens_session { (None, None) } else { (session, mcp_session_id) };
+    let session_upstream = session.map(|s| s.upstream_id);
+
     // Per-user RPM / TPM — same checks as the LLM proxy. A bucket with no
     // configured cap short-circuits inside the check, so these always run and
     // enforce iff a workspace/user cap is set (mirrors `proxy::mod`).
@@ -1943,7 +2123,11 @@ async fn handle_authenticated_request(
         tenant_id: identity.tenant_id,
         workspace_id: identity.user.workspace_id,
         user_id: identity.user_id,
+        account: identity.user.mcp_account(),
+        session_upstream,
+        conversation_id: identity.conversation_id.clone(),
         key_id: identity.key_id,
+        provenance: identity.user.provenance,
         virtual_server_id: virtual_server.id,
         oauth_state: state.mcp.oauth_state.clone(),
         rotation_sink: state.mcp.rotation_sink.clone(),
@@ -1965,7 +2149,7 @@ async fn handle_authenticated_request(
             modern_meta.as_ref(),
             &state.mcp.session_map,
             identity.tenant_id,
-            identity.user_id,
+            identity.user.mcp_account(),
         ),
         // A client response, a notification, `server/discover` and
         // `subscriptions/listen` are none of them an MRTR retry, so there is
@@ -2274,7 +2458,11 @@ async fn handle_authenticated_request(
         tenant_id: identity.tenant_id,
         workspace_id: identity.user.workspace_id,
         user_id: identity.user_id,
+        account: identity.user.mcp_account(),
+        session_upstream,
+        conversation_id: identity.conversation_id.clone(),
         key_id: identity.key_id,
+        provenance: identity.user.provenance,
         virtual_server_id: virtual_server.id,
         oauth_state: state.mcp.oauth_state.clone(),
         rotation_sink: state.mcp.rotation_sink.clone(),
@@ -2296,7 +2484,7 @@ async fn handle_authenticated_request(
             modern_meta.as_ref(),
             &state.mcp.session_map,
             identity.tenant_id,
-            identity.user_id,
+            identity.user.mcp_account(),
         ),
         mrtr_upstream: mrtr_upstream.clone(),
         client_params_digest: streamscope_core::mcp::tokens::digest_request_params(
@@ -2412,8 +2600,12 @@ async fn handle_authenticated_request(
         Response::builder()
             .status(status)
             .header("Content-Type", "application/json"),
-        response_session_id.as_ref(),
-        era.is_modern(),
+        identity.session_owner().issue(
+            era.is_modern(),
+            mcp_session_id.as_deref(),
+            response_session_id.as_deref(),
+            upstream_id,
+        ),
     );
     let resp = resp
         .body(Body::from(body_bytes))
@@ -2429,7 +2621,7 @@ async fn handle_authenticated_request(
     if let Some(sid) = response_session_id.as_deref()
         && upstream_id.is_some()
     {
-        state.mcp.session_map.upsert(identity.tenant_id, sid);
+        state.mcp.session_map.upsert(identity.tenant_id, identity.user.mcp_account(), sid);
         // On `initialize` the upstream's `result.protocolVersion` is the
         // negotiated version; stash it so subsequent `mcp_audit` rows can
         // attribute traffic by spec revision. `upsert` preserves an existing
@@ -2444,7 +2636,7 @@ async fn handle_authenticated_request(
             state
                 .mcp
                 .session_map
-                .set_protocol_version(identity.tenant_id, sid, pv);
+                .set_protocol_version(identity.tenant_id, identity.user.mcp_account(), sid, pv);
         }
     }
 
@@ -2763,7 +2955,7 @@ async fn handle_method_streaming(
             Some(h) => Some(h.protocol_version.clone()),
             None => mcp_session_id
                 .as_deref()
-                .and_then(|ds| state.mcp.session_map.protocol_version(identity.tenant_id, ds)),
+                .and_then(|ds| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), ds)),
         }
     };
 
@@ -2775,14 +2967,7 @@ async fn handle_method_streaming(
     } else {
         match &modern_handshake {
             Some(h) => h.session_id.clone(),
-            None => match mcp_session_id.as_deref() {
-                Some(ds) if !ds.is_empty() => state
-                    .mcp
-                    .session_map
-                    .upstream_session(identity.tenant_id, ds, upstream.id)
-                    .or_else(|| Some(ds.to_string())),
-                _ => None,
-            },
+            None => auth.upstream_session(mcp_session_id.as_deref(), upstream.id),
         }
     };
     let effective_sid = upstream_sid_owned.as_deref();
@@ -2895,7 +3080,7 @@ async fn handle_method_streaming(
             if let Some(sid) = session_for_pin.as_deref() {
                 // Touch the entry so a follow-up `set_protocol_version` lands.
                 // Reverse-path routing rides the `ssrid.…` token.
-                state.mcp.session_map.upsert(identity.tenant_id, sid);
+                state.mcp.session_map.upsert(identity.tenant_id, identity.user.mcp_account(), sid);
             }
             // Record any upstream-side session-id refresh so the next
             // request lands on the right upstream session (Bug 1 fix).
@@ -2906,6 +3091,7 @@ async fn handle_method_streaming(
             {
                 state.mcp.session_map.set_upstream_session(
                     identity.tenant_id,
+                    identity.user.mcp_account(),
                     ds,
                     upstream.id,
                     new_sid,
@@ -2951,8 +3137,12 @@ async fn handle_method_streaming(
                 Response::builder()
                     .status(status)
                     .header("Content-Type", "application/json"),
-                response_session_id.as_ref(),
-                auth.era.is_modern(),
+                identity.session_owner().issue(
+                    auth.era.is_modern(),
+                    mcp_session_id.as_deref(),
+                    response_session_id.as_deref(),
+                    Some(upstream.id),
+                ),
             );
             let resp = builder
                 .body(Body::from(body_bytes))
@@ -2983,7 +3173,7 @@ async fn handle_method_streaming(
             if let Some(sid) = session_for_pin.as_deref() {
                 // Touch the entry so a follow-up `set_protocol_version` lands.
                 // Reverse-path routing rides the `ssrid.…` token.
-                state.mcp.session_map.upsert(identity.tenant_id, sid);
+                state.mcp.session_map.upsert(identity.tenant_id, identity.user.mcp_account(), sid);
             }
             // Record any upstream-side session-id refresh so the next
             // request lands on the right upstream session (Bug 1 fix).
@@ -2994,6 +3184,7 @@ async fn handle_method_streaming(
             {
                 state.mcp.session_map.set_upstream_session(
                     identity.tenant_id,
+                    identity.user.mcp_account(),
                     ds,
                     upstream.id,
                     new_sid,
@@ -3010,7 +3201,7 @@ async fn handle_method_streaming(
                 client_capabilities: meta.client_capabilities.clone(),
                 input_responses: modern::InputResponses::parse(request.params.as_ref()),
                 tenant_id: identity.tenant_id,
-                user_id: identity.user_id,
+                user_id: identity.user.mcp_account(),
                 virtual_server_id,
                 method: method.clone(),
                 params_digest: streamscope_core::mcp::tokens::digest_request_params(
@@ -3578,14 +3769,14 @@ fn verify_request_state(
 
     let expected_digest = streamscope_core::mcp::tokens::digest_request_params(params);
     if decoded.tenant_id != identity.tenant_id
-        || decoded.user_id != identity.user_id
+        || decoded.user_id != identity.user.mcp_account()
         || decoded.virtual_server_id != virtual_server_id
         || decoded.method != method
         || decoded.params_digest != expected_digest
     {
         tracing::warn!(
             tenant_matches = decoded.tenant_id == identity.tenant_id,
-            user_matches = decoded.user_id == identity.user_id,
+            user_matches = decoded.user_id == identity.user.mcp_account(),
             vs_matches = decoded.virtual_server_id == virtual_server_id,
             method_matches = decoded.method == method,
             "MCP MRTR: requestState presented on a request it was not minted for"
@@ -3672,7 +3863,13 @@ fn stream_method_response(
     let request_params_for_audit = original_request.params.clone();
     let state_for_task = state.clone();
     let slug_for_task = slug.clone();
-    let response_session_id_for_header = response_session_id.clone();
+    // `mrtr` is built only for a modern client, so its presence IS the era here.
+    let session_id_for_header = identity.session_owner().issue(
+        mrtr.is_some(),
+        inbound_session_id.as_deref(),
+        response_session_id.as_deref(),
+        Some(upstream.id),
+    );
     let response_session_id_for_task = response_session_id.clone();
     let dispatch_started = Instant::now();
 
@@ -3681,10 +3878,6 @@ fn stream_method_response(
     // graceful shutdown waits on the tracker before draining the audit
     // writers so the row is never lost.
     let audit_tracker = state.app.audit_task_tracker.clone();
-    // `mrtr` is constructed only for a modern client (from `modern_meta`), so
-    // its presence IS the era here. Captured before the pump task takes
-    // ownership, because the response builder below runs after the spawn.
-    let downstream_is_modern = mrtr.is_some();
     // The request ends when this pump has reported how: it holds the outcome
     // until its audit row is written.
     let request_end = OutcomeCell::current();
@@ -3831,7 +4024,7 @@ fn stream_method_response(
                     upstream.id,
                     sid,
                     identity.tenant_id,
-                    identity.user_id,
+                    identity.user.mcp_account(),
                 )
             {
                 audit_id_override = Some(virt.original_id);
@@ -3934,7 +4127,7 @@ fn stream_method_response(
                     .next(identity.tenant_id, sid);
                 match streamscope_core::mcp::tokens::encode_event_id(
                     identity.tenant_id,
-                    identity.user_id,
+                    identity.user.mcp_account(),
                     sid,
                     seq,
                 ) {
@@ -4065,7 +4258,7 @@ fn stream_method_response(
             if publish_to_bus {
                 state_for_task.mcp.event_bus.publish(
                     identity.tenant_id,
-                    identity.user_id,
+                    identity.user.mcp_account(),
                     virtual_server_id,
                     UserEvent(bus_bytes),
                 );
@@ -4080,7 +4273,8 @@ fn stream_method_response(
             {
                 let record = streamscope_core::mcp::sse_events::McpSseEventRecord {
                     tenant_id: identity.tenant_id,
-                    user_id: identity.user_id,
+                    // Whose stream it is, not who is billed: replay asks for it so.
+                    user_id: identity.user.mcp_account(),
                     mcp_session_id: sid,
                     virtual_server_id: Some(virtual_server_id),
                     event_id,
@@ -4274,12 +4468,7 @@ fn stream_method_response(
         let transform_diff = serde_json::Value::Object(diff);
         let total_ms = started.elapsed().as_millis() as u64;
         let upstream_ms = dispatch_started.elapsed().as_millis() as u64;
-        let session_id_hashed = inbound_session_id.as_ref().map(|raw| {
-            // user_id (not key_id) — see `session_id_from_client` doc.
-            streamscope_core::proxy::content::session_id_from_client(
-                raw, identity.tenant_id, identity.user_id,
-            )
-        });
+        let session_id_hashed = identity.audit_session_id(inbound_session_id.as_deref());
         let pump_session_for_pv = inbound_session_id
             .as_deref()
             .or(response_session_id_for_task.as_deref());
@@ -4288,7 +4477,7 @@ fn stream_method_response(
                 state_for_task
                     .mcp
                     .session_map
-                    .protocol_version(identity.tenant_id, sid)
+                    .protocol_version(identity.tenant_id, identity.user.mcp_account(), sid)
             })
             .or_else(|| identity.declared_protocol_version.clone());
         let (rpc_err, rpc_err_msg) = match had_error {
@@ -4304,6 +4493,8 @@ fn stream_method_response(
             workspace_id: identity.user.workspace_id,
             user_id: identity.user_id,
             key_id: identity.key_id,
+            provenance: identity.user.provenance.record(),
+            stream_account: identity.stream_account(),
             app_id: policy_app_id.clone(),
             session_id: session_id_hashed,
             user_agent: user_agent.clone(),
@@ -4366,11 +4557,7 @@ fn stream_method_response(
         .status(StatusCode::OK)
         .header("Content-Type", "text/event-stream")
         .header("Cache-Control", "no-cache");
-    let builder = stamp_session_id(
-        builder,
-        response_session_id_for_header.as_ref(),
-        downstream_is_modern,
-    );
+    let builder = stamp_session_id(builder, session_id_for_header);
     builder.body(body).unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
@@ -4391,7 +4578,7 @@ async fn emit_server_initiated_audit(
 ) {
     let pv = mcp_session_id
         .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, sid))
+        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
     emit_server_initiated_audit_to(
         &state.mcp.mcp_audit_tx,
@@ -4399,10 +4586,12 @@ async fn emit_server_initiated_audit(
         identity.user.workspace_id,
         identity.user_id,
         identity.key_id,
+        identity.stream_account(),
         virtual_server_id,
         upstream_id,
         method,
         rpc_id,
+        identity.audit_session_id(mcp_session_id.as_deref()),
         mcp_session_id,
         pv,
         request_id_virtualized,
@@ -4425,19 +4614,17 @@ async fn emit_server_initiated_audit_to(
     workspace_id: Uuid,
     user_id: Uuid,
     key_id: Option<Uuid>,
+    stream_account: Option<Uuid>,
     virtual_server_id: Uuid,
     upstream_id: Uuid,
     method: &str,
     rpc_id: &serde_json::Value,
+    session_id_hashed: Option<Uuid>,
     mcp_session_id: Option<String>,
     protocol_version: Option<String>,
     request_id_virtualized: bool,
 ) {
     let now = chrono::Utc::now();
-    let session_id_hashed = mcp_session_id.as_ref().map(|raw| {
-        // user_id (not key_id) — see `session_id_from_client` doc.
-        streamscope_core::proxy::content::session_id_from_client(raw, tenant_id, user_id)
-    });
     let mut diff = serde_json::Map::new();
     diff.insert(
         "mcp_server_initiated".into(),
@@ -4462,6 +4649,9 @@ async fn emit_server_initiated_audit_to(
         workspace_id,
         user_id,
         key_id,
+        // An event the upstream sent: no request, so no run.
+        provenance: None,
+        stream_account,
         app_id: None,
         session_id: session_id_hashed,
         user_agent: None,
@@ -4537,7 +4727,14 @@ async fn maybe_intercept_sampling(
     // back to the upstream, (b) the audit signal, and (c) the rpc error code
     // (None on success).
     let outcome =
-        super::sampling::try_intercept(state, intercept, &ev.data, &original_rpc_id, session_for_audit)
+        super::sampling::try_intercept(
+            state,
+            intercept,
+            &ev.data,
+            &original_rpc_id,
+            // The paired model call joins the conversation this request is in.
+            identity.conversation_id.as_deref().or(session_for_audit),
+        )
             .await;
 
     // POST the synthesized JSON-RPC response back to the upstream. This
@@ -4597,16 +4794,10 @@ async fn emit_sampling_intercept_audit(
     use streamscope_core::audit::badge::AuditBadge;
 
     let now = chrono::Utc::now();
-    let session_id_hashed = mcp_session_id.as_ref().map(|raw| {
-        streamscope_core::proxy::content::session_id_from_client(
-            raw,
-            identity.tenant_id,
-            identity.user_id,
-        )
-    });
+    let session_id_hashed = identity.audit_session_id(mcp_session_id.as_deref());
     let pv = mcp_session_id
         .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, sid))
+        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
 
     let mut diff = serde_json::Map::new();
@@ -4621,6 +4812,8 @@ async fn emit_sampling_intercept_audit(
         workspace_id: identity.user.workspace_id,
         user_id: identity.user_id,
         key_id: identity.key_id,
+        provenance: identity.user.provenance.record(),
+        stream_account: identity.stream_account(),
         app_id: identity.app_id.clone(),
         session_id: session_id_hashed,
         user_agent: None,
@@ -4686,7 +4879,7 @@ async fn emit_list_changed_audit(
 ) {
     let pv = mcp_session_id
         .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, sid))
+        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
     emit_list_changed_audit_to(
         &state.mcp.mcp_audit_tx,
@@ -4694,9 +4887,11 @@ async fn emit_list_changed_audit(
         identity.user.workspace_id,
         identity.user_id,
         identity.key_id,
+        identity.stream_account(),
         virtual_server_id,
         upstream_id,
         which,
+        identity.audit_session_id(mcp_session_id.as_deref()),
         mcp_session_id,
         pv,
     )
@@ -4712,17 +4907,15 @@ async fn emit_list_changed_audit_to(
     workspace_id: Uuid,
     user_id: Uuid,
     key_id: Option<Uuid>,
+    stream_account: Option<Uuid>,
     virtual_server_id: Uuid,
     upstream_id: Uuid,
     which: super::multiplex::ListChangedKind,
+    session_id_hashed: Option<Uuid>,
     mcp_session_id: Option<String>,
     protocol_version: Option<String>,
 ) {
     let now = chrono::Utc::now();
-    let session_id_hashed = mcp_session_id.as_ref().map(|raw| {
-        // user_id (not key_id) — see `session_id_from_client` doc.
-        streamscope_core::proxy::content::session_id_from_client(raw, tenant_id, user_id)
-    });
     let mut diff = serde_json::Map::new();
     diff.insert(
         "mcp_list_changed".into(),
@@ -4741,6 +4934,9 @@ async fn emit_list_changed_audit_to(
         workspace_id,
         user_id,
         key_id,
+        // An event the upstream sent: no request, so no run.
+        provenance: None,
+        stream_account,
         app_id: None,
         session_id: session_id_hashed,
         user_agent: None,
@@ -4789,7 +4985,7 @@ async fn emit_elicitation_complete_audit(
 ) {
     let pv = mcp_session_id
         .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, sid))
+        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
     emit_elicitation_complete_audit_to(
         &state.mcp.mcp_audit_tx,
@@ -4797,9 +4993,11 @@ async fn emit_elicitation_complete_audit(
         identity.user.workspace_id,
         identity.user_id,
         identity.key_id,
+        identity.stream_account(),
         virtual_server_id,
         upstream_id,
         elicitation_id,
+        identity.audit_session_id(mcp_session_id.as_deref()),
         mcp_session_id,
         pv,
     )
@@ -4813,16 +5011,15 @@ async fn emit_elicitation_complete_audit_to(
     workspace_id: Uuid,
     user_id: Uuid,
     key_id: Option<Uuid>,
+    stream_account: Option<Uuid>,
     virtual_server_id: Uuid,
     upstream_id: Uuid,
     elicitation_id: Option<&str>,
+    session_id_hashed: Option<Uuid>,
     mcp_session_id: Option<String>,
     protocol_version: Option<String>,
 ) {
     let now = chrono::Utc::now();
-    let session_id_hashed = mcp_session_id.as_ref().map(|raw| {
-        streamscope_core::proxy::content::session_id_from_client(raw, tenant_id, user_id)
-    });
     let mut diff = serde_json::Map::new();
     diff.insert(
         "mcp_elicitation_complete".into(),
@@ -4837,6 +5034,9 @@ async fn emit_elicitation_complete_audit_to(
         workspace_id,
         user_id,
         key_id,
+        // An event the upstream sent: no request, so no run.
+        provenance: None,
+        stream_account,
         app_id: None,
         session_id: session_id_hashed,
         user_agent: None,
@@ -4994,7 +5194,7 @@ async fn handle_client_response(
     // member's `ssrid.…` from a shared log and drive their reverse-path. The
     // VS-membership check below is defense-in-depth — identity equality is
     // strictly stronger (one identity binds to one VS at auth time).
-    if decoded.tenant_id != identity.tenant_id || decoded.user_id != identity.user_id {
+    if decoded.tenant_id != identity.tenant_id || decoded.user_id != identity.user.mcp_account() {
         let resp = error_response(
             StatusCode::UNAUTHORIZED,
             response.id.clone(),
@@ -5403,7 +5603,7 @@ async fn dispatch(
             if let Some(upstream) = upstreams.iter().find(|u| u.id == route.upstream_server_id)
                 && let Err(e @ UpstreamError::ClientHeaderMissing(_)) = auth.inputs_memo.resolve_quiet(
                     upstream,
-                    auth.mcp_config.user_inputs(auth.user_id, upstream.id),
+                    auth.mcp_config.user_inputs(auth.account, upstream.id),
                     &auth.client_inputs,
                 )
             {
@@ -5417,7 +5617,6 @@ async fn dispatch(
             // Forward to the first route; merge `capabilities` from every
             // upstream that responds successfully.
             let mut per_caps: Vec<serde_json::Value> = Vec::new();
-            let mut response_session_id: Option<String> = None;
             let mut first_response_value: Option<serde_json::Value> = None;
             let mut authoritative_upstream: Option<Uuid> = None;
             // (upstream_id, upstream_session_id) — used to populate the
@@ -5469,7 +5668,6 @@ async fn dispatch(
                             if first_response_value.is_none() {
                                 first_response_value = Some(result.clone());
                                 authoritative_upstream = Some(upstream.id);
-                                response_session_id = sid;
                             }
                         }
                     }
@@ -5486,15 +5684,17 @@ async fn dispatch(
                 }
             }
 
-            // Bug 1 fix: populate the per-upstream session-id map keyed by
-            // the *downstream* session-id (which equals the first upstream's
-            // sid — that's what the proxy stamps on its response to the
-            // agent). On subsequent fan-out calls, `call_cached` looks up
-            // each upstream's own session-id by this key.
+            // The client's session is named after the first upstream that opened
+            // one — a leader may keep none. Every upstream's own id is filed under
+            // that name, where `AuthCtx::upstream_session` finds it.
+            let named = per_upstream_sids.first().cloned();
+            let response_session_id = named.as_ref().map(|(_, sid)| sid.clone());
+            let authoritative_upstream = named.map(|(upstream, _)| upstream).or(authoritative_upstream);
             if let Some(ds_sid) = response_session_id.as_deref() {
                 for (upstream_id, sid) in &per_upstream_sids {
                     auth.session_map.set_upstream_session(
                         auth.tenant_id,
+                        auth.account,
                         ds_sid,
                         *upstream_id,
                         sid,
@@ -6057,7 +6257,7 @@ async fn dispatch(
                     .and_then(|v| v.as_str())
                 {
                     auth.session_map
-                        .set_log_level(auth.tenant_id, auth.user_id, level);
+                        .set_log_level(auth.tenant_id, auth.account, level);
                 }
                 Ok((
                     JsonRpcResponse::ok(request_id, serde_json::json!({})),
@@ -6278,28 +6478,14 @@ fn relayed_error_data(
     }
 }
 
-/// Stamp the upstream's `Mcp-Session-Id` onto a downstream response — for a
-/// **legacy client only**.
-///
-/// MCP 2026-07-28 § Earlier Streamable HTTP Revisions: a modern server neither
-/// mints nor echoes session ids. The value here is the *gateway's own* upstream
-/// session — for a modern client the gateway opened that connection itself, so
-/// echoing it both breaks the revision and discloses internal routing state the
-/// client has no business seeing and no way to use.
-///
-/// Every response that can carry the header goes through this one function, on
-/// purpose. There are three such egress points (the one-shot dispatch, the
-/// streaming path's JSON arm, and its SSE arm) and they are far apart in this
-/// file; applying the rule at two of them and forgetting the third is exactly
-/// how this was wrong before.
+/// `builder` with the session id [`SessionOwner::issue`] gave, if any.
 fn stamp_session_id(
     builder: axum::http::response::Builder,
-    session_id: Option<&String>,
-    downstream_is_modern: bool,
+    session_id: Option<String>,
 ) -> axum::http::response::Builder {
     match session_id {
-        Some(sid) if !downstream_is_modern => builder.header("Mcp-Session-Id", sid),
-        _ => builder,
+        Some(sid) => builder.header("Mcp-Session-Id", sid),
+        None => builder,
     }
 }
 
@@ -6966,7 +7152,7 @@ async fn handle_modern_subscriptions_listen(
 
     let mut bus_rx = state.mcp.event_bus.subscribe(
         identity.tenant_id,
-        identity.user_id,
+        identity.user.mcp_account(),
         virtual_server.id,
     );
 
@@ -7005,7 +7191,7 @@ async fn handle_modern_subscriptions_listen(
         .iter()
         .map(|r| super::upstream_listen::ListenerKey {
             tenant_id: identity.tenant_id,
-            user_id: identity.user_id,
+            user_id: identity.user.mcp_account(),
             virtual_server_id: virtual_server.id,
             upstream_id: r.upstream_server_id,
             route_prefix: r.prefix.clone(),
@@ -7134,18 +7320,35 @@ async fn resolve_upstream_auth(
     auth: &AuthCtx,
     upstream: &streamscope_core::config::mcp::McpUpstreamServer,
 ) -> Result<UpstreamAuth, upstream::UpstreamError> {
+    account_auth(auth, upstream).await.map_err(|e| match e {
+        // Connecting an account would not help this key: it has none of its
+        // own, so the answer names the key instead.
+        UpstreamError::UserInputsMissing | UpstreamError::UserCredentialMissing
+            if auth.account != auth.user_id =>
+        {
+            UpstreamError::KeyMadeByOther
+        }
+        e => e,
+    })
+}
+
+/// [`resolve_upstream_auth`] for the request's own account.
+async fn account_auth(
+    auth: &AuthCtx,
+    upstream: &streamscope_core::config::mcp::McpUpstreamServer,
+) -> Result<UpstreamAuth, upstream::UpstreamError> {
     use streamscope_core::config::mcp::McpAuthMode;
     let mut upstream_auth = auth.inputs_memo.resolve(
         upstream,
-        auth.mcp_config.user_inputs(auth.user_id, upstream.id),
+        auth.mcp_config.user_inputs(auth.account, upstream.id),
         &auth.client_inputs,
     )?;
     if upstream.auth_mode == McpAuthMode::PerUserOauth {
-        let snapshot = auth.mcp_config.user_credential(auth.user_id, upstream.id);
+        let snapshot = auth.mcp_config.user_credential(auth.account, upstream.id);
         let token = oauth::resolve_user_bearer(
             &auth.oauth_state,
             auth.tenant_id,
-            auth.user_id,
+            auth.account,
             upstream,
             snapshot,
             auth.rotation_sink.as_ref(),
@@ -7413,7 +7616,7 @@ async fn resolve_upstream_support(
             // call, whichever era the first request turns out to want.
             auth.session_map.set_handshake(
                 auth.tenant_id,
-                auth.user_id,
+                auth.account,
                 upstream.id,
                 inputs_key(auth, upstream),
                 super::session::UpstreamHandshake::modern(
@@ -7499,8 +7702,8 @@ async fn resolve_upstream_era(
 fn inputs_key(auth: &AuthCtx, upstream: &streamscope_core::config::mcp::McpUpstreamServer) -> u64 {
     super::upstream_auth::inputs_fingerprint(
         upstream,
-        auth.mcp_config.user_inputs(auth.user_id, upstream.id),
-        auth.mcp_config.user_credential(auth.user_id, upstream.id),
+        auth.mcp_config.user_inputs(auth.account, upstream.id),
+        auth.mcp_config.user_credential(auth.account, upstream.id),
         &auth.client_inputs,
     )
 }
@@ -7532,7 +7735,7 @@ async fn ensure_upstream_connection(
     if super::virtual_servers::is_internal(upstream) {
         if let Some(h) = auth.session_map.handshake(
             auth.tenant_id,
-            auth.user_id,
+            auth.account,
             upstream.id,
             inputs_key(auth, upstream),
             modern::UpstreamEra::Legacy,
@@ -7559,7 +7762,7 @@ async fn ensure_upstream_connection(
             .unwrap_or_else(|| serde_json::json!({}));
         return Ok(auth.session_map.set_handshake(
             auth.tenant_id,
-            auth.user_id,
+            auth.account,
             upstream.id,
             inputs_key(auth, upstream),
             super::session::UpstreamHandshake::legacy(
@@ -7578,7 +7781,7 @@ async fn ensure_upstream_connection(
     let era = resolve_upstream_era(auth, upstream).await?;
     if let Some(h) = auth
         .session_map
-        .handshake(auth.tenant_id, auth.user_id, upstream.id, inputs_key(auth, upstream), era)
+        .handshake(auth.tenant_id, auth.account, upstream.id, inputs_key(auth, upstream), era)
     {
         return Ok(h);
     }
@@ -7587,7 +7790,7 @@ async fn ensure_upstream_connection(
         return match discover_upstream(auth, upstream).await? {
             DiscoverOutcome::Discovered(result) => Ok(auth.session_map.set_handshake(
                 auth.tenant_id,
-                auth.user_id,
+                auth.account,
                 upstream.id,
                 inputs_key(auth, upstream),
                 super::session::UpstreamHandshake::modern(
@@ -7767,7 +7970,7 @@ async fn legacy_handshake(
 
     Ok(auth.session_map.set_handshake(
         auth.tenant_id,
-        auth.user_id,
+        auth.account,
         upstream.id,
         inputs_key(auth, upstream),
         super::session::UpstreamHandshake::legacy(sid, capabilities, negotiated, instructions),
@@ -7782,7 +7985,7 @@ async fn legacy_handshake(
 /// request carries no session id, and inventing one from client-supplied
 /// bytes would let a tenant member address a sibling's channel.
 fn modern_upstream_channel_key(auth: &AuthCtx) -> String {
-    format!("modern:{}:{}", auth.user_id, auth.virtual_server_id)
+    format!("modern:{}:{}", auth.account, auth.virtual_server_id)
 }
 
 /// Resolve the upstream's era and, where one is needed, the gateway's own
@@ -7847,7 +8050,7 @@ impl ModernUpstreamRelay {
             downstream_era: auth.era.clone(),
             client_capabilities: auth.upstream_client_capabilities.clone(),
             tenant_id: auth.tenant_id,
-            user_id: auth.user_id,
+            user_id: auth.account,
             virtual_server_id: auth.virtual_server_id,
             upstream_id: upstream.id,
             method: method.to_string(),
@@ -8333,7 +8536,7 @@ async fn call_cached(
     let negotiated_version: Option<String> = match &modern_handshake {
         Some(h) => Some(h.protocol_version.clone()),
         None => mcp_session_id
-            .and_then(|ds| auth.session_map.protocol_version(auth.tenant_id, ds)),
+            .and_then(|ds| auth.session_map.protocol_version(auth.tenant_id, auth.account, ds)),
     };
 
     let upstream_sid_owned: Option<String> = match &modern_handshake {
@@ -8342,13 +8545,7 @@ async fn call_cached(
         // handler drops the header), and MUST NOT be consulted even if it
         // were not — a modern server neither mints nor echoes session ids.
         Some(h) => h.session_id.clone(),
-        None => match mcp_session_id {
-            Some(ds) if !ds.is_empty() => auth
-                .session_map
-                .upstream_session(auth.tenant_id, ds, upstream.id)
-                .or_else(|| Some(ds.to_string())),
-            _ => None,
-        },
+        None => auth.upstream_session(mcp_session_id, upstream.id),
     };
     let effective_sid = upstream_sid_owned.as_deref();
 
@@ -8415,7 +8612,7 @@ fn record_upstream_session(
             }
             auth.session_map.set_handshake(
                 auth.tenant_id,
-                auth.user_id,
+                auth.account,
                 upstream.id,
                 inputs_key(auth, upstream),
                 super::session::UpstreamHandshake::legacy(
@@ -8429,7 +8626,7 @@ fn record_upstream_session(
         None => {
             if let Some(ds) = mcp_session_id.filter(|s| !s.is_empty()) {
                 auth.session_map
-                    .set_upstream_session(auth.tenant_id, ds, upstream.id, new_sid);
+                    .set_upstream_session(auth.tenant_id, auth.account, ds, upstream.id, new_sid);
             }
         }
     }
@@ -8472,7 +8669,7 @@ fn note_lost_upstream_session(
     // nothing an upstream could tell us it has forgotten.
     auth.session_map.forget_handshake(
         auth.tenant_id,
-        auth.user_id,
+        auth.account,
         upstream.id,
         modern::UpstreamEra::Legacy,
     );
@@ -8525,7 +8722,7 @@ async fn dispatch_legacy_sse(
 
     let key = super::legacy_sse::SessionKey {
         tenant_id: auth.tenant_id,
-        user_id: auth.user_id,
+        user_id: auth.account,
         upstream_id: upstream.id,
         agent_session_id: agent_session_id.clone(),
     };
@@ -8538,6 +8735,10 @@ async fn dispatch_legacy_sse(
         tenant_id: auth.tenant_id,
         workspace_id: auth.workspace_id,
         user_id: auth.user_id,
+        account: auth.account,
+        // A modern client's channel is shared by all its conversations
+        // (`modern_upstream_channel_key`), so it belongs to none of them.
+        conversation_id: auth.conversation_id.clone().filter(|_| !auth.era.is_modern()),
         key_id: auth.key_id,
         virtual_server_id: auth.virtual_server_id,
         upstream_id: upstream.id,
@@ -8665,6 +8866,8 @@ async fn ensure_upstream_listener(
         tenant_id: auth.tenant_id,
         workspace_id: auth.workspace_id,
         user_id: auth.user_id,
+        account: auth.account,
+        conversation_id: None,
         key_id: auth.key_id,
         virtual_server_id: auth.virtual_server_id,
         upstream_id: upstream.id,
@@ -8678,7 +8881,7 @@ async fn ensure_upstream_listener(
 
     let key = super::upstream_listen::ListenerKey {
         tenant_id: auth.tenant_id,
-        user_id: auth.user_id,
+        user_id: auth.account,
         virtual_server_id: auth.virtual_server_id,
         upstream_id: upstream.id,
         route_prefix: route_prefix.to_string(),
@@ -8781,6 +8984,11 @@ pub(crate) struct BusAuditEventSink {
     tenant_id: Uuid,
     workspace_id: Uuid,
     user_id: Uuid,
+    /// Whose stream the events go to ([`AuthCtx::account`]).
+    account: Uuid,
+    /// The conversation of the request that opened the stream, where the stream
+    /// belongs to one client session; `None` for one several may share.
+    conversation_id: Option<String>,
     key_id: Option<Uuid>,
     virtual_server_id: Uuid,
     upstream_id: Uuid,
@@ -8809,7 +9017,7 @@ impl super::legacy_sse::UpstreamEventSink for BusAuditEventSink {
                 self.upstream_id,
                 sid,
                 self.tenant_id,
-                self.user_id,
+                self.account,
             )
         });
         let request_id_virtualized = original_id_opt.is_some();
@@ -8843,7 +9051,7 @@ impl super::legacy_sse::UpstreamEventSink for BusAuditEventSink {
                 let seq = self.sse_seq.next(self.tenant_id, sid);
                 if let Ok(token) = streamscope_core::mcp::tokens::encode_event_id(
                     self.tenant_id,
-                    self.user_id,
+                    self.account,
                     sid,
                     seq,
                 ) {
@@ -8852,7 +9060,7 @@ impl super::legacy_sse::UpstreamEventSink for BusAuditEventSink {
                         format!("event: notification\n{id_line}data: {raw}\n\n").into_bytes();
                     sse_record = Some(streamscope_core::mcp::sse_events::McpSseEventRecord {
                         tenant_id: self.tenant_id,
-                        user_id: self.user_id,
+                        user_id: self.account,
                         mcp_session_id: sid.to_string(),
                         virtual_server_id: Some(self.virtual_server_id),
                         event_id: token,
@@ -8865,7 +9073,7 @@ impl super::legacy_sse::UpstreamEventSink for BusAuditEventSink {
             let frame = format!("event: notification\n{id_line}data: {raw}\n\n");
             self.bus.publish(
                 self.tenant_id,
-                self.user_id,
+                self.account,
                 self.virtual_server_id,
                 UserEvent(bytes::Bytes::from(frame.into_bytes())),
             );
@@ -8968,7 +9176,7 @@ impl BusAuditEventSink {
         request_id_virtualized: bool,
     ) -> McpAuditRecord {
         let now = chrono::Utc::now();
-        let session_id_hashed = self.agent_session_id.as_ref().map(|raw| {
+        let session_id_hashed = self.conversation_id.as_ref().or(self.agent_session_id.as_ref()).map(|raw| {
             // user_id (not key_id) — see `session_id_from_client` doc.
             streamscope_core::proxy::content::session_id_from_client(
                 raw,
@@ -9007,7 +9215,7 @@ impl BusAuditEventSink {
         }
         diff.insert("transport".into(), serde_json::json!("sse"));
         let pv = self.agent_session_id.as_deref().and_then(|sid| {
-            self.session_map.protocol_version(self.tenant_id, sid)
+            self.session_map.protocol_version(self.tenant_id, self.account, sid)
         });
         McpAuditRecord {
             request_id: streamscope_core::ids::mint_request_id(),
@@ -9016,6 +9224,8 @@ impl BusAuditEventSink {
             workspace_id: self.workspace_id,
             user_id: self.user_id,
             key_id: self.key_id,
+            provenance: None,
+            stream_account: Some(self.account).filter(|a| *a != self.user_id),
             app_id: None,
             session_id: session_id_hashed,
             user_agent: None,
@@ -9064,7 +9274,7 @@ fn user_has_credential_for(
     use streamscope_core::config::mcp::McpAuthMode;
     if auth.inputs_memo.lacks_caller_inputs(
         upstream,
-        auth.mcp_config.user_inputs(auth.user_id, upstream.id),
+        auth.mcp_config.user_inputs(auth.account, upstream.id),
         &auth.client_inputs,
     ) {
         return false;
@@ -9075,9 +9285,9 @@ fn user_has_credential_for(
             .oauth_state
             .lookup(
                 auth.tenant_id,
-                auth.user_id,
+                auth.account,
                 upstream.id,
-                auth.mcp_config.user_credential(auth.user_id, upstream.id),
+                auth.mcp_config.user_credential(auth.account, upstream.id),
             )
             .is_some(),
     }
@@ -9130,6 +9340,11 @@ fn auth_error_for_response(e: &AppError) -> (StatusCode, &'static str, String) {
         AppError::Auth(AuthError::WorkspaceMcpAccessDenied { .. }) => {
             (StatusCode::FORBIDDEN, "forbidden", "workspace access denied")
         }
+        AppError::Auth(AuthError::AttestationRequired(_)) => (
+            StatusCode::FORBIDDEN,
+            "this workspace only accepts requests from a sandboxed run: start your client with `ssai run`",
+            "sandboxed run required",
+        ),
         AppError::Auth(AuthError::MissingHeader) => {
             (StatusCode::UNAUTHORIZED, "unauthorized", "missing authorization")
         }
@@ -9222,17 +9437,21 @@ async fn emit_unauthenticated_audit(
     error_message: Option<String>,
     status: StatusCode,
     reason: Reason,
+    refused: Option<&streamscope_core::error::RefusedCaller>,
 ) {
     let now = chrono::Utc::now();
     let total_ms = started.elapsed().as_millis() as u64;
     let record = McpAuditRecord {
         request_id,
         timestamp: now,
-        tenant_id: streamscope_core::config::TenantId::SYSTEM.0,
-        // SYSTEM-tenant audit (no customer workspace).
-        workspace_id: Uuid::nil(),
-        user_id: Uuid::nil(),
-        key_id: None,
+        // SYSTEM-tenant audit (no customer workspace), but for a caller who
+        // was known and refused for where the request comes from.
+        tenant_id: refused.map_or(streamscope_core::config::TenantId::SYSTEM.0, |r| r.tenant_id),
+        workspace_id: refused.map_or(Uuid::nil(), |r| r.workspace_id),
+        user_id: refused.map_or(Uuid::nil(), |r| r.user_id),
+        key_id: refused.and_then(|r| r.key_id),
+        provenance: refused.and_then(|_| streamscope_core::auth::provenance::Provenance::Unattested.record()),
+        stream_account: None,
         app_id: None,
         session_id: None,
         user_agent,
@@ -9581,14 +9800,7 @@ async fn emit_audit_with_policy(
     let total_ms = started.elapsed().as_millis() as u64;
     let upstream_ms = dispatch_started.elapsed().as_millis() as u64;
 
-    let session_id_hashed = mcp_session_id.as_ref().map(|raw| {
-        // user_id (not key_id) — see `session_id_from_client` doc.
-        streamscope_core::proxy::content::session_id_from_client(
-            raw,
-            identity.tenant_id,
-            identity.user_id,
-        )
-    });
+    let session_id_hashed = identity.audit_session_id(mcp_session_id.as_deref());
 
     // Negotiated MCP protocol version, captured at `initialize` time and
     // pinned on the session map. Falls back to the spec default when this
@@ -9600,7 +9812,7 @@ async fn emit_audit_with_policy(
     // second-best, and reporting nothing is the worst of the three.
     let protocol_version = mcp_session_id
         .as_deref()
-        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, sid))
+        .and_then(|sid| state.mcp.session_map.protocol_version(identity.tenant_id, identity.user.mcp_account(), sid))
         .or_else(|| identity.declared_protocol_version.clone());
 
     // Build transform_diff from the classification (if any). A bare allow
@@ -9622,6 +9834,8 @@ async fn emit_audit_with_policy(
         workspace_id: identity.user.workspace_id,
         user_id: identity.user_id,
         key_id: identity.key_id,
+        provenance: identity.user.provenance.record(),
+        stream_account: identity.stream_account(),
         // A row whose caller passed none (a refusal, a method the gateway
         // answers itself) carries what the request's headers named.
         app_id: app_id.or_else(|| identity.app_id.clone()),
@@ -9631,7 +9845,12 @@ async fn emit_audit_with_policy(
         detection_method: detection_method.or_else(|| identity.detection_method.clone()),
         latency_total_ms: total_ms,
         status_code: Some(status.as_u16()),
-        error_category: error_code.map(|c| super::jsonrpc::audit_error_category(c).to_string()),
+        // An upstream that refused over HTTP with no JSON-RPC error still failed:
+        // every failing row names a category, which is what the dashboards count.
+        error_category: error_code
+            .map(super::jsonrpc::audit_error_category)
+            .or_else(|| (status.is_client_error() || status.is_server_error()).then_some("upstream"))
+            .map(str::to_string),
         error_detail: error_message.clone(),
         virtual_server_id: vs_id,
         upstream_server_id,
@@ -10069,43 +10288,35 @@ mod tests {
     /// The session header is the gateway's own upstream session id. A modern
     /// server neither mints nor echoes one, and echoing this particular value
     /// additionally discloses internal routing state.
+    /// A client is given a session id once, when it opens the session, and it
+    /// is good for that account on that virtual server alone.
     #[test]
-    fn the_session_header_is_stamped_for_legacy_clients_only() {
-        let sid = "upstream-sid-1".to_string();
+    fn a_session_id_is_issued_once_and_opens_only_for_its_owner() {
+        // SAFETY: every setter in this binary writes the same value.
+        unsafe { std::env::set_var("ENCRYPTION_KEY", "test-mcp-token-secret-very-long") };
+        let upstream = Uuid::new_v4();
+        let owner = SessionOwner { tenant_id: Uuid::new_v4(), account: Uuid::new_v4(), virtual_server_id: Uuid::new_v4() };
+        let sid = owner.issue(false, None, Some("up-1"), Some(upstream)).unwrap();
+        let opened = owner.open(&sid).unwrap();
+        assert_eq!((opened.upstream_id, opened.upstream_session_id.as_str()), (upstream, "up-1"));
 
-        let legacy = stamp_session_id(Response::builder(), Some(&sid), false)
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            legacy.headers().get("Mcp-Session-Id").unwrap(),
-            "upstream-sid-1",
-            "a legacy client must keep the session id it has used for three revisions"
-        );
-
-        let modern = stamp_session_id(Response::builder(), Some(&sid), true)
-            .body(Body::empty())
-            .unwrap();
-        assert!(
-            modern.headers().get("Mcp-Session-Id").is_none(),
-            "a modern client must never receive the gateway's upstream session id"
-        );
-
-        // Absent upstream session: nothing to stamp in either era.
-        for is_modern in [false, true] {
-            let none = stamp_session_id(Response::builder(), None, is_modern)
-                .body(Body::empty())
-                .unwrap();
-            assert!(none.headers().get("Mcp-Session-Id").is_none());
+        for other in [
+            SessionOwner { tenant_id: Uuid::new_v4(), ..owner },
+            SessionOwner { account: Uuid::new_v4(), ..owner },
+            SessionOwner { virtual_server_id: Uuid::new_v4(), ..owner },
+        ] {
+            assert!(other.open(&sid).is_none());
         }
+        // The upstream's own id, which logs and audit rows show, opens nothing.
+        assert!(owner.open("up-1").is_none());
+
+        assert!(owner.issue(false, Some("up-1"), Some("up-2"), Some(upstream)).is_none(), "a session is kept");
+        assert!(owner.issue(true, None, Some("up-1"), Some(upstream)).is_none(), "a modern client has none");
+        assert!(owner.issue(false, None, None, Some(upstream)).is_none());
+        assert!(owner.issue(false, None, Some(""), Some(upstream)).is_none());
+        assert!(owner.issue(false, None, Some("up-1"), None).is_none());
     }
 
-    /// An upstream's answer records its JSON-RPC error, else a `tools/call`
-    /// result's own failure (`isError`, the audit-only -32510) — each text
-    /// bounded and stripped of the request's secrets — and nothing for a
-    /// success or for `isError` on a method that has none. A streamed event
-    /// is read the same, only when it is the final response (no `method`,
-    /// an `id`, a null one included); a notification or a server request
-    /// records nothing.
     #[test]
     fn an_upstream_answer_records_its_error_or_its_tools_own_failure() {
         let auth = UpstreamAuth::none();

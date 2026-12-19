@@ -49,6 +49,14 @@ export function networkErrorResponse(): Response {
   );
 }
 
+/** The error envelope for an answer the API did not write. A gateway status is
+ *  the API out of reach; another names the status, all there is to say. */
+function foreignResponse({ status, ok }: Response): Response {
+  if (ok || [502, 503, 504].includes(status)) return networkErrorResponse();
+  const error = { code: 'unexpected_response', message: `The server answered with HTTP ${status} and no explanation.` };
+  return new Response(JSON.stringify({ error }), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
 /**
  * `openapi-fetch` middleware mapping a transport-level rejection to
  * {@link networkErrorResponse}.
@@ -59,6 +67,33 @@ export function networkErrorResponse(): Response {
  * request look like an outage and raise a toast the user never caused.
  */
 export const networkErrorMiddleware = {
+  /**
+   * An answer that is not the API's own — a reverse proxy's empty or HTML 502,
+   * a body cut off midway — arrives as `{ error }` like any other failure.
+   * `openapi-fetch` would hand an empty one over as `error: undefined`, which
+   * reads as success without data, and throw on the others.
+   */
+  async onResponse({ response, options }: { response: Response; options?: { parseAs?: string } }): Promise<Response | undefined> {
+    if (response.status === 204 || (response.ok && options?.parseAs && options.parseAs !== 'json')) return undefined;
+    let body: string;
+    try {
+      body = await response.text();
+    } catch (error) {
+      if ((error as { name?: unknown } | null)?.name === 'AbortError') throw error;
+      return networkErrorResponse();
+    }
+    const html = (response.headers.get('Content-Type') ?? '').includes('text/html');
+    if (html || (!response.ok && !body)) return foreignResponse(response);
+    if (response.ok && body) {
+      // Read as JSON by the client, which throws on anything else.
+      try {
+        JSON.parse(body);
+      } catch {
+        return networkErrorResponse();
+      }
+    }
+    return new Response(body, response);
+  },
   onError({ error }: { error: unknown }): Response | undefined {
     // Matched on `name` rather than a constructor: an abort surfaces as a
     // `DOMException` in the browser and in undici, and whether that extends

@@ -28,7 +28,7 @@
 
 {#if consoleScope.workspaceCount > 1}
   <div class="flex items-center gap-2">
-    <span class="text-xs text-(--text-secondary) uppercase tracking-wider">Workspace</span>
+    <span data-scope-caption class="text-xs text-(--text-secondary) uppercase tracking-wider">Workspace</span>
     <SelectInput
       bind:value={consoleScope.workspace}
       aria-label="Workspace scope"

@@ -374,12 +374,12 @@ pub async fn install_sh(
     if targets.is_empty() {
         return Err(cli_unavailable());
     }
-    let origin = request_origin(&headers);
+    let origin = request_origin(&headers)?;
     let target_refs: Vec<(&str, &str)> =
         targets.iter().map(|(n, s)| (*n, s.as_str())).collect();
     let script = render_install_script(&origin, streamscope_core::VERSION, &target_refs);
     Ok((
-        [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+        [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
         script,
     ))
 }
@@ -398,9 +398,9 @@ pub async fn install_ps1(
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let sha = artifact(CLI_TARGET_WINDOWS_X86_64).await?.ok_or_else(cli_unavailable)?.sha256.clone();
-    let script = render_install_ps1(&request_origin(&headers), streamscope_core::VERSION, &sha);
+    let script = render_install_ps1(&request_origin(&headers)?, streamscope_core::VERSION, &sha);
     Ok((
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
         script,
     ))
 }
@@ -425,7 +425,12 @@ fn render_install_ps1(origin: &str, version: &str, sha256: &str) -> String {
 /// hence plaintext) access. The host honours `X-Forwarded-Host` first — the
 /// admin-UI's GET passthrough sets it so a script fetched via the UI origin
 /// also downloads via it.
-fn request_origin(headers: &axum::http::HeaderMap) -> String {
+///
+/// A host is refused unless it is spelled in the characters of a host name, an
+/// IP literal and a port: it is written into a script the user's shell runs, and
+/// a URI authority may hold characters a shell expands (`$`, `(`, `;`). The
+/// script names the origin it was asked through, so it is never cached.
+fn request_origin(headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
     let scheme = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -437,7 +442,10 @@ fn request_origin(headers: &axum::http::HeaderMap) -> String {
         .and_then(|v| v.to_str().ok())
         .filter(|h| !h.is_empty())
         .unwrap_or("localhost");
-    format!("{scheme}://{host}")
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')) {
+        return Err(ApiError::bad_request("the request's host is not a host name or address"));
+    }
+    Ok(format!("{scheme}://{host}"))
 }
 
 /// Map a distribution target to the `uname -s`-`uname -m` pair that selects it
@@ -714,7 +722,7 @@ mod tests {
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, "gw.example.com".parse().unwrap());
         h.insert("x-forwarded-proto", "https".parse().unwrap());
-        assert_eq!(request_origin(&h), "https://gw.example.com");
+        assert_eq!(request_origin(&h).unwrap(), "https://gw.example.com");
     }
 
     #[test]
@@ -723,14 +731,29 @@ mod tests {
         h.insert(header::HOST, "admin-api:9090".parse().unwrap());
         h.insert("x-forwarded-host", "gw.example.com".parse().unwrap());
         h.insert("x-forwarded-proto", "https".parse().unwrap());
-        assert_eq!(request_origin(&h), "https://gw.example.com");
+        assert_eq!(request_origin(&h).unwrap(), "https://gw.example.com");
     }
 
     #[test]
     fn origin_defaults_to_http_when_unproxied() {
         let mut h = axum::http::HeaderMap::new();
         h.insert(header::HOST, "localhost:9090".parse().unwrap());
-        assert_eq!(request_origin(&h), "http://localhost:9090");
+        assert_eq!(request_origin(&h).unwrap(), "http://localhost:9090");
+    }
+
+    #[test]
+    fn an_origin_holds_only_a_host_and_a_port() {
+        let origin = |host: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert("x-forwarded-host", host.parse().unwrap());
+            request_origin(&h)
+        };
+        for host in ["gw.example.com", "gw_1.example.com:8443", "192.0.2.1", "[2001:db8::1]:8443"] {
+            assert_eq!(origin(host).unwrap(), format!("http://{host}"));
+        }
+        for host in ["a$(id)", "a`id`", "a\";id;\"", "a;id", "a'b", "a b", "a\\b", "a/b", "u@h", "a, b", "a%24", "a&b", "a|b"] {
+            assert!(origin(host).is_err(), "{host}");
+        }
     }
 
     #[test]

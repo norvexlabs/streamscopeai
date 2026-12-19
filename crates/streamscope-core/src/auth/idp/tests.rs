@@ -617,6 +617,7 @@ fn a_token_issuer_is_an_absolute_http_url_and_never_ours() {
 fn jwt_shape_is_three_base64url_segments() {
     assert!(is_jwt_shaped(&rs256(&delegated())));
     assert!(!is_jwt_shaped("sk-3vQ8x"));
+    assert!(!is_jwt_shaped(&format!("rk-{}", rs256(&delegated()))), "a run key is a key");
     assert!(!is_jwt_shaped("a.b"));
     assert!(!is_jwt_shaped("a..c"));
     assert!(!is_jwt_shaped("a.b.c.d"));

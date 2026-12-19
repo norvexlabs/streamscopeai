@@ -119,7 +119,7 @@ describe('upstreamAttention', () => {
     const r = upstreamAttention({ ...calm, down: 1, degraded: 2, refused: 14, down_server_id: 'abc' });
     expect(r.severity).toBe('critical');
     expect(r.count).toBe(3);
-    expect(r.subtitle).toBe('1 down · 2 degraded · 14 refused');
+    expect(r.subtitle).toBe('1 down · 2 degraded · 14 refused in the period');
   });
 
   it('opens the one down server, and the fleet when there is not exactly one', () => {

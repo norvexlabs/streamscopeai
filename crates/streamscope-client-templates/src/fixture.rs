@@ -652,6 +652,17 @@ pub fn validate_profile(profile: &ClientProfile) -> Result<(), ProfileInvalid> {
             let companions =
                 crate::companions::companion_files(tmpl, phs).map_err(fail)?;
 
+            // The branches for a workspace that asks for the sandbox: broken only
+            // there, a template would fail at that workspace's provisioning.
+            if observing {
+                for enforced in [false, true] {
+                    let mut asked = phs.clone();
+                    crate::render::set_run_keys(&mut asked, true, enforced, "00000000-0000-0000-0000-000000000000");
+                    crate::render::render(&tmpl.body, tmpl.format, &asked).map_err(fail)?;
+                    crate::companions::companion_files(tmpl, &asked).map_err(fail)?;
+                }
+            }
+
             // A local server may be the only one selected: the same template
             // must render valid output with no gateway server before it (a
             // separator written for "the next gateway item" breaks only then).
@@ -985,6 +996,7 @@ mod tests {
 
     fn companion(path: &str, body: &str) -> CompanionTemplate {
         CompanionTemplate {
+            omit_empty: false,
             path: Some(path.into()),
             project_path: None,
             format: TemplateFormat::Shell,
@@ -2226,6 +2238,120 @@ mod tests {
         }
     }
 
+    /// With run keys on, a client's files still read in their own formats, name
+    /// the run's key where that client reads one, and keep a working key for a
+    /// client started outside a run — but for the ones that ask `ssai run-key`
+    /// each time, which holds none. A spec-OAuth MCP server, where a person
+    /// signs in, is never sent the run's key.
+    #[test]
+    fn run_keys_reach_every_client_and_leave_a_fallback() {
+        // What names the run's key for the model, and for an MCP server. The
+        // clients reading a fixed variable (`""`) change nothing for it.
+        const CLIENTS: &[(&str, &str, &str)] = &[
+            ("claude-code", "ssai run-key claude-code --workspace ws-1", "ssai run-key claude-code --workspace ws-1 --headers"),
+            ("codex", "run-key", "SSAI_MCP_AUTH"),
+            ("opencode", "SSAI_KEY", ""),
+            ("gemini-cli", "", "Bearer ${SSAI_KEY:-<paste-your-api-key-here>}"),
+            ("qwen-code", "", "Bearer $OPENAI_API_KEY"),
+            ("goose", "", "Bearer ${OPENAI_API_KEY}"),
+            ("vibe", "", "api_key_env = \"STREAMSCOPE_API_KEY\""),
+            ("crush", "$(ssai run-key crush --workspace ws-1)", "Bearer $(ssai run-key crush --workspace ws-1)"),
+            ("pi", "!ssai run-key pi --workspace ws-1", "!ssai run-key pi --workspace ws-1 --header"),
+            ("continue", "${{ secrets.SSAI_KEY }}", "Bearer ${{ secrets.SSAI_KEY }}"),
+            ("open-code-review", "ssai run-key open-code-review --workspace ws-1", ""),
+        ];
+        let reads = |format: TemplateFormat, s: &str, ctx: &str| match format {
+            TemplateFormat::Json if s.trim().is_empty() => {}
+            TemplateFormat::Json => drop(serde_json::from_str::<serde_json::Value>(s).unwrap_or_else(|e| panic!("{ctx}: {e}\n{s}"))),
+            TemplateFormat::Yaml => drop(yaml_serde::from_str::<yaml_serde::Value>(s).unwrap_or_else(|e| panic!("{ctx}: {e}\n{s}"))),
+            TemplateFormat::Toml => drop(s.parse::<toml::Table>().unwrap_or_else(|e| panic!("{ctx}: {e}\n{s}"))),
+            TemplateFormat::Shell | TemplateFormat::Text => {}
+        };
+        let files = |t: &crate::types::ClientProfileTemplate, servers: &[BTreeMap<String, Value>], on: bool, enforced: bool, project: bool| {
+            let mut phs = validation_placeholders();
+            phs.insert("forward_auth".into(), Value::Bool(false));
+            phs.insert(crate::render::PROJECT_SCOPE.into(), Value::Bool(project));
+            if t.kind == TemplateKind::Mcp {
+                // As the server renders one: no LLM part, no key of its own.
+                phs.remove("api_key");
+            }
+            crate::render::set_run_keys(&mut phs, on, enforced, "ws-1");
+            phs.insert("mcp_servers".into(), Value::List(servers.to_vec()));
+            let mut out = vec![(t.format, crate::render::render(&t.body, t.format, &phs).expect("renders"))];
+            out.extend(crate::companions::companion_files(t, &phs).expect("companions").into_iter().map(|c| (c.format, c.body)));
+            out
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, profile) in seed_profiles() {
+            let Some((id, model, mcp)) = CLIENTS.iter().find(|(id, _, _)| *id == profile.id) else { continue };
+            for t in profile.templates.iter().filter(|t| matches!(t.kind, TemplateKind::Combined | TemplateKind::Mcp)) {
+                for project in [false, true] {
+                    if project && t.project_filename.is_none() {
+                        continue;
+                    }
+                    let is_static = t.mcp_auth_mode == McpAuthMode::Static;
+                    let servers = [mcp_server_item("fs", is_static)];
+                    for enforced in [false, true] {
+                        let ctx = format!("{id} {} enforced={enforced} project={project}", t.title);
+                        let on = files(t, &servers, true, enforced, project);
+                        on.iter().for_each(|(f, s)| reads(*f, s, &ctx));
+                        let all = on.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+                        // An MCP-only config leaves the developer's own provider alone.
+                        assert!(t.kind == TemplateKind::Mcp || all.contains(model), "{ctx}: no {model}\n{all}");
+                        assert!(!is_static || all.contains(mcp), "{ctx}: no {mcp}\n{all}");
+                        if !matches!(*id, "claude-code" | "crush" | "pi" | "open-code-review") {
+                            // The gateway key as the body holds it, or as the server's own header does.
+                            let Some(Value::List(headers)) = servers[0].get("headers") else { unreachable!() };
+                            let held = headers.iter().any(|h| matches!(h.get("value"), Some(Value::String(v)) if v.starts_with("Bearer ") && all.contains(v.as_str())));
+                            assert!(held || !is_static || all.contains("<paste-your-api-key-here>"), "{ctx}: no fallback\n{all}");
+                        }
+                        if !is_static && !mcp.is_empty() {
+                            assert!(!all.contains(mcp), "{ctx}: a signed-in server is sent the run's key\n{all}");
+                        }
+                        seen.insert(*id);
+                    }
+                    let off = files(t, &servers, false, false, project).into_iter().map(|(_, s)| s).collect::<String>();
+                    assert!(!off.contains("run-key") && !off.contains("SSAI_"), "{id}: run keys off\n{off}");
+                }
+            }
+        }
+        assert_eq!(seen.len(), CLIENTS.len(), "{seen:?}");
+    }
+
+    /// With the mode off, no client is given a file that exists for the run's
+    /// keys alone.
+    #[test]
+    fn a_file_for_the_runs_keys_is_written_only_where_they_are_asked_for() {
+        let profile: ClientProfile =
+            serde_json::from_str(include_str!("../../../seeds/client_profiles/continue.json")).expect("seed");
+        for t in &profile.templates {
+            let files = |on: bool| {
+                let mut phs = validation_placeholders();
+                crate::render::set_run_keys(&mut phs, on, false, "ws-1");
+                crate::companions::companion_files(t, &phs).expect("renders").len()
+            };
+            assert_eq!((files(false), files(true)), (0, 1), "{}", t.title);
+        }
+    }
+
+    /// A template broken only where a workspace asks for the sandbox is refused
+    /// when it is saved, not at that workspace's next provisioning.
+    #[test]
+    fn a_body_broken_only_in_its_run_keys_branch_is_refused() {
+        let body = |comma: &str| {
+            format!(r#"{{ {{{{#if run_keys}}}}"helper": "x"{comma} {{{{/if}}}}"key": "{{{{api_key}}}}", "url": "{{{{base_url}}}}" }}"#)
+        };
+        let validate = |comma: &str| {
+            let json = ClientProfileTemplate { format: TemplateFormat::Json, ..template(TemplateKind::Llm, &body(comma)) };
+            validate_profile(&profile(vec![json]))
+        };
+        assert!(validate(",").is_ok());
+        assert!(matches!(
+            validate(""),
+            Err(ProfileInvalid::Render { .. })
+        ));
+    }
+
     /// Every template that wires MCP servers writes every header of every
     /// server — the gateway key's and each one the client sends itself — where
     /// its client reads a server's headers, in the template's own format: on
@@ -3060,6 +3186,7 @@ mod tests {
         // project config or on another companion's project file, and stays
         // relative to the project.
         let declared = |path: &str, project_path: &str| CompanionTemplate {
+            omit_empty: false,
             project_path: Some(project_path.into()),
             ..companion(path, "B=2\n")
         };

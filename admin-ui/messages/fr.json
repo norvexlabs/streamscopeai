@@ -634,6 +634,7 @@
   "portal_qs_intro": "Connectez vos outils d'IA à la passerelle. La CLI ssai configure en une seule fois tous les outils installés sur votre machine — modèles, serveurs MCP et sa clé ; l'assistant web fournit une configuration à copier-coller pour un outil. Une clé générée par l'assistant va uniquement dans votre presse-papiers, jamais sur la page.",
   "portal_qs_key_only_instructions": "Ce client lit sa clé dans l'environnement, pas dans le fichier de configuration ci-dessus. Copiez-la maintenant et définissez-la comme indiqué dans les instructions — la passerelle ne conserve qu'une empreinte, c'est donc le seul moment où la clé peut être lue.",
   "portal_qs_key_only_title": "Votre clé de passerelle",
+  "portal_qs_key_made_by_other": "Quelqu'un d'autre a créé cette clé pour vous : elle n'utilise pas les comptes que vous avez connectés sous Connexions MCP. Pour ces serveurs, créez une nouvelle clé.",
   "portal_qs_key_standard": "standard",
   "portal_qs_loading": "Chargement…",
   "portal_qs_mcp_only": "Serveurs MCP uniquement",
@@ -784,7 +785,7 @@
   "spend_unit_embedding": "plongements",
   "spend_unit_image_output": "images",
   "spend_unit_input_character": "texte vocal",
-  "spend_unit_input_token": "entrée",
+  "spend_unit_input_token": "entrée hors cache",
   "spend_unit_output_token": "sortie",
   "spend_unit_video_second": "vidéo",
   "spend_unit_web_search_request": "recherche web",
@@ -1275,5 +1276,14 @@
   "session_export_err_disabled": "L'export de session n'est pas autorisé pour vos espaces de travail.",
   "session_export_err_failed": "L'export a échoué.",
   "session_export_err_too_large_metadata": "Cette session est trop volumineuse pour être exportée, même en métadonnées.",
-  "session_export_err_busy": "Trop d'exports sont en cours. Réessayez dans un instant."
+  "session_export_err_busy": "Trop d'exports sont en cours. Réessayez dans un instant.",
+  "badge_help_unattested": "Requête envoyée hors du bac à sable, alors que cet espace de travail le demande. Lancez l'outil avec `ssai run` ; un outil configuré auparavant nécessite d'abord `ssai sync`.",
+  "audit_detail_run": "Exécution",
+  "audit_run_sandbox": "Bac à sable · {tier} · {os}",
+  "audit_run_outside": "Hors du bac à sable",
+  "audit_run_id": "Exécution {id}, déclarée par le ssai du développeur",
+  "portal_qs_sandbox_enforced_title": "Une clé copiée ici est refusée dans cet espace de travail",
+  "portal_qs_sandbox_enforced_body": "Cet espace de travail n'accepte que les requêtes des outils lancés avec ssai run. Utilisez plutôt l'installation par la CLI : elle configure vos outils et chaque exécution reçoit sa propre clé.",
+  "portal_qs_sandbox_observed_title": "Votre administrateur vous demande d'utiliser le bac à sable",
+  "portal_qs_sandbox_observed_body": "Un outil configuré à la main fonctionne, mais ses requêtes sont marquées comme envoyées hors du bac à sable. Avec l'installation par la CLI et ssai run, elles ne le sont pas."
 }

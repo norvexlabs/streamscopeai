@@ -31,6 +31,9 @@ use crate::routes::analytics::{
     load_field_profiles, load_mcp_tool_names, load_risk_rules,
 };
 
+/// How many of the most called tools the inventory lists.
+const MAX_TOOLS: usize = 500;
+
 /// Core tool inventory logic — callable from both HTTP handler and agent code.
 ///
 /// `q` and `risk` narrow only the `tools[]` row list (server-side filter applied
@@ -323,16 +326,21 @@ pub(crate) async fn tool_inventory_impl(
 
     let mut total_blocked: i64 = 0;
     let mut total_not_applied: i64 = 0;
+    let mut total_removed: i64 = 0;
+    let mut total_would_remove: i64 = 0;
     for row in &blocked_rows {
         let name = match &row.tool_name {
             Some(n) if !n.is_empty() => n.clone(),
             _ => continue,
         };
-        // An entry not applied did not stop its call: counted apart.
-        if row.not_applied {
-            total_not_applied += 1;
-        } else {
-            total_blocked += 1;
+        // The headline counts what the per-tool figures do: a call stopped in an
+        // answer, or that would have been, apart from a tool removed from a
+        // request, which made no call.
+        match (row.request_phase, row.not_applied) {
+            (true, true) => total_would_remove += 1,
+            (true, false) => total_removed += 1,
+            (false, true) => total_not_applied += 1,
+            (false, false) => total_blocked += 1,
         }
 
         let agg = tool_aggs.entry(name).or_insert_with(|| ToolAgg {
@@ -375,7 +383,10 @@ pub(crate) async fn tool_inventory_impl(
             }
         }
         agg.sessions.insert(row.session_id);
-        agg.users.insert(row.user_id);
+        // A tool removed from a request was called by no one.
+        if !row.request_phase {
+            agg.users.insert(row.user_id);
+        }
         if let Some(app) = &row.app_id { agg.app_ids.insert(app.clone()); }
         if row.timestamp > agg.last_used { agg.last_used = row.timestamp; }
     }
@@ -470,9 +481,11 @@ pub(crate) async fn tool_inventory_impl(
     // chip the operator just clicked".
     let summary = ToolSummary {
         total_tools: tools.len(),
-        total_calls,
+        total_calls: total_calls + total_blocked,
         blocked_count: total_blocked,
         not_applied_count: total_not_applied,
+        removed_count: total_removed,
+        would_remove_count: total_would_remove,
         safe_count: risk_counts.get("safe").copied().unwrap_or(0),
         caution_count: risk_counts.get("caution").copied().unwrap_or(0),
         danger_count: risk_counts.get("danger").copied().unwrap_or(0),
@@ -496,7 +509,14 @@ pub(crate) async fn tool_inventory_impl(
         Some(ToolRiskFilter::Blocked) => tools.retain(|t| t.blocked_count > 0 || t.removed_count > 0),
         Some(level) => tools.retain(|t| t.risk_level == level.as_str()),
     }
-    tools.truncate(500);
+    // The most called, and past them the ones a call of was dangerous or stopped:
+    // the Tools page orders by risk, and a rare dangerous tool is what it is for.
+    let mut kept = 0;
+    tools.retain(|t| {
+        kept += 1;
+        kept <= MAX_TOOLS || t.danger_count > 0 || t.blocked_count > 0
+    });
+    tools.truncate(2 * MAX_TOOLS);
 
     Ok(ToolInventoryResponse { tools, summary, coverage })
 }

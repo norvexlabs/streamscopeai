@@ -157,6 +157,12 @@ pub struct KeyListItem {
     /// Whether that class is more important than the workspace's — granted by
     /// a tenant admin. `null` for automation keys.
     pub qos_class_elevated: Option<bool>,
+    /// Who made the key: `owner` | `manager` | `admin`. A key made by a manager
+    /// or an administrator never uses its user's connected accounts. `null` when
+    /// not recorded (made before this was) and for automation keys.
+    pub minted_by: Option<String>,
+    /// The device whose CLI sign-in made the key, as that device named itself.
+    pub cli_device_name: Option<String>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -299,9 +305,12 @@ pub async fn create_key(
     )
     .await?;
 
+    // Always 'admin', also when the administrator is the member: a console
+    // account's address proves nothing here, as an administrator can set it. A
+    // member makes their own key in the portal.
     sqlx::query(
-        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, downstream_provider_id, qos_class_id, qos_class_elevated) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, downstream_provider_id, qos_class_id, qos_class_elevated, minted_by) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'admin')",
     )
     .bind(id)
     .bind(db.tenant_uuid())
@@ -378,7 +387,9 @@ fn gateway_select_base(agent_param: &'static str) -> String {
         u.is_active as owner_is_active,
         k.created_at, k.expires_at, k.revoked_at, k.last_used_at,
         k.daily_budget, k.monthly_budget, k.budget_mode,
-        k.qos_class_id, k.qos_class_elevated
+        k.qos_class_id, k.qos_class_elevated,
+        COALESCE(k.minted_by, CASE WHEN k.minted_by_user_id IS NOT NULL THEN 'manager' END) as minted_by,
+        k.cli_device_name
     FROM api_keys k
     JOIN users u ON u.id = k.user_id
     JOIN workspaces w ON w.id = k.workspace_id"#,
@@ -404,7 +415,9 @@ fn automation_select_base(agent_param: &'static str) -> String {
         NULL::double precision as monthly_budget,
         NULL::text as budget_mode,
         NULL::uuid as qos_class_id,
-        NULL::boolean as qos_class_elevated
+        NULL::boolean as qos_class_elevated,
+        NULL::text as minted_by,
+        NULL::text as cli_device_name
     FROM automation_keys k
     JOIN users u ON u.id = k.service_account_id
     LEFT JOIN workspaces w ON w.id = k.workspace_id"#,

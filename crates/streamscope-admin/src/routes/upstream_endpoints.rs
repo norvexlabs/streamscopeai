@@ -875,6 +875,58 @@ fn url_write_error(e: sqlx::Error) -> ApiError {
     ApiError::internal("failed to save the endpoint")
 }
 
+/// Refuse a URL on a host the server's stored key is not yet sent to, unless the
+/// write brings the key again. Read from the rows as they are, so a writer calls
+/// it once more under the server's row lock.
+pub(crate) async fn require_key_at_home(
+    conn: &mut Scoped,
+    server_id: Uuid,
+    url: &str,
+    brings_key: bool,
+) -> Result<(), ApiError> {
+    let (homes, has_key): (Vec<String>, bool) = sqlx::query_as(
+        "SELECT ARRAY(SELECT e.url FROM upstream_server_endpoints e WHERE e.server_id = s.id), \
+                s.encrypted_key IS NOT NULL \
+           FROM upstream_servers s WHERE s.id = $1",
+    )
+    .bind(server_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db_error("failed to read the server's endpoints"))?
+    .unwrap_or_default();
+    super::stored_secret::require_reentry(homes.iter().map(String::as_str), url, has_key, brings_key)
+}
+
+/// The key an endpoint write brings must be the server's: an endpoint has none of
+/// its own.
+fn require_servers_key(facts: &ServerFacts, api_key: Option<&str>) -> Result<bool, ApiError> {
+    use streamscope_core::auth::virtual_key::hash_key;
+    let Some(given) = api_key.filter(|k| !k.is_empty()) else {
+        return Ok(false);
+    };
+    let stored = super::upstreams::decrypt_server_key(facts.encrypted_key.clone())?;
+    // Compared as digests, so the time taken says nothing about the key.
+    if stored.as_deref().map(hash_key) != Some(hash_key(given)) {
+        return Err(ApiError::bad_request(
+            "This is not the server's key. To change the key, edit the server's settings first.",
+        )
+        .code(ApiErrorCode::StoredSecretReentryRequired));
+    }
+    Ok(true)
+}
+
+/// Both for an endpoint's URL, from the server's rows as they are: the key may
+/// have been replaced since it was last looked at.
+async fn require_endpoint_at_home(
+    conn: &mut Scoped,
+    server_id: Uuid,
+    url: &str,
+    api_key: Option<&str>,
+) -> Result<(), ApiError> {
+    let brings_key = require_servers_key(&server_facts(conn, server_id).await?, api_key)?;
+    require_key_at_home(conn, server_id, url, brings_key).await
+}
+
 /// Probe a new endpoint URL the way a server's own URL is probed on save.
 async fn probe_endpoint(facts: &ServerFacts, url: &str) -> Result<(), ApiError> {
     let transport = UpstreamTransport::from_str_relaxed(&facts.transport);
@@ -930,6 +982,9 @@ pub struct CreateEndpointRequest {
     /// Default true.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// The server's key again, needed for a host the server does not use yet.
+    #[serde(default)]
+    pub api_key: Option<String>,
     /// Skip the reachability probe ("Save anyway").
     #[serde(default)]
     pub force: bool,
@@ -960,6 +1015,7 @@ pub async fn create_endpoint(
     refuse_unless_replicable(&facts)?;
     let url = normalize_endpoint_url(&req.url)?;
     let weight = validate_weight(req.weight.unwrap_or(1))?;
+    require_endpoint_at_home(db.conn(), server_id, &url, req.api_key.as_deref()).await?;
     if !req.force {
         crate::custom_ca::refresh_from_conn(db.conn()).await;
         probe_endpoint(&facts, &url).await?;
@@ -968,6 +1024,7 @@ pub async fn create_endpoint(
     let tenant_id = db.tenant_uuid();
     let mut tx = db.conn().begin().await.map_err(db_error("failed to add the endpoint"))?;
     lock_server(&mut tx, server_id).await.map_err(db_error("failed to add the endpoint"))?;
+    require_endpoint_at_home(&mut tx, server_id, &url, req.api_key.as_deref()).await?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO upstream_server_endpoints (tenant_id, server_id, url, weight, enabled, position) \
          VALUES ($1, $2, $3, $4, $5, COALESCE((SELECT MAX(position) + 1 FROM upstream_server_endpoints \
@@ -1041,6 +1098,9 @@ pub struct PatchEndpointRequest {
     #[serde(default, deserialize_with = "crate::routes::double_option::deserialize")]
     #[schema(value_type = Option<i32>)]
     pub waiting_threshold: Option<Option<i32>>,
+    /// The server's key again, needed for a host the server does not use yet.
+    #[serde(default)]
+    pub api_key: Option<String>,
     /// Skip the reachability probe of a new URL.
     #[serde(default)]
     pub force: bool,
@@ -1078,6 +1138,9 @@ pub async fn patch_endpoint(
     }
     let url = req.url.as_deref().map(normalize_endpoint_url).transpose()?;
     let weight = req.weight.map(validate_weight).transpose()?;
+    if let Some(url) = &url {
+        require_endpoint_at_home(db.conn(), server_id, url, req.api_key.as_deref()).await?;
+    }
     if let Some(url) = &url
         && !req.force
     {
@@ -1097,6 +1160,7 @@ pub async fn patch_endpoint(
     if let Some(url) = &url
         && *url != current.url
     {
+        require_endpoint_at_home(&mut tx, server_id, url, req.api_key.as_deref()).await?;
         reset_endpoint_url(&mut tx, endpoint_id, url).await.map_err(url_write_error)?;
     }
     if req.max_in_flight.flatten().is_some_and(|v| v < 1)
@@ -1367,6 +1431,9 @@ pub async fn relearn_server(
 pub struct DiscoverEndpointRequest {
     /// The URL to ask, with this server's credential.
     pub url: String,
+    /// The server's key again, needed for a host the server does not use yet.
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 /// How a model an endpoint listed relates to the server's current models.
@@ -1421,6 +1488,7 @@ pub async fn discover_endpoint(
 ) -> Result<Json<EndpointDiscoveryPreview>, ApiError> {
     let facts = server_facts(db.conn(), server_id).await?;
     let url = normalize_endpoint_url(&req.url)?;
+    require_endpoint_at_home(db.conn(), server_id, &url, req.api_key.as_deref()).await?;
     let existing: BTreeSet<String> =
         sqlx::query_scalar::<_, String>("SELECT upstream_model FROM upstream_models WHERE server_id = $1")
             .bind(server_id)

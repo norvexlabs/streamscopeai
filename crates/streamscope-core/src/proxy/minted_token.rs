@@ -212,7 +212,7 @@ const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A token endpoint answers directly. Following a 3xx would resend the form body
 /// — which IS the credential — to whatever the hop names, so no hop is followed.
-const TOKEN_MAX_REDIRECTS: usize = 0;
+const TOKEN_REDIRECTS: crate::mcp::oauth_http::Redirects = crate::mcp::oauth_http::Redirects::Refuse;
 
 /// What token minting may reach: an internal address only when the platform's
 /// `upstream_token` egress list lists it — a deployment-level decision, never a
@@ -236,7 +236,7 @@ fn token_egress_client(egress: Egress) -> Result<reqwest::Client, AppError> {
     static SLOTS: [Slot; Surface::ALL.len() + 1] = [const { Cached::new() }; Surface::ALL.len() + 1];
     SLOTS[egress_slot(egress)].get_or_try_build_with(egress, crate::tls::trusted_ca, |ca| {
         let s = core_settings();
-        crate::mcp::oauth_http::guarded_egress_builder(egress, TOKEN_MAX_REDIRECTS, ca.as_deref())
+        crate::mcp::oauth_http::guarded_client_builder(egress, TOKEN_REDIRECTS, ca.as_deref())
             .connect_timeout(s.upstream_connect_timeout)
             .timeout(TOKEN_REQUEST_TIMEOUT)
             // No idle connection is kept: a mint is minutes apart per
@@ -500,19 +500,17 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
         ])
         .await;
-        let refused = post_token_form_guarded(
+        let answered = post_token_form_guarded(
             &format!("http://localhost:{port}/token"),
             "the test endpoint",
             &[("client_secret", "s3cr3t")],
             listed(),
         )
         .await
-        .err()
-        .expect("a redirect must not carry the credential to a second hop");
-        assert!(
-            format!("{refused}").contains("could not reach"),
-            "expected the hop to be refused, got: {refused}"
-        );
+        .unwrap_or_else(|e| panic!("the 3xx is the endpoint's answer: {e}"));
+        // The second reply, the 200, was never asked for.
+        assert_eq!(answered.status, reqwest::StatusCode::FOUND);
+        assert!(!MintFailure::from_refusal(answered.status, AppError::Internal("x".into())).is_declined());
         server.abort();
     }
 

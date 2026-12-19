@@ -448,7 +448,8 @@ pub async fn mint_member_key(
 
     // The key is OWNED by the member (`user_id`); `minted_by_user_id` records the
     // manager who provisioned it. Workspace-bound, so it reaches nothing the
-    // member couldn't already reach in this workspace — no escalation.
+    // member couldn't already reach in this workspace — no escalation. A manager's
+    // key for themselves is an owner's.
     let (daily_budget, monthly_budget, budget_mode) = match &body.budget {
         Some(b) => (
             b.daily_budget,
@@ -484,10 +485,10 @@ pub async fn mint_member_key(
 
     sqlx::query(
         r#"INSERT INTO api_keys
-               (id, tenant_id, workspace_id, user_id, minted_by_user_id,
+               (id, tenant_id, workspace_id, user_id, minted_by, minted_by_user_id,
                 key_hash, key_prefix, name, forward_auth, downstream_provider_id, expires_at, created_at,
                 daily_budget, monthly_budget, budget_mode, qos_class_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"#,
+           VALUES ($1, $2, $3, $4, CASE WHEN $4 = $5 THEN 'owner' ELSE 'manager' END, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"#,
     )
     .bind(id)
     .bind(db.tenant_uuid())
@@ -897,6 +898,7 @@ mod workspace_member_tests {
             key_id: key_workspace_id.map(|_| Uuid::from_u128(7)),
             key_workspace_id,
             session_iat: None,
+            cli_login: None,
         };
         // A person is held to membership alone.
         assert!(key_confined_to(&caller(None), other, not_a_member).is_ok());

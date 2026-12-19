@@ -1,6 +1,7 @@
 //! Authentication layer — resolves API keys to [`UserContext`].
 //!
-//! Two key formats, both bound to a `(user, workspace)` pair:
+//! Two key formats, both bound to a `(user, workspace)` pair (a run key, `rk-*`,
+//! is a short-lived stand-in for one `sk-*` key — [`provenance`]):
 //!   * `sk-*` — proxy-issued keys (`forward_auth = false`). The proxy holds the
 //!     upstream credential. Reachable on `/v1/*` (LLM) and `/mcp/<slug>` (MCP);
 //!     the route grammar implies the protocol.
@@ -22,6 +23,7 @@
 
 pub mod idp;
 pub mod member_limits;
+pub mod provenance;
 pub mod virtual_key;
 
 use axum::http::HeaderMap;
@@ -136,9 +138,35 @@ pub struct UserContext {
     /// workspace clamps every key that was not elevated.
     #[serde(default)]
     pub qos_class_elevated: bool,
+    /// Someone other than its user made this key (a manager or an
+    /// administrator), so its first holder may not be the user. It bills and
+    /// audits as the user but never uses what the user stored or has open for
+    /// themselves — see [`Self::mcp_account`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub made_by_other: bool,
+    /// The user is a service account: automation, which a workspace's sandbox
+    /// requirement never asks anything of.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub service_principal: bool,
+    /// Where THIS request comes from. Set per request by
+    /// [`provenance::settle`], never by the configuration.
+    #[serde(skip)]
+    pub provenance: provenance::Provenance,
 }
 
 impl UserContext {
+    /// Whose stored MCP sign-ins and live MCP state this credential uses: the
+    /// user's — or, for a key someone else made, the key's own, which holds no
+    /// stored sign-in and shares no stream. Audit rows and limits name
+    /// `user_id`; everything that reads a connected account, or keys a stream,
+    /// a handshake or a signed token, names this.
+    pub fn mcp_account(&self) -> uuid::Uuid {
+        match self.key_id {
+            Some(key) if self.made_by_other => key,
+            _ => self.user_id,
+        }
+    }
+
     /// Whether this key's workspace may reach MCP virtual server `vs_id` — its
     /// explicit allowlist rows. Every key (the agent included) gates here; there
     /// is no wildcard.
@@ -320,23 +348,45 @@ pub struct TenantRequestCtx {
     pub config: std::sync::Arc<crate::config::TenantConfig>,
 }
 
-/// Authenticate a key against one loaded registry.
+/// Authenticate a key against one loaded registry, and apply its workspace's
+/// sandbox requirement.
 ///
 /// Both key formats (`sk-*`, `vk-*`) flow through the same hash-and-lookup
 /// path; the `forward_auth` discriminator on the resolved [`UserContext`] is
 /// what the route layer enforces via [`authenticate_proxy`] /
 /// [`authenticate_forward`] to keep each format on its mount point.
 pub fn authenticate(bearer: &str, registry: &crate::config::Registry) -> Result<TenantRequestCtx, AppError> {
+    authenticate_on(bearer, registry, None)
+}
+
+/// [`authenticate`] on a mount that takes only pass-through keys
+/// (`Some(true)`), only the others (`Some(false)`), or both. A key on the wrong
+/// mount is refused before its workspace's requirement is read: the answer is
+/// that of a key that does not exist.
+fn authenticate_on(
+    bearer: &str,
+    registry: &crate::config::Registry,
+    pass_through: Option<bool>,
+) -> Result<TenantRequestCtx, AppError> {
+    let invalid = || AppError::Auth(AuthError::InvalidKey(credential_prefix(bearer, 12)));
+    let right_mount = |user: &UserContext| pass_through.is_none_or(|wanted| wanted == user.forward_auth);
+    if streamscope_mcp_auth::run_key::is_run_key(bearer) {
+        let ctx = provenance::authenticate_run_key(bearer, registry, chrono::Utc::now().timestamp())?;
+        return if right_mount(&ctx.user) { Ok(ctx) } else { Err(invalid()) };
+    }
     if !(bearer.starts_with("sk-") || bearer.starts_with("vk-")) {
         return Err(AppError::Auth(AuthError::UnrecognizedFormat(credential_prefix(bearer, 12))));
     }
     let Some((user, config)) = registry.key(&virtual_key::key_digest(bearer)) else {
-        return Err(AppError::Auth(AuthError::InvalidKey(credential_prefix(bearer, 12))));
+        return Err(invalid());
     };
     if user.expires_at.is_some_and(|at| at < chrono::Utc::now()) {
         return Err(AppError::Auth(AuthError::KeyExpired(credential_prefix(bearer, 12))));
     }
-    Ok(TenantRequestCtx { user: UserContext::clone(user), config: config.clone() })
+    if !right_mount(user) {
+        return Err(invalid());
+    }
+    provenance::settle(TenantRequestCtx { user: UserContext::clone(user), config: config.clone() }, None)
 }
 
 /// Authenticate a proxy-issued (`sk-*`, `forward_auth = false`) key.
@@ -345,11 +395,7 @@ pub fn authenticate(bearer: &str, registry: &crate::config::Registry) -> Result<
 /// is rejected with a generic [`AuthError::InvalidKey`] so a probing client
 /// can't distinguish "wrong mount" from "no such key".
 pub fn authenticate_proxy(bearer: &str, registry: &crate::config::Registry) -> Result<TenantRequestCtx, AppError> {
-    let ctx = authenticate(bearer, registry)?;
-    if ctx.user.forward_auth {
-        return Err(AppError::Auth(AuthError::InvalidKey(credential_prefix(bearer, 12))));
-    }
-    Ok(ctx)
+    authenticate_on(bearer, registry, Some(false))
 }
 
 /// Authenticate a forward-auth (`vk-*`, `forward_auth = true`) key.
@@ -357,11 +403,7 @@ pub fn authenticate_proxy(bearer: &str, registry: &crate::config::Registry) -> R
 /// Used by `/fwd/{key}/...`. A proxy-issued `sk-*` key presented here is
 /// rejected with the same generic [`AuthError::InvalidKey`].
 pub fn authenticate_forward(bearer: &str, registry: &crate::config::Registry) -> Result<TenantRequestCtx, AppError> {
-    let ctx = authenticate(bearer, registry)?;
-    if !ctx.user.forward_auth {
-        return Err(AppError::Auth(AuthError::InvalidKey(credential_prefix(bearer, 12))));
-    }
-    Ok(ctx)
+    authenticate_on(bearer, registry, Some(true))
 }
 
 #[cfg(test)]

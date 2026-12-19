@@ -3,18 +3,20 @@
   // Shared chrome for every dashboard stat card — <MetricCard>,
   // <AttentionCard> and <ProtocolCard> differ only in the value row they pass
   // as `children`. Typography is FIXED (never scaled with the card width) and
-  // every text line is single-line with an ellipsis and a hover title
-  // (`STAT_TEXT_FIT`; it wraps instead on a touch screen, which cannot hover),
-  // so a row of cards reads identically on every dashboard. Width is
+  // the label and the value are single-line with an ellipsis and a hover title
+  // (`STAT_TEXT_FIT`; they wrap instead on a touch screen, which cannot hover),
+  // while the lines of figures under them wrap (`STAT_LINE_FIT`), so a row of
+  // cards reads identically on every dashboard and no figure is cut. Width is
   // <MetricGrid>'s job: its minimum card width is sized for this chrome, and it
   // switches the cards to the denser `compact` chrome on a narrow screen.
   import type { Snippet } from 'svelte';
   import IconTile from '#lib/components/IconTile.svelte';
   import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
   import type { IconName, Tone } from '#lib/icons.js';
-  import { STAT_TEXT_FIT, useStatCompact } from '#lib/components/dashboard/statCard.js';
+  import { STAT_LINE_FIT, STAT_TEXT_FIT, useStatCompact } from '#lib/components/dashboard/statCard.js';
   import { page } from '$app/state';
   import { scopeHref } from '#lib/tenant.js';
+  import type { PeriodChange } from '#lib/periodChange.js';
 
   let {
     label,
@@ -25,6 +27,7 @@
     subtitle2,
     href,
     loading = false,
+    change,
     children,
   }: {
     label: string;
@@ -37,6 +40,8 @@
      *  idempotent, so every caller gets a link under its plane's prefix. */
     href?: string;
     loading?: boolean;
+    /** Against the previous period of the same length (`periodChange`). */
+    change?: PeriodChange | null;
     children: Snippet;
   } = $props();
 
@@ -51,6 +56,10 @@
   // unscoped link would arrive without it.
   const scopedHref = $derived(href ? scopeHref(page.params.slug ?? '', page.url.pathname, href) : undefined);
 </script>
+
+<!-- A wrapped line breaks between its parts, never inside one: an amount stays
+     beside what it is of. A part wider than the card still wraps. -->
+{#snippet parts(line: string)}{#each line.split(' · ') as part, i (i)}{i > 0 ? ' · ' : ''}<span class="inline-block max-w-full">{part}</span>{/each}{/snippet}
 
 <svelte:element
   this={scopedHref ? 'a' : 'div'}
@@ -77,9 +86,14 @@
     </div>
     {@render children()}
     <!-- The subtitle line is always reserved so a row of cards stays aligned. -->
-    <p class="min-h-4 mt-1.5 text-xs leading-4 text-(--text-secondary) font-mono {STAT_TEXT_FIT}" title={subtitle}>{subtitle ?? ''}</p>
+    <p class="min-h-4 mt-1.5 text-xs leading-4 text-(--text-secondary) font-mono {STAT_LINE_FIT}" title={subtitle}>{@render parts(subtitle ?? '')}</p>
     {#if subtitle2}
-      <p class="mt-0.5 text-xs leading-4 text-(--text-secondary) font-mono {STAT_TEXT_FIT}" title={subtitle2}>{subtitle2}</p>
+      <p class="mt-0.5 text-xs leading-4 text-(--text-secondary) font-mono {STAT_LINE_FIT}" title={subtitle2}>{@render parts(subtitle2)}</p>
+    {/if}
+    {#if change}
+      <p class="mt-1 text-xs leading-4 text-(--text-tertiary) {STAT_LINE_FIT}" title="{change.text} against the previous period of the same length" data-period-change={change.direction}>
+        <span class="font-mono text-(--text-secondary)">{change.text}</span> vs previous period
+      </p>
     {/if}
   {/if}
 </svelte:element>

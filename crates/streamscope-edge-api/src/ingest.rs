@@ -616,6 +616,7 @@ mod tests {
             encrypted_refresh_token: None,
             expires_at: expires.map(|s| s.parse().unwrap()),
             scope: None,
+            connected_at: None,
         }
     }
 

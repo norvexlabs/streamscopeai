@@ -829,6 +829,7 @@ pub async fn update_mcp_upstream_server(
         oauth_issuer_url: Option<String>,
         oauth_authorization_url: Option<String>,
         oauth_token_url: Option<String>,
+        oauth_revocation_url: Option<String>,
         oauth_client_id: Option<String>,
         has_oauth_client_secret: bool,
     }
@@ -837,7 +838,7 @@ pub async fn update_mcp_upstream_server(
     let existing: ExistingRow = sqlx::query_as::<_, ExistingRow>(
         r#"SELECT built_in, name, auth_mode, upstream_url, transport, remote, url_variables,
                   encrypted_admin_inputs,
-                  oauth_issuer_url, oauth_authorization_url, oauth_token_url, oauth_client_id,
+                  oauth_issuer_url, oauth_authorization_url, oauth_token_url, oauth_revocation_url, oauth_client_id,
                   (encrypted_oauth_client_secret IS NOT NULL) AS has_oauth_client_secret
            FROM mcp_upstream_servers
            WHERE id = $1
@@ -876,6 +877,7 @@ pub async fn update_mcp_upstream_server(
 
     // Validate the oauth shape against the locked-in auth_mode.
     let effective_auth_mode = existing.auth_mode.as_str();
+    let mut oauth_server_moved = false;
     if effective_auth_mode == "per_user_oauth" {
         // Compose (patch ∪ existing) and reject when any required field is
         // empty/missing after the merge. Feed the **raw** `body.oauth_*` values
@@ -907,10 +909,11 @@ pub async fn update_mcp_upstream_server(
         // there was no prior server the credentials could belong to.
         // The issuer NAMES the authorization server; the token URL is where the
         // client secret is actually POSTed (`client_secret_post`, on both the
-        // initial exchange and every refresh). Repointing either one sends the
-        // stored secret somewhere new, so both are guarded — guarding only the
-        // issuer would block the change that renames the server while allowing
-        // the one that redirects the credential.
+        // initial exchange and every refresh), and the revocation URL where it
+        // is POSTed with a user's token on a disconnect. Repointing any of them
+        // sends the stored secret somewhere new, so all are guarded — guarding
+        // only the issuer would block the change that renames the server while
+        // allowing the one that redirects the credential.
         let server_moved = |new: Option<&str>, old: Option<&str>| -> bool {
             match (new, old) {
                 (Some(new), Some(old)) if !old.is_empty() => {
@@ -921,13 +924,24 @@ pub async fn update_mcp_upstream_server(
                 _ => false,
             }
         };
-        if (server_moved(
+        oauth_server_moved = server_moved(
             nonempty_str(body.oauth_issuer_url.as_deref()),
             existing.oauth_issuer_url.as_deref(),
         ) || server_moved(
             nonempty_str(body.oauth_token_url.as_deref()),
             existing.oauth_token_url.as_deref(),
-        ))
+        ) || server_moved(
+            nonempty_str(body.oauth_revocation_url.as_deref()),
+            existing.oauth_revocation_url.as_deref(),
+        ) || (
+            // A first revocation URL has no predecessor, but the credentials do
+            // have a home: it belongs to the server that issues the tokens.
+            existing.oauth_revocation_url.as_deref().is_none_or(str::is_empty)
+                && nonempty_str(body.oauth_revocation_url.as_deref()).is_some_and(|new| {
+                    super::stored_secret::require_reentry(existing.oauth_token_url.as_deref(), new, true, false).is_err()
+                })
+        );
+        if oauth_server_moved
             && (existing.oauth_client_id.is_some() || existing.has_oauth_client_secret)
             // BOTH halves must be replaced, not just the id. Requiring only a
             // new `client_id` would still send the PREVIOUS server's client
@@ -938,7 +952,7 @@ pub async fn update_mcp_upstream_server(
                 || nonempty_str(body.oauth_client_secret.as_deref()).is_none())
         {
             return Err(ApiError::bad_request(
-                "changing oauth_issuer_url or oauth_token_url means changing authorization \
+                "changing oauth_issuer_url, oauth_token_url or oauth_revocation_url means changing authorization \
                  server, and the registered client credentials belong to the previous one — \
                  supply BOTH a new oauth_client_id and a new oauth_client_secret in the same \
                  request (register the client with the new server first)",
@@ -1033,6 +1047,14 @@ pub async fn update_mcp_upstream_server(
     for id in &remove {
         admin_values.remove(id);
     }
+    // A value declared secret stays with the host it was entered for.
+    let keeps_secret = specs.iter().any(|s| {
+        s.filler == Filler::Admin
+            && mcp_inputs::is_secret(&remote, s)
+            && admin_values.contains_key(&s.declared.id)
+            && !set.contains_key(&s.declared.id)
+    });
+    super::stored_secret::require_reentry([existing.upstream_url.as_str()], &upstream_url, keeps_secret, false)?;
     admin_values.extend(set);
     mcp_inputs::require_filled(&specs, Filler::Admin, &admin_values)?;
     if remote_changed {
@@ -1093,15 +1115,25 @@ pub async fn update_mcp_upstream_server(
 
     // A server moved to another origin never receives what users gave the
     // old one: every user's entered values and OAuth tokens are deleted, and
-    // each enters or connects again for the new server.
+    // each enters or connects again for the new server. Changing the
+    // authorization server alone deletes the tokens the previous one issued: a
+    // refresh would hand them to the new one.
     let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin().ascii_serialization());
-    if origin(&upstream_url) != origin(&existing.upstream_url) {
-        for table in ["mcp_user_inputs", "mcp_user_credentials"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE upstream_server_id = $1")))
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(fail)?;
+    let origin_moved = origin(&upstream_url) != origin(&existing.upstream_url);
+    if origin_moved {
+        sqlx::query("DELETE FROM mcp_user_inputs WHERE upstream_server_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(fail)?;
+    }
+    if origin_moved || oauth_server_moved {
+        // A sign-in started at the old server ends with its tokens.
+        for sql in [
+            "DELETE FROM mcp_user_credentials WHERE upstream_server_id = $1",
+            "DELETE FROM mcp_pending_authorizations WHERE upstream_server_id = $1",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *tx).await.map_err(fail)?;
         }
     }
 

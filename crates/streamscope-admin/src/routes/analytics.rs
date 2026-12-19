@@ -108,6 +108,22 @@ impl UsageQuery {
     }
 }
 
+/// The headline totals of one window, beside which a dashboard states how the
+/// selected window changed.
+#[derive(Debug, Clone, Default, Serialize, ToSchema)]
+pub struct PeriodTotals {
+    pub requests: i64,
+    /// Requests that failed: the rows the audit's `error_category=_any` lists.
+    pub errors: i64,
+    /// Distinct users with a request in the window.
+    pub active_users: i64,
+    /// Prompt and completion tokens of the window's model requests.
+    pub tokens: i64,
+    /// What the window's model requests cost; `null` when the window straddles
+    /// a change of the accounting currency.
+    pub spend: Option<SpendTotal>,
+}
+
 #[derive(Serialize, Default, ToSchema)]
 pub struct UsageSummary {
     pub total_requests: i64,
@@ -148,6 +164,10 @@ pub struct UsageSummary {
     pub total_audio_requests: i64,
     pub total_image_requests: i64,
     pub total_video_requests: i64,
+    /// The window of the same length just before; `null` when retention has
+    /// already removed part of it, so a change is never measured against a
+    /// window whose rows are gone.
+    pub previous: Option<PeriodTotals>,
 }
 
 #[utoipa::path(
@@ -186,6 +206,8 @@ pub struct BreakdownQuery {
     pub user_id: Option<Uuid>,
     /// Dimension to group by. Defaults to the model used.
     pub by: Option<BreakdownBy>,
+    /// What the groups are ordered by, largest first. Defaults to `requests`.
+    pub sort_by: Option<BreakdownSort>,
     /// Comma-separated workspace ids to include (UUIDs). Omit for all workspaces.
     #[param(value_type = Option<String>)]
     pub workspace_ids: Option<WorkspaceIds>,
@@ -206,6 +228,15 @@ pub enum BreakdownBy {
     WorkspaceModel,
     Provider,
     App,
+}
+
+/// The figure a usage breakdown is ordered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakdownSort {
+    #[default]
+    Requests,
+    Cost,
 }
 
 impl BreakdownQuery {
@@ -268,6 +299,9 @@ pub struct BreakdownEntry {
     /// dashboard, which is addressed by id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_id: Option<Uuid>,
+    /// The workspace's id, when grouped by `workspace` — the console links to
+    /// its page.
+    pub workspace_id: Option<Uuid>,
     /// The requests `requests` counts, for the dimensions a dashboard links
     /// (user, server, app, model); absent for the others and for a group with
     /// no key to filter on (no user, no model).
@@ -295,7 +329,7 @@ pub async fn usage_breakdown(
     let scope = query.scope();
     let tenant_id = db.tenant_uuid();
     let group_by = query.by.unwrap_or_default();
-    usage::usage_breakdown(db.conn(), tenant_id, start_ts, end_ts, scope, group_by).await.map(Json)
+    usage::usage_breakdown(db.conn(), tenant_id, start_ts, end_ts, scope, group_by, query.sort_by.unwrap_or_default()).await.map(Json)
 }
 
 // --- Tool risk rules (stored in system_settings.tool_rules.rules) ---
@@ -385,6 +419,8 @@ pub struct ToolEntry {
     /// Calls that matched no risk rule.
     pub unknown_count: i64,
     pub session_count: i64,
+    /// The users whose requests called it, stopped calls included; not those
+    /// whose requests policy only removed it from.
     pub user_count: i64,
     pub last_used: chrono::DateTime<chrono::Utc>,
     pub app_ids: Vec<String>,
@@ -427,11 +463,19 @@ pub struct ToolInventoryResponse {
 #[derive(Serialize, ToSchema)]
 pub struct ToolSummary {
     pub total_tools: usize,
+    /// The calls models made: those that ran (`safe` + `caution` + `danger` +
+    /// `unknown`) and those policy stopped (`blocked_count`) — the sum of every
+    /// tool's own calls.
     pub total_calls: i64,
+    /// Calls policy stopped in an answer.
     pub blocked_count: i64,
-    /// Entries policy would have blocked and nothing stopped: not in
-    /// `blocked_count`.
+    /// Calls policy would have stopped and did not: not in `blocked_count`.
     pub not_applied_count: i64,
+    /// Times policy removed a tool from a request: no call was made, so none
+    /// is in `total_calls`.
+    pub removed_count: i64,
+    /// Times policy would have removed a tool from a request and did not.
+    pub would_remove_count: i64,
     pub safe_count: usize,
     pub caution_count: usize,
     pub danger_count: usize,
@@ -455,8 +499,8 @@ pub struct UnprofiledTool {
 pub struct ProfileCoverage {
     /// Calls where `FieldProfileSet::resolve(...)` returned `Some(tool_id)`.
     pub profiled_calls: i64,
-    /// Equals `summary.total_calls` — duplicated here for self-contained
-    /// rendering of the coverage panel.
+    /// The calls that ran, each classified: `summary.total_calls` less the ones
+    /// policy stopped.
     pub total_calls: i64,
     /// Top 10 wire tool names by call count where `tool_id` resolution failed.
     pub top_unprofiled: Vec<UnprofiledTool>,
@@ -1014,6 +1058,9 @@ pub struct ToolCallsQuery {
     pub prompt_id: Option<String>,
     pub virtual_server_id: Option<Uuid>,
     pub upstream_server_id: Option<Uuid>,
+    // ── MCP and web filters ─────────────────────────────────────────────
+    /// One error category, `_any` (every failed call) or `_none`.
+    pub error_category: Option<String>,
     // ── Web-specific filters ───────────────────────────────────────────
     /// `mcp` | `substitution` | `admin_test`.
     pub surface: Option<String>,
@@ -1168,6 +1215,7 @@ pub async fn tool_calls(
         query.resource_uri = q.resource_uri.clone();
         query.resource = q.resource.clone();
         query.prompt_id = q.prompt_id.clone();
+        query.error_category = q.error_category.clone();
         query.virtual_server_id = q.virtual_server_id;
         query.upstream_server_id = q.upstream_server_id;
         query.surface = q.surface.clone();
@@ -2274,7 +2322,7 @@ pub struct ModelErrorEntry {
 #[derive(Serialize, ToSchema)]
 pub struct ErrorAnalytics {
     pub total_errors: i64,
-    /// The failed requests `total_errors` counts, of every kind.
+    /// The failed model requests `total_errors` counts.
     pub drill_down: DrillDown,
     pub by_category: Vec<ErrorCategoryEntry>,
     pub by_status_code: Vec<StatusCodeEntry>,
@@ -2518,9 +2566,23 @@ pub struct EdgeStatsSeries {
     pub buckets: Vec<EdgeStatsBucket>,
 }
 
+/// The gateway's own time on a request (ms), over every edge: percentiles of
+/// the requests themselves, read from the edges' summed histograms. `null`
+/// when no request was measured — an idle hour is not a fast one.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
+pub struct OverheadPercentiles {
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+}
+
 /// Response for the global per-edge stats endpoint.
 #[derive(Serialize, ToSchema)]
 pub struct GlobalEdgeStatsResponse {
+    /// The whole window's, every edge together.
+    pub overhead: Option<OverheadPercentiles>,
+    /// Each bucket's, every edge together, on the axis every series shares.
+    pub overhead_buckets: Vec<Option<OverheadPercentiles>>,
     /// Bucket granularity — `hour` or `day`.
     pub interval: String,
     /// One series per edge node that reported samples in the window.
@@ -2547,6 +2609,27 @@ struct EdgeStatsRow {
     hist_buckets: Option<Vec<i64>>,
 }
 
+/// Add a windowed delta histogram to `sum`, which starts empty; one not shaped
+/// against the shared bounds adds nothing.
+fn add_histogram(sum: &mut Vec<i64>, hist: &[i64]) {
+    if hist.len() != streamscope_core::metrics::OVERHEAD_BUCKET_COUNT {
+        return;
+    }
+    sum.resize(hist.len(), 0);
+    for (total, n) in sum.iter_mut().zip(hist) {
+        *total += (*n).max(0);
+    }
+}
+
+/// The percentiles of a summed histogram; `None` when it counted no request.
+fn overhead_of(hist: Vec<i64>) -> Option<OverheadPercentiles> {
+    if hist.iter().all(|n| *n <= 0) {
+        return None;
+    }
+    let (p50_ms, p95_ms, p99_ms) = overhead_percentiles_ms(&Some(hist));
+    Some(OverheadPercentiles { p50_ms, p95_ms, p99_ms })
+}
+
 /// Interpolate p50/p95/p99 (ms) from a windowed overhead delta histogram.
 /// Returns zeros when the histogram is missing, empty, or (defensively) not
 /// shaped against the shared bounds.
@@ -2562,6 +2645,42 @@ fn overhead_percentiles_ms(hist: &Option<Vec<i64>>) -> (f64, f64, f64) {
         histogram_quantile(&OVERHEAD_BOUNDS_US, &counts, 0.95) / 1000.0,
         histogram_quantile(&OVERHEAD_BOUNDS_US, &counts, 0.99) / 1000.0,
     )
+}
+
+#[cfg(test)]
+mod overhead_tests {
+    use super::*;
+    use streamscope_core::metrics::OVERHEAD_BUCKET_COUNT;
+
+    /// `n` requests in one bucket of the shared histogram.
+    fn requests(bucket: usize, n: i64) -> Vec<i64> {
+        let mut h = vec![0; OVERHEAD_BUCKET_COUNT];
+        h[bucket] = n;
+        h
+    }
+
+    #[test]
+    fn the_fleets_p95_is_read_from_every_request_not_averaged_over_buckets() {
+        // A busy fast hour, and a quiet slow one: 1 request in 1000 is slow.
+        let (fast, slow) = (requests(1, 999), requests(OVERHEAD_BUCKET_COUNT - 2, 1));
+        let mut sum = Vec::new();
+        add_histogram(&mut sum, &fast);
+        add_histogram(&mut sum, &slow);
+        let fleet = overhead_of(sum).unwrap();
+        let (only_fast, only_slow) = (overhead_of(fast).unwrap(), overhead_of(slow).unwrap());
+        assert!(fleet.p95_ms <= only_fast.p99_ms, "{fleet:?} {only_fast:?}");
+        assert!((only_fast.p95_ms + only_slow.p95_ms) / 2.0 > fleet.p95_ms * 2.0);
+    }
+
+    #[test]
+    fn a_window_that_measured_nothing_has_no_latency() {
+        assert_eq!(overhead_of(Vec::new()), None);
+        assert_eq!(overhead_of(vec![0; OVERHEAD_BUCKET_COUNT]), None);
+        // A histogram of another shape is not read against these bounds.
+        let mut sum = Vec::new();
+        add_histogram(&mut sum, &[5, 5]);
+        assert_eq!(overhead_of(sum), None);
+    }
 }
 
 /// One sample's rise of a cumulative audit-loss counter `$cur` over its
@@ -2721,8 +2840,16 @@ pub async fn global_edge_stats(
     // Group buckets per edge.
     let mut by_edge: std::collections::HashMap<Uuid, std::collections::HashMap<DateTime<Utc>, EdgeStatsBucket>> =
         std::collections::HashMap::new();
+    // A percentile is never averaged: the edges' histograms are summed, per
+    // bucket and over the window, and read once.
+    let mut window_hist = Vec::new();
+    let mut bucket_hists: std::collections::HashMap<DateTime<Utc>, Vec<i64>> = std::collections::HashMap::new();
     for r in rows {
         let Some(bucket) = r.bucket else { continue };
+        if let Some(hist) = &r.hist_buckets {
+            add_histogram(&mut window_hist, hist);
+            add_histogram(bucket_hists.entry(bucket).or_default(), hist);
+        }
         let (p50_ms, p95_ms, p99_ms) = overhead_percentiles_ms(&r.hist_buckets);
         by_edge.entry(r.edge_node_id).or_default().insert(
             bucket,
@@ -2778,7 +2905,14 @@ pub async fn global_edge_stats(
         .collect();
     edges.sort_by(|a, b| a.edge_name.cmp(&b.edge_name));
 
-    Ok(Json(GlobalEdgeStatsResponse { interval: interval.to_string(), edges }))
+    let overhead_buckets =
+        axis.iter().map(|ts| bucket_hists.remove(ts).and_then(overhead_of)).collect();
+    Ok(Json(GlobalEdgeStatsResponse {
+        overhead: overhead_of(window_hist),
+        overhead_buckets,
+        interval: interval.to_string(),
+        edges,
+    }))
 }
 
 // --- Media Analytics ---
@@ -2856,6 +2990,8 @@ pub struct MediaUserStat {
     pub audio_requests: i64,
     pub embedding_requests: i64,
     pub video_requests: i64,
+    /// Chat requests that carried a document or a file.
+    pub document_requests: i64,
     /// The media requests `total_requests` counts.
     pub drill_down: Option<DrillDown>,
 }
@@ -3042,16 +3178,28 @@ pub async fn cache_analytics(
 // SQL builder against `MCP_AUDIT_JOIN`. The INNER JOIN to `mcp_audit` makes
 // the `kind='mcp'` filter implicit — no `WHERE g.kind='mcp'` clause needed.
 
-/// Sort dimension for top-N panels. `count` is the default (busiest); `p95`
-/// flips to slowest-by-P95-latency. Honored on every panel — answers "which
-/// X is slowest" for tools, resources, prompts, endpoints, upstreams, users,
-/// apps, and methods alike.
+/// The figure a top-N panel of the MCP, web and A2A dashboards is ordered by,
+/// largest first: `count` (the default, busiest), `p95` (slowest) or `errors`
+/// (the most failures).
 #[derive(Debug, Clone, Copy, Default, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DashboardSortBy {
     #[default]
     Count,
     P95,
+    Errors,
+}
+
+impl DashboardSortBy {
+    /// The leading `ORDER BY` keys over a panel's groups, which name their P95
+    /// `p95_latency_ms`; the caller adds its tiebreaks.
+    pub(crate) fn order_sql(self) -> &'static str {
+        match self {
+            Self::Count => "COUNT(*) DESC",
+            Self::P95 => "p95_latency_ms DESC NULLS LAST",
+            Self::Errors => "COUNT(*) FILTER (WHERE g.error_category IS NOT NULL) DESC, COUNT(*) DESC",
+        }
+    }
 }
 
 /// One row in a top-N MCP dashboard panel.
@@ -3088,6 +3236,9 @@ pub struct McpInvocationCount {
     /// The calls `call_count` counts; absent for a key that names no id.
     #[sqlx(skip)]
     pub drill_down: Option<DrillDown>,
+    /// The failed calls among them; absent when none failed.
+    #[sqlx(skip)]
+    pub errors_drill_down: Option<DrillDown>,
 }
 
 /// Wrapper response for the dashboard panels. `total_calls` lets the UI
@@ -3299,6 +3450,14 @@ pub async fn mcp_dashboard_by_app(
 
 // ── Summary endpoint (6 metric cards) ──
 
+/// A protocol's calls in the window of the same length just before.
+#[derive(Debug, Clone, Copy, Serialize, sqlx::FromRow, ToSchema)]
+pub struct PreviousCalls {
+    pub calls: i64,
+    pub errors: i64,
+    pub unique_users: i64,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct McpDashboardSummaryPrevious {
     pub calls: i64,
@@ -3314,6 +3473,8 @@ pub struct McpDashboardSummary {
     pub sessions: i64,
     pub tool_calls: i64,
     pub errors: i64,
+    /// The failed calls `errors` counts; absent when none failed.
+    pub errors_drill_down: Option<DrillDown>,
     pub p50_latency_ms: f64,
     pub p95_latency_ms: f64,
     pub p99_latency_ms: f64,
@@ -3322,8 +3483,13 @@ pub struct McpDashboardSummary {
     /// Snapshot count of MCP-surface `oauth_issued_tokens WHERE revoked_at IS
     /// NULL AND expires_at > NOW()`. Not period-scoped — always "right now".
     pub live_tokens: i64,
+    /// The sign-ins behind those tokens, each once however many it holds.
+    pub live_sign_ins: i64,
     /// Same metrics for the prior equivalent period (for delta UI).
     pub previous: McpDashboardSummaryPrevious,
+    /// Whether every row of the prior period is still retained: when `false`,
+    /// `previous` counts part of it and is nothing to compare with.
+    pub previous_retained: bool,
 }
 
 #[utoipa::path(
@@ -3399,9 +3565,12 @@ pub struct McpErrorsByMethodRow {
     pub method: String,
     pub error_count: i64,
     /// Most common JSON-RPC `error_code` for this method, when one exists.
-    /// Null when all errors came from the HTTP path (`g.status_code >= 400`)
-    /// without a JSON-RPC error code.
+    /// Null when every failure was an HTTP one, without a JSON-RPC error code.
     pub top_error_code: Option<i32>,
+    /// The failed calls `error_count` counts; absent for a method no list
+    /// filter can name.
+    #[sqlx(skip)]
+    pub drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -3447,6 +3616,8 @@ pub struct WebDashboardQuery {
     pub end: Option<DateTime<Utc>>,
     /// Top-N rows. Default 20, max 100.
     pub limit: Option<i64>,
+    /// What the panels are ordered by. Defaults to `count`.
+    pub sort_by: Option<DashboardSortBy>,
     /// Narrow to one user — admin-side capability, not surfaced in the
     /// dashboard UI but needed for cross-tenant audit drilldowns and
     /// xdist test scoping.
@@ -3476,8 +3647,10 @@ pub struct WebDashboardSummary {
     pub unique_users: i64,
     /// Distinct hostnames seen across `operation='fetch'` rows.
     pub unique_hosts: i64,
-    /// HTTP 4xx/5xx or non-null `error_category`.
+    /// Calls that failed: the rows the audit's `error_category=_any` lists.
     pub errors: i64,
+    /// The failed calls `errors` counts; absent when none failed.
+    pub errors_drill_down: Option<DrillDown>,
     /// Calls where the policy/filter chain prevented full forwarding —
     /// union of `web_blocked`, `web_ssrf_refused`, `web_scheme_refused`,
     /// `web_url_filtered`, `web_all_results_filtered`, `web_rate_limited`.
@@ -3492,6 +3665,9 @@ pub struct WebDashboardSummary {
     pub p99_latency_ms: f64,
     /// `latency_total_ms > 10000`. Feeds the reliability card subtitle.
     pub slow_count: i64,
+    /// The window of the same length just before; `null` when retention has
+    /// already removed part of it.
+    pub previous: Option<PreviousCalls>,
 }
 
 /// One row in a top-N Web dashboard panel.
@@ -3517,6 +3693,8 @@ pub struct WebDashboardItem {
     pub user_id: Option<Uuid>,
     /// The web calls `requests` counts.
     pub drill_down: Option<DrillDown>,
+    /// The failed web calls among them; absent when none failed.
+    pub errors_drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -3653,9 +3831,21 @@ impl CrossQuery {
 
 #[derive(Serialize, ToSchema)]
 pub struct CrossOverview {
+    /// The window's requests of every protocol.
     pub total_requests: i64,
     pub total_sessions: i64,
+    /// Requests that failed: the rows the audit's `error_category=_any` lists.
     pub error_count: i64,
+    /// Distinct users with a request in the window.
+    pub active_users: i64,
+    /// Prompt and completion tokens of the window's model requests.
+    pub total_tokens: i64,
+    /// What the window's model requests cost; `null` when the window straddles
+    /// a change of the accounting currency.
+    pub spend: Option<SpendTotal>,
+    /// The window of the same length just before; `null` when retention has
+    /// already removed part of it.
+    pub previous: Option<PeriodTotals>,
     pub p50_latency_ms: f64,
     pub p95_latency_ms: f64,
     pub p99_latency_ms: f64,
@@ -3689,6 +3879,7 @@ pub struct CrossTimeseriesBucket {
     pub llm_count: i64,
     pub mcp_count: i64,
     pub a2a_count: i64,
+    pub web_count: i64,
     pub error_count: i64,
 }
 
@@ -4542,6 +4733,8 @@ pub struct A2aDashboardQuery {
     pub user_id: Option<Uuid>,
     /// Top-N rows. Default 20, max 100.
     pub limit: Option<i64>,
+    /// What the panels are ordered by. Defaults to `count`.
+    pub sort_by: Option<DashboardSortBy>,
     /// Comma-separated workspace ids to include (UUIDs). Omit for all workspaces.
     #[param(value_type = Option<String>)]
     pub workspace_ids: Option<WorkspaceIds>,
@@ -4570,8 +4763,10 @@ pub struct A2aDashboardSummary {
     /// Distinct A2A conversations (`contextId`).
     pub contexts: i64,
     pub unique_users: i64,
-    /// HTTP 4xx/5xx or a JSON-RPC error code.
+    /// Calls that failed: the rows the audit's `error_category=_any` lists.
     pub errors: i64,
+    /// The failed calls `errors` counts; absent when none failed.
+    pub errors_drill_down: Option<DrillDown>,
     /// Calls tool policy refused before they reached the agent.
     pub blocked: i64,
     /// Calls carrying at least one inline-guardrail finding (either direction).
@@ -4583,6 +4778,9 @@ pub struct A2aDashboardSummary {
     pub p99_latency_ms: f64,
     /// The calls `guardrail_flagged` counts.
     pub guardrail_drill_down: DrillDown,
+    /// The window of the same length just before; `null` when retention has
+    /// already removed part of it.
+    pub previous: Option<PreviousCalls>,
 }
 
 /// One row of an A2A breakdown panel.
@@ -4603,6 +4801,8 @@ pub struct A2aBreakdownItem {
     pub last_used: chrono::DateTime<chrono::Utc>,
     /// The calls `call_count` counts; absent for a row with no id to filter on.
     pub drill_down: Option<DrillDown>,
+    /// The failed calls among them; absent when none failed.
+    pub errors_drill_down: Option<DrillDown>,
 }
 
 #[derive(Serialize, ToSchema)]

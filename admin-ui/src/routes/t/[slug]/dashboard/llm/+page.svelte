@@ -21,6 +21,7 @@
     formatCount,
     appName,
     formatErrorCategory,
+    formatShare,
     errorCategoryColor,
   } from '#lib/formatters.js';
   import { spendUnitSummary } from '#lib/spend.js';
@@ -28,17 +29,20 @@
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import { latencyCard, reliabilityCard } from '#lib/cardPresets.js';
+  import { periodChange } from '#lib/periodChange.js';
+  import { amountBeside } from '#lib/spend.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
+  import { LatestRead, readFailure } from '#lib/latestRead.js';
   import TimeSeriesChart, { type ChartRow, type ChartSeries } from '#lib/components/charts/TimeSeriesChart.svelte';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
-  import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
+  import RankedLists from '#lib/components/dashboard/RankedLists.svelte';
   import type { RowMeta } from '#lib/components/dashboard/BreakdownRow.svelte';
   import { tagMarkColor } from '#lib/components/TagBadge.svelte';
 
-  let stats = $state<UsageSummary>({
+  const NO_USAGE: UsageSummary = {
     total_requests: 0,
     total_sessions: 0,
     total_prompt_tokens: 0,
@@ -46,8 +50,6 @@
     total_cache_creation_tokens: 0,
     total_cache_read_tokens: 0,
     total_reasoning_tokens: 0,
-    // The backend never sends an empty list, but this placeholder renders
-    // before the first load resolves.
     spend: [],
     avg_latency_ms: 0,
     p50_latency_ms: 0,
@@ -66,7 +68,11 @@
     total_audio_requests: 0,
     total_image_requests: 0,
     total_video_requests: 0,
-  });
+    previous: null,
+  };
+  let usage = $state<UsageSummary | null>(null);
+  const stats = $derived(usage ?? NO_USAGE);
+  let workspaceBreakdown = $state<BreakdownEntry[]>([]);
   let modelBreakdown = $state<BreakdownEntry[]>([]);
   let userBreakdown = $state<BreakdownEntry[]>([]);
   let appBreakdown = $state<BreakdownEntry[]>([]);
@@ -77,6 +83,18 @@
   let errorAnalytics = $state<ErrorAnalytics | null>(null);
   let cache = $state<components['schemas']['CacheAnalyticsResponse'] | null>(null);
   let loading = $state(true);
+
+  // One order for every list of the page: what drives the spend, or the traffic.
+  type Sort = 'cost' | 'requests';
+  const SORTS: { value: Sort; label: string }[] = [
+    { value: 'cost', label: 'Cost' },
+    { value: 'requests', label: 'Requests' },
+  ];
+  let sortBy = $state<Sort>('cost');
+  function sortLists(by: Sort) {
+    sortBy = by;
+    void loadLists();
+  }
 
   // Gated on cached traffic in the SELECTED window, not on a preset existing:
   // every figure below is period- and workspace-scoped, so a panel shown for a
@@ -97,49 +115,56 @@
         : m.spend_reported_in({ currency: accountingCurrency() }),
   );
 
+  // The providers fold cached tokens into the prompt count.
+  const uncachedInput = $derived(
+    Math.max(0, stats.total_prompt_tokens - stats.total_cache_read_tokens - stats.total_cache_creation_tokens),
+  );
+
   // No "Activity" card here — total requests / sessions live on the Overview.
   // This page keeps the LLM-shaped metrics that the Overview deliberately drops.
   const metricCards = $derived([
     {
       label: 'Tokens',
       period: `${consoleScope.periodDays}d`,
-      value: formatTokens(stats.total_prompt_tokens + stats.total_completion_tokens),
-      subtitle: `${formatTokens(stats.total_prompt_tokens)} in / ${formatTokens(stats.total_completion_tokens)} out`,
+      value: usage ? formatTokens(stats.total_prompt_tokens + stats.total_completion_tokens) : '--',
+      // The input is stated in the parts the Cost card prices: what a cache
+      // served, and the rest. "In" alone would name the whole here and the
+      // uncached part there.
+      subtitle: `${formatTokens(uncachedInput)} uncached in · ${formatTokens(stats.total_completion_tokens)} out`,
       subtitle2:
         [
-          stats.total_cache_read_tokens > 0
-            ? `${formatTokens(stats.total_cache_read_tokens)} cache read`
-            : '',
-          stats.total_cache_creation_tokens > 0
-            ? `${formatTokens(stats.total_cache_creation_tokens)} cache write`
-            : '',
-          stats.total_reasoning_tokens > 0
-            ? `${formatTokens(stats.total_reasoning_tokens)} reasoning`
-            : '',
+          stats.total_cache_read_tokens > 0 ? `${formatTokens(stats.total_cache_read_tokens)} cache read` : '',
+          stats.total_cache_creation_tokens > 0 ? `${formatTokens(stats.total_cache_creation_tokens)} cache write` : '',
+          stats.total_reasoning_tokens > 0 ? `${formatTokens(stats.total_reasoning_tokens)} of out reasoning` : '',
         ]
           .filter(Boolean)
           .join(' · ') || undefined,
+      change: periodChange(stats.total_prompt_tokens + stats.total_completion_tokens, stats.previous?.tokens),
       icon: 'tokens' as const,
-      trendValue: stats.total_prompt_tokens + stats.total_completion_tokens,
+      trendValue: usage ? stats.total_prompt_tokens + stats.total_completion_tokens : undefined,
     },
     {
       label: 'Cost',
       period: `${consoleScope.periodDays}d`,
-      value: formatSpendList(stats.spend),
+      value: usage ? formatSpendList(stats.spend) : '--',
       // Per pricing unit, not "input vs output": a second of audio is an input
       // unit for transcription and an output unit for speech, so that split no
       // longer names one thing.
       subtitle: spendSubtitle,
       subtitle2:
-        stats.total_cache_read_tokens > 0 || stats.total_cache_creation_tokens > 0
-          ? `${formatTokens(stats.total_cache_read_tokens + stats.total_cache_creation_tokens)} cached tokens`
-          : undefined,
+        stats.total_cache_read_tokens > 0 ? `${formatShare(stats.total_cache_read_tokens, stats.total_prompt_tokens)} of input from cache` : undefined,
+      change:
+        soleSpend && stats.previous?.spend?.currency === soleSpend.currency
+          ? periodChange(soleSpend.amount, stats.previous.spend.amount)
+          : null,
       icon: 'cost' as const,
       // Trend needs one comparable number, which a window spanning two
       // denominations does not have.
       trendValue: soleSpend?.amount,
     },
     latencyCard({
+      // A failed request records no latency.
+      measured: stats.total_requests - stats.error_count,
       p50_ms: stats.p50_latency_ms,
       p95_ms: stats.p95_latency_ms,
       p99_ms: stats.p99_latency_ms,
@@ -150,19 +175,27 @@
       periodDays: consoleScope.periodDays,
     }),
     reliabilityCard({
+      href: stats.error_count > 0 ? drillLink(errorAnalytics?.drill_down) : undefined,
       totalRequests: stats.total_requests,
       errorCount: stats.error_count,
       slowCount: stats.high_latency_count,
       slowLabel: 'slow TTFT (>10s)',
       periodDays: consoleScope.periodDays,
+      previous: stats.previous,
     }),
   ]);
 
+  // The latest currency the period spent in: an idle bucket states today's, which
+  // may be none the period used.
+  const chartCurrency = $derived(timeseriesBuckets.findLast((b) => b.spend && b.spend.amount !== 0)?.spend?.currency);
   const chartRows = $derived<ChartRow[]>(
     timeseriesBuckets.map((b) => ({
       timestamp: new Date(b.timestamp),
       request_count: b.request_count,
       error_count: b.error_count,
+      // One axis is in one currency: a bucket booked in another, or in two, is a
+      // gap. An idle one is a zero in any.
+      cost: b.spend && (b.spend.amount === 0 || b.spend.currency === chartCurrency) ? b.spend.amount : null,
       p50_latency_ms: b.p50_latency_ms,
       p95_latency_ms: b.p95_latency_ms,
       p99_latency_ms: b.p99_latency_ms,
@@ -170,37 +203,48 @@
   );
   const isHourly = $derived(timeseriesInterval === 'hourly');
 
+  /** The figure the API orders the aliases by, in the list's one currency. An
+   *  observing alias saved nothing: what it would have is no bar beside a saving. */
+  function cacheSaved(a: components['schemas']['CacheAliasStat']): number | null {
+    if (a.mode === 'observe' || !a.savings) return null;
+    const leader = cache?.aliases.find((x) => x.mode !== 'observe' && x.savings)?.savings;
+    return a.savings.currency === leader?.currency ? a.savings.net_saved : null;
+  }
+
   const REQUEST_SERIES: ChartSeries[] = [
     { key: 'request_count', label: 'Requests', color: 'var(--accent)', fill: true },
-    { key: 'error_count', label: 'Errors', color: 'var(--error)', tooltipOnly: true },
+    { key: 'error_count', label: 'Errors', color: 'var(--error)' },
   ];
+  const COST_SERIES: ChartSeries[] = [{ key: 'cost', label: 'Cost', color: 'var(--chart-2)', fill: true }];
   const LATENCY_SERIES: ChartSeries[] = [
     { key: 'p50_latency_ms', label: 'P50', color: 'var(--success)' },
     { key: 'p95_latency_ms', label: 'P95', color: 'var(--warning)' },
     { key: 'p99_latency_ms', label: 'P99', color: 'var(--error)' },
   ];
 
-  /** Build the metrics-chip line shown under a breakdown bar. `cache` adds the
-   *  cache-hit chip (users only); `err` adds the error-rate chip (users +
-   *  clients). Servers and models pass neither. */
-  function llmRowMeta(e: BreakdownEntry, opts: { cache?: boolean; err?: boolean } = {}): RowMeta[] {
-    const chips: RowMeta[] = [
+  /** A list row: the figure the list is ordered by on the right, the rest as
+   *  chips. The same chips on every list, so two lists can be compared. */
+  function listRow(e: BreakdownEntry) {
+    const spend = formatSpend(e.spend);
+    const requests = `${formatCount(e.requests)} req`;
+    const meta: RowMeta[] = [
+      // A row with no one figure is a warning, not a number: tinting it stops
+      // "mixed" from reading as a currency code.
+      sortBy === 'cost' ? { text: requests } : { text: spend, accent: e.spend ? undefined : 'var(--warning)' },
       { text: `${formatTokens(e.prompt_tokens + e.completion_tokens)} tok` },
-      // A row this dashboard cannot state one figure for is a warning, not a
-      // number — tinting it stops "mixed" from reading as a currency code.
-      { text: formatSpend(e.spend), accent: e.spend ? undefined : 'var(--warning)' },
+      { text: e.prompt_tokens > 0 ? `${formatShare(e.cache_read_tokens, e.prompt_tokens)} from cache` : '' },
       { text: `P95 ${formatDuration(e.p95_latency_ms)}` },
+      { text: e.error_count > 0 ? `${formatShare(e.error_count, e.requests)} errors` : '', accent: 'var(--error)' },
     ];
-    if (opts.cache && e.cache_read_tokens > 0 && e.prompt_tokens > 0) {
-      chips.push({ text: `${Math.round((e.cache_read_tokens / e.prompt_tokens) * 100)}% cache hit` });
-    }
-    if (opts.err && e.error_count > 0) {
-      chips.push({ text: `${((e.error_count / e.requests) * 100).toFixed(1)}% err`, accent: 'var(--error)' });
-    }
-    return chips;
+    return { value: sortBy === 'cost' ? spend : requests, meta, mono: true };
+  }
+  /** What a list's bars draw: its order's figure. Costs are compared within the
+   *  leader's currency; a row in another gets no bar. */
+  function listValue(entries: BreakdownEntry[]) {
+    const leader = entries.find((e) => e.spend)?.spend;
+    return (e: BreakdownEntry) => (sortBy === 'cost' ? amountBeside(e.spend, leader) : e.requests);
   }
 
-  const cacheMaxLookups = $derived(Math.max(0, ...(cache?.aliases ?? []).map((a) => a.lookups)));
   // A negative net is a real, actionable outcome — a semantic alias buying
   // embeddings on prompts nobody repeats — so it reads as an error, not as a
   // smaller win.
@@ -308,62 +352,69 @@
     return m;
   }
 
+  // The lists are read together: one order, one window.
+  const workspacePinned = $derived(consoleScope.workspace !== 'all');
+  const figuresRead = new LatestRead();
+  const listsRead = new LatestRead();
+  let figuresError = $state('');
+  let listsError = $state('');
+  async function loadLists() {
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery(), sort_by: sortBy };
+    const settled = listsRead.begin(query);
+    const by = (dimension: 'model' | 'user' | 'app' | 'server' | 'workspace') =>
+      adminApi.GET('/api/v1/admin/analytics/breakdown', { params: { query: { ...query, by: dimension } } });
+    const results = await Promise.all([
+      by('model'), by('user'), by('app'), by('server'),
+      // One workspace selected: the list would be that one row.
+      workspacePinned ? null : by('workspace'),
+    ]);
+    const read = settled();
+    if (!read) return;
+    const [models, users, apps, servers, workspaces] = results;
+    modelBreakdown = read.settle(models.data?.entries, modelBreakdown, []);
+    userBreakdown = read.settle(users.data?.entries, userBreakdown, []);
+    appBreakdown = read.settle(apps.data?.entries, appBreakdown, []);
+    serverBreakdown = read.settle(servers.data?.entries, serverBreakdown, []);
+    workspaceBreakdown = read.settle(workspaces?.data?.entries, workspaceBreakdown, []);
+    listsError = readFailure(results, read.kept);
+  }
+
+  async function loadFigures() {
+    const query = { ...currentPeriodQuery(), ...currentWorkspaceQuery() };
+    const settled = figuresRead.begin(query);
+    const results = await Promise.all([
+      adminApi.GET('/api/v1/admin/analytics/overview', { params: { query } }),
+      adminApi.GET('/api/v1/admin/analytics/timeseries', { params: { query } }),
+      adminApi.GET('/api/v1/admin/analytics/errors', { params: { query } }),
+      adminApi.GET('/api/v1/admin/analytics/cache', { params: { query } }),
+    ]);
+    const read = settled();
+    if (!read) return;
+    const [usageRes, tsRes, errRes, cacheRes] = results;
+    usage = read.settle(usageRes.data, usage, null);
+    timeseriesBuckets = read.settle(tsRes.data?.buckets, timeseriesBuckets, []);
+    timeseriesInterval = tsRes.data?.interval ?? timeseriesInterval;
+    errorAnalytics = read.settle(errRes.data, errorAnalytics, null);
+    cache = read.settle(cacheRes.data, cache, null);
+    figuresError = readFailure(results, read.kept);
+  }
+
+  // Names only: without them a row shows the app's id.
+  async function loadApps() {
+    try {
+      const apps = await fetchAllPages<AppInfo>((offset, limit) =>
+        adminApi.GET('/api/v1/admin/analytics/apps', { params: { query: { offset, limit } } }),
+      );
+      appRegistry = new Map(apps.map((a) => [a.id, a]));
+    } catch (e) {
+      toast.error(extractError(e));
+    }
+  }
+
   async function loadData() {
     loading = true;
     try {
-      const [
-        usageRes,
-        breakdownRes,
-        userBreakdownRes,
-        appBreakdownRes,
-        serverBreakdownRes,
-        appsList,
-        tsRes,
-        errRes,
-        cacheRes,
-      ] = await Promise.all([
-          adminApi.GET('/api/v1/admin/analytics/overview', {
-            params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-          }),
-          adminApi.GET('/api/v1/admin/analytics/breakdown', {
-            params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-          }),
-          adminApi.GET('/api/v1/admin/analytics/breakdown', {
-            params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery(), by: 'user' } },
-          }),
-          adminApi.GET('/api/v1/admin/analytics/breakdown', {
-            params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery(), by: 'app' } },
-          }),
-          adminApi.GET('/api/v1/admin/analytics/breakdown', {
-            params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery(), by: 'server' } },
-          }),
-          fetchAllPages<AppInfo>((offset, limit) =>
-            adminApi.GET('/api/v1/admin/analytics/apps', { params: { query: { offset, limit } } }),
-          ),
-          adminApi.GET('/api/v1/admin/analytics/timeseries', {
-            params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-          }),
-          adminApi.GET('/api/v1/admin/analytics/errors', {
-            params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-          }),
-          adminApi.GET('/api/v1/admin/analytics/cache', {
-            params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery() } },
-          }),
-        ]);
-      if (usageRes.data) stats = { ...stats, ...usageRes.data };
-      modelBreakdown = breakdownRes.data?.entries ?? [];
-      userBreakdown = userBreakdownRes.data?.entries ?? [];
-      appBreakdown = appBreakdownRes.data?.entries ?? [];
-      serverBreakdown = serverBreakdownRes.data?.entries ?? [];
-      appRegistry = new Map(appsList.map((a) => [a.id, a]));
-      if (tsRes.data) {
-        timeseriesBuckets = tsRes.data.buckets;
-        timeseriesInterval = tsRes.data.interval;
-      }
-      if (errRes.data) errorAnalytics = errRes.data;
-      if (cacheRes.data) cache = cacheRes.data;
-    } catch (e) {
-      toast.error(extractError(e));
+      await Promise.all([loadFigures(), loadLists(), loadApps()]);
     } finally {
       loading = false;
     }
@@ -372,7 +423,7 @@
   usePeriodicLoad(loadData);
 </script>
 
-<DashboardScaffold title="LLM" subtitle="Token economics, model performance, top users by tokens">
+<DashboardScaffold error={figuresError || listsError} title="LLM" subtitle="What model requests cost, who and what drives it, and whether they succeed">
   <!-- Metric cards: Tokens · Cost · Latency · Reliability (no Activity here — Overview owns it) -->
   <MetricGrid class="mb-8">
     {#each metricCards as card (card.label)}
@@ -380,10 +431,20 @@
     {/each}
   </MetricGrid>
 
-  <!-- Timeseries charts -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+  <!-- Trends -->
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
     <TimeSeriesChart
-      title="Request Volume"
+      title="Cost"
+      {loading}
+      empty={chartRows.length === 0}
+      rows={chartRows}
+      series={COST_SERIES}
+      formatY={(v) => formatCost(v, chartCurrency)}
+      hourly={isHourly}
+      nowRule
+    />
+    <TimeSeriesChart
+      title="Requests and Errors"
       {loading}
       empty={chartRows.length === 0}
       rows={chartRows}
@@ -404,18 +465,149 @@
     />
   </div>
 
+  <!-- What drives it: every list counts the requests of the cards above, so each
+       adds up to them; Servers alone leaves some out, and says which. -->
+  <RankedLists sortOptions={SORTS} {sortBy} onSort={sortLists}>
+    <BreakdownPanel
+      title="Top Models"
+      action="Providers"
+      actionHref="/gateways/llm?tab=upstream"
+      {loading}
+      emptyMessage="No model requests in this period"
+      skeletonCount={5}
+      items={modelBreakdown}
+      limit={5}
+      period={consoleScope.periodDays}
+      getKey={(e) => e.key}
+      getValue={listValue(modelBreakdown)}
+      getRow={(e) => ({
+        label: e.key || 'No model',
+        href: drillLink(e.drill_down),
+        title: `Requests served by ${e.key}`,
+        barColor: 'var(--accent)',
+        ...listRow(e),
+      })}
+    />
+    <BreakdownPanel
+      title="Top Users"
+      action="Manage"
+      actionHref="/users"
+      {loading}
+      emptyMessage="No model requests in this period"
+      skeletonCount={5}
+      items={userBreakdown}
+      limit={5}
+      period={consoleScope.periodDays}
+      getKey={(e) => e.user_id ?? e.key}
+      getValue={listValue(userBreakdown)}
+      getRow={(e) => ({
+        label: e.key,
+        href: drillLink(e.drill_down),
+        title: `Requests of ${e.key}`,
+        barColor: tagMarkColor('violet'),
+        ...listRow(e),
+      })}
+    />
+    {#if !workspacePinned}
+    <BreakdownPanel
+      title="Top Workspaces"
+      action="Manage"
+      actionHref="/workspaces"
+      {loading}
+      emptyMessage="No model requests in this period"
+      skeletonCount={5}
+      items={workspaceBreakdown}
+      limit={5}
+      period={consoleScope.periodDays}
+      getKey={(e) => e.workspace_id ?? e.key}
+      getValue={listValue(workspaceBreakdown)}
+      getRow={(e) => ({
+        label: e.key,
+        href: e.workspace_id ? `/workspaces/${e.workspace_id}` : undefined,
+        title: `Open the workspace ${e.key}`,
+        barColor: tagMarkColor('indigo'),
+        ...listRow(e),
+      })}
+    />
+    {/if}
+    <BreakdownPanel
+      title="Top Clients"
+      action="Registry"
+      actionHref="/clients?tab=detection"
+      {loading}
+      emptyMessage="No model requests in this period"
+      skeletonCount={5}
+      items={appBreakdown}
+      limit={5}
+      period={consoleScope.periodDays}
+      getKey={(e) => e.key}
+      getValue={listValue(appBreakdown)}
+      getRow={(e) => ({
+        label: appName(appRegistry, e.key) || e.key,
+        href: drillLink(e.drill_down),
+        title: `Requests from ${appName(appRegistry, e.key) || e.key}`,
+        barColor: tagMarkColor('teal'),
+        ...listRow(e),
+      })}
+    />
+    <BreakdownPanel
+      title="Top Servers"
+      subtitle="Requests that reached a server"
+      action="All servers"
+      actionHref="/dashboard/servers"
+      {loading}
+      emptyMessage="No model requests in this period"
+      skeletonCount={5}
+      items={serverBreakdown}
+      limit={5}
+      period={consoleScope.periodDays}
+      getKey={(e) => e.server_id ?? e.key}
+      getValue={listValue(serverBreakdown)}
+      getRow={(e) => ({
+        label: e.key,
+        // The server's own dashboard, addressed by id like every server page.
+        href: e.server_id ? `/dashboard/servers/${e.server_id}` : undefined,
+        title: `Open the dashboard of ${e.key}`,
+        barColor: tagMarkColor('orange'),
+        ...listRow(e),
+      })}
+    />
+
+    <!-- Why requests fail: the errors the Reliability card counts. -->
+    <BreakdownPanel
+      title="Errors by Category"
+      action="All errors"
+      actionHref={errorAnalytics ? drillLink(errorAnalytics.drill_down) : undefined}
+      {loading}
+      emptyMessage="No errors in this period"
+      items={errorAnalytics?.by_category ?? []}
+      limit={5}
+      period={consoleScope.periodDays}
+      getKey={(c) => c.category}
+      getValue={(c) => c.count}
+      getRow={(c) => ({
+        label: formatErrorCategory(c.category),
+        value: formatCount(c.count),
+        valueColor: errorCategoryColor(c.category),
+        href: drillLink(c.drill_down),
+        barColor: errorCategoryColor(c.category),
+      })}
+    />
+  </RankedLists>
+
   <!-- Response cache — shown only once an alias binds a cache preset. -->
   {#if cacheActive && cache}
     <div class="mb-6">
       <BreakdownPanel
-        title="Response cache"
+        title="Response Cache"
         subtitle={cacheSubtitle}
         action="Configure"
         actionHref="/settings?tab=cache"
         items={cache.aliases}
-        maxValue={cacheMaxLookups}
+        period={consoleScope.periodDays}
+        getValue={cacheSaved}
         getKey={(a) => `${a.alias}:${a.mode}`}
-        getRow={(a, max) => ({
+        getRow={(a) => ({
           label: a.alias,
           value: cacheMoney(a.savings, (s) => (a.mode === 'observe' ? s.would_avoid : s.net_saved)),
           valueColor:
@@ -425,12 +617,10 @@
                 ? 'var(--error)'
                 : 'var(--success)',
           sub: a.mode === 'observe' ? 'would save' : 'net saved',
-          percent: max > 0 ? (a.lookups / max) * 100 : 0,
           meta: cacheRowMeta(a),
           href: drillLink(a.drill_down),
           title: `View audit log for ${a.alias}`,
           mono: true,
-          animateBar: true,
           barColor: a.mode === 'observe' ? 'var(--text-tertiary)' : 'var(--success)',
         })}
       >
@@ -445,162 +635,7 @@
           <span
             class="text-xs font-mono px-1.5 py-0.5 rounded-full border"
             style="color: {cacheNetColor}; border-color: {cacheNetColor};"
-          >{cache ? cacheMoney(cache.savings, (s) => s.net_saved) : formatCost(0, accountingCurrency())} net</span>
-          <PeriodBadge period={consoleScope.periodDays} />
-        {/snippet}
-      </BreakdownPanel>
-    </div>
-  {/if}
-
-  <!-- Top Users / Clients / Servers / Models -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-4 gap-6 mb-6">
-    <BreakdownPanel
-      title="Top Users"
-      action="Manage"
-      actionHref="/users"
-      {loading}
-      emptyMessage="No usage data yet"
-      skeletonCount={4}
-      items={userBreakdown}
-      limit={5}
-      getKey={(u) => u.user_id ?? u.user_email ?? u.key}
-      getValue={(u) => u.requests}
-      getRow={(user, max) => {
-        const userHref = drillLink(user.drill_down);
-        return {
-          label: user.key,
-          value: formatCount(user.requests),
-          percent: (user.requests / max) * 100,
-          meta: llmRowMeta(user, { cache: true, err: true }),
-          href: userHref,
-          title: userHref ? `View requests for ${user.key}` : user.key,
-          mono: true,
-          animateBar: true,
-          barColor: tagMarkColor('violet'),
-        };
-      }}
-    >
-      {#snippet headerExtra()}
-        <PeriodBadge period={consoleScope.periodDays} />
-      {/snippet}
-    </BreakdownPanel>
-
-    <BreakdownPanel
-      title="Top Clients"
-      action="Registry"
-      actionHref="/clients?tab=detection"
-      {loading}
-      emptyMessage="No client data yet"
-      skeletonCount={4}
-      items={appBreakdown}
-      limit={5}
-      getKey={(a) => a.key}
-      getValue={(a) => a.requests}
-      getRow={(app, max) => ({
-        label: appName(appRegistry, app.key) || app.key,
-        value: formatCount(app.requests),
-        percent: (app.requests / max) * 100,
-        meta: llmRowMeta(app, { err: true }),
-        href: drillLink(app.drill_down),
-        title: `View requests for ${appName(appRegistry, app.key) || app.key}`,
-        mono: true,
-        animateBar: true,
-        barColor: tagMarkColor('teal'),
-      })}
-    >
-      {#snippet headerExtra()}
-        <PeriodBadge period={consoleScope.periodDays} />
-      {/snippet}
-    </BreakdownPanel>
-
-    <BreakdownPanel
-      title="Top Servers"
-      action="All servers"
-      actionHref="/dashboard/servers"
-      {loading}
-      emptyMessage="No usage data yet"
-      skeletonCount={4}
-      items={serverBreakdown}
-      limit={5}
-      getKey={(s) => s.server_id ?? s.key}
-      getValue={(s) => s.requests}
-      getRow={(server, max) => ({
-        label: server.key,
-        value: formatCount(server.requests),
-        percent: (server.requests / max) * 100,
-        meta: llmRowMeta(server),
-        // The server's own dashboard, addressed by id like every server page.
-        href: server.server_id ? `/dashboard/servers/${server.server_id}` : undefined,
-        title: `Open the dashboard of ${server.key}`,
-        mono: true,
-        animateBar: true,
-        barColor: tagMarkColor('orange'),
-      })}
-    >
-      {#snippet headerExtra()}
-        <PeriodBadge period={consoleScope.periodDays} />
-      {/snippet}
-    </BreakdownPanel>
-
-    <BreakdownPanel
-      title="Top Models"
-      action="Providers"
-      actionHref="/gateways/llm?tab=upstream"
-      {loading}
-      emptyMessage="No usage data yet"
-      skeletonCount={4}
-      items={modelBreakdown}
-      limit={5}
-      getKey={(m) => m.key}
-      getValue={(m) => m.requests}
-      getRow={(model, max) => ({
-        label: model.key,
-        value: formatCount(model.requests),
-        percent: (model.requests / max) * 100,
-        meta: llmRowMeta(model),
-        href: drillLink(model.drill_down),
-        title: `View audit log for model ${model.key}`,
-        mono: true,
-        animateBar: true,
-        barColor: 'var(--accent)',
-      })}
-    >
-      {#snippet headerExtra()}
-        <PeriodBadge period={consoleScope.periodDays} />
-      {/snippet}
-    </BreakdownPanel>
-  </div>
-
-  <!-- Errors by category (LLM-shaped finish_reason / error_category) -->
-  {#if errorAnalytics && errorAnalytics.total_errors > 0}
-    <div class="mb-6">
-      <BreakdownPanel
-        title="Errors by category"
-        action="All errors"
-        actionHref={drillLink(errorAnalytics.drill_down)}
-        items={errorAnalytics.by_category}
-        maxValue={errorAnalytics.total_errors}
-        getKey={(c) => c.category}
-        getRow={(cat, max) => {
-          const pct = max > 0 ? (cat.count / max) * 100 : 0;
-          const color = errorCategoryColor(cat.category);
-          return {
-            label: formatErrorCategory(cat.category),
-            value: formatCount(cat.count),
-            valueColor: color,
-            sub: `${pct.toFixed(1)}%`,
-            percent: pct,
-            href: drillLink(cat.drill_down),
-            mono: true,
-            animateBar: true,
-            barColor: color,
-          };
-        }}
-      >
-        {#snippet headerExtra()}
-          <span
-            class="text-xs font-mono px-1.5 py-0.5 rounded-full bg-(--error)/10 text-(--error) border border-(--error)"
-          >{formatCount(errorAnalytics?.total_errors)}</span>
+          >{cache ? cacheMoney(cache.savings, (s) => s.net_saved) : formatCost(0, accountingCurrency())} net saved</span>
         {/snippet}
       </BreakdownPanel>
     </div>

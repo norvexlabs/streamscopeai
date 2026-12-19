@@ -1828,7 +1828,7 @@ impl FieldProfileSet {
                 Specificity::ServerType => p
                     .server_type
                     .as_deref()
-                    .map(|s| vec![s.to_ascii_lowercase()])
+                    .map(|s| vec![undated(s).to_ascii_lowercase()])
                     .unwrap_or_default(),
                 Specificity::Mcp => p
                     .mcp_server
@@ -2081,7 +2081,7 @@ impl FieldProfileSet {
         server_type: Option<&str>,
     ) -> Option<String> {
         match tier {
-            Specificity::ServerType => server_type.map(|s| s.to_ascii_lowercase()),
+            Specificity::ServerType => server_type.map(|s| undated(s).to_ascii_lowercase()),
             Specificity::Mcp => mcp_server.map(|s| s.to_ascii_lowercase()),
             Specificity::App => app_id.map(|s| s.to_ascii_lowercase()),
             Specificity::Generic => Some(String::new()),
@@ -2221,6 +2221,15 @@ fn profile_specificity(p: &FieldProfile) -> Specificity {
     }
 }
 
+/// A provider-run tool's type without its release date: providers version these
+/// types by date (`web_search_20250305`, `web_search_preview_2025_03_11`), and a
+/// new date is the same tool.
+pub fn undated(server_type: &str) -> &str {
+    let name = server_type.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    let date = &server_type[name.len()..];
+    if date.starts_with('_') && date.bytes().filter(u8::is_ascii_digit).count() == 8 { name } else { server_type }
+}
+
 /// Does this profile match `(tool_name, app_id, mcp_server, server_type)`?
 /// Tool-pattern match always required; app/mcp/server_type gates apply per
 /// profile specificity.
@@ -2235,7 +2244,7 @@ fn profile_matches(
         return false;
     }
     match (&p.server_type, &p.mcp_server, &p.app_filter) {
-        (Some(want), _, _) => server_type.is_some_and(|s| s.eq_ignore_ascii_case(want)),
+        (Some(want), _, _) => server_type.is_some_and(|s| undated(s).eq_ignore_ascii_case(undated(want))),
         (None, Some(want_server), _) => {
             mcp_server.is_some_and(|s| s.eq_ignore_ascii_case(want_server))
         }
@@ -2366,6 +2375,43 @@ pub fn known_server_tool_types() -> Vec<KnownServerToolType> {
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    /// A block on a tool reaches each provider's own version of it, whatever
+    /// its date, through the profiles the product ships.
+    #[test]
+    fn the_shipped_profiles_name_every_documented_hosted_tool() {
+        for (dated, name) in [
+            ("web_search_20250305", "web_search"),
+            ("web_search_preview_2025_03_11", "web_search_preview"),
+            ("web_search_2025_08_26", "web_search"),
+            ("google_search", "google_search"),
+            ("tool_2025", "tool_2025"),
+            ("v_1", "v_1"),
+        ] {
+            assert_eq!(undated(dated), name);
+        }
+        let shipped: Vec<FieldProfile> =
+            serde_json::from_str(include_str!("../../../../seeds/tool-policy/tool_field_profiles.json")).unwrap();
+        let set = FieldProfileSet::new(shipped);
+        for (name, server_type, tool_id) in [
+            ("web_search", "web_search_20250305", "web_search"),
+            ("web_search", "web_search_20260209", "web_search"),
+            ("web_search", "web_search", "web_search"),
+            ("web_search_2025_08_26", "web_search_2025_08_26", "web_search"),
+            ("web_search_preview", "web_search_preview", "web_search"),
+            ("web_search_preview_2025_03_11", "web_search_preview_2025_03_11", "web_search"),
+            ("google_search", "google_search", "web_search"),
+            ("google_search_retrieval", "google_search_retrieval", "web_search"),
+            ("web_fetch", "web_fetch_20250910", "web_fetch"),
+            ("url_context", "url_context", "web_fetch"),
+            ("code_interpreter", "code_interpreter", "code_exec"),
+            ("code_execution", "code_execution_20250825", "code_exec"),
+            ("code_execution", "code_execution", "code_exec"),
+        ] {
+            let found = set.resolve_tool_id_for_definition(undated(name), None, None, Some(server_type));
+            assert_eq!(found.map(|m| m.tool_id).as_deref(), Some(tool_id), "{server_type}");
+        }
+    }
 
     /// A shell call that only applies a patch is decided as the shell call it
     /// is, and its reading as the patch tool can only ADD a block: a

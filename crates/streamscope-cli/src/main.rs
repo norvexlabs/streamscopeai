@@ -17,6 +17,7 @@ mod oauth;
 mod opencode_global;
 mod program;
 mod progress;
+mod run_keys;
 mod sandbox;
 mod state;
 mod ui;
@@ -275,6 +276,22 @@ enum Command {
         /// The client program (an absolute path) + args, after `--`.
         #[arg(last = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+    /// Print the key a tool sends to the gateway. Your tools' configs run it;
+    /// you do not need to.
+    #[command(name = "run-key", hide = true)]
+    RunKey {
+        /// The tool, e.g. claude-code.
+        client: String,
+        /// The workspace the config is for: a tool may hold several gateways'.
+        #[arg(long)]
+        workspace: Option<uuid::Uuid>,
+        /// Print the value of an `Authorization` header: `Bearer <key>`.
+        #[arg(long, conflicts_with = "headers")]
+        header: bool,
+        /// Print the request headers as a JSON object.
+        #[arg(long)]
+        headers: bool,
     },
     /// Tunnel stdin/stdout to `host:port` through the sandbox guard — the
     /// `ssh` ProxyCommand inside `ssai run`.
@@ -554,6 +571,14 @@ async fn dispatch(command: Command) -> anyhow::Result<()> {
             }
         }
         Command::Run(args) => commands::run::run(args).await,
+        Command::RunKey { client, workspace, header, headers } => {
+            let form = match (header, headers) {
+                (true, _) => run_keys::Form::Header,
+                (_, true) => run_keys::Form::Headers,
+                _ => run_keys::Form::Key,
+            };
+            run_keys::print_key(&client, workspace, form).await
+        }
         Command::Network(command) => commands::network::run(command).await,
         Command::Sandbox(command) => commands::sandbox::run(command).await,
         Command::Connect { host, port } => sandbox::guard::connect_through(&host, port).await,

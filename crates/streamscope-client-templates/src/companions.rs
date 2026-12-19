@@ -64,7 +64,8 @@ pub struct CompanionFile {
 ///   (`project_scope` unset) — it is a project's file only;
 /// * one whose body renders to whitespace only, unless it is a shell or text
 ///   FILE, which the CLI may still add lines of its own to (the private-CA
-///   lines of a `.env`) — that render has nothing to put in it (Claude Code's
+///   lines of a `.env`) and is not declared `omit_empty` — that render has
+///   nothing to put in it (Claude Code's
 ///   MCP servers with none selected).
 ///
 /// Errors rather than dropping a companion that renders to invalid output: a
@@ -83,7 +84,7 @@ pub fn companion_files(
             continue;
         }
         let is_file = c.path.is_some() || c.project_path.is_some();
-        let keep_empty = is_file && matches!(c.format, TemplateFormat::Shell | TemplateFormat::Text);
+        let keep_empty = is_file && !c.omit_empty && matches!(c.format, TemplateFormat::Shell | TemplateFormat::Text);
         let body = if keep_empty {
             render(&c.body, c.format, placeholders)?
         } else {
@@ -115,6 +116,7 @@ mod tests {
 
     fn companion(path: &str, format: TemplateFormat, body: &str) -> CompanionTemplate {
         CompanionTemplate {
+            omit_empty: false,
             path: Some(path.into()),
             project_path: None,
             format,

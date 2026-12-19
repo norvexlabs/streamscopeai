@@ -25,13 +25,7 @@ pub static DETACHED: LazyLock<tokio_util::task::TaskTracker> = LazyLock::new(tok
 const DETACHED_MAX: usize = 256;
 
 pub async fn run_to_completion_mw(req: Request, next: Next) -> Response {
-    let changes_state = !req.method().is_safe()
-        || super::security_audit::is_side_effect_get(
-            req.method(),
-            req.uri().path(),
-            req.extensions().get::<axum::extract::MatchedPath>().map(|m| m.as_str()),
-        );
-    if !changes_state {
+    if req.method().is_safe() {
         return next.run(req).await;
     }
     if DETACHED.len() >= DETACHED_MAX {

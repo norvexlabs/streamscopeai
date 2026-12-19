@@ -730,7 +730,7 @@ impl OutboxV2 {
                     .await?;
                     let Some((id,)) = inserted else {
                         if let Record::CredentialRotation(newer) = record {
-                            replace_if_newer(&mut tx, &tenant, natural_key, newer.expires_at, body).await?;
+                            replace_if_newer(&mut tx, &tenant, natural_key, (newer.connected_at, newer.expires_at), body).await?;
                         }
                         continue;
                     };
@@ -1490,13 +1490,14 @@ fn forget_known(deleted: &[(String, String, String)]) {
     }
 }
 
-/// Replace a buffered credential rotation with `body` when `expires_at` is
-/// later than the buffered one's (or the buffered one has none).
+/// Replace a buffered credential rotation with `body` when it renews a later
+/// connection or, within one, its `expires_at` is later than the buffered one's
+/// (or the buffered one has none).
 async fn replace_if_newer(
     tx: &mut sqlx::SqliteConnection,
     tenant: &str,
     natural_key: &str,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    (connected_at, expires_at): (Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>),
     body: &[u8],
 ) -> Result<(), anyhow::Error> {
     let kind = RecordKind::CredentialRotation.as_str();
@@ -1507,16 +1508,17 @@ async fn replace_if_newer(
             .bind(natural_key)
             .fetch_optional(&mut *tx)
             .await?;
-    let held_expires = held
+    let held = held
         .and_then(|(b,)| read_stored::<Record>(&b).ok())
         .and_then(|r| match r {
-            Record::CredentialRotation(c) => c.expires_at,
+            Record::CredentialRotation(c) => Some((c.connected_at, c.expires_at)),
             _ => None,
         });
     // Where either side has no expiry the two cannot be ordered, and the later
     // rotation is taken — admin-api's rule for the same pair.
-    let newer = match (held_expires, expires_at) {
-        (Some(held), Some(new)) => new > held,
+    let newer = match held {
+        Some((held_connection, _)) if held_connection != connected_at => connected_at > held_connection,
+        Some((_, Some(held_expires))) => expires_at.is_none_or(|new| new > held_expires),
         _ => true,
     };
     if newer {
@@ -2001,6 +2003,7 @@ mod tests {
             encrypted_refresh_token: None,
             expires_at: expires.map(|s| s.parse().unwrap()),
             scope: None,
+            connected_at: None,
         }))
     }
 

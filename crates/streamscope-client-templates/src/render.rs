@@ -174,6 +174,28 @@ pub fn mcp_local_server_item(
 /// in a project, which on the global file would hide the user's own).
 pub const PROJECT_SCOPE: &str = "project_scope";
 
+/// Flag placeholder: the config asks `ssai run-key`, or the variable `ssai run`
+/// sets, for its gateway key. Set by the provision bundle alone; absent reads
+/// `false`.
+pub const RUN_KEYS: &str = "run_keys";
+/// Flag placeholder: [`RUN_KEYS`], in a workspace that refuses a request from
+/// outside a sandboxed run — so a config needs no key that works there.
+pub const RUN_KEYS_ENFORCED: &str = "run_keys_enforced";
+
+/// Put what the [`RUN_KEYS`] branches of a template read into `placeholders`.
+/// The one place they are set, for the provision bundle and for every check of
+/// a template. A branch names the gateway key itself as what the client falls
+/// back to outside a run, so `api_key` is set where the render has none: an
+/// MCP-only one, whose key is otherwise its servers' alone.
+pub fn set_run_keys(placeholders: &mut BTreeMap<String, Value>, on: bool, enforced: bool, workspace_id: &str) {
+    placeholders.insert(RUN_KEYS.into(), Value::Bool(on));
+    placeholders.insert(RUN_KEYS_ENFORCED.into(), Value::Bool(on && enforced));
+    placeholders.insert("workspace_id".into(), Value::String(workspace_id.into()));
+    if on {
+        placeholders.entry("api_key".into()).or_insert_with(|| Value::String(API_KEY_PLACEHOLDER.into()));
+    }
+}
+
 /// One value in the placeholder map. Booleans render as JSON-style literals
 /// (`true`/`false`); strings are format-escaped per the target format;
 /// numbers render verbatim. `None` means "this placeholder is unset for this
