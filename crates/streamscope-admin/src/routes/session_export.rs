@@ -1,6 +1,7 @@
 //! Session export — `GET …/sessions/{id}/export` on the console and the
-//! portal: one session, the sessions linked to it, as a
-//! `streamscope.session/1` document ([`crate::conversation::export`]).
+//! portal: one session and the sessions linked to it, redacted
+//! ([`crate::conversation::export`]) and written as an OpenTelemetry traces
+//! document in OTLP's JSON encoding ([`crate::conversation::otlp`]).
 //!
 //! Both build the document from the reader's own replay: the conversation
 //! endpoint's [`get_session_conversation_impl`] and the `/linked` reads, under
@@ -26,6 +27,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, MethodRouter};
 use axum::Extension;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -42,9 +44,10 @@ use crate::audit_store::ownership::assert_session_owned;
 use crate::audit_store::sessions::{linked_sessions_in_portal_scope, linked_sessions_tenant_wide};
 use crate::audit_store::AuditScope;
 use crate::conversation::export::{
-    assemble, ExportLevel, ExportRedactor, RedactedLinked, RedactedSession, SessionExport, SessionExportHeader,
+    ExportLevel, ExportRedactor, RedactedLinked, RedactedSession, SessionExportHeader,
     SessionExportQuery, SESSION_EXPORT_MAX_BYTES, SESSION_EXPORT_MAX_LINKED, SESSION_EXPORT_MAX_LINK_DEPTH,
 };
+use crate::conversation::otlp::{self, SessionTraces};
 use crate::conversation::ConversationEvent;
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::middleware::audit_common::AuditedQuery;
@@ -101,7 +104,7 @@ fn stamped(result: Result<Response, ApiError>, stated: String) -> Response {
     tag = "Sessions",
     params(("session_id" = Uuid, Path, description = "Session ID"), SessionExportQuery),
     responses(
-        (status = 200, description = "The session as a `streamscope.session` document, sent as an attachment", body = SessionExport),
+        (status = 200, description = "The session as OpenTelemetry traces (an OTLP/JSON `ExportTraceServiceRequest`, GenAI semantic conventions), sent as an attachment", body = SessionTraces),
         (status = 400, description = "An unknown `level`", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 404, description = "No session carries this id (`session_not_found`)", body = ApiErrorResponse),
@@ -142,7 +145,7 @@ async fn export_console(mut db: TenantConn, session_id: Uuid, level: ExportLevel
     tag = "Portal",
     params(("id" = Uuid, Path, description = "Session id"), PortalScopeQuery, SessionExportQuery),
     responses(
-        (status = 200, description = "The session as a `streamscope.session` document, sent as an attachment; never the raw wire view", body = SessionExport),
+        (status = 200, description = "The session as OpenTelemetry traces (an OTLP/JSON `ExportTraceServiceRequest`, GenAI semantic conventions), sent as an attachment; never the raw wire view", body = SessionTraces),
         (status = 400, description = "An unknown `level`", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 403, description = "The Sessions page is hidden for the caller's workspaces (`portal_page_hidden`), or a workspace they act in does not allow session export (`portal_export_disabled`)", body = ApiErrorResponse),
@@ -230,14 +233,14 @@ fn serialise_failed(e: serde_json::Error) -> ApiError {
 
 /// What an export may hold.
 #[derive(Debug, Clone, Copy)]
-struct Limits {
+pub(crate) struct Limits {
     max_bytes: usize,
     max_depth: usize,
     max_linked: usize,
 }
 
 impl Limits {
-    const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         max_bytes: SESSION_EXPORT_MAX_BYTES,
         max_depth: SESSION_EXPORT_MAX_LINK_DEPTH,
         max_linked: SESSION_EXPORT_MAX_LINKED,
@@ -245,7 +248,7 @@ impl Limits {
 }
 
 /// Where an export reads its sessions from.
-trait ExportSource {
+pub(crate) trait ExportSource {
     /// A session's header and events, as its reader's conversation endpoint
     /// answers them; `None` when there is no such session for this reader.
     async fn read(&mut self, id: Uuid) -> Result<Option<(SessionExportHeader, Vec<ConversationEvent>)>, ApiError>;
@@ -253,33 +256,55 @@ trait ExportSource {
     /// parent excepted, at most [`LINKED_SESSIONS_MAX_LIMIT`]), each with what
     /// it is to `id`.
     async fn children(&mut self, id: Uuid) -> Result<Vec<(Uuid, SessionLinkKind)>, ApiError>;
+    /// How a session linked to the exported one travels with it, or `None`
+    /// when this reader is not given it. A file holds every one its reader
+    /// may read, at the file's own level.
+    async fn admit(&mut self, _id: Uuid, level: ExportLevel) -> Result<Option<Admitted>, ApiError> {
+        Ok(Some(Admitted { level, about: Vec::new() }))
+    }
+    /// What makes the redactor of `level`.
+    fn redactor(&self, level: ExportLevel) -> ExportRedactor {
+        ExportRedactor::new(level)
+    }
+}
+
+/// How a linked session travels.
+pub(crate) struct Admitted {
+    /// Never above the exported session's.
+    pub level: ExportLevel,
+    /// What every span of it also says.
+    pub about: Vec<(&'static str, String)>,
 }
 
 /// Who an export is read for: what it may contain follows.
 #[derive(Clone, Copy)]
-enum Reader<'a> {
+pub(crate) enum Reader<'a> {
     /// The console: the whole tenant, the raw wire view at `full`.
     Console,
     /// A portal member: their scope, never the raw view.
     Portal(&'a PortalDataScope),
+    /// A destination: what the console reads, with the calls of one workspace
+    /// alone.
+    Workspace(Uuid),
 }
 
 /// The database, as `reader` reads it.
-struct DbSource<'a> {
-    conn: &'a mut Scoped,
-    tenant_id: Uuid,
-    level: ExportLevel,
-    reader: Reader<'a>,
+pub(crate) struct DbSource<'a> {
+    pub(crate) conn: &'a mut Scoped,
+    pub(crate) tenant_id: Uuid,
+    pub(crate) level: ExportLevel,
+    pub(crate) reader: Reader<'a>,
 }
 
 impl ExportSource for DbSource<'_> {
     async fn read(&mut self, id: Uuid) -> Result<Option<(SessionExportHeader, Vec<ConversationEvent>)>, ApiError> {
         let format = match (self.reader, self.level) {
-            (Reader::Console, ExportLevel::Full) => ResponseFormat::ParsedRaw,
+            (Reader::Console | Reader::Workspace(_), ExportLevel::Full) => ResponseFormat::ParsedRaw,
             _ => ResponseFormat::Parsed,
         };
         let scope = match self.reader {
             Reader::Console => AuditScope::tenant(None, None),
+            Reader::Workspace(workspace) => AuditScope::tenant(None, None).calls_of(workspace),
             Reader::Portal(scope) => {
                 // A session the member could not open themselves is not
                 // theirs to export — the same gate as the conversation's.
@@ -297,16 +322,22 @@ impl ExportSource for DbSource<'_> {
             Err(e) => return Err(SessionNotFound::into_api_error(e, "export_session")),
         };
         let conv = match self.reader {
-            Reader::Console => conv,
+            Reader::Console | Reader::Workspace(_) => conv,
             Reader::Portal(_) => conv.for_member(),
         };
-        Ok(Some(SessionExportHeader::from_conversation(conv)))
+        let mut header = SessionExportHeader::from_conversation(conv);
+        // A sub-agent of another workspace is not this one's to tell about; one
+        // that travels states its own alert.
+        if let (Reader::Workspace(_), Some(links)) = (self.reader, &mut header.0.links) {
+            links.sub_agent_alert = None;
+        }
+        Ok(Some(header))
     }
 
     async fn children(&mut self, id: Uuid) -> Result<Vec<(Uuid, SessionLinkKind)>, ApiError> {
         let which = LinkedSessionsQuery { kind: None, limit: Some(LINKED_SESSIONS_MAX_LIMIT) };
         let linked = match self.reader {
-            Reader::Console => linked_sessions_tenant_wide(self.conn, id, which).await?,
+            Reader::Console | Reader::Workspace(_) => linked_sessions_tenant_wide(self.conn, id, which).await?,
             Reader::Portal(scope) => linked_sessions_in_portal_scope(self.conn, id, scope, which).await?.for_member(),
         };
         Ok(linked
@@ -327,7 +358,7 @@ fn linked_count(header: &SessionExportHeader) -> usize {
 
 /// An export as it is read: each session already in the form the document
 /// carries it, the redactor that made them, and what they weigh.
-struct Staged {
+pub(crate) struct Staged {
     level: ExportLevel,
     exported_at: chrono::DateTime<chrono::Utc>,
     redactor: ExportRedactor,
@@ -359,7 +390,7 @@ async fn redact_off_the_runtime(
 /// already named — and measured, refused once over `limits.max_bytes`, never
 /// cut; the linked graph walked breadth first, each session once, within
 /// `limits`' depth and count; `linked_truncated` when a bound cut it.
-async fn collect<S: ExportSource>(
+pub(crate) async fn collect<S: ExportSource>(
     source: &mut S,
     root: Uuid,
     level: ExportLevel,
@@ -370,7 +401,7 @@ async fn collect<S: ExportSource>(
         return Err(ApiError::not_found(SessionNotFound(root).to_string(), ApiErrorCode::SessionNotFound));
     };
     let root_links = linked_count(&header);
-    let (redactor, root_session, mut size) = redact_off_the_runtime(permit, ExportRedactor::new(level), header, events).await?;
+    let (redactor, root_session, mut size) = redact_off_the_runtime(permit, source.redactor(level), header, events).await?;
     if size > limits.max_bytes {
         return Err(too_large(level, limits.max_bytes));
     }
@@ -400,17 +431,25 @@ async fn collect<S: ExportSource>(
                 staged.linked_truncated = true;
                 break 'walk;
             }
+            let Some(Admitted { level: own, about }) = source.admit(child, level).await? else {
+                staged.linked_truncated = true;
+                continue;
+            };
             // Linked a moment ago, gone now (a purge): not part of it.
             let Some((header, events)) = source.read(child).await? else { continue };
             let counted = linked_count(&header);
-            let redactor = std::mem::replace(&mut staged.redactor, ExportRedactor::new(level));
+            // One pseudonym map runs across a level's sessions.
+            let same = own == level;
+            let redactor = if same { std::mem::replace(&mut staged.redactor, source.redactor(level)) } else { source.redactor(own) };
             let (redactor, session, bytes) = redact_off_the_runtime(permit, redactor, header, events).await?;
-            staged.redactor = redactor;
+            if same {
+                staged.redactor = redactor;
+            }
             size += bytes;
             if size > limits.max_bytes {
                 return Err(too_large(level, limits.max_bytes));
             }
-            staged.linked.push(RedactedLinked { kind, parent_session_id: parent, session });
+            staged.linked.push(RedactedLinked { kind, parent_session_id: parent, level: own, about, session });
             queue.push_back((child, depth + 1, counted));
         }
     }
@@ -420,17 +459,53 @@ async fn collect<S: ExportSource>(
 /// The staged export assembled and serialised, refused when the bytes are
 /// over `max_bytes` — the limit itself, whatever the measure before it said.
 fn finish(staged: Staged, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
-    let Staged { level, exported_at, redactor: _, root, linked, linked_truncated } = staged;
-    let body = serde_json::to_vec(&assemble(level, exported_at, root, linked, linked_truncated)).map_err(serialise_failed)?;
+    let level = staged.level;
+    let (document, _) = document(staged, Told::default())?;
+    let body = serde_json::to_vec(&document).map_err(serialise_failed)?;
     if body.len() > max_bytes {
         return Err(too_large(level, max_bytes));
     }
     Ok(body)
 }
 
+/// What a document says beside its sessions. A file says nothing more.
+#[derive(Default)]
+pub(crate) struct Told {
+    /// What every span of the exported session also says.
+    pub about: Vec<(&'static str, String)>,
+    pub reasons: Vec<String>,
+    pub project: Option<String>,
+    /// See [`otlp::Document::hold`].
+    pub hold: bool,
+}
+
+/// The staged export as its OpenTelemetry document, and when to write it again
+/// ([`otlp::document`]).
+pub(crate) fn document(staged: Staged, told: Told) -> Result<(ExportTraceServiceRequest, Option<chrono::DateTime<chrono::Utc>>), ApiError> {
+    let Staged { level, exported_at, redactor: _, root, linked, linked_truncated } = staged;
+    let mut sessions = vec![otlp::SessionPart {
+        session: root.session,
+        events: root.events,
+        link: None,
+        level,
+        about: told.about,
+    }];
+    for RedactedLinked { kind, parent_session_id, level, about, session } in linked {
+        sessions.push(otlp::SessionPart {
+            session: session.session,
+            events: session.events,
+            link: Some((serde_json::to_value(kind).map_err(serialise_failed)?, parent_session_id.to_string())),
+            level,
+            about,
+        });
+    }
+    let about = otlp::Document { exported_at, redaction: level.as_str(), linked_truncated, reasons: told.reasons, project: told.project, hold: told.hold };
+    Ok(otlp::document(&about, sessions))
+}
+
 /// `work` on the blocking pool, holding a share of the export's `permit` until
 /// it ends — whatever becomes of the request awaiting it.
-async fn off_the_runtime<T: Send + 'static>(
+pub(crate) async fn off_the_runtime<T: Send + 'static>(
     permit: Arc<OwnedSemaphorePermit>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
@@ -785,9 +860,13 @@ mod tests {
         assert_eq!(disposition, format!("attachment; filename=\"session-{root}-metadata.json\""));
         let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("a body");
         let doc: serde_json::Value = serde_json::from_slice(&body).expect("json");
-        assert_eq!(doc["format"], "streamscope.session");
-        assert_eq!(doc["redaction"], "metadata");
-        assert_eq!(doc["session"]["session_id"], root.to_string());
+        let attribute = |of: &serde_json::Value, key: &str| {
+            of["attributes"].as_array().and_then(|all| all.iter().find(|a| a["key"] == key)).map(|a| a["value"]["stringValue"].clone())
+        };
+        let resource = &doc["resourceSpans"][0];
+        assert_eq!(attribute(&resource["resource"], "streamscope.redaction"), Some("metadata".into()));
+        let turn = &resource["scopeSpans"][0]["spans"][0];
+        assert_eq!(attribute(turn, "gen_ai.conversation.id"), Some(root.to_string().into()));
     }
 
     /// A read returns one page of the store's limit: exactly that many is

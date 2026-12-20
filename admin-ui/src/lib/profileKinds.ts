@@ -104,6 +104,20 @@ export const PROFILE_KINDS: Record<ProfileListKind, ProfileKindInfo> = {
 		countsOwnAdditions: false,
 		standaloneOnly: true,
 	},
+	export: {
+		root: '/export',
+		label: 'Session export',
+		noun: 'export profile',
+		distinct: 'set of export rules',
+		offRuns: 'no export',
+		openHint: 'Open a profile to choose what it sends and where.',
+		placeholder: 'Quality triage',
+		seedOption: 'Seed — sends nothing',
+		blankOption: 'Blank — sends nothing',
+		count: { one: 'rule', many: 'rules', title: 'Rules of this profile' },
+		countsOwnAdditions: true,
+		standaloneOnly: false,
+	},
 };
 
 /** A profile's content count as its list line shows it, with its tooltip. */

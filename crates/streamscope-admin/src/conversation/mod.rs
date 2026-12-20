@@ -20,6 +20,8 @@ use crate::routes::audit::McpTransformDiff;
 
 pub mod build;
 pub mod export;
+pub mod otlp;
+pub mod pii_mask;
 pub use build::{build_events, stored_protocol, TurnRow};
 
 /// The stored blobs one request carried, read from its `chat_media_summary`:
@@ -329,6 +331,11 @@ pub enum ConversationEvent {
         turn: i32,
         #[serde(skip_serializing_if = "Option::is_none")]
         timestamp: Option<String>,
+        /// The turn's metadata when no event of the turn carries it: a turn
+        /// that ended with no answer (refused, failed), whose status, error and
+        /// badges nothing else would state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Box<TurnMetadata>>,
     },
 
     /// Emitted whenever the effective tool set differs from what the model
@@ -492,6 +499,14 @@ pub enum ConversationEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[schema(value_type = Option<Object>)]
         result: Option<serde_json::Value>,
+        /// Populated when a policy rule refused the call, as on an agent call;
+        /// the rule's whole verdict is in `transform_diff`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        blocked: Option<Box<ToolCallBlock>>,
+        /// What the guardrail found in this call, from the row's badges. Empty
+        /// when clean.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        guardrails: Vec<streamscope_core::proxy::content::GuardrailStepDiff>,
         /// LLM turn this call sits between (the turn whose timestamp
         /// most recently preceded this MCP call). `0` when the MCP call
         /// fires before any LLM turn.

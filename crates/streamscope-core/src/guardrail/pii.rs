@@ -162,51 +162,56 @@ fn resolve_overlaps(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then((b.1 - b.0).cmp(&(a.1 - a.0)))
     });
-    let mut accepted: Vec<(usize, usize, &'static str, f32)> = Vec::new();
-    for r in raw {
-        let overlaps = accepted.iter().any(|a| r.0 < a.1 && a.0 < r.1);
+    // The accepted spans by start. They never overlap, so a candidate can only
+    // meet its two neighbours: the last one starting before its end.
+    let mut accepted: std::collections::BTreeMap<usize, (usize, &'static str, f32)> = std::collections::BTreeMap::new();
+    for (start, end, entity, score) in raw {
+        let overlaps = accepted.range(..end).next_back().is_some_and(|(_, (taken, _, _))| *taken > start);
         if !overlaps {
-            accepted.push(r);
+            accepted.insert(start, (end, entity, score));
         }
     }
-    accepted.sort_by_key(|a| a.0);
+    // Byte to char offsets in one walk: the spans are in order.
+    let (mut at, mut chars) = (0, 0);
+    let mut char_of = |byte: usize| {
+        chars += text[at..byte].chars().count();
+        at = byte;
+        chars
+    };
     accepted
         .into_iter()
-        .map(|(bs, be, entity, score)| PiiFinding {
-            entity_type: entity,
-            start: text[..bs].chars().count(),
-            end: text[..be].chars().count(),
-            score,
-        })
+        .map(|(start, (end, entity_type, score))| PiiFinding { entity_type, start: char_of(start), end: char_of(end), score })
         .collect()
 }
 
 /// Mask each finding in `text` with `placeholder_fmt` (`{entity}` → the entity
-/// type). Splices right-to-left so earlier byte offsets stay valid; preserves
-/// UTF-8 by mapping the findings' char offsets back to char boundaries.
+/// type), in one walk of the text whatever their number. UTF-8 is preserved: the
+/// findings' char offsets are mapped to char boundaries.
 pub fn redact(text: &str, findings: &[PiiFinding], placeholder_fmt: &str) -> String {
     if findings.is_empty() {
         return text.to_string();
     }
-    // byte offset of each char boundary, plus a sentinel for end-of-string.
-    let mut byte_at: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
-    byte_at.push(text.len());
-
     let mut sorted: Vec<&PiiFinding> = findings.iter().collect();
     sorted.sort_by_key(|f| f.start);
 
-    let mut result = text.to_string();
-    for f in sorted.iter().rev() {
-        let bs = byte_at.get(f.start).copied();
-        let be = byte_at.get(f.end).copied();
-        if let (Some(bs), Some(be)) = (bs, be)
-            && bs <= be
-            && be <= result.len()
-        {
-            let placeholder = placeholder_fmt.replace("{entity}", f.entity_type);
-            result.replace_range(bs..be, &placeholder);
+    // One walk: the offsets are chars, in order, and each finding is written
+    // once. One that starts inside the one before it is already masked.
+    let mut result = String::with_capacity(text.len());
+    let mut boundaries = text.char_indices().map(|(b, _)| b).chain([text.len()]).enumerate();
+    let mut byte_at = |char_offset: usize| boundaries.by_ref().find(|(n, _)| *n == char_offset).map(|(_, b)| b);
+    let (mut copied, mut end_char) = (0, 0);
+    for f in sorted {
+        if f.end <= f.start || f.start < end_char {
+            continue;
         }
+        // The walk stands just past `end_char`: adjoining spans share a boundary.
+        let start = if f.start == end_char { Some(copied) } else { byte_at(f.start) };
+        let (Some(start), Some(end)) = (start, byte_at(f.end)) else { break };
+        result.push_str(&text[copied..start]);
+        result.push_str(&placeholder_fmt.replace("{entity}", f.entity_type));
+        (copied, end_char) = (end, f.end);
     }
+    result.push_str(&text[copied..]);
     result
 }
 
@@ -484,6 +489,55 @@ mod tests {
         assert!(masked.contains("[REDACTED:US_SSN]"));
         // Round-trips as valid UTF-8 (no panic on construction proves it).
         assert!(std::str::from_utf8(masked.as_bytes()).is_ok());
+    }
+
+    proptest::proptest! {
+        /// The one-walk forms say what the plain ones do: every accepted span
+        /// stands clear of the others, a refused one meets a stronger one, the
+        /// char offsets are the bytes', and the text around the spans is kept.
+        #[test]
+        fn resolving_and_masking_read_like_the_plain_way(
+            text in "[a-zé€😀 ]{0,60}",
+            spans in proptest::collection::vec((0usize..60, 1usize..12, 0u8..5), 0..14),
+        ) {
+            let at: Vec<usize> = text.char_indices().map(|(b, _)| b).chain([text.len()]).collect();
+            let chars = at.len() - 1;
+            let raw: Vec<(usize, usize, &'static str, f32)> = spans
+                .iter()
+                .filter(|(s, _, _)| *s < chars)
+                .map(|(s, len, score)| (at[*s], at[(s + len).min(chars)], "X", f32::from(*score)))
+                .collect();
+            let mut strongest = raw.clone();
+            strongest.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap().then((b.1 - b.0).cmp(&(a.1 - a.0))));
+            let mut plain: Vec<(usize, usize)> = Vec::new();
+            for r in strongest {
+                if !plain.iter().any(|a| r.0 < a.1 && a.0 < r.1) {
+                    plain.push((r.0, r.1));
+                }
+            }
+            plain.sort_unstable();
+            let found = resolve_overlaps(raw, &text);
+            let bytes: Vec<(usize, usize)> = found.iter().map(|f| (at[f.start], at[f.end])).collect();
+            proptest::prop_assert_eq!(&bytes, &plain);
+            let mut masked = text.clone();
+            for (s, e) in plain.iter().rev() {
+                masked.replace_range(*s..*e, "[X]");
+            }
+            proptest::prop_assert_eq!(redact(&text, &found, "[{entity}]"), masked);
+        }
+    }
+
+    /// A contact dump: the work grows with the text, not with its square. At
+    /// the square, this many findings would take minutes.
+    #[test]
+    fn a_text_full_of_findings_is_read_in_proportion() {
+        let text = "someone@example.com, ".repeat(60_000);
+        let settings = PiiSettings::default();
+        let started = std::time::Instant::now();
+        let found = detect_pii(&text, &settings);
+        assert_eq!(found.len(), 60_000);
+        assert!(!redact(&text, &found, "[{entity}]").contains('@'));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
     }
 
     #[test]

@@ -4171,7 +4171,9 @@ async fn write_session_alert(
     let prefixed_note = format!("[{axis}:{level}] {note}");
     // Severity ordering: major > minor > info. A lower-severity write must
     // never overwrite a higher-severity existing level on the same session.
-    if let Err(e) = sqlx::query(
+    let stored: Result<(), sqlx::Error> = async {
+        let mut tx = db.conn().begin().await?;
+        let noted = sqlx::query(
         "UPDATE sessions SET \
          alert_level = CASE \
            WHEN alert_level = 'major' THEN 'major' \
@@ -4189,9 +4191,26 @@ async fn write_session_alert(
     .bind(level)
     .bind(axis)
     .bind(&prefixed_note)
-    .execute(db.conn())
-    .await
-    {
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+        // What the session's workspace sends out on it, with the alert or not
+        // at all: a note already held was sent when it was new.
+        if noted > 0 && let Some(level) = streamscope_core::audit::AlertLevel::parse(level) {
+            // Under a savepoint: whatever becomes of the send, the alert stays.
+            let mut export = tx.begin().await?;
+            match crate::export::triggers::on_alert(&mut export, tenant_id, sid, axis, level).await {
+                Ok(()) => export.commit().await?,
+                Err(e) => {
+                    tracing::error!(session_id, "session export: queueing an alerted session failed: {e}");
+                    export.rollback().await?;
+                }
+            }
+        }
+        tx.commit().await
+    }
+    .await;
+    if let Err(e) = stored {
         tracing::error!(session_id, "agent session alert write failed: {e}");
     }
 

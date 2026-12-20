@@ -1070,6 +1070,19 @@
             manageHref={(pid) => `/experts/profiles/${pid}`}
             onchanged={loadDetail}
           />
+          <!-- The Agent workspace's sessions never leave, whatever is chosen. -->
+          {#if !isAgent}
+            <WorkspaceProfilePicker
+              kind="export"
+              label="Session export"
+              workspaceId={id}
+              current={assignmentState('export')}
+              profiles={profileLists.sessionExport}
+              help="Which of this workspace's sessions are sent to a destination, and how much of them."
+              manageHref={(pid) => `/export/profiles/${pid}`}
+              onchanged={loadDetail}
+            />
+          {/if}
           <!-- The Agent and Inline AI workspaces hold service keys, not a
                team: they stay on the Default, and the API refuses another. -->
           {#if !isAgent && !isInlineAi}

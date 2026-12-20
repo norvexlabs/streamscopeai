@@ -1262,7 +1262,7 @@
   "period_date_next": "Mois suivant",
   "session_export_button": "Exporter",
   "session_export_title": "Exporter la session",
-  "session_export_intro": "Téléchargez cette session, sessions liées comprises, sous forme de document JSON.",
+  "session_export_intro": "Téléchargez cette session, sessions liées comprises, sous forme de fichier de traces OpenTelemetry (OTLP JSON).",
   "session_export_level_legend": "Contenu de l'export",
   "session_export_level_full": "Complet",
   "session_export_level_redacted": "Expurgé",

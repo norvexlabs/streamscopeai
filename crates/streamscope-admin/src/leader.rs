@@ -66,12 +66,17 @@ pub enum WorkerLock {
     /// providers are asked once per cadence fleet-wide. Cadence is fixed at
     /// 5 minutes ([`crate::oidc::issuer_keys::REFRESH_INTERVAL`]).
     IdpKeys,
+    /// Sends sessions to the destinations organisations set (see
+    /// [`crate::export::worker`]). Single-runner so a session is sent once; two
+    /// for a moment, at a handoff, repeat spans under the same ids. Cadence is
+    /// `EXPORT_INTERVAL_SECS`.
+    Export,
 }
 
 impl WorkerLock {
     /// Every worker lock, in `LEADER_LOCKS` order (each variant's index is its
     /// position here).
-    pub const ALL: [WorkerLock; 9] = [
+    pub const ALL: [WorkerLock; 10] = [
         Self::Retention,
         Self::Agent,
         Self::McpOauthCleanup,
@@ -81,6 +86,7 @@ impl WorkerLock {
         Self::ApplianceUpgrade,
         Self::SeedSync,
         Self::IdpKeys,
+        Self::Export,
     ];
 
     /// The advisory lock number. Never reuse one of the transaction locks
@@ -96,6 +102,7 @@ impl WorkerLock {
             Self::ApplianceUpgrade => 737008,
             Self::SeedSync => 737009,
             Self::IdpKeys => 737014,
+            Self::Export => 737016,
         }
     }
 
@@ -111,6 +118,7 @@ impl WorkerLock {
             Self::ApplianceUpgrade => "appliance_upgrade",
             Self::SeedSync => "seed_sync",
             Self::IdpKeys => "idp_keys",
+            Self::Export => "export",
         }
     }
 
@@ -159,25 +167,25 @@ pub struct Holder {
 /// This process's leader-lock figures, per [`WorkerLock`] index. Cumulative
 /// counts never reset; the holder follows the [`LeaderConn`] guard.
 pub struct LeaderMetrics {
-    holders: [Mutex<Option<Holder>>; 9],
+    holders: [Mutex<Option<Holder>>; WorkerLock::ALL.len()],
     /// The last acquisition number given.
     generations: AtomicU64,
-    acquisitions: [[AtomicU64; 3]; 9],
+    acquisitions: [[AtomicU64; 3]; WorkerLock::ALL.len()],
     /// Unix seconds of the last [`release_leader`]; 0 until the first.
-    last_release: [AtomicU64; 9],
+    last_release: [AtomicU64; WorkerLock::ALL.len()],
     /// Seconds the worker's loop last chose to wait before its next attempt
     /// ([`LeaderMetrics::set_interval`]); 0 until it first has.
-    intervals: [AtomicU64; 9],
+    intervals: [AtomicU64; WorkerLock::ALL.len()],
 }
 
 impl LeaderMetrics {
     pub(crate) const fn new() -> Self {
         Self {
-            holders: [const { Mutex::new(None) }; 9],
+            holders: [const { Mutex::new(None) }; WorkerLock::ALL.len()],
             generations: AtomicU64::new(0),
-            acquisitions: [const { [const { AtomicU64::new(0) }; 3] }; 9],
-            last_release: [const { AtomicU64::new(0) }; 9],
-            intervals: [const { AtomicU64::new(0) }; 9],
+            acquisitions: [const { [const { AtomicU64::new(0) }; 3] }; WorkerLock::ALL.len()],
+            last_release: [const { AtomicU64::new(0) }; WorkerLock::ALL.len()],
+            intervals: [const { AtomicU64::new(0) }; WorkerLock::ALL.len()],
         }
     }
 
@@ -409,7 +417,8 @@ mod tests {
                 | WorkerLock::Alerts
                 | WorkerLock::ApplianceUpgrade
                 | WorkerLock::SeedSync
-                | WorkerLock::IdpKeys => {}
+                | WorkerLock::IdpKeys
+                | WorkerLock::Export => {}
             }
         }
         // Every worker lock has its own number, none a transaction lock's.

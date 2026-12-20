@@ -297,6 +297,7 @@ async fn rule_count_for(
         }),
         ProfileKind::Expert => super::expert_profiles::member_count(conn, id).await,
         ProfileKind::ClientAccess => super::client_access_profiles::member_count(conn, id).await,
+        ProfileKind::Export => super::export::rule_count(conn, id).await,
         ProfileKind::Guardrail => Ok(0),
     }
 }
@@ -336,6 +337,8 @@ pub(crate) async fn apply_profile_seed(
         ProfileKind::ClientAccess => {
             super::client_access_profiles::apply_seed(conn, tenant_id, profile_id).await
         }
+        // The seed sends nothing.
+        ProfileKind::Export => super::export::remove_rules(conn, profile_id).await,
     }
 }
 
@@ -412,6 +415,7 @@ async fn copy_profile_content(
         ProfileKind::ClientAccess => {
             super::client_access_profiles::copy_content(tx, tenant_id, source_id, dest_id).await
         }
+        ProfileKind::Export => super::export::copy_rules(tx, tenant_id, source_id, dest_id).await,
     }
 }
 
@@ -531,6 +535,14 @@ async fn absorb_base_into(
         // Default's clients or destinations into it would offer what its admin
         // had trimmed.
         ProfileKind::ClientAccess => {}
+        // A Layered profile already sent what the Default sends, and goes on; a
+        // Standalone one becomes the Default as it stands, as it sends more the
+        // moment anything is added to it.
+        ProfileKind::Export => {
+            if profile_mode(&mut *tx, dest_id).await?.is_some_and(|(_, standalone)| !standalone) {
+                super::export::move_rules(&mut *tx, base_id, dest_id).await?;
+            }
+        }
         ProfileKind::Guardrail => {
             // Only when the promoted profile carries no own policy — else its own
             // posture wins and there is nothing to inherit.
@@ -647,6 +659,7 @@ pub async fn list_profiles(
             })?;
             grouped.into_iter().collect()
         }
+        ProfileKind::Export => super::export::rule_counts(db.conn()).await?,
         ProfileKind::Guardrail => std::collections::HashMap::new(),
     };
     let items: Vec<Profile> = rows
@@ -994,6 +1007,10 @@ pub async fn delete_profile(
             // Its clients, destinations and settings are dropped by their
             // `profile_id` FKs (ON DELETE CASCADE) when the row is deleted below.
         }
+        ProfileKind::Export => {
+            // Its rules are dropped by the `export_rules.profile_id` FK (ON
+            // DELETE CASCADE) when the row is deleted below.
+        }
     }
     // `is_default` was read before this transaction, so the delete states the
     // rule itself: a profile promoted since then is not removed (Postgres
@@ -1297,6 +1314,11 @@ pub fn profiles_router() -> axum::Router<Arc<AdminState>> {
             get(super::client_access_profiles::get_profile_client_access)
                 .patch(super::client_access_profiles::update_profile_client_access),
         )
+        // Per-profile export rules (content owned by the export module).
+        .route(
+            "/{id}/export",
+            get(super::export::get_profile_rules).put(super::export::replace_profile_rules),
+        )
         .route(
             "/{id}/actions/attach-developer-defaults",
             post(super::client_access_profiles::attach_developer_defaults),
@@ -1336,7 +1358,7 @@ mod tests {
 
     #[test]
     fn every_other_kind_takes_every_start() {
-        for kind in [ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert] {
+        for kind in [ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert, ProfileKind::Export] {
             for standalone in [false, true] {
                 for content in starts() {
                     assert!(!refused(kind, standalone, &content), "{} standalone={standalone}", kind.as_str());

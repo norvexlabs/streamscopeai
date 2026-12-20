@@ -16,6 +16,7 @@
     { id: 'a2a', label: 'A2A agents', hint: 'Upstream agents and their agent cards.' },
     { id: 'oidc', label: 'Identity providers', hint: 'OpenID Connect issuers: discovery, signing keys, token exchange.' },
     { id: 'extensions', label: 'Extensions', hint: 'The web search backend and the guardrail classifier an organisation sets.' },
+    { id: 'export', label: 'Session export', hint: 'The destinations an organisation sends its sessions to (Phoenix, an OpenTelemetry Collector).' },
     { id: 'upstream_token', label: 'Upstream token endpoints', hint: 'Token endpoints a minting provider exchanges its stored credential at.' },
     { id: 'web', label: 'Web fetch', hint: 'URLs the built-in web tool fetches — chosen by end users and models.' },
     { id: 'cimd', label: 'Client metadata documents', hint: 'OAuth client metadata URLs a client advertises — reachable without signing in.' },

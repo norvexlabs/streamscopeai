@@ -66,6 +66,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
   - [Organization settings](#organization-settings)
   - [Dashboard and usage](#dashboard-and-usage)
   - [Request and session history](#request-and-session-history)
+  - [Send sessions to another product](#send-sessions-to-another-product)
   - [9b. Clients — Clients page](#9b-clients--clients-page)
   - [9c. Portal & clients, and destinations — Governance → Portal & clients / Destinations](#9c-portal--clients-and-destinations--governance--portal--clients--destinations)
   - [What a client sees when a request is refused](#what-a-client-sees-when-a-request-is-refused)
@@ -190,6 +191,7 @@ Allowing a private network there can let users or outside callers reach it.
 | Private model, tool or agent servers | **LLM providers**, **MCP servers** or **A2A agents** |
 | An OIDC service | **Identity providers** |
 | A search backend or classifier | **Extensions** |
+| A product your organizations send sessions to | **Session export** |
 | A token service | **Upstream token endpoints** |
 | Private pages or client metadata | **Web fetch** or **Client metadata documents** |
 
@@ -269,15 +271,16 @@ Open **Platform** in SYSTEM. Choose the page for the task you need.
   entered here: until the operator has set up a first destination, the tab says so and edits
   nothing.
 
-  Then it changes the destination (among the remotes the operator defined), the encryption keys,
-  schedule, profile, and retention. An rclone config the appliance does not know the operator
+  Then it changes the schedule and the profile. The destination, the encryption keys and the retention
+  are the operator's too, because a wrong value there can lose the backups: the tab shows them and says
+  so. The operator can let this tab change them (Operator Guide, *Backup & restore*). An rclone config the appliance does not know the operator
   saved (one saved before it kept that, perhaps from this console) is shown as not run, with a
   warning, and neither **Run now** nor **Test** is offered: no backup runs with it until the
   operator saves it again over SSH.
 
   **Test** tries the saved settings against the destination, or, while editing, the settings in the
   form, without saving them; **Run now** takes an on-demand backup. Backups are encrypted to the
-  **public** keys entered here; the matching private keys stay with the operator, never on the
+  **public** keys shown here; the matching private keys stay with the operator, never on the
   appliance, so a backup is unreadable without them.
 
   An operator can lock the backup settings against the console (Operator Guide, *Backup & restore*):
@@ -285,8 +288,9 @@ Open **Platform** in SYSTEM. Choose the page for the task you need.
   tests a change.
 
   When the operator keeps the backups on the appliance itself rather than in a destination (Operator
-  Guide, *Backups kept on the appliance*), the tab says so and how many it keeps, and still runs
-  one now; it edits and tests nothing, as there is no destination.
+  Guide, *Backups kept on the appliance*), the tab says so and how many it keeps. It
+  edits and tests nothing, as there is no destination. The operator starts a backup over SSH, because
+  each new one deletes the oldest; **Run now** works only if the operator allowed it.
 
   Provisioning, restores, secrets, a database reset, removing the backup settings and an upgrade
   without its backup are the operator's, over SSH, and never offered here. On Kubernetes this page
@@ -516,6 +520,10 @@ Start in **Observability**. Read-only users can investigate here too.
 | What did the agent do next? | Open **Sessions** and review the turns. Use **Tool Calls** to identify the matching rule. |
 | Who changed the configuration? | Open **Configuration → Audit**. Check the actor, address and changes. |
 | Which application sent it? | Check [client detection and CLI sessions](#9b-clients--clients-page). |
+
+You can also send sessions to a product your team already uses to check quality or to look into a
+security finding. Do it by hand, or let a rule do it. See
+[Send sessions to another product](#send-sessions-to-another-product).
 
 ### 10. Invite your team
 
@@ -4229,13 +4237,31 @@ column.
   A client's parent session header never links two sessions, and the **session_linkage** expert
   links what no quote did. Severity **badges** flag sessions the experts found noteworthy.
 
-  **Exporting a session.** **Export** on a session's page downloads it as one JSON file
-  (`session-<id>-<level>.json`): the session's details (model, totals, alert, the parameters of
-  each turn) and its conversation exactly as the page replays it, followed by every sub-agent and
-  continuation session linked to it, each with its own details and conversation.
+  **Exporting a session.** **Export** on a session's page downloads it as one file
+  (`session-<id>-<level>.json`). The file holds the session and every sub-agent and continuation
+  session linked to it, as **OpenTelemetry traces**: a standard format that tools such as an
+  OpenTelemetry Collector read.
+
+  - **One trace for each question.** An agent often calls the model many times to answer one question.
+    All of this is one trace: a small tree that starts with what the user asked and ends with the final
+    answer. Inside are the model calls, the tools each one asked for, and each MCP, web or agent
+    call that passed through the gateway.
+  - **The conversation is in the model calls.** Each one holds the messages it added, not the whole
+    history again. All traces of one session share the same `gen_ai.conversation.id`.
+  - **What only the gateway knows has names that start with `streamscope.`**: the alert, the cost,
+    the badges, the guardrail findings, the blocked calls. `streamscope.badge_codes` and
+    `streamscope.guardrail.categories` are lists made for filtering.
+  - **What can still change is in one place.** The last question holds a line named `session state`: the
+    totals, the links, and the alert with its note.
+  - **The time of a tool is an estimate.** The gateway sees the model ask for a tool, and later sees
+    the result come back. It does not see the tool run. The time shown is the time between the two, so it
+    includes any wait for the user to allow the tool (`streamscope.tool.duration` is `estimated`).
+
+  The names follow the OpenTelemetry conventions for generative AI. These conventions can still
+  change, so the file says which version it uses (`streamscope.semconv`).
 
   The linked sessions are followed up to 8 links deep and 100 sessions in all; past that the file
-  says the graph was cut (`linked_truncated`). Choose the level when you export — **Redacted** is
+  says the graph was cut (`streamscope.linked_truncated`). Choose the level when you export — **Redacted** is
   preselected:
 
   | Level | Keeps | Removes or replaces |
@@ -4317,6 +4343,174 @@ run cost more than the others. Click it to see its sessions, and open one to rep
 - **Requests from outside the sandbox belong to no run.** Click **Outside the sandbox** at the top
   right to list them. The same button is in the filters of **Audit Log** and **Sessions**.
 - To go the other way, open a request and click its **Run** line.
+
+### Send sessions to another product
+
+**The idea.** Some teams read sessions in another product. A quality team scores answers in a tool such
+as [Phoenix](https://phoenix.arize.com/). A security team collects findings in one place. The gateway can
+send them the sessions they need, and only those. Nothing is sent until you add a rule.
+
+**Example.** The quality team wants every session with a minor alert or worse, and 10 % of all sessions
+to compare with. The security team wants to know about each prompt injection at once. You add two
+products, *Phoenix* and *SOC collector*, and three rules.
+
+Three words to know:
+
+| Word | What it is |
+|---|---|
+| **Product** | What receives the sessions, such as Phoenix. It must accept OpenTelemetry (OTLP over HTTP). |
+| **Rule** | When to send, where, and how much of the conversation. |
+| **Export profile** | A list of rules. Each workspace uses one, like the other profiles. |
+
+#### Set it up
+
+1. Open **Governance → Session export → Products** and click **Add product**.
+2. Enter a name and the address, without `/v1/traces`. If the product needs a key, add it as a header,
+   for example `Authorization: Bearer …`. The value is stored encrypted and never shown again.
+3. If the product is an OpenTelemetry Collector, turn on **Takes security events**. Phoenix does not
+   take them.
+4. Click **Test**. The gateway sends an empty message and shows the answer.
+5. Open the **Profiles** tab, then the **Default** profile. Click **Add rule**, choose its settings and
+   save. The Default applies to every workspace with no export profile of its own. For one team only,
+   create another profile and assign it on the workspace's **Access** tab.
+
+A product on a private address also needs the platform administrator. They add the address under
+**Settings → Egress → Session export** ([private destinations](#allow-private-destinations)).
+
+#### When a session is sent
+
+| Rule | Sends a session when |
+|---|---|
+| **An expert raises an alert** | An [expert](#experts) reports a problem of the level you choose or worse. You can name the experts. |
+| **The guardrail finds something** | The [guardrail](#screen-content) finds a prompt injection, a jailbreak or personal data. You can limit it to what was blocked. |
+| **The tool policy blocks a call** | A [tool rule](#tool-rules) stopped a call that the model or the client made. Taking a tool out of the list offered to the model is not a blocked call. |
+| **A share of all sessions** | The session is in a random share, for example 10 %. Use it to measure a quality rate: alerts alone show only the bad sessions. |
+| **An administrator sends it by hand** | Somebody clicks **Send**. |
+
+- The gateway waits until the session has been quiet for 5 minutes. A session that stays busy is sent
+  after 30 minutes. Turn on **Send at once** to skip the first wait, for example for security.
+- The session is sent with its sub-agents. Later turns follow by themselves, as long as the rule exists.
+- If several rules send a session to one product, it goes once, at the fullest of their levels.
+- A rule looks at what happens after you create it. It does not send old sessions. If you change what a
+  rule sends on, or its product, it counts as a new rule.
+
+#### How much is sent
+
+| Level | What leaves the gateway |
+|---|---|
+| **Redacted** (preselected) | The conversation. Names of people and of API keys, and credentials, are replaced. Personal data that the gateway recognizes is masked: email addresses, card numbers, national identity numbers and similar formats. |
+| **Metadata only** | No text. Times, models, tokens, cost, status and alert levels. |
+| **Full** | Everything, as it was written. Choose it only where the other product may hold your users' data. |
+
+> **Redacted is not anonymous.** The gateway does not recognize a person's name or a street address
+> written in a sentence. These are sent as written.
+
+The workspace's name is sent as it is, at every level: the other product files the sessions under it. A
+downloaded file hides it, as it hides people's names.
+
+A person reads the same in every session sent to one product, for example `<USER_9f3a01c2b4d5>`. You
+can group their sessions without knowing who they are. Two products never get the same name for one
+person. Each session also carries a link to its page in this console, for those who may open it.
+
+A session never takes another workspace's content with it. A sub-agent that ran in another workspace is
+sent only if that workspace also has a rule for the same product. If a session used keys of two
+workspaces, it belongs to the first one.
+
+#### Send one by hand
+
+Add a rule **An administrator sends it by hand** for the product. Then:
+
+- On a session's page, click **Export**. Under **Send to a product**, click **Send**.
+- In **Audit Log**, open a request and click **Send…** to send only that request.
+
+This sends the session once, as it is now. Later turns do not follow. If the agent is still working on a
+question, wait until it has answered: a question sent too early stays without its answer in the other product. Read-only accounts can download a session but cannot send it.
+
+#### Security events
+
+A rule on an alert, a guardrail finding or a blocked call can send a **security event** instead of the
+session, or both. It is one small record for each finding: what was found, how severe it is, when, in which workspace and
+session, and a link. It never holds text of the conversation. It is sent within a minute. The user is
+replaced by the same name as in the sessions, unless a **Full** rule of the workspace sends to that product.
+
+#### Find your data in Phoenix
+
+Each workspace is a **project** in Phoenix, with the workspace's name. In a project, open **Sessions** to read
+whole conversations, or **Traces** for one line per question: what was asked, the final answer, and by whom.
+Open a line to see how the agent got there:
+
+```
+question 1 · gpt-4o · blocked tool      "Find which files mention OSPREY and list their names."
+├─ chat gpt-4o
+│  └─ execute_tool grep
+├─ chat gpt-4o
+│  └─ execute_tool ls
+└─ chat gpt-4o
+   └─ execute_tool bash                 blocked
+```
+
+An MCP or agent call that passed through the gateway is under the tool call that made it. A line that starts
+with `calls ·` holds calls that belong to no question, such as an MCP call made alone.
+
+**Where to see problems.** Phoenix has no badges like the ones in this console. Look for these instead:
+
+| What happened | What you see |
+|---|---|
+| A tool was blocked | The question's name ends with `blocked tool`. The tool's line is marked as an error. |
+| The guardrail found something | The question's name ends with `guardrail`. A line such as `guardrail pii · flagged` is under the call. **Metadata only** has no such line. |
+| An expert raised an alert | Inside the last question, a line such as `alert · major`, with the expert's note. A major alert is marked as an error. To list all alerts, open **Spans** and filter on `span_kind == 'EVALUATOR'`. |
+
+**Sessions** shows only what was asked and the final answer. To see the tools, click **Trace** next to a turn.
+
+Phoenix cannot change a line it already has. If a rule sends a session while the agent still works on a question, the
+steps are sent first, and the question's own line follows when the question is over, or after 15 minutes with
+no activity.
+
+What only the gateway knows starts with `streamscope.`. Use these to filter:
+
+| Attribute | On | Example |
+|---|---|---|
+| `gen_ai.evaluation.name`, `gen_ai.evaluation.score.label`, `gen_ai.evaluation.explanation` | an alert or a guardrail finding | `security`, `major`, the note |
+| `streamscope.alert.level` | the alert, and the line `session state` | `minor` |
+| `streamscope.question.model_calls`, `streamscope.question.tool_calls` | the question | `12` |
+| `streamscope.question.finished` | the question | `false` if no final answer came |
+| `streamscope.tool.blocked.rule_id` | a blocked tool | `ASI02-06` |
+| `streamscope.badge_codes` | the model call | `guardrail`, `tool_blocked` |
+| `streamscope.guardrail.categories` | the model call | `prompt_injection` |
+| `streamscope.export.reasons` | the line `session state` | `alert`, `sample` |
+| `streamscope.workspace_id`, `streamscope.session_url` | every line | |
+
+Phoenix works out a cost by itself, and only for the model names it knows. It shows `$0` for the others.
+The cost the gateway recorded is in `streamscope.turn.spend.amount` and `streamscope.turn.spend.currency`, on
+the model call.
+
+#### Who sent what
+
+Every send is in **Configuration → Audit**. A send by hand shows who asked for it. Automatic sends show **Automatic**, with the
+action `export.send_automatic`: one entry lists the sessions sent to one product at that time, with the sub-agent
+sessions that went with them. These entries stay when a
+session is deleted; its line in **Deliveries** does not.
+
+#### When something is not sent
+
+Open the **Deliveries** tab. Each line says if a session is waiting, sent or failed, and why. A session that was sent
+and is waiting again has a question that was not finished.
+
+| What you see | What to do |
+|---|---|
+| *refused by the gateway's outbound rules* | Ask the platform administrator to allow the private address. |
+| *HTTP 401* or *403* | The key is wrong. Edit the product and enter the header again. |
+| *did not answer in time*, *the connection failed* | Check the product and the network. The gateway tries again for 24 hours. |
+| *HTTP 400, 413, 415* or *422* | The product refuses this data. The gateway does not try again by itself. Check the address. |
+| *over the 16 MiB limit* | The session is too large. Use **Metadata only** for this rule. |
+| *the product is turned off* | Turn it on, then click **Retry failed**. |
+
+When the cause is fixed, click **Retry**, or **Retry failed** on the product. Changing a rule also
+changes what is waiting: the rule as it is when the session is sent decides.
+
+Four cases are never found by a rule: a call with no session id, a call or finding whose record reaches the
+console more than one hour late, a guardrail finding in a page fetched
+directly through the Web server's own address (`/mcp/web`), and the sessions of the **Agent** workspace, which never leave.
 
 ### 9b. Clients — **Clients** page
 
@@ -4923,6 +5117,7 @@ Portal pages use `/portal/t/acme/`.
 | Governance | Experts | `/experts` | Expert definitions, prompts, memory, agent control |
 | Governance | Portal & clients | `/client-access` | Per workspace: the clients the portal and CLI offer; what the developers' sandbox may reach |
 | Governance | Destinations | `/destinations` | Destination lists the sandbox and the Web tool attach as allow or block |
+| Governance | Session export | `/export` | Which sessions are sent to another product, where, and what was sent |
 | Configuration | Clients | `/clients` | Detect AI apps hitting the gateway; per-application quickstart profiles |
 | Configuration | Gateways → LLM | `/gateways/llm` | Upstream servers, model sync, downstream routes, pricing, aliases |
 | Configuration | Gateways → MCP | `/gateways/mcp` | MCP upstreams, virtual endpoints, OAuth clients, **Web** tab |

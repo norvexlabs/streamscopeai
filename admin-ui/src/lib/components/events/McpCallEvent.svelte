@@ -2,6 +2,8 @@
   import type { components } from '#lib/generated/api-types.js';
   import { formatArgValue, parseJsonObj } from './tool-helpers';
   import { page } from '$app/state';
+  import type { GuardrailInfo } from '#lib/badges.js';
+  import GuardrailBanner from '#lib/components/events/GuardrailBanner.svelte';
   import { scopeHref } from '#lib/tenant.js';
   import { isSelfScoped } from '#lib/selfScoped.js';
   import { m as msg } from '#lib/paraglide/messages.js';
@@ -29,6 +31,7 @@
     transform_diff?: McpTransformDiff | null;
     params?: unknown;
     result?: unknown;
+    guardrails?: GuardrailInfo[];
     turn?: number;
   };
 
@@ -253,4 +256,10 @@
       </div>
     {/if}
   </div>
+
+  {#each event.guardrails ?? [] as g, i (i)}
+    <div class="border-t border-(--border)">
+      <GuardrailBanner guardrail={g} />
+    </div>
+  {/each}
 </div>

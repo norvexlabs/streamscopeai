@@ -3,6 +3,7 @@
   // download. The plane says where the document is read (`fetchExport`) and
   // whether a full export carries the raw wire view; the API decides what each
   // level holds and whether the caller may export at all.
+  import type { Snippet } from 'svelte';
   import Modal from '#lib/components/Modal.svelte';
   import { extractError, extractErrorCode } from '#lib/api-helpers.js';
   import { DEFAULT_EXPORT_LEVEL, EXPORT_LEVELS, exportFileName, saveBlob, type ExportLevel } from '#lib/sessionExport.js';
@@ -15,9 +16,11 @@
     /** Whether a `full` export carries each event's raw wire view. */
     carriesRaw: boolean;
     onclose: () => void;
+    /** What else can be done with the session here (the console's sends). */
+    children?: Snippet;
   }
 
-  let { sessionId, fetchExport, carriesRaw, onclose }: Props = $props();
+  let { sessionId, fetchExport, carriesRaw, onclose, children }: Props = $props();
 
   // The caller mounts this only while it is open, so each opening starts from
   // the safe default with no earlier failure shown.
@@ -125,5 +128,6 @@
         {busy ? m.session_export_downloading() : m.session_export_download()}
       </button>
     </div>
+    {@render children?.()}
   </div>
 </Modal>

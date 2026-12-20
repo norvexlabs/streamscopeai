@@ -163,7 +163,7 @@ pub const ADMIN_EDGE_INSTANCES: Family = Family {
 // ── Background workers ──────────────────────────────────────────────────────
 
 /// The leader-elected workers' locks (`leader::WorkerLock`), by name.
-pub const LEADER_LOCKS: [&str; 9] = [
+pub const LEADER_LOCKS: [&str; 10] = [
     "retention",
     "agent",
     "mcp_oauth_cleanup",
@@ -173,6 +173,7 @@ pub const LEADER_LOCKS: [&str; 9] = [
     "appliance_upgrade",
     "seed_sync",
     "idp_keys",
+    "export",
 ];
 pub const ADMIN_LEADER_HELD: Family = Family {
     name: "streamscope_admin_leader_held",
@@ -256,6 +257,19 @@ pub const ADMIN_NOTIFICATIONS_DISPATCHED_TOTAL: Family = Family {
     ..A
 };
 
+pub const EXPORT_RESULTS: [&str; 3] = ["sent", "retried", "given_up"];
+pub const ADMIN_EXPORT_DELIVERIES_TOTAL: Family = Family {
+    name: "streamscope_admin_export_deliveries_total",
+    kind: Kind::Counter,
+    unit: "deliveries",
+    help: "Attempts to send a session or a security event to a destination an organisation set, by result: sent, retried (the destination failed or could not be reached; tried again for 24 hours) or given_up (it failed for 24 hours, the destination refuses the data, or the session is over the export limit; an administrator can retry it). Counted by the replica that ran the send.",
+    labels: &[Label { name: "result", values: &EXPORT_RESULTS }],
+    category: LeaderWorkers,
+    canonical: "OpenTelemetry Collector: otelcol_exporter_sent_spans / otelcol_exporter_send_failed_spans",
+    presence: Presence::NormalBoot,
+    ..A
+};
+
 pub const ADMIN_WORKER_INTERVAL_SECONDS: Family = Family {
     name: "streamscope_admin_worker_interval_seconds",
     unit: "seconds",
@@ -330,6 +344,7 @@ pub const ADMIN_FAMILIES: &[Family] = &[
     ADMIN_AGENT_BACKLOG_SESSIONS,
     ADMIN_AGENT_BACKLOG_OLDEST_SECONDS,
     ADMIN_NOTIFICATIONS_DISPATCHED_TOTAL,
+    ADMIN_EXPORT_DELIVERIES_TOTAL,
     ADMIN_PROCESS_START_TIME_SECONDS,
     ADMIN_CPU_SECONDS_TOTAL,
     ADMIN_MEMORY_WORKING_SET_BYTES,

@@ -28,6 +28,7 @@ pub(crate) struct McpCallRowForSession {
     pub(crate) upstream_server_name: Option<String>,
     pub(crate) params: Option<sqlx::types::Json<serde_json::Value>>,
     pub(crate) result: Option<sqlx::types::Json<serde_json::Value>>,
+    pub(crate) badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
 }
 
 /// The select list of a [`WebCallRowForSession`] over `WEB_AUDIT_JOIN` — the
@@ -407,7 +408,7 @@ pub(crate) async fn mcp_calls(
                 m.resource_uri, m.error_code, m.error_message, \
                 g.status_code, g.latency_total_ms, m.transform_diff, \
                 vs.slug AS virtual_server_slug, up.name AS upstream_server_name, \
-                m.params, m.result \
+                m.params, m.result, m.badges \
          FROM {join} \
          LEFT JOIN mcp_virtual_servers vs ON vs.id = m.virtual_server_id \
          LEFT JOIN mcp_upstream_servers up ON up.id = m.upstream_server_id \

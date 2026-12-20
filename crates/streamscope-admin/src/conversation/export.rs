@@ -1,11 +1,14 @@
-//! Session export — the `streamscope.session/1` document and its redaction.
+//! Session export — what a session may leave the gateway with: its redaction.
 //!
-//! The document is the replay a reader already sees: the session's header as
+//! The document itself is written by [`super::otlp`], from what this module
+//! made of the session and from nothing else.
+//!
+//! What is exported is the replay a reader already sees: the session's header as
 //! its conversation states it, its [`ConversationEvent`]s exactly as
 //! [`super::build_events`] emits them, and the same for each session linked
 //! to it (its sub-agents, its continuation). It is built by the session-export
-//! routes and then passed, whole, through [`redact`] — a pure walk over the
-//! finished document; replay-building code is not touched.
+//! routes, session by session through one [`ExportRedactor`] — a pure walk over
+//! the finished replay; replay-building code is not touched.
 //!
 //! Redaction is two mechanisms, each where it cannot miss a field:
 //!
@@ -26,7 +29,8 @@
 //!   through a JSON document held in a string too; below `full`, every
 //!   credential span ([`find_credentials`], the tool-policy detector's token
 //!   shapes) in every string becomes `<CREDENTIAL_n>`. Personal data in the
-//!   text is not looked for: `redacted` keeps it.
+//!   text is masked only for a destination ([`super::pii_mask`]): a file keeps
+//!   it.
 //!
 //! [`find_credentials`]: streamscope_core::config::tool_rules_detectors::find_credentials
 //!
@@ -36,7 +40,8 @@
 //! keyed by the value alone and numbered per kind in order of first
 //! appearance: the same value reads the same everywhere in one export, as
 //! whatever it was first seen as, and nothing links two exports. The map is
-//! never stored.
+//! never stored. For a destination the number is a keyed hash
+//! ([`ExportRedactor::for_destination`]).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -52,12 +57,7 @@ use uuid::Uuid;
 use super::{ConversationEvent, InterceptionInfo, ToolCallBlock, TurnMetadata};
 use crate::routes::audit::{ConversationResponse, ConversationSummary, LinkedCounts, SessionLink, SessionLinkKind, TurnParams};
 
-/// The document's format name.
-pub const SESSION_EXPORT_FORMAT: &str = "streamscope.session";
 
-/// The document's format version: changes only on a breaking change; a field
-/// added keeps it.
-pub const SESSION_EXPORT_FORMAT_VERSION: u32 = 1;
 
 /// The most a serialised export may weigh, linked sessions included. Over it
 /// the export is refused (`session_export_too_large`), never truncated. A
@@ -92,6 +92,15 @@ pub enum ExportLevel {
 }
 
 impl ExportLevel {
+    /// How much it lets out, to compare two.
+    pub fn rank(self) -> u8 {
+        match self {
+            ExportLevel::Metadata => 0,
+            ExportLevel::Redacted => 1,
+            ExportLevel::Full => 2,
+        }
+    }
+
     /// As the API spells it.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -111,7 +120,7 @@ pub struct SessionExportQuery {
 }
 
 /// A session's header as its conversation states it.
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize)]
 pub struct SessionExportHeader {
     pub session_id: Uuid,
     pub model: String,
@@ -196,69 +205,18 @@ impl SessionExportHeader {
     }
 }
 
-/// One session linked to the exported one, as the export carries it.
-#[derive(Serialize, ToSchema)]
-pub struct LinkedSessionExport {
-    /// What it is to `parent_session_id`.
-    pub kind: SessionLinkKind,
-    /// The session it is linked to: the exported session, or another linked
-    /// one of this export.
-    pub parent_session_id: Uuid,
-    pub session: SessionExportHeader,
-    pub events: Vec<ConversationEvent>,
-}
-
-/// A session export — `streamscope.session`, version 1.
-#[derive(Serialize, ToSchema)]
-pub struct SessionExport {
-    /// Always `streamscope.session`.
-    pub format: String,
-    /// `1`. Changes only on a breaking change.
-    pub format_version: u32,
-    pub exported_at: chrono::DateTime<chrono::Utc>,
-    /// The release that wrote the document.
-    pub product_version: String,
-    /// The level the document was redacted at.
-    pub redaction: ExportLevel,
-    pub session: SessionExportHeader,
-    /// The session's replay events, as the conversation endpoint emits them.
-    pub events: Vec<ConversationEvent>,
-    /// The sessions linked to it — sub-agents and continuations, breadth
-    /// first, each linked one's own included.
-    pub linked: Vec<LinkedSessionExport>,
-    /// The linked-session walk stopped at its bound (depth or count): some
-    /// linked sessions are not in `linked`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub linked_truncated: bool,
-}
-
-// The whole-document form the tests drive; the routes redact session by
-// session ([`ExportRedactor`]) and [`assemble`] the result.
-#[cfg(test)]
-impl SessionExport {
-    /// A document at `level`, before redaction.
-    pub fn new(level: ExportLevel, session: SessionExportHeader, events: Vec<ConversationEvent>) -> Self {
-        Self {
-            format: SESSION_EXPORT_FORMAT.to_string(),
-            format_version: SESSION_EXPORT_FORMAT_VERSION,
-            exported_at: chrono::Utc::now(),
-            product_version: streamscope_core::VERSION.to_string(),
-            redaction: level,
-            session,
-            events,
-            linked: Vec::new(),
-            linked_truncated: false,
-        }
-    }
-}
-
 /// One export's redaction, session by session as the export reads them: each
 /// session leaves [`ExportRedactor::session`] as the JSON the document will
 /// carry — the level's removals applied, identities pseudonymised, secrets
 /// masked and media bytes named ([`sanitize`]), credentials replaced below
 /// `full` — so what an export holds and measures is what it sends. One
 /// pseudonym map runs across the export's sessions.
-pub struct ExportRedactor(Redactor);
+pub struct ExportRedactor {
+    redactor: Redactor,
+    /// The destination's key, where personal data found in the text is masked
+    /// too ([`super::pii_mask`]).
+    mask_pii: Option<[u8; 32]>,
+}
 
 /// One session as the document carries it.
 pub struct RedactedSession {
@@ -275,13 +233,26 @@ impl RedactedSession {
 
 impl ExportRedactor {
     pub fn new(level: ExportLevel) -> Self {
-        Self(Redactor::new(level))
+        Self { redactor: Redactor::new(level), mask_pii: None }
+    }
+
+    /// The redactor of a session sent to a destination, which is told the
+    /// workspace by name — the organisation's own, and what it files sessions
+    /// by: below `full`, the
+    /// personal data found in the text is masked as well, and a pseudonym is
+    /// the value's keyed hash — `key` is the destination's — so a value reads
+    /// the same in every session sent there, and nothing links two
+    /// destinations.
+    pub fn for_destination(level: ExportLevel, key: [u8; 32]) -> Self {
+        let mut redactor = Redactor::new(level);
+        redactor.key = Some(key);
+        Self { redactor, mask_pii: (level != ExportLevel::Full).then_some(key) }
     }
 
     /// `header` and `events` redacted for the document. Pure but for the
     /// export's pseudonym map.
     pub fn session(&mut self, mut header: SessionExportHeader, mut events: Vec<ConversationEvent>) -> serde_json::Result<RedactedSession> {
-        let r = &mut self.0;
+        let r = &mut self.redactor;
         r.header(&mut header);
         r.events(&mut events);
         let mut session = serde_json::to_value(&header)?;
@@ -293,6 +264,9 @@ impl ExportRedactor {
             if r.level != ExportLevel::Full {
                 r.credentials_everywhere(v);
             }
+            if let Some(key) = &self.mask_pii {
+                super::pii_mask::mask(v, key);
+            }
         }
         Ok(RedactedSession { session, events: events_json })
     }
@@ -302,66 +276,11 @@ impl ExportRedactor {
 pub struct RedactedLinked {
     pub kind: SessionLinkKind,
     pub parent_session_id: Uuid,
+    /// The level it was redacted at.
+    pub level: ExportLevel,
+    /// What every span of it also says.
+    pub about: Vec<(&'static str, String)>,
     pub session: RedactedSession,
-}
-
-/// The [`SessionExport`] document of redacted sessions.
-pub fn assemble(
-    level: ExportLevel,
-    exported_at: chrono::DateTime<chrono::Utc>,
-    root: RedactedSession,
-    linked: Vec<RedactedLinked>,
-    linked_truncated: bool,
-) -> Value {
-    let linked: Vec<Value> = linked
-        .into_iter()
-        .map(|l| {
-            serde_json::json!({
-                "kind": l.kind,
-                "parent_session_id": l.parent_session_id,
-                "session": l.session.session,
-                "events": l.session.events,
-            })
-        })
-        .collect();
-    let mut doc = serde_json::json!({
-        "format": SESSION_EXPORT_FORMAT,
-        "format_version": SESSION_EXPORT_FORMAT_VERSION,
-        "exported_at": exported_at,
-        "product_version": streamscope_core::VERSION,
-        "redaction": level,
-        "session": root.session,
-        "events": root.events,
-        "linked": linked,
-    });
-    if linked_truncated && let Value::Object(map) = &mut doc {
-        map.insert("linked_truncated".into(), Value::Bool(true));
-    }
-    doc
-}
-
-/// `doc` redacted at its own `redaction` level, as the JSON the API sends:
-/// its sessions through one [`ExportRedactor`], the root first.
-#[cfg(test)]
-pub fn redact(doc: SessionExport) -> serde_json::Result<Value> {
-    let SessionExport {
-        format: _,
-        format_version: _,
-        exported_at,
-        product_version: _,
-        redaction,
-        session,
-        events,
-        linked,
-        linked_truncated,
-    } = doc;
-    let mut r = ExportRedactor::new(redaction);
-    let root = r.session(session, events)?;
-    let mut redacted = Vec::with_capacity(linked.len());
-    for LinkedSessionExport { kind, parent_session_id, session, events } in linked {
-        redacted.push(RedactedLinked { kind, parent_session_id, session: r.session(session, events)? });
-    }
-    Ok(assemble(redaction, exported_at, root, redacted, linked_truncated))
 }
 
 /// The serialised length of `value`, counted without keeping the bytes.
@@ -400,6 +319,22 @@ const END_USER_PARAMS: &[&str] = &["user", "safety_identifier"];
 /// The pseudonym kind of a credential span.
 const CREDENTIAL: &str = "CREDENTIAL";
 
+/// `<KIND_hash>`: what `value` reads as to the holder of `key`'s destination.
+/// An HMAC-SHA256, cut short: enough to tell people apart, and no one without
+/// the key can check a guess against it.
+pub(crate) fn keyed_pseudonym(key: &[u8; 32], kind: &str, value: &str) -> String {
+    let mac = hmac_sha256(key, &[value.as_bytes()]);
+    format!("<{kind}_{}>", &hex::encode(mac)[..12])
+}
+
+/// HMAC-SHA256 of `parts`, one after the other.
+pub(crate) fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes a key of any length");
+    parts.iter().for_each(|p| mac.update(p));
+    mac.finalize().into_bytes().into()
+}
+
 /// One export's redaction state: its level and its pseudonym map.
 struct Redactor {
     level: ExportLevel,
@@ -408,11 +343,13 @@ struct Redactor {
     names: HashMap<String, String>,
     /// How many pseudonyms each kind has handed out.
     counts: HashMap<&'static str, usize>,
+    /// Pseudonyms are keyed hashes instead of numbers.
+    key: Option<[u8; 32]>,
 }
 
 impl Redactor {
     fn new(level: ExportLevel) -> Self {
-        Self { level, names: HashMap::new(), counts: HashMap::new() }
+        Self { level, names: HashMap::new(), counts: HashMap::new(), key: None }
     }
 
     /// The pseudonym of `value`, minted as a `kind` on its first appearance.
@@ -420,9 +357,14 @@ impl Redactor {
         if let Some(name) = self.names.get(value) {
             return name.clone();
         }
-        let n = self.counts.entry(kind).or_insert(0);
-        *n += 1;
-        let name = format!("<{kind}_{n}>");
+        let name = match &self.key {
+            Some(key) => keyed_pseudonym(key, kind, value),
+            None => {
+                let n = self.counts.entry(kind).or_insert(0);
+                *n += 1;
+                format!("<{kind}_{n}>")
+            }
+        };
         self.names.insert(value.to_string(), name.clone());
         name
     }
@@ -483,6 +425,13 @@ impl Redactor {
         }
         if let Some(v) = s {
             *v = self.pseudonym(kind, v);
+        }
+    }
+
+    /// A workspace's name: pseudonymised below `full`, but for a destination.
+    fn workspace(&mut self, name: &mut Option<String>) {
+        if self.key.is_none() {
+            self.identity(WORKSPACE, name);
         }
     }
 
@@ -601,7 +550,7 @@ impl Redactor {
             let LinkedCounts { sub_agents: _, continued_in: _, sub_agent_alert: _ } = l;
         });
         self.identity(USER, user_email);
-        self.identity(WORKSPACE, workspace_name);
+        self.workspace(workspace_name);
         self.identity(KEY, key_name);
         self.identity(CLIENT_IP, client_ip);
         self.identity(END_USER, end_user);
@@ -689,7 +638,7 @@ impl Redactor {
         // The transform record keeps the original of what it rewrote.
         self.content_opt(transform_diff);
         self.opt_text(error_detail);
-        self.identity(WORKSPACE, workspace_name);
+        self.workspace(workspace_name);
     }
 
     /// A charge: metadata, every field.
@@ -815,7 +764,13 @@ impl Redactor {
             }
             ConversationEvent::ContextReset { turn: _, message_count: _ } => {}
             ConversationEvent::TimeGap { gap_ms: _, before_turn: _ } => {}
-            ConversationEvent::TurnBoundary { turn: _, timestamp: _ } => {}
+            ConversationEvent::TurnBoundary { turn: _, timestamp: _, metadata } => {
+                if let Some(boxed) = metadata.take() {
+                    let mut meta = Some(*boxed);
+                    self.turn_metadata(&mut meta);
+                    *metadata = meta.map(Box::new);
+                }
+            }
             ConversationEvent::ToolsChanged { turn: _, kind: _, previous_hash: _, current_hash: _ } => {}
             ConversationEvent::Media {
                 role: _,
@@ -864,10 +819,14 @@ impl Redactor {
                 transform_diff,
                 params,
                 result,
+                blocked,
+                guardrails,
                 turn: _,
             } => {
                 // An upstream's tool, prompt and resource names are its catalog's
                 // text, like a client's tool names.
+                self.blocked(blocked);
+                self.guardrails(guardrails);
                 self.opt_text(tool_id);
                 self.opt_text(prompt_id);
                 self.opt_text(resource_uri);
@@ -1185,4 +1144,4 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

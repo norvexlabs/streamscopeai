@@ -1262,7 +1262,7 @@
   "period_date_next": "Next month",
   "session_export_button": "Export",
   "session_export_title": "Export session",
-  "session_export_intro": "Download this session, its linked sessions included, as a JSON document.",
+  "session_export_intro": "Download this session, its linked sessions included, as an OpenTelemetry traces file (OTLP JSON).",
   "session_export_level_legend": "What the export carries",
   "session_export_level_full": "Full",
   "session_export_level_redacted": "Redacted",

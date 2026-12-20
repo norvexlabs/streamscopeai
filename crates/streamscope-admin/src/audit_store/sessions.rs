@@ -732,20 +732,30 @@ pub(crate) async fn forget_foreign_stamps(conn: &mut Scoped) -> anyhow::Result<u
     .rows_affected())
 }
 
-/// The expert agent's scan: up to `limit` sessions of the scope in the order
-/// their turns landed, after `after` (from the first stamped session when
-/// `None`), each active after `active_after` when one is given and not the user
+/// The keys of one page of the landing-order scan.
+pub(crate) struct LandedKeys {
+    pub keys: Vec<LandedKey>,
+    /// As [`LandedPage::full`].
+    pub full: bool,
+    /// As [`LandedPage::bound`].
+    pub bound: i64,
+}
+
+/// The one scan in landing order, shared by the expert agent and the session
+/// export: up to `limit` sessions of the scope in the order their turns
+/// landed, after `after` (from the first stamped session when `None`), each
+/// active after `active_after` when one is given and not the user
 /// `exclude_email`'s. Only sessions landed by a transaction that had ended when
 /// the scan began are listed ([`LandedPage::bound`]). A session no turn has
 /// landed on since landing order was recorded (`landed_xid` NULL) is never listed.
-pub(crate) async fn list_sessions_landed(
+pub(crate) async fn landed_keys(
     conn: &mut Scoped,
     after: Option<LandedKey>,
     active_after: Option<chrono::DateTime<chrono::Utc>>,
     exclude_email: &str,
     limit: i64,
     scope: &AuditScope,
-) -> anyhow::Result<LandedPage> {
+) -> anyhow::Result<LandedKeys> {
     let bound = landing_bound(conn).await?;
     // The list's own filters: `updated_since` is exclusive.
     let mut query = SessionListQuery::default();
@@ -775,18 +785,33 @@ pub(crate) async fn list_sessions_landed(
         .fetch_all(&mut *conn)
         .await?;
     let full = i64::try_from(keys.len()).unwrap_or(i64::MAX) >= limit;
+    let keys = keys.into_iter().map(|(session_id, xid)| LandedKey { xid, session_id }).collect();
+    Ok(LandedKeys { keys, full, bound })
+}
+
+/// The expert agent's read: a page of [`landed_keys`], each with its summary.
+pub(crate) async fn list_sessions_landed(
+    conn: &mut Scoped,
+    after: Option<LandedKey>,
+    active_after: Option<chrono::DateTime<chrono::Utc>>,
+    exclude_email: &str,
+    limit: i64,
+    scope: &AuditScope,
+) -> anyhow::Result<LandedPage> {
+    let LandedKeys { keys, full, bound } = landed_keys(conn, after, active_after, exclude_email, limit, scope).await?;
     if keys.is_empty() {
         return Ok(LandedPage { rows: Vec::new(), full, bound });
     }
 
     // The rows of those keys, through a tenant-wide view: the scope chose them.
+    let linked = LinkedView::at(2, 3, scope);
     let sql = format!(
         "SELECT {cols} FROM unnest($1::uuid[]) AS k(sid) \
          JOIN sessions s ON s.session_id = k.sid {join} {MODEL_REQUESTED_JOIN} {WORKSPACE_JOIN}",
         cols = session_cols(),
         join = linked.join(),
     );
-    let ids: Vec<Uuid> = keys.iter().map(|k| k.0).collect();
+    let ids: Vec<Uuid> = keys.iter().map(|k| k.session_id).collect();
     let rows: Vec<SessionSummaryRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
         .bind(ids)
         .bind(None::<Uuid>)
@@ -798,7 +823,7 @@ pub(crate) async fn list_sessions_landed(
     // A session deleted between the two reads is left out.
     let rows = keys
         .into_iter()
-        .filter_map(|(session_id, xid)| by_id.remove(&session_id).map(|s| (s, LandedKey { xid, session_id })))
+        .filter_map(|key| by_id.remove(&key.session_id).map(|s| (s, key)))
         .collect();
     Ok(LandedPage { rows, full, bound })
 }

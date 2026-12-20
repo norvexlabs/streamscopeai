@@ -8,15 +8,15 @@ use crate::routes::audit::{ConversationSummary, McpTransformDiff, TurnParams};
 
 /// Text every CONTENT field of [`rich`] carries: no `metadata` export may
 /// hold it.
-const SAID: &str = "said-xyzzy";
+pub(crate) const SAID: &str = "said-xyzzy";
 /// A credential pasted in content.
-const TOKEN: &str = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx0123";
+pub(crate) const TOKEN: &str = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWx0123";
 /// The identities of [`rich`]: no export below `full` may hold them.
-const IDENTITIES: &[&str] = &["alice@corp.example", "ws-secret-team", "key-alice-laptop", "10.9.8.7", "end-user-bob", "group-finance"];
+pub(crate) const IDENTITIES: &[&str] = &["alice@corp.example", "ws-secret-team", "key-alice-laptop", "10.9.8.7", "end-user-bob", "group-finance"];
 /// A secret-named payload value: no export holds it, at any level.
-const SECRET_VALUE: &str = "plain-api-key-value";
+pub(crate) const SECRET_VALUE: &str = "plain-api-key-value";
 /// Inline media bytes, base64: no export holds them, at any level.
-const B64: &str = "aGVsbG8gaW1hZ2UgYnl0ZXM=";
+pub(crate) const B64: &str = "aGVsbG8gaW1hZ2UgYnl0ZXM=";
 
 fn said() -> String {
     format!("{SAID} {TOKEN}")
@@ -65,7 +65,7 @@ fn blocks() -> Vec<DomainContentBlock> {
 }
 
 /// One event of every variant, every content field carrying [`SAID`].
-fn events() -> Vec<ConversationEvent> {
+pub(crate) fn events() -> Vec<ConversationEvent> {
     vec![
         ConversationEvent::SystemPrompt { content: said(), turn: 1, raw: Some(json!({ "content": said() })) },
         ConversationEvent::Message {
@@ -122,7 +122,7 @@ fn events() -> Vec<ConversationEvent> {
         ConversationEvent::Compaction { turn: 2, messages_before: Some(9), messages_after: Some(2), summary: Some(said()), requested: false },
         ConversationEvent::ContextReset { turn: 2, message_count: 3 },
         ConversationEvent::TimeGap { gap_ms: 1000, before_turn: 2 },
-        ConversationEvent::TurnBoundary { turn: 2, timestamp: Some("2026-12-01T00:00:00Z".into()) },
+        ConversationEvent::TurnBoundary { turn: 2, timestamp: Some("2026-12-01T00:00:00Z".into()), metadata: Some(Box::new(meta())) },
         ConversationEvent::ToolsChanged { turn: 2, kind: ToolsChangeKind::BetweenTurns, previous_hash: None, current_hash: Some("abc".into()) },
         ConversationEvent::Media {
             role: "user".into(),
@@ -179,7 +179,7 @@ fn events() -> Vec<ConversationEvent> {
             transform_diff: Some(McpTransformDiff::default()),
             params: Some(json!({ "arguments": { "q": said(), "password": SECRET_VALUE } })),
             result: Some(json!({ "content": [{ "type": "image", "data": B64, "mimeType": "image/png" }, { "type": "text", "text": said() }] })),
-            turn: 2,
+            blocked: None, guardrails: Vec::new(), turn: 2,
         },
         ConversationEvent::Web {
             request_id: Uuid::nil(),
@@ -224,7 +224,7 @@ fn events() -> Vec<ConversationEvent> {
     ]
 }
 
-fn header() -> SessionExportHeader {
+pub(crate) fn header() -> SessionExportHeader {
     SessionExportHeader {
         session_id: Uuid::nil(),
         model: "model-x".into(),
@@ -272,15 +272,36 @@ fn header() -> SessionExportHeader {
     }
 }
 
+/// One session and its linked ones before redaction, and what the redaction
+/// made of them: the JSON the document is written from.
+struct Replay {
+    level: ExportLevel,
+    session: SessionExportHeader,
+    events: Vec<ConversationEvent>,
+    linked: Vec<(SessionExportHeader, Vec<ConversationEvent>)>,
+}
+
+impl Replay {
+    fn new(level: ExportLevel, session: SessionExportHeader, events: Vec<ConversationEvent>) -> Self {
+        Self { level, session, events, linked: Vec::new() }
+    }
+}
+
+fn redact(replay: Replay) -> serde_json::Result<Value> {
+    let mut r = ExportRedactor::new(replay.level);
+    let root = r.session(replay.session, replay.events)?;
+    let mut linked = Vec::new();
+    for (session, events) in replay.linked {
+        let s = r.session(session, events)?;
+        linked.push(json!({ "session": s.session, "events": s.events }));
+    }
+    Ok(json!({ "session": root.session, "events": root.events, "linked": linked }))
+}
+
 /// The rich document at `level`, linked session included, as the API sends it.
 fn rich(level: ExportLevel) -> String {
-    let mut doc = SessionExport::new(level, header(), events());
-    doc.linked.push(LinkedSessionExport {
-        kind: crate::routes::audit::SessionLinkKind::SubAgent,
-        parent_session_id: Uuid::nil(),
-        session: header(),
-        events: events(),
-    });
+    let mut doc = Replay::new(level, header(), events());
+    doc.linked.push((header(), events()));
     redact(doc).expect("serialises").to_string()
 }
 
@@ -392,10 +413,10 @@ proptest::proptest! {
         ];
         let mut h = header();
         h.user_email = Some(user.clone());
-        let full = redact(SessionExport::new(ExportLevel::Full, header_with(&user), evs.clone())).expect("serialises").to_string();
+        let full = redact(Replay::new(ExportLevel::Full, header_with(&user), evs.clone())).expect("serialises").to_string();
         proptest::prop_assert!(full.contains(&ta) && full.contains(&tb) && full.contains(&user));
 
-        let doc = redact(SessionExport::new(ExportLevel::Redacted, h, evs)).expect("serialises");
+        let doc = redact(Replay::new(ExportLevel::Redacted, h, evs)).expect("serialises");
         let out = doc.to_string();
         proptest::prop_assert!(!out.contains(&ta) && !out.contains(&tb), "{out}");
         proptest::prop_assert!(!doc["session"]["user_email"].as_str().unwrap_or_default().contains('@'));
@@ -429,7 +450,7 @@ fn pseudonyms(text: &str) -> Vec<String> {
 }
 
 fn plain_doc(level: ExportLevel, events: Vec<ConversationEvent>) -> String {
-    redact(SessionExport::new(level, header(), events)).expect("serialises").to_string()
+    redact(Replay::new(level, header(), events)).expect("serialises").to_string()
 }
 
 fn tool_call(
@@ -602,7 +623,7 @@ fn media_bytes_in_mcp_blobs_and_data_urls_are_named_not_embedded() {
         transform_diff: None,
         params: None,
         result: Some(result),
-        turn: 1,
+        blocked: None, guardrails: Vec::new(), turn: 1,
     };
     let out = plain_doc(ExportLevel::Full, vec![mcp]);
     assert!(!out.contains(pdf) && !out.contains(B64), "a blob exported: {out}");
@@ -623,7 +644,7 @@ fn an_end_user_parameter_is_pseudonymised() {
         params.extra.insert("user".into(), json!("cust-4242"));
         params.extra.insert("safety_identifier".into(), json!("sid-9191"));
         params.metadata = Some(json!({ "user_id": "anth-7373" }));
-        redact(SessionExport::new(level, h, Vec::new())).expect("serialises").to_string()
+        redact(Replay::new(level, h, Vec::new())).expect("serialises").to_string()
     };
     let full = doc(ExportLevel::Full);
     assert!(full.contains("cust-4242") && full.contains("sid-9191") && full.contains("anth-7373"));
@@ -850,7 +871,7 @@ fn every_secret_position_is_masked_and_a_schema_is_not() {
     let call = ConversationEvent::McpCall {
         request_id: Uuid::nil(), timestamp: "t".into(), method: "tools/call".into(), tool_id: None, prompt_id: None,
         resource_uri: None, virtual_server_slug: None, upstream_server_name: None, status_code: None, error_code: None,
-        error_message: None, latency_ms: None, transform_diff: Some(mcp), params: None, result: None, turn: 1,
+        error_message: None, latency_ms: None, transform_diff: Some(mcp), params: None, result: None, blocked: None, guardrails: Vec::new(), turn: 1,
     };
     assert!(!plain_doc(ExportLevel::Full, vec![call]).contains("PW-G"), "an observed rewrite's secret");
 }
@@ -1063,4 +1084,16 @@ fn metadata_drops_an_intercepted_calls_replaced_name() {
     let meta = plain_doc(ExportLevel::Metadata, vec![ev.clone()]);
     assert!(!meta.contains("client-tool-renamed") && meta.contains("SUB-1"), "{meta}");
     assert!(plain_doc(ExportLevel::Full, vec![ev]).contains("client-tool-renamed"));
+}
+
+/// A pseudonym tells two people and two destinations apart, and is the same
+/// each time.
+#[test]
+fn a_keyed_pseudonym_is_one_persons_at_one_destination() {
+    let (one, other) = ([1u8; 32], [2u8; 32]);
+    let dana = keyed_pseudonym(&one, "USER", "dana@example.com");
+    assert_eq!(dana, keyed_pseudonym(&one, "USER", "dana@example.com"));
+    assert!(dana.starts_with("<USER_") && dana.len() == "<USER_>".len() + 12 && !dana.contains("dana"), "{dana}");
+    assert_ne!(dana, keyed_pseudonym(&one, "USER", "lee@example.com"));
+    assert_ne!(dana, keyed_pseudonym(&other, "USER", "dana@example.com"));
 }

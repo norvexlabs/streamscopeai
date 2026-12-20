@@ -619,6 +619,8 @@ def admin_sections(cat):
                 unit="ops", bars=True, w=6),
         counter(cat, A, "streamscope_admin_notifications_dispatched_total", "Notifications dispatched", label="result",
                 unit="ops", bars=True, w=6),
+        counter(cat, A, "streamscope_admin_export_deliveries_total", "Sessions sent to destinations", label="result",
+                unit="ops", bars=True, w=6),
     ]
     sec["process"] = process_panels(cat, A, "streamscope_admin")
     return sec

@@ -851,6 +851,10 @@ tests:
         values: "0+1x70"
       - series: "streamscope_admin_agent_calls_total{job=\"api-b\",instance=\"b-1:9464\",result=\"ok\"}"
         values: "0+10x70"
+      - series: "streamscope_admin_export_deliveries_total{job=\"api\",instance=\"api-1:9464\",result=\"given_up\"}"
+        values: "0x10 0+1x30"
+      - series: "streamscope_admin_export_deliveries_total{job=\"api-b\",instance=\"b-1:9464\",result=\"retried\"}"
+        values: "0+1x40"
       - series: "streamscope_admin_notifications_dispatched_total{job=\"api\",instance=\"api-1:9464\",result=\"failed\"}"
         values: "0x10 1+1x60"
       - series: "streamscope_admin_notifications_dispatched_total{job=\"api-b\",instance=\"b-1:9464\",result=\"failed\"}"
@@ -933,6 +937,19 @@ tests:
               description: "10 notifications could not be delivered to their channel in 30 minutes."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopenotificationsfailing"
               summary: "Notifications failed to reach their channel"
+      - eval_time: 5m
+        alertname: StreamscopeSessionExportsGivenUp
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: StreamscopeSessionExportsGivenUp
+        exp_alerts:
+          - exp_labels:
+              job: "api"
+              severity: "warning"
+            exp_annotations:
+              description: "9 sessions or security events were given up in an hour: their destination failed for 24 hours or refuses them."
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopesessionexportsgivenup"
+              summary: "Sessions could not be sent to an organisation's destination"
   - name: "dispatch wait"
     interval: 1m
     input_series:

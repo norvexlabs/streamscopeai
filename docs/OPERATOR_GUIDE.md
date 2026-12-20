@@ -1222,14 +1222,22 @@ with managed PostgreSQL or CloudNativePG](#backups-ha-and-scaling).
 to run, so only an SSH operator can supply the file with `backup config --rclone-config`. The
 console cannot save or test an uploaded file.
 
-After setup, a super-admin can open **Appliance → Backup** to choose another remote in the saved file
-or change encryption keys, schedule, profile and retention. **Test** checks saved or proposed settings
-against the destination without saving changes. **Run now** starts a backup. `ssai-stow events`
-records console changes.
+After setup, a super-admin can open **Appliance → Backup** to change the schedule and the profile.
+**Test** checks saved or proposed settings against the destination without saving changes. **Run now**
+starts a backup. `ssai-stow events` records console changes.
 
-To retain control over changes, run `ssh <user>@<vm> ssai-stow backup config --lock`. The
-console can still display and test saved settings and run backups. Use `--unlock` to allow edits
-again.
+You decide what else the console may change. Run one of these over SSH, as
+`ssh <user>@<vm> ssai-stow backup config <option>`:
+
+| Option | The console may change |
+|---|---|
+| none (the default) | The schedule and the profile |
+| `--open` | Also the destination, the encryption keys and the retention. A wrong value there can lose your backups. `--close` takes it back. |
+| `--lock` | Nothing. It still shows and tests the saved settings and runs backups. `--unlock` takes it back. |
+
+If you [keep the backups on the appliance](#backups-kept-on-the-appliance), each new backup deletes the
+oldest one. The console then changes only the profile, and starts a backup only with `--open` and without
+`--lock`.
 
 Run `rclone config` on your workstation to create `rclone.conf`. You can use any [rclone
 backend](https://rclone.org/docs/), including S3, MinIO, Backblaze B2, Wasabi, SFTP and pCloud. Each
@@ -1277,8 +1285,13 @@ age key and secrets export so you can rebuild after losing the host.
 the SHA-256 digest recorded at upload. A mismatch stops the restore. Write access to the bucket alone
 cannot replace a recorded backup.
 
-A replacement VM or drill VM has no record of the original upload. The installer refuses the backup
-and mentions `--unrecorded`. **Use this flag only for a backup you know you created.** It bypasses
+A replacement VM or drill VM has no record of the original upload. From 2026.12.52, each backup also
+has a **seal**, a small file beside it (`<backup>.seal.age`). The key of the seal is in your secrets
+export. A VM created from that export checks the seal and accepts the backup, or refuses one that was
+changed. **After you upgrade to 2026.12.52, take a new secrets export and a new backup**: an older export
+has no such key, and an older backup has no seal.
+
+Without a seal, the installer refuses the backup and mentions `--unrecorded`. **Use this flag only for a backup you know you created.** It bypasses
 that check and the dump runs with database owner privileges.
 
 **Before restoring**, check that you have a `full` backup from the installed release. A successful
@@ -1320,11 +1333,13 @@ scp backup.tar <user>@<vm>: && ssh <user>@<vm> ssai-stow restore --input backup.
 by backups.
 
 - `--keep-local` keeps the latest 1 to 100 backups per profile, including scheduled and pre-upgrade
-  backups. Each uses your age public keys. The console's **Test** has no remote destination to check.
+  backups. Each uses your age public keys. The console's **Test** has no remote destination to check, and
+  its **Run now** needs `backup config --open`, because a new backup deletes the oldest.
 - Each download is a tar archive of one backup's encrypted objects. With `--json`, standard error
   gives the name and SHA-256 digest so your script can verify its copy.
 - `restore --input` rejects incomplete archives and releases that differ from the installed version.
-  An archive from another installation requires `--unrecorded`. Allow space for the uploaded archive
+  An archive from another installation is accepted by its seal, if this VM was created from the other
+  one's secrets export. One taken before 2026.12.52 requires `--unrecorded`. Allow space for the uploaded archive
   and the copy that restore loads. Remove the archive afterwards.
 - Before switching to a remote destination, copy the local backups you need. Existing files remain on
   disk and appear as local. `ssai-stow` does not remove them.
@@ -1332,8 +1347,8 @@ by backups.
 **Test recovery monthly.**
 
 1. Build a temporary VM from the secrets export using [scenario 6](#recovery-playbook-appliance).
-2. Restore the latest full backup. The test VM needs `--unrecorded` because another VM made the
-   backup.
+2. Restore the latest full backup. The test VM accepts it by its seal. A backup taken before
+   2026.12.52 needs `--unrecorded`.
 3. **Immediately run `ssai-stow backup config --remove` on the test VM.** Otherwise it can send
    scheduled backups to production storage.
 4. Verify the restored system and delete the test VM. Record the elapsed recovery time and backup
@@ -1396,8 +1411,8 @@ complete rebuild.
    restored credentials and keys. `vm create` will not overwrite a seed. Use another directory,
    specify `--out` or move the previous seed.
 
-   Verify the backup source before using `--unrecorded`. The replacement VM has no digest
-   for the original backup. See [Backup and restore](#backup--restore).
+   The replacement VM accepts a backup by its seal. A backup or an export taken before 2026.12.52 has
+   none: verify the backup source, then add `--unrecorded` to `restore`. See [Backup and restore](#backup--restore).
 
    **Check the export version.** From 2026.11.89, the installer waits for restored data only when
    `export: true` appears beside `project:` at the top level.
@@ -1420,7 +1435,7 @@ complete rebuild.
    ssh <user>@<vm> sudo ssai-stow install --given - < byo.yaml   # if it served byo: project, tls of cert and key as PEM (§ D)
    ssh <user>@<vm> ssai-stow backup config --destination … --rclone-config - --recipient age1… < rclone.conf
    ssh <user>@<vm> ssai-stow backup list
-   ssh <user>@<vm> ssai-stow restore <object> --unrecorded --identity - --yes < backup.key   # the lost VM's backup
+   ssh <user>@<vm> ssai-stow restore <object> --identity - --yes < backup.key   # the lost VM's backup; before 2026.12.52 add --unrecorded
    ```
 
    **Check `status` for `awaiting its data`.** The replacement skips provisioning and both
@@ -1429,7 +1444,8 @@ complete rebuild.
    ends this wait without the certificates.
 
    If the old VM kept local backups, use your off-VM copy. Run `scp backup.tar <user>@<vm>:`, then
-   `ssh <user>@<vm> ssai-stow restore --input backup.tar --unrecorded --identity - --yes < backup.key`.
+   `ssh <user>@<vm> ssai-stow restore --input backup.tar --identity - --yes < backup.key`
+   (add `--unrecorded` only for a backup or an export taken before 2026.12.52).
    This keeps the private key off the VM. Remove `backup.tar` afterwards.
 
    Restore and verify before changing DNS. Without both a backup and the secrets export, you must
@@ -1453,8 +1469,8 @@ On the VM (over SSH):
 | `ssai-stow upgrade [--yes] [--channel C] [--version V] [--no-reboot] [--skip-backup] [--set KEY=VALUE]…` | Back up, write the passive slot, reboot into it after 30 s; `--set` (or `--answers`) gives an input the new release adds, which its changelog names |
 | `ssai-stow rollback [--yes]` | Reboot into the passive system: back to the release the last upgrade replaced |
 | `ssai-stow reboot \| shutdown [--drain-secs N]` | Drain (default 30 s, at most 600), then reboot / power off |
-| `ssai-stow backup config \| run \| status \| list \| verify \| export` | [Manage backups](#backup--restore). Use `backup config --lock` or `--unlock` to control console edits. For [local backups](#backups-kept-on-the-appliance), use `--keep-local N`, `backup run --output` and `backup export`. |
-| `ssai-stow restore <object> [--identity FILE\|-] [--yes] [--unrecorded]` | Load a backup into the database; `--unrecorded` loads one this install did not take (see *Backup & restore*) |
+| `ssai-stow backup config \| run \| status \| list \| verify \| export` | [Manage backups](#backup--restore). Use `backup config --open`, `--close`, `--lock` or `--unlock` to control console edits. For [local backups](#backups-kept-on-the-appliance), use `--keep-local N`, `backup run --output` and `backup export`. |
+| `ssai-stow restore <object> [--identity FILE\|-] [--yes] [--unrecorded]` | Load a backup into the database; `--unrecorded` loads one that neither this install's record nor its seal proves (see *Backup & restore*) |
 | `ssai-stow restore --input FILE --identity FILE\|- [--yes] [--unrecorded]` | Restore an archive from `backup export` or `backup run --output`. To read it from standard input, combine `--input -` with `--identity FILE` and `--yes`. Use `--yes` whenever standard input is not a terminal. |
 | `sudo ssai-stow registry-login FILE\|- \| --remove` | Record or remove the VM's own registry login (§ A) |
 | `ssai-stow secrets export --recipient age1… [-o FILE\|-]` | The install's secrets, encrypted, for disaster recovery |
@@ -1779,6 +1795,7 @@ These lists apply across organisations. Organisation administrators cannot edit 
 | `a2a` | A2A agents and their cards | An organisation administrator | Moderate |
 | `oidc` | Identity providers (discovery, signing keys, token exchange) | An organisation administrator (its sign-in settings) | Moderate |
 | `extensions` | The web-search backend and the guardrail classifier | An organisation administrator | Moderate |
+| `export` | The products organisations send their sessions to | An organisation administrator | High: conversations are sent to the listed addresses |
 | `upstream_token` | The sign-in endpoints an Azure OpenAI (Entra ID) or Google Vertex AI provider exchanges its stored credential at | A fixed list of Microsoft and Google endpoints | Low reach, but the request carries a live credential: list only a private stand-in |
 | `web` | The `web_fetch` tool | Any end user, or a model | High: list only what users may read |
 | `cimd` | An MCP client's published details | **Anyone, without signing in** | Highest: an anonymous caller makes the gateway fetch from the listed addresses |
@@ -2366,7 +2383,7 @@ levels share the same instructions.
 | Resources and monitoring | [MemoryNearLimit](#streamscopememorynearlimit), [ProcessRestarting](#streamscopeprocessrestarting), [MetricsAbsent](#streamscopemetricsabsent) |
 | Control plane and sign-in | [AdminDegraded](#streamscopeadmindegraded), [AdminServerErrors](#streamscopeadminservererrors), [SignInFailuresHigh](#streamscopesigninfailureshigh), [SignInErrors](#streamscopesigninerrors), [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts) |
 | Audit ingestion and gateway sync | [EdgeIngestRejected](#streamscopeedgeingestrejected), [GatewaysNotSynced](#streamscopegatewaysnotsynced) |
-| Workers and notifications | [WorkerStalled](#streamscopeworkerstalled), [AgentCallsFailing](#streamscopeagentcallsfailing), [NotificationsFailing](#streamscopenotificationsfailing) |
+| Workers and notifications | [WorkerStalled](#streamscopeworkerstalled), [AgentCallsFailing](#streamscopeagentcallsfailing), [NotificationsFailing](#streamscopenotificationsfailing), [SessionExportsGivenUp](#streamscopesessionexportsgivenup) |
 
 ##### StreamscopeGatewayAvailabilityBurn
 
@@ -2550,6 +2567,7 @@ retention backlog, keeps its lock until it finishes.
 | Retention | `RETENTION_CYCLE_INTERVAL_SECS` |
 | Usage cleanup | `USAGE_JANITOR_INTERVAL_SECS` |
 | Alert dispatch | `ALERT_DISPATCH_INTERVAL_SECS` |
+| Session export | `EXPORT_INTERVAL_SECS` |
 | Analysis agent | Each organisation's configured interval |
 
 The alert excludes processes younger than three intervals and workers without a schedule, including
@@ -2565,6 +2583,26 @@ it.
 
 A notification failed to reach its delivery channel in the last 30 minutes. Check the email or webhook
 settings and confirm that the endpoint responds.
+
+##### StreamscopeSessionExportsGivenUp
+
+In the last hour, sessions or security events were not sent to a destination that an organisation set.
+The gateway tries for 24 hours before it gives up. If the destination refuses the data itself, it gives
+up at once.
+
+1. Ask the organisation's administrator to open **Session export**. The page shows the last error of each
+   destination.
+2. Fix the cause:
+
+| Error | What to do |
+|---|---|
+| refused by the gateway's outbound rules | Add the private address under **Settings → Egress → Session export**. |
+| does not answer, or the connection failed | Check the destination, the network and its certificate. |
+| HTTP 401 or 403 | Enter the destination's key again. |
+| HTTP 400, 413, 415 or 422 | The destination does not accept OTLP protobuf of this size. Check its address and its limits. |
+| over the 16 MiB limit | Use the content level **Metadata** in the rule. |
+
+3. Click **Retry failed** on the destination.
 
 #### PostgreSQL metrics
 
@@ -3479,8 +3517,8 @@ upgrading to 2026.12.15 or later. The export now also includes other installatio
    `export: true` at the top level first. See [recovery scenario 6](#recovery-playbook-appliance).
 3. Run `env STOWAGE_PINNED=1 sh streamscopeai.sh --secrets secrets.yaml`. Check `status`.
    The installation should wait for data without provisioning or taking a backup.
-4. Restore the known backup with `restore --unrecorded`. The new installation has no original digest
-   record. [Check the source first](#backup--restore).
+4. Restore the backup with `restore`. The new installation accepts it by its seal. For a backup or an
+   export taken before 2026.12.52, [check the source first](#backup--restore), then add `--unrecorded`.
 
 In `acme` and `dns-cloudflare` modes, the front end waits for the certificates in the backup. In
 `internal` mode the exported root remains trusted by clients that trusted the old installation.

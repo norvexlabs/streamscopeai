@@ -162,6 +162,14 @@ pub struct AdminSettings {
     /// `ALERT_DISPATCH_INTERVAL_SECS`. Default: 300.
     pub alert_dispatch_interval_secs: u64,
 
+    // -- Session export --
+    /// How often the export worker looks for what to send. Env:
+    /// `EXPORT_INTERVAL_SECS`. Default: 30.
+    pub export_interval_secs: u64,
+    /// How long a session must be quiet before a rule sends it. Env:
+    /// `EXPORT_QUIET_SECS`. Default: 300.
+    pub export_quiet_secs: u64,
+
     // -- Shutdown --
     /// Upper bound on the post-shutdown wait for background workers (agent,
     /// retention, MCP OAuth cleanup, …) to
@@ -302,6 +310,8 @@ impl Default for AdminSettings {
             edge_heartbeat_interval_secs: 30,
             usage_janitor_interval_secs: 3600,
             alert_dispatch_interval_secs: 300,
+            export_interval_secs: 30,
+            export_quiet_secs: 300,
             shutdown_drain_timeout: Duration::from_secs(20),
             audit_max_limit: 1000,
             model_autosync_interval_hours: 24,
@@ -385,6 +395,8 @@ impl AdminSettings {
         parse_env!("EDGE_HEARTBEAT_INTERVAL_SECS", cfg.edge_heartbeat_interval_secs);
         parse_env!("USAGE_JANITOR_INTERVAL_SECS", cfg.usage_janitor_interval_secs);
         parse_env!("ALERT_DISPATCH_INTERVAL_SECS", cfg.alert_dispatch_interval_secs);
+        parse_env!("EXPORT_INTERVAL_SECS", cfg.export_interval_secs);
+        parse_env!("EXPORT_QUIET_SECS", cfg.export_quiet_secs);
         if let Ok(v) = std::env::var("SHUTDOWN_DRAIN_TIMEOUT_SECS")
             && let Ok(n) = v.parse::<u64>() { cfg.shutdown_drain_timeout = Duration::from_secs(n); }
         parse_env!("AUDIT_MAX_LIMIT", cfg.audit_max_limit);
@@ -534,6 +546,8 @@ impl AdminSettings {
                 "ALERT_DISPATCH_INTERVAL_SECS".to_string(),
                 self.alert_dispatch_interval_secs.to_string(),
             ),
+            ("EXPORT_INTERVAL_SECS".to_string(), self.export_interval_secs.to_string()),
+            ("EXPORT_QUIET_SECS".to_string(), self.export_quiet_secs.to_string()),
             (
                 "SHUTDOWN_DRAIN_TIMEOUT_SECS".to_string(),
                 self.shutdown_drain_timeout.as_secs().to_string(),
@@ -628,6 +642,8 @@ impl AdminSettings {
         check!(edge_heartbeat_interval_secs, "EDGE_HEARTBEAT_INTERVAL_SECS");
         check!(usage_janitor_interval_secs, "USAGE_JANITOR_INTERVAL_SECS");
         check!(alert_dispatch_interval_secs, "ALERT_DISPATCH_INTERVAL_SECS");
+        check!(export_interval_secs, "EXPORT_INTERVAL_SECS");
+        check!(export_quiet_secs, "EXPORT_QUIET_SECS");
         check!(shutdown_drain_timeout, "SHUTDOWN_DRAIN_TIMEOUT_SECS");
         check!(audit_max_limit, "AUDIT_MAX_LIMIT");
         check!(model_autosync_interval_hours, "MODEL_AUTOSYNC_INTERVAL_HOURS");

@@ -19,7 +19,8 @@ use streamscope_mcp_auth::egress::Surface;
 use streamscope_mcp_auth::ssrf::{Egress, GuardedResolver, GuardedResolverHandle, SsrfError, check_url_for};
 use url::Url;
 
-/// What an extension endpoint may reach.
+/// What an extension endpoint may reach, unless its client is built for
+/// another surface ([`ExtensionClients::build_for`]).
 const EGRESS: Egress = Egress::Surface(Surface::Extensions);
 
 /// Parse a tenant-supplied extension endpoint at the write path and refuse
@@ -107,21 +108,22 @@ impl ResolverState {
         }
     }
 
-    fn warn_refused(&self, extension: &'static str, target: &str, reason: &dyn std::fmt::Display) {
+    fn warn_refused(&self, extension: &'static str, surface: Surface, target: &str, reason: &dyn std::fmt::Display) {
         if self.first_time("refused", target) {
             tracing::warn!(
                 extension,
                 target,
                 "{extension} endpoint refused by the SSRF guard: {reason} — an internal \
-                 address is reachable only when the platform's extensions egress list lists it"
+                 address is reachable only when the platform's {} egress list lists it",
+                surface.as_str()
             );
         }
     }
 
-    fn record(&self, extension: &'static str, host: &str, failure: ResolveFailure) {
+    fn record(&self, extension: &'static str, surface: Surface, host: &str, failure: ResolveFailure) {
         match &failure {
             ResolveFailure::Refused => {
-                self.warn_refused(extension, host, &SsrfError::InternalAddress);
+                self.warn_refused(extension, surface, host, &SsrfError::InternalAddress);
             }
             ResolveFailure::NoAddresses | ResolveFailure::Lookup(_) => {
                 if self.first_time(failure.kind(), host) {
@@ -148,6 +150,7 @@ struct LoggingResolver {
     inner: Arc<dyn reqwest::dns::Resolve>,
     handle: Arc<GuardedResolverHandle>,
     extension: &'static str,
+    surface: Surface,
     state: Arc<ResolverState>,
 }
 
@@ -155,7 +158,7 @@ impl reqwest::dns::Resolve for LoggingResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         let fut = self.inner.resolve(name);
-        let extension = self.extension;
+        let (extension, surface) = (self.extension, self.surface);
         let handle = self.handle.clone();
         let state = self.state.clone();
         Box::pin(async move {
@@ -170,18 +173,20 @@ impl reqwest::dns::Resolve for LoggingResolver {
                         || ResolveFailure::Lookup("resolution failed".to_string()),
                         |e| ResolveFailure::from_ssrf(&e),
                     );
-                state.record(extension, &host, failure);
+                state.record(extension, surface, &host, failure);
             }
             out
         })
     }
 }
 
-/// The client one extension sends through, guarded by the `extensions`
+/// The client one extension sends through, guarded by its surface's
 /// egress allowlist, and rebuilt when the egress lists change so a pooled
 /// connection never outlives the listing it was opened under.
 pub struct ExtensionClients {
     extension: &'static str,
+    /// The allowlist its internal addresses are read from.
+    surface: Surface,
     base: Box<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>,
     client: streamscope_mcp_auth::egress::Cached<reqwest::Client>,
     state: Arc<ResolverState>,
@@ -197,8 +202,18 @@ impl ExtensionClients {
         extension: &'static str,
         base: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
     ) -> Result<Self, reqwest::Error> {
+        Self::build_for(Surface::Extensions, extension, base)
+    }
+
+    /// [`Self::build`] for a client guarded by `surface`'s allowlist.
+    pub fn build_for(
+        surface: Surface,
+        extension: &'static str,
+        base: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
+    ) -> Result<Self, reqwest::Error> {
         let this = Self {
             extension,
+            surface,
             base: Box::new(base),
             client: streamscope_mcp_auth::egress::Cached::new(),
             state: Arc::new(ResolverState::default()),
@@ -208,13 +223,15 @@ impl ExtensionClients {
     }
 
     fn client(&self) -> Result<reqwest::Client, reqwest::Error> {
-        self.client.get_or_try_build(EGRESS, || {
-            let (inner, handle) = GuardedResolver::pair(EGRESS);
+        let egress = Egress::Surface(self.surface);
+        self.client.get_or_try_build(egress, || {
+            let (inner, handle) = GuardedResolver::pair(egress);
             (self.base)()
                 .dns_resolver(Arc::new(LoggingResolver {
                     inner,
                     handle: Arc::new(handle),
                     extension: self.extension,
+                    surface: self.surface,
                     state: self.state.clone(),
                 }))
                 .redirect(reqwest::redirect::Policy::none())
@@ -227,7 +244,7 @@ impl ExtensionClients {
     /// is classified by the client's resolver at connect — after a failed send,
     /// [`Self::take_refusal`] recovers that verdict.
     pub fn for_endpoint(&self, endpoint: &str) -> Result<reqwest::Client, SsrfError> {
-        match check_url_for(endpoint, EGRESS) {
+        match check_url_for(endpoint, Egress::Surface(self.surface)) {
             // A client that cannot be rebuilt (its TLS roots fail to load) is
             // no client: reported as the endpoint being unusable.
             Ok(_) => self.client().map_err(|e| SsrfError::DnsLookup(format!("client unavailable: {e}"))),
@@ -235,7 +252,7 @@ impl ExtensionClients {
                 let target = Url::parse(endpoint)
                     .map(|u| u.origin().ascii_serialization())
                     .unwrap_or_else(|_| "<unparseable>".to_string());
-                self.state.warn_refused(self.extension, &target, &e);
+                self.state.warn_refused(self.extension, self.surface, &target, &e);
                 Err(e)
             }
         }
@@ -269,6 +286,18 @@ pub fn classifier_clients() -> Result<Arc<ExtensionClients>, String> {
                     .pool_max_idle_per_host(16),
                 roots.as_deref(),
             )
+        })
+    })
+}
+
+/// Process-wide client for the destinations sessions are exported to, guarded
+/// by the `export` egress allowlist and trusting the process's CA bundle like
+/// [`classifier_clients`].
+pub fn export_clients() -> Result<Arc<ExtensionClients>, String> {
+    static HELD: HeldClients = RwLock::new(None);
+    held_for(&HELD, crate::tls::trusted_ca, |roots| {
+        ExtensionClients::build_for(Surface::Export, "export", move || {
+            crate::tls::add_custom_roots(reqwest::Client::builder(), roots.as_deref())
         })
     })
 }

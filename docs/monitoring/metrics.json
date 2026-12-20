@@ -1705,7 +1705,8 @@
             "alerts",
             "appliance_upgrade",
             "seed_sync",
-            "idp_keys"
+            "idp_keys",
+            "export"
           ]
         }
       ],
@@ -1733,7 +1734,8 @@
             "alerts",
             "appliance_upgrade",
             "seed_sync",
-            "idp_keys"
+            "idp_keys",
+            "export"
           ]
         },
         {
@@ -1769,7 +1771,8 @@
             "alerts",
             "appliance_upgrade",
             "seed_sync",
-            "idp_keys"
+            "idp_keys",
+            "export"
           ]
         }
       ],
@@ -1797,7 +1800,8 @@
             "alerts",
             "appliance_upgrade",
             "seed_sync",
-            "idp_keys"
+            "idp_keys",
+            "export"
           ]
         }
       ],
@@ -1877,6 +1881,28 @@
       "service": "admin",
       "type": "counter",
       "unit": "notifications"
+    },
+    {
+      "canonical": "OpenTelemetry Collector: otelcol_exporter_sent_spans / otelcol_exporter_send_failed_spans",
+      "category": "leader_workers",
+      "dashboard_omitted": null,
+      "help": "Attempts to send a session or a security event to a destination an organisation set, by result: sent, retried (the destination failed or could not be reached; tried again for 24 hours) or given_up (it failed for 24 hours, the destination refuses the data, or the session is over the export limit; an administrator can retry it). Counted by the replica that ran the send.",
+      "labels": [
+        {
+          "name": "result",
+          "values": [
+            "sent",
+            "retried",
+            "given_up"
+          ]
+        }
+      ],
+      "name": "streamscope_admin_export_deliveries_total",
+      "presence": "normal_boot",
+      "samples": "every",
+      "service": "admin",
+      "type": "counter",
+      "unit": "deliveries"
     },
     {
       "canonical": "Prometheus process collector: process_start_time_seconds",

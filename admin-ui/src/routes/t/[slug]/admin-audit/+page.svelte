@@ -49,6 +49,7 @@
     action: string;
     status_code: number;
     request_id: string;
+    actor_kind?: string | null;
     actor_email?: string | null;
     actor_id?: string | null;
     actor_ip?: string | null;
@@ -455,6 +456,8 @@
                 <span class="text-sm text-(--text-primary) truncate block" title={row.actor_identity ?? ''}>
                   {row.actor_identity ?? '—'}
                 </span>
+              {:else if row.actor_kind === 'system'}
+                <span class="text-sm text-(--text-secondary)">Automatic</span>
               {:else if row.actor_email}
                 <span class="text-sm text-(--text-primary) truncate block" title={row.actor_email}>
                   {row.actor_email}

@@ -549,6 +549,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/audit/{request_id}/actions/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["send_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/audit/{request_id}/web": {
         parameters: {
             query?: never;
@@ -1408,6 +1424,102 @@ export interface paths {
         get: operations["get_expert_memory"];
         put: operations["update_expert_memory"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/export/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_deliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/export/deliveries/{id}/actions/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["retry_delivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/export/destinations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_destinations"];
+        put?: never;
+        post: operations["create_destination"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/export/destinations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_destination"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_destination"];
+        options?: never;
+        head?: never;
+        patch: operations["update_destination"];
+        trace?: never;
+    };
+    "/api/v1/admin/export/destinations/{id}/actions/retry-failed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["retry_failed"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/export/destinations/{id}/actions/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_destination"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2847,6 +2959,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/profiles/{id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_profile_rules"];
+        /**
+         * Replace the rules of an export profile. A rule sent back with its id stays
+         *     the same rule, and what it already asked for goes on — unless it now sends
+         *     on something else, or elsewhere: that is a new rule, with a new id, which
+         *     answers for what happens from now on.
+         */
+        put: operations["replace_profile_rules"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/profiles/{id}/guardrail": {
         parameters: {
             query?: never;
@@ -3507,6 +3641,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/sessions/{session_id}/actions/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["send_session"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/sessions/{session_id}/conversation": {
         parameters: {
             query?: never;
@@ -3536,6 +3686,22 @@ export interface paths {
          *     sessions — at a redaction level.
          */
         get: operations["export_session"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/sessions/{session_id}/export-destinations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["session_destinations"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6749,7 +6915,10 @@ export interface components {
              *     Answers "which automation did this?" independently of the owning account.
              */
             actor_key_id?: string | null;
-            /** @description `human` (an admin session) or `admin_key` (an `ak-` automation key). */
+            /**
+             * @description `human` (an admin session), `admin_key` (an `ak-` automation key) or
+             *     `system` (the gateway by itself, as a rule told it to).
+             */
             actor_kind: string;
             /** Format: date-time */
             at: string;
@@ -7042,7 +7211,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -8830,6 +8999,14 @@ export interface components {
              *     lock them omits it: false.
              */
             locked?: boolean;
+            /**
+             * @description The console may change where the backups go, who decrypts them and how
+             *     long they are kept (and start one where a new one deletes the oldest,
+             *     `keep_local`). Else these are the operator's, over SSH, and a save that
+             *     changes one is refused (403 `appliance_operator_only`). A daemon that
+             *     does not keep them omits it: true.
+             */
+            open?: boolean;
             /** @description The profile a scheduled backup takes. */
             profile: string;
             /** @description The profiles the release declares. */
@@ -10235,6 +10412,7 @@ export interface components {
             /** @enum {string} */
             type: "time_gap";
         } | {
+            metadata?: components["schemas"]["TurnMetadata"] | null;
             timestamp?: string | null;
             /** Format: int32 */
             turn: number;
@@ -10316,12 +10494,18 @@ export interface components {
             /** @enum {string} */
             type: "framework_reminder";
         } | {
+            blocked?: components["schemas"]["ToolCallBlock"] | null;
             /**
              * Format: int32
              * @description JSON-RPC `-32xxx` code (`mcp_audit.error_code`).
              */
             error_code?: number | null;
             error_message?: string | null;
+            /**
+             * @description What the guardrail found in this call, from the row's badges. Empty
+             *     when clean.
+             */
+            guardrails?: components["schemas"]["GuardrailStepDiff"][];
             /**
              * Format: int64
              * @description Total request latency including network — `gateway_audit.latency_total_ms`.
@@ -10661,6 +10845,19 @@ export interface components {
             axis: string;
             /** Format: uuid */
             id: string;
+        };
+        CreateExportDestinationRequest: {
+            /** @description Default `false`. */
+            accepts_events?: boolean | null;
+            /** @description Default `true`. */
+            enabled?: boolean | null;
+            name: string;
+            /** @description Headers to send, by name: an API key, usually. */
+            secret_headers?: {
+                [key: string]: string;
+            } | null;
+            /** @description `http(s)://host[:port][/path]`, without `/v1/traces`. */
+            url: string;
         };
         /**
          * @description Body of POST /tool-field-profiles. Mirrors `tool_rules::FieldProfile` minus
@@ -12520,6 +12717,8 @@ export interface components {
              *     from the unauthenticated registration endpoint.
              */
             cimd: string[];
+            /** @description The destinations a tenant exports its sessions to. */
+            export: string[];
             /**
              * @description The extension endpoints a tenant sets: the web search backend and the
              *     guardrail classifier.
@@ -13129,11 +13328,153 @@ export interface components {
             user_id: string;
             workspace_name?: string | null;
         };
+        /** @description A session or a security event, at one destination. */
+        ExportDelivery: {
+            /**
+             * Format: int32
+             * @description Failed tries since it last succeeded.
+             */
+            attempts: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            destination_id: string;
+            destination_name: string;
+            /**
+             * Format: date-time
+             * @description When it is sent next, while it waits.
+             */
+            due_at?: string | null;
+            /** @description What fired, for a security event; `null` for a session. */
+            event_trigger?: string | null;
+            /** Format: uuid */
+            id: string;
+            last_error?: string | null;
+            /** Format: date-time */
+            sent_at?: string | null;
+            sent_level?: components["schemas"]["ExportLevel"] | null;
+            /** Format: uuid */
+            session_id: string;
+            state: components["schemas"]["ExportState"];
+        };
+        /** @description A destination sessions can be sent to. */
+        ExportDestination: {
+            /**
+             * @description Whether it takes security events (OTLP logs), which an OpenTelemetry
+             *     Collector does and Phoenix does not.
+             */
+            accepts_events: boolean;
+            /** Format: date-time */
+            created_at: string;
+            enabled: boolean;
+            /** @description The names of the headers it is sent with. Their values are never shown. */
+            header_names: string[];
+            /** Format: uuid */
+            id: string;
+            /** @description Why the latest send failed; `null` after one that did not. */
+            last_error?: string | null;
+            /** Format: date-time */
+            last_error_at?: string | null;
+            /** Format: date-time */
+            last_success_at?: string | null;
+            name: string;
+            /**
+             * Format: date-time
+             * @description After a failure nothing is sent to it before this.
+             */
+            retry_at?: string | null;
+            /** Format: date-time */
+            updated_at: string;
+            /** @description The OTLP/HTTP base address: `/v1/traces` and `/v1/logs` are appended. */
+            url: string;
+        };
         /**
          * @description How much of a session an export carries.
          * @enum {string}
          */
         ExportLevel: "full" | "redacted" | "metadata";
+        /** @description A destination a session can be sent to by hand. */
+        ExportOffer: {
+            /** @description How much of the session is sent there. */
+            content_level: components["schemas"]["ExportLevel"];
+            /** Format: uuid */
+            destination_id: string;
+            name: string;
+            /** Format: date-time */
+            sent_at?: string | null;
+            state?: components["schemas"]["ExportState"] | null;
+        };
+        ExportOffers: {
+            /** @description Empty where the session's workspace has no rule for sends by hand. */
+            destinations: components["schemas"]["ExportOffer"][];
+        };
+        /** @description One rule of an export profile: what it sends on, where and how much. */
+        ExportRule: {
+            /** @description Send a session the first time without waiting for it to go quiet. */
+            at_once?: boolean;
+            /**
+             * @description How much of the conversation is sent. `redacted` replaces names and
+             *     credentials with pseudonyms and masks the personal data the gateway can
+             *     recognise; `metadata` sends no text; `full` sends everything.
+             */
+            content_level: components["schemas"]["ExportLevel"];
+            /** Format: uuid */
+            destination_id: string;
+            /**
+             * Format: uuid
+             * @description The rule's own. Sent back, it keeps the rule; absent, a new one is made.
+             */
+            id?: string | null;
+            sends: components["schemas"]["ExportSends"];
+            trigger: components["schemas"]["ExportTrigger"];
+        };
+        /**
+         * @description The rules of an export profile — its own; a Layered profile sends what the
+         *     Default sends too.
+         */
+        ExportRules: {
+            rules: components["schemas"]["ExportRule"][];
+        };
+        /**
+         * @description What a rule sends.
+         * @enum {string}
+         */
+        ExportSends: "session" | "event" | "both";
+        /**
+         * @description How a delivery stands.
+         * @enum {string}
+         */
+        ExportState: "waiting" | "sent" | "failed";
+        /** @description What a rule sends on. */
+        ExportTrigger: {
+            /** @description Only these experts, by axis; empty for every expert. */
+            experts?: string[];
+            /** @description This level or a more severe one. */
+            min_level: components["schemas"]["AlertLevel"];
+            /** @enum {string} */
+            type: "alert";
+        } | {
+            /** @description Only where the guardrail blocked or masked it. */
+            blocked_only?: boolean;
+            /** @description Only these categories; empty for every one. */
+            categories?: components["schemas"]["GuardrailCategory"][];
+            /** @enum {string} */
+            type: "guardrail";
+        } | {
+            /** @enum {string} */
+            type: "tool_blocked";
+        } | {
+            /**
+             * Format: double
+             * @description Over 0, up to 100.
+             */
+            percent: number;
+            /** @enum {string} */
+            type: "sample";
+        } | {
+            /** @enum {string} */
+            type: "manual";
+        };
         /**
          * @description Where the `web_fetch` tool extracts content from.
          * @enum {string}
@@ -14306,19 +14647,6 @@ export interface components {
              * @description Sub-agents it spawned.
              */
             sub_agents: number;
-        };
-        /** @description One session linked to the exported one, as the export carries it. */
-        LinkedSessionExport: {
-            events: components["schemas"]["ConversationEvent"][];
-            /** @description What it is to `parent_session_id`. */
-            kind: components["schemas"]["SessionLinkKind"];
-            /**
-             * Format: uuid
-             * @description The session it is linked to: the exported session, or another linked
-             *     one of this export.
-             */
-            parent_session_id: string;
-            session: components["schemas"]["SessionExportHeader"];
         };
         /** @description Response for GET /sessions/{id}/linked — returns parent + children. */
         LinkedSessions: {
@@ -15797,7 +16125,10 @@ export interface components {
                  *     Answers "which automation did this?" independently of the owning account.
                  */
                 actor_key_id?: string | null;
-                /** @description `human` (an admin session) or `admin_key` (an `ak-` automation key). */
+                /**
+                 * @description `human` (an admin session), `admin_key` (an `ak-` automation key) or
+                 *     `system` (the gateway by itself, as a rule told it to).
+                 */
                 actor_kind: string;
                 /** Format: date-time */
                 at: string;
@@ -16657,6 +16988,100 @@ export interface components {
                  * @description Relative share of new sessions (≥ 1).
                  */
                 weight: number;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_ExportDelivery: {
+            has_more: boolean;
+            items: {
+                /**
+                 * Format: int32
+                 * @description Failed tries since it last succeeded.
+                 */
+                attempts: number;
+                /** Format: date-time */
+                created_at: string;
+                /** Format: uuid */
+                destination_id: string;
+                destination_name: string;
+                /**
+                 * Format: date-time
+                 * @description When it is sent next, while it waits.
+                 */
+                due_at?: string | null;
+                /** @description What fired, for a security event; `null` for a session. */
+                event_trigger?: string | null;
+                /** Format: uuid */
+                id: string;
+                last_error?: string | null;
+                /** Format: date-time */
+                sent_at?: string | null;
+                sent_level?: components["schemas"]["ExportLevel"] | null;
+                /** Format: uuid */
+                session_id: string;
+                state: components["schemas"]["ExportState"];
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_ExportDestination: {
+            has_more: boolean;
+            items: {
+                /**
+                 * @description Whether it takes security events (OTLP logs), which an OpenTelemetry
+                 *     Collector does and Phoenix does not.
+                 */
+                accepts_events: boolean;
+                /** Format: date-time */
+                created_at: string;
+                enabled: boolean;
+                /** @description The names of the headers it is sent with. Their values are never shown. */
+                header_names: string[];
+                /** Format: uuid */
+                id: string;
+                /** @description Why the latest send failed; `null` after one that did not. */
+                last_error?: string | null;
+                /** Format: date-time */
+                last_error_at?: string | null;
+                /** Format: date-time */
+                last_success_at?: string | null;
+                name: string;
+                /**
+                 * Format: date-time
+                 * @description After a failure nothing is sent to it before this.
+                 */
+                retry_at?: string | null;
+                /** Format: date-time */
+                updated_at: string;
+                /** @description The OTLP/HTTP base address: `/v1/traces` and `/v1/logs` are appended. */
+                url: string;
             }[];
             /** Format: int64 */
             limit: number;
@@ -21324,6 +21749,10 @@ export interface components {
         SecurityFrameworksResponse: {
             frameworks: components["schemas"]["SecurityFramework"][];
         };
+        SendExportRequest: {
+            /** Format: uuid */
+            destination_id: string;
+        };
         ServerClassEntry: {
             /**
              * Format: uuid
@@ -21970,59 +22399,6 @@ export interface components {
          * @enum {string}
          */
         SessionAlertFilter: "major" | "minor" | "info" | "major_or_minor";
-        /** @description A session export — `streamscope.session`, version 1. */
-        SessionExport: {
-            /** @description The session's replay events, as the conversation endpoint emits them. */
-            events: components["schemas"]["ConversationEvent"][];
-            /** Format: date-time */
-            exported_at: string;
-            /** @description Always `streamscope.session`. */
-            format: string;
-            /**
-             * Format: int32
-             * @description `1`. Changes only on a breaking change.
-             */
-            format_version: number;
-            /**
-             * @description The sessions linked to it — sub-agents and continuations, breadth
-             *     first, each linked one's own included.
-             */
-            linked: components["schemas"]["LinkedSessionExport"][];
-            /**
-             * @description The linked-session walk stopped at its bound (depth or count): some
-             *     linked sessions are not in `linked`.
-             */
-            linked_truncated?: boolean;
-            /** @description The release that wrote the document. */
-            product_version: string;
-            /** @description The level the document was redacted at. */
-            redaction: components["schemas"]["ExportLevel"];
-            session: components["schemas"]["SessionExportHeader"];
-        };
-        /** @description A session's header as its conversation states it. */
-        SessionExportHeader: {
-            alert_expert_axis?: string | null;
-            alert_level?: string | null;
-            alert_note?: string | null;
-            /** @description The end client's address an Inline AI key relayed — gateway-asserted. */
-            client_ip?: string | null;
-            /** Format: uuid */
-            client_session_id?: string | null;
-            /** @description The end user an Inline AI key relayed — gateway-asserted. */
-            end_user?: string | null;
-            end_user_groups?: string[];
-            key_name?: string | null;
-            link?: components["schemas"]["SessionLink"] | null;
-            links?: components["schemas"]["LinkedCounts"] | null;
-            model: string;
-            /** Format: uuid */
-            session_id: string;
-            summary: components["schemas"]["ConversationSummary"];
-            /** @description Each turn's request parameters. */
-            turn_params: components["schemas"]["TurnParams"][];
-            user_email?: string | null;
-            workspace_name?: string | null;
-        };
         /** @description The session a session is linked to, and how. */
         SessionLink: {
             evidence: components["schemas"]["SessionLinkEvidence"];
@@ -22102,6 +22478,14 @@ export interface components {
             user_id?: string | null;
             workspace_name?: string | null;
         };
+        /**
+         * @description A session's traces as a file: an `ExportTraceServiceRequest` in OTLP's JSON
+         *     encoding, its spans named by the OpenTelemetry GenAI semantic conventions and
+         *     whatever they have no name for under `streamscope.*`. The resource says which
+         *     version of the conventions (`streamscope.semconv`) and which redaction level
+         *     (`streamscope.redaction`) it was written at.
+         */
+        SessionTraces: Record<string, never>;
         /** @description Summary of a turn within a session timeline. */
         SessionTurnSummary: {
             /** Format: int32 */
@@ -25570,6 +25954,7 @@ export interface components {
         UpdateEgressSettings: {
             a2a?: string[] | null;
             cimd?: string[] | null;
+            export?: string[] | null;
             extensions?: string[] | null;
             llm?: string[] | null;
             mcp?: string[] | null;
@@ -25604,6 +25989,17 @@ export interface components {
             output_types?: string[] | null;
             prompt?: string | null;
             prompt_snippets?: string[] | null;
+        };
+        /** @description A partial update. An absent field is kept. */
+        UpdateExportDestinationRequest: {
+            accepts_events?: boolean | null;
+            enabled?: boolean | null;
+            name?: string | null;
+            /** @description The full new set. `{}` removes them; `null` keeps them. */
+            secret_headers?: {
+                [key: string]: string;
+            } | null;
+            url?: string | null;
         };
         UpdateFieldProfile: {
             /**
@@ -29498,6 +29894,87 @@ export interface operations {
             };
         };
     };
+    send_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Request ID */
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SendExportRequest"];
+            };
+        };
+        responses: {
+            /** @description The destination took the request: the model call it made with its tools, or the one call it was */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description The request is of no session (`export_request_has_no_session`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The workspace offers no send by hand to this destination (`export_not_offered`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request or destination not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The session the request is of is over the export limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The destination did not take it: the message says why (`export_send_failed`) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_web_calls_for_request: {
         parameters: {
             query?: {
@@ -32950,6 +33427,432 @@ export interface operations {
             };
             /** @description Internal server error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_deliveries: {
+        parameters: {
+            query?: {
+                state?: components["schemas"]["ExportState"];
+                destination_id?: string;
+                session_id?: string;
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What is waiting, sent or failed, latest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_ExportDelivery"];
+                };
+            };
+            /** @description An unknown state */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    retry_delivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Delivery id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The failed delivery waits again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description No failed delivery has this id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_destinations: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The organisation's export destinations */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_ExportDestination"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_destination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateExportDestinationRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportDestination"];
+                };
+            };
+            /** @description The name, the address or a header is not valid */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Name taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_destination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Destination id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The destination */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportDestination"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_destination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Destination id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted, with the rules that send to it and its deliveries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_destination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Destination id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateExportDestinationRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportDestination"];
+                };
+            };
+            /** @description The name, the address or a header is not valid; the address moved to another host without its headers entered again (`stored_secret_reentry_required`); or a rule still sends events there (`export_rule_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Name taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    retry_failed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Destination id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every failed delivery there waits again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    test_destination: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Destination id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The destination took an empty request of each kind it is sent */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description It did not: the message says why (`export_send_failed`) */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -38653,6 +39556,101 @@ export interface operations {
             };
         };
     };
+    get_profile_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Export profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The profile's own rules, in order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportRules"];
+                };
+            };
+            /** @description Not found, or not an export profile */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    replace_profile_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Export profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExportRules"];
+            };
+        };
+        responses: {
+            /** @description The rules as stored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportRules"];
+                };
+            };
+            /** @description A rule cannot apply (`export_rule_invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found, not an export profile, or no such destination */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_profile_guardrail_policy: {
         parameters: {
             query?: never;
@@ -41323,6 +42321,60 @@ export interface operations {
             };
         };
     };
+    send_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session ID */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SendExportRequest"];
+            };
+        };
+        responses: {
+            /** @description The session is sent within a minute; the delivery list says how it went */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description The session's workspace offers no send by hand to this destination (`export_not_offered`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Session or destination not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_session_conversation: {
         parameters: {
             query?: {
@@ -41389,13 +42441,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The session as a `streamscope.session` document, sent as an attachment */
+            /** @description The session as OpenTelemetry traces (an OTLP/JSON `ExportTraceServiceRequest`, GenAI semantic conventions), sent as an attachment */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SessionExport"];
+                    "application/json": components["schemas"]["SessionTraces"];
                 };
             };
             /** @description An unknown `level` */
@@ -41445,6 +42497,47 @@ export interface operations {
             };
             /** @description As many exports as this replica builds at once are under way; retry shortly (`session_export_busy`) */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    session_destinations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session ID */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Where the session can be sent by hand, as its workspace's export profile says */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportOffers"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -50156,13 +51249,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The session as a `streamscope.session` document, sent as an attachment; never the raw wire view */
+            /** @description The session as OpenTelemetry traces (an OTLP/JSON `ExportTraceServiceRequest`, GenAI semantic conventions), sent as an attachment; never the raw wire view */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SessionExport"];
+                    "application/json": components["schemas"]["SessionTraces"];
                 };
             };
             /** @description An unknown `level` */

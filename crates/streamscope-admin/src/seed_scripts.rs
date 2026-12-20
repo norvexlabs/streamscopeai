@@ -116,6 +116,15 @@ async fn write_workspaces(
     ensure_default_guardrail_profile(&mut *c, tid).await?;
     ensure_default_transform_profile(&mut *c, tid).await?;
     ensure_default_expert_profile(&mut *c, tid).await?;
+    // The export Default has no rule: nothing leaves until an administrator adds one.
+    ensure_default_profile(
+        &mut *c,
+        tid,
+        "export",
+        "Default",
+        "The tenant default export profile — applied to every workspace that has not selected another profile.",
+    )
+    .await?;
     // The Default expert profile's membership is seeded ONCE, at tenant
     // creation, never on restart sync — the Default is admin-editable, and
     // re-seeding would silently revert a trim. A builtin expert shipped after a
@@ -506,10 +515,11 @@ pub(crate) async fn ensure_agent_workspace(
             // transform-off → prompts/responses reach the model unmodified (no
             // baseline either); tools-off → its `submit_analysis` call is never
             // blocked by a restrictive tenant tool policy; expert-off → no expert
-            // analyzes the Agent workspace.
+            // analyzes the Agent workspace; export-off → its sessions are never
+            // sent out (nor are they whatever is assigned, `export::rules`).
             sqlx::query(
                 "INSERT INTO workspace_profile_assignments (workspace_id, tenant_id, kind, profile_id) \
-                 SELECT $1, $2, k, NULL FROM unnest(ARRAY['guardrail','transform','tools','expert']) AS k \
+                 SELECT $1, $2, k, NULL FROM unnest(ARRAY['guardrail','transform','tools','expert','export']) AS k \
                  ON CONFLICT (tenant_id, workspace_id, kind) DO NOTHING",
             )
             .bind(id)

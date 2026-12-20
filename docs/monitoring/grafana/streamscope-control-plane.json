@@ -2421,14 +2421,73 @@
       "type": "timeseries"
     },
     {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Attempts to send a session or a security event to a destination an organisation set, by result: sent, retried (the destination failed or could not be reached; tried again for 24 hours) or given_up (it failed for 24 hours, the destination refuses the data, or the session is over the export limit; an administrator can retry it). Counted by the replica that ran the send.",
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60,
+            "lineWidth": 1,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          },
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 86
+      },
+      "id": 34,
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (result) (rate(streamscope_admin_export_deliveries_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "instant": false,
+          "legendFormat": "{{result}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Sessions sent to destinations",
+      "type": "timeseries"
+    },
+    {
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 86
+        "y": 94
       },
-      "id": 34,
+      "id": 35,
       "panels": [],
       "title": "Process resources",
       "type": "row"
@@ -2438,9 +2497,9 @@
         "h": 2,
         "w": 24,
         "x": 0,
-        "y": 87
+        "y": 95
       },
-      "id": 35,
+      "id": 36,
       "options": {
         "content": "CPU, memory against the container limit, and restarts of each process.",
         "mode": "markdown"
@@ -2477,9 +2536,9 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 89
+        "y": 97
       },
-      "id": 36,
+      "id": 37,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2556,9 +2615,9 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 89
+        "y": 97
       },
-      "id": 37,
+      "id": 38,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2615,9 +2674,9 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 89
+        "y": 97
       },
-      "id": 38,
+      "id": 39,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2675,9 +2734,9 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 97
+        "y": 105
       },
-      "id": 39,
+      "id": 40,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2734,9 +2793,9 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 97
+        "y": 105
       },
-      "id": 40,
+      "id": 41,
       "options": {
         "legend": {
           "displayMode": "list",
@@ -2781,9 +2840,9 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 97
+        "y": 105
       },
-      "id": 41,
+      "id": 42,
       "options": {
         "cellHeight": "sm",
         "showHeader": true

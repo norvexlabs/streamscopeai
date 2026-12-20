@@ -128,6 +128,7 @@ mod conversation;
 mod custom_ca;
 mod db;
 mod egress;
+mod export;
 mod edge_nodes;
 mod edge_v2;
 mod inline_ai;
@@ -578,6 +579,20 @@ async fn advance_cors_origins(
         routes::cache_presets::create_cache_preset,
         routes::cache_presets::update_cache_preset,
         routes::cache_presets::delete_cache_preset,
+        routes::export::list_destinations,
+        routes::export::get_destination,
+        routes::export::create_destination,
+        routes::export::update_destination,
+        routes::export::delete_destination,
+        routes::export::test_destination,
+        routes::export::retry_failed,
+        routes::export::list_deliveries,
+        routes::export::retry_delivery,
+        routes::export::get_profile_rules,
+        routes::export::replace_profile_rules,
+        routes::export::session_destinations,
+        routes::export::send_session,
+        routes::export::send_request,
         routes::oidc_apps::list_oidc_apps,
         routes::oidc_apps::get_oidc_app,
         routes::oidc_apps::create_oidc_app,
@@ -1147,6 +1162,18 @@ async fn advance_cors_origins(
         routes::cache_presets::CachePreset,
         routes::cache_presets::CreateCachePresetRequest,
         routes::cache_presets::UpdateCachePresetRequest,
+        routes::export::ExportDestination,
+        routes::export::CreateExportDestinationRequest,
+        routes::export::UpdateExportDestinationRequest,
+        routes::export::ExportRule,
+        routes::export::ExportRules,
+        routes::export::ExportState,
+        routes::export::ExportDelivery,
+        routes::export::ExportOffer,
+        routes::export::ExportOffers,
+        routes::export::SendExportRequest,
+        export::rules::ExportTrigger,
+        export::rules::ExportSends,
         routes::oidc_apps::OidcApp,
         routes::oidc_apps::OidcAppSetup,
         routes::oidc_apps::LibreChatSetup,
@@ -1470,9 +1497,7 @@ async fn advance_cors_origins(
         streamscope_core::api::domain_request::DomainRequestMeta,
         streamscope_core::api::domain_request::DomainToolSummary,
         routes::audit::TurnParams,
-        conversation::export::SessionExport,
-        conversation::export::SessionExportHeader,
-        conversation::export::LinkedSessionExport,
+        conversation::otlp::SessionTraces,
         conversation::export::ExportLevel,
         streamscope_core::proxy::content::TransformDiff,
         streamscope_core::proxy::content::SyntheticSourceTag,
@@ -2395,6 +2420,10 @@ async fn bring_up() -> anyhow::Result<()> {
             }
         })));
     }
+
+    // Session export — leader-elected. Sends the sessions the export profiles
+    // name to the destinations organisations set.
+    worker_handles.push(("export", tokio::spawn(crate::export::worker::run(state.db.clone(), root_token.child_token()))));
 
     // App key refresh — leader-elected. Re-reads the discovery document and signing
     // keys of the identity provider of every organisation with an enabled app,

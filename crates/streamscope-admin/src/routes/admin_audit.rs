@@ -36,7 +36,8 @@ pub struct AdminAuditRow {
     pub id: Uuid,
     pub at: DateTime<Utc>,
     pub tenant_id: Uuid,
-    /// `human` (an admin session) or `admin_key` (an `ak-` automation key).
+    /// `human` (an admin session), `admin_key` (an `ak-` automation key) or
+    /// `system` (the gateway by itself, as a rule told it to).
     pub actor_kind: String,
     pub actor_id: Option<Uuid>,
     pub actor_email: Option<String>,

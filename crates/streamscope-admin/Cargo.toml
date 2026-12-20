@@ -26,6 +26,7 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 anyhow = { workspace = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
 bs58 = { workspace = true }
 rand = { workspace = true }
 tower-http = { workspace = true }
@@ -46,6 +47,8 @@ openidconnect = { workspace = true }
 oauth2 = { workspace = true }
 moka = { workspace = true }
 thiserror = { workspace = true }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs", "with-serde"] }
+prost = "0.14"
 
 [dev-dependencies]
 http-body = { workspace = true }

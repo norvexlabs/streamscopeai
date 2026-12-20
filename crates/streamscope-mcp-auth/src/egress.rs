@@ -45,10 +45,12 @@ pub enum Surface {
     /// The extension endpoints a tenant sets: the web search backend and the
     /// guardrail classifier.
     Extensions,
+    /// The destinations a tenant sends its sessions to (OpenTelemetry).
+    Export,
 }
 
 impl Surface {
-    pub const ALL: [Surface; 8] = [
+    pub const ALL: [Surface; 9] = [
         Surface::Llm,
         Surface::Mcp,
         Surface::A2a,
@@ -57,6 +59,7 @@ impl Surface {
         Surface::Cimd,
         Surface::UpstreamToken,
         Surface::Extensions,
+        Surface::Export,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -69,6 +72,7 @@ impl Surface {
             Surface::Cimd => "cimd",
             Surface::UpstreamToken => "upstream_token",
             Surface::Extensions => "extensions",
+            Surface::Export => "export",
         }
     }
 
@@ -204,7 +208,7 @@ fn is_host_name(s: &str) -> bool {
 /// Every surface's allowlist.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lists {
-    lists: [Allowlist; 8],
+    lists: [Allowlist; Surface::ALL.len()],
 }
 
 impl Lists {

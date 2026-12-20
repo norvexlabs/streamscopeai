@@ -30,6 +30,7 @@
   import SessionLinkList from '#lib/components/SessionLinkList.svelte';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import SessionExportModal from '#lib/components/SessionExportModal.svelte';
+  import ExportSendPanel from '#lib/components/export/ExportSendPanel.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
   type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
@@ -518,5 +519,10 @@
     fetchExport={(level) => p.exportSession(sessionId, viewedWorkspace(), level)}
     carriesRaw={p.exportCarriesRaw}
     onclose={() => (exporting = false)}
-  />
+  >
+    {#if p.send}
+      {@const send = p.send}
+      <ExportSendPanel {sessionId} offers={send.offers} send={(destination) => send.session(sessionId, destination)} />
+    {/if}
+  </SessionExportModal>
 {/if}

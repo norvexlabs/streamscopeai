@@ -12,6 +12,7 @@
   import { formatTokens, formatBytes, formatPrice, formatCount, formatDuration, appName } from '#lib/formatters.js';
   import { rateUnitLabel } from '#lib/rates.js';
   import { type InjectionBlock } from '#lib/diff-utils.js';
+  import ExportRequestButton from '#lib/components/export/ExportRequestButton.svelte';
   import CopyButton from '#lib/components/CopyButton.svelte';
   import Badge from '#lib/components/Badge.svelte';
   import Icon from '#lib/components/Icon.svelte';
@@ -160,6 +161,9 @@
       </code>
       {#if row.request_id}
         <CopyButton text={row.request_id} />
+      {/if}
+      {#if !selfScoped && row.conversation_session_id}
+        <ExportRequestButton requestId={row.request_id} sessionId={row.conversation_session_id} />
       {/if}
     </DetailField>
     {#if row.key_name || row.key_prefix}

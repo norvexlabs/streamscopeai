@@ -170,6 +170,7 @@ export const adminNav: NavCluster[] = [
 			{ kind: 'leaf', href: '/experts', label: 'Experts', icon: 'lightbulb', hideForSystem: true },
 			{ kind: 'leaf', href: '/client-access', label: 'Portal & clients', icon: 'clipboardCheck', hideForSystem: true },
 			{ kind: 'leaf', href: '/destinations', label: 'Destinations', icon: 'compass', hideForSystem: true },
+			{ kind: 'leaf', href: '/export', label: 'Session export', icon: 'externalLink', hideForSystem: true },
 		],
 	},
 	{

@@ -3070,7 +3070,7 @@ mod tests {
                 "{role:?}: not the Default"
             );
             // Every other kind takes every choice on every workspace.
-            for kind in [ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert] {
+            for kind in [ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert, ProfileKind::Export] {
                 for choice in [&Choice::Off, &Choice::Inherit, &profile] {
                     assert!(!refused(kind, role, choice), "{role:?} {}", kind.as_str());
                 }

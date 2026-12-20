@@ -44,6 +44,8 @@ pub struct EgressSettings {
     /// The extension endpoints a tenant sets: the web search backend and the
     /// guardrail classifier.
     pub extensions: Vec<String>,
+    /// The destinations a tenant exports its sessions to.
+    pub export: Vec<String>,
 }
 
 /// `PATCH /api/v1/admin/global/egress` — absent leaves a list, `null` or `[]`
@@ -75,6 +77,9 @@ pub struct UpdateEgressSettings {
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     #[schema(value_type = Option<Vec<String>>)]
     pub extensions: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "super::double_option::deserialize")]
+    #[schema(value_type = Option<Vec<String>>)]
+    pub export: Option<Option<Vec<String>>>,
 }
 
 impl UpdateEgressSettings {
@@ -89,6 +94,7 @@ impl UpdateEgressSettings {
             (Surface::Cimd, self.cimd),
             (Surface::UpstreamToken, self.upstream_token),
             (Surface::Extensions, self.extensions),
+            (Surface::Export, self.export),
         ]
         .into_iter()
         .filter_map(|(surface, change)| change.map(|list| (surface, list.unwrap_or_default())))
@@ -108,6 +114,7 @@ impl EgressSettings {
             cimd: take(Surface::Cimd),
             upstream_token: take(Surface::UpstreamToken),
             extensions: take(Surface::Extensions),
+            export: take(Surface::Export),
         }
     }
 }

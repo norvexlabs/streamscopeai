@@ -1068,6 +1068,8 @@ def admin_sections(cat):
                       series="bar_stacked", w=12, h=10),
         counter_chart(cat, A, "streamscope_admin_notifications_dispatched_total", "Notifications dispatched",
                       label="result", series="bar_stacked", w=12, h=10, fmt=F_SMALL),
+        counter_chart(cat, A, "streamscope_admin_export_deliveries_total", "Sessions sent to destinations",
+                      label="result", series="bar_stacked", w=12, h=10, fmt=F_SMALL),
     ]
     s["process"] = process_panels(cat, A, "streamscope_admin", "streamscope_admin_db_pool_connections", "value")
     return s

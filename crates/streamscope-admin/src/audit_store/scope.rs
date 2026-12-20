@@ -26,6 +26,8 @@ pub(crate) struct AuditScope {
     /// portal's) rather than a filter on a tenant-wide view: only a confined
     /// scope also confines the linked sessions its rows name.
     confined: bool,
+    /// The one workspace whose calls a session is read with ([`Self::calls_of`]).
+    calls_of: Option<Uuid>,
 }
 
 impl AuditScope {
@@ -40,6 +42,7 @@ impl AuditScope {
             workspace_ids: scope.workspace_id().map(|w| vec![w]),
             include_keyless: false,
             confined: true,
+            calls_of: None,
         }
     }
 
@@ -52,6 +55,7 @@ impl AuditScope {
             workspace_ids: parse_workspace_ids(&workspace_ids),
             include_keyless: false,
             confined: false,
+            calls_of: None,
         }
     }
 
@@ -61,6 +65,23 @@ impl AuditScope {
     pub(crate) fn including_keyless(mut self, include_keyless: bool) -> Self {
         self.include_keyless = include_keyless;
         self
+    }
+
+    /// Read a session with the MCP, web and agent calls of `workspace` alone:
+    /// one client session id may carry calls made through the keys of several
+    /// workspaces, and what a workspace's rule sends out holds none of
+    /// another's.
+    pub(crate) fn calls_of(mut self, workspace: Uuid) -> Self {
+        self.calls_of = Some(workspace);
+        self
+    }
+
+    /// The user and the workspaces a session's correlated calls must belong to.
+    pub(crate) fn calls_view(&self) -> (Option<Uuid>, Option<Vec<Uuid>>) {
+        match self.calls_of {
+            Some(workspace) => (self.linked_view().0, Some(vec![workspace])),
+            None => self.linked_view(),
+        }
     }
 
     pub(crate) fn user_id(&self) -> Option<Uuid> {
@@ -149,6 +170,17 @@ mod tests {
         // The caller's own rows.
         let own = AuditScope::portal(&PortalDataScope::for_test(Some(USER), None));
         assert_eq!(own.linked_view(), (Some(USER), None));
+    }
+
+    #[test]
+    fn the_calls_of_one_workspace_are_confined_to_it() {
+        let scope = AuditScope::tenant(None, None).calls_of(WS);
+        assert_eq!(scope.calls_view(), (None, Some(vec![WS])));
+        assert_eq!(scope.linked_view(), (None, None), "its links are still named");
+        // Without it, a session's calls follow the reader's view.
+        assert_eq!(AuditScope::tenant(None, None).calls_view(), (None, None));
+        let own = AuditScope::portal(&PortalDataScope::for_test(Some(USER), Some(WS)));
+        assert_eq!(own.calls_view(), own.linked_view());
     }
 
     #[test]

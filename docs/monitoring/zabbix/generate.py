@@ -1012,6 +1012,8 @@ def admin_sections(t):
         rates_by(t, "Agent judge calls by result", "streamscope_admin_agent_calls_total", "result", bars=True, w=18),
         rates_by(t, "Notifications dispatched", "streamscope_admin_notifications_dispatched_total", "result",
                  bars=True, w=18),
+        rates_by(t, "Sessions sent to destinations", "streamscope_admin_export_deliveries_total", "result",
+                 bars=True, w=18),
     ]
     sec["process"] = process_widgets(t, "streamscope_admin")
     return sec
@@ -1310,6 +1312,11 @@ def admin_triggers(t):
               f"max({t.ref(t.rate('streamscope_admin_notifications_dispatched_total', ('result', '=', 'failed')))},30m)>0",
               priority="WARNING", anchor="streamscopenotificationsfailing",
               description="Notifications could not be delivered to their channel in the last 30 minutes.")
+    t.trigger("StreamscopeSessionExportsGivenUp", "Sessions could not be sent to an organisation's destination",
+              f"max({t.ref(t.rate('streamscope_admin_export_deliveries_total', ('result', '=', 'given_up')))},1h)>0",
+              priority="WARNING", anchor="streamscopesessionexportsgivenup",
+              description="Sessions or security events were given up in the last hour: their destination failed for 24 "
+                          "hours or refuses them.")
 
 
 # Prometheus alerts with no Zabbix trigger, and why.

@@ -1709,6 +1709,55 @@ async fn upsert_gateway_only_sessions(
     Ok(())
 }
 
+/// What a session says of the MCP and agent calls made under it: that the
+/// guardrail or the tool policy marked one (`sessions.badge_codes`, as a turn's
+/// own upsert says of the turn). The session export finds them by it.
+const CALL_BADGE_CODES: [&str; 3] = ["guardrail", "tool_blocked", "tool_blocked_overflow"];
+
+/// The `(tenant, session, code)` of every marked call of `payload`, once each.
+fn marked_calls(payload: &serde_json::Value) -> std::collections::BTreeSet<(uuid::Uuid, uuid::Uuid, &'static str)> {
+    let id = |call: &serde_json::Value, key: &str| call.get(key)?.as_str()?.parse::<uuid::Uuid>().ok();
+    payload
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|call| Some((id(call, "tenant_id")?, id(call, "session_id")?, call.get("badges")?.as_array()?)))
+        .flat_map(|(tenant, session, badges)| {
+            badges
+                .iter()
+                .filter_map(|b| b.get("code")?.as_str())
+                .filter_map(|code| CALL_BADGE_CODES.into_iter().find(|c| *c == code))
+                .map(move |code| (tenant, session, code))
+        })
+        .collect()
+}
+
+/// Add the codes of [`marked_calls`] to their sessions, which
+/// [`upsert_gateway_only_sessions`] wrote (and locked) just before. A payload
+/// with none, which most are, costs no statement.
+async fn mark_sessions(conn: &mut IngestConn, payload: &serde_json::Value) -> Result<(), sqlx::Error> {
+    let marked = marked_calls(payload);
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let tenants: Vec<uuid::Uuid> = marked.iter().map(|m| m.0).collect();
+    let sessions: Vec<uuid::Uuid> = marked.iter().map(|m| m.1).collect();
+    let codes: Vec<&str> = marked.iter().map(|m| m.2).collect();
+    sqlx::query(
+        "UPDATE sessions s SET badge_codes = \
+             ARRAY(SELECT DISTINCT c FROM unnest(s.badge_codes || m.codes) AS c ORDER BY c) \
+         FROM (SELECT tid, sid, array_agg(code) AS codes FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS u(tid, sid, code) \
+               GROUP BY tid, sid) m \
+         WHERE s.tenant_id = m.tid AND s.session_id = m.sid AND NOT m.codes <@ s.badge_codes",
+    )
+    .bind(tenants)
+    .bind(sessions)
+    .bind(codes)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// The parent `gateway_audit` insert for every record in the JSONB array (`$1`),
 /// `$2` the kind discriminator (`"llm"`, `"mcp"`, `"web"`, `"a2a"`) — one writer
 /// serves every protocol. `$3` is the agent's email.
@@ -1828,6 +1877,7 @@ pub async fn insert_mcp_audit_jsonb(
 ) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
     let fresh = insert_gateway_audit_jsonb_fresh(conn, payload, "mcp").await?;
     upsert_gateway_only_sessions(&mut *conn, payload, &fresh).await?;
+    mark_sessions(&mut *conn, payload).await?;
 
     let inserted: Vec<(uuid::Uuid,)> = sqlx::query_as(
         // Cross-instance protocol_version recovery happens in two layers:
@@ -2021,6 +2071,7 @@ pub async fn insert_a2a_audit_jsonb(
 ) -> Result<(), sqlx::Error> {
     let fresh = insert_gateway_audit_jsonb_fresh(conn, payload, "a2a").await?;
     upsert_gateway_only_sessions(&mut *conn, payload, &fresh).await?;
+    mark_sessions(&mut *conn, payload).await?;
 
     sqlx::query(
         "INSERT INTO a2a_audit (
@@ -2627,6 +2678,33 @@ mod permanent_rejection_tests {
         ] {
             assert!(!is_permanent_sqlstate(transient), "{transient} must withhold the ack");
         }
+    }
+}
+
+#[cfg(test)]
+mod marked_calls_tests {
+    use serde_json::json;
+
+    use super::marked_calls;
+
+    #[test]
+    fn a_marked_call_names_its_session_once_and_any_other_nothing() {
+        let (t, s) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let call = |session: Option<uuid::Uuid>, badges| json!({ "tenant_id": t, "session_id": session, "badges": badges });
+        let blocked = json!([{ "code": "tool_blocked", "count": 1 }, { "code": "modified" }]);
+        let marked = marked_calls(&json!([
+            call(Some(s), blocked.clone()),
+            call(Some(s), blocked.clone()),
+            call(Some(s), json!([{ "code": "guardrail" }])),
+            // No session to say it of.
+            call(None, blocked),
+            call(Some(s), json!([{ "code": "modified" }])),
+            json!({ "tenant_id": t, "session_id": s }),
+        ]));
+        assert_eq!(marked.into_iter().collect::<Vec<_>>(), [(t, s, "guardrail"), (t, s, "tool_blocked")]);
+        let one = |badges| marked_calls(&json!([call(Some(s), badges)])).into_iter().map(|m| m.2).collect::<Vec<_>>();
+        assert_eq!(one(json!([{ "code": "guardrail" }])), ["guardrail"]);
+        assert!(one(json!([{ "code": "modified" }])).is_empty());
     }
 }
 

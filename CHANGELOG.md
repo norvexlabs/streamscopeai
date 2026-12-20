@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.52]
+
+### Added
+
+- **Send sessions to another product** (**Governance → Session export**): an organisation can send sessions to any
+  product that takes OpenTelemetry, such as Phoenix or an OpenTelemetry Collector. An export profile, chosen per
+  workspace, says when: an expert's alert, a guardrail finding, a blocked tool call, a random share of all sessions, or
+  by hand from a session or a request. Nothing is sent until you add a rule.
+  - Each rule says how much is sent. **Redacted** replaces people's names and credentials and masks the personal data the
+    gateway recognises; **Metadata only** sends no text; **Full** sends everything.
+  - Each question is one trace, from what the user asked to the final answer. Inside are the model calls, the tools
+    each one asked for with their results, and the calls that passed through the gateway. A blocked tool, a guardrail
+    finding and an expert's alert are marked, so they are easy to find in a list.
+  - A rule can also send a small security event, with no text of the conversation.
+  - The **Deliveries** tab shows what is waiting, sent and failed, and why. Failed sends are tried for 24 hours.
+  - A product on a private address must be allowed by the platform administrator under **Settings → Egress →
+    Session export**. A new alert, `StreamscopeSessionExportsGivenUp`, tells operators when sessions were not delivered.
+
+### Changed
+
+- **BREAKING:** a downloaded session is now an OpenTelemetry traces file (OTLP JSON) instead of the gateway's own
+  format. A script that reads the old file must be changed. The levels, the size limit and who may download are the same.
+- A downloaded session now says how a turn that failed without an answer ended: its status, error and badges.
+- The Sessions list also shows when a guardrail finding or a blocked call happened in a session of MCP or agent calls only.
+- A session's page shows what the guardrail found in an MCP call.
+- Built with Stowage 0.74.0 (was 0.73.1). **After the upgrade, take a new `secrets export` and a new backup**: each
+  backup now has a seal, and a replacement machine created from the new export checks it and restores the backup without
+  `--unrecorded`.
+- On the VM, the console changes only the schedule and the profile of the backups. The destination, the encryption keys
+  and the retention are the operator's, as each can lose the backups. To change them in the console again, run
+  `ssai-stow backup config --open` once. **Appliance → Backup** says which settings are the operator's.
+
+### Security
+
+- The HTTPS front and the VM's backup runner carry BusyBox 1.37.0-r35 (CVE-2026-124747, CVE-2026-38755,
+  CVE-2025-60876).
+
 ## [2026.12.51]
 
 ### Added

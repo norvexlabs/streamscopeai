@@ -444,7 +444,7 @@ pub async fn metrics_handler(State(state): State<Arc<AdminState>>) -> Response {
         ADMIN_DB_POOL_MAX_CONNECTIONS, ADMIN_EDGE_INGEST_DURATION_SECONDS, ADMIN_EDGE_INGEST_SHARES_TOTAL,
         ADMIN_EDGE_INSTANCES, ADMIN_HTTP_REQUEST_DURATION_SECONDS, ADMIN_HTTP_RESPONSES_TOTAL,
         ADMIN_LEADER_ACQUISITIONS_TOTAL, ADMIN_LEADER_HELD, ADMIN_LEADER_LAST_RELEASE_TIMESTAMP_SECONDS,
-        ADMIN_NOTIFICATIONS_DISPATCHED_TOTAL, AGENT_CALL_RESULTS, NOTIFICATION_RESULTS,
+        ADMIN_EXPORT_DELIVERIES_TOTAL, ADMIN_NOTIFICATIONS_DISPATCHED_TOTAL, AGENT_CALL_RESULTS, NOTIFICATION_RESULTS,
     };
     let metrics = &state.metrics;
     let mut buf = PromBuf::new();
@@ -537,6 +537,10 @@ pub async fn metrics_handler(State(state): State<Arc<AdminState>>) -> Response {
     buf.family(&ADMIN_AGENT_BACKLOG_OLDEST_SECONDS);
     if let Some(b) = backlog {
         buf.sample_f64(ADMIN_AGENT_BACKLOG_OLDEST_SECONDS.name, &[], b.oldest_secs);
+    }
+    buf.family(&ADMIN_EXPORT_DELIVERIES_TOTAL);
+    for (result, n) in crate::export::worker::RESULTS.iter().zip(&crate::export::worker::DELIVERIES) {
+        buf.sample_u64(ADMIN_EXPORT_DELIVERIES_TOTAL.name, &[("result", result)], n.load(std::sync::atomic::Ordering::Relaxed));
     }
     buf.family(&ADMIN_NOTIFICATIONS_DISPATCHED_TOTAL);
     let dispatched = crate::alerts::NOTIFICATIONS_DISPATCHED.counts();

@@ -85,6 +85,10 @@ pub enum ProfileKind {
     /// per workspace, its sandbox requirement
     /// ([`TenantConfig::sandbox_requirement`]).
     ClientAccess,
+    /// Which sessions are sent to which destination, and how much of them
+    /// (`export_rules`). Admin-side only, and never in a config body
+    /// ([`Self::on_edge`]).
+    Export,
 }
 
 impl ProfileKind {
@@ -92,7 +96,7 @@ impl ProfileKind {
     /// drift test. Adding a variant here + to the enum is the only place a new
     /// kind's identity is declared.
     pub const ALL: &'static [ProfileKind] =
-        &[ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert, ProfileKind::ClientAccess];
+        &[ProfileKind::Tools, ProfileKind::Guardrail, ProfileKind::Transform, ProfileKind::Expert, ProfileKind::ClientAccess, ProfileKind::Export];
 
     /// Stable wire / DB string for the kind. Keep in sync with [`Self::parse`].
     pub fn as_str(self) -> &'static str {
@@ -102,14 +106,16 @@ impl ProfileKind {
             ProfileKind::Transform => "transform",
             ProfileKind::Expert => "expert",
             ProfileKind::ClientAccess => "client_access",
+            ProfileKind::Export => "export",
         }
     }
 
-    /// Whether the kind's profiles ride the config body. Client access is read
-    /// by admin-api alone (the portal and the provision bundle), so it is left
-    /// out and an edge never has to know it.
+    /// Whether the kind's profiles ride the config body. Client access and
+    /// export are read by admin-api alone (the portal and the provision bundle;
+    /// the export worker), so they are left out and an edge never has to know
+    /// them.
     pub fn on_edge(self) -> bool {
-        !matches!(self, ProfileKind::ClientAccess)
+        !matches!(self, ProfileKind::ClientAccess | ProfileKind::Export)
     }
 
     /// Parse a stored or request `kind` string. `None` for an unrecognized
@@ -121,6 +127,7 @@ impl ProfileKind {
             "transform" => Some(ProfileKind::Transform),
             "expert" => Some(ProfileKind::Expert),
             "client_access" => Some(ProfileKind::ClientAccess),
+            "export" => Some(ProfileKind::Export),
             _ => None,
         }
     }

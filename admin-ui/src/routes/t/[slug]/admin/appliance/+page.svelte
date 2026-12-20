@@ -954,7 +954,17 @@
         <h2 class="text-sm font-semibold text-(--text-primary)">Backup</h2>
         {#if backupCfg?.locked}
           <Callout severity="info" title="Locked by the operator">
-            The operator keeps these settings over SSH (<span class="font-mono">ssai-stow backup config --unlock</span> gives them back): nothing is saved here{#if backupCfg.keep_local}.{:else}, and Test tries the saved settings.{/if}{#if backupCfg.configured} You can still run a backup.{/if}
+            The operator keeps these settings over SSH (<span class="font-mono">ssai-stow backup config --unlock</span> gives them back): nothing is saved here{#if backupCfg.keep_local}.{:else}, and Test tries the saved settings.{/if}{#if backupCfg.configured && !backupCfg.keep_local} You can still run a backup.{/if}
+          </Callout>
+        {/if}
+        {#if backupCfg && !backupCfg.locked && !backupCfg.open}
+          <Callout severity="info" title="Some settings are the operator's">
+            {#if backupCfg.keep_local}
+              Each new backup deletes the oldest one kept here, so the operator starts and schedules them over SSH.
+            {:else}
+              Where the backups go, who can decrypt them and how long they are kept change over SSH only. The schedule and the profile change here.
+            {/if}
+            The operator can allow the rest here with <span class="font-mono">ssai-stow backup config --open</span>.
           </Callout>
         {/if}
         {#if !editingBackup}
@@ -1005,7 +1015,7 @@
           <div class="flex flex-wrap gap-2 pt-1">
             <button onclick={startEditBackup} disabled={backupCfg?.locked || !backupCfg?.rclone_config_set} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">Edit…</button>
             <button onclick={() => testBackup(true)} disabled={testingBackup || busy || !backupCfg?.configured || !backupCfg?.rclone_config_set || backupCfg?.rclone_config_from === 'unknown'} class="px-3 py-1.5 bg-(--bg-primary) border border-(--border) hover:border-(--accent) rounded-lg text-(--text-primary) text-xs font-medium disabled:opacity-50">{testingBackup ? 'Testing…' : 'Test'}</button>
-            <button onclick={runBackup} disabled={!backupCfg?.configured || backupCfg?.rclone_config_from === 'unknown' || backupStatus?.running || busy} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">Run now</button>
+            <button onclick={runBackup} disabled={!backupCfg?.configured || backupCfg?.rclone_config_from === 'unknown' || backupStatus?.running || busy || (!!backupCfg.keep_local && (backupCfg.locked || !backupCfg.open))} class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium disabled:opacity-50">Run now</button>
           </div>
         {:else}
           <div class="space-y-3">
@@ -1017,10 +1027,10 @@
               (<span class="font-mono">remote:bucket/path</span>, the part before the colon a remote's name).
             </Callout>
             <label class="block text-xs text-(--text-secondary)">Destination (<span class="font-mono">remote:bucket/path</span>)
-              <TextInput bind:value={bkDest} mono placeholder="backup:streamscope-backups/prod" />
+              <TextInput bind:value={bkDest} disabled={!backupCfg?.open} mono placeholder="backup:streamscope-backups/prod" />
             </label>
             <label class="block text-xs text-(--text-secondary)">Encrypt to (age public keys, one per line — any one's private key decrypts a backup; keep it off the appliance)
-              <TextArea bind:value={bkRecipients} rows={2} placeholder="age1…" />
+              <TextArea bind:value={bkRecipients} disabled={!backupCfg?.open} rows={2} placeholder="age1…" />
             </label>
             <div class="grid grid-cols-3 gap-2">
               <label class="block text-xs text-(--text-secondary)">Profile
@@ -1031,7 +1041,7 @@
                 </SelectInput>
               </label>
               <label class="block text-xs text-(--text-secondary)">Retention (days, 0 keeps all)
-                <NumberInput bind:value={bkRetention} />
+                <NumberInput bind:value={bkRetention} disabled={!backupCfg?.open} />
               </label>
               <label class="block text-xs text-(--text-secondary)">Schedule (systemd calendar)
                 <TextInput bind:value={bkSchedule} mono placeholder="*-*-* 03:00:00" />

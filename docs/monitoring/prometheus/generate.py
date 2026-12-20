@@ -416,6 +416,13 @@ def admin_alerts():
             summary="Notifications failed to reach their channel",
             description="{{ $value | humanize }} notifications could not be delivered to their channel in 30 minutes."),
         rule_alert(
+            "StreamscopeSessionExportsGivenUp",
+            'sum by (job) (increase(streamscope_admin_export_deliveries_total{result="given_up"}[1h])) > 0',
+            severity="warning", anchor="streamscopesessionexportsgivenup",
+            summary="Sessions could not be sent to an organisation's destination",
+            description="{{ $value | humanize }} sessions or security events were given up in an hour: their destination "
+                        "failed for 24 hours or refuses them."),
+        rule_alert(
             "StreamscopeAdminMemoryNearLimit",
             f"streamscope_admin_memory_working_set_bytes / streamscope_admin_memory_limit_bytes > {MEMORY_NEAR:g}",
             for_="10m", severity="warning", anchor="streamscopememorynearlimit",

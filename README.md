@@ -67,7 +67,9 @@ errors, with optional full content capture and a retention you set. Agentic work
 they made, interleaved in the order they happened. A conversation resends its whole history on
 every turn; each message is stored once however often it is resent, so full capture stays
 affordable on long agent sessions. A session exports as one file — in full, redacted with stable
-pseudonyms, or as metadata only — and each export is on the record. The gateway recognises which application made each call — from a
+pseudonyms, or as metadata only — and each export is on the record. Sessions can also go to the product
+your quality or security team works in, as OpenTelemetry: by hand, on an alert, on a guardrail finding, on
+a blocked tool call, or for a random share of all sessions. The gateway recognises which application made each call — from a
 header, its user agent or its system prompt — so you see what every tool drives.
 
 **Govern what agents do, not only what they say.** One tool-policy engine classifies, blocks or

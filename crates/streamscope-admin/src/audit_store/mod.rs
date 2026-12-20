@@ -24,6 +24,7 @@
 //! it reads or deletes whatever its SQL says.
 
 pub(crate) mod analytics;
+pub(crate) mod exports;
 pub(crate) mod filters;
 pub(crate) mod guardrail;
 pub(crate) mod logs;

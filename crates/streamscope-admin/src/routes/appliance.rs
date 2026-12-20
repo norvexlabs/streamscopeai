@@ -833,6 +833,17 @@ pub struct BackupConfig {
     /// lock them omits it: false.
     #[serde(default)]
     pub locked: bool,
+    /// The console may change where the backups go, who decrypts them and how
+    /// long they are kept (and start one where a new one deletes the oldest,
+    /// `keep_local`). Else these are the operator's, over SSH, and a save that
+    /// changes one is refused (403 `appliance_operator_only`). A daemon that
+    /// does not keep them omits it: true.
+    #[serde(default = "opened")]
+    pub open: bool,
+}
+
+const fn opened() -> bool {
+    true
 }
 
 #[utoipa::path(
@@ -1918,7 +1929,9 @@ mod tests {
     async fn backup_config_reads_and_saves_the_settings() {
         let f = fake(vec![("GET", "/v1/backup/config", 200, settings_reply()), ("POST", "/v1/backup/config", 200, settings_reply())]).await;
         let c = f.host.backup_config().await.expect("config");
-        assert!(c.configured && c.rclone_config_set && !c.locked);
+        assert!(c.configured && c.rclone_config_set && !c.locked && c.open, "a daemon that says neither keeps nothing");
+        let kept = serde_json::from_value::<BackupConfig>({ let mut r = settings_reply(); r["open"] = false.into(); r }).expect("config");
+        assert!(!kept.open);
         assert_eq!(c.profiles, ["config", "full"]);
         f.host.set_backup_config(&update()).await.expect("save");
         let seen = f.seen.lock().expect("lock").clone();

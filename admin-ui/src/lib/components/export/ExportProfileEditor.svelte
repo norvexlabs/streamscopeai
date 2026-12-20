@@ -1,0 +1,247 @@
+<script lang="ts">
+  /**
+   * An export profile's rules: when a session is sent, where, and how much of
+   * it. A Layered profile also sends what the Default sends; those rules are
+   * shown first and are changed on the Default.
+   */
+  import { untrack } from 'svelte';
+  import { page } from '$app/state';
+  import { beforeNavigate } from '$app/navigation';
+  import { adminApi } from '#lib/api-client.js';
+  import { extractError, fetchAllPages } from '#lib/api-helpers.js';
+  import { toast } from '#lib/toast.svelte.js';
+  import { thref } from '#lib/tenant.js';
+  import { KeyedContent } from '#lib/keyedContent.svelte.js';
+  import {
+    CATEGORIES, detects, LEVELS, newRule, ruleProblem, sameRules, TRIGGERS, triggerText, withDestination, withSends, withTrigger,
+    type ContentLevel, type Destination, type ExportRule, type TriggerType,
+  } from '#lib/exportRules.js';
+  import FormField from '#lib/components/forms/FormField.svelte';
+  import SelectInput from '#lib/components/forms/SelectInput.svelte';
+  import TextInput from '#lib/components/forms/TextInput.svelte';
+  import ChipMultiSelect from '#lib/components/forms/ChipMultiSelect.svelte';
+  import ToggleSetting from '#lib/components/forms/ToggleSetting.svelte';
+
+  interface Props {
+    profileId: string;
+    isDefault: boolean;
+    standalone: boolean;
+  }
+
+  let { profileId, isDefault, standalone }: Props = $props();
+  const slug = $derived(page.params.slug ?? '');
+  const layered = $derived(!isDefault && !standalone);
+
+  type Content = { destinations: Destination[]; experts: string[]; inherited: ExportRule[]; saved: ExportRule[] };
+  const shown = new KeyedContent<Content>();
+  const content = $derived(shown.value);
+  let rules = $state<ExportRule[]>([]);
+  let loadError = $state('');
+  let saving = $state(false);
+
+  const dirty = $derived(content !== null && !sameRules(rules, content.saved));
+  const problems = $derived(rules.map(ruleProblem));
+
+  async function rulesOf(id: string): Promise<ExportRule[]> {
+    const { data, error } = await adminApi.GET('/api/v1/admin/profiles/{id}/export', { params: { path: { id } } });
+    if (error || !data) throw new Error(extractError(error, 'Failed to load the rules'));
+    return data.rules;
+  }
+
+  async function load(id: string, withDefault: boolean) {
+    const visit = shown.show(id);
+    loadError = '';
+    try {
+      const [destinations, experts, saved, profiles] = await Promise.all([
+        fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/export/destinations', { params: { query: { offset, limit } } })),
+        fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/experts', { params: { query: { offset, limit } } })),
+        rulesOf(id),
+        withDefault
+          ? fetchAllPages((offset, limit) => adminApi.GET('/api/v1/admin/profiles', { params: { query: { kind: 'export', offset, limit } } }))
+          : Promise.resolve([]),
+      ]);
+      const base = profiles.find((p) => p.is_default);
+      const inherited = base ? await rulesOf(base.id) : [];
+      if (!shown.isCurrent(visit)) return;
+      rules = structuredClone(saved);
+      shown.land(visit, { destinations, experts: experts.map((e) => e.axis).sort(), inherited, saved });
+    } catch (e: unknown) {
+      if (visit === shown.visit) loadError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  $effect(() => {
+    const [id, withDefault] = [profileId, layered];
+    untrack(() => void load(id, withDefault));
+  });
+
+  beforeNavigate((nav) => {
+    if (dirty && !saving && !confirm('Leave this profile without saving your changes?')) nav.cancel();
+  });
+
+  const destination = (id: string) => content?.destinations.find((d) => d.id === id);
+
+  function edit(i: number, rule: ExportRule) {
+    rules[i] = rule;
+  }
+
+  async function save() {
+    const visit = shown.visit;
+    saving = true;
+    const { data, error } = await adminApi.PUT('/api/v1/admin/profiles/{id}/export', {
+      params: { path: { id: profileId } },
+      body: { rules: $state.snapshot(rules) },
+    });
+    saving = false;
+    if (error || !data) {
+      toast.error('Failed to save the rules', { body: extractError(error) });
+      return;
+    }
+    toast.success('Rules saved');
+    if (!shown.isCurrent(visit) || !content) return;
+    rules = structuredClone(data.rules);
+    shown.land(visit, { ...content, saved: data.rules });
+  }
+
+  const numberOf = (text: string) => (text.trim() === '' ? NaN : Number(text));
+</script>
+
+{#snippet line(rule: ExportRule)}
+  When {triggerText(rule.trigger)} → <strong class="font-medium text-(--text-primary)">{destination(rule.destination_id)?.name ?? 'a deleted destination'}</strong>,
+  {rule.sends === 'event' ? 'security event only' : LEVELS.find((l) => l.value === rule.content_level)?.label.toLowerCase()}{rule.sends === 'both' ? ' and a security event' : ''}
+{/snippet}
+
+{#if loadError}
+  <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">{loadError}</div>
+{:else if !content}
+  <div class="text-sm text-(--text-secondary)">Loading…</div>
+{:else if content.destinations.length === 0}
+  <p class="text-sm text-(--text-secondary)" data-testid="export-no-destination">
+    There is no product to send to yet. <a href={thref(slug, '/export?tab=destinations')} class="text-(--accent) hover:underline">Add one first</a>.
+  </p>
+{:else}
+  {#if content.inherited.length > 0}
+    <section class="bg-(--bg-card) rounded-xl p-5 border border-(--border) mb-6">
+      <h2 class="font-medium text-(--text-primary) mb-2">From the Default profile</h2>
+      <ul class="space-y-1 text-sm text-(--text-secondary)">
+        {#each content.inherited as rule (rule.id)}<li>{@render line(rule)}</li>{/each}
+      </ul>
+    </section>
+  {/if}
+
+  <section>
+    <div class="flex items-end justify-between gap-4 mb-3">
+      <div>
+        <h2 class="font-medium text-(--text-primary)">Rules</h2>
+        <p class="text-xs text-(--text-secondary) mt-1">
+          {#if rules.length === 0 && content.inherited.length === 0}
+            Nothing is sent. Add a rule to send sessions of the workspaces using this profile.
+          {:else}
+            Each rule sends on its own. When several send a session to one product, it goes once, at the fullest of their levels.
+          {/if}
+        </p>
+      </div>
+      <button
+        type="button"
+        onclick={() => (rules = [...rules, newRule(content.destinations[0]?.id ?? '')])}
+        disabled={saving}
+        class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors disabled:opacity-50"
+      >+ Add rule</button>
+    </div>
+
+    <div class="space-y-4">
+      {#each rules as rule, i (i)}
+        {@const t = rule.trigger}
+        <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border) space-y-4" data-testid="export-rule">
+          <div class="flex items-start justify-between gap-4">
+            <p class="text-sm text-(--text-secondary)">{@render line(rule)}</p>
+            <button type="button" onclick={() => (rules = rules.filter((_, at) => at !== i))} disabled={saving}
+              class="text-xs text-(--error) hover:underline shrink-0">Remove</button>
+          </div>
+          <div class="grid gap-4 md:grid-cols-2">
+            <FormField label="When" for={`rule-${i}-when`}>
+              <SelectInput id={`rule-${i}-when`} disabled={saving}
+                bind:value={() => t.type, (v: TriggerType) => edit(i, withTrigger(rule, v))}>
+                {#each TRIGGERS as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
+              </SelectInput>
+            </FormField>
+            <FormField label="Send to" for={`rule-${i}-to`}>
+              <SelectInput id={`rule-${i}-to`} disabled={saving}
+                bind:value={() => rule.destination_id, (v: string) => edit(i, withDestination(rule, destination(v), v))}>
+                {#each content.destinations as d (d.id)}<option value={d.id}>{d.name}{d.enabled ? '' : ' (turned off)'}</option>{/each}
+              </SelectInput>
+            </FormField>
+
+            {#if t.type === 'alert'}
+              <FormField label="Alert level" for={`rule-${i}-level`}>
+                <SelectInput id={`rule-${i}-level`} disabled={saving}
+                  bind:value={() => t.min_level, (v: typeof t.min_level) => edit(i, { ...rule, trigger: { ...t, min_level: v } })}>
+                  <option value="info">Info or more severe</option>
+                  <option value="minor">Minor or more severe</option>
+                  <option value="major">Major only</option>
+                </SelectInput>
+              </FormField>
+              <FormField label="Experts" help="None chosen: every expert.">
+                <ChipMultiSelect options={content.experts.map((e) => ({ value: e, label: e }))} disabled={saving}
+                  bind:selected={() => t.experts ?? [], (v) => edit(i, { ...rule, trigger: { ...t, experts: v } })} />
+              </FormField>
+            {:else if t.type === 'guardrail'}
+              <FormField label="Found" help="None chosen: anything the guardrail finds.">
+                <ChipMultiSelect options={[...CATEGORIES]} disabled={saving}
+                  bind:selected={() => t.categories ?? [], (v) => edit(i, { ...rule, trigger: { ...t, categories: v } })} />
+              </FormField>
+              <ToggleSetting label="Only when blocked" description="Leave out what the guardrail only records." disabled={saving}
+                bind:value={() => t.blocked_only ?? false, (v) => edit(i, { ...rule, trigger: { ...t, blocked_only: v } })} />
+            {:else if t.type === 'sample'}
+              <FormField label="Share of sessions (%)" for={`rule-${i}-share`} help="Chosen at random, once for each session.">
+                <TextInput id={`rule-${i}-share`} inputmode="decimal" disabled={saving}
+                  value={Number.isNaN(t.percent) ? '' : String(t.percent)}
+                  onchange={(e) => edit(i, { ...rule, trigger: { ...t, percent: numberOf(e.currentTarget.value) } })} />
+              </FormField>
+            {/if}
+          </div>
+
+          {#if detects(t.type) && destination(rule.destination_id)?.accepts_events}
+            <FormField label="What to send" for={`rule-${i}-sends`}
+              help="A security event is one small record: what was found, when, in which session. It holds no text of the conversation.">
+              <SelectInput id={`rule-${i}-sends`} disabled={saving}
+                bind:value={() => rule.sends, (v: ExportRule['sends']) => edit(i, withSends(rule, v))}>
+                <option value="session">The session</option>
+                <option value="event">A security event</option>
+                <option value="both">Both</option>
+              </SelectInput>
+            </FormField>
+          {/if}
+          {#if rule.sends !== 'event'}
+            <FormField label="How much of the session" for={`rule-${i}-content`} help={LEVELS.find((l) => l.value === rule.content_level)?.note}>
+              <SelectInput id={`rule-${i}-content`} disabled={saving}
+                bind:value={() => rule.content_level, (v: ContentLevel) => edit(i, { ...rule, content_level: v })}>
+                {#each LEVELS as l (l.value)}<option value={l.value}>{l.label}</option>{/each}
+              </SelectInput>
+            </FormField>
+            {#if rule.content_level === 'full'}
+              <p class="px-3 py-2 rounded-lg bg-(--warning-bg) border border-(--warning-border) text-xs text-(--warning)" role="note">
+                Full sends every prompt and answer as written, to {destination(rule.destination_id)?.name}. Choose it only where that product may hold your users' data.
+              </p>
+            {/if}
+            {#if detects(t.type)}
+              <ToggleSetting label="Send at once" description="Off: the session is sent once it has been quiet for 5 minutes." disabled={saving}
+                bind:value={() => rule.at_once ?? false, (v) => edit(i, { ...rule, at_once: v })} />
+            {/if}
+          {/if}
+          {#if problems[i]}<p class="text-xs text-(--error)" role="alert">{problems[i]}</p>{/if}
+        </div>
+      {/each}
+    </div>
+  </section>
+
+  {#if dirty}
+    <div class="sticky bottom-4 mt-6 flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-(--accent) bg-(--bg-secondary) shadow-lg">
+      <span class="text-sm text-(--text-primary)">Unsaved changes</span>
+      <div class="flex gap-2">
+        <button type="button" onclick={() => (rules = structuredClone($state.snapshot(content.saved)))} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">Discard</button>
+        <button type="button" onclick={save} disabled={saving || problems.some((p) => p !== null)} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{saving ? 'Saving…' : 'Save'}</button>
+      </div>
+    </div>
+  {/if}
+{/if}

@@ -50,6 +50,7 @@ pub mod portal_mcp_test;
 pub mod portal_pages;
 pub mod run_keys;
 pub mod runs;
+pub mod export;
 pub mod session_export;
 pub mod cli_dist;
 pub mod cli_floor;
@@ -970,6 +971,23 @@ pub enum ApiErrorCode {
     /// As many session exports as one replica builds at once are under way:
     /// retry shortly. Append-only.
     SessionExportBusy,
+    /// No export destination has this id. Append-only.
+    ExportDestinationNotFound,
+    /// Another export destination has this name. Append-only.
+    ExportDestinationNameTaken,
+    /// An export rule is not one the gateway can apply: the message says why.
+    /// Append-only.
+    ExportRuleInvalid,
+    /// The session's workspace offers no send by hand to this destination.
+    /// Append-only.
+    ExportNotOffered,
+    /// The destination did not take what was sent: the message says why.
+    /// Append-only.
+    ExportSendFailed,
+    /// The request is of no session, so there is nothing to send. Append-only.
+    ExportRequestHasNoSession,
+    /// No failed delivery has this id. Append-only.
+    ExportDeliveryNotFound,
     /// The `ssai` CLI that sent the request is older than the oldest one this
     /// gateway's CLI API still serves (400): the message says how to update.
     /// Append-only.
@@ -2741,6 +2759,9 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             get(audit::get_session_linked),
         )
         .route("/sessions/{session_id}/export", session_export::admin_export_route())
+        .route("/sessions/{session_id}/export-destinations", get(export::session_destinations))
+        .route("/sessions/{session_id}/actions/export", post(export::send_session))
+        .route("/audit/{request_id}/actions/export", post(export::send_request))
         // Settings — verbs moved to /admin/maintenance/* since they modify audit data, not settings
         .route(
             "/settings",
@@ -3142,6 +3163,8 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         // Apps: applications that forward the company identity provider's access
         // token as their credential.
         .nest("/oidc-apps", oidc_apps::oidc_apps_router())
+        // Session export: destinations and deliveries.
+        .nest("/export", export::export_router())
         // Config sync status (tenant-scoped)
         .route("/config-sync/tenant-status", get(crate::edge_v2::status::tenant_sync_status))
         // Changelog

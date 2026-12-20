@@ -87,6 +87,8 @@ export interface BrowsePlane {
   /** Whether a `full` export carries each event's raw wire view (console
    *  only: a member never gets the raw view). */
   readonly exportCarriesRaw: boolean;
+  /** Where a session can be sent by hand, and the send (console only). */
+  readonly send?: SendPlane;
   /** A session's parent and linked sessions; `which` narrows the latter (a
    *  list row's expand reads its sub-agents, capped). */
   linked(id: string, workspaceId: string | undefined, which?: LinkedFilter): Promise<Answer<LinkedSessionsResponse>>;
@@ -119,6 +121,12 @@ const CONSOLE_SCOPE_KEYS = ['user_email', 'user_id', 'workspace_ids', 'jti', 'ke
 const PORTAL_SCOPE_KEYS = ['workspace_id', 'user_email'] as const;
 
 const CONSOLE_ONLY = new Set<string>(CONSOLE_ONLY_AUDIT_KEYS);
+
+/** A session's sends by hand. */
+type SendPlane = {
+  offers(id: string): Promise<Answer<components['schemas']['ExportOffers']>>;
+  session(id: string, destinationId: string): Promise<Answer<unknown>>;
+};
 
 export const consolePlane: BrowsePlane = {
   portal: false,
@@ -204,6 +212,12 @@ export const consolePlane: BrowsePlane = {
       parseAs: 'blob',
     }),
   exportCarriesRaw: true,
+  send: {
+    offers: (id) =>
+      adminApi.GET('/api/v1/admin/sessions/{session_id}/export-destinations', { params: { path: { session_id: id } } }),
+    session: (id, destination_id) =>
+      adminApi.POST('/api/v1/admin/sessions/{session_id}/actions/export', { params: { path: { session_id: id } }, body: { destination_id } }),
+  },
   linked: (id, _workspaceId, which) =>
     adminApi.GET('/api/v1/admin/sessions/{session_id}/linked', { params: { path: { session_id: id }, query: { ...which } } }),
   webCalls: (requestId) =>

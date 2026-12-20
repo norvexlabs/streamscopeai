@@ -614,6 +614,15 @@ pub(crate) const ADMIN_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     (Method::POST, "/maintenance/wipe-sessions", "maintenance.wipe_sessions"),
     // An audited read (AUDITED_READS): the export of a session.
     (Method::GET, "/sessions/{session_id}/export", "session.export"),
+    // The same, to a destination.
+    (Method::POST, "/sessions/{session_id}/actions/export", "session.send"),
+    (Method::POST, "/audit/{request_id}/actions/export", "audit.send"),
+    (Method::POST, "/export/destinations", "export.create_destination"),
+    (Method::PATCH, "/export/destinations/{id}", "export.update_destination"),
+    (Method::DELETE, "/export/destinations/{id}", "export.delete_destination"),
+    (Method::POST, "/export/destinations/{id}/actions/test", "export.test_destination"),
+    (Method::POST, "/export/destinations/{id}/actions/retry-failed", "export.retry_failed"),
+    (Method::POST, "/export/deliveries/{id}/actions/retry", "export.retry_delivery"),
     (Method::POST, "/maintenance/flush-response-cache", "maintenance.flush_response_cache"),
     // Workspace membership — "add_member" / "remove_member" reads better than
     // "create_members" / "delete_members".
@@ -878,6 +887,7 @@ fn diff_target_table(base: &str) -> Option<(&'static str, &'static str)> {
         "/oidc-apps" => row("oidc_apps"),
         "/profiles" => row("profiles"),
         "/destination-lists" => row("destination_lists"),
+        "/export/destinations" => row("export_destinations"),
         "/qos-classes" => row("qos_classes"),
         "/catalog" => row("model_catalog"),
         // Keyed by `profile_key`, which is what the `{id}` path segment

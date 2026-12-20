@@ -9,6 +9,7 @@
   import Badge from '#lib/components/Badge.svelte';
   import { dedupeBadgesByCode } from '#lib/badges.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
+  import ExportRequestButton from '#lib/components/export/ExportRequestButton.svelte';
   import RunField from '#lib/components/audit/RunField.svelte';
   import DetailField from '#lib/components/audit/DetailField.svelte';
   import MetricChip from '#lib/components/audit/MetricChip.svelte';
@@ -104,6 +105,9 @@
         {row.request_id.slice(-8)}
       </code>
       <CopyButton text={row.request_id} />
+      {#if !selfScoped && row.session_id}
+        <ExportRequestButton requestId={row.request_id} sessionId={row.session_id} />
+      {/if}
     </DetailField>
     <DetailField label={m.browse_detail_time()} value={formatDateTime(row.timestamp)} />
     <RunField {row} />

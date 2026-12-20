@@ -2730,7 +2730,7 @@ pub async fn get_session_conversation_impl(
             (Some(started), Some(ended)) => (started - MARGIN, ended + MARGIN),
             _ => (chrono::DateTime::UNIX_EPOCH, chrono::Utc::now() + chrono::Duration::days(1)),
         };
-        let (user, workspaces) = linked.linked_view();
+        let (user, workspaces) = linked.calls_view();
         timeline::CallScope { since, until, user, workspaces }
     };
 
@@ -3114,9 +3114,11 @@ pub async fn get_session_conversation_impl(
         }
 
         // Turn boundary
+        let boundary_at = events.len();
         events.push(ConversationEvent::TurnBoundary {
             turn: turn_number,
             timestamp: Some(timestamp.to_rfc3339()),
+            metadata: None,
         });
 
         let meta = turn_metadata(row, transform_diff.clone());
@@ -3346,6 +3348,19 @@ pub async fn get_session_conversation_impl(
                     }
         }
 
+        // No answer, so no event holds the turn's metadata: the boundary does.
+        let stated = events[boundary_at + 1..].iter().any(|e| {
+            matches!(
+                e,
+                ConversationEvent::Message { metadata: Some(_), .. }
+                    | ConversationEvent::ToolCall { metadata: Some(_), .. }
+                    | ConversationEvent::MediaApiCall { metadata: Some(_), .. }
+            )
+        });
+        if !stated && let Some(ConversationEvent::TurnBoundary { metadata, .. }) = events.get_mut(boundary_at) {
+            *metadata = Some(Box::new(turn_metadata(row, transform_diff.clone())));
+        }
+
         // Update state for next iteration — cumulative seen hashes plus the
         // captured assistant signature so subsequent turns can recognise their
         // own history echoes. A turn that read only its added slice has its
@@ -3551,7 +3566,7 @@ fn interleave_mcp_calls(
         .iter()
         .enumerate()
         .filter_map(|(idx, ev)| {
-            if let ConversationEvent::TurnBoundary { turn, timestamp: Some(ts) } = ev {
+            if let ConversationEvent::TurnBoundary { turn, timestamp: Some(ts), .. } = ev {
                 let ms = chrono::DateTime::parse_from_rfc3339(ts)
                     .ok()?
                     .timestamp_millis();
@@ -3623,7 +3638,7 @@ fn interleave_media_calls(events: Vec<ConversationEvent>, rows: Vec<timeline::Ti
     let mut rows = rows.into_iter().peekable();
     let mut current_turn: i32 = 0;
     for ev in events {
-        if let ConversationEvent::TurnBoundary { turn, timestamp: Some(ts) } = &ev
+        if let ConversationEvent::TurnBoundary { turn, timestamp: Some(ts), .. } = &ev
             && let Ok(at) = chrono::DateTime::parse_from_rfc3339(ts)
         {
             while let Some(row) = rows.next_if(|r| r.timestamp <= at) {
@@ -3655,7 +3670,7 @@ fn interleave_web_calls(
         .iter()
         .enumerate()
         .filter_map(|(idx, ev)| {
-            if let ConversationEvent::TurnBoundary { turn, timestamp: Some(ts) } = ev {
+            if let ConversationEvent::TurnBoundary { turn, timestamp: Some(ts), .. } = ev {
                 let ms = chrono::DateTime::parse_from_rfc3339(ts)
                     .ok()?
                     .timestamp_millis();
@@ -4042,6 +4057,18 @@ fn interleave_a2a_calls(
 }
 
 fn mcp_call_event(row: McpCallRowForSession, turn: i32) -> ConversationEvent {
+    let guardrails = badge_guardrail(&row.badges.0, &row.tool_id);
+    let policy = row.transform_diff.as_ref().and_then(|d| d.0.policy_classification.as_ref()).filter(|p| p.action == "block");
+    let blocked = policy.map(|p| {
+        Box::new(crate::conversation::ToolCallBlock {
+            rule_id: p.rule_id.clone(),
+            rule_title: p.title.clone(),
+            reason: p.description.clone().or_else(|| p.title.clone()).unwrap_or_else(|| "blocked by tool policy".to_string()),
+            phase: "request".to_string(),
+            not_applied: p.not_applied,
+            record: None,
+        })
+    });
     ConversationEvent::McpCall {
         request_id: row.request_id,
         timestamp: row.timestamp.to_rfc3339(),
@@ -4067,6 +4094,8 @@ fn mcp_call_event(row: McpCallRowForSession, turn: i32) -> ConversationEvent {
         }),
         params: row.params.map(|j| j.0).filter(|v| !v.is_null()),
         result: row.result.map(|j| j.0).filter(|v| !v.is_null()),
+        blocked,
+        guardrails,
         turn,
     }
 }

@@ -1,0 +1,274 @@
+//! What the session export reads of the audit: the sessions that landed, and
+//! the detections on them.
+
+use chrono::{DateTime, Utc};
+use streamscope_core::audit::{AuditBadge, GuardrailAction, Phase};
+use streamscope_core::guardrail::GuardrailCategory;
+use streamscope_core::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
+use uuid::Uuid;
+
+use super::filters::{window_sql, A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_TURN_WINDOW, MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW};
+use crate::db::tenant::Scoped;
+
+/// A session as the export decides on it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct ExportSession {
+    pub session_id: Uuid,
+    pub workspace_id: Uuid,
+    /// The expert agent's own.
+    pub by_agent: bool,
+    /// 0 for the MCP and agent calls a client made under its session id.
+    pub turn_count: i32,
+    pub badge_codes: Vec<String>,
+    pub user_email: Option<String>,
+}
+
+macro_rules! export_session {
+    () => {
+        "SELECT s.session_id, s.workspace_id, s.source = 'agent' AS by_agent, s.turn_count, s.badge_codes, \
+                s.user_email FROM sessions s "
+    };
+}
+
+pub(crate) async fn session(conn: &mut Scoped, id: Uuid) -> sqlx::Result<Option<ExportSession>> {
+    sqlx::query_as(concat!(export_session!(), "WHERE s.session_id = $1")).bind(id).fetch_optional(&mut *conn).await
+}
+
+/// The sessions of `ids`, in that order; one deleted meanwhile is left out.
+pub(crate) async fn sessions(conn: &mut Scoped, ids: &[Uuid]) -> sqlx::Result<Vec<ExportSession>> {
+    sqlx::query_as(concat!(export_session!(), "WHERE s.session_id = ANY($1) ORDER BY array_position($1, s.session_id)"))
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await
+}
+
+/// The conversation a call made at `at` under the client session `client` is
+/// shown in: the one under way then, half an hour around it, as a session's
+/// replay reads its calls. The latest when several were.
+pub(crate) async fn conversation_at(conn: &mut Scoped, client: Uuid, at: DateTime<Utc>) -> sqlx::Result<Option<ExportSession>> {
+    sqlx::query_as(concat!(
+        export_session!(),
+        "WHERE s.correlation_id = $1 AND s.turn_count > 0 \
+           AND s.created_at <= $2 + INTERVAL '30 minutes' AND s.updated_at >= $2 - INTERVAL '30 minutes' \
+         ORDER BY s.updated_at DESC LIMIT 1"
+    ))
+    .bind(client)
+    .bind(at)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// The session `id` was started from or continues.
+pub(crate) async fn linked_to(conn: &mut Scoped, id: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT pm.session_id FROM cross_session_relation_members cm \
+           JOIN cross_session_relations r ON r.id = cm.relation_id AND r.kind IN ('linkage', 'continuation') \
+           JOIN cross_session_relation_members pm ON pm.relation_id = cm.relation_id AND pm.role IN ('parent', 'predecessor') \
+         WHERE cm.session_id = $1 AND cm.role IN ('child', 'successor') ORDER BY r.created_at, r.id LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// The badge codes that say a session has something for [`detections`].
+pub(crate) const MARKS: [&str; 3] = ["guardrail", "tool_blocked", "tool_blocked_overflow"];
+
+/// One thing the guardrail or the tool policy did on a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Finding {
+    Guardrail { category: GuardrailCategory, blocked: bool },
+    ToolBlocked,
+}
+
+/// A request and what was found on it, each once.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Detection {
+    /// The session the row names: a turn's own; a call's client session.
+    pub session_id: Uuid,
+    /// The workspace whose key made the request.
+    pub workspace_id: Uuid,
+    pub request_id: Uuid,
+    pub timestamp: DateTime<Utc>,
+    /// An MCP or agent call, not a turn.
+    pub call: bool,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(sqlx::FromRow)]
+struct MarkedRow {
+    session_id: Uuid,
+    workspace_id: Uuid,
+    request_id: Uuid,
+    timestamp: DateTime<Utc>,
+    badges: sqlx::types::Json<Vec<serde_json::Value>>,
+    steps: Option<sqlx::types::Json<Vec<serde_json::Value>>>,
+}
+
+impl MarkedRow {
+    /// What the row says was found on this request. A badge or a step this
+    /// release does not know is left out, never an error: it would stop the
+    /// reading of everything that lands after it.
+    ///
+    /// On a turn:
+    /// - a guardrail finding is read from its own step. The badge sums the
+    ///   request up — every category beside the strongest action — and comes
+    ///   back on each later request that resends an edited message; a step is
+    ///   recorded once, on the request it was found on;
+    /// - a tool is blocked when the model's call was refused. In the request
+    ///   phase the policy only took a declared tool out: nobody called it.
+    ///
+    /// A call has no steps, and its badge is about that one call.
+    fn detection(self, call: bool) -> Detection {
+        let badges = self.badges.0.into_iter().filter_map(|b| serde_json::from_value::<AuditBadge>(b).ok());
+        let mut findings: Vec<Finding> = Vec::new();
+        for badge in badges {
+            match badge {
+                AuditBadge::Guardrail { categories, action, .. } if call => {
+                    let blocked = action == GuardrailAction::Block;
+                    findings.extend(categories.into_iter().map(|category| Finding::Guardrail { category, blocked }));
+                }
+                AuditBadge::ToolBlocked { phase, .. } | AuditBadge::ToolBlockedOverflow { phase, .. }
+                    if call || phase == Phase::Response =>
+                {
+                    findings.push(Finding::ToolBlocked);
+                }
+                _ => {}
+            }
+        }
+        let steps = self.steps.map(|s| s.0).unwrap_or_default().into_iter();
+        findings.extend(steps.filter_map(|s| serde_json::from_value::<GuardrailStepDiff>(s).ok()).filter_map(|s| {
+            Some(Finding::Guardrail { category: s.category?, blocked: s.outcome == GuardrailStepOutcome::Blocked })
+        }));
+        // Of one category, what was blocked says more than what passed.
+        let key = |f: &Finding| match f {
+            Finding::Guardrail { category, blocked } => (category.badge_str(), !blocked),
+            Finding::ToolBlocked => ("", false),
+        };
+        findings.sort_by_key(key);
+        findings.dedup_by_key(|f| key(f).0);
+        Detection {
+            session_id: self.session_id,
+            workspace_id: self.workspace_id,
+            request_id: self.request_id,
+            timestamp: self.timestamp,
+            call,
+            findings,
+        }
+    }
+}
+
+/// What was found since `since` on the turns of `sessions` and on the MCP and
+/// agent calls made under their ids, oldest first. One read of each, whatever
+/// the number of sessions: `gateway_audit` has no session index, so the calls
+/// are read by the tenant's window, which the caller keeps short.
+pub(crate) async fn detections(conn: &mut Scoped, sessions: &[Uuid], since: DateTime<Utc>) -> sqlx::Result<Vec<Detection>> {
+    if sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let until = Utc::now() + chrono::Duration::days(1);
+    let marked = "EXISTS (SELECT 1 FROM jsonb_array_elements(badges) b WHERE b->>'code' = ANY($4))";
+    let turns = format!(
+        "SELECT ct.session_id, a.workspace_id, request_id, timestamp, a.badges, \
+                COALESCE(ct.transform_diff->'inbound_guardrail_steps', '[]') || COALESCE(ct.transform_diff->'guardrail_steps', '[]') AS steps \
+         FROM conversation_turns ct \
+           JOIN llm_audit a USING (request_id, timestamp, tenant_id) JOIN gateway_audit g USING (request_id, timestamp, tenant_id) \
+         WHERE ct.session_id = ANY($1) {window} AND {marked} ORDER BY timestamp",
+        window = window_sql(AUDIT_LOG_TURN_WINDOW, 2, 3),
+    );
+    let mcp = format!(
+        "SELECT g.session_id, g.workspace_id, request_id, timestamp, m.badges, NULL::jsonb AS steps FROM {MCP_AUDIT_JOIN} \
+         WHERE g.session_id = ANY($1) {window} AND {marked} ORDER BY timestamp",
+        window = window_sql(MCP_AUDIT_WINDOW, 2, 3),
+    );
+    let a2a = format!(
+        "SELECT g.session_id, g.workspace_id, request_id, timestamp, a2.badges, NULL::jsonb AS steps FROM {A2A_AUDIT_JOIN} \
+         WHERE g.session_id = ANY($1) {window} AND {marked} ORDER BY timestamp",
+        window = window_sql(A2A_AUDIT_WINDOW, 2, 3),
+    );
+    let mut found = Vec::new();
+    for (sql, call) in [(turns, false), (mcp, true), (a2a, true)] {
+        let rows: Vec<MarkedRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+            .bind(sessions)
+            .bind(since)
+            .bind(until)
+            .bind(MARKS)
+            .fetch_all(&mut *conn)
+            .await?;
+        found.extend(rows.into_iter().map(|r| r.detection(call)).filter(|d| !d.findings.is_empty()));
+    }
+    found.sort_by_key(|d| d.timestamp);
+    Ok(found)
+}
+
+/// The session a request is shown in: its turn's, else the one its call was
+/// made under, with when it was made.
+pub(crate) async fn session_of_request(conn: &mut Scoped, request: Uuid) -> sqlx::Result<Option<(Uuid, DateTime<Utc>, bool)>> {
+    let turn: Option<(Option<Uuid>, DateTime<Utc>)> =
+        sqlx::query_as("SELECT session_id, timestamp FROM conversation_turns WHERE request_id = $1 LIMIT 1")
+            .bind(request)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some((Some(session), at)) = turn {
+        return Ok(Some((session, at, true)));
+    }
+    let call: Option<(Option<Uuid>, DateTime<Utc>)> =
+        sqlx::query_as("SELECT session_id, timestamp FROM gateway_audit WHERE request_id = $1 LIMIT 1")
+            .bind(request)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(call.and_then(|(session, at)| Some((session?, at, false))))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn found(call: bool, badges: serde_json::Value, steps: serde_json::Value) -> Vec<Finding> {
+        let list = |v: serde_json::Value| sqlx::types::Json(v.as_array().cloned().unwrap_or_default());
+        let row = MarkedRow {
+            session_id: Uuid::nil(),
+            workspace_id: Uuid::nil(),
+            request_id: Uuid::nil(),
+            timestamp: DateTime::UNIX_EPOCH,
+            badges: list(badges),
+            steps: Some(list(steps)),
+        };
+        row.detection(call).findings
+    }
+
+    fn step(category: &str, outcome: &str) -> serde_json::Value {
+        json!({ "tool_use_id": "0", "name": "guardrail:x", "phase": "request", "target": "t", "category": category, "outcome": outcome })
+    }
+
+    use GuardrailCategory::{Pii, PromptInjection};
+
+    #[test]
+    fn a_turns_findings_are_its_steps_each_with_its_own_outcome() {
+        // The badge says both were blocked: only the personal data was.
+        let badge = json!([{ "code": "guardrail", "categories": ["prompt_injection", "pii"], "max_confidence": 0.9, "action": "block" }]);
+        let got = found(false, badge.clone(), json!([step("prompt_injection", "flagged"), step("pii", "flagged"), step("pii", "blocked")]));
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&Finding::Guardrail { category: PromptInjection, blocked: false }));
+        assert!(got.contains(&Finding::Guardrail { category: Pii, blocked: true }));
+        // An edited message sent back carries the badge again, and no step.
+        assert!(found(false, badge, json!([])).is_empty());
+    }
+
+    #[test]
+    fn a_tool_taken_out_of_a_request_is_no_blocked_call() {
+        let blocked = |phase: &str| json!([{ "code": "tool_blocked", "phase": phase, "count": 1, "names": ["x"] }]);
+        assert!(found(false, blocked("request"), json!([])).is_empty());
+        assert_eq!(found(false, blocked("response"), json!([])), [Finding::ToolBlocked]);
+        // An MCP or agent call is refused as a request.
+        assert_eq!(found(true, blocked("request"), json!([])), [Finding::ToolBlocked]);
+    }
+
+    #[test]
+    fn a_calls_badge_is_about_the_call_and_an_unknown_one_is_passed_over() {
+        let badges = json!([{ "code": "from_a_later_release" }, { "code": "guardrail", "categories": ["pii"], "max_confidence": 1.0, "action": "flag" }]);
+        assert_eq!(found(true, badges, json!([])), [Finding::Guardrail { category: Pii, blocked: false }]);
+    }
+}
