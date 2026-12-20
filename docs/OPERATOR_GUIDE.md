@@ -1,57 +1,172 @@
 # Operator Guide
 
-Everything needed to **deploy, run, and operate the infrastructure** behind Streamscope AI —
-install, networking, TLS, backups, recovery, and updates. Once the system is up, configuring the
-product itself (tenants, providers, workspaces, users, policy) is the [Admin Guide](ADMIN_GUIDE.md),
-done entirely through the web UI, and what its users do — the portal and the `ssai` CLI — is the
-[Portal Guide](PORTAL_GUIDE.md).
+This guide is for the people who install and run Streamscope AI. It covers networking, TLS,
+monitoring, backups, recovery and updates.
 
-Streamscope installs in **three form factors**, all running the **same container images** and all
-installed by the **same installer, `ssai-stow`** — pick the one that fits how you operate:
+**Choose how to run Streamscope.** All three options use the same container images and the same
+installer, `ssai-stow`. You do not need to build anything from source.
 
-- **VM appliance** — a ready-to-boot disk image, self-contained (OS + apps + database in one box),
-  with atomic A/B upgrades, a boot health gate and off-host backups. The turnkey path for on-prem,
-  air-gapped, and regulated environments. Covered in sections **B–D**.
-- **Kubernetes** — a Helm chart wrapping the same images, with a **managed Postgres** outside the
-  cluster, horizontal autoscaling, and Ingress + cert-manager for TLS. The elastic path for teams
-  already running Kubernetes. Covered in section **F**.
-- **Docker** — one command on any machine that runs Docker, database included. The shortest path to
-  a running system, and the one to start with if you are evaluating. Covered in section **G**.
+| What you need | Choose | Where to start |
+|---|---|---|
+| A local evaluation or a single Docker host with its own database | Docker | [Quick start](#quick-start) |
+| A self-contained system with an operating system, applications and database on one VM | VM appliance | [Size the VM](#vm-sizing) |
+| A gateway and control plane that can scale across pods in your cluster | Kubernetes | [Prepare the cluster](#what-you-need-1) |
 
-Because all three shapes run the same containers, everything you configure later in the Admin Guide
-is identical across them — the choice is purely operational. Installing builds nothing from source.
+The VM supports offline installation, automatic boot checks and off-host backups. It keeps two
+system versions so you can switch between them during an upgrade or rollback (A/B updates).
+On Kubernetes, you can use managed PostgreSQL or run PostgreSQL in the cluster.
 
-**Contents**
-- [A. How Streamscope is delivered](#a-how-streamscope-is-delivered)
-- [B. Install the VM appliance](#b-install-the-vm-appliance)
-- [C. Per-platform install recipes](#c-per-platform-install-recipes)
-- [D. Day-2 operations](#d-day-2-operations)
-- [E. Settings & environment reference](#e-settings--environment-reference)
-- [F. Kubernetes deployment](#f-kubernetes-deployment)
-- [G. Docker deployment](#g-docker-deployment)
-- [H. Serving your own models with vLLM](#h-serving-your-own-models-with-vllm)
+**How to read this guide**
 
-Section A (how a release reaches you), the settings reference (E), section H (running your own
-inference engine behind the gateway) and everything in the Admin Guide apply to all three shapes.
+- Read [section A](#a-how-streamscope-is-delivered) to get the installer or prepare an offline site.
+  Then follow the instructions for your deployment. You can skip the other two.
+- Use [section E](#e-settings--environment-reference) for settings and monitoring on any deployment.
+  If you host your own models with vLLM, see [section H](#h-serving-your-own-models-with-vllm).
+- Once you can sign in, follow the [Admin Guide](ADMIN_GUIDE.md) to set up providers, workspaces,
+  users and policies in the web console. The [Portal Guide](PORTAL_GUIDE.md) covers the user
+  portal and the `ssai` command-line tool.
+
+## Words used in this guide
+
+| Term | What it means |
+|---|---|
+| Gateway | The service that receives requests from AI tools, applies your rules and contacts model providers. |
+| Console | The website administrators use to manage the platform and their organisations. Users access their tools through the portal. |
+| Control plane | The admin API and the services that manage configuration, accounts and audit records. |
+| Tenant | An organisation with its own users and policies. The system tenant holds platform settings. |
+| Release | A version of Streamscope with a matching installer and container images. |
+| Replica | One running copy of a service. Several copies can share the workload. |
+| Retention | How long you keep records such as audit events and conversation history. |
+
+## Quick start
+
+To try Streamscope on your own computer, follow the [Docker instructions](#g-docker-deployment).
+With the default settings, only your computer can reach the services.
+
+1. Check that you have [Docker, Compose and enough free memory](#what-you-need-2).
+2. [Run the installer](#step-1--install). Enter your email address and accept the other defaults.
+   The installer creates two administrator accounts with separate passwords.
+3. [Set up the organisation](#step-2--set-up-the-organisation-in-the-console). You need access
+   to a model provider to complete the test.
+4. [Send a test request](#step-3--check-it-works). Look for it in **Audit Log** to see how
+   many tokens it used and which policies applied.
+
+## Operating tasks
+
+1. **Get the installer.** [Download it](#getting-the-installer) or [prepare a mirror](#sites-without-internet).
+2. **Install one deployment.** Choose [Docker](#g-docker-deployment), the [VM appliance](#b-install-the-vm-appliance)
+   or [Kubernetes](#f-kubernetes-deployment).
+3. **Verify access.** Check [Docker](#step-3--check-it-works), [VM](#verification) or
+   [Kubernetes](#step-4--verify-the-install) before inviting users.
+4. **Protect your data.** Set up [Docker backups](#backups), [VM backups](#backup--restore)
+   or [Kubernetes database backups](#backups-ha-and-scaling). Test recovery before relying on them.
+5. **Monitor the services.** [Configure metrics](#monitoring--prometheus-metrics) and
+   [look up alerts](#find-an-alert).
+6. **Plan updates.** Follow the procedure for [Docker](#day-2--change-settings-upgrade-and-roll-back),
+   [VM](#updates--rollback) or [Kubernetes](#day-2--upgrade--rollback).
+
+## Contents
+
+- [Words used in this guide](#words-used-in-this-guide)
+- [Quick start](#quick-start)
+- [Operating tasks](#operating-tasks)
+
+- **[A. How Streamscope is delivered](#a-how-streamscope-is-delivered)**
+  - [What you need](#what-you-need)
+  - [Getting the installer](#getting-the-installer)
+  - [Audit a release](#audit-a-release)
+  - [Sites without internet](#sites-without-internet)
+- **[B. Install the VM appliance](#b-install-the-vm-appliance)**
+  - [VM sizing](#vm-sizing)
+    - [Estimate memory at the busiest time](#estimate-memory-at-the-busiest-time)
+    - [Estimate storage for your retention period](#estimate-storage-for-your-retention-period)
+    - [Check your estimate after installation](#check-your-estimate-after-installation)
+  - [Prerequisites (operator workstation)](#prerequisites-operator-workstation)
+  - [Step 1 — Run the guided installer](#step-1--run-the-guided-installer)
+  - [Step 2 — Boot the VM](#step-2--boot-the-vm)
+  - [Verification](#verification)
+  - [Advanced & reference](#advanced--reference)
+  - [Secrets & security model](#secrets--security-model)
+  - [Rotating `AUTH_SECRET`](#rotating-auth_secret)
+  - [Replacing `INTERNAL_SERVICE_SECRET`](#replacing-internal_service_secret)
+  - [TLS modes](#tls-modes)
+  - [First-boot lifecycle](#first-boot-lifecycle)
+  - [MAC pinning](#mac-pinning)
+- **[C. Per-platform install recipes](#c-per-platform-install-recipes)**
+  - [Creating the VM with OpenTofu (TrueNAS and others)](#creating-the-vm-with-opentofu-truenas-and-others)
+  - [The release's OpenTofu package](#the-releases-opentofu-package)
+  - [Other hypervisors and clouds](#other-hypervisors-and-clouds)
+- **[D. Day-2 operations](#d-day-2-operations)**
+  - [Updates & rollback](#updates--rollback)
+  - [Automating the admin API (operator key)](#automating-the-admin-api-operator-key)
+  - [Backup & restore](#backup--restore)
+  - [Backups kept on the appliance](#backups-kept-on-the-appliance)
+  - [Disk pressure](#disk-pressure)
+  - [Recovery playbook (appliance)](#recovery-playbook-appliance)
+  - [`ssai-stow` reference](#ssai-stow-reference)
+  - [Changing the install settings](#changing-the-install-settings)
+  - [Changing the network settings](#changing-the-network-settings)
+  - [Changing the SSH sources](#changing-the-ssh-sources)
+  - [Duplicate an install (clone)](#duplicate-an-install-clone)
+- **[E. Settings & environment reference](#e-settings--environment-reference)**
+  - [Secrets and installation answers](#secrets-and-installation-answers)
+  - [Extensions: web search and the prompt-injection classifier](#extensions-web-search-and-the-prompt-injection-classifier)
+  - [Public URLs and caller addresses](#public-urls-and-caller-addresses)
+  - [Allow access to private services](#allow-access-to-private-services)
+  - [Browser access and proxy authentication](#browser-access-and-proxy-authentication)
+  - [Request limits, memory and cache capacity](#request-limits-memory-and-cache-capacity)
+    - [Gateway memory examples](#gateway-memory-examples)
+  - [Monitoring — Prometheus metrics](#monitoring--prometheus-metrics)
+  - [Alert rules, Grafana dashboards, Kibana alerting and Zabbix templates](#alert-rules-grafana-dashboards-kibana-alerting-and-zabbix-templates)
+  - [Find an alert](#find-an-alert)
+  - [PostgreSQL metrics](#postgresql-metrics)
+    - [PostgreSQL alerts](#postgresql-alerts)
+- **[F. Kubernetes deployment](#f-kubernetes-deployment)**
+  - [What you need](#what-you-need-1)
+  - [Step 1 — Prepare the database](#step-1--prepare-the-database)
+  - [Step 2 — Write your values](#step-2--write-your-values)
+  - [Step 3 — Install with `ssai-stow`](#step-3--install-with-ssai-stow)
+  - [Step 4 — Verify the install](#step-4--verify-the-install)
+  - [Day-2 — Upgrade & rollback](#day-2--upgrade--rollback)
+  - [Day-2 — Diagnostics & recovery](#day-2--diagnostics--recovery)
+  - [Hardening](#hardening)
+  - [Backups, HA, and scaling](#backups-ha-and-scaling)
+- **[G. Docker deployment](#g-docker-deployment)**
+  - [What you need](#what-you-need-2)
+  - [Step 1 — Install](#step-1--install)
+  - [Step 2 — Set up the organisation in the console](#step-2--set-up-the-organisation-in-the-console)
+  - [Step 3 — Check it works](#step-3--check-it-works)
+  - [Step 4 — Connect a coding agent or the CLI](#step-4--connect-a-coding-agent-or-the-cli)
+  - [Going beyond your own machine](#going-beyond-your-own-machine)
+  - [Day-2 — Change settings, upgrade and roll back](#day-2--change-settings-upgrade-and-roll-back)
+  - [Hardening](#hardening-1)
+  - [Backups](#backups)
+  - [Processor architecture](#processor-architecture)
+- **[Advanced topics](#advanced-topics)**
+- **[H. Serving your own models with vLLM](#h-serving-your-own-models-with-vllm)**
+  - [Configure the replicas](#configure-the-replicas)
+  - [Check engine metrics](#check-engine-metrics)
+  - [Set capacity per engine](#set-capacity-per-engine)
+  - [Set timeouts for queued requests](#set-timeouts-for-queued-requests)
+  - [Choose where to apply priority](#choose-where-to-apply-priority)
 
 ---
 
 ## A. How Streamscope is delivered
 
-A release is published to the GitHub Container Registry, `ghcr.io/norvexlabs`, as one signed set:
-the container images, the installer, the Helm chart, the VM's OS bundle and its disk images, and an
-OpenTofu package (its roots, [below](#the-releases-opentofu-package)), all for the same version (`v<version>`, never rewritten). Every package is public: nothing needs an account
-or a sign-in to install.
-
-The commands in this guide read `ghcr.io/norvexlabs`. A site that installs from its own mirror
-(below) puts the mirror's prefix in its place, written `<registry>` where a command names it.
+Each release has a version tag (`v<version>`) that never changes. The signed release includes
+the container images, installer, Helm chart, VM operating system bundle, disk images and
+[OpenTofu package](#the-releases-opentofu-package).
 
 ### What you need
 
-- **Docker** on the machine you install from — even for Kubernetes and the VM, because the installer
-  itself is delivered as an image. Nothing else: no source tree, no language runtimes.
-- **Access to `ghcr.io`** from that machine and from the hosts that run the install, or a mirror
-  (below) for a site without internet.
+- Install **Docker** on the computer you use to fetch the installer. You need it even if you
+  plan to run Streamscope on a VM or Kubernetes. Each deployment section lists its other requirements.
+- Make sure that computer and the hosts that run Streamscope can reach the GitHub Container Registry
+  (`ghcr.io`) or your [local mirror](#sites-without-internet).
+
+The public registry needs no sign-in. If you use a mirror, replace `ghcr.io/norvexlabs` in the
+commands with your mirror's prefix. Some commands use `<registry>` for this value.
 
 ### Getting the installer
 
@@ -61,79 +176,101 @@ sh streamscopeai.sh --version        # the installer's release and its Stowage v
 sh streamscopeai.sh …                # Docker install; `k8s …` and `vm create …` for the other shapes
 ```
 
-`--pull always` fetches the current installer. Without it, Docker reuses the installer it kept from
-an earlier run, which is an older release.
+Use `--pull always` to fetch the current installer. Otherwise Docker may reuse an older copy.
 
-**An outdated `streamscopeai.sh` refuses to run.** Before a command that chooses a release (an
-install, `vm create`, `vm seed`, `k8s install`, an upgrade, `reset-db --new-baseline`, `tune`,
-`describe`, `schema`, an audit, an SBOM or mirror export), the script reads the latest release of
-its channel. It reads it from the registry, or from your mirror when you install from one. When a
-newer release exists, the script stops with exit code 1. It prints the `docker run … >
-streamscopeai.sh` line that fetches the current installer. Run that line, then run your command
-again.
+**If the installer refuses to run**, check the message before you retry. The script checks
+the latest release on your channel in the registry or mirror before it chooses a release.
+This check applies to installs, `vm create`, `vm seed`, `k8s install`, upgrades,
+`reset-db --new-baseline`, `tune`, `describe`, `schema`, audits, SBOMs and mirror exports.
+
+If a newer release exists, the script stops with exit code 1. Run the download command it prints,
+then repeat your command. If you need a specific release, use the table below.
 
 | What you ran | Why it is refused | What to do |
 |---|---|---|
-| an old `streamscopeai.sh`, to install or upgrade | a newer release exists | fetch the current installer with the line the refusal prints |
-| an old `streamscopeai.sh`, to reach an older release on purpose | the script cannot tell that you mean it | name the release: `upgrade --version <version>`, `k8s upgrade --version <version>` or `audit --version <version>` |
-| an old release's installer, to install that release again (a rebuild from its backup) | a newer release exists | run it with `STOWAGE_PINNED=1`: `env STOWAGE_PINNED=1 sh streamscopeai.sh …` |
-| another release's `streamscopeai.sh`, for a `k8s` command that changes the release a cluster runs: `k8s provision`, `k8s reset-db` (without `--new-baseline`), `k8s secrets`, `k8s kit`, or `k8s upgrade` given `--values`, `--given`, `--kit` or a registry or sysctl flag | the cluster runs another release, and this command must not move it (exit code 3) | run the `docker run … installer@sha256:…` line the refusal prints, which fetches the installer of the running release, then run the command again |
-| the same `k8s upgrade`, when you want the newer release too | the change and the move are two steps | with `--values` or a registry or sysctl flag: add `--version <version>`; with `--given` or `--kit`: run `k8s upgrade --version <version>` first, then the command again with that release's installer |
+| Install or upgrade with an outdated script | A newer version exists. | Run the download command in the message. |
+| Select an older release | You need to specify the version. | Use `upgrade --version <version>`, `k8s upgrade --version <version>` or `audit --version <version>`. |
+| Rebuild from an older backup | The latest installer targets a different version. | Use the matching installer with `env STOWAGE_PINNED=1 sh streamscopeai.sh …`. |
+| Change a Kubernetes installation with another release's installer | The operation must keep the current release (exit code 3). | Run the printed `docker run … installer@sha256:…` command to get the matching installer. Repeat your operation. |
 
-Some runs never refuse:
+The Kubernetes version check applies to `k8s provision`, `k8s secrets`, `k8s kit`,
+`k8s reset-db` without `--new-baseline` and `k8s upgrade` with `--values`, `--given`,
+`--kit`, registry or sysctl flags.
 
-- with `--offline` (no registry contact);
-- with `--json` or `--sarif`: the refusal becomes a warning on stderr;
-- when the registry cannot be reached: one warning says the script could not check;
-- with `--version`: you named the release;
-- a command that acts on the release you run and does not choose one: `status`, `provision`,
-  `rollback`, `reset-db` (without `--new-baseline`), `secrets`, `kit`, `updates`, and the `k8s`
-  and `vm` commands not named above. These do not read the channel; on Kubernetes the changing
-  ones still need the installer of the running release (the table above);
-- the installer an install keeps (`<dir>/ssai-stow`) and the VM's own installer.
+If you also want to upgrade, add `--version <version>` when changing values, registry or
+sysctl options. With `--given` or `--kit`, run `k8s upgrade --version <version>` first.
+Then repeat the change with the new release's installer.
 
-`streamscopeai.sh` is a small POSIX script carrying `ssai-stow`, which in turn carries the
-release — its manifest, its deployment definition and the keys that sign it — so an install needs
-nothing else. The script unpacks `ssai-stow` into a private directory, runs it and removes it.
-A Docker install keeps its own copy (`<dir>/ssai-stow`) for day-2 work, the VM carries one in
-its OS, and `ssai-stow script` prints the bootstrap script again, to copy an installer to
-another host. Where this guide writes `ssai-stow k8s …`, `ssai-stow vm …` or
-`ssai-stow mirror …` on your workstation, run it as `sh streamscopeai.sh k8s …` (and so on).
+**When the latest release check does not block a command**
 
-Every release the installer reads — an upgrade, a version you name — must be signed by a key it
-trusts; an unsigned or foreign release is refused.
+- `--offline` skips registry access. `--version` selects a specific release.
+- With `--json` or `--sarif` the script writes a warning to standard error.
+- If the registry is unreachable, the installer warns once that it could not check.
+- Commands that use the installed release skip the channel check. These include `status`,
+  `provision`, `rollback`, `reset-db` without `--new-baseline`, `secrets`, `kit`, `updates`
+  and other `k8s` and `vm` commands not listed above. Kubernetes changes still require
+  the matching installer where indicated.
+- The installed `<dir>/ssai-stow` and the VM's own installer skip the latest release check.
 
-Each image, the installer, the OS bundle and each disk of a release carries an SBOM (SPDX), attested
-with the release's signing key. An image's SBOM also lists what is compiled into it — the Rust
-crates of each binary, the packages the console bundles — which no scan of the image itself finds.
-The admin API's image carries the `ssai` CLI for every platform the gateway serves, so its SBOM, its
-signature and the audit below cover the CLI your members download too. On your workstation, `ssai-stow audit [--version V] [--fail-on gate|high]
-[--os] [--all | --json | --sarif] [--db FILE]` checks those attestations and scans them for known
-vulnerabilities. It starts with its answer: `OK: nothing needs your attention.`, or how many findings
-need it — high or critical, with a fixed version upstream, neither accepted by the release's gate nor
-judged not affected — in a block per artifact naming whose it is and what fixes it, with a table of
-its advisories: severity, advisory, the CVEs it stands for, package, installed version, fix, standing
-(needs attention, accepted until a date, or not affected) and the description. The table needs an
-installer of release 2026.12.37 or later (`sh streamscopeai.sh --version` shows yours); it is
-coloured in a terminal and plain in a file or a pipe. Every other artifact gets one line, and `--all` lists every finding. `--sarif` prints the audit as SARIF 2.1.0, for a
-code-scanning view. A Go finding whose
-vulnerable code the program does not link is judged not affected, from the release's signed VEX. A
-finding the release's own gate accepted is counted as accepted (`--all` shows `accepted until <date>:
-<reason>`), and one line says whether that gate was applied and passes today: `--fail-on gate` exits 1
-where it does not (an expired acceptance counts
-again; a release before 2026.12.31 records no gate and is refused), while `--fail-on <severity>`
-counts accepted findings too. The audit covers the images and the installer, what a Docker host, a
-cluster and your workstation run; the VM appliance's operating system (its OS bundle and disks) is
-audited on its own with `--os`. `--db` gives the scanner's database to a machine that cannot fetch
-it.
-`ssai-stow sbom export DIR [--version V]` writes the verified SBOMs (SPDX) and VEX (OpenVEX) as files
-for your own tools (`grype --vex`, `trivy --vex`). Both read a mirror
-with `--registry` (and `--registry-ca`), and a mirror export carries the SBOMs and the scanner.
+**Run the installer on your workstation.** Where this guide says `ssai-stow k8s …`, run
+`sh streamscopeai.sh k8s …`. Use the same substitution for `vm` and `mirror`.
+
+The POSIX script unpacks `ssai-stow` into a private directory, runs it and removes it. The installer
+includes the release manifest, deployment definition and trusted signing keys. Docker keeps a copy at
+`<dir>/ssai-stow`. The VM includes one in its operating system. To copy the bootstrap script to
+another computer, print it with `ssai-stow script`.
+
+The installer rejects unsigned releases and signatures from keys it does not trust. This applies to
+upgrades and to versions you select explicitly.
+
+### Audit a release
+
+**The idea.** A software bill of materials (SBOM) lists the components in a release. Each image,
+installer, OS bundle and disk has an SPDX SBOM attested with the release signing key. The image lists
+include Rust dependencies compiled into binaries and packages bundled into the console. An image scan
+alone can miss these. The admin API image includes the `ssai` CLI for every supported client platform,
+so its signature, SBOM and audit cover those downloads too.
+
+**Example.** On your workstation, run `sh streamscopeai.sh audit` to check the attestations and
+scan the images and installer for known vulnerabilities. Run a separate audit with `--os` for the VM
+operating system and disks.
+
+The full command is
+`ssai-stow audit [--version V] [--fail-on gate|high] [--os] [--all | --json | --sarif] [--db FILE]`.
+
+Read the first line. It says `OK: nothing needs your attention.` or tells you how many
+findings need action. A finding needs action if it is high or critical, has an upstream fix and has
+neither an active acceptance nor a “not affected” assessment.
+
+For each affected artifact, the report identifies who is responsible and what fixes it. The table
+shows severity, advisory, CVEs, package, installed and fixed versions, status and description. Other
+artifacts get one line each. The table requires installer 2026.12.37 or later. Check with
+`sh streamscopeai.sh --version`. Colours appear only in a terminal.
+
+| If you want to | Use |
+|---|---|
+| See every finding, including `accepted until <date>: <reason>` | `--all` |
+| Import results into a code scanner | `--sarif` (SARIF 2.1.0) |
+| Check whether the release still passes its own acceptance rules | `--fail-on gate`. Exit code 1 means it fails. Expired acceptances count again. Releases before 2026.12.31 have no recorded gate and fail this check. |
+| Count accepted findings at your chosen severity too | `--fail-on <severity>` |
+| Supply the scanner database offline | `--db FILE` |
+
+The report tells you whether the release gate ran and whether it passes today. For Go packages, the
+signed vulnerability statement (VEX) can show that the program does not link the affected code. The
+report marks these findings as unaffected.
+
+To use your own tools, run `ssai-stow sbom export DIR [--version V]`. This writes verified
+SPDX and OpenVEX files for tools such as `grype --vex` and `trivy --vex`. Both commands support
+`--registry` and `--registry-ca`. A mirror export includes the scanner and SBOMs.
 
 ### Sites without internet
 
-A site without internet runs a registry of its own (a **mirror**), and each release crosses the gap
-as one file:
+**The idea.** An offline installation gets signed releases from a registry inside your network.
+
+**Example.** If you use Docker only, you can leave VM disks out of the archive.
+
+Run a local registry (a **mirror**) at the offline site. Export the release on a connected computer,
+transfer the archive as one file and import it at the site.
 
 ```bash
 # On a machine with internet:
@@ -143,12 +280,16 @@ ssai-stow mirror export [--channel stable] [--version V] [--output FILE] [--disk
 ssai-stow mirror import streamscopeai-<tag>.oci.tar --to <mirror>/streamscopeai [--registry-ca ca.pem]
 ```
 
-The archive holds the release, its images, installer, chart, OS bundle and disk images, byte for
-byte, so its signatures still verify from the mirror. It carries the channel's latest release unless
-`--version` names another (to hold a site at one, or to cross a schema barrier one release at a
-time); `--disks` limits the disk formats, and `--shapes` the shapes the site runs — leaving out
-`kairos` leaves out the OS bundle and every disk, most of the archive's size. Then each shape
-reads the mirror:
+The archive preserves the release, images, installer, chart, OS bundle and disk images byte for byte.
+Their signatures still verify after import.
+
+| To change the export | Option |
+|---|---|
+| Pin a release or cross a schema barrier one release at a time | `--version` (default is the latest release on the channel) |
+| Include only certain disk formats | `--disks` |
+| Include only the deployments you use | `--shapes`. Omit `kairos` to exclude the OS bundle and all disks, which account for most of the archive. |
+
+Point each installation at your mirror.
 
 | Shape | Install from the mirror |
 |---|---|
@@ -156,84 +297,170 @@ reads the mirror:
 | Kubernetes | `ssai-stow k8s install --image-registry <mirror>/streamscopeai --registry-ca ca.pem` |
 | VM | `ssai-stow vm create --registry <mirror>/streamscopeai --registry-ca ca.pem` |
 
-`--registry-ca` is the PEM of the certificate authority the mirror's certificate chains to
-(certificates only). The installer records the mirror at the first install, and later upgrades and
-`updates` look for new releases there; a newer release crosses the same way. A mirror that asks for
-a sign-in is read with a login of the install's own, `--registry-login-file FILE` (`-` for standard
-input): a Docker config file holding one entry for the mirror's host, `{"auths": {"<host>":
-{"auth": "<base64 of user:password>"}}}`. Mint one per install, so revoking one install's login
-leaves every other pulling. The Docker install records it beside its directory, readable by you
-alone, and `ssai-stow registry-login FILE|-` replaces it later (`--remove` removes it); `vm create`
-sends it to the VM's first install over SSH, and `sudo ssai-stow registry-login -` on the VM
-replaces it; `k8s install` and `k8s upgrade` write the release's pull Secret from it, which a later
-upgrade without the flag keeps. `status` names the login's host, never the login, and `secrets
-export` does not carry it. Without one, the Docker install reads the mirror with your own `docker
-login`. On Kubernetes the cluster's nodes pull the images themselves, so they must already trust
-the mirror's CA.
+Use `--registry-ca` for the mirror's certificate authority (CA). Supply only certificates in PEM
+format. Kubernetes nodes pull images themselves, so they must already trust this CA.
+
+The installer remembers the mirror. Both `updates` and upgrades use it. Transfer each new release the
+same way.
+
+**If the mirror requires authentication**, create a separate login for each installation. You can then
+revoke one without interrupting the others. Pass `--registry-login-file FILE` or use `-` for
+standard input. Supply a Docker configuration with one entry,
+`{"auths": {"<host>": {"auth": "<base64 of user:password>"}}}`.
+
+| Deployment | How the installer uses the login | How to change it |
+|---|---|---|
+| Docker | Stores it beside the installation directory, readable only by you. Without it, Docker uses your own `docker login`. | Run `ssai-stow registry-login FILE\|-` or use `--remove` to delete it. |
+| VM | `vm create` sends it over SSH during installation. | Run `sudo ssai-stow registry-login -` on the VM. |
+| Kubernetes | `k8s install` writes the release's image pull Secret. | Supply the file to `k8s upgrade`. Omit it to keep the current Secret. |
+
+`status` shows only the registry host. `secrets export` excludes the login.
 
 ---
 
 ## B. Install the VM appliance
 
+You prepare the disk and configuration on your workstation. The VM installs Streamscope the
+first time it starts. Keep your SSH private key available so you can [check the installation](#verification).
+
 ### VM sizing
 
-| | vCPU | RAM | Data disk space |
-|---|---|---|---|
-| **Minimum** | 2 | 4 GB | 20 GB |
-| **Recommended** | 4 | 8 GB | 40 GB |
+**For 200 people using coding agents, start with 4 vCPUs, 8 GB of RAM and 60 GB of data space**
+for the workload below. The example assumes 40 simultaneous 256,000-token requests at peak,
+200 calls per person per day, 30 days of history and off-VM backups. The installer adds the
+operating system space separately.
 
-`vm create` sizes a new VM at the recommended size unless you give another, and refuses one under
-the minimum.
+To size your own VM, estimate two things. **Peak activity** determines how much memory you need.
+**Daily activity** determines how much history you store. A person can send hundreds of requests
+a day while only one of them uses memory at a time.
 
-**RAM** — 4 GB runs the gateway; 8 GB leaves headroom for load. The services use what the VM has:
-at every boot the database, the gateway and the admin API are each given a share of its memory
-(30 %, 20 % and 10 %, up to 16 GB, 8 GB and 4 GB), and the database sizes its cache from its share.
-A VM given more memory uses it from its next boot.
+| VM | vCPUs | RAM | Data space |
+|---|---:|---:|---:|
+| Minimum accepted by `vm create` | 2 | 4 GB | 20 GB |
+| Installer default | 4 | 8 GB | 40 GB |
+| Example below, 200 users and 30 days | 4 | 8 GB | 60 GB |
 
-**Users** — with 500 active users (each opening one of their sessions every 20 seconds in the portal,
-coding agents sending turns, a few administrators on the console), every service's measured peak
-stayed well inside the share a 4 GB VM gives it. Large requests cost memory while they are handled: the
-gateway holds about 15 MB for each 256K-token turn in flight (60 MB for a million tokens), and the
-admin API about 25 MB for each 256K-token session being opened (100 MB for a million). With many
-such at the same moment, choose the recommended size or larger.
+#### Estimate memory at the busiest time
 
-**Gateway memory under agents** — the gateway's memory is its share above (at least 512 MB; on
-Kubernetes, 1 GB for each of its replicas). Held to 512 MB, the smallest any shape gives it, and
-measured with 400 coding agents active at once (each sending model turns on a growing
-conversation, calling MCP tools behind one virtual server and searching and fetching the web, with
-a few seconds between steps), the gateway used about 300 MB and was still growing by about 4 MB per ten
-minutes at the end of a 15-minute hold. Developers' real sessions weigh more: measured with 250
-developers each replaying a recorded working day through their own coding agent (a median turn of
-about 117,000 input tokens, up to about 80 turns in flight at once), a 512 MB gateway answered
-nearly half the attempts with 429 for memory (agents retry; about 8 % of turns still went unanswered
-within a minute), while a gateway given 2 GB refused none and used at most about 600 MB. **For
-that many active developers, give the gateway at least 1 GB** — the recommended VM size gives it
-1.6 GB, a Kubernetes replica 1 GB. What 512 MB does not hold either is a burst of large turns all in
-flight together — hundreds of agents each sending its next turn the instant the last one ends: for
-that load, raise the gateway's memory or run more gateway replicas. Web fetches are held to their own share of the gateway's memory (96 MiB by default,
-`WEB_FETCH_MEMORY_MIB` in Settings → System, at least 16, a gateway picks a change up when it restarts): under a flood of large pages a fetch is answered
-"too many requests" rather than the gateway running out of memory. Measured with 64 callers fetching
-pages without pause through a 512 MB gateway, it peaked at about 220 MB with 8 MB pages and stayed
-inside its limit with 256 KB ones; 400 agents fetching on 40 % of their steps used about 310 MB.
+**Example.** You have 200 users. Suppose one in five has a model request running at the
+busiest time. That gives you **200 × 20% = 40 simultaneous requests**. If an agent runs
+several requests in parallel, count each one. Include requests waiting for model capacity.
 
-The VM's network is tuned at each boot for its size and for the gateway's many connections (the
-`network` profile).
+Use the upper end of these measured ranges for a first estimate. A **turn** is one request
+to a model. Opening an existing conversation in the portal uses a different service.
 
-**Disk** — the sizes above are the space for the appliance's data (the database, audit and session
-history, the gateway's buffers and the bundled container images). The appliance also keeps **two OS
-systems** (active and passive, for atomic A/B rollback) and a recovery system; `vm create` adds the
-space they take to the disk it makes and prints both (`a 43 GiB disk (the OS 23 GiB, the app 20
-GiB)`). Size up from the minimum with your retention window and request
-volume, and add the backups it keeps if you keep them on the VM (*Backups kept on the appliance*
-in § D); the appliance tightens retention on its own as the disk fills (see *Disk pressure* in § D).
+| Operation | 256,000 tokens | 1 million tokens |
+|---|---:|---:|
+| One turn in progress on the gateway | 8–15 MiB | 45–65 MiB |
+| One session opening in the portal (admin API) | About 25 MiB | About 97 MiB |
+
+For these 256,000-token turns, the gateway uses about 200 MiB before you add the requests.
+Each simultaneous turn adds up to about 15 MiB in this example.
+
+| What you know | How to estimate gateway memory for 200 people |
+|---|---|
+| 40 requests run at once | 200 MiB base + 40 × 15 MiB = **800 MiB** |
+| One in five people has a request running | 15 MiB ÷ 5 = 3 MiB per person. 200 MiB base + 200 × 3 MiB = **800 MiB** |
+
+Use either calculation. They describe the same workload. If four people also open
+256,000-token sessions at once, allow another **4 × 25 MiB = 100 MiB** in the admin API.
+
+**Convert gateway memory to VM RAM.** For these examples, aim to use at most 70% of the
+gateway allocation at peak. This is a planning margin. Divide your gateway estimate by 0.70
+and then by 0.20, since the gateway gets 20% of VM RAM up to its 8 GB ceiling.
+For 200 users, 800 MiB ÷ 0.70 ÷ 0.20 is about 5.6 GiB. Round up to at least the recommended
+8 GB for this workload. Check the other services against their own limits below.
+
+An 8 GB VM gives the gateway about 1.6 GB, leaving room for caches and other work.
+Start with the default 4 vCPUs and check CPU use at peak times.
+
+| If your 200 users work differently | Gateway estimate including its base | VM RAM to try first |
+|---|---:|---:|
+| 20 simultaneous 256,000-token turns | 200 + 20 × 15 = 500 MiB | 8 GB |
+| 40 simultaneous 256,000-token turns | 200 + 40 × 15 = 800 MiB | 8 GB |
+| 80 simultaneous 256,000-token turns | 200 + 80 × 15 = 1,400 MiB | 16 GB |
+| 40 simultaneous million-token turns | 200 + 40 × 65 = 2,800 MiB | 32 GB |
+
+Request size, tools and caching all affect memory use. For examples with smaller requests
+and with recorded coding sessions, see [Gateway memory examples](#gateway-memory-examples).
+
+#### Estimate storage for your retention period
+
+**Example.** Assume 200 model requests per user per day. This is a planning choice.
+An agent can make several model requests for one instruction. Count the calls in a typical
+day for your team and divide by the number of people using the service that day.
+
+The storage figures come from a separate test with a mix of short and long sessions.
+It measured weekly growth of about 127 MB for 11,700 calls and 229 MB for 23,400 calls.
+Your coding agents may store more data per call than this workload.
+That is roughly **10–11 KB per call** for audit data, conversation turns and stored content.
+Use 11 KB for this example. Replace it with your own daily growth once you have measurements.
+Large tool results, documents, images and audio can change this figure considerably.
+
+| Step | Calculation for 200 users | Result |
+|---|---|---:|
+| Daily history per user | 200 calls × 11 KB | 2.2 MB |
+| Daily history for the team | 200 users × 2.2 MB | 440 MB |
+| History for 30 days | 440 MB × 30 | 13.2 GB |
+| Allow up to one more week because history expires in weekly blocks | 440 MB × 37 | 16.28 GB |
+| Add an example allowance for images, other database files, buffers and temporary space | 16.28 GB + 20 GB | 36.28 GB |
+| Aim for at most 70% disk use | 36.28 GB ÷ 0.70 | About 52 GB |
+| Round up for growth | Choose the VM's data allocation | **60 GB** |
+
+The 20 GB allowance and 70% target are planning choices. The appliance starts
+[shortening retention](#disk-pressure) at 75%. If you keep [backups on the VM](#backups-kept-on-the-appliance),
+add the size of all retained archives before dividing by 0.70. Allow space for restore copies too.
+
+For other team sizes, use the same calculation with your own users, daily calls and retention.
+At 200 calls per person per day, each user adds about **81 MB of history** for a 30-day
+policy including the extra week. The following estimates use decimal storage units.
+
+| Daily users | History for 30 days plus one week | Data space to start with, including the same allowance and spare space |
+|---:|---:|---:|
+| 50 | 4.07 GB | 40 GB |
+| 100 | 8.14 GB | 50 GB |
+| 200 | 16.28 GB | 60 GB |
+| 400 | 32.56 GB | 80 GB |
+
+**If several organisations share the VM**, use the longest retention period for a
+conservative disk estimate. Each organisation's records expire on its own schedule.
+PostgreSQL can release a whole weekly partition only after the longest period has passed.
+
+**Use your own figures.** Add seven days to the retention period you chose. Multiply that number
+by daily users and by MB per user per day. Divide by 1,000 to convert MB to GB. Add the space
+for other files and local backups, then divide the total by 0.70. Round up.
+
+**Check the total disk size printed by `vm create`.** It adds two operating system slots
+for upgrades and rollback plus a recovery system. For example, `a 43 GiB disk (the OS 23 GiB, the app 20 GiB)`
+means the 20 GiB is available for application data. Do not add the OS twice.
+
+#### Check your estimate after installation
+
+1. During a busy period, check CPU, memory and [request memory](#request-limits-memory-and-cache-capacity)
+   on the [Gateway and Control plane dashboards](#alert-rules-grafana-dashboards-kibana-alerting-and-zabbix-templates).
+   Check each service separately. The gateway also limits how much memory requests can share.
+2. Run `ssai-stow status` at the same time each day during the first week. Compare the change
+   in disk use with your estimate. Account for local backups and any data that expired.
+3. Adjust the VM before the next increase in load. If you add RAM, the appliance recalculates
+   service limits at the next boot.
+
+| Service | Share of VM RAM at startup | Maximum |
+|---|---:|---:|
+| Database | 30% | 16 GB |
+| Gateway | 20% | 8 GB |
+| Admin API | 10% | 4 GB |
+
+The database uses a quarter of its share for its cache. Each of these services has a
+minimum limit of 512 MB.
+At boot, the `network` profile adjusts network settings to the VM size and gateway workload.
 
 ### Prerequisites (operator workstation)
 
 - **Docker**, to fetch the installer (§ A).
-- An **SSH key pair**. Your public key is the only way into the VM: SSH is key-only and there is no
-  password, on SSH or on the console. The VM's SSH allows at most 4 authentication tries and no port,
-  agent or X11 forwarding: with an SSH agent holding more keys, connect with
-  `ssh -i <key> -o IdentitiesOnly=yes`. A session that stops answering is dropped after 10 minutes.
+- An **SSH key pair**. You cannot sign in with a password over SSH or at the console. SSH allows four
+  authentication attempts. If your agent holds more keys, use
+  `ssh -i <key> -o IdentitiesOnly=yes`. SSH disables port, agent and X11 forwarding. It closes
+  unresponsive sessions after 10 minutes.
 - **DNS names** for the five routes the appliance serves over HTTPS (see *TLS modes*): the console,
   the API, the gateway, and the two metrics endpoints.
 - For `--tls dns-cloudflare`: a **Cloudflare API token** with *Zone → DNS → Edit* on each name's zone.
@@ -246,143 +473,173 @@ in § D); the appliance tightens retention on its own as the disk fills (see *Di
 sh streamscopeai.sh vm create --platform <platform>
 ```
 
-It walks the whole preparation end-to-end, asking what it was not given as a flag:
+Replace `<platform>` with a name from [section C](#c-per-platform-install-recipes).
+The installer asks for any information you did not supply with flags.
 
-1. **The platform** — `truenas`, `proxmox`, `libvirt`, `vmware`, `hyperv`, `azure`, `gcp` or `aws`
-   (only the platforms the release publishes a disk for are offered). The platform decides the disk
-   format and how the configuration reaches the VM.
-2. **The machine** — host name, administrator user name and SSH public key, network (DHCP, or a
-   static `--address A/P` with `--gateway` and `--dns`), the sources SSH accepts (`--ssh-allow`;
-   without it a VM on AWS, Azure or Google Cloud accepts your workstation's public IPv4 address
-   alone — looked up from an internet address service, and the run stops when it cannot be; SSH
-   over IPv6 is refused — and a VM on
-   the other platforms every source, with a warning) and the time zone (`--timezone`, default UTC).
-   On a cloud, name the operators' addresses with `--ssh-allow` when yours changes (a dynamic or VPN
-   address): SSH from any other is refused, which is the *Lost SSH* case of the recovery playbook.
-   The sources are changed later over SSH (*Changing the SSH sources*).
-3. **The product** — the TLS mode, the five domains, and the install questions: the platform
-   administrator's email, the organisation to create and its administrator, and the addresses
-   allowed to scrape metrics. Every answer is reviewed before anything is written.
-4. **Downloads the disk image** for the platform and checks it against the release. Not every
-   release publishes disks: one that does not boots the newest disk set of its channel, and the
-   VM's first boot then writes the release's own OS and reboots into it once more before it
-   installs.
-5. **Writes the VM's configuration** — a seed ISO (`<hostname>-seed.iso`) for hypervisors, or a
-   user-data file (`<hostname>-user-data.yaml`) for clouds — and **prints the next steps for your
-   platform**. It never creates the VM itself (an OpenTofu root of yours can: section C). It never
-   replaces a seed it finds: to run it again for the same host name, move away the one an earlier
-   run wrote.
+1. **Choose the platform.** The installer offers only platforms with a disk in the release. Options
+   include `truenas`, `proxmox`, `libvirt`, `vmware`, `hyperv`, `azure`, `gcp` and `aws`. This
+   determines the disk format and configuration method.
+2. **Configure the machine.** Enter the hostname, administrator name and SSH public key. Choose DHCP
+   or supply `--address A/P`, `--gateway` and `--dns`. The time zone defaults to UTC (`--timezone`).
 
-**The VM's configuration carries no secret** — but for a one-time SSH host key (written readable by
-you alone) whenever `vm create` sends something over SSH (`--secrets`, a secret input, a `byo`
-certificate), which the VM stops serving once it is installed: keep the seed as private as the
-key. Every secret — the encryption key, the signing secret,
-the database passwords — is generated on the VM at its first install and never leaves it unless you
-export it (see *Secrets & security model*). A secret input — a Cloudflare token — and a `byo`
-certificate never enter the configuration either. Give them to `vm create` — a secret input in the
-`--answers` file (`vm create` refuses one in `--set`), the certificate with
-`--cert`/`--key`/`--ca` or the answers file's `tls` section — and they are checked before the VM
-exists, the first boot waits for them, and they are sent over SSH to the first install, pinned to
-the VM's one-time host key. With a VM you create by hand, `vm create` writes them to a private
-`<hostname>.given` file beside the seed — it holds them in the clear — and prints the one command
-that delivers them: run that one as printed, which pins the VM's one-time host key (kept in a
-`.known_hosts` file beside it) and deletes both files once the install took them, rather than a
-plain `ssh … install --given -`. Until you run it, `status` says the VM is not installed, and a
-plain `install` is refused, naming `--given`; the file lost, `install --new-secrets` goes on
-without it, given the certificate and secret inputs again by their flags (`--cert`, `--key`,
-`--ca`, `--answers`). A boot after the install began retires the one-time key, and ssh then refuses
-it: check the VM's own key on its console, and run the printed command without its host-key
-options. `--secrets` takes
-no `byo` certificate: it restores an install (the Cloudflare token comes back with the exported
-secrets), so create a `byo` VM with `--secrets` in another mode and move it to `byo` by a re-run.
-One not given is named at the end, for you to give over SSH:
+   **Check SSH access before you continue.** On AWS, Azure and Google Cloud, omitting `--ssh-allow`
+   allows only your workstation's public IPv4 address. The installer looks it up through an internet
+   service and stops if the lookup fails. This default blocks SSH over IPv6. Other platforms allow all
+   sources by default and print a warning.
+
+   If your address changes, for example when you use a VPN, supply the operators' addresses with
+   `--ssh-allow`. Otherwise you may lose access. See [Change SSH sources](#changing-the-ssh-sources)
+   and *Lost SSH* in the [recovery playbook](#recovery-playbook-appliance).
+3. **Configure Streamscope.** Choose the TLS mode and five domains. Enter the platform administrator's
+   email, the organisation and its administrator, and the addresses allowed to scrape metrics.
+4. **Wait for the disk check.** The installer downloads the platform image and verifies it against the
+   release. If the release has no disks, the VM starts from the newest disk set on its channel. It
+   writes the selected release's OS on first boot and restarts once more before installation.
+5. **Collect the configuration.** For a hypervisor you get `<hostname>-seed.iso`. For a cloud platform
+   you get `<hostname>-user-data.yaml`. Follow the printed steps to create the VM yourself or use
+   [OpenTofu](#c-per-platform-install-recipes). To repeat the command for the same hostname, move the
+   previous seed first. The installer will not overwrite it.
+
+**Protect the seed.** When `vm create` needs to send data over SSH, the seed contains a one-time SSH
+host key. Only you can read the generated file. Keep it as private as the key. This applies to
+`--secrets`, secret inputs and a `byo` certificate.
+
+The VM generates its encryption key, signing secret and database passwords during a fresh
+installation. They stay on the VM until you [export them](#secrets--security-model). Cloudflare tokens
+and `byo` certificates also stay out of the seed.
+
+| What you supply | How to supply it |
+|---|---|
+| Cloudflare token | Use the `--answers` file. `vm create` rejects secret values in `--set`. |
+| Your own certificate | Use `--cert`, `--key` and optionally `--ca`, or the `tls` section of the answers file. |
+| Exported secrets | Use `--secrets`. The export restores the Cloudflare token. You cannot supply a separate `byo` certificate with this flag. In that case, start in another mode and switch to `byo` by running the installer again. |
+
+The installer checks your inputs before you create the VM. First boot waits for delivery over SSH
+using the one-time host key.
+
+**If you create the VM by hand**, protect `<hostname>.given` beside the seed. It contains the supplied
+values **in plain text**. Run the exact delivery command printed by `vm create`. It checks the key
+against the adjacent `.known_hosts` file and deletes both files after successful delivery. A plain
+`ssh … install --given -` skips those safeguards.
+
+| What you see | What to do |
+|---|---|
+| `status` says the VM is not installed and `install` asks for `--given` | Run the printed delivery command. |
+| You lost the file | Use `install --new-secrets` and supply the inputs again with `--cert`, `--key`, `--ca` and `--answers` as needed. |
+| SSH rejects the one-time key after a reboot | A boot after installation starts retires that key. Verify the VM's own key on its console before running the printed command without its host-key options. |
+
+If an input is still missing, the installer names it at the end so you can supply it over SSH.
 
 ```bash
 ssh -t <user>@<vm> sudo ssai-stow install             # asks for what is still due, then installs
 ```
 
-**The `vm create` flags** (each is asked on a terminal when not given):
+**Choose your SSH key.** By default the installer uses your username. It looks for a P-384
+`~/.ssh/id_ecdsa.pub`, then `id_ed25519.pub` and `id_rsa.pub`. It reports and skips P-256
+keys such as those created by `ssh-keygen -t ecdsa` without `-b 384`. If you added a P-384
+key after creating a VM with the old default, specify `--ssh-key ~/.ssh/id_ed25519.pub`
+for that VM. Keep the private key beside the `.pub` file so `vm create` uses only that key.
+Otherwise limit the SSH agent to four keys.
+
+**Flags for `vm create`.** In a terminal, the installer prompts for missing values.
 
 | Flag | Description |
 |---|---|
 | `--platform P` | The target platform (above). |
 | `--out DIR` | Where the disk and the seed are written (default: the current directory). |
 | `--hostname H` | The VM's host name (default `streamscopeai`). |
-| `--user U` / `--ssh-key FILE` | The administrator and their SSH public key (default your user name and `~/.ssh/id_ecdsa.pub` when it is a P-384 key, then `id_ed25519.pub`, then `id_rsa.pub`; a P-256 `id_ecdsa.pub`, what `ssh-keygen -t ecdsa` makes without `-b 384`, is passed over and named. A VM made with `id_ed25519.pub` by the earlier default, by an operator who now also holds a P-384 `id_ecdsa.pub`, is reached with `--ssh-key ~/.ssh/id_ed25519.pub`). The administrator has passwordless `sudo`. The VM allows 4 authentication tries: keep the private key beside the `.pub`, which `vm create` then connects with alone, or an SSH agent holding at most 4 keys. |
-| `--network dhcp\|static` `--address A/P` `--gateway G` `--dns D,…` | The install-time network (IPv4). Change it later without reinstalling — see *Changing the network settings*. |
-| `--ipv6` [`--address6 A/P` [`--gateway6 G`]] | Turn IPv6 on: the VM takes its addresses from router advertisements (and DHCPv6 with `--network dhcp`), plus an optional static IPv6 address beside them and its gateway (`--gateway6` needs `--address6`). Without `--ipv6` the VM has no IPv6 at all. |
-| `--ssh-allow CIDR,…` | The sources SSH accepts (IPv4 or IPv6). Leave out the address you reach the VM from and you lock yourself out. Without it, a VM on AWS, Azure or Google Cloud accepts SSH from your workstation's public address alone (`0.0.0.0/0,::/0` accepts every source); on the other platforms, from every source. |
+| `--user U` and `--ssh-key FILE` | Administrator name and public key. The administrator has passwordless `sudo`. See the key selection order below. |
+| `--network dhcp\|static`, `--address A/P`, `--gateway G`, `--dns D,…` | Set IPv4 networking. You can [change it later](#changing-the-network-settings). |
+| `--ipv6` [`--address6 A/P` [`--gateway6 G`]] | Enable router advertisements and, with DHCP, DHCPv6. You can also add a static address. `--gateway6` requires `--address6`. IPv6 is off by default. |
+| `--ssh-allow CIDR,…` | Allow IPv4 or IPv6 sources. Include your own address. The platform defaults are in step 1. `0.0.0.0/0,::/0` allows everyone. |
 | `--timezone ZONE` | IANA zone name, e.g. `Europe/Paris`. |
 | `--tls MODE` `--domains route=host,…` | How the appliance serves (see *TLS modes*). |
 | `--cert FILE` `--key FILE` `--ca FILE` | The `byo` certificate, its key and its issuing CA, sent over SSH to the first install. Give `--ca` for a private CA: without it the chain is checked against your workstation's trusted CAs. |
 | `--http-port N` `--https-port N` | Move the front's ports. |
-| `--set KEY=VALUE`, `--answers FILE` | The install answers and the advanced settings of § E. `--answers` is a YAML map, `KEY: value`, and may carry the front's TLS settings in a `tls` section (`mode`, `cert`, `key`, `ca`, paths relative to the file); a flag wins over the file. |
-| `--secrets FILE` | A decrypted secrets export: rebuild a VM with the secrets of one that was lost (see *Recovery playbook*; an export taken before 2026.11.89 needs the line `export: true` added, scenario 6). The secrets go only to the VM `vm create` made: until its install, the VM serves a one-time SSH host key its seed carries, and `vm create` prints that key's fingerprint for you to check before you send the secrets. |
+| `--set KEY=VALUE`, `--answers FILE` | Use [installation answers](#secrets-and-installation-answers) and advanced settings. In the YAML map, write `KEY: value`. An optional `tls` section takes `mode`, `cert`, `key` and `ca`. Paths are relative to the file. Flags override file values. |
+| `--secrets FILE` | Supply a decrypted export to [rebuild a VM](#recovery-playbook-appliance). Check the `export: true` requirement for older files. Verify the one-time SSH fingerprint printed by `vm create` before sending secrets. |
 | `--registry PREFIX` `--registry-ca FILE` | Install from a mirror (§ A). |
 | `--registry-login-file FILE` | The VM's own login to the registry it pulls from (§ A), sent over SSH to the first install. |
-| `--tune-profile default\|network` | The VM's network tuning (default `network`, for the gateway's many connections). On an installed VM, `sudo ssai-stow install --tune-profile P` changes it, and `--tune-profile release` returns to the release's own. |
+| `--tune-profile default\|network` | The VM uses `network` by default. Change it with `sudo ssai-stow install --tune-profile P`. Use `--tune-profile release` to restore the release default. |
 | `--no-input` | Ask nothing: flags and defaults decide. |
 
 ### Step 2 — Boot the VM
 
-Follow the steps `vm create` printed (more per platform in [section C](#c-per-platform-install-recipes)):
-import the disk, attach the seed ISO as a CD-ROM (or put the user-data file in the cloud's user-data
-field) and start the VM.
+**Check the display adapter before starting the VM.** QXL can prevent shutdown.
+The VM can then stop responding during a reboot and fail to complete an update.
 
-On first boot the VM runs its recovery system, installs itself, resets and reboots into the active
-system, then installs Streamscope from the images the OS carries — nothing is pulled — and runs the
-provisioning: the platform administrator, the organisation and its administrator. Allow a few
-minutes before verifying.
+| Platform | Display setting |
+|---|---|
+| TrueNAS | Omit the Display device. |
+| Proxmox | Keep the default `std`. |
+| VMware | Keep the default adapter. |
+| QEMU | Use `virtio-gpu`, `bochs`, `stdvga` or `cirrus`. |
+| `virt-install` or virt-manager | Select VirtIO (`--video virtio`). The SPICE default is QXL. |
 
-The VM's **IPv4 address is shown on the console** above the login prompt, with the SSH command to
-connect (and, with `--ipv6`, its IPv6 address too), so you can read a DHCP-assigned address without
-logging in.
+Follow the instructions printed by `vm create` for [your platform](#c-per-platform-install-recipes).
 
-> **Do not attach a QXL display adapter.** QXL hangs the appliance's shutdown, so the VM stops
-> responding partway through a reboot and never completes an update. VMware's default adapter is
-> fine, and so are `virtio-gpu`, `bochs`/`stdvga` or `cirrus` on QEMU. On TrueNAS give the VM no
-> Display device; on Proxmox keep the default `std`; with `virt-install` / virt-manager pass
-> `--video virtio`, because their SPICE default is QXL.
+1. Import the disk.
+2. Attach the seed ISO as a CD-ROM. On a cloud platform, supply the user-data file instead.
+3. Start the VM. Allow a few minutes for installation.
+
+The VM starts in recovery mode, installs the operating system, resets and boots into the active
+system. It uses the container images on the disk, so it needs no image downloads. It then creates
+the platform administrator, the organisation and its administrator.
+
+Look above the login prompt on the VM console for the **IPv4 address** and SSH command.
+If you chose `--ipv6`, you also see the IPv6 address. This is how you find an address assigned
+by DHCP before you sign in.
 
 ### Verification
 
+**Save the credentials once provisioning finishes.** Only root can read the file with the initial accounts and passwords.
+Retrieve it with `ssh <user>@<vm> sudo cat /usr/local/streamscopeai/credentials.txt`.
+Copy the credentials to your secret store before you delete the file.
+
 | # | Check | Pass criteria |
 |---|---|---|
-| 1 | `ssh <user>@<vm> ssai-stow status` | The OS and the installed release on the same version, its channel, every service `running`, no `not finished` line |
-| 2 | `ssh <user>@<vm> ssai-stow health` | `ready` — until the boot is over and the health gate has judged it, it says so instead (`the boot is still bringing the install up`, then `the health gate has not judged this boot yet`): run it again |
-| 3 | `ssh <user>@<vm> ssai-stow ps` | Every service up and healthy |
-| 4 | `curl -I https://<console-host>/` | a redirect to the portal, valid certificate (or the local CA with `internal`) |
-| 5 | Browser → `https://<console-host>/admin` → sign in | Lands on the dashboard |
+| 1 | `ssh <user>@<vm> ssai-stow status` | The OS and application versions match. The channel is shown, all services are `running` and `not finished` is absent. |
+| 2 | `ssh <user>@<vm> ssai-stow health` | The result is `ready`. |
+| 3 | `ssh <user>@<vm> ssai-stow ps` | All services are running and healthy. |
+| 4 | `curl -I https://<console-host>/` | The site redirects to the portal. The certificate is valid. In `internal` mode, trust the local CA first. |
+| 5 | Sign in at `https://<console-host>/admin` as the organisation administrator. | You see the dashboard. |
 
-The accounts provisioning created and their passwords are in `/usr/local/streamscopeai/credentials.txt`
-on the VM (readable by root only): `ssh <user>@<vm> sudo cat /usr/local/streamscopeai/credentials.txt`.
-Copy them to your own secret store, then delete the file.
+If `health` reports `the boot is still bringing the install up` or
+`the health gate has not judged this boot yet`, wait and check again.
 
-The VM is up. The organisation administrator signs in at `https://<console-host>/admin`, the
-platform administrator at `https://<console-host>/system`, and users reach their portal at the
-host's root. The platform reaches nothing on your private network until the platform administrator
-lists it under **Settings → Egress** (a model server on the LAN, internal MCP servers, the extensions —
-§ E, *Internal-egress posture*). Identity providers, more providers and users are configured
-through the UI — continue in the [Admin Guide](ADMIN_GUIDE.md).
+| Who signs in | Address |
+|---|---|
+| Organisation administrator | `https://<console-host>/admin` |
+| Platform administrator | `https://<console-host>/system` |
+| Users | `https://<console-host>/` |
+
+Before you connect a local model server, an internal MCP server or an extension, ask the platform
+administrator to allow the destination under **Settings → Egress**. See *Internal-egress posture*
+in section E. Continue in the [Admin Guide](ADMIN_GUIDE.md) to add identity providers, model
+providers and users.
 
 ### Advanced & reference
 
+Use these topics when you manage credentials, certificates or the VM’s boot settings.
+
 #### Secrets & security model
 
-- **Secrets are generated on the VM.** The first install generates the encryption key, the signing
-  secret, the internal service secret, the gateway token and the database passwords, and keeps them
-  on the VM's persistent partition, readable by root only. Neither the disk image nor the VM's
-  configuration carries any of them.
+**The idea.** A backup and a secrets export serve different purposes.
 
-- **Each service gets only the secrets it uses.** Only the admin API holds the full set. The
-  **gateway** gets the data-encryption key and its gateway token, the **console** the internal
-  service credential it needs to complete a sign-in, and the **TLS front end** the Cloudflare token,
-  which it reads only with `dns-cloudflare`. Nothing here is configurable and it needs no operator
-  action; it means a compromise of the gateway, the console or the TLS front end does not expose the
-  database passwords or the signing secret.
+**Example.** To recover encrypted provider credentials on a new VM, you need both the
+database backup and the original encryption key.
 
-- **App data at rest.** `ENCRYPTION_KEY` encrypts upstream provider credentials in Postgres
-  (AES-256-GCM). It is permanent: a database restored without it cannot decrypt them.
+- **The VM generates its own secrets.** On first installation it creates the encryption key, signing
+  secret, internal service secret, gateway token and database passwords. Only root can read them on
+  the persistent partition. Neither the disk image nor the VM configuration contains them.
+
+- **Access depends on the service.** Only the admin API has all secrets. The gateway gets its token
+  and the data encryption key. The console gets the internal credential for sign-in. The TLS front end
+  gets the Cloudflare token and reads it only in `dns-cloudflare` mode. You cannot change this
+  allocation. None of these three services has the database passwords or signing secret.
+
+- **Keep `ENCRYPTION_KEY` permanently.** It protects provider credentials in PostgreSQL with
+  AES-256-GCM. Without the original key, you cannot read those credentials after a restore.
 
 - **Export the secrets for disaster recovery.** The VM holds the only copy until you export one:
 
@@ -390,32 +647,39 @@ through the UI — continue in the [Admin Guide](ADMIN_GUIDE.md).
   ssh <user>@<vm> ssai-stow secrets export --recipient age1… -o - > streamscope-secrets.age
   ```
 
-  The file is encrypted to the age public keys you name (1 to 16, repeat `--recipient`); no private
-  key is needed on the VM. Prefer **post-quantum** keys (`age-keygen -pq`, `age1pq1…`; age 1.3 or
-  later): whoever keeps a copy of a file encrypted to a classic `age1…` key can open it once quantum
-  computers break X25519. A list of classic keys alone is warned about, never refused, by `secrets
-  export`, by `backup config` and `backup status`, and in the log of every backup encrypted to it. A
-  list must not mix the two kinds, which is refused when given: to move,
-  replace every recipient at once, and keep the old private key to decrypt the exports written
-  before. Keep the export **off the VM**, beside the age private key that decrypts it — it is what
-  lets a rebuilt VM read the data a backup restores (see *Recovery playbook*). From 2026.12.15 on it
-  also carries what the install was given beyond its secrets — its other inputs, a `byo` front's
-  certificate, key and CA and its client CA, the TLS mode — which an install from it takes back
-  (`install --secrets`; `vm seed --await-secrets --tls byo` waits for such an export with its
-  certificate): export again once you run 2026.12.15 or later.
+  Choose 1 to 16 age public keys. Repeat `--recipient` for each. The VM needs no private key. Store
+  the export and the private key you need to open it **off the VM**. A replacement VM needs the export
+  to read restored data.
 
-- **Backups are one-way.** Backups are encrypted to age **public** keys; the VM never holds a
-  private key, so a compromised VM cannot decrypt its own past backups (see *Backup & restore*).
+  Prefer post-quantum keys (`age-keygen -pq`, prefix `age1pq1…`, age 1.3 or later). Someone who
+  saves a classic `age1…` export could decrypt it if a future quantum computer breaks X25519.
+
+  | Recipients | Result |
+  |---|---|
+  | Classic only | Allowed. `secrets export`, `backup config`, `backup status` and each backup log warn you. |
+  | Classic and post-quantum together | Refused. Replace all recipients together. Keep the old private key for earlier exports. |
+
+  **Export again after upgrading to 2026.12.15 or later.** From that release, the export also includes
+  installation inputs, TLS mode and the `byo` certificate, key, CA and client CA.
+  `install --secrets` restores them. `vm seed --await-secrets --tls byo` waits for an export
+  that includes the certificate.
+
+- **Backups use public keys only.** The VM keeps no age private key. Someone who gains access to the
+  VM cannot use it to decrypt previous backups. See [Backup and restore](#backup--restore).
 
 #### Rotating `AUTH_SECRET`
 
-`AUTH_SECRET` signs every browser session, portal session, CLI token, and MCP OAuth token.
-**Only the admin API holds it** — the gateway is given public verification keys instead, so
-there is nothing to rotate there.
+**The idea.** Use an overlap period so users can keep working while you change the signing key.
 
-Each token records which secret signed it, and Streamscope can hold two at once: the one it
-signs with, plus a second it will only ever *verify* against. The installer rotates it in three
-passes, each of which restarts the services that read it:
+**Example.** A user who signed in before the switch can keep using a valid token while the
+admin API accepts both keys.
+
+Only the admin API holds `AUTH_SECRET`. It signs browser and portal sessions, CLI tokens and MCP OAuth
+tokens. Gateways use public verification keys, so you have no signing secret to rotate there.
+
+Each token identifies its signing key. During rotation, Streamscope signs with one secret and accepts
+a second for verification only. Run these three passes in order. Each restarts the services that read
+the secret.
 
 ```bash
 ssai-stow secrets rotate AUTH_SECRET --stage           # 1. a new secret, accepted but signing nothing yet
@@ -423,39 +687,52 @@ ssai-stow secrets rotate AUTH_SECRET                   # 2. swap: new tokens sig
 ssai-stow secrets rotate AUTH_SECRET --finish          # 3. retire the old secret
 ```
 
-On the VM run them over SSH; on Docker add `--dir <dir>`; on Kubernetes use
-`ssai-stow k8s secrets rotate AUTH_SECRET …`, which restarts the pods one at a time. Nobody is
-signed out by the first two passes: between any two, every service accepts tokens signed by either
-secret, so a replica that has restarted and one that has not are interchangeable.
+| Deployment | How to run each pass |
+|---|---|
+| VM | Run the commands over SSH. |
+| Docker | Add `--dir <dir>`. |
+| Kubernetes | Use `ssai-stow k8s secrets rotate AUTH_SECRET …`. Pods restart one at a time. |
 
-Run `--finish` once every token issued under the old secret has expired — the longest-lived is the
-30-day OAuth refresh token, so wait 30 days to be certain, or accept a shorter window and sign the
-stragglers out.
+The first two passes keep users signed in. Between passes, replicas accept tokens signed with either
+secret, even during a rolling restart.
 
-**Retiring a secret takes effect through config sync, not through a restart.** The gateway
-learns which keys to accept from the configuration the admin API pushes it, so retiring the old
-secret stops MCP OAuth tokens signed by it only once every gateway has picked up the new
-configuration — normally a second or two. Watch the sync indicator in the console if you need to be
-sure. Browser, portal and CLI sessions are checked by the admin API itself and stop the moment it
-restarts.
+Wait 30 days before `--finish` to let the longest-lived tokens (OAuth refresh tokens) expire. If you
+finish earlier, users who still rely on the old secret must sign in again.
+
+**Check when the old secret stops working.** The admin API rejects old browser, portal and CLI
+credentials as soon as it restarts after retirement. For MCP OAuth, each gateway must receive the
+updated configuration from the admin API. This normally takes a second or two. Check the sync
+indicator in the console to confirm that every gateway has updated.
 
 #### Replacing `INTERNAL_SERVICE_SECRET`
 
-`INTERNAL_SERVICE_SECRET` is shared by the admin API, the console and the install's disk-pressure
-watch (which reads it on each call), and nothing stored is derived from it, so it is replaced in one pass rather than rotated in three:
+**The idea.** Services use this shared credential to authenticate calls within the installation.
+
+**Example.** A replacement changes how the console authenticates to the admin API. Users
+with an open session can continue working.
+
+The admin API and console share `INTERNAL_SERVICE_SECRET`. The disk pressure monitor reads it on each
+call. No stored data depends on the value, so you can replace it in one step.
 
 ```bash
 ssai-stow secrets rotate INTERNAL_SERVICE_SECRET        # a new value; the admin API and the console restart with it
 ```
 
-It asks first, as the old value is not kept (`--yes` confirms without asking). On Docker add
-`--dir <dir>`. Sign-ins that complete while the two services restart fail and are simply tried
-again, as is a disk-pressure request; sessions already open are unaffected. On Kubernetes the installer does not replace it.
+Confirm when prompted. The installer discards the old value. Use `--yes` to confirm in advance. On
+Docker, add `--dir <dir>`. The Kubernetes installer does not replace this secret.
+
+Existing sessions stay open. Retry any sign-in or disk pressure request that fails while the services
+restart.
 
 #### TLS modes
 
-The appliance and the Docker deployment serve through a built-in TLS front end. `--tls` picks where
-its certificates come from; renewals are automatic. Each route has its own hostname:
+**The idea.** Choose a certificate source that your clients trust and your network supports.
+
+**Example.** If your VM is private and you manage DNS in Cloudflare, `dns-cloudflare` can
+prove domain ownership without opening ports 80 and 443 to the internet.
+
+On a VM or Docker host, use `--tls` to choose how the built-in TLS front end gets its certificates.
+Renewals are automatic. Give each route a separate hostname.
 
 | Route | Serves | Domain input |
 |---|---|---|
@@ -465,9 +742,12 @@ its certificates come from; renewals are automatic. Each route has its own hostn
 | `metrics-api` | the admin API's Prometheus metrics | `METRICS_API_DOMAIN` |
 | `metrics-gateway` | the gateway's Prometheus metrics | `METRICS_GATEWAY_DOMAIN` |
 
-Give them with `--domains console=admin.example.com,api=api.example.com,gateway=gateway.example.com,metrics-api=metrics-api.example.com,metrics-gateway=metrics-gw.example.com`
-(or the domain inputs with `--set`). Use separate names: the console and the API must be different
-origins — command-line tools and integrations discover the API address from the console.
+Use `--set` for the individual domain inputs or supply all five names with one option.
+
+`--domains console=admin.example.com,api=api.example.com,gateway=gateway.example.com,metrics-api=metrics-api.example.com,metrics-gateway=metrics-gw.example.com`
+
+Keep the console and API on separate origins. Command-line tools and integrations discover
+the API address through the console.
 
 | Mode | Certificate source | Required input |
 |---|---|---|
@@ -477,27 +757,34 @@ origins — command-line tools and integrations discover the API address from th
 | `internal` | the front end's own local CA | none — smoke tests and evaluation; browsers warn |
 | `none` | plain HTTP on a loopback address | Docker only (§ G) |
 
-**Another ACME CA.** In the `acme` and `dns-cloudflare` modes the certificates come from Let's
-Encrypt unless `--acme-ca URL` names another ACME directory (an `https://` URL: a private CA such as
-step-ca, or another public one); `--acme-ca-root FILE` gives the PEM root that directory's own TLS
-chains to, when the host would not trust it otherwise. Docker installs and the VM's install re-run
-take both, and a re-run keeps them; `--acme-ca none` goes back to Let's Encrypt, and a move to
-`byo` or `internal` drops them.
+**Choose another ACME authority.** Both `acme` and `dns-cloudflare` use Let's Encrypt by default. To
+use another public authority or a private one such as step-ca, supply its HTTPS directory with
+`--acme-ca URL`. If the host does not trust the directory's TLS certificate, supply its PEM root
+with `--acme-ca-root FILE`.
 
-**No P-256 CA in the chain.** Windows stops trusting roots with a P-256 key on 2027-02-23, and
-Chrome, Edge and WebView2 refuse a chain holding a P-256 CA from 2027-03-15 — the `ssai` CLI on
-Windows follows the same decision. The installer and `ssai-stow status` (`ca_warnings` in `status
---json`) warn of such a CA in the chain the front serves, and in the CAs you give it; the front
-serves on either way. The fix: a certificate from a P-384 CA for `byo`, an
-ACME directory whose chain is P-384 for `--acme-ca` (Let's Encrypt's ECDSA chain is), or, for an
-`internal` root made by a release before 2026.12.10, a new install not made from its export.
+Docker installations and VM installation reruns accept both settings. Subsequent runs keep them. Use
+`--acme-ca none` to return to Let's Encrypt. Switching to `byo` or `internal` clears both settings.
+
+**Check for P-256 authorities.** The installer and `ssai-stow status` warn about P-256 CAs in the
+chain you serve or supply. In `status --json`, look for `ca_warnings`. The front end continues to
+serve traffic even when clients reject the chain.
+
+Windows stops trusting P-256 roots on 2027-02-23. Chrome, Edge and WebView2 reject chains containing a
+P-256 CA from 2027-03-15. The Windows `ssai` CLI follows the same trust decision.
+
+| Mode | How to move to P-384 |
+|---|---|
+| `byo` | Get a certificate from a P-384 CA. |
+| ACME | Use `--acme-ca` with a directory that provides a P-384 chain. The Let's Encrypt ECDSA chain uses P-384. |
+| `internal` root created before 2026.12.10 | A fresh installation without the old export generates a new root. |
 
 Every HTTPS route sends `Strict-Transport-Security`, except with `internal`, where a pin would make
 the self-signed warning impossible to click through. With `byo` and a **private** CA, make sure every
 browser trusts that CA before the first visit.
 
-**Changing the mode or the certificate later** is a re-run of the install (on the VM over SSH, as
-`sudo ssai-stow install …`; on Docker as § G describes):
+**Change the mode or replace a certificate.** Run the installer again. On the VM, use
+`sudo ssai-stow install …` over SSH. For Docker, see [Change
+settings](#day-2--change-settings-upgrade-and-roll-back).
 
 ```bash
 sudo ssai-stow install --tls byo --cert cert.pem --key key.pem [--ca ca.pem]          # move to your own certificate
@@ -506,70 +793,86 @@ sudo ssai-stow install --given - < token.yaml                                   
 sudo ssai-stow install --tls dns-cloudflare --given - < token.yaml                     # move to DNS-01
 ```
 
-`token.yaml` keeps the token off the command line and out of the shell history: `project:
-streamscopeai` and `inputs:` holding `STOWAGE_CLOUDFLARE_API_TOKEN: <token>`; delete it once given.
+To keep the token out of shell history, use `token.yaml`. Set `project: streamscopeai` and put
+`STOWAGE_CLOUDFLARE_API_TOKEN: <token>` under `inputs:`. Delete the file after supplying it.
 
-`--tls` moves between `acme`, `dns-cloudflare`, `byo` and `internal`. A VM can start in `byo`:
-`vm create --tls byo --cert FILE --key FILE [--ca FILE]` checks the certificate before the VM exists,
-and sends it over SSH to the first install, pinned to the VM's one-time host key — never in its
-configuration. A `byo` VM rebuilt with `--secrets` (*Recovery playbook*) is created in another
-mode and moved to `byo` by a re-run.
+Use `--tls` to switch between `acme`, `dns-cloudflare`, `byo` and `internal`. For a new VM,
+`vm create --tls byo --cert FILE --key FILE [--ca FILE]` checks the certificate
+before creation. The installer sends it over SSH using the one-time host key. The configuration never
+contains the certificate. For a rebuild with `--secrets`, start in another mode and switch to `byo` on
+a second run.
 
-> **CLI trust for private CAs.** When TLS is publicly trusted (`acme`/`dns-cloudflare`), the
-> `ssai` CLI installer needs no extra setup. When the gateway uses a **private** CA — the
-> local CA of `internal`, or a `byo` certificate signed by a private root — the CLI installer fetches
-> that root from the API, shows its subject/serial/SHA-256 fingerprint for you to validate, and
-> installs it into the OS trust store (trust-on-first-use). For `internal` this is automatic. For
-> `byo`, give the issuing root with `--ca FILE` so it can be published; without it, a runner that
-> doesn't already trust your enterprise root can't install the CLI over TLS (the installer refuses
-> rather than trusting a leaf certificate).
+**Install the CLI with a private CA.** Publicly trusted `acme` and `dns-cloudflare` certificates need
+no extra setup. For a private CA, the CLI installer fetches the root from the API. Verify the subject,
+serial number and SHA-256 fingerprint before trusting it. The installer adds the root to the operating
+system's trust store on first use.
 
-> **The `internal` local CA's name, and a trust collision.** A new install's local CA is an ECDSA
-> P-384 root named for itself alone, `streamscopeai Local CA <year> <ID>` (the ID taken from its
-> key), so no other root shares its name. An install made before keeps the root its members already
-> trust, across upgrades and a rebuild with `--secrets`, and with it that root's generic name
-> (`Caddy Local Authority - … Root`), which every Caddy local CA uses — only the key differs. A
-> browser or a Windows machine that already trusts a *different* root of that name (from local
-> development, `caddy trust`, another install) matches the certificate to it by name, verifies with
-> the wrong key, and refuses: `SEC_ERROR_BAD_SIGNATURE` in Firefox, a signature error on Windows —
-> no click-through. Fix: remove every other **"Caddy Local Authority"** entry from that machine's
-> trusted authorities (Firefox: Settings → Privacy & Security → Certificates → View Certificates →
-> Authorities; Windows: `certlm.msc` → Trusted Root Certification Authorities), then import this
-> install's root, which `https://<api-host>/api/v1/cli/ca` serves. Moving an existing install to a
-> uniquely named root is a new root every member must trust again, so no upgrade does it; a fresh
-> install (without `--secrets`) gets one. The local CA names no revocation service, so Windows
-> `curl.exe` refuses an `internal` install even with its root trusted
-> (`CRYPT_E_NO_REVOCATION_CHECK`) unless given `--ssl-no-revoke`; browsers and the `ssai` CLI carry
-> on. For real browser access use `byo` or `acme`/`dns-cloudflare` instead.
+| Mode | What you need to do |
+|---|---|
+| `internal` | The installer publishes the local CA automatically. |
+| `byo` with a private root | Supply `--ca FILE` to publish the issuing root. Without it, a runner that does not already trust the root cannot install the CLI over TLS. The installer refuses to trust a leaf certificate alone. |
+
+**If a trusted certificate still fails.** New installations use an ECDSA P-384 root named
+`streamscopeai Local CA <year> <ID>`. The ID comes from the key. Upgrades and rebuilds with
+`--secrets` keep the existing root so members do not need to trust a new one.
+
+Older roots can share the name `Caddy Local Authority - … Root` with another installation,
+local development CA or `caddy trust` entry. A client can select the wrong key by name. Firefox
+reports `SEC_ERROR_BAD_SIGNATURE`. Windows reports a signature error. You cannot bypass this error.
+
+1. Check **Settings → Privacy & Security → Certificates → View Certificates → Authorities** in Firefox
+   or **Trusted Root Certification Authorities** in `certlm.msc` on Windows.
+2. Identify the other **Caddy Local Authority** entries before removing them. Removing a trusted root
+   can affect other services that use it.
+3. Import this installation's root from `https://<api-host>/api/v1/cli/ca`.
+
+Only a fresh installation without `--secrets` gets a newly named root. Every member must trust that
+root again.
+
+The local CA has no revocation service. Windows `curl.exe` reports `CRYPT_E_NO_REVOCATION_CHECK` even
+with the root installed unless you use `--ssl-no-revoke`. That option disables revocation checks.
+Browsers and `ssai` continue to work. For regular browser access, use `byo`, `acme` or
+`dns-cloudflare`.
 
 #### First-boot lifecycle
 
-1. The VM reads its configuration from the seed ISO (or the cloud's user-data) at first boot: host
-   name, administrator and SSH key, network, SSH allowlist, time zone and the install answers.
-2. Its recovery system installs the OS, resets and reboots into the active system; the persistent
-   data partition grows to fill the attached disk.
-3. The boot loads the bundled images and makes the first install from the answers — or, when
-   `vm create` sends something over SSH, the install that delivery runs: generates the
-   secrets, starts the stack and runs provisioning. `ssai-stow status` says `not finished` until
-   that is done, and names the command that runs it again if it failed.
-4. A health gate judges every boot: the install must be up, on the release the OS carries, and ready.
+**The idea.** The first boot prepares the operating system and application data in stages.
 
-Persistent state (the database, the gateway's buffers, the front end's certificates, the install's
-settings) lives on the persistent partition and survives reboots **and** A/B OS upgrades. The VM's
-firewall drops everything except SSH (from `--ssh-allow`) and the front's HTTP/HTTPS ports.
+**Example.** If you supplied a certificate through `vm create`, the VM can start before
+the certificate arrives. Installation waits for the SSH delivery.
+
+1. The VM reads the hostname, administrator, SSH key, network settings, allowed SSH sources,
+   time zone and installation answers from the seed ISO or cloud user data.
+2. The recovery system installs the OS and reboots into the active system. The persistent
+   partition expands to fill the remaining disk.
+
+3. The VM loads its bundled images. If `vm create` needs to send inputs over SSH, delivery starts
+   the installation. Otherwise the VM uses the saved answers. It generates secrets, starts services
+   and provisions accounts. Until this finishes, `ssai-stow status` shows `not finished`. If
+   installation fails, it shows the command to retry.
+4. At every boot, the health check verifies that Streamscope is ready and running the release bundled with the OS.
+
+The persistent partition keeps the database, gateway buffers, TLS certificates and settings across
+reboots and A/B upgrades. The firewall allows SSH from `--ssh-allow` sources and HTTP and HTTPS to the
+front end. It drops other traffic.
 
 #### MAC pinning
 
-Most hypervisors mint a random MAC per VM. Give the NIC a fixed MAC on the platform and reserve the
-matching DHCP lease so a re-created VM keeps the same IP (handy when DNS records point at the VM).
+**The idea.** A stable network adapter address lets DHCP recognise a replacement VM.
+
+**Example.** If DNS points to a reserved IP address, reuse the reservation when rebuilding.
+
+To keep the same IP address when you recreate a VM, assign a fixed MAC address to its network adapter.
+Reserve the matching DHCP lease. Otherwise the hypervisor may generate a new MAC and your DNS records
+may point to the wrong address.
 
 ---
 
 ## C. Per-platform install recipes
 
-The disk image is generic — one image per format serves every install; what differs per platform is
-the format and how the VM's configuration reaches it. `vm create` picks both from `--platform` and
-prints the remaining steps:
+Use the same disk image for every installation that needs that format. The configuration is
+specific to each VM. When you set `--platform`, `vm create` selects the disk format and
+configuration file, then prints the steps for your platform.
 
 | `--platform` | Disk | Configuration |
 |---|---|---|
@@ -584,52 +887,63 @@ Give the VM UEFI firmware, a VirtIO (or the platform's default) NIC and no QXL d
 
 ### Creating the VM with OpenTofu (TrueNAS and others)
 
-`vm create` writes the disk and the seed as files and prints the steps by hand; it creates no VM. To
-have the VM created for you, keep an **OpenTofu root of your own**: `ssai-stow vm seed --json --platform
-<platform>` (with the same machine, TLS and answer flags as `vm create`) prints what a new VM of the
-release needs at its first boot — its disk, its seed, its NICs, its size (`size`, the release's
-minimum and recommendation) and, for a cloud's firewall in front of it, the ports and sources to let
-through (`firewall`) — and the `norvexlabs/stowage` OpenTofu provider reads it (`stowage_vm_seed`),
-gives the VM over SSH what its first install waits for, and waits for that install. A complete root
-for each platform — TrueNAS, Proxmox VE, libvirt, VMware, AWS, Azure, Google Cloud, Scaleway — is
-among that provider's examples (`examples/guides/<platform>-vm` in
-`norvexlabs/terraform-provider-stowage`): copy it into your root, give it your platform's
-credentials and `tofu apply`. `tofu destroy` removes what it made; its state is your root's alone.
+**The idea.** `vm create` prepares the disk and seed. To automate VM creation, use your own OpenTofu
+root. Your root owns the state.
 
-On TrueNAS the example runs two steps through the installer where the platform's own provider
-has none yet: `ssai-stow vm truenas import-image` (writes the disk image into a zvol) and `vm
-truenas seed` (uploads the seed ISO); the Stowage provider stops the VM before its devices are
-deleted. All three read the host from `TRUENAS_URL` (or `TRUENAS_ENDPOINT`, the provider's WebSocket
-URL) and the key from `TRUENAS_API_KEY` — from the environment only, never a file — with
-`TRUENAS_CA_CERT` (a CA file) or `TRUENAS_INSECURE_SKIP_VERIFY=1` for a self-signed host, and are
-safe to run again.
+**Example.** Copy the matching `examples/guides/<platform>-vm` example from
+`norvexlabs/terraform-provider-stowage`. Examples cover TrueNAS, Proxmox VE, libvirt, VMware, AWS,
+Azure, Google Cloud and Scaleway. Supply your platform credentials and run `tofu apply`.
+**`tofu destroy` removes the resources the root created.**
 
-**The VM's SSH host key.** The commands that reach the VM over SSH from your workstation (`vm
-host-key`) take its key as one known_hosts line, `--known-hosts-line LINE`: the seed's one-time
-key until the first install retires it, then the VM's own. Both are ECDSA P-384 (CNSA 1.0): `vm seed
---json` and `vm host-key --json` list them as `host_keys` (each with `type`, `public_key`,
-`known_hosts_line` and `fingerprint`, the P-384 key first), and `vm host-key` prints the P-384 line.
-The VM serves no P-256 host key: a VM pinned to one (a `known_hosts` line written from a scan) is
-moved before its upgrade to 2026.12.24 or later — take its P-384 line from `vm host-key --json` of
-the release it runs (`known_hosts_line_p384`) or from its console (`cat
-/etc/ssh/ssh_host_ecdsa384_key.pub`, the address put before the key), `ssh-keygen -R <address>`,
-add that line, then upgrade (a VM on a release before 2026.12.10 upgrades first to one from
-2026.12.10 to 2026.12.23, which serves the P-384 key). A pin on its ed25519 key keeps working through the upgrade; move it to
-the P-384 line afterwards. Your own SSH key may be ECDSA P-384 or RSA-3072 as well (`--ssh-key`).
+To see first-boot requirements, run `ssai-stow vm seed --json --platform <platform>` with
+the same machine, TLS and answer flags as `vm create`. The result lists the disk, seed and network
+adapters. `size` gives minimum and recommended resources. `firewall` lists ports and sources for the
+cloud firewall. The `norvexlabs/stowage` provider reads this information through `stowage_vm_seed`,
+delivers the waiting inputs over SSH and waits for installation to finish.
 
-**A VM created by an installer of release 2026.11.65 or earlier with `vm create --create
-opentofu`** keeps running and upgrading as any other VM; only its creation state is left behind, in
-`~/.local/state/streamscopeai/vms/<hostname>` on the workstation that created it, which this
-installer no longer reads. To remove such a VM, run that earlier installer's `vm destroy
-<hostname>`; to manage it with OpenTofu from now on, adopt it into a root of your own with `import`
-blocks (each example lists its resources' import IDs). Its host key for `--known-hosts-line` is
-that directory's `known_hosts`.
+**TrueNAS.** The example uses `ssai-stow vm truenas import-image` to write the disk into a zvol
+and `vm truenas seed` to upload the ISO. The platform provider does not yet support these steps.
+The Stowage provider stops the VM before deleting devices. You can repeat all three operations.
+
+Set `TRUENAS_URL` or the provider's WebSocket URL (`TRUENAS_ENDPOINT`) and `TRUENAS_API_KEY` in the
+environment. These commands do not read credentials from files. For a self-signed host, use a CA file
+(`TRUENAS_CA_CERT`) or `TRUENAS_INSECURE_SKIP_VERIFY=1`.
+
+**Verify the VM's SSH host key.** Pass one `known_hosts` entry to workstation commands such as
+`vm host-key` with `--known-hosts-line LINE`. Use the seed's one-time key until installation
+retires it. Then use the VM's own key. Both use ECDSA P-384 (CNSA 1.0).
+
+`vm host-key` prints the P-384 line. In `vm seed --json` and `vm host-key --json`, look
+under `host_keys`. The P-384 entry comes first. Each entry has `type`, `public_key`,
+`known_hosts_line` and `fingerprint`. Your own `--ssh-key` can also use ECDSA P-384 or RSA-3072.
+
+**Before upgrading a VM pinned to P-256**, switch the pin. Releases from 2026.12.24 no longer serve
+that key.
+
+1. If your VM predates 2026.12.10, first upgrade to a release from 2026.12.10 through 2026.12.23.
+   Those versions serve P-384.
+2. Get `known_hosts_line_p384` from the running release's `vm host-key --json`. Alternatively, run
+   `cat /etc/ssh/ssh_host_ecdsa384_key.pub` at the VM console and put the address before the key.
+3. Run `ssh-keygen -R <address>`, add the verified P-384 line and then upgrade.
+
+An ed25519 pin still works during the upgrade. Move it to P-384 afterwards.
+
+**Older OpenTofu installations.** VMs created with `vm create --create opentofu` through
+2026.11.65 still run and upgrade normally. The current installer ignores the old workstation state at
+`~/.local/state/streamscopeai/vms/<hostname>`. That directory's `known_hosts` contains the entry for
+`--known-hosts-line`.
+
+To manage the VM in your own root, use `import` blocks with the resource IDs in the example. To remove
+the VM, use the original installer's `vm destroy <hostname>`.
 
 ### The release's OpenTofu package
 
-Each release also publishes its OpenTofu roots, signed with the release key, as
-`ghcr.io/norvexlabs/streamscopeai-opentofu:v<version>`. Use it instead of an example when one
-VM per deployment fits:
+**The idea.** A signed package supplies ready-to-use OpenTofu roots for supported platforms.
+
+**Example.** On TrueNAS, use the `truenas/` root to manage the VM, seed and installation together.
+
+For one VM per deployment, use the signed roots published with the release at
+`ghcr.io/norvexlabs/streamscopeai-opentofu:v<version>`. Choose the root for your platform.
 
 | Path | What it is |
 |---|---|
@@ -638,8 +952,8 @@ VM per deployment fits:
 | `modules/streamscopeai/` | the install's settings alone (TLS mode, names, inputs), for a root of your own |
 | `stowage-deploy.yaml` | the descriptor a stack tool reads to run the TrueNAS and Scaleway roots |
 
-The release key: save the block as its own file (the root's `release_public_key_files` and
-`cosign --key` read it as a file). `release-2027-p384.pub`:
+Save the following public key as a separate file for `release_public_key_files` and
+`cosign --key`. Use the filename `release-2027-p384.pub`:
 
 ```text
 -----BEGIN PUBLIC KEY-----
@@ -649,10 +963,12 @@ MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEvK8AXBh2xqXJlnvHNmUeSgVfCAfKAOo9
 -----END PUBLIC KEY-----
 ```
 
-On the machine you apply from: OpenTofu 1.11 or later, `xorriso` on TrueNAS and vSphere (the VM's
-seed is built there), and `cosign` and `oras` for this check. Check the package's signature, then
-unpack it (`cosign` and `oras` are the Sigstore and ORAS tools; the zip is the package's one layer).
-The key is on P-384, so `cosign verify` is told to check SHA-384:
+Install OpenTofu 1.11 or later on the computer where you run `apply`. TrueNAS and vSphere also need
+`xorriso` to build the seed. Install Sigstore's `cosign` and the ORAS tool `oras` to verify the
+package.
+
+Check the signature before unpacking the single ZIP layer. Use SHA-384 with `cosign verify` because
+the key uses P-384.
 
 ```bash
 cosign verify --key release-2027-p384.pub --signature-digest-algorithm sha384 --insecure-ignore-tlog=true \
@@ -661,119 +977,163 @@ oras pull -o package ghcr.io/norvexlabs/streamscopeai-opentofu@sha256:<that dige
 unzip package/*.zip -d streamscopeai-opentofu
 ```
 
-Every root needs the same few values:
+**Supply the common settings.** Use a release from 2026.12.24 or later. Run
+`oras resolve ghcr.io/norvexlabs/streamscopeai-installer:v<version>` to find its digest.
+The provider verifies the signature against the key you supply.
 
-| Variable | Meaning |
+| Variable | What to provide |
 |---|---|
-| `setup_admin_email` | the platform administrator (required) |
-| `tls` | `acme`, `dns-cloudflare` or `internal` (required) |
-| `dns_zone` | names each route `<route>.<slug>.<dns_zone>` (`console`, `api`, `gateway`, `metrics-api`, `metrics-gateway`); or give `domains`, route → name |
-| `cloudflare_api_token` | with `dns-cloudflare` only (ignored otherwise), on every plan: a plan without it is refused; give it as `TF_VAR_cloudflare_api_token`, never in a file |
-| `installers` | `{ streamscopeai = "ghcr.io/norvexlabs/streamscopeai-installer@sha256:…" }`, the release by digest, 2026.12.24 or later (`oras resolve ghcr.io/norvexlabs/streamscopeai-installer:v<version>` prints it; the provider checks its signature against the key) |
-| `release_public_key_files` | the release key above, as a file: the package carries none, so you decide what it trusts |
-| `ssh_sources` | the CIDRs the VM's SSH answers (required) |
-| `ssh_key_file` | your SSH private key, its `.pub` beside it (default `~/.ssh/id_ed25519`; ECDSA P-384 or RSA-3072 too) |
-| `slug`, `location` (the pool, the zone or the datastore) and the platform's own | where the VM goes (required). TrueNAS: `parent_dataset`, `attach` (the bridge), `address`, `gateway`, `dns`. Scaleway: `instance_type`, and `image_id` or `bucket`, as no Scaleway image is published. vSphere: `datacenter`, `esxi_host`, `network`, `address`, `gateway`, `dns` |
+| `setup_admin_email` | Required platform administrator email. |
+| `tls` | Choose `acme`, `dns-cloudflare` or `internal`. |
+| `dns_zone` | Creates `<route>.<slug>.<dns_zone>` for `console`, `api`, `gateway`, `metrics-api` and `metrics-gateway`. Alternatively, map routes to hostnames in `domains`. |
+| `cloudflare_api_token` | For `dns-cloudflare`, export `TF_VAR_cloudflare_api_token` for every plan. A missing token stops the plan. Other modes ignore it. Keep it out of files. |
+| `installers` | `{ streamscopeai = "ghcr.io/norvexlabs/streamscopeai-installer@sha256:…" }` |
+| `release_public_key_files` | Supply the release key file above. The package includes no trusted key. |
+| `ssh_sources` | Required CIDRs for SSH access. |
+| `ssh_key_file` | Private key with its `.pub` file beside it. Defaults to `~/.ssh/id_ed25519`. ECDSA P-384 and RSA-3072 also work. |
+| `slug` and `location` | Required VM identifier and destination pool, zone or datastore. |
 
-`tenant_name`, `tenant_slug`, `tenant_admin_email`, `acme_email`, `metrics_allow` and `inputs` (any
-other setting) are optional: a value you leave out is not sent, and the release's default applies.
-The release generates its own secrets. Backups are set by `backup`: `recipients` (the age public
-keys the backups are encrypted to, required) and optionally `destination`, `keep_local`,
-`retention_days`, `schedule` and `profile`, as `ssai-stow backup` takes them. A remote
-`destination` takes its rclone configuration as `backup_rclone_config` (give it as
-`TF_VAR_backup_rclone_config`); raise `backup_rclone_config_version` to give a changed one again.
-`secret_rotations` (secret → a number) rotates a release-generated secret when its number is
-raised; `user` is the VM's SSH user (default `ops`).
+**Add your platform settings.**
 
-The platform's account comes from the environment only, never a file: `TRUENAS_ENDPOINT` and
-`TRUENAS_API_KEY` (and, for a self-signed host, both `insecure = true` and
-`TRUENAS_INSECURE_SKIP_VERIFY=1` or `TRUENAS_CA_CERT`, which the VM's stop before a destroy
-reads); `SCW_ACCESS_KEY` and
-`SCW_SECRET_KEY`; `VSPHERE_SERVER`, `VSPHERE_USER`, `VSPHERE_PASSWORD` (and
-`VSPHERE_ALLOW_UNVERIFIED_SSL` for a self-signed certificate), exported wherever you run OpenTofu:
-every plan reads the VM's power from vCenter.
+| Platform | Required values |
+|---|---|
+| TrueNAS | `parent_dataset`, `attach` (bridge), `address`, `gateway` and `dns` |
+| Scaleway | `instance_type` and either `image_id` or `bucket`. The release publishes no Scaleway image. |
+| vSphere | `datacenter`, `esxi_host`, `network`, `address`, `gateway` and `dns` |
 
-Each root declares an empty `backend "s3" {}`: give its settings with `tofu init
--backend-config=…`, or put another backend in an override file beside it (`backend_override.tf`).
-**Encrypt the state before the first apply** (OpenTofu's state encryption, through
-`TF_ENCRYPTION`, enforced for the state and the plan): it holds the VM's one-time SSH host key
-and every input.
+**Optional settings.** Omit `tenant_name`, `tenant_slug`, `tenant_admin_email`, `acme_email`,
+`metrics_allow` or `inputs` to use release defaults. Use `inputs` for additional settings. The release
+generates its secrets. The SSH `user` defaults to `ops`.
 
-The roots use the Stowage provider (`norvexlabs/stowage` 0.21.0), which no public OpenTofu
-registry serves yet: from its GitHub release (`norvexlabs/terraform-provider-stowage`, v0.21.0)
-take your platform's zip, `terraform-provider-stowage_0.21.0_SHA256SUMS` and its `.sig`; check the
-signature with Norvex Labs' GPG key (`keys/norvexlabs-gpg-public.asc` in that repository,
-fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`) and the zip with `sha256sum --ignore-missing -c` (on macOS `shasum -a 256 --ignore-missing -c`), then unzip it into
-`~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.21.0/<os>_<arch>/`. Each root's
-`.terraform.lock.hcl` holds that release's checksums for Linux and macOS, amd64 and arm64.
+| Task | Setting |
+|---|---|
+| Configure `backup` | Supply age public keys in `recipients`. The optional `destination`, `keep_local`, `retention_days`, `schedule` and `profile` follow `ssai-stow backup`. |
+| Use a remote destination | Supply `backup_rclone_config` through `TF_VAR_backup_rclone_config`. Increment `backup_rclone_config_version` after changing it. |
+| Rotate a generated secret | Map its name to a number in `secret_rotations`. Increase that number to rotate it. |
 
-**Moving a TrueNAS box to this package.** After you update the root, apply its first plan by
-itself, with no restore and no removal in it: it replaces the step that stops the VM before a destroy
-without running it, and the VM stays up. Until that apply records the new stop, nothing stops the VM
-before its devices are deleted, and TrueNAS refuses to delete a running VM's devices. A root from the
-package of 2026.12.21 or earlier must not make or restore a VM from the installer of 2026.12.23 or
-later (its `installers` digest): that VM's next destroy or restore fails, with the VM left running.
-Move the root to this package first; if it already did, move it now (that first apply on its own)
-and then destroy or restore.
+**Export credentials in the environment** wherever you run OpenTofu. The roots do not read platform
+accounts from a file.
 
-`installers` names the VM's first release only: a new digest there changes nothing until a restore makes
-the VM again. This package makes or restores a VM only from 2026.12.24 or later, and a backup
-restores only onto the release it was taken on: upgrade the box to 2026.12.24 or later and take a
-backup there before you rely on a restore (a box lost while on an earlier release is restored with
-that release's package and the keys its Operator Guide names). Move the root to this package
-before the box upgrades to 2026.12.24: an earlier package's provider refuses the box's status after
-that upgrade. From 2026.12.24 on, a release before it (signed with the retired P-256 key) can no longer
-be named — not as `release_version`, nor by `ssai-stow upgrade --version` or `audit --version`; the
-VM's own `rollback` still goes back. The root pins the VM by its P-384 SSH host key; a root moved from an earlier package,
-which pinned the ed25519 key, moves to the P-384 one at its next apply with a change, with nothing
-to do. To upgrade, set `release_version = "<version>"` and apply: the VM's installer
-upgrades it in place. The token reaches the install when
-`secret_inputs_version` changes: set it (`1`) at create, and raise it after you rotate the token. `deletion_protection` (default `true`) refuses a destroy:
-set it to `false` and apply before `tofu destroy`.
+| Platform | Variables |
+|---|---|
+| TrueNAS | `TRUENAS_ENDPOINT` and `TRUENAS_API_KEY`. For self-signed hosts, set `insecure = true` and supply `TRUENAS_INSECURE_SKIP_VERIFY=1` or `TRUENAS_CA_CERT` for the stop before destruction. |
+| Scaleway | `SCW_ACCESS_KEY` and `SCW_SECRET_KEY` |
+| vSphere | `VSPHERE_SERVER`, `VSPHERE_USER` and `VSPHERE_PASSWORD`. Use `VSPHERE_ALLOW_UNVERIFIED_SSL` for a self-signed certificate. Every plan reads the VM's power state from vCenter. |
 
-A plan does not reach the VM (`plan_dry_run = false`): an upgrade the installer refuses (a
-release it cannot take) fails at apply. Set `plan_dry_run = true` to have the
-plan run the installer's dry run over SSH instead.
+**Encrypt the state before the first apply.** It contains the one-time SSH host key and all inputs.
+Use `TF_ENCRYPTION` to enforce OpenTofu encryption for both state and plan.
 
-To use the install's settings from a root of your own, source the module by the package's digest:
+Each root declares an empty `backend "s3" {}`. Configure it with `tofu init -backend-config=…`
+or select a different backend in `backend_override.tf` beside the root.
+
+**Install the Stowage provider.** The roots use `norvexlabs/stowage` 0.21.0. It is not yet available
+from a public OpenTofu registry.
+
+1. From the `norvexlabs/terraform-provider-stowage` GitHub release v0.21.0, download your platform's
+   ZIP, `terraform-provider-stowage_0.21.0_SHA256SUMS` and its `.sig`.
+2. Check the signature with `keys/norvexlabs-gpg-public.asc` from that repository. Verify the
+   fingerprint `686D 3351 040F 9F44 63D9 D3AC 0C70 5E9B AA4F 4981`.
+3. Check the ZIP with `sha256sum --ignore-missing -c` or
+   `shasum -a 256 --ignore-missing -c` on macOS.
+4. Extract it into
+   `~/.terraform.d/plugins/registry.opentofu.org/norvexlabs/stowage/0.21.0/<os>_<arch>/`.
+
+Each root's `.terraform.lock.hcl` includes checksums for Linux and macOS on amd64 and arm64.
+
+**Move a TrueNAS VM to this package.** Update the root first. Apply the first plan **without a restore
+or removal**. It records the new stop operation without running it. The VM stays up. Until this step
+finishes, TrueNAS will refuse to delete the running VM's devices.
+
+Do not use a root from 2026.12.21 or earlier with an `installers` digest from 2026.12.23 or later to
+create or restore a VM. The next destroy or restore will fail with the VM still running. If you
+already used that combination, update the root and apply the first plan separately before retrying.
+
+**Plan the move to 2026.12.24 or later.**
+
+1. Move the root to this package before upgrading the VM. The older provider cannot read the upgraded
+   VM's status. On the next apply with a change, the root automatically switches its SSH pin from
+   ed25519 to P-384.
+2. Set `release_version = "<version>"` and apply. The installer upgrades in place. Changing the
+   digest in `installers` only affects creation or a later restore.
+3. Take a new backup on the upgraded version. You can restore only to the release that created the
+   backup. This package creates or restores VMs from 2026.12.24 onwards. If you lost a VM on an
+   earlier release, use that release's package and the keys in its Operator Guide.
+
+From 2026.12.24, `release_version`, `ssai-stow upgrade --version` and `audit --version` cannot
+select older releases signed with the retired P-256 key. The VM's own `rollback` still works.
+
+**Send a token.** Set `secret_inputs_version` to `1` at creation. Increase it after rotating the token
+to send the new value.
+
+**Remove the VM.** By default, `deletion_protection` blocks destruction. Only when you intend to
+delete the VM, set it to `false` and apply before `tofu destroy`.
+
+By default (`plan_dry_run = false`), the plan does not contact the VM. The installer can still
+refuse an upgrade during apply. Set `plan_dry_run = true` to check the upgrade over SSH during
+planning.
+
+To reuse these settings in your own root, pin the module by digest with
 `source = "oci://ghcr.io/norvexlabs/streamscopeai-opentofu//modules/streamscopeai?digest=sha256:…"`.
-It makes nothing itself: give its `tls`, `domains`, `inputs` and (ephemeral) `secret_inputs` outputs
-to your VM's install.
+It creates no resources. Pass `tls`, `domains`, `inputs` and the ephemeral `secret_inputs` to your VM
+installation.
 
-On vSphere (checked offline only, not yet applied on a live vCenter), `power = "off"` shuts the VM's
-guest down and keeps its disk, and a refreshing apply brings the VM back to `power` whichever way it
-was changed in vCenter; a change of the VM while it is off boots it, and the same apply shuts it
-down again, so change it while it runs. The Stowage provider changes the power through vCenter's
-API (vCenter 7.0 Update 2 or later), whatever release the box runs; the first apply after moving
-a box to this package brings the VM back to `power` if it was changed in vCenter. The root keeps the module's
-defaults for the shutdown's timeout. The VM module's README in the package (`modules/vm/README.md`,
-vSphere) has the details, the account's privileges and the ESXi host's port included.
+**vSphere has only been checked offline.** The package has not been applied to a live vCenter. Power
+control uses the vCenter API (7.0 Update 2 or later) regardless of the VM release.
+
+`power = "off"` shuts down the guest and preserves its disk. An apply that refreshes state
+restores the configured power setting, including the first apply after migration. This can reverse
+manual changes in vCenter. Change a VM while it runs. If you change it while off, the apply starts it
+and shuts it down again.
+
+The root uses the module's default shutdown timeout. See the package's vSphere `modules/vm/README.md`
+for privileges and the ESXi host port.
 
 ### Other hypervisors and clouds
 
-Import the disk `vm create` downloaded (`streamscope-<version>.<format>`) as the VM's boot disk,
-attach the seed ISO as a CD-ROM on first boot (or pass the user-data file on a cloud), and start it.
-The printed steps name the files. On VMware, import the OVA (it carries UEFI firmware and the VM's
-hardware), then add the CD-ROM. With `virt-install` pass `--video virtio` (its default is QXL).
+Import `streamscope-<version>.<format>` as the boot disk. Attach the seed ISO as a CD-ROM for first
+boot or supply the cloud user-data file. Use the filenames printed by `vm create`, then start the
+VM.
+
+On VMware, import the OVA first. It includes UEFI firmware and hardware settings. Then add the CD-ROM.
+With `virt-install`, pass `--video virtio` to avoid the QXL default.
 
 ---
 
 ## D. Day-2 operations
 
-Every operation on a running VM goes through **`ssai-stow`** over SSH as the administrator
-`vm create` made — or through the console's **Appliance** page. The verbs that change the install
-itself (`install`) need `sudo`; the rest do not.
+This section covers the VM appliance. For other installations, see
+[Kubernetes operations](#day-2--upgrade--rollback) or [Docker operations](#day-2--change-settings-upgrade-and-roll-back).
+
+Sign in over SSH as the administrator you created with `vm create`. Use `ssai-stow` to manage
+the VM. Run `install` with `sudo`. You can also use the **Appliance** page in the console.
 
 ### Updates & rollback
 
-> **From the console (super-admin).** The **Platform → Appliance** page operates the appliance
-> from the web: view the running version, services, and storage; **restart**, **shut down**,
-> **upgrade** (with release notes and live progress), **roll back**, and check for new versions.
-> A notification is raised automatically when a newer version is available. The same page changes the
-> appliance's **network settings** and its **backups**. The page is shown only on the VM appliance.
-> The SSH path below is equivalent and remains the path to use when the console is unavailable.
+As a super-admin, open **Platform → Appliance** to check versions, services and storage.
+The console tells you when a new release is available. You can read the release notes,
+follow an upgrade, roll back, restart or shut down the VM. You can also change network
+and backup settings here. Only the VM appliance has this page.
 
-Updates are atomic A/B swaps of the whole OS + apps:
+If the console is unavailable, use SSH. An update switches the operating system and applications
+together in one atomic A/B operation.
+
+**Before upgrading**, read every changelog between the current and target releases. Check **BREAKING**
+entries for removed inputs, lists to populate and changed addresses. `upgrade` selects the latest
+release unless you give `--version V`.
+
+**Check these two changelog warnings before you switch versions.**
+
+| Change | Effect and action |
+|---|---|
+| Session token format | Rolling back signs everyone out. The older version cannot read the new tokens. Ask users to sign in again. |
+| Gateway audit buffer format | Keep the console running and check the platform **Overview** for buffered records before upgrading. Wait for the buffer to empty. |
+
+On VM and Docker, records still waiting at the format change, including records buffered during the
+upgrade, remain on the gateway disk. Only a rollback or automatic fallback delivers them. The gateway
+reappears as a new instance in the console. On Kubernetes, each rollout replaces the gateway pod's
+temporary buffer storage. See [Kubernetes operations](#day-2--upgrade--rollback).
+
+Choose the command for your task. Upgrade and rollback are separate operations.
 
 ```bash
 ssh <user>@<vm> ssai-stow updates                       # is a newer release out? with its changelog
@@ -781,114 +1141,100 @@ ssh -t <user>@<vm> ssai-stow upgrade                    # show it, confirm, back
 ssh -t <user>@<vm> ssai-stow rollback                   # back to the release the last upgrade replaced
 ```
 
-`upgrade` takes the latest release (`--version V` for another). **Read the changelog of every release
-between yours and the target**: an entry marked **BREAKING** names what you must do around the
-upgrade (a removed install input, a list to fill in, an address that moved). It shows the release and its changelog and
-asks to confirm (`--yes` skips the question and is required without a terminal). It then takes a
-backup when backups are configured (`--skip-backup`: none, over SSH only — an upgrade from the console always takes it), writes the new system to the passive
-slot — **none of that interrupts service** — and reboots after 30 seconds (`--no-reboot`: the next
-reboot activates it). That reboot is the upgrade's only downtime. On the way up, the boot dumps the
-database before the new release migrates it. The command ends at the reboot it schedules: after it,
-`ssai-stow status` and `ssai-stow events` tell how it went.
-`upgrade --dry-run` and `rollback --dry-run` run every check the verb runs first and print the
-plan, changing nothing; a check that says no exits 3 (refused, nothing changed), as does any verb
-told "not now" — a job running, a reboot scheduled, a boot not yet judged — with what to wait for.
+1. Preview the checks with `upgrade --dry-run` or `rollback --dry-run`. These print the plan
+   without changing anything. Exit code 3 means the installer refused the operation. If another job is
+   running, a reboot is pending or the boot check is incomplete, wait as instructed.
+2. Review the release and changelog. Confirm when prompted. Without a terminal, supply `--yes`.
+3. The appliance takes a backup if configured and writes the new system to the passive slot while
+   services continue running. Only SSH allows `--skip-backup`. The console always takes the configured
+   backup.
+4. Allow for downtime during reboot. The installer schedules it after 30 seconds and exits. With
+   `--no-reboot`, the new release takes effect on the next reboot. During startup the appliance dumps
+   the database before applying migrations.
+5. Check `ssai-stow status` and `ssai-stow events` after the reboot.
 
-**The health gate.** After an upgrade, the first boot of the new system is on trial: unless the
-install is up, on the new release and ready within 10 minutes, the gate reboots and the VM falls back
-to the passive system, which goes back to the previous release. `status` then shows the failed boot
-and why, diagnostics are kept on the VM, and `updates` no longer offers the release that failed.
+**Check the first boot.** The appliance has 10 minutes to start the selected release and become ready.
+If the check fails and rollback is safe, the VM reboots into the previous system. Run `status` to see
+the failed boot and reason. The VM keeps the diagnostics and `updates` stops offering the failed
+release.
 
-**Rolling back after an upgrade that changed the database.** The previous release reads past
-database changes it does not know, so `rollback` works after such an upgrade too. It checks first,
-and refuses — naming the reason and the database dump taken before the upgrade — when the database
-carries a change older releases cannot run on (such a release says so in its changelog). Going back
-past one means restoring the backup taken before the upgrade (see *Backup & restore*). The health gate
-asks the same question before it falls back on its own: when going back is refused, it keeps the new
-system running, and `status` says `kept on this system, as going back is refused: …`.
+**If the database changed**, `rollback` first checks whether the previous release can use it. Older
+releases can ignore unfamiliar changes unless the changelog identifies an incompatible migration.
 
-> **Rolling back across a release that changes session tokens signs everyone out.** The
-> previous version cannot read tokens the newer one issued, so users sign in again after the
-> rollback. Releases with this effect say so in the changelog; the rollback is otherwise unaffected.
->
-> **Upgrading can strand the audit a gateway has not yet delivered.** A release that changes how a
-> gateway buffers audit records says so in its changelog. Records the gateway still held undelivered
-> when it moves onto such a release — including any buffered while the upgrade is under way — are
-> not delivered by it: they stay on the gateway's disk and reach the console only if the gateway is
-> rolled back (or the health gate falls back), and the gateway reappears in the console as a new
-> instance. Before such an upgrade, check that the platform **Overview** shows no audit records
-> buffered on gateways, with the console up. The same holds for a Docker install; a Kubernetes
-> gateway pod's buffer is its temporary storage, which every rollout replaces (see § F).
+If the check fails, the refusal names the reason and the database dump taken before the upgrade. To go
+back, you need the [pre-upgrade backup](#backup--restore). The automatic boot check uses the same
+rule. It leaves the new system running and `status` shows
+`kept on this system, as going back is refused: …`.
 
-`upgrade`, `rollback`, backups, restores and secret rotations run on the appliance as jobs, one at a
-time: they keep going if the SSH session drops, and `ssai-stow events [--follow]` shows the
-appliance's journal of jobs, reboots and the health gate's verdicts.
+The appliance runs one upgrade, rollback, backup, restore or secret rotation at a time. Jobs continue
+if SSH disconnects. Use `ssai-stow events [--follow]` to see jobs, reboots and boot check results.
 
 ### Automating the admin API (operator key)
 
-Scripted provisioning (creating tenants, seeding providers, wiring OIDC) should
-not run as a person. Instead, use a long-lived **operator key** — an admin
-automation key (`ak-…`) owned by a *service account* in the system tenant, with
-**operator** scope — and let your automation hold that. This is product behaviour:
-it works identically on every deployment shape.
+Use an **operator key** for scripts that create tenants, add providers or configure OIDC. This
+long-lived admin automation key (`ak-…`) belongs to a service account in the system tenant and has
+**operator** scope. It works the same way on every deployment.
 
-Provisioning already minted one: it is `OPERATOR_AK` in `credentials.txt` on the VM and Docker,
-and in the Secret `<release>-stowage-provision` on Kubernetes. Otherwise, bootstrap it once, then
-drop the human credential:
+Look for `OPERATOR_AK` in `credentials.txt` on VM or Docker, or in the Kubernetes Secret
+`<release>-stowage-provision`. If you need a new key, follow these steps once.
 
-1. Sign in to the admin API with the platform administrator to obtain a session token.
-2. With that token, create a service account in the system tenant (the admin
-   console's **Auth → Service Accounts** tab) and mint an `ak-…` key on it with
-   **operator** scope (the **Keys** page, or the admin API directly).
-3. Store the `ak-…` key in your own secret store. Discard the human session token.
+1. Sign in to the admin API as the platform administrator to obtain a session token.
+2. In the system tenant, open **Auth → Service Accounts** and create a service account.
+   Use **Keys** or the admin API to issue it an `ak-…` key with **operator** scope.
+3. Save the key in your secret store. Discard the personal session token.
 
-From then on, every automated call uses `Authorization: Bearer ak-…` — the key
-identifies its own tenant, so no tenant header is needed and no person's password
-is in the pipeline. The key is
-revocable and every action it takes is attributed to it in the admin audit log,
-so a leaked operator key is contained by revoking it (and minting a fresh one),
-never by rotating a shared human password. Scope a *non*-operator key to a single
-tenant (read-only or admin) when the automation only manages one tenant.
+Send `Authorization: Bearer ak-…` with each request. The key identifies its tenant. You can omit
+the tenant header and keep personal passwords out of your automation. The admin audit log attributes
+each action to the key.
+
+If a key leaks, revoke it and issue a replacement. For scripts that manage only one tenant, use a
+tenant key with read-only or admin scope instead.
 
 ### Backup & restore
 
-Postgres is the only state that cannot rebuild itself — certificates, the gateway's buffers,
-container images and seeded configuration all do. A backup is a `pg_dump` encrypted with age as it
-streams and uploaded with rclone to a destination off the VM; nothing is written to the VM's disk —
-unless you choose to keep the backups on the VM and pull them over SSH instead (*Backups kept on
-the appliance*, below). In the `acme` and `dns-cloudflare` TLS modes each backup also holds the
-front's ACME account and the certificates it was issued, so a VM rebuilt from it (scenario 6) does
-not ask Let's Encrypt for them again, which allows 5 duplicate certificates a week; from a backup
-taken before 2026.11.93 the rebuilt front asks for them.
+Back up PostgreSQL so you can recover your data if you lose the VM. The appliance can
+rebuild its certificates, gateway buffers, container images and initial configuration.
 
-**The appliance is a single node: its database has no standby and no failover.** Its answer to a
-lost database or a lost VM is this backup and the *Recovery playbook* below (scenario 6), so what
-you can lose is bounded by the backup schedule (your RPO), and how long a restore takes is what the
-restore drill measures (your RTO). While the database is down the gateway keeps serving the traffic
-it already knows and holds its audit records on the VM's disk until the database is back. A
-deployment that must survive the loss of a node runs on Kubernetes with a managed database or
-CloudNativePG (§ F, *Backups, HA, and scaling*).
+For an off-host backup, `pg_dump` streams the database to age for encryption.
+rclone uploads the encrypted stream without writing a backup to the VM disk. You can also
+[keep backups on the appliance](#backups-kept-on-the-appliance) and copy them over SSH.
 
-**Profiles**: `full` (every table, every row — the one a restore loads) or `config` (every table's
-structure and the settings — tenants, users, keys, providers, routes, policy — without the audit,
-session and conversation rows; small enough to take often).
+In `acme` and `dns-cloudflare` modes, backups also include the ACME account and certificates
+from the TLS front end. A rebuilt VM can reuse them (scenario 6). Backups from before
+2026.11.93 require a new certificate request. Keep the Let's Encrypt limit of five duplicate
+certificates a week in mind when rebuilding.
 
-**Set it up over SSH; adjust it from the console.** The rclone config (the destination's remotes
-and their credentials) is yours alone, given over SSH: the appliance runs rclone as root, and
-rclone's options can name programs it runs, so the console can neither save one nor test with one.
-Once you have saved it, the **Appliance → Backup** tab (super-admin) can move the **destination**
-to another remote it defines and change the **encryption keys**, **schedule**, **profile** and
-**retention**; **Test** tries the saved settings, or those in the form, over your rclone config,
-against the destination without saving them; **Run now** takes a backup. To keep every setting yours alone,
-`ssh <user>@<vm> ssai-stow backup config --lock`: the console then still shows them, tests the
-saved ones and runs a backup, but cannot change them (`--unlock` gives them back). Each change the
-console makes is recorded in `ssai-stow events`. The appliance runs only an rclone config
-you saved over SSH (`backup config --rclone-config`).
+**Plan for a single-node failure.** The appliance has no database standby or automatic failover. If
+you lose the VM or database, follow [recovery scenario 6](#recovery-playbook-appliance). Your backup
+interval determines how much recent data you could lose (RPO). A restore drill measures how long
+recovery takes against your recovery time objective (RTO).
 
-**The rclone config** is an `rclone.conf` made on your workstation with `rclone config` (any rclone
-backend: S3, MinIO, Backblaze B2, Wasabi, SFTP, pCloud…; [rclone's documentation](https://rclone.org/docs/)).
-Each `[section]` is a remote; `--destination` is `<remote>:<bucket>/<path>`, the part before the
-colon one of its sections' names. For example, for an S3-compatible bucket:
+During a database outage the gateway continues serving traffic it already knows. It saves audit
+records on disk until the database returns. If you need to survive a node failure, use [Kubernetes
+with managed PostgreSQL or CloudNativePG](#backups-ha-and-scaling).
+
+| Profile | Contents | Can you restore it? |
+|---|---|---|
+| `full` | Every table and row | Yes |
+| `config` | Table structures, tenants, users, keys, providers, routes and policies. Excludes audit, session and conversation rows to keep frequent exports small. | No |
+
+**Set up storage over SSH.** The appliance runs rclone as root. Its configuration can specify programs
+to run, so only an SSH operator can supply the file with `backup config --rclone-config`. The
+console cannot save or test an uploaded file.
+
+After setup, a super-admin can open **Appliance → Backup** to choose another remote in the saved file
+or change encryption keys, schedule, profile and retention. **Test** checks saved or proposed settings
+against the destination without saving changes. **Run now** starts a backup. `ssai-stow events`
+records console changes.
+
+To retain control over changes, run `ssh <user>@<vm> ssai-stow backup config --lock`. The
+console can still display and test saved settings and run backups. Use `--unlock` to allow edits
+again.
+
+Run `rclone config` on your workstation to create `rclone.conf`. You can use any [rclone
+backend](https://rclone.org/docs/), including S3, MinIO, Backblaze B2, Wasabi, SFTP and pCloud. Each
+`[section]` defines a remote. Use its name in `--destination <remote>:<bucket>/<path>`. Here is an
+S3-compatible example.
 
 ```ini
 [backup]
@@ -914,41 +1260,51 @@ ssh <user>@<vm> ssai-stow backup status                 # the settings, the next
 ssh <user>@<vm> ssai-stow backup list                   # the destination's backups
 ```
 
-The defaults are a daily backup at 03:00 UTC (within a 15-minute window; one missed while the VM was
-off runs when it is back), kept 30 days (`0` keeps every one). `--recipient` takes 1 to 16 age public
-keys; any one's private key decrypts. `backup verify --destination … --rclone-config … --recipient …`
-tries settings without saving them. Each backup is named
+By default, backups run daily within a 15-minute window at 03:00 UTC. If the VM was off, the missed
+backup runs when it returns. Retention defaults to 30 days. Set it to `0` to keep all backups.
+
+Supply 1 to 16 age public keys with `--recipient`. Any corresponding private key can decrypt the
+backup. Test without saving with
+`backup verify --destination … --rclone-config … --recipient …`. Backup names follow
 `streamscopeai-<profile>-<UTC time>-<version>-r<revision>.pgdump.age`.
 
-> **Protect the backup bucket.** The destination credentials live on the appliance, so use a
-> **versioned / immutable** bucket (S3 Object Lock, B2 lifecycle) and a **least-privilege**
-> (write, no-delete) key, and keep a copy of the destination credentials off-host alongside the
-> age key and the secrets export for a total-loss rebuild.
+**Protect the backup bucket.** The appliance stores destination credentials. Use versioning
+or immutable storage such as S3 Object Lock or B2 lifecycle rules. Give the backup key write
+access without delete access. Keep a copy of the destination credentials off the VM with the
+age key and secrets export so you can rebuild after losing the host.
 
-**Restore** replaces the database with a `full` backup:
+**Check the source of the backup.** Before stopping services, the installer checks each object against
+the SHA-256 digest recorded at upload. A mismatch stops the restore. Write access to the bucket alone
+cannot replace a recorded backup.
+
+A replacement VM or drill VM has no record of the original upload. The installer refuses the backup
+and mentions `--unrecorded`. **Use this flag only for a backup you know you created.** It bypasses
+that check and the dump runs with database owner privileges.
+
+**Before restoring**, check that you have a `full` backup from the installed release. A successful
+restore replaces the current database. The example reads the private key from standard input, so
+`--yes` confirms the replacement without prompting.
 
 ```bash
 ssh <user>@<vm> ssai-stow restore <object> --identity - --yes < backup.key
 ```
 
-With the key on standard input there is no terminal to confirm on, so `--yes` confirms it. It
-stops every service but the database, loads the backup into a database of its
-own beside the current one, and swaps the two only once the load succeeded — a restore that fails
-leaves the database as it was. Then the stack comes back and provisioning runs on the restored data.
-A backup restores onto **the release it was taken from**: restore before upgrading, or roll back
-first. A `config` backup is refused (restoring it would drop every row it left out).
+Restore before upgrading, or roll back to the original release first. A `config` backup cannot be
+restored because it omits rows.
 
-**A restore loads only what this install's own backups uploaded.** Each backup records the SHA-256
-of what it uploaded, and a restore checks every object against it before anything stops, refusing
-one that differs — so whoever can write the bucket cannot hand the appliance a dump of their own.
-A backup the install holds no record of — one taken by another VM (the one a rebuilt VM replaces,
-a restore drill's source) — is refused naming `--unrecorded`, which loads it unchecked: give it
-only for a backup you know you made, as a dump's statements run with the database owner's rights.
+During restore, only the database service stays up. The installer loads the backup into a separate
+database and swaps databases only after a successful load. If loading fails, the original stays
+intact. The services then restart and provisioning runs against the restored data.
 
 #### Backups kept on the appliance
 
-A site whose backup store cannot be reached from the appliance — or that keeps no storage
-credential on it — keeps the backups on the VM and **pulls** them over SSH into its own store:
+**The idea.** Your backup server can collect encrypted files over SSH.
+
+**Example.** If the VM cannot contact your storage provider, schedule a transfer from a
+host that can reach both. Keep a copy outside the VM.
+
+If the VM cannot reach your backup store or you want to keep storage credentials off the VM, save
+encrypted backups locally. Pull them over SSH into your own storage.
 
 ```bash
 ssh <user>@<vm> ssai-stow backup config --keep-local 7 --recipient age1…   # no destination: the latest 7 stay on the VM
@@ -959,71 +1315,101 @@ ssh <user>@<vm> ssai-stow restore <object> --identity - --yes < backup.key   # r
 scp backup.tar <user>@<vm>: && ssh <user>@<vm> ssai-stow restore --input backup.tar --identity - --yes < backup.key && ssh <user>@<vm> rm backup.tar   # or give one back from your store
 ```
 
-The scheduled backups, and the one an upgrade takes first, are kept on the VM's disk (encrypted, as
-always, to the public keys given), the profile's latest N of them (`--keep-local`, 1 to 100); a
-destination given later replaces this mode, and the backups already kept stay on the disk, still
-listed as local: `ssai-stow` does not remove them, so pull what you need before leaving this mode,
-and size the disk for them. Each streamed-out archive holds one backup (a tar of its
-encrypted objects); `--json` names it on standard error with its SHA-256, so a script can check what
-it stored. `restore --input` refuses an archive cut short or not of the release installed, and
-refuses one another install streamed out unless given `--unrecorded`; it needs room on the VM for
-the archive you copied and the copy it loads, so remove the archive after it. **Size the disk for
-the kept backups**: they share the data partition, and when it fills, *Disk pressure* shortens the
-audit and session history of every organisation — which frees nothing the backups take. **Test** in
-the console has no destination to try in this mode.
+**Allow enough disk space.** Local backups share the data partition with audit and session history.
+[Disk pressure](#disk-pressure) shortens history for every organisation without freeing space occupied
+by backups.
 
-**Restore drill** (monthly — an untested backup is a broken backup): build a scratch VM from the
-secrets export (*Recovery playbook*, scenario 6), restore the latest backup onto it (`--unrecorded`:
-the scratch VM did not take it), remove its backup settings straight away (`ssai-stow backup
-config --remove`: from the restore on, its schedule would back its copy up into the production
-destination), then sanity-check it and delete it. Record the wall-clock (your RTO) and the schedule cadence (your RPO).
+- `--keep-local` keeps the latest 1 to 100 backups per profile, including scheduled and pre-upgrade
+  backups. Each uses your age public keys. The console's **Test** has no remote destination to check.
+- Each download is a tar archive of one backup's encrypted objects. With `--json`, standard error
+  gives the name and SHA-256 digest so your script can verify its copy.
+- `restore --input` rejects incomplete archives and releases that differ from the installed version.
+  An archive from another installation requires `--unrecorded`. Allow space for the uploaded archive
+  and the copy that restore loads. Remove the archive afterwards.
+- Before switching to a remote destination, copy the local backups you need. Existing files remain on
+  disk and appear as local. `ssai-stow` does not remove them.
+
+**Test recovery monthly.**
+
+1. Build a temporary VM from the secrets export using [scenario 6](#recovery-playbook-appliance).
+2. Restore the latest full backup. The test VM needs `--unrecorded` because another VM made the
+   backup.
+3. **Immediately run `ssai-stow backup config --remove` on the test VM.** Otherwise it can send
+   scheduled backups to production storage.
+4. Verify the restored system and delete the test VM. Record the elapsed recovery time and backup
+   interval to check your RTO and RPO.
 
 ### Disk pressure
 
-The appliance checks its data partition every 10 minutes. At **75 %** it asks the admin API to
-tighten retention to 15 days of history (unless retention is already shorter), at **90 %** down to the
-7-day floor, and the console's login screen says so until use drops below it. `ssai-stow status`
-shows the current use and the last request. History is stored in weekly blocks, so a tightened
-retention frees its disk within a week. When the disk keeps filling, enlarge it on the hypervisor
-or shorten retention in the console.
+Run `ssai-stow status` to see current disk use and the last retention request.
+The appliance checks the data partition every 10 minutes.
+
+| Space used | What the appliance asks the admin API to do |
+|---|---|
+| 75% | Keep 15 days of history, or keep the current period if it is shorter. |
+| 90% | Reduce retention to the minimum of 7 days. |
+
+The login screen shows a warning until usage falls below the threshold. History is stored in
+weekly blocks, so it can take a week to free space. If usage keeps rising, expand the disk
+in your hypervisor or shorten retention in the console.
 
 ### Recovery playbook (appliance)
 
-Scenarios from least to most severe:
+Find the symptom that matches your VM. The scenarios progress from an unsuccessful update to a
+complete rebuild.
 
-1. **An update broke the VM** — the health gate falls back to the previous release within 10 minutes
-   (*Updates & rollback*); `ssai-stow status` shows the failed boot, why, and where its
-   diagnostics are kept. If it didn't fire: `ssai-stow rollback`.
+1. **An update broke the VM.** Check `ssai-stow status` for the failed boot, cause and diagnostic
+   location. The [health check](#updates--rollback) normally falls back within 10 minutes. If it did
+   not, check database compatibility before using `ssai-stow rollback`.
 
-   The gate does **not** fall back to a release that could not start against the database (a change
-   older releases cannot run on came with the upgrade): it keeps the new system running and says
-   why in `status`. Recovery is then yours, from the backup taken before the upgrade.
-2. **Migration failed at boot** — admin-api does not exit on a migration error; it reports
-   **not ready** and answers HTTP 503 `{"code":"MIGRATION_FAILED",...}` on every request that
-   needs the database, so read the reason with `ssai-stow logs admin-api` (the public URLs stay
-   down meanwhile; `ssai-stow health` says only that the boot or the health gate is not over, and
-   the verbs below are refused until the gate has judged the boot). The database is left at the previous version as
-   if the migration never ran. **Default: `ssai-stow rollback`** (safe — the old release knows
-   the old schema). Or fix forward with a corrected release, or (last resort, with a verified off-VM
-   backup) `reset-db` and restore.
+   If the previous release cannot use the migrated database, the VM stays on the new release. Read the
+   reason in `status`. Recovery requires the backup from before the upgrade.
+2. **Migration failed at boot.** Read `ssai-stow logs admin-api`. The admin API reports
+   HTTP 503 with `error.code` set to `migration_failed`. The public URLs remain unavailable.
+   Wait for the boot check to finish. Until then, `ssai-stow health` reports startup progress
+   and the appliance refuses recovery commands.
 
-   **A backup restores onto the release it was taken from, not onto a newer one.** The dump carries
-   the schema *and* the record of which migrations produced it, so restoring onto another release is
-   refused. Roll the OS back first, then restore.
-3. **The front end can't get a certificate** — with `dns-cloudflare`, usually a token without
-   *Zone → DNS → Edit* on the zone: give a new one with `sudo ssai-stow install --given - < token.yaml`
-   (*TLS modes*). With `acme`, ports 80/443 must reach the VM and DNS must
-   point at it. Let's Encrypt retries on a backoff.
-4. **Lost SSH** — SSH is key-only and there is no password anywhere, so a lost key or SSH sources
-   that leave you out are not repairable from inside: rebuild the VM from the secrets export and
-   the latest backup (scenario 6). While you can still connect, change the sources before your
-   address does (*Changing the SSH sources*). Keep a second administrator key somewhere safe.
-5. **`ssai-stow` cannot reach the appliance's daemon** — restart the VM from your hypervisor's
-   management interface. It is safe: the data, the install's settings and the certificates survive,
-   and the boot finishes any job a reboot stopped.
-6. **VM destroyed** — on a new VM made with the **exported secrets**, the restored data decrypts as
-   before (upstream credentials, keys). `vm create` never replaces a seed it finds: run it from
-   another directory (or `--out`), or move away the lost VM's seed first:
+   Each migration file runs in its own transaction. The failed file rolls back, but earlier
+   files may already have changed the database. Check `ssai-stow status` and the release notes.
+   If the appliance has not already fallen back, run `ssai-stow rollback --dry-run`.
+
+   | Result | What to do |
+   |---|---|
+   | The previous release can use the database | Run `ssai-stow rollback` or install a corrected release. |
+   | An earlier migration prevents rollback | Install a corrected release or recover from the verified pre-upgrade backup on its original release. Do not force a rollback. |
+
+   Use `reset-db` only as a last resort with a verified off-VM backup. The dump contains
+   the schema and migration history. Restore it on the release that created it.
+
+3. **The front end cannot get a certificate.** For `dns-cloudflare`, check that the token has *Zone →
+   DNS → Edit* on the zone. Replace it with
+   `sudo ssai-stow install --given - < token.yaml` (see [TLS modes](#tls-modes)). For
+   `acme`, check that DNS points to the VM and ports 80 and 443 reach it. Let's Encrypt retries at
+   increasing intervals.
+4. **Lost SSH.** If you lose the key or exclude your address, there is no password fallback. Rebuild
+   from the secrets export and latest backup (scenario 6). To prevent this, keep a second
+   administrator key safe and [update allowed sources](#changing-the-ssh-sources) before changing
+   addresses.
+5. **`ssai-stow` cannot reach the appliance daemon.** Restart the VM from your hypervisor. The data,
+   settings and certificates survive. Startup finishes any job interrupted by the reboot.
+6. **VM destroyed.** Create the replacement with the **exported secrets** so it can decrypt the
+   restored credentials and keys. `vm create` will not overwrite a seed. Use another directory,
+   specify `--out` or move the previous seed.
+
+   Verify the backup source before using `--unrecorded`. The replacement VM has no digest
+   for the original backup. See [Backup and restore](#backup--restore).
+
+   **Check the export version.** From 2026.11.89, the installer waits for restored data only when
+   `export: true` appears beside `project:` at the top level.
+
+   - If rebuilding on 2026.11.89 or later with an older export, add `export: true` to the decrypted
+     `secrets.yaml` before installation. Export again after recovery.
+   - If rebuilding on a release before 2026.11.89, use its original export unchanged. It rejects the
+     new line.
+
+   Without the marker on newer releases, the installer treats the file as a fresh setup. It rejects
+   export-only values such as provisioned accounts or the `internal` CA. **Do not remove those
+   values.** Without them, the installer provisions an empty database and backs it up immediately.
 
    ```bash
    age --decrypt -i secrets.key streamscope-secrets.age > secrets.yaml
@@ -1037,28 +1423,17 @@ Scenarios from least to most severe:
    ssh <user>@<vm> ssai-stow restore <object> --unrecorded --identity - --yes < backup.key   # the lost VM's backup
    ```
 
-   From 2026.11.89 on an export carries the top-level line `export: true` (beside `project:`), and
-   only a file with it makes the new VM wait for its data. **Rebuilding with 2026.11.89 or later from
-   an export taken with an earlier release**, add that line to the decrypted `secrets.yaml` first.
-   Without it the file is taken as a new install's secrets: the installer refuses it when it holds
-   values only an export carries (the provisioned accounts, the `internal` front's local CA), and
-   otherwise makes a plain install that provisions an empty database and backs it up at once. Never
-   take the refusal's other way on, removing those values: that makes the same plain install. A release before 2026.11.89 refuses the line and needs none:
-   rebuild with it from the export as it is. Once you run 2026.11.89 or later, export the secrets
-   again: the new file carries the line.
+   **Check `status` for `awaiting its data`.** The replacement skips provisioning and both
+   scheduled and pre-upgrade backups until restore completes. In `acme` and `dns-cloudflare` modes the
+   front end also waits for restored certificates. Its routes are unavailable. `ssai-stow provision`
+   ends this wait without the certificates.
 
-   The new VM starts unprovisioned and says so in `status` (`awaiting its data`) until the restore
-   loads the data, so nothing is created on the empty database, and it takes **no backup** meanwhile
-   — neither the schedule's nor an upgrade's — so the empty machine never lands beside the lost one's
-   backups. In the `acme` and `dns-cloudflare` modes its front stays stopped too, its routes not
-   served, until the restore puts the lost VM's certificates back (`status` says the front waits;
-   `ssai-stow provision` ends the wait without them). A lost VM that kept its backups on itself is
-   restored from your own copy instead: `scp backup.tar <user>@<vm>:`, then `ssh <user>@<vm>
-   ssai-stow restore --input backup.tar --unrecorded --identity - --yes < backup.key` (the private
-   key never lands on the VM), and remove `backup.tar` after it. Restore
-   before flipping DNS, verify, then flip. Without backups **and** the secrets export, you
-   re-provision from scratch and audit history is lost — which is why exporting the secrets and
-   running off-VM backups is non-negotiable.
+   If the old VM kept local backups, use your off-VM copy. Run `scp backup.tar <user>@<vm>:`, then
+   `ssh <user>@<vm> ssai-stow restore --input backup.tar --unrecorded --identity - --yes < backup.key`.
+   This keeps the private key off the VM. Remove `backup.tar` afterwards.
+
+   Restore and verify before changing DNS. Without both a backup and the secrets export, you must
+   provision again from scratch and lose the audit history.
 
 ### `ssai-stow` reference
 
@@ -1068,9 +1443,9 @@ On the VM (over SSH):
 |---|---|
 | `ssai-stow --version` | The release this installer carries, and the Stowage release that built it |
 | `ssai-stow describe [--json]` | What that release offers, read with no install: its default registry and its routes |
-| `ssai-stow status [--json]` | The release and channel, the install's state, each route's URL, the advanced settings in effect, the system booted (active / passive / recovery), the last failed boot, the disk and its pressure, the services; `--json` also lists every setting the install records |
-| `ssai-stow health [--json]` | Ready, or why not — the health gate's check, from inside the VM, even when the public URLs are down; until the boot is over and the health gate has judged it, not ready with that reason and no check |
-| `ssai-stow ps [--json]` | The services, their state and health; a service that is down is named with its exit code, the signal, whether its memory limit killed it, and that limit (`status` says the same) |
+| `ssai-stow status [--json]` | Check the release, channel, installation state, route URLs, advanced settings, active system (active, passive or recovery), last failed boot, disk pressure and services. `--json` includes all recorded settings. |
+| `ssai-stow health [--json]` | Check readiness from inside the VM even if public URLs are unreachable. During startup it reports which boot check is still pending. |
+| `ssai-stow ps [--json]` | Check service health. For a stopped service, this and `status` show the exit code, signal, memory limit and whether exceeding it stopped the service. |
 | `ssai-stow logs <service> [--tail N]` | A service's last lines (default 200, at most 5000) |
 | `ssai-stow restart \| stop \| start <service>` | One service |
 | `ssai-stow events [--after N] [--follow]` | The appliance's journal: jobs, reboots, boots, the health gate's verdicts, the backup settings the console changed |
@@ -1078,9 +1453,9 @@ On the VM (over SSH):
 | `ssai-stow upgrade [--yes] [--channel C] [--version V] [--no-reboot] [--skip-backup] [--set KEY=VALUE]…` | Back up, write the passive slot, reboot into it after 30 s; `--set` (or `--answers`) gives an input the new release adds, which its changelog names |
 | `ssai-stow rollback [--yes]` | Reboot into the passive system: back to the release the last upgrade replaced |
 | `ssai-stow reboot \| shutdown [--drain-secs N]` | Drain (default 30 s, at most 600), then reboot / power off |
-| `ssai-stow backup config \| run \| status \| list \| verify \| export` | Backups (see *Backup & restore*); `backup config --lock` / `--unlock` keeps the settings from the console or gives them back; `--keep-local N`, `backup run --output` and `backup export` keep and stream them (see *Backups kept on the appliance*) |
+| `ssai-stow backup config \| run \| status \| list \| verify \| export` | [Manage backups](#backup--restore). Use `backup config --lock` or `--unlock` to control console edits. For [local backups](#backups-kept-on-the-appliance), use `--keep-local N`, `backup run --output` and `backup export`. |
 | `ssai-stow restore <object> [--identity FILE\|-] [--yes] [--unrecorded]` | Load a backup into the database; `--unrecorded` loads one this install did not take (see *Backup & restore*) |
-| `ssai-stow restore --input FILE --identity FILE\|- [--yes] [--unrecorded]` | The same, from an archive `backup export` or `backup run --output` streamed out (`--input -` reads it from standard input, with `--identity FILE` and `--yes`); `--yes` whenever standard input is not a terminal |
+| `ssai-stow restore --input FILE --identity FILE\|- [--yes] [--unrecorded]` | Restore an archive from `backup export` or `backup run --output`. To read it from standard input, combine `--input -` with `--identity FILE` and `--yes`. Use `--yes` whenever standard input is not a terminal. |
 | `sudo ssai-stow registry-login FILE\|- \| --remove` | Record or remove the VM's own registry login (§ A) |
 | `ssai-stow secrets export --recipient age1… [-o FILE\|-]` | The install's secrets, encrypted, for disaster recovery |
 | `ssai-stow secrets rotate AUTH_SECRET [--stage \| --finish]` | Rotate the signing secret (see *Rotating `AUTH_SECRET`*) |
@@ -1089,15 +1464,15 @@ On the VM (over SSH):
 | `ssai-stow ssh-allow [set CIDR,… \| confirm \| revert]` | The sources SSH accepts (see *Changing the SSH sources*) |
 | `ssai-stow provision [--set KEY=VALUE]…` | Run provisioning again (idempotent); `--set` corrects a value it recorded (§ E) |
 | `sudo ssai-stow install [--set KEY=VALUE]… [--tls …] [--domains …] [--cert … --key …]` | Change the install's settings (see below); on a VM without an install, make it |
-| `sudo ssai-stow install --given FILE\|-` | The same from a YAML file — `project: streamscopeai`, `inputs` of `KEY: value`, `tls` of `cert`, `key`, `ca` as PEM — read from a file or standard input, keeping a secret off the command line; how `vm create`'s `.given` file is delivered. The Docker install takes it too, and `k8s install` / `k8s upgrade` (without `tls`) |
-| `ssai-stow reset-db [--yes] [--no-provision]` | **Destructive.** Wipe the database and the gateway's buffers (certificates kept), start again as first installed, with new passwords. Not a routine operation |
+| `sudo ssai-stow install --given FILE\|-` | Read YAML from a file or standard input to keep secrets out of command history. Supply `project: streamscopeai`, `inputs` as `KEY: value` and `tls` with PEM `cert`, `key` and `ca`. This delivers the `.given` file from `vm create`. Docker accepts it too. Omit `tls` for `k8s install` and `k8s upgrade`. |
+| `ssai-stow reset-db [--yes] [--no-provision]` | **Deletes the database and gateway buffers.** Keeps certificates. A fresh setup generates new passwords unless you skip provisioning. |
 
 `--yes` skips a confirmation and is required without a terminal.
 
 ### Changing the install settings
 
-The answers given at install, the domains, the TLS mode and the advanced settings of § E are changed
-by running the install again over SSH:
+To change an installation answer, domain, TLS mode or [advanced setting](#e-settings--environment-reference),
+run `install` again over SSH. Each example changes one setting.
 
 ```bash
 ssh -t <user>@<vm> sudo ssai-stow install --set API_DOCS_PUBLIC=false
@@ -1105,16 +1480,26 @@ ssh -t <user>@<vm> sudo ssai-stow install --set METRICS_ALLOW=10.0.0.0/8
 ssh -t <user>@<vm> sudo ssai-stow install --domains console=admin.new.example.com
 ```
 
-It changes what it is given, and only that, logs each change, then brings the stack up again and
-runs provisioning. An advanced setting given empty (`--set RUST_LOG=`) goes back to its default.
-`ssai-stow status` lists every advanced setting in effect. The network settings and the backups
-are separate (below, and *Backup & restore*): an install re-run never changes them.
+The installer logs each change, starts the services again and runs provisioning.
+It changes only the settings you supply. To restore a default, pass an empty value
+such as `--set RUST_LOG=`. Check the result with `ssai-stow status`.
+
+Running the installer again leaves [network settings](#changing-the-network-settings)
+and [backups](#backup--restore) unchanged.
 
 ### Changing the network settings
 
-The address, gateway and DNS servers supplied at `vm create` are the appliance's **starting**
-configuration, not a fixed one. Change them on a running VM from the console (**Platform →
-Appliance → Network**) or over SSH:
+You can change the IP address, gateway and DNS servers you chose during `vm create`.
+Open **Platform → Appliance → Network** or use SSH.
+
+**Reconnect to the new address to confirm the change.** Changing the address disconnects your session. Use
+the console banner or `ssai-stow network confirm` within 90 seconds. You can set `--revert-secs`
+from 30 to 3600 seconds.
+
+If you cannot reconnect, wait. The appliance restores the old settings even if it restarts or reboots
+during the confirmation window. Use `ssai-stow network revert` for an immediate reversal. DNS-only
+changes take effect without confirmation. `--no-revert` disables automatic recovery for any change and
+can leave you without access.
 
 ```bash
 ssh <user>@<vm> ssai-stow network                              # what it is now, and what set it
@@ -1123,40 +1508,37 @@ ssh <user>@<vm> ssai-stow network set --mode static \
 ssh <user>@<vm> ssai-stow network confirm                      # keep it (see below)
 ```
 
-Set `--mode dhcp` to go back to automatic addressing; `--dns` (up to 4 servers) works in either mode
-and, with DHCP, replaces the lease's resolvers. `--address` and `--gateway` are IPv4. `--ipv6` turns
-IPv6 on in either mode (router advertisements, and DHCPv6 with `--mode dhcp`), with an optional static `--address6 A/P`
-beside them and its `--gateway6 G`; without it the appliance has no IPv6, and an IPv6 `--dns` server is
-refused. `ssai-stow network` shows the IPv6 addresses and routes too.
+| Task | Settings |
+|---|---|
+| Return to automatic addressing | `--mode dhcp` |
+| Set IPv4 addresses | `--address` and `--gateway` |
+| Enable IPv6 | `--ipv6` enables router advertisements in either mode and DHCPv6 in DHCP mode. Optionally add `--address6 A/P` and `--gateway6 G`. |
+| Choose DNS servers | `--dns` accepts up to four servers. It replaces DHCP resolvers. IPv6 servers require `--ipv6`. |
 
-> **A change you can't confirm is undone for you.** Changing the address moves the appliance, which
-> cuts the very session you are changing it from. So an **addressing** change is applied on a timer:
-> unless you confirm it within the window (90 seconds by default, `--revert-secs`, 30 to 3600), the
-> appliance restores the previous settings by itself — also across a restart or a reboot inside the
-> window. Confirm from the console banner or with `ssai-stow network confirm` — if you can't
-> reach the appliance at its new address, do nothing and it comes back. `ssai-stow network
-> revert` undoes it at once. A **DNS-only** change cannot strand anyone, so it applies straight away
-> with no confirmation (`--no-revert` does the same for any change, at your own risk).
+Without `--ipv6` the appliance has no IPv6 connectivity. Check addresses and routes for both protocols
+with `ssai-stow network`.
 
-A change that cannot be applied is refused rather than half-made: an address or a default route that
-never reaches the interface within 10 seconds restores the previous settings and reports the failure
-instead of leaving the appliance in between. Invalid combinations are refused before anything is
-touched, naming what is wrong — a gateway outside the address's own subnet, a network or broadcast
-address, a loopback or link-local address.
+The appliance rejects invalid settings before applying them. Check for a gateway outside the subnet, a
+network or broadcast address, or a loopback or link-local address. If the new address or default route
+does not appear on the interface within 10 seconds, the appliance restores the previous settings and
+reports the failure.
 
-Settings changed here **outrank the ones given at `vm create`** and survive reboots and upgrades.
-`ssai-stow network reset` (console: **Reset to install settings**) drops them and returns the
-appliance to the `vm create` configuration — confirmed on the same timer, so it too comes back if you
-can no longer reach the appliance afterwards.
+These settings override the values from `vm create` and survive reboots and upgrades.
+To return to the original configuration, use `ssai-stow network reset` or **Reset to install
+settings** in the console. Confirm the reset within the same time limit. If you lose access,
+the VM returns to the previous settings.
 
-Two things the appliance cannot do for you: the **DNS records** for its hostnames still point at the
-old address, so update them to match; and with `--tls acme`, the new address must be reachable before
-the next renewal.
+After you change the address, update the DNS records for the appliance's hostnames.
+If you use `--tls acme`, make sure the new address is reachable before the next renewal.
 
 ### Changing the SSH sources
 
-The sources SSH accepts (`vm create --ssh-allow`) are changed on a running VM over SSH (not from
-the console):
+Use SSH to change which addresses can connect to the VM. The console has no control for
+this setting. You first choose these addresses with `vm create --ssh-allow`.
+
+**Before you run `set`**, include every source you want to keep. The command replaces the
+whole list. Keep your current session open and confirm from a new connection within
+90 seconds by default. Otherwise the VM undoes the change.
 
 ```bash
 ssh <user>@<vm> ssai-stow ssh-allow                                  # what they are, and what set them
@@ -1164,52 +1546,63 @@ ssh <user>@<vm> ssai-stow ssh-allow set 203.0.113.0/24,2001:db8::/48  # replace 
 ssh -S none <user>@<vm> ssai-stow ssh-allow confirm                  # keep it, over a NEW connection
 ```
 
-`set` replaces every source (each with its prefix; `0.0.0.0/0,::/0` accepts every source), and the
-change is undone unless confirmed within its window (90 seconds by default, `--revert-secs`, 30 to
-3600) — also across a restart or a reboot inside the window. Confirm over a **new** SSH connection
-from where you will connect from now on: that proves the new sources let you in (`-S none` keeps
-SSH from reusing the connection that ran `set`, which stays open either way). `ssai-stow ssh-allow
-revert` undoes it at once. A change confirmed here **outranks** `vm create --ssh-allow` and survives
-reboots and upgrades (a rollback to a release before 2026.11.93 boots with the `vm create` sources
-again). To move to an address you do not have yet, set the old and the new together,
+Give each source a network prefix. The pair `0.0.0.0/0,::/0` allows every source.
+
+- **Confirm access.** Connect from the address you plan to use. The original session stays
+  open even if the new list blocks you. Use `-S none` so SSH tests a fresh connection.
+- **Change the time limit.** Set `--revert-secs` to a value from 30 to 3600 seconds.
+  The automatic reversal still applies if the service restarts or the VM reboots during that time.
+- **Undo the change immediately.** Run `ssai-stow ssh-allow revert`.
+
+A confirmed list takes precedence over `vm create --ssh-allow` and survives reboots and
+upgrades. If you roll back to a release before 2026.11.93, the VM uses the original list again.
+
+To move to an address you do not have yet, set the old and the new together,
 confirm from the new, then set the new alone.
 
 ### Duplicate an install (clone)
 
-The same disk image serves every instance; per-install identity is what `vm create` is given. To
-stand up another instance, run `vm create` again with its own host name, domains and answers. **Each
-instance has its own independent, fresh database and its own secrets** — there is no DB sharing or
-replication.
+To create a separate instance, reuse the disk image and run `vm create` with a different hostname,
+domains and answers. Each instance has its own new database and secrets. Instances do not share or
+replicate data.
 
 ---
 
 ## E. Settings & environment reference
 
-- **Per-tenant settings** — DB-backed, edited live in the admin UI with no restart (retention,
-  content logging, rate limits, web search, feature toggles). Covered in the
-  [Admin Guide](ADMIN_GUIDE.md).
-- **Process settings** — the ~80 edge/proxy tuning knobs are surfaced in the admin
-  **Settings → System** tab (super-admin), centrally editable; overrides apply on the next
-  restart. That tab is the supported route for all of them, on every deployment shape. A minority
-  are read once at startup and so cannot be changed there. Of those, the ones with a legitimate
-  reason to differ per deployment are **advanced settings** of the installer — never asked, set
-  only when you give them:
+Choose where to change a setting by checking who it affects and when it takes effect.
 
-  | Shape | How to set one |
-  |---|---|
-  | VM | `ssh -t <user>@<vm> sudo ssai-stow install --set KEY=value` (or `vm create --set` at install) |
-  | Docker | `<dir>/ssai-stow --dir <dir> --set KEY=value` (or `--set` on the first install) |
-  | Kubernetes | the chart value named under each setting below, in your `--values` file |
+| What you want to change | Where to change it | When it takes effect |
+|---|---|---|
+| One tenant's retention, content logging, rate limits, web search or feature switches | Admin console ([Admin Guide](ADMIN_GUIDE.md)) | Immediately |
+| Gateway and edge process settings (about 80 options) | **Settings → System** as a super-admin | Next restart |
 
-  On the VM and Docker `status` shows each one in effect; given empty, it goes back to its default. The advanced settings
-  are `AUTH_MODE`, `FORWARD_AUTH_ADDRESS`, `FORWARD_AUTH_URI`, `AUTHELIA_LOGOUT_URL`,
-  `HEADER_AUTH_TRUSTED_PROXY`, `HEADER_AUTH_TENANT_SLUG`, `HEADER_AUTH_TRUST_TENANT_HEADER`,
-  `ALLOW_OIDC_CLAIM_EXCHANGE`, `API_DOCS_PUBLIC`, `PROXY_CORS_ORIGIN` and `RUST_LOG`. The rest are fixed by the deployment and are deliberately not
-  settings you supply: listen ports, storage paths, edge-connection timeouts and CPU sizing, all of
-  which derive from the machine and can only break the deployment if changed.
+Some settings are read only at startup and cannot be changed in the console. For those you can
+customise, use the installer's **advanced settings**. The installer uses defaults unless you
+supply a value.
 
-**Generated secrets** — made by the installer at the first install, kept by it (the VM's and Docker's
-install directory, the Kubernetes release's Secret), never typed by you:
+| Deployment | How to set an advanced option |
+|---|---|
+| VM | `ssh -t <user>@<vm> sudo ssai-stow install --set KEY=value` (or `vm create --set` at install) |
+| Docker | `<dir>/ssai-stow --dir <dir> --set KEY=value` (or `--set` on the first install) |
+| Kubernetes | the chart value named under each setting below, in your `--values` file |
+
+On VM and Docker, run `status` to see active values. Supply an empty value to reset a setting to its
+default.
+
+| What you control | Advanced settings |
+|---|---|
+| Authentication | `AUTH_MODE`, `FORWARD_AUTH_ADDRESS`, `FORWARD_AUTH_URI`, `AUTHELIA_LOGOUT_URL` |
+| Identity and tenant selection | `HEADER_AUTH_TRUSTED_PROXY`, `HEADER_AUTH_TENANT_SLUG`, `HEADER_AUTH_TRUST_TENANT_HEADER`, `ALLOW_OIDC_CLAIM_EXCHANGE` |
+| API documentation, browser access and logging | `API_DOCS_PUBLIC`, `PROXY_CORS_ORIGIN`, `RUST_LOG` |
+
+The deployment determines internal listening ports, storage paths, edge connection timeouts and CPU
+sizing from the machine. The installer does not expose these as advanced settings.
+
+### Secrets and installation answers
+
+**Generated secrets.** The installer creates these on the first run. It stores them in the
+installation directory on VM and Docker, or in the release Secret on Kubernetes.
 
 | Secret | Purpose |
 |---|---|
@@ -1219,7 +1612,8 @@ install directory, the Kubernetes release's Secret), never typed by you:
 | `EDGE_TOKEN` | Authenticates the gateways to the admin API |
 | `POSTGRES_PASSWORD` / `POSTGRES_APP_PASSWORD` | The database's migration and runtime roles (bundled database) |
 
-**Install answers** (asked on every shape; `--set` or `--answers` to give them up front):
+**Installation answers.** Enter these when prompted or supply them in advance with `--set` or
+`--answers`.
 
 | Input | Purpose |
 |---|---|
@@ -1228,58 +1622,54 @@ install directory, the Kubernetes release's Secret), never typed by you:
 | `TENANT_ADMIN_EMAIL` | Its administrator (default: the platform administrator's address); empty skips it |
 | `METRICS_ALLOW` | The sources allowed to scrape metrics, as addresses or CIDR prefixes (VM and Docker; see *Monitoring*) |
 
-Provisioning stops there: everything inside the organisation — users, providers, workspace grants,
-API keys, MCP servers, policies — is set up in the console by its administrator (Admin Guide,
-*Getting started*).
+The organisation administrator then uses the console to configure users, providers, workspace access,
+API keys, MCP servers and policies. See *Getting started* in the [Admin Guide](ADMIN_GUIDE.md).
 
-Provisioning generates the passwords of the accounts it creates and records them, with an operator
-key and an organisation key: in `credentials.txt` on the VM and Docker, in the Secret
-`<release>-stowage-provision` on Kubernetes (§ F). Each later run is handed them back. A key revoked
-in the console is replaced on the next run; when a password recorded there no longer signs in (it
-was changed in the console, or the database was restored from another install), or the account
-exists and none is recorded for it, provisioning stops and names the account: give its current
-password with `provision --set KEY=VALUE` (`k8s provision --set` on Kubernetes). An account that
-signs in through an identity provider has no password to give: provisioning then asks for a key
-of the organisation's `installer` service account, given as `--set TENANT_AK=…` (`OPERATOR_AK` for
-the platform administrator). `--set KEY=` drops a recorded value: the next run generates it anew for
-an account it creates, and stops for one that exists.
+**If provisioning stops**, check which account it names. The first run generates account passwords and
+saves them with an operator key and organisation key. Later runs reuse these credentials. Look in
+`credentials.txt` on VM and Docker or `<release>-stowage-provision` on Kubernetes.
+
+| What changed | What to do |
+|---|---|
+| You revoked a key in the console | The next run replaces it. |
+| A saved password fails after a password change or restore, or an existing account has no saved password | Supply the current password with `provision --set KEY=VALUE` or `k8s provision --set KEY=VALUE`. |
+| The account uses an identity provider and has no password | Supply the organisation's `installer` service account key with `--set TENANT_AK=…`. Use `OPERATOR_AK` for the platform administrator. |
+| You cleared a value with `--set KEY=` | The next run generates a value for a new account. It stops if the account already exists. |
 
 ### Extensions: web search and the prompt-injection classifier
 
-Two services that the gateway can use are not part of the product. Each is a separate extension,
-released on the same registry and installed with its own installer:
+If you need web search or prompt-injection screening, install the corresponding extension
+separately. Each has its own installer in the same registry as Streamscope.
 
 | Extension | What it serves | Installer image (`docker run`) | Installer command (day-2) |
 |---|---|---|---|
 | Web search | A self-hosted SearXNG metasearch engine, behind the built-in web tool | `ssai-searxng-installer` | `ssai-searxng-stow` |
 | Prompt-injection classifier | A text-classification service (Hugging Face Text Embeddings Inference with a prompt-injection model baked in — Horizon-Labs prompt-injection-guard by default — fully offline) that the guardrail uses to screen untrusted text | `ssai-classifier-installer` | `ssai-classifier-stow` |
 
-Fetch an extension's installer exactly as you fetch the product's (§ A, *Getting the installer*),
-with its app name:
+Follow [Getting the installer](#getting-the-installer) with the extension's image name.
 
 ```bash
 docker run --rm ghcr.io/norvexlabs/ssai-searxng-installer:latest > ssai-searxng.sh
 docker run --rm ghcr.io/norvexlabs/ssai-classifier-installer:latest > ssai-classifier.sh
 ```
 
-An extension is connected in the console, not at install:
+Once the service is running, connect it in the console.
 
 1. **Install the extension** and note the endpoint it prints.
-2. **If that endpoint is on your private network**, the platform super-admin lists it on the
-   `extensions` egress list (Settings → Egress, *Internal-egress posture* below) — by host name,
-   address or prefix. A public endpoint needs nothing.
-3. **An organisation administrator sets it**: the web-search backend (SearXNG) under MCP Gateway →
-   Web, the classifier under Settings → Guardrail. Each organisation sets its own; there is no
-   platform-wide default. The built-in web tool is granted to a workspace in the console too.
+2. For a private endpoint, ask the platform super-admin to add its hostname, address or prefix to
+   `extensions` under **Settings → Egress**. Public endpoints need no entry.
+3. Ask each organisation administrator to choose SearXNG under **MCP Gateway → Web** or the classifier
+   under **Settings → Guardrail**. There is no platform default. Grant workspace access to the
+   built-in web tool in the console.
 
-Web search needs no extension when an organisation uses **Staan**, a European web search API, as its
-backend: it sets its own Staan API key in the console, and the gateway and the admin API (which runs
-the console's test search) then need outbound HTTPS to `api.staan.ai` (a public address — nothing to list on an egress list; open it on your firewall if
-outbound traffic is filtered).
+**Hosted web search.** An organisation can enter its own **Staan** API key in the console to use this
+European search API without installing an extension. Allow outbound HTTPS to `api.staan.ai` from the
+gateway and the admin API, which runs test searches. This public address needs no egress entry. Check
+your firewall if you filter outbound traffic.
 
-The classifier extension ships several models in one image and serves the one its
-`CLASSIFIER_MODEL` install input names (`sh ssai-classifier.sh --set CLASSIFIER_MODEL=horizon-small`,
-or `k8s install --set …`; set it again to change models):
+**Choose a classifier model.** One extension image contains several models. Select one with
+`sh ssai-classifier.sh --set CLASSIFIER_MODEL=horizon-small` or `k8s install --set …`. Set
+`CLASSIFIER_MODEL` again to switch models.
 
 | `CLASSIFIER_MODEL` | Model | Languages | Memory (peak; 2-CPU limit) | Longest input |
 |---|---|---|---|---|
@@ -1287,100 +1677,100 @@ or `k8s install --set …`; set it again to change models):
 | `horizon-small` | Horizon-Labs prompt-injection-guard small, 141M | multilingual | 1.2 GiB; 1.1 GiB | 2,048 tokens |
 | `protectai-v2` | ProtectAI deberta-v3-base-prompt-injection-v2 | English | 1.3 GiB; 1.3 GiB | 512 tokens |
 
-The gateway reads what the served model accepts from the endpoint itself and sizes what it sends
-to fit, so no guardrail setting changes with the model. On CPU a model reads about one token per
-millisecond on two cores, and the gateway sizes each request to finish within half the
-organisation's detector timeout: a long page is read in that many requests, one after another, so
-give the service 2 vCPUs or more where fetched pages are long and the guardrail enforces (the Admin
-Guide covers the timeout itself).
+The gateway reads the model's limits from the endpoint and adjusts request sizes automatically. You
+can keep your guardrail settings when you switch models.
 
-An organisation can use a hosted prompt-attack detector instead of the extension — Lakera Guard,
-Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS Bedrock Guardrails — set with
-its credential under Settings → Guardrail (the Admin Guide covers each). Nothing is installed for it:
-the gateway and the admin API (which runs the console's Test Classifier) need outbound HTTPS to the
-vendor's host, and Model Armor's also to `oauth2.googleapis.com` for its access token — public
-addresses, nothing to list on an egress list; open them on your firewall if outbound traffic is
-filtered. Every text screened then leaves for that vendor.
+Allow at least 2 vCPUs if you enforce the guardrail on long pages. On two CPU cores the classifier
+processes about one token per millisecond. The gateway aims to finish each request within half the
+organisation's detector timeout. A long page may need several consecutive requests. See the [Admin
+Guide](ADMIN_GUIDE.md) for the timeout.
 
-The endpoint must be one the gateway can reach. An extension installed on Docker in loopback mode
-prints `http://127.0.0.1:<port>`, which is the host's loopback, not the gateway container's: install
-it with a domain (its front then serves it over TLS, to the addresses its allow input holds), or give
-the gateway an address of the host it can reach.
+**Hosted detection.** Every screened text goes to the vendor. Under **Settings → Guardrail**, enter
+credentials for Lakera Guard, Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS
+Bedrock Guardrails. See the [Admin Guide](ADMIN_GUIDE.md) for each service. No extension is required.
 
-On Kubernetes an extension installed in the cluster is reached at its service URL,
-`http://<service>.<namespace>.svc:<port>` — a private address, so list it (step 2). With
-`networkPolicy.enabled`, its port must be listed in `networkPolicy.extraEgress` unless it is 80 or
-443.
+Allow outbound HTTPS to the vendor from the gateway and admin API (**Test Classifier**). Model Armor
+also needs `oauth2.googleapis.com` for access tokens. These public hosts need no egress entry. Check
+your outbound firewall rules.
 
-**Public URLs** (per-tenant, set in Settings → Defaults; SYSTEM holds the platform default):
-`proxy_public_url`, `admin_public_url`, `api_public_url` — used for quickstart snippets, OIDC
-callbacks, MCP OAuth metadata, and CORS allowlists. On a fresh deploy sane defaults are
-derived from the configured hostnames; operator changes in the UI win on every boot.
+**Docker.** The gateway must be able to reach the extension. The printed address
+`http://127.0.0.1:<port>` refers to the host's loopback interface. Inside the gateway container that
+address points back to the container. Supply a reachable host address or install the extension with a
+domain. Its front end then uses TLS and restricts access to the addresses you allow.
 
-**Guessing automation keys is throttled by source address**
-(`AUTOMATION_KEY_IP_RATE_LIMIT_MAX`, default 60 per rate-limit window; `0` turns it off). What is
-counted is how many *different* keys one address has failed to authenticate with — not how often it
-has failed. So a client left running with a revoked or mistyped key never trips it, however long it
-runs, and one broken integration cannot throttle a site that shares its outbound address; but
-somebody working through candidate keys is cut off after 60 of them, and sees `429` rather than
-`401`. A key presented while the database is unreachable cannot be checked: it is answered `503`
-`maintenance_in_progress`, never refused as revoked, but it counts as a key that failed — so an
-address presenting more than 60 different keys during an outage stays throttled for the rest of the
-window after the database is back. Browser sign-ins are untouched: they are signed-in sessions, not
-automation keys.
+**Kubernetes.** Add `http://<service>.<namespace>.svc:<port>` to the private destinations in step 2
+using its hostname. If `networkPolicy.enabled` is set, add the port to `networkPolicy.extraEgress`
+unless it is 80 or 443.
 
-**The gateway's public discovery documents are throttled by source address**
-(`PUBLIC_METADATA_RATE_LIMIT_MAX`, default 600 per `PUBLIC_METADATA_RATE_LIMIT_WINDOW_SECS`,
-default 300 seconds; `0` turns it off). Two documents have to be readable before a caller holds any
-credential, because they are how a client learns which credential to present: the sign-in
-information for an MCP endpoint, and an A2A agent's card. Both look up the endpoint they were asked
-for, so an anonymous caller can drive that lookup as fast as it can open connections. The cap bounds
-that, and the two documents share one budget per address — otherwise a caller cut off on one would
-simply move to the other. Keep it generous: many users can sit behind one address. It is counted per
-gateway replica, and a caller over the cap sees `429`.
+### Public URLs and caller addresses
 
-**How the address of a caller is determined** (`TRUSTED_PROXY_HOPS`, default 1 — one reverse proxy
-in front). This governs both throttles above and the address recorded in the audit trail. Callers
-reach you through a reverse proxy, which records where it received each connection from; the setting
-says how many such proxies are yours, so the gateway can tell the part of that record its own
-infrastructure wrote — which a caller cannot forge — from the part the caller supplied. The appliance
-and the Docker deployment put exactly one proxy in front (their TLS front end, in every mode), and so
-does the Kubernetes chart (the Ingress), so the default is correct unless you add your own load
-balancer or CDN in front of that. It is the same on the console/API service and the gateway — it
-describes your network, not one service's policy.
+**Public URLs.** Open **Settings → Defaults** for the tenant. SYSTEM holds the platform default.
+Streamscope uses `proxy_public_url`, `admin_public_url` and `api_public_url` for quick start examples,
+OIDC callbacks, MCP OAuth metadata and browser origin lists. Initial values come from the configured
+hostnames. Values saved in the console take precedence on every boot.
 
-Requests made through the console are attributed to the person using it, not to the console
-service: the console passes on the address it was reached from, and the API counts it as one more
-proxy of yours. This assumes the console and the API sit behind the **same** number of proxies. If
-you put an extra proxy in front of the console only — an authenticating proxy, a WAF — console
-requests are attributed to the address of the proxy in front of it instead of the person's, so the
-whole console shares one sign-in limit and one address in the audit trail. Put such a proxy in front of both, or in front of neither.
+**Automation keys.** `AUTOMATION_KEY_IP_RATE_LIMIT_MAX` limits the number of different keys that fail
+authentication from one address in a rate-limit window. The default is 60. Set it to `0` to disable
+the limit. Browser sessions are unaffected.
 
-**Internal-egress posture** — which private-network destinations the platform may call. By
-default it reaches none: an address in a private range (RFC 1918, loopback, link-local, unique-local
-and site-local IPv6, the local-use NAT64 prefix `64:ff9b:1::/48` — typed as an IP literal or reached
-through a host name that *resolves* there) is refused on
-every outbound path, so nobody inside an organisation can point a provider, an MCP server,
-`web_fetch` or an A2A agent at your internal infrastructure. Public destinations always pass. The
-cloud metadata endpoint (e.g. `169.254.169.254`) is refused **always**, whatever a list says. On an
-IPv6-only network whose DNS64 translates into the local-use NAT64 prefix, every public name resolves
-inside `64:ff9b:1::/48`: list that prefix on each kind of outbound call the deployment makes (the
-well-known prefix `64:ff9b::/96` needs nothing — its embedded IPv4 address is checked instead).
+| What happens | Result |
+|---|---|
+| A client repeats a revoked or mistyped key | It counts once. A single broken client cannot exhaust the shared limit this way. |
+| An address exhausts its allowance of different failed keys | Further attempts receive HTTP 429 instead of 401. |
+| The database is unavailable | The service cannot check the key and returns HTTP 503 `maintenance_in_progress`. Each distinct failed key still counts. An address that exceeds the limit stays throttled for the rest of the window after recovery. |
 
-The platform super-admin opens what a deployment needs in the console, **Settings → Egress** (the
-SYSTEM tenant, at `https://<console-host>/system`), or with `PATCH /api/v1/admin/global/egress` and an operator key. There is one list
-per kind of outbound call, each empty by default; an entry is
+**Public discovery documents.** Clients need MCP sign-in information and A2A agent cards before they
+can authenticate. Each lookup costs work. Both documents share a limit per source address on each
+gateway replica.
 
-- `*` — every private address;
-- an IP address or a CIDR prefix — `10.20.0.15`, `10.20.0.0/16`, `fd00::/8`;
-- a host name — exactly that name (`vllm.corp.lan` does not cover `a.vllm.corp.lan`); listing a name
-  trusts what your DNS answers for it.
+By default, `PUBLIC_METADATA_RATE_LIMIT_MAX` allows 600 requests per
+`PUBLIC_METADATA_RATE_LIMIT_WINDOW_SECS` (300 seconds). Excess requests receive HTTP 429. Allow enough
+for users who share an address. Set the maximum to `0` to disable this limit.
 
-A change applies to every new connection, on every gateway and in the console's own checks, within
-seconds and with no restart, on every deployment shape — a connection already carrying a request
-(a streamed answer, an open notification stream) runs to its end — and is recorded in the platform
-audit trail.
-No list is per organisation, and an organisation administrator cannot change one.
+**Identify the caller.** `TRUSTED_PROXY_HOPS` tells the gateway and admin API how many reverse proxies
+you control. They use that count to distinguish addresses recorded by your infrastructure from values
+supplied by the caller. This affects both limits above and the audit trail.
+
+The default is one proxy. This covers the built-in TLS front end on VM and Docker and the Kubernetes
+Ingress. Review the count if you add a load balancer or CDN. Use the same value for both services.
+
+**Keep the same number of proxies in front of the console and API.** The console forwards the caller
+address. The API counts the console as one additional trusted proxy.
+
+If you put an authentication proxy or web application firewall only in front of the console, the API
+can record that proxy's address for every user. Users then share one sign-in limit and audit address.
+Put the extra proxy in front of both services or neither.
+
+### Allow access to private services
+
+**Internal-egress posture** determines which private destinations Streamscope can contact.
+The same check applies to providers, MCP servers, `web_fetch` and A2A agents. It checks both
+literal IP addresses and the addresses that hostnames resolve to.
+
+| Destination | What the private-network check allows |
+|---|---|
+| Public address | Allowed |
+| RFC 1918, loopback, link-local, unique-local or site-local IPv6, or local-use NAT64 (`64:ff9b:1::/48`) | Blocked by default |
+| Cloud metadata endpoint such as `169.254.169.254` | Always blocked, even if you add it to a list |
+
+**IPv6-only networks.** If DNS64 maps public names into `64:ff9b:1::/48`, add this prefix to each list
+your deployment uses. The well-known prefix `64:ff9b::/96` needs no entry because Streamscope checks
+the embedded IPv4 address.
+
+As platform super-admin, open **Settings → Egress** in the SYSTEM tenant at
+`https://<console-host>/system`. You can also use `PATCH /api/v1/admin/global/egress` with an
+operator key. Each type of outbound call has its own list. All lists start empty. You can add any of
+the following.
+
+- A hostname matches exactly. `vllm.corp.lan` does not cover `a.vllm.corp.lan`. You trust
+  whatever address your DNS returns for that name.
+- An IP address or CIDR prefix can cover one host or a network, for example `10.20.0.15`,
+  `10.20.0.0/16` or `fd00::/8`.
+- `*` allows every private address except destinations that are always blocked.
+
+Changes apply to new connections on all gateways and to console checks within seconds. You do not need
+a restart. Existing streams continue until they finish. The platform audit trail records each change.
+These lists apply across organisations. Organisation administrators cannot edit them.
 
 | List | What it covers | Who supplies the address | Risk of listing more than you need |
 |---|---|---|---|
@@ -1393,762 +1783,859 @@ No list is per organisation, and an organisation administrator cannot change one
 | `web` | The `web_fetch` tool | Any end user, or a model | High: list only what users may read |
 | `cimd` | An MCP client's published details | **Anyone, without signing in** | Highest: an anonymous caller makes the gateway fetch from the listed addresses |
 
-A deployment that is entirely internal lists its own services and nothing else: a typical one lists
-the vLLM servers on `llm` (`vllm.corp.lan`, or `10.20.0.0/24`), the MCP servers on `mcp`, the
-identity provider on `oidc`, and the extensions on `extensions`, leaving `web` and `cimd` empty.
-Mixing internal and public destinations needs nothing more: public addresses always pass, so an
-internal MCP server next to a public one (GitHub's, say) needs only the internal one listed.
-Prefer host names and narrow prefixes over `*`.
+**Example.** For an internal deployment, add `vllm.corp.lan` or `10.20.0.0/24` to `llm`. Put MCP
+servers in `mcp`, the identity provider in `oidc` and extensions in `extensions`. Leave `web` and
+`cimd` empty if you have no private destinations for them.
 
-Private services usually present certificates from an internal CA: import it in the *Trusted CAs*
-panel of Settings → System (SYSTEM super-admin). The console's own checks use it at once; a running
-gateway uses it after its next restart (on Docker, `ssai-stow restart proxy`).
+If you also use a public MCP server such as GitHub's, only the private server needs an entry. Prefer
+exact names and narrow prefixes to `*`.
 
-**An AD FS on your network, for sign-in and app connections.** An organisation can sign in with AD
-FS, and can let applications such as LibreChat send their users' AD FS tokens to the gateway (*app
-connections*, Admin Guide). In both cases only the console's admin service talks to AD FS: at each
-sign-in, and for app connections to read AD FS's signing keys every 5 minutes. The gateways never
-call AD FS — they receive the keys with their configuration — so a gateway in another network zone
-needs no route to it. When AD FS is on a private address, or has a certificate from your own
-authority:
+**Private certificates.** As SYSTEM super-admin, import the issuing CA under **Settings → System →
+Trusted CAs**. Console checks use it immediately. Restart each gateway to load it. On Docker, run
+`ssai-stow restart proxy`.
+
+**AD FS for sign-in and apps.** Only the admin service needs network access to AD FS. It
+contacts AD FS at sign-in. For apps such as LibreChat that pass AD FS tokens to the gateway, it also
+reads signing keys every five minutes. Gateways receive those keys in their configuration. They need
+no route to AD FS, even from a different network zone.
+
+If AD FS uses a private address or your own CA, check the following settings. See *Apps* in
+the [Admin Guide](ADMIN_GUIDE.md).
 
 | What you allow | Where | Why |
 |---|---|---|
-| The AD FS host name (for example `adfs.corp.example.com`) or its address | The `oidc` list, Settings → Egress | Without it, every call to AD FS on a private address is refused. An app connection then says "the address is refused by the gateway's outbound rules". |
+| The AD FS host name (for example `adfs.corp.example.com`) or its address | The `oidc` list, Settings → Egress | Without it, every call to AD FS on a private address is refused. The page **Auth → Apps** then says "the address is refused by the gateway's outbound rules". |
 | The certificate authority that issued AD FS's certificate | *Trusted CAs*, Settings → System | AD FS usually has a certificate from the company's own authority. The admin service uses an imported authority at once, with no restart. |
 
 Your firewall must also let the admin service reach AD FS on the port of its issuer URL (usually 443).
 
-**The gateway's allowed browser origins** (`PROXY_CORS_ORIGIN`, default empty: any origin) and the
-**log filter** (`RUST_LOG`) are advanced settings on the VM and Docker; on Kubernetes the log filters
-are `adminApi.rustLog` / `proxy.rustLog`, and the origins a `proxy.extraEnv` entry. **The public API
-reference** (`API_DOCS_PUBLIC`, default on) serves the interactive API documentation at `/api/docs`
-without signing in; set it `false` on a deployment that should not advertise its API (on Kubernetes,
-an `adminApi.extraEnv` entry).
+### Browser access and proxy authentication
 
-**The proxy that authenticates a proxy-authenticated deployment** (`HEADER_AUTH_TRUSTED_PROXY`,
-default empty; **required** with `AUTH_MODE=header`). In that mode Streamscope accepts the
-`X-Auth-Request-*` headers as proof of who the caller is, because a reverse proxy in front is
-supposed to have already checked. That is only true if the proxy is genuinely the only way in — and
-"in" includes the **API hostname**, not just the console: both answer on public addresses, and the
-API is where a session is minted. Anything that can reach it while this mode is on can sign in as
-any existing account, with no credential.
+**The idea.** Browser access settings control which sites may call the gateway. Authentication
+settings determine who can sign in to the console.
 
-Streamscope cannot see whether the proxy is there, so it asks you to say so: set this to the name of
-the proxy that authenticates your users (for example `authelia`). Setting it asserts that this
-deployment is reachable only through it. The admin API refuses to start in proxy-authenticated mode
-without it, and the Kubernetes chart refuses to render — deliberately, because the failure it
-prevents is silent. Set it on Kubernetes via the Helm `adminApi.headerAuthTrustedProxy` value. If
-you want single sign-on without putting a proxy in front, use OIDC with the standard mode instead;
-that path verifies the provider's signature itself and needs none of this.
+**Example.** If you use Authelia to authenticate users, protect both the console and API
+before you enable header authentication.
 
-**Which tenant a proxy-authenticated deployment serves** (`HEADER_AUTH_TENANT_SLUG`, default empty;
-`HEADER_AUTH_TRUST_TENANT_HEADER`, default `false`). These apply only with `AUTH_MODE=header`, where
-a reverse proxy in front of Streamscope authenticates the user and passes their identity in
-`X-Auth-Request-*` headers. That proves *who* somebody is; it says nothing about *which tenant* they
-belong to — and the tenant determines what they can reach, so it must not be something a caller can
-name. Set `HEADER_AUTH_TENANT_SLUG` to the tenant your deployment serves; leave it empty to serve the
-system tenant.
+| What to configure | VM and Docker | Kubernetes |
+|---|---|---|
+| Allowed browser origins | `PROXY_CORS_ORIGIN`. Empty allows any origin by default. | Set the same variable in `proxy.extraEnv`. |
+| Log filter | `RUST_LOG` | `adminApi.rustLog` and `proxy.rustLog` |
+| Interactive API reference at `/api/docs` | `API_DOCS_PUBLIC` defaults to public access without sign-in. Set it to `false` to disable public access. | Set the variable in `adminApi.extraEnv`. |
 
-If one deployment fronts several tenants and your reverse proxy sets `X-Tenant-Slug` itself,
-per vhost, set `HEADER_AUTH_TRUST_TENANT_HEADER=true` to let that header choose. **Only do this if
-the proxy overwrites the header rather than passing the caller's through** — nothing inside
-Streamscope can tell the two apart, which is why it is your assertion to make. `HEADER_AUTH_TENANT_SLUG`
-always wins where both are set.
+**Before enabling header authentication**, make sure every route to both the console and the **API
+hostname** passes through your authentication proxy. The API issues sessions. With `AUTH_MODE=header`,
+Streamscope accepts `X-Auth-Request-*` as proof of identity. Direct access could let a caller sign in
+as any existing account without credentials.
 
-**On the VM appliance and Docker, only your authentication service can set the tenant.** The built-in
-TLS front end strips `X-Tenant-Slug` from every inbound request, then copies back the one your
-forward-auth service answers, so with `HEADER_AUTH_TRUST_TENANT_HEADER=true` that service chooses the
-tenant and a caller cannot steer it, on the console or the API hostname. Where one tenant is
-served, pin `HEADER_AUTH_TENANT_SLUG` instead. The console passes on the tenant your proxy set,
-never the one its own address names: a page opened under another tenant's address moves to the
-tenant the deployment answered for, and anything else sent there is refused.
+Set `HEADER_AUTH_TRUSTED_PROXY` to the proxy name, for example `authelia`. On Kubernetes use
+`adminApi.headerAuthTrustedProxy`. This setting records your assurance that only the proxy can reach
+the services. Streamscope cannot verify the network layout. With the default empty value, the admin
+API refuses to start in header mode and Helm refuses to render the chart.
 
-This matters more in proxy-authenticated mode than it first appears, because in that mode there is no
-per-tenant session to constrain anyone. Signing in normally issues a session bound to one tenant and
-scoped so a browser will not even send it to another. Proxy-authenticated mode has no session: the
-identity headers are the credential, presented afresh on every request, so the tenant is decided per
-request — and with the trust setting on and no pinned slug, it is decided by the address bar.
+For single sign-on without an authentication proxy, use OIDC in standard mode. Streamscope verifies
+the provider's signature itself.
 
-A user does not thereby reach *every* tenant: they land in one only if that tenant's allowed email
-domains admit their address and one of its console group mappings matches the groups their
-authentication service asserts, and are refused otherwise. But one authentication service asserts the
-same groups everywhere, so in practice that is every tenant configured to accept those groups. Note
-the refusal is not free either — being refused for want of a matching group **revokes** an existing
-account in that tenant. Pinning `HEADER_AUTH_TENANT_SLUG` avoids the whole question: it wins wherever
-both are set. On Kubernetes they are the Helm `adminApi.headerAuthTenantSlug` /
-`adminApi.headerAuthTrustTenantHeader` values.
+**Choose the tenant.** Header authentication establishes identity on every request. You must also
+control which tenant the request can reach.
 
-**Turning proxy-authenticated mode on for the VM appliance or Docker.** Set `AUTH_MODE=header`
-together with `HEADER_AUTH_TRUSTED_PROXY` and `FORWARD_AUTH_ADDRESS` (the authentication service, as
-`[http[s]://]host[:port]` reachable from the deployment; `FORWARD_AUTH_URI` sets the path it is asked
-at, and `AUTHELIA_LOGOUT_URL` where the console's sign-out sends the browser):
+| Deployment | Setting |
+|---|---|
+| One tenant | Set `HEADER_AUTH_TENANT_SLUG` to its slug. A fixed slug always wins. |
+| System tenant | Leave the slug empty and keep `HEADER_AUTH_TRUST_TENANT_HEADER` at its default, `false`. |
+| Several tenants | Trust `X-Tenant-Slug` only if the proxy sets it independently for each virtual host. |
+
+For multiple tenants, leave the fixed slug empty and set `HEADER_AUTH_TRUST_TENANT_HEADER=true` **only
+if your proxy overwrites the incoming header**. Streamscope cannot tell whether the proxy or the
+caller supplied it.
+
+**VM and Docker.** The TLS front end removes the caller's `X-Tenant-Slug` on both hostnames. It copies
+only the value returned by the authentication service. With header trust enabled, this service chooses
+the tenant. The console forwards that choice. If a browser opens a page for another tenant, the
+console redirects it to the selected tenant. It refuses other requests to the wrong tenant.
+
+Normal sign-in binds a session to a tenant and limits where the browser sends it. In header mode,
+identity headers act as credentials on each request. If your proxy chooses the tenant from the
+requested address and you have no fixed slug, changing the address can change the tenant.
+
+Access still requires an allowed email domain and a matching console group mapping. The same groups
+can grant access in several tenants. **A refusal for lack of a matching group revokes an existing
+account in that tenant.** Pin the slug when serving one tenant.
+
+The Helm settings are `adminApi.headerAuthTenantSlug` and `adminApi.headerAuthTrustTenantHeader`.
+
+**Enable header mode on a VM or Docker host.** First review the machine access exceptions below. Set
+`AUTH_MODE=header`, `HEADER_AUTH_TRUSTED_PROXY` and `FORWARD_AUTH_ADDRESS` together. The address must
+be reachable from the deployment and use `[http[s]://]host[:port]`. Set the check path with
+`FORWARD_AUTH_URI` and the browser sign-out destination with `AUTHELIA_LOGOUT_URL`.
 
 ```bash
 sudo ssai-stow install --set AUTH_MODE=header --set HEADER_AUTH_TRUSTED_PROXY=authelia \
   --set FORWARD_AUTH_ADDRESS=authelia:9091 --set FORWARD_AUTH_URI=/api/authz/forward-auth
 ```
 
-The built-in TLS front end performs the check: it removes any `X-Auth-Request-*` and `X-Tenant-Slug`
-a caller sent, asks the authentication service, and forwards only the identity that service
-returned. That strip happens on every request to the console and API hostnames regardless of which
-sign-in mode you run, so setting `AUTH_MODE=header` without an address does not fall back to trusting
-the caller — it signs nobody in. Requests to the **gateway** hostname are untouched: they
-authenticate with API keys and never carry an identity header.
+In every sign-in mode the built-in front end removes incoming `X-Auth-Request-*` and `X-Tenant-Slug`
+on both console and API requests. For header authentication it asks the authentication service and
+forwards only the identity it returns. Without a service address, nobody can sign in through header
+mode. Gateway requests use API keys and do not pass through this identity check.
 
-**The check covers the whole API hostname, including its machine-facing paths.** Automation keys,
-the `ssai` CLI's own endpoints, and the MCP OAuth discovery and token endpoints all answer on
-that hostname and carry no browser session, so your authentication service will reject them unless
-you exempt them. Add bypass rules for `/api/v1/cli/*`, `/.well-known/*` and `/oauth/*`, or your
-authentication service's equivalent, before switching the mode on. This applies equally on
-Kubernetes.
+**Keep machine clients working.** Authentication covers the entire API hostname. Automation keys, CLI
+requests and MCP OAuth discovery and token requests have no browser session. Before switching modes,
+configure the authentication service's bypass rules for `/api/v1/cli/*`, `/.well-known/*` and
+`/oauth/*` or their equivalents. Check automation access too. This also applies on Kubernetes.
 
-On Kubernetes the equivalents are `adminApi.authMode` and `adminApi.headerAuthTrustedProxy`, but
-**the stripping is yours to arrange** — the chart adds no authentication to the ingress and does not
-remove inbound headers. Put your authenticator in front of both the console and API hosts, and
-configure it to discard any inbound `X-Auth-Request-*` and `X-Tenant-Slug` before setting its own.
-Without that, anything that can reach either host can sign in as any account.
+**Kubernetes.** Use `adminApi.authMode` and `adminApi.headerAuthTrustedProxy`. The chart neither
+authenticates Ingress requests nor removes incoming identity headers. Protect both hostnames and
+configure the authenticator to discard `X-Auth-Request-*` and `X-Tenant-Slug` before setting its own
+values. Otherwise a caller who reaches either host could impersonate an account.
 
-**Asserted-identity provisioning** (`ALLOW_OIDC_CLAIM_EXCHANGE`, default `false`). Streamscope
-signs users in by verifying the identity provider's signature itself, and needs nothing enabled to
-do so. This setting additionally lets another internal service assert an identity on its own word —
-both for **console** admins and for **portal** users — useful only where you already provision
-accounts from your own verified identity source. Leave it off; while off neither path is available.
-Set it on the VM and Docker with `--set ALLOW_OIDC_CLAIM_EXCHANGE=true`, and on Kubernetes as an
-`adminApi.extraEnv` entry.
+**Provision accounts from an asserted identity.** Leave `ALLOW_OIDC_CLAIM_EXCHANGE` at `false` for
+normal OIDC. Streamscope already checks the provider signature. Enabling this option lets an internal
+service assert identities for both console administrators and portal users. Use it only with your own
+verified identity source. Both assertion paths are disabled by default.
 
-**Media size limit** (`EDGE_BLOB_MAX_MB`, default 32). The largest media file — a generated image,
-an audio clip, an uploaded document — that is kept in the audit trail when an organization enables
-media storage; each organization's own media size setting is held to it, and a larger file is
-recorded as a stripped placeholder. The admin API and every gateway read it at startup and must
-agree. It is fixed at its default on the VM appliance and the Docker deployment; on Kubernetes it can
-be changed by setting the same value as an entry in both `adminApi.extraEnv` and `proxy.extraEnv`. A
-higher value costs memory on both while a large file is in transit: keep it well under each
-service's memory limit.
+On VM and Docker use `--set ALLOW_OIDC_CLAIM_EXCHANGE=true`. On Kubernetes set the variable in
+`adminApi.extraEnv`.
 
-**Request size limit** (`MAX_BODY_SIZE_BYTES`, default 33554432 — 32 MiB, which covers the
-largest requests coding agents send). A larger request is refused with 413 before it is read
-further. Providers accept larger requests (Anthropic's Messages API takes up to 128 MB). Change it in
-**Settings → Advanced** (super-admin); it applies on the next restart.
+### Request limits, memory and cache capacity
 
-**Request memory** (`REQUEST_MEMORY_MIB`, unset by default). The gateway holds several copies of a
-model request while it handles it — up to about six times its size when it translates it to another
-provider's protocol — so the model requests (and token counts) a gateway handles at once share one
-memory budget: a request holds what it has sent while it uploads, six times its body once it is
-received, and three times while its answer streams and until the gateway has written the request's
-audit record to its audit buffer on disk. A request that would need
-more than is free is answered, once its upload is received, with 429 and `Retry-After: 1`, which
-coding agents and the providers' SDKs retry, rather than a burst of large requests taking the
-gateway past its memory limit, or records waiting for the audit buffer taking it there. The budget
-bounds model request bodies only: MCP, A2A, media and pass-through requests keep their own size
-limits, and the response cache, the session detector, web fetches and the answers the gateway
-buffers have their own. Unset, the budget is 35 % of the gateway's memory limit, or 1 GiB when it
-has none (never below 64 MiB, a value set included): about 280 MB on a host at the minimum size (800
-MB for the gateway), 360 MB on a Kubernetes replica at its default 1 GiB limit. Half the largest
-body the whole budget admits also caps the request size limit, so a request at the limit is served
-beside others rather than only on an idle gateway: just under 15 MiB on a gateway with 512 MB of
-memory, about 23 MiB on a host at the minimum size, just under 30 MiB on a 1 GiB replica (coding
-agents' requests stay under 12 MiB). The gateway logs the limit it applies when it starts. Raise the
-gateway's memory limit (or run more replicas) when requests are refused for memory (alert
-[StreamscopeRequestMemoryRefusals](#streamscoperequestmemoryrefusals)); set `REQUEST_MEMORY_MIB` in
-**Settings → Advanced** only to give the budget a share other than 35 %, within the memory limit; a
-gateway picks a change up when it restarts.
+**Media size.** When an organisation stores media in the audit trail, `EDGE_BLOB_MAX_MB` limits each
+image, audio clip or document. The default is 32. Organisations can set a lower limit. Larger files
+appear as stripped placeholders.
 
-**Response-cache capacity** (`RESPONSE_CACHE_MAX_MB`, unset by default: 15% of the gateway
-replica's memory limit, or 256 MB when it has none; `0` refuses every store;
-`RESPONSE_CACHE_MAX_ENTRIES_PER_TENANT`, default 2000). The response cache is in-memory on each
-gateway replica, so these bound how much RAM it may hold: the first is the total across all tenants
-on one replica, the second stops any single tenant filling it. Left unset, the first grows with the
-replica's memory limit. Cached answers never survive a
-restart — a fresh replica simply recomputes. Whether caching is used at all is a tenant decision
-(Admin Guide → Response cache); these only cap what the process will hold when it is. Raise them on
-a memory-rich host serving heavily repeated traffic; when the ceiling is reached, responses are
-still served normally and simply not stored, which the audit trail records.
+VM and Docker use the fixed default. On Kubernetes, set identical values in `adminApi.extraEnv` and
+`proxy.extraEnv`. The admin API and gateways read the value at startup. Both need memory during
+transfers, so keep the value well below each service's memory limit.
 
-**Session-tracking capacity** (`SESSION_DETECTOR_MAX_MB`, unset by default: 10% of the gateway
-replica's memory limit, at least 32 MB, or 256 MB when it has none; `0` sets no ceiling). Each
-gateway replica remembers the recent turns of every conversation it serves, so that the next turn of
-a conversation that names no session of its own is recognised and joins it. The turns of one
-conversation share what they have in common, so a long session costs little more than its newest
-turn. Past the ceiling the conversations of the users least recently active are forgotten first; a
-forgotten conversation that names no session of its own continues as a new session. The record survives a restart. Left unset, the
-ceiling grows with the replica's memory limit; raise it on a replica serving many users with long
-agent sessions.
+**Request size.** `MAX_BODY_SIZE_BYTES` defaults to 33554432 (32 MiB). This covers typical coding
+agent requests. A provider may accept larger requests, such as 128 MB for the Anthropic Messages API.
+As super-admin, change the setting under **Settings → System → Request limits** and restart the gateway. Check the
+effective limit in its startup log.
+
+**Request memory.** Model requests and token counts share a budget on each gateway. Translating
+between protocols can require several copies. While uploading, a request reserves the bytes received
+so far. Once received, it reserves six times the body size. During streaming it holds three times the
+size until the gateway writes the audit record to its disk buffer.
+
+| Response | Why it happens | What to do |
+|---|---|---|
+| HTTP 413 | The body exceeds the effective size limit. The gateway stops reading it. | Reduce the body or check both the configured size and memory budget. |
+| HTTP 429 with `Retry-After: 1` | After upload, the request needs more memory than is currently free. | Retry after one second. Coding agents and provider SDKs generally retry. For repeated [memory refusals](#streamscoperequestmemoryrefusals), increase gateway memory or add replicas. |
+
+Unless you set `REQUEST_MEMORY_MIB`, the budget is 35% of the gateway memory limit, or 1 GiB without a
+limit. The minimum is 64 MiB even with an explicit setting. Change it in **Settings → System → Request limits** only
+if you need a different share. Stay within the gateway's memory limit and restart to apply.
+
+A single model request can use at most one twelfth of the budget for its body. This leaves room for
+other requests. The lower of this cap and `MAX_BODY_SIZE_BYTES` applies.
+
+| Gateway memory | Default budget | Approximate body cap |
+|---|---|---|
+| 512 MB | 35% | Just under 15 MiB |
+| 800 MB (minimum host) | 280 MB | 23 MiB |
+| 1 GiB (default Kubernetes replica) | 360 MB | Just under 30 MiB |
+
+The coding agent requests measured here stayed below 12 MiB. MCP, A2A, media and pass-through requests
+have separate size limits. Response caching, session detection, web fetches and buffered answers have
+separate budgets.
+
+**Web fetch memory.** `WEB_FETCH_MEMORY_MIB` limits concurrent fetches to 96 MiB by default.
+The minimum is 16 MiB. Change it in **Settings → System** and restart the gateway.
+A page larger than the entire budget is too large. If other fetches hold the memory,
+the gateway responds with “too many requests”.
+
+For scale, 64 callers continuously fetching 8 MB pages through a 512 MB gateway used about
+220 MB at peak. With 256 KB pages, the gateway also stayed within its limit. In another
+workload, 400 agents fetched pages on 40% of their steps and used about 310 MB in total.
+These figures describe the whole gateway, including work outside the fetch budget.
+
+**Response cache.** Each tenant decides whether to use caching (see the [Admin
+Guide](ADMIN_GUIDE.md)). Each gateway replica keeps its own cache in memory. Restarting clears it. The
+next request computes the answer again.
+
+| Setting | Default | Scope |
+|---|---|---|
+| `RESPONSE_CACHE_MAX_MB` | 15% of replica memory, or 256 MB without a limit | All tenants on this replica. Set `0` to prevent storage. |
+| `RESPONSE_CACHE_MAX_ENTRIES_PER_TENANT` | 2000 | Entries per tenant |
+
+When the cache fills, responses still reach callers. The audit trail records that the gateway did not
+store them. Consider higher limits on hosts with spare memory and many repeated requests.
+
+**Session tracking.** A gateway replica remembers recent turns so it can recognise a conversation even
+when the caller provides no session ID. Turns share common content, so a long conversation costs
+little more than its latest turn. Tracking survives a restart.
+
+`SESSION_DETECTOR_MAX_MB` defaults to 10% of replica memory with a minimum of 32 MB, or 256 MB without
+a memory limit. Here, `0` removes the ceiling. At capacity, the gateway forgets the least recently
+active users' conversations first. A forgotten conversation without an explicit ID starts a new
+session. Raise the limit if many users run long agent sessions.
+
+#### Gateway memory examples
+
+**The idea.** The number of active agents tells you how many people are working.
+The number and size of requests in progress tell you how much memory their work needs.
+
+**Example.** A gateway with a **512 MiB** limit served **400 active agents** in a 15-minute
+test. Each agent waited 5 to 15 seconds between steps. They sent model requests, called MCP
+tools through a virtual server and searched and fetched web pages. The simulated sessions
+were small, up to about 250 KB. Gateway application memory peaked at **310 MiB**. It was
+still increasing by about 4 MiB per 10 minutes when the test ended. Allow for longer sessions
+when you choose a size.
+
+A separate two-hour test replayed recorded sessions for 250 active developers. The median
+input was about 117,500 tokens. Up to 79 requests ran at once. These results show why a
+smaller team can need more gateway memory.
+
+| Gateway limit | What happened with the recorded sessions |
+|---|---|
+| 512 MiB | Clients retried requests after HTTP 429 responses. About 8% of requests had no answer within one minute. |
+| 2 GiB | Gateway application memory peaked at 594 MiB. No request was refused for lack of memory. |
+
+For a similar team, allow at least **1 GiB for the gateway** as a starting estimate.
+The two measured limits were 512 MiB and 2 GiB. Check your own peak load using the
+[VM sizing calculations](#vm-sizing). For a burst of simultaneous large turns, increase
+gateway memory or add gateway replicas where supported.
 
 ### Monitoring — Prometheus metrics
 
-Both services expose a Prometheus scrape endpoint at `/metrics` on a **dedicated internal port**,
-never on their public service ports:
+Configure Prometheus to scrape `/metrics` on the dedicated internal port of each service.
+The gateway and admin API do not serve metrics on their public ports.
 
-- **Gateway** — requests received by surface, every request it served counted once when it ended (by surface,
-  status class, whose doing the end was and why), active streams, each request's time from its
-  arrival to its last byte, a gateway-overhead histogram (the platform's own processing time,
-  excluding the upstream provider), the upstream latency by provider (measured from the moment the
-  upstream call starts, so model generation time dominates), time to the first token of a streamed
-  answer, the tokens the providers counted, MCP requests timed by method and outcome, the dispatch
-  gate (requests held for capacity and refused, by reason, and how long each waited), the
-  inference engines it reads and the in-flight limits it learns from them, upstream breakers open
-  and their transitions, the response cache (occupancy and hit/miss), the audit buffer (depth,
-  size against its ceiling, records evicted at it), when the console last had nothing newer for the
-  gateway, the configuration it refused and whether central settings wait for its restart, what it
-  holds per user and per session, how its MCP notification streams' connections ended, how each
-  built-in web search and fetch ended and the fetches' memory, and container CPU, memory and start
-  time.
-- **Admin API** — whether it booted degraded, responses by status class and their latency (the
-  gateways' own configuration sync and audit delivery are counted but not timed: a quiet sync is
-  held open for seconds by design), database-pool use against its ceiling and how long a request
-  waits for a connection, the audit shares the gateways sent and what became of them, gateway replicas live and
-  holding the current configuration, which replica runs each background worker and when it last
-  finished, sign-in attempts by method and result, the analysis agent's backlog and model calls,
-  notifications dispatched, and container CPU, memory and start time.
+**Gateway.** Use these signals to find where a request spent time and whether the gateway has room for
+more work.
 
-Every series — its type, unit, labels and what it means — is listed in the metric catalog
-published with the product's documentation (`metrics.json`), beside ready-made **Kibana dashboards**
-(Essential, Gateway and Control plane — see *The dashboards* below) and the
-collector configuration they expect: the Elastic Agent Prometheus integration (or Metricbeat's
-`prometheus` module) with typed metrics and counter rates. Import the dashboards from **Stack
-Management → Saved Objects → Import**. The same dashboards for Grafana and Zabbix, Prometheus alert rules and Kibana alerting rules are
-described below (*Alert rules, Grafana dashboards, Kibana alerting and Zabbix templates*).
+| Question | What to check |
+|---|---|
+| What did callers receive? | Arrivals by surface, completed requests by status class, origin and reason, active streams and time to the last byte |
+| Where did time go? | Gateway overhead excluding the provider, upstream latency by provider including generation, time to first streamed token, provider token counts and MCP duration by method and outcome |
+| Is the model busy? | Dispatch waits and refusals by reason, engine readings, learned concurrency limits and upstream circuit breaker states and transitions |
+| Are records and settings current? | Audit queue depth, buffer size, ceiling and evictions, last configuration sync, refused updates and pending restarts |
+| What uses resources? | Cache occupancy, hits and misses, per-user and per-session state, MCP stream endings, web search and fetch outcomes, fetch memory, container CPU, memory and start time |
+**Admin API.** Check startup health, response status classes and latency. Gateway sync and audit
+delivery count towards traffic but have no latency measurement. An idle sync request can stay open for
+seconds by design.
 
-The endpoint is **unauthenticated by design** and carries no tenant or conversation data — only
-aggregate operational counters. Each deployment shape confines it:
+The admin API also reports database pool capacity and wait time, incoming audit batches and outcomes,
+live and synchronised gateways, worker ownership and completion times, sign-in results by method,
+analysis backlog and model calls, notifications, container CPU, memory and start time.
 
-- **VM appliance and Docker**: the built-in front end serves each endpoint as a route of its own —
-  `metrics-gateway` and `metrics-api`, on their own hostnames in a TLS mode
-  (`https://<metrics-gateway-host>/metrics`) — and answers only the source addresses listed in
-  `METRICS_ALLOW` (IP addresses and CIDRs, separated by commas or spaces). Every other source gets
-  `403`, and **while it is empty, everyone does**. Set it at install or later:
-  `--set METRICS_ALLOW=10.0.0.5,192.168.10.0/24`. The source is the address the front end sees: a
-  Prometheus on another host keeps its own, while a request from the Docker host itself may arrive
-  from the Docker bridge's gateway address.
-- **Kubernetes**: enabled by default on port 9464 (`metrics.port`; set `0` to disable). The port
-  stays cluster-internal (ClusterIP); with the chart's NetworkPolicy enabled it is unreachable
-  until you allowlist your monitoring namespace via `metrics.scrapeNamespaceSelector`
-  (e.g. `{kubernetes.io/metadata.name: monitoring}`). If you run the Prometheus Operator, set
-  `metrics.serviceMonitor.enabled: true` to get scrape configuration for both services
-  automatically.
+Find each series, type, unit, label and description in the published `metrics.json` catalogue. For
+Kibana, configure the Elastic Agent Prometheus integration or Metricbeat's `prometheus` module with
+typed metrics and counter rates. Import the Essential, Gateway and Control plane dashboards under
+**Stack Management → Saved Objects → Import**. See [Dashboard and alert
+setup](#alert-rules-grafana-dashboards-kibana-alerting-and-zabbix-templates) for the other tools.
 
-All counters and histograms are cumulative since process start (standard Prometheus semantics) —
-use `rate()` / `increase()` / `histogram_quantile()` over them. Useful starting points:
-`streamscope_proxy_request_outcomes_total` (below),
-`streamscope_proxy_request_duration_seconds{surface}` (what clients wait, from arrival to the last
-byte), `streamscope_proxy_overhead_seconds` (is the platform adding latency?),
-`streamscope_proxy_upstream_duration_seconds{provider}` (how slow are providers?), and
-`streamscope_proxy_content_shipped_bytes_total` with `…_bodies_shipped_total` (the conversation
-content a gateway sends the console, every resend included — a gateway names what the console
-already stored from it rather than sending it again, so in a steady state these grow with what
-sessions add rather than with their length).
+**Restrict access to your monitoring system.** The endpoint requires no authentication. It contains
+aggregate operational counters and excludes tenant and conversation data.
 
-**How requests end.** `streamscope_proxy_request_outcomes_total` counts each request a gateway
-served once, when it ended — a streamed answer at its last byte — on every surface (`surface`:
-`llm` for the model protocols, `media` for embeddings, audio, images, video and the pass-through
-routes, `mcp` for the MCP gateway, the built-in Web server included, `a2a` for the A2A gateway).
-`class` is the HTTP status class the client got (`other` when it left before any status). `origin`
-says whose doing the end was: `none` (served), `gateway` (the gateway refused or failed it),
-`upstream` (the provider or server answered an error, timed out or could not be reached) or
-`client` (a malformed request, or a client that went away). `reason` says why, in the words the
-audit uses: `ok`; `auth`, `rate_limit`, `budget_exceeded`, `policy_block`, `no_route`,
-`egress_refused`, `internal`; the dispatch gate's `shed`, `queue_timeout`, `gateway_saturated`,
-`shutting_down` and `superseded`; `bad_request`, `model_not_found`, `client_cancelled`;
-`upstream_error`, `upstream_timeout`, `upstream_unreachable` and `tool_error` (a tool that reported
-its own failure). An MCP or A2A error answered with HTTP 200 is counted under `2xx` with its own
-origin and reason. The `405` the MCP specification has a server answer when it does not let
-clients close a session, or offers no notification stream for that protocol revision, is counted
-under `4xx` as served (`origin="none"`, `reason="ok"`). An error an MCP server answered and the gateway passed on is the server's —
-`origin="upstream"`, `upstream_error` — whatever its JSON-RPC code, while the same code answered by
-the gateway itself keeps its meaning (`-32602` for a tool the virtual server does not have is the
-client's `bad_request`). `unclassified` is an error status no reason was recorded for — report it if
-it appears. `streamscope_proxy_requests_total{surface}` counts the same requests on arrival: the
-difference between the two is what a gateway has in flight. For an error rate per surface:
-`sum by (surface) (rate(streamscope_proxy_request_outcomes_total{origin!="none"}[5m]))` over the
-same sum without the filter; `origin="upstream"` alone is the providers' share. Each MCP request
-that answered a method is also timed to its final answer in
-`streamscope_proxy_mcp_operation_duration_seconds{mcp_method, error_type}` (`error_type`: `none`,
-`jsonrpc_error`, `tool_error`, `upstream`, `timeout`, `refused`, `cancelled`). A notification
-channel an MCP client holds open is counted when it closes but timed in neither histogram: it lasts
-as long as its client listens. The upstream latency and the time to the first token leave out
-answers served from the response cache and exchanges an inline gateway sent for analysis, which
-this gateway did not forward.
+- **VM and Docker.** The front end exposes `metrics-gateway` and `metrics-api` separately. In TLS
+  modes each has its own hostname, for example `https://<metrics-gateway-host>/metrics`. Set
+  `--set METRICS_ALLOW=10.0.0.5,192.168.10.0/24` at installation or later. Separate IP addresses and
+  CIDRs with commas or spaces. An empty list returns HTTP 403 to everyone. Use the source address the
+  front end sees. Remote Prometheus hosts retain their address. A local Docker host may appear as the
+  bridge gateway.
+- **Kubernetes.** The internal ClusterIP uses `metrics.port` (default 9464, `0` disables it). With
+  NetworkPolicy enabled, allow your monitoring namespace in `metrics.scrapeNamespaceSelector`, for
+  example `{kubernetes.io/metadata.name: monitoring}`. For Prometheus Operator, set
+  `metrics.serviceMonitor.enabled: true` to configure both services.
 
-**Dispatch wait.** `streamscope_proxy_dispatch_wait_seconds{outcome}` observes every request to a
-capacity-limited endpoint once, when the dispatch gate decided: `dispatched` with the time it was
-held (zero when a slot was free on arrival, so the share of the lowest bucket is the share that
-never waited), `refused` with the time it was held before its refusal, whatever the reason
-(`streamscope_proxy_dispatch_refused_total{reason}` says which; zero when refused on arrival, as a
-class refused rather than queued is). A held request whose client left
-first is not observed. A rising 95th percentile of `dispatched` is the queue in front of the models
-growing: give the endpoint more capacity, or raise its in-flight limit if the engine has room.
+**Read the counters.** Counters and histograms accumulate from process startup. Use `rate()`,
+`increase()` and `histogram_quantile()` over a time window.
 
-**Configuration a gateway has not applied.** `streamscope_proxy_config_refused_bodies_total` counts
-the configuration bodies a gateway refused because it could not read them — an organisation's
-configuration, or the platform's, that it then does not apply (the gateway logs which and tells the
-console). It should stay at zero.
-`streamscope_proxy_config_restart_pending` is `1` while the central settings (**Settings →
-System**) the gateway last received differ from those it started with: they take effect when it
-restarts.
+| What to measure | Series |
+|---|---|
+| Completed requests | `streamscope_proxy_request_outcomes_total` |
+| Client wait from arrival to last byte | `streamscope_proxy_request_duration_seconds{surface}` |
+| Time spent in the gateway | `streamscope_proxy_overhead_seconds` |
+| Provider latency | `streamscope_proxy_upstream_duration_seconds{provider}` |
+| Content sent to the console, including retries | `streamscope_proxy_content_shipped_bytes_total` and `…_bodies_shipped_total` |
 
-**MCP notification streams.** `streamscope_proxy_mcp_listener_reconnects_total{result}` counts each
-connection of the notification streams a gateway holds open to MCP servers that ended: `ended`
-(closed cleanly), `failed` (refused, unreachable or broken) and `egress_refused` (the server's
-address is not on the platform's egress list) are retried after a pause that grows, up to 30
-seconds, while connections keep failing;
-`settled_unsupported` (the server offers no stream) is not retried. A steady rise of `failed` or
-`egress_refused` is a server, or an egress list, to look at.
+The gateway references content the console already has. During normal operation these counters grow
+with new content added to sessions.
 
-**Web tools.** `streamscope_proxy_web_operations_total{operation, result}` counts each built-in web
-`search` and `fetch` once, whether a client called the Web MCP server or the gateway ran it for a
-model's web tool: `result` is `ok` or the category its audit record carries — `bot_challenge` (a bot
-wall answered in place of the page), `url_filter_denied` and `ssrf_refused` (an address that is not
-allowed), `oversized` and `fetch_memory_exceeded` (a page too large), `fetch_memory_busy` (the
-fetches in flight held the whole fetch memory), `upstream_error`, `rate_limited`, `transport_error`,
-`config_missing`, … A rising `fetch_memory_busy` asks for a larger `WEB_FETCH_MEMORY_MIB`.
+**How requests end.** `streamscope_proxy_requests_total{surface}` counts arrivals.
+`streamscope_proxy_request_outcomes_total` counts each completed request once, at the last byte for a
+stream. Subtract completions from arrivals to estimate requests in progress.
 
-**When the admin API boots degraded.** If a start-up step fails while the database is reachable (a
-migration, most often), the admin API stays up but answers every request `503` with the code
-`MIGRATION_FAILED`, and its liveness stays healthy so it is not restarted in a loop. Its metrics
-endpoint still answers, with `streamscope_admin_degraded` at `1` beside its build and process
-figures; every figure that needs the database is absent until a normal boot. Alert on it — for
-example `max(streamscope_admin_degraded) > 0` for a few minutes — and read the reason from the
-admin API's `/ready` answer or its log. A normal boot reports `0`.
+| Label | How to read it |
+|---|---|
+| `surface` | `llm` for model protocols, `media` for embeddings, audio, images, video and pass-through routes, `mcp` for MCP including the built-in Web server, `a2a` for A2A |
+| `class` | HTTP status class received by the client, or `other` if it left before a status arrived |
+| `origin` | `none` for a served request, `gateway` for a gateway refusal or failure, `upstream` for a server error, timeout or unreachable provider, `client` for a malformed request or disconnect |
+| `reason` | The audit reason, described below |
 
-**Database connection wait.** `streamscope_admin_db_pool_acquire_seconds{pool}` is how long the
-admin API waited for a database connection, per pool (`tenant` serves organisation requests and the
-gateways' audit delivery, `global` sign-in, gateway configuration sync and platform tables), and
-`streamscope_admin_db_pool_acquire_timeouts_total{pool}` counts the waits that gave up (every
-connection busy, or the database unreachable) — each one a failed request. A healthy pool hands a
-connection over in about a millisecond; a rising 95th percentile with
-`streamscope_admin_db_pool_connections` at its maximum means the admin API has more work than its
-connections serve — slow queries holding them, or more load than one replica should carry (add a
-replica where the deployment shape allows it).
+| Reason group | Values |
+|---|---|
+| Served | `ok` |
+| Gateway checks and errors | `auth`, `rate_limit`, `budget_exceeded`, `policy_block`, `no_route`, `egress_refused`, `internal` |
+| Dispatch | `shed`, `queue_timeout`, `gateway_saturated`, `shutting_down`, `superseded` |
+| Client or model request | `bad_request`, `model_not_found`, `client_cancelled` |
+| Server or tool | `upstream_error`, `upstream_timeout`, `upstream_unreachable`, `tool_error` (the tool reported failure) |
 
-**Sign-in attempts.** `streamscope_admin_auth_attempts_total{method, result}` counts every attempt to
-authenticate, once: `method` is `console_password`, `portal_password`, `oidc` (an identity
-provider's sign-in completing), `claim_exchange` (the trusted header or claim exchange),
-`automation_key` (every request presenting an `ak-` key), `cli_token` or `mcp_token` (an OAuth token
-request of the CLI or of an MCP client, a refresh included — a device still waiting for its user is
-not counted); `result` is `ok`, `refused` (a wrong, unknown, revoked or expired credential, or a
-malformed request), `rate_limited` (refused by a per-address or per-account limit before it was
-checked) or `error` (the database or the identity provider did not answer). It names no user,
-address or organisation. A rise of `refused` or `rate_limited` against a flat `ok` is someone
-guessing; a rise of `error` is an outage sign-in depends on.
+Report `unclassified` if it appears. It means an error status has no recorded reason.
 
-**Background workers.** `streamscope_admin_leader_held{lock}` is checked against the database at
-scrape (at most every few seconds): a lock whose database session died mid-run reads `0` while the
-run winds down, so two replicas do not both claim it. The analysis agent's
-`streamscope_admin_agent_backlog_sessions` and `…_agent_backlog_oldest_seconds` say how far behind
-it is (sessions not yet read by its slowest expert in use, in the organisations it runs now — the
-agent on and inside its run window — each organisation counted up to 10,000, and the age of the
-oldest; a session waits its organisation's cooldown and up to its interval by design, so no alert
-reads the age: a stopped agent is StreamscopeWorkerStalled, failing judge calls
-StreamscopeAgentCallsFailing; read at most every 30 seconds, absent when the read does not finish in
-time — aggregate both with `max`), and `streamscope_admin_agent_calls_total{result}` counts its
-calls to the judge model (`ok`, `refused`, `model_unavailable`, `failed`). A backlog age that grows
-past the agent's interval, with `failed` or `model_unavailable` rising, means the agent cannot reach
-its model. `streamscope_admin_notifications_dispatched_total{result}` counts the notifications
-handed to their delivery channel (`delivered`, `failed`). `streamscope_admin_worker_interval_seconds{lock}`
-is the wait each worker last chose before its next run, as your settings decide it (for the agent,
-the organisations' configured intervals): a worker whose
-`max(streamscope_admin_leader_last_release_timestamp_seconds)` is older than a few of its intervals
-has stalled.
+**Example.** An MCP or A2A operation can fail with HTTP 200. It still appears under `2xx`. Read
+`origin` and `reason` to find the failure. Conversely, an MCP server can return 405 when it does not
+support session closure or a notification stream for that revision. This counts as `4xx` with
+`origin="none"` and `reason="ok"`.
 
-What a gateway holds per user and per session is read as gauges, so a sizing question has an
-answer before memory runs out: `streamscope_proxy_session_detector_held_bytes`, `…_turns` and
-`…_users` (the recent turns it keeps to recognise a conversation's next turn — bounded by the
-session-tracking capacity above),
-`streamscope_proxy_usage_counters{map}` (the budget and rate counters it tracks),
-`streamscope_proxy_mcp_sessions`, `…_mcp_upstream_sessions`, `…_mcp_upstream_handshakes`,
-`…_mcp_upstream_eras` and `…_mcp_upstream_listeners` (MCP client sessions, the upstream
-connections behind them, what each upstream server speaks, and the notification streams held
-open). The client sessions, the
-upstream eras and the clients' log levels each hold at most `MCP_SESSION_MAX_ENTRIES` entries
-(65,536 by default, a few hundred bytes each). The upstream connections the gateway opens itself,
-which take 2–4 KB each, are held to 64 MB by default: a quarter of the setting, counted in 4 KB
-units, and a server that answers with more than 4 KB takes the room of several. One answering with
-more than 64 KB is used for its request but not kept. One organisation holds at most half of each
-limit, so one that fills a map does not refuse the others. A new entry past a limit, or past its
-organisation's half, is refused and counted in `streamscope_proxy_mcp_session_cap_drops_total{map}`. The
-upstream sessions behind a client session (about 230 bytes each, one per upstream it reaches) have
-no limit of their own: they are kept while their client session is held or in use. The
-notification streams have a limit of their own, logged when reached. Past a limit the calls still
-succeed — some slower; a log level a client sets may not be kept, and a refused client session's
-calls reach their server without the protocol version it agreed — until an idle entry expires (`MCP_SESSION_IDLE_TTL_SECS`, 30 minutes). A rising count means the gateway
-serves more MCP users within that window than the cap allows: raise it in **Settings → System**;
-each gateway reads the new value when it restarts.
-`streamscope_proxy_outbox_shipped_records_total` counts the audit records the console has answered
-for; beside `streamscope_proxy_pending_audit_records` it shows whether the backlog is draining.
+An MCP server error passed through the gateway is `origin="upstream"` and `upstream_error` regardless
+of its JSON-RPC code. When the gateway generates the code, its meaning matters. For example, `-32602`
+for a missing tool on a virtual server is a client `bad_request`.
 
-**When a gateway records audit faster than it can store it.** Each gateway writes its audit records
-to a buffer on its own disk before sending them to the console. An unreachable console does not slow
-this down: the buffer keeps filling (see the database outage note below). A gateway serving more
-requests than its own disk writes can take in, for example hundreds of agents working without pause,
-fills the few records it queues in memory in front of the buffer (`AUDIT_CHANNEL_CAPACITY`, 1,000 per
-kind of record). `AUDIT_FAIL_MODE` (**Settings → System**, read by each gateway when it restarts)
-decides what happens then (an unreadable value is read as `closed`):
-- `closed` (the default): the gateway holds each new request until the queue has room. No request's
-  record is dropped in front of the buffer, and the gateway serves at the rate its audit trail
-  takes in (`streamscope_proxy_audit_held_requests_total` counts the requests held). A gateway
-  whose disk stops answering stops serving.
-- `open`: the gateway never waits for room: it drops the records that find the queue full. Each
-  is counted in `streamscope_proxy_audit_dropped_records_total`, and an error is logged at most
-  once a minute.
+For the error fraction per surface, divide
+`sum by (surface) (rate(streamscope_proxy_request_outcomes_total{origin!="none"}[5m]))` by the
+same sum without the filter. Use `origin="upstream"` for the provider share.
 
-In both modes a model request's queued record counts in the gateway's request memory (see **Request
-memory**) until it is written to the buffer, so a queue of large requests' records is answered with
-429s (`StreamscopeRequestMemoryRefusals`) rather than taking the gateway past its memory limit. Under
-`open` too, a buffer that stops being written keeps the queued records' share until it is written
-again: until then, a model request needing more than the rest of the budget is answered 429 — every
-one, when the queued records hold it all.
+`streamscope_proxy_mcp_operation_duration_seconds{mcp_method, error_type}` times MCP methods through
+the final answer. The error types are `none`, `jsonrpc_error`, `tool_error`, `upstream`, `timeout`,
+`refused` and `cancelled`. A notification channel counts at close but neither duration histogram times
+it. The client decides how long to listen.
 
-An event an MCP server sends on its own over a long-lived stream holds up no request, so in either
-mode one that finds the queue full is dropped and counted. The buffer itself is capped in either
-mode (`EDGE_OUTBOX_MAX_MB`; past it the oldest records go, see the database outage note). Set
-`open` where serving without waiting matters more than a complete audit trail; a rising held count
-under `closed`, or drop count under `open`, says the gateway needs more CPU or another replica.
+Upstream latency and time to first token exclude cache hits and inline exchanges sent only for
+analysis. This gateway did not forward them.
 
-**A gateway that cannot reach the console keeps serving** the configuration it last received. A
-gateway restarted during the outage starts from the copy it saved on disk and logs that it does —
-on the VM appliance and Docker, and on Kubernetes when a gateway container restarts inside its pod
-(a new pod is not ready until the console answers). Each failed attempt to reach the console logs a
-warning. Changes made in the console meanwhile — a revoked key, a removed provider — reach the
-gateway only when the console answers again.
+**Dispatch wait.** `streamscope_proxy_dispatch_wait_seconds{outcome}` records the wait when the
+gateway decides whether to send a request to a capacity-limited endpoint. A caller that disconnects
+before the decision has no observation.
 
-`streamscope_proxy_config_synced_timestamp_seconds` is the Unix time the console last had nothing
-newer to send the gateway; it is `0` from a start until the first time it does. Alert
-on `time() - streamscope_proxy_config_synced_timestamp_seconds > 300` (stale, or never current since
-the start) with a `for:` longer than your gateways take to become ready, so a normal start does not
-fire it. A configuration change the gateway cannot read is refused and logged as an error, and
-does not hold the metric back.
+| Outcome | What the wait means |
+|---|---|
+| `dispatched` | Time until a slot became available. Zero means immediate dispatch. The lowest bucket shows how many requests had little or no wait. |
+| `refused` | Time before refusal. A class that cannot queue has zero wait. Check `streamscope_proxy_dispatch_refused_total{reason}`. |
+
+If the 95th percentile for `dispatched` rises, the queue is growing. Add capacity or raise the
+concurrency limit if the engine has room.
+
+**Check unapplied configuration.** `streamscope_proxy_config_refused_bodies_total` should stay at
+zero. It counts unreadable organisation or platform updates. The gateway skips them, logs which one
+failed and tells the console.
+
+`streamscope_proxy_config_restart_pending` is `1` when the latest **Settings → System** values differ
+from the startup settings. Restart the gateway to apply them.
+
+**MCP notification streams.** `streamscope_proxy_mcp_listener_reconnects_total{result}` counts
+connections when they end. The gateway retries after an increasing delay of up to 30 seconds, except
+when the server offers no stream.
+
+| Result | What to check |
+|---|---|
+| `ended` | The connection closed normally. |
+| `failed` | Check for a refused, unreachable or broken server connection. |
+| `egress_refused` | Check the platform egress list for the server address. |
+| `settled_unsupported` | The server offers no stream. The gateway stops retrying. |
+
+**Web tools.** `streamscope_proxy_web_operations_total{operation, result}` counts each `search` or
+`fetch` once, whether a Web MCP client or a model tool initiated it. The result is `ok` or the audit
+category.
+
+| Result | Meaning |
+|---|---|
+| `bot_challenge` | The site returned a bot check instead of the page. |
+| `url_filter_denied` or `ssrf_refused` | The URL or address was blocked. |
+| `oversized` or `fetch_memory_exceeded` | The page was too large. |
+| `fetch_memory_busy` | Other fetches used the budget. Review `WEB_FETCH_MEMORY_MIB` if this rises. |
+| `upstream_error`, `rate_limited`, `transport_error` or `config_missing` | Check the service response, limits, connection or configuration respectively. |
+
+**When the admin API boots degraded.** If startup fails while the database is reachable, check
+`/ready` and the admin API log. A failed migration is a common cause. Requests return HTTP 503 with
+`error.code` set to `migration_failed`. The `/health` endpoint still returns HTTP 200.
+On Kubernetes, [the startup probe](#step-4--verify-the-install) can restart the container
+even while `/health` succeeds.
+
+Metrics still show build and process information. Database-dependent series are absent until normal
+startup. Alert on `max(streamscope_admin_degraded) > 0` for a few minutes. The value is `1` during
+degraded startup and `0` after normal startup.
+
+**Database connection wait.** `streamscope_admin_db_pool_acquire_seconds{pool}` measures how long the
+admin API waits for a connection. The `tenant` pool handles organisation requests and gateway audit
+delivery. The `global` pool handles sign-in, configuration sync and platform tables.
+
+A healthy pool usually responds in about a millisecond. Each increase in
+`streamscope_admin_db_pool_acquire_timeouts_total{pool}` means a request failed. Check database
+reachability. If the 95th percentile rises while `streamscope_admin_db_pool_connections` is at its
+maximum, look for slow queries holding connections. If load is too high, add a replica where
+supported.
+
+**Sign-in attempts.** `streamscope_admin_auth_attempts_total{method, result}` counts each attempt
+without identifying the user, address or organisation.
+
+| Method | What counts |
+|---|---|
+| `console_password`, `portal_password` | Password attempts in each interface |
+| `oidc`, `claim_exchange` | Completed provider sign-in or trusted header or claim exchange |
+| `automation_key` | Every request presenting an `ak-` key |
+| `cli_token`, `mcp_token` | OAuth token requests and refreshes. Devices still waiting for a user do not count. |
+
+Compare successful attempts (`ok`) with `refused` (invalid, unknown, revoked or expired credentials or
+malformed requests) and `rate_limited` (address or account limits before verification). Rising
+refusals with steady successes can indicate guessing. A rise in `error` points to an unavailable
+database or identity provider.
+
+**Background workers.** At scrape time the admin API checks `streamscope_admin_leader_held{lock}`
+against the database at most once every few seconds. If the session dies, the old replica reports `0`
+as its run ends. Only one replica reports ownership.
+
+`streamscope_admin_worker_interval_seconds{lock}` gives each worker's chosen delay before its next
+run. Compare it with the time since `max(streamscope_admin_leader_last_release_timestamp_seconds)`.
+Several missed intervals suggest a [stalled worker](#streamscopeworkerstalled).
+
+**Analysis backlog.** Use `max` for both `streamscope_admin_agent_backlog_sessions` and
+`…_agent_backlog_oldest_seconds`. These show sessions the slowest active expert has yet to read and
+the oldest wait. Only enabled organisations inside their run window count, up to 10,000 sessions each.
+The check runs at most every 30 seconds. A timeout leaves the series absent.
+
+A session normally waits through its organisation's cooldown and up to one interval. Age alone
+triggers no alert. If it grows beyond the interval, check
+`streamscope_admin_agent_calls_total{result}`. Results include `ok`, `refused`, `model_unavailable`
+and `failed`. A rise in the last two suggests the agent cannot reach its judge model. See
+[StreamscopeAgentCallsFailing](#streamscopeagentcallsfailing).
+
+For notifications, compare `delivered` and `failed` in
+`streamscope_admin_notifications_dispatched_total{result}`.
+
+**Check memory per user and session.** Use these gauges before increasing gateway memory.
+
+| Gauge | What it tracks |
+|---|---|
+| `streamscope_proxy_session_detector_held_bytes`, `…_turns` and `…_users` | Recent conversation turns within the session tracking limit |
+| `streamscope_proxy_usage_counters{map}` | Budget and rate counters |
+| `streamscope_proxy_mcp_sessions` and `…_mcp_upstream_sessions` | Client sessions and the upstream sessions behind them |
+| `…_mcp_upstream_handshakes`, `…_mcp_upstream_eras` and `…_mcp_upstream_listeners` | Upstream connections, protocol versions and notification streams |
+
+**MCP limits.** `MCP_SESSION_MAX_ENTRIES` defaults to 65,536. Client sessions, upstream protocol
+versions and client log levels each have this limit. Entries use a few hundred bytes each. One
+organisation can use at most half of each limit.
+
+The gateway's own upstream connections use 2–4 KB each. Their default allowance is 64 MB, a quarter of
+the entry setting in 4 KB units. Responses over 4 KB use several units. Above 64 KB the gateway uses
+the connection for the request without keeping it.
+
+Upstream sessions tied to a client cost about 230 bytes per upstream. They have no separate cap and
+last while the client session is held or in use. Notification streams have their own limit. The
+gateway logs when it reaches it.
+
+`streamscope_proxy_mcp_session_cap_drops_total{map}` counts entries refused at the overall or
+organisation limit. Calls still succeed but can slow down. A log level may be lost. Calls from a
+client whose session was refused can reach the server without the negotiated protocol version.
+
+Idle entries expire after `MCP_SESSION_IDLE_TTL_SECS` (30 minutes by default). If drops keep rising,
+increase the cap under **Settings → System** and restart each gateway.
+
+For audit delivery, compare `streamscope_proxy_outbox_shipped_records_total` (records acknowledged by
+the console) with `streamscope_proxy_pending_audit_records` to see whether the backlog is shrinking.
+
+**When audit records arrive faster than the disk can store them.** Each gateway queues records in
+memory before writing them to a local disk buffer. The console receives them from disk. During a
+console outage, disk writes continue and the buffer fills.
+
+If traffic exceeds disk write capacity, the memory queue fills first. `AUDIT_CHANNEL_CAPACITY`
+defaults to 1,000 per record type. Choose `AUDIT_FAIL_MODE` in **Settings → System** and restart each
+gateway. Unrecognised values use `closed`.
+- **`closed` (default).** Each new request waits for queue space. No record for that request is lost
+  before the disk buffer. `streamscope_proxy_audit_held_requests_total` counts held requests. If the
+  disk stops responding, the gateway stops serving.
+- **`open`.** Requests do not wait for queue space. The gateway drops records that find the queue
+  full. `streamscope_proxy_audit_dropped_records_total` counts each loss. The gateway logs an error at
+  most once a minute.
+
+In both modes, queued model records count against request memory until written to disk. If the
+remaining budget cannot hold a new request, the gateway returns HTTP 429
+([StreamscopeRequestMemoryRefusals](#streamscoperequestmemoryrefusals)). Even in `open` mode, a
+stalled disk can leave no memory for any new model request.
+
+In either mode, unsolicited MCP stream events that reach a full queue are dropped and counted. The
+disk buffer also has a ceiling (`EDGE_OUTBOX_MAX_MB`). Beyond it the oldest records are lost.
+
+**Requests without a valid key.** Anyone who can reach the gateway can send these, so they must not push
+other records out. Each gateway records the first 600 of them, then one a second, and logs a warning.
+All are refused, and `streamscope_proxy_request_outcomes_total` counts every one. To stop a large flood
+before it uses gateway CPU, limit requests by source address in your load balancer or firewall.
+
+Choose `open` only if serving without waiting matters more than a complete audit trail. If held
+requests rise under `closed` or drops rise under `open`, review gateway CPU and replica capacity.
+
+**If the console becomes unreachable**, gateways keep serving the last configuration they received.
+Revocations and provider removals take effect only after contact resumes. Each failed contact logs a
+warning.
+
+VM and Docker gateways can restart from the saved copy on disk. A Kubernetes container can do the same
+inside its existing pod. A new pod waits for the console before becoming ready. The gateway logs when
+it uses its saved copy.
+
+`streamscope_proxy_config_synced_timestamp_seconds` records the Unix time when the console last had no
+newer configuration to send. It starts at `0`. Alert on
+`time() - streamscope_proxy_config_synced_timestamp_seconds > 300`. Set `for:` longer than
+normal startup to avoid false alarms.
+
+A rejected configuration does not stop this timestamp advancing. Check the gateway log and refusal
+counter separately.
 
 #### Alert rules, Grafana dashboards, Kibana alerting and Zabbix templates
 
-**The dashboards.** Kibana, Grafana and Zabbix get the same three views:
+**Choose a dashboard.** Kibana, Grafana and Zabbix offer three views.
 
-- **Essential** answers one question, *does something need action now?* Eight tiles, each with its
-  limit written on it, turn red at the limit of a critical alert; amber is an early sign below it.
-  A tile reads its value now, without the hold an alert waits through before it fires. The tiles:
-  gateways reporting, server errors the gateway causes and requests it slows over the last hour
-  (the two objectives below; red at the fast-burn alert's limit, 14.4 times the budget), audit records lost in the last 10 minutes, the fullest audit buffer, the oldest
-  gateway configuration, the control plane, and database connection waits that timed out (amber
-  only: its alert is a warning). Under them, requests by result (OK, client error,
-  provider error, gateway error) and latency (gateway overhead p99, time to first token p95). A
-  number that is only a count is not on it. On Zabbix it is the first page of each template's
-  dashboard, for one replica: the gateway's six tiles (with *Metrics arriving* for that host, amber
-  when its metrics stop, in place of the fleet count), and the control plane's own state, its
-  database waits and *Gateways not in sync*.
-- **Gateway** groups its charts by question: *Traffic & errors* (with *Failures by kind*: access,
-  limits & load, request refused, provider, other), *Latency & queueing*, *Providers*,
-  *Audit & sync*, *Tools* (MCP and web) and *Resources*.
-- **Control plane**: admin API traffic, database, gateway fleet, background workers and resources.
+- **Essential** helps you decide whether to act now. Each tile shows its current value and threshold.
+  Amber gives early warning. Red marks a critical threshold. The tile changes immediately, before the
+  alert's waiting period ends.
 
-Everywhere, a colour on a tile means a status: a tile that is only a count is neutral.
+  The eight tiles cover reporting gateways, gateway server errors and slow requests over the last
+  hour, audit losses in the last 10 minutes, the fullest audit buffer, the oldest configuration,
+  control plane health and database connection timeouts. The two request tiles turn red at 14.4 times
+  the sustainable error rate. Database timeouts only turn amber.
 
-Beside the catalog and the Kibana dashboards, the product's monitoring documentation publishes:
+  Below the tiles, compare successful requests with client, provider and gateway errors. Check gateway
+  overhead at p99 and time to first token at p95.
 
-- **Prometheus rules** (`prometheus/rules.yaml`): recording rules and alerts, each alert with a
-  `severity` (`critical` pages, `warning` opens a ticket) and a `runbook_url` pointing at its
-  section below. Load the file with `rule_files:` in `prometheus.yml`. Its unit tests
-  (`prometheus/tests.yaml`) show each alert firing and staying silent; run them with the
-  Prometheus image's own tool: `docker run --rm -v "$PWD":/w -w /w --entrypoint promtool
-  prom/prometheus:v3.16.0 test rules tests.yaml`.
-- **Grafana dashboards** (`grafana/`): the same Essential, Gateway and Control plane dashboards for a
-  Prometheus data source. Import each JSON file (**Dashboards → New → Import**); each has a data
-  source, and the Gateway and Control plane dashboards a **Service** (`job`) and a **Replica**
-  (`instance`) control; Essential covers every service and replica. Two Essential tiles (server
-  errors, requests slowed) read the recording rules below, so load them too. Grafana 10.4 or later.
-- **Kibana alerting rules** (`kibana/alert-rules.json`) for critical conditions — audit records
-  lost, a degraded admin API, stale gateway configuration, the gateway's own server errors — as
-  Elasticsearch query rules in ES|QL. Saved Objects import would bring a rule in disabled;
-  `kibana/install-rules.py` creates them enabled through Kibana's alerting API and updates them on
-  a later run (`KIBANA_API_KEY=… python3 install-rules.py --kibana https://<kibana>`), keeping the actions
-  you add to them in Kibana.
-- **Zabbix templates** (`zabbix/streamscope-templates.yaml`): a template per service, linked to one
-  host per replica, with the same Essential page and grouped detail pages as a template dashboard and
-  triggers for the Streamscope alerts above (each tagged with the alert's name and linking its
-  section below; for PostgreSQL, use Zabbix's own PostgreSQL templates).
-  Import the file in **Data collection → Templates → Import**, then set each host's
-  `{$STREAMSCOPE.METRICS.URL}` to its replica's metrics address, and put the admin API hosts of one
-  deployment in their own host group (`{$STREAMSCOPE.FLEET.GROUP}`, by default `Streamscope AI`).
-  Zabbix 7.0 or later; `zabbix/README.md` has the details. On Kubernetes, prefer the Grafana
-  dashboards and Prometheus rules: a host per replica does not follow pods.
+  Zabbix shows Essential first for each replica. The gateway template has six tiles. **Metrics
+  arriving** replaces the fleet count and turns amber when data stops. The control plane template
+  shows its state, database waits and **Gateways not in sync**.
+- **Gateway** helps you investigate traffic, errors, latency, queues, providers, audit, sync, MCP, web
+  tools and resources. **Failures by kind** groups access failures, limits and load, refused requests,
+  provider failures and other causes.
+- **Control plane** shows admin API traffic, database health, gateway replicas, background workers and
+  resources.
 
-On **Kubernetes** the chart renders the rules as a `PrometheusRule`
-(`metrics.prometheusRule.enabled`, with the labels your Prometheus selects rules by in
-`metrics.prometheusRule.labels`) and the dashboards as ConfigMaps for Grafana's dashboard sidecar
-(`metrics.grafanaDashboards.enabled`; `labels` defaults to `grafana_dashboard: "1"`).
+Across all dashboards, colour indicates status. Simple counts stay neutral and do not appear on
+Essential.
 
-**Service-level objectives.** Two objectives are watched with multi-window, multi-burn-rate alerts:
-an alert fires when the error budget is being spent at 14.4 times the sustainable rate over the last
-hour and five minutes (`…BurnFast`, critical), 6 times over six hours and thirty minutes
-(`…BurnMedium`, critical), or at the sustainable rate over three days and six hours (`…BurnSlow`,
-warning). The short window lets an alert end soon after the problem does.
+**Set up your monitoring tools.** The monitoring documentation includes the following files alongside
+the catalogue and Kibana dashboards.
 
-- **Availability**: at most 0.1 % of the requests a gateway ends may be its own server errors —
-  `request_outcomes_total` with `origin="gateway"` and `class="5xx"`. A refusal the gateway owes a
-  client (a bad key, a rate limit, a budget, a policy block) and an error of the provider or the
-  client spend no budget.
-- **Overhead**: 99 % of requests spend at most 65.5 ms in the gateway itself
-  (`overhead_seconds`, provider time excluded).
+- **Prometheus.** Add `prometheus/rules.yaml` to `rule_files:` in `prometheus.yml`. It includes
+  recording rules and alerts. Each alert has a `runbook_url` linking to the instructions below. Use
+  `severity` to page for `critical` alerts and open tickets for `warning` alerts. The cases in
+  `prometheus/tests.yaml` show when each alert should fire or remain silent. Run them with
+  `docker run --rm -v "$PWD":/w -w /w --entrypoint promtool prom/prometheus:v3.16.0 test rules tests.yaml`.
+- **Grafana 10.4 or later.** Import each JSON file from `grafana/` under **Dashboards → New → Import**
+  and select a Prometheus data source. Filter Gateway and Control plane by **Service** (`job`) and
+  **Replica** (`instance`). Essential covers all services and replicas. Load the recording rules below
+  for its server error and slow request tiles.
+- **Kibana.** `kibana/alert-rules.json` contains ES|QL rules for lost audit records, degraded admin
+  API startup, stale configuration and gateway server errors. Saved Objects imports rules disabled.
+  Use `kibana/install-rules.py` to enable them through the alerting API
+  (`KIBANA_API_KEY=… python3 install-rules.py --kibana https://<kibana>`). Rerunning the
+  script updates rules and keeps your Kibana actions.
+- **Zabbix 7.0 or later.** Import `zabbix/streamscope-templates.yaml` under **Data collection →
+  Templates → Import**. Link the service template to one host per replica. Set
+  `{$STREAMSCOPE.METRICS.URL}` to that replica's metrics address. Group the admin API hosts for one
+  deployment under `{$STREAMSCOPE.FLEET.GROUP}` (default `Streamscope AI`).
 
-Recording rules `streamscope:gateway_availability_errors:ratio_rate<window>` and
-`streamscope:gateway_overhead_slow:ratio_rate<window>` hold the error ratios per `job`; chart them
-to see how much budget is left.
+  Each template includes Essential and the detailed dashboards. Triggers carry the alert name and a
+  link to the instructions below. Use the Zabbix PostgreSQL templates for the database. See
+  `zabbix/README.md`. For Kubernetes, prefer Grafana and Prometheus because static Zabbix hosts do not
+  follow replacement pods.
+
+**Kubernetes.** Set `metrics.prometheusRule.enabled` to create a `PrometheusRule`. Supply the labels
+your Prometheus selects in `metrics.prometheusRule.labels`. For Grafana's dashboard sidecar, set
+`metrics.grafanaDashboards.enabled`. The chart creates ConfigMaps with `labels` defaulting to
+`grafana_dashboard: "1"`.
+
+**Service-level objectives.** Each objective allows a small share of requests to miss the target. This
+is the error budget. An alert compares how quickly you spend it over two windows. Both must exceed the
+threshold. The shorter window lets the alert clear soon after recovery.
+
+| Alert suffix | Rate relative to the sustainable rate | Windows | Severity |
+|---|---|---|---|
+| `…BurnFast` | 14.4 times | 1 hour and 5 minutes | Critical |
+| `…BurnMedium` | 6 times | 6 hours and 30 minutes | Critical |
+| `…BurnSlow` | 1 time | 3 days and 6 hours | Warning |
+
+- **Availability.** At most 0.1% of completed requests may be gateway server errors. Count
+  `request_outcomes_total` with `origin="gateway"` and `class="5xx"`. Client and provider errors,
+  invalid keys, rate limits, budgets and policy blocks do not consume this budget.
+- **Overhead.** For 99% of requests, gateway processing should take at most 65.5 ms.
+  `overhead_seconds` excludes provider time.
+
+Chart `streamscope:gateway_availability_errors:ratio_rate<window>` and
+`streamscope:gateway_overhead_slow:ratio_rate<window>` by `job` to track the two error ratios.
+
+#### Find an alert
+
+Use the part of the alert name after `Streamscope`. For example, for
+`StreamscopeConfigSyncStale`, select **ConfigSyncStale**. Alerts with several severity
+levels share the same instructions.
+
+| Area | Alert |
+|---|---|
+| Availability and latency | [GatewayAvailabilityBurn](#streamscopegatewayavailabilityburn), [GatewayOverheadBurn](#streamscopegatewayoverheadburn) |
+| Audit delivery | [AuditRecordsLost](#streamscopeauditrecordslost), [AuditOutboxNearCeiling](#streamscopeauditoutboxnearceiling), [AuditOutboxNotDraining](#streamscopeauditoutboxnotdraining) |
+| Gateway configuration | [ConfigSyncStale](#streamscopeconfigsyncstale), [ConfigRefused](#streamscopeconfigrefused), [ConfigRestartPending](#streamscopeconfigrestartpending) |
+| Providers and queues | [UpstreamBreakersOpen](#streamscopeupstreambreakersopen), [DispatchRefusalsRising](#streamscopedispatchrefusalsrising), [DispatchWaitHigh](#streamscopedispatchwaithigh), [EngineQuiet](#streamscopeenginequiet) |
+| Sessions, requests and tools | [McpSessionCapDrops](#streamscopemcpsessioncapdrops), [RequestMemoryRefusals](#streamscoperequestmemoryrefusals), [WebFetchMemoryRefusals](#streamscopewebfetchmemoryrefusals), [VendorChannelUnmatched](#streamscopevendorchannelunmatched) |
+| Resources and monitoring | [MemoryNearLimit](#streamscopememorynearlimit), [ProcessRestarting](#streamscopeprocessrestarting), [MetricsAbsent](#streamscopemetricsabsent) |
+| Control plane and sign-in | [AdminDegraded](#streamscopeadmindegraded), [AdminServerErrors](#streamscopeadminservererrors), [SignInFailuresHigh](#streamscopesigninfailureshigh), [SignInErrors](#streamscopesigninerrors), [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts) |
+| Audit ingestion and gateway sync | [EdgeIngestRejected](#streamscopeedgeingestrejected), [GatewaysNotSynced](#streamscopegatewaysnotsynced) |
+| Workers and notifications | [WorkerStalled](#streamscopeworkerstalled), [AgentCallsFailing](#streamscopeagentcallsfailing), [NotificationsFailing](#streamscopenotificationsfailing) |
 
 ##### StreamscopeGatewayAvailabilityBurn
 
-The gateways answer too many requests with their own server errors (`…BurnFast`, `…BurnMedium`,
-`…BurnSlow`; the Kibana rule "gateway server errors above 1 %" watches the same share). On the
-Gateway dashboard, **Why requests failed** names the reason: `internal` or `unclassified` — read the
-gateway's log; `shed`, `queue_timeout`, `gateway_saturated` — capacity (see
-StreamscopeDispatchRefusalsRising); `shutting_down` during a deploy is expected and short.
+The gateway's own server errors are consuming the availability budget (`…BurnFast`, `…BurnMedium` or
+`…BurnSlow`). Kibana's “gateway server errors above 1 %” rule measures the same share.
+
+Open **Gateway → Why requests failed**.
+
+| Reason | Next check |
+|---|---|
+| `internal` or `unclassified` | Read the gateway log. |
+| `shed`, `queue_timeout` or `gateway_saturated` | Check [dispatch capacity](#streamscopedispatchrefusalsrising). |
+| `shutting_down` | A short increase during deployment is expected. Check that it ends. |
 
 ##### StreamscopeGatewayOverheadBurn
 
-Requests spend more than 65.5 ms in the gateway itself. Check the gateway's CPU against its limit
-and the dispatch queue; a policy that scans large requests (guardrails, transforms) adds its time
-here. Add CPU or a replica.
+Too many requests spend over 65.5 ms in the gateway. Compare CPU use with the limit and check the
+dispatch queue. Guardrails and transforms that scan large requests add processing time. Increase CPU
+or add a replica if needed.
 
 ##### StreamscopeAuditRecordsLost
 
-Audit records were evicted at the gateway's audit buffer ceiling (`EDGE_OUTBOX_MAX_MB`) or dropped
-with `AUDIT_FAIL_MODE=open`; they never reach the console. Find why the buffer could not drain
-(StreamscopeAuditOutboxNotDraining) or why the queue in front of it filled (the gateway's CPU and
-disk), then raise the ceiling or add a replica.
+**These records will never reach the console.** Check whether the disk buffer reached
+`EDGE_OUTBOX_MAX_MB` or the memory queue dropped records under `AUDIT_FAIL_MODE=open`. For disk
+evictions, [check delivery](#streamscopeauditoutboxnotdraining). For a full queue, check gateway CPU
+and disk performance. Increase the buffer limit or add a replica as appropriate.
 
 ##### StreamscopeAuditOutboxNearCeiling
 
-The audit buffer is over 80 % (warning) or 95 % (`StreamscopeAuditOutboxFull`, critical) of its
-ceiling; past it the oldest records are evicted. The console is unreachable or slow to answer — see
-StreamscopeAuditOutboxNotDraining.
+The disk buffer has exceeded 80% for 10 minutes (warning) or 95% for 5 minutes
+(`StreamscopeAuditOutboxFull`, critical). Once full, it loses the oldest records first. Check for a
+slow or unreachable console using
+[StreamscopeAuditOutboxNotDraining](#streamscopeauditoutboxnotdraining).
 
 ##### StreamscopeAuditOutboxNotDraining
 
-Records have waited in a gateway's buffer for 20 minutes while the console answered for none. Check
-that the admin API is up (StreamscopeAdminDegraded, StreamscopeMetricsAbsent) and reachable from the
-gateway — the gateway logs each failed attempt — and that the console is not refusing every share
-(StreamscopeEdgeIngestRejected).
+The gateway has had pending records and no acknowledgements for 20 minutes. Check [admin API
+health](#streamscopeadmindegraded) and [metrics](#streamscopemetricsabsent). Read the gateway log for
+failed connections. If the console responds, check for [rejected audit
+data](#streamscopeedgeingestrejected).
 
 ##### StreamscopeConfigSyncStale
 
-A gateway has not held everything the console has for it for over 5 minutes, or not since it
-started: revoked keys and removed providers may still be served. Check that the admin API is up and
-reachable from the gateway; a configuration change the gateway cannot read is logged as an error.
+The gateway has been out of date for over five minutes or has never caught up since startup. It may
+still accept revoked keys or route to removed providers. Check admin API availability and connectivity
+from the gateway. Look for unreadable configuration in the gateway log.
 
 ##### StreamscopeConfigRefused
 
-A gateway refused configuration the console sent because it could not read it; what it carries is
-not applied on that gateway. The gateway logs the refusal; a gateway older than the admin API
-(during a rolling upgrade) is the usual cause, and finishing the upgrade ends it.
+The gateway could not read an update and skipped it. Check its log and compare versions. During a
+rolling upgrade the gateway may still be older than the admin API. Complete the upgrade and check that
+refusals stop.
 
 ##### StreamscopeConfigRestartPending
 
-Central settings changed in **Settings → System** since a gateway started; they take effect only
-when it restarts. Restart the gateway (`ssai-stow restart proxy` on the VM and Docker, a rollout on
-Kubernetes) when convenient.
+A gateway still uses its startup values after a change in **Settings → System**. Schedule a restart to
+apply the change. Use `ssai-stow restart proxy` on VM or Docker and a rollout on Kubernetes.
 
 ##### StreamscopeUpstreamBreakersOpen
 
-A gateway has taken upstream targets out of rotation after repeated failures. The console's server
-pages and notifications name them; check the provider's status or the inference server.
+Repeated failures caused the gateway to stop sending traffic to some targets. Find their names on the
+console's server pages or in notifications. Check the provider's status or your inference server.
 
 ##### StreamscopeDispatchRefusalsRising
 
-More than 5 % of model requests are refused for capacity: every endpoint that could serve them is
-busy. Add capacity behind the busy servers, raise their in-flight limits if the engines have room,
-or lower the load.
+For 10 minutes, dispatch refusals excluding shutdown have exceeded 5% of incoming model and media
+traffic. Check which endpoints are busy. Add capacity, reduce load or raise concurrency limits if the
+engines have room.
 
 ##### StreamscopeDispatchWaitHigh
 
-The slowest 5 % of the requests the dispatch gate sent upstream waited more than 30 seconds for a
-free slot, for 15 minutes. Requests are being held, not refused yet (see
-StreamscopeDispatchRefusalsRising): add capacity behind the busy servers, raise their in-flight
-limits if the engines have room, or lower the load. The Gateway dashboard's **Time at the gate**
-shows the wait.
+For 15 minutes, the 95th percentile wait for dispatched requests has exceeded 30 seconds. Check **Time
+at the gate** on the Gateway dashboard. These requests eventually reached an endpoint. Check
+[refusals](#streamscopedispatchrefusalsrising) separately. Add capacity, raise concurrency if the
+engines have room or reduce load.
 
 ##### StreamscopeEngineQuiet
 
-A gateway reads no fresh load from an inference engine it is configured to read, so the engine's
-waiting-queue bound is not applied. Check that the engine's metrics endpoint answers from the
-gateway.
+The gateway has no fresh load readings from an engine it monitors. It cannot apply that engine's
+waiting queue limit. Check that the gateway can reach the engine's metrics endpoint and receives a
+response.
 
 ##### StreamscopeMcpSessionCapDrops
 
-An MCP session map is full (`MCP_SESSION_MAX_ENTRIES`, see above): calls still succeed, some slower.
-Raise the limit in **Settings → System**; each gateway reads it when it restarts.
+An MCP session map reached `MCP_SESSION_MAX_ENTRIES`. Calls can still succeed but may take longer.
+Increase the cap in **Settings → System** and restart each gateway to apply it.
 
 ##### StreamscopeRequestMemoryRefusals
 
-Requests are refused because the requests in flight, and the audit records of answered requests
-still waiting to be written to the gateway's audit buffer, hold the whole request memory budget
-(`busy`, answered 429 with `Retry-After`, which clients retry) or because a body alone needs more
-than the budget (`exceeded`, answered 413). See **Request memory** above: raise the gateway's memory
-limit or run more replicas; refusals that come with held requests
-(`streamscope_proxy_audit_held_requests_total` rising, under `closed`) mean the gateway's disk
-writes its audit buffer too slowly for the load; lower `MAX_BODY_SIZE_BYTES` if the large bodies are
-not wanted.
+Check the refusal reason. The alert counts more than five refusals for a reason in 15 minutes.
+
+| Reason | What happened | What to do |
+|---|---|---|
+| `busy` (HTTP 429 with `Retry-After`) | Active requests and queued audit records leave too little memory. | Allow retries. Raise gateway memory or add replicas. |
+| `exceeded` (HTTP 413) | A single body requires too much memory. | Reduce the request or increase gateway memory. Extra replicas cannot fit a larger request on one gateway. |
+
+If `streamscope_proxy_audit_held_requests_total` rises in `closed` mode, disk writes cannot keep up.
+Check disk throughput. Lower `MAX_BODY_SIZE_BYTES` if you want to exclude large requests.
 
 ##### StreamscopeWebFetchMemoryRefusals
 
-Built-in web fetches are refused because the fetch memory budget (`WEB_FETCH_MEMORY_MIB`) is busy
-(`busy`) or smaller than a page (`exceeded`). Raise the budget, within the gateway's memory limit.
+Check `WEB_FETCH_MEMORY_MIB`. With `busy`, other fetches hold the available memory. With `exceeded`,
+one page is too large. Increase the budget only within the gateway's memory limit.
 
 ##### StreamscopeVendorChannelUnmatched
 
-A client signed in to its own vendor (Codex with a ChatGPT sign-in) sent the gateway's vendor side
-channel a call the gateway does not list. The gateway refused it with 403, so nothing reached the
-vendor, but the client may be missing something it expected: usually a new client release that
-calls its vendor for something new. The gateway's log names the path (`vendor channel: a call no
-rule lists was refused`, the key redacted) and the tenant. Nothing needs changing on the install;
-report the path and the client's version to the Streamscope AI project, which decides
-whether a future release relays, answers or keeps refusing it.
+A client using its own vendor sign-in, such as Codex with ChatGPT, requested an unlisted vendor path.
+The gateway returned HTTP 403. Nothing reached the vendor. A new client version may rely on the
+blocked operation.
+
+Search the gateway log for `vendor channel: a call no rule lists was refused`. It
+includes the path and tenant and redacts the key. Report the path and client version to the
+Streamscope AI project. You need no installation change. The project decides whether a future release
+will relay, answer or refuse the request.
 
 ##### StreamscopeMemoryNearLimit
 
-A gateway (`StreamscopeGatewayMemoryNearLimit`) or admin API (`StreamscopeAdminMemoryNearLimit`)
-uses over 90 % of its container's memory limit; past it the container is killed. Raise the limit,
-or add a replica; the gateway's per-user and per-session gauges above say what it holds.
+A gateway (`StreamscopeGatewayMemoryNearLimit`) or admin API (`StreamscopeAdminMemoryNearLimit`) has
+used over 90% of its container memory limit for 10 minutes. Exceeding the limit can terminate the
+container. Check the gateway's user and session gauges. Increase memory or add a replica.
 
 ##### StreamscopeProcessRestarting
 
-A gateway or admin API process started again at least twice in an hour. Read its log and, on
-Kubernetes, the pod's last state (`OOMKilled`, a failed liveness probe).
+A gateway or admin API process restarted at least twice in an hour. Read the service log. On
+Kubernetes, check the pod's last state for `OOMKilled` or a failed liveness probe.
 
 ##### StreamscopeMetricsAbsent
 
-Prometheus has scraped no gateway (`StreamscopeGatewayMetricsAbsent`) or no admin API
-(`StreamscopeAdminMetricsAbsent`) for 10 minutes: every replica is down, or the scrape is not
-configured or is refused (`METRICS_ALLOW` on the VM and Docker, `metrics.scrapeNamespaceSelector`
-on Kubernetes). The Zabbix trigger reads one replica: Zabbix has read nothing from that host's
-metrics address for 10 minutes, because the replica is down, the address is wrong, or the address
-refuses the Zabbix server or proxy (`METRICS_ALLOW`).
+| Monitor | What the last 10 minutes tell you | What to check |
+|---|---|---|
+| Prometheus | No gateway (`StreamscopeGatewayMetricsAbsent`) or no admin API (`StreamscopeAdminMetricsAbsent`) reported metrics. | Check all replicas and the scrape configuration. Verify `METRICS_ALLOW` on VM and Docker or `metrics.scrapeNamespaceSelector` on Kubernetes. |
+| Zabbix | One replica stopped reporting. | Check that host, its metrics URL and whether `METRICS_ALLOW` admits the Zabbix server or proxy. |
 
 ##### StreamscopeAdminDegraded
 
-An admin API replica booted degraded and answers every request `503` (see *When the admin API boots
-degraded* above). Read the reason from its `/ready` answer or its log.
+An admin API replica started in degraded mode. Requests return HTTP 503. Check the `/ready` response
+or the replica log for the failed startup step.
 
 ##### StreamscopeAdminServerErrors
 
-More than 5 % of the admin API's answers are server errors. Read its log; check the database
-(StreamscopeDbPoolAcquireTimeouts).
+For 10 minutes, over 5% of admin API responses have been server errors. Read the API log and check
+[database connection waits](#streamscopedbpoolacquiretimeouts).
 
 ##### StreamscopeSignInFailuresHigh
 
-More than one sign-in attempt a second has been refused or rate-limited for 10 minutes. The Control
-plane dashboard's **Sign-in attempts refused, by method** says which way in; the security audit
-(console) names the accounts. A client retrying a revoked key or token looks the same: find and fix
-it.
+For 10 minutes, more than one attempt per second has been refused or rate-limited. Open **Control
+plane → Sign-in attempts refused, by method**. Identify the accounts in the console security audit.
+Check for a client retrying a revoked key or token before concluding that someone is guessing
+credentials.
 
 ##### StreamscopeSignInErrors
 
-Sign-in attempts failed because they could not be checked: the database (see
-StreamscopeDbPoolAcquireTimeouts) or, for `oidc`, the identity provider did not answer.
+The service could not verify credentials. Check [database
+availability](#streamscopedbpoolacquiretimeouts). For `oidc`, check the identity provider too.
 
 ##### StreamscopeDbPoolAcquireTimeouts
 
-Admin API requests gave up waiting for a database connection, or (`StreamscopeDbPoolExhausted`)
-every connection of the pool has been in use for 10 minutes. See *Database connection wait* above:
-slow queries holding connections, an unreachable database, or more load than the replicas carry.
+Requests timed out waiting for a connection. With `StreamscopeDbPoolExhausted`, every connection has
+been busy for 10 minutes. Check database reachability, queries holding connections and the load per
+replica.
 
 ##### StreamscopeEdgeIngestRejected
 
-The console refused audit shares from the gateways; its notifications name what was refused and why.
+The console rejected audit data from gateways. Read its notifications to identify the rejected data
+and the reason.
 
 ##### StreamscopeGatewaysNotSynced
 
-Fewer gateway replicas hold the current configuration than are live, for 10 minutes. The
-**Platform → Edge Nodes** page of the console (SYSTEM tenant) names the replicas behind.
+For 10 minutes, fewer gateways have the current configuration than are live. Open **Platform → Edge
+Nodes** in the SYSTEM tenant to find the affected replicas.
 
 ##### StreamscopeWorkerStalled
 
-No admin API replica has finished a run of a background worker for three times the wait its loop
-chose (`streamscope_admin_worker_interval_seconds`: the worker's setting — retention
-`RETENTION_CYCLE_INTERVAL_SECS`, the usage janitor `USAGE_JANITOR_INTERVAL_SECS`, the alert
-dispatcher `ALERT_DISPATCH_INTERVAL_SECS` — or, for the analysis agent, the organisations' own
-intervals). A worker with no cadence (the start-up seed sync, and the upgrade check off the VM)
-never fires it, and a process younger than three of a worker's waits does not either. The lock it
-names is on the Control plane dashboard's **Background workers**, beside each worker's wait; read
-the admin API's log for that worker. A worker still running a long pass (a retention purge of a
-large backlog) holds its lock until it ends.
+No admin API replica has completed this worker for three times its chosen interval. Find the lock in
+**Control plane → Background workers**. Compare the displayed wait
+(`streamscope_admin_worker_interval_seconds`) with the admin API log. A long run, such as clearing a
+retention backlog, keeps its lock until it finishes.
+
+| Worker | What determines its interval |
+|---|---|
+| Retention | `RETENTION_CYCLE_INTERVAL_SECS` |
+| Usage cleanup | `USAGE_JANITOR_INTERVAL_SECS` |
+| Alert dispatch | `ALERT_DISPATCH_INTERVAL_SECS` |
+| Analysis agent | Each organisation's configured interval |
+
+The alert excludes processes younger than three intervals and workers without a schedule, including
+startup seed sync and the upgrade check outside the VM.
 
 ##### StreamscopeAgentCallsFailing
 
-Most of the analysis agent's calls to its judge model failed in the last hour, or found the model
-not served. Check the judge model each expert profile names, and that the gateway routes it.
+For 15 minutes, more than half of the previous hour's judge calls have failed or found the model
+unavailable. Check the judge model in each expert profile. Verify that the gateway routes requests to
+it.
 
 ##### StreamscopeNotificationsFailing
 
-Notifications could not be delivered to their channel (email, a webhook, …). Check the channel's
-settings and that its endpoint answers.
+A notification failed to reach its delivery channel in the last 30 minutes. Check the email or webhook
+settings and confirm that the endpoint responds.
 
 #### PostgreSQL metrics
 
-The admin API's own figures are the database signal on every shape: its connection pool against
-its ceiling, how long a request waits for a connection and the waits that timed out, and a degraded
-boot. The database's own metrics depend on the shape:
+On every deployment, start with the admin API metrics. Compare connection pool use with its limit,
+check wait times and timeouts, and look for degraded startup. For database metrics, use the option for
+your deployment.
 
-- **VM appliance and Docker**: the database is internal to the install and exposes no metrics.
-- **Kubernetes, `cnpg`**: every CloudNativePG instance runs a metrics exporter. Set
-  `postgres.cnpg.monitoring.enablePodMonitor: true` (and `podMonitorLabels`, the labels your
-  Prometheus selects by) for a `PodMonitor` that scrapes it.
-- **Kubernetes, `external`** (a managed database): use your provider's monitoring, or run the
-  Prometheus community `postgres_exporter` against the database as a role of its own:
+- **VM and Docker.** The internal database exposes no metrics of its own.
+- **Kubernetes with `cnpg`.** Each CloudNativePG instance runs an exporter. Set
+  `postgres.cnpg.monitoring.enablePodMonitor: true` and configure `podMonitorLabels` to match your
+  Prometheus selector. The resulting `PodMonitor` scrapes the exporter.
+- **Kubernetes with `external`.** Use your provider's monitoring or run the Prometheus community
+  `postgres_exporter` with its own database role. Create that role as follows.
 
   ```sql
   CREATE ROLE streamscope_monitor LOGIN PASSWORD '<strong-password>';
   GRANT pg_monitor TO streamscope_monitor;
   ```
 
-  and point the exporter at it (`DATA_SOURCE_URI=<host>:5432/streamscope`,
-  `DATA_SOURCE_USER=streamscope_monitor`, `DATA_SOURCE_PASS_FILE` holding the password), scraped
-  beside the services.
+  Point the exporter at the database with `DATA_SOURCE_URI=<host>:5432/streamscope` and
+  `DATA_SOURCE_USER=streamscope_monitor`. Supply the password through `DATA_SOURCE_PASS_FILE`. Scrape
+  the exporter alongside the services.
 
 ##### PostgreSQL alerts
 
-`rules.yaml` holds two groups for these exporters, silent without them:
-`streamscope-postgres-cloudnativepg` (`cnpg_*` metrics: an instance down, connections over 80 % of
-`max_connections`, a replica more than 30 s behind, WAL archiving failing, transaction ID age past
-one billion) and `streamscope-postgres-exporter` (`pg_*` metrics: the database unreachable,
-connections over 80 % of `max_connections`, deadlocks). A replica behind or archiving failing puts
-recovery at risk: see the CloudNativePG documentation for the cluster's state; connections near
-the limit with the admin API's pool at its ceiling mean more replicas than the database allows.
+The two groups in `rules.yaml` stay silent without their exporters.
+
+| Rule group | Metrics | What triggers an alert |
+|---|---|---|
+| `streamscope-postgres-cloudnativepg` | `cnpg_*` | An instance is down, connections exceed 80% of `max_connections`, replication lag exceeds 30 seconds, WAL archiving fails or transaction ID age exceeds one billion. |
+| `streamscope-postgres-exporter` | `pg_*` | The database is unreachable, connections exceed 80% of `max_connections` or deadlocks occur. |
+
+Replication lag and archiving failures put recovery at risk. Check cluster state using the
+CloudNativePG documentation. If connections approach the limit while the admin API pool is full, check
+whether the replica count exceeds the database connection capacity.
 
 ---
 
 ## F. Kubernetes deployment
 
-The Kubernetes form factor runs the **same container images** as the VM appliance through a **Helm
-chart**, installed and operated by `ssai-stow k8s`. It is the right choice when you already
-operate Kubernetes and want horizontal scale: the gateway and control plane scale out in pods, the
-database is a **managed Postgres outside the cluster** (or a CloudNativePG cluster), and TLS is
-terminated by your Ingress controller with cert-manager. Backups, high availability, and storage are
-owned by the database platform — not the chart.
+Use `ssai-stow k8s` to install and manage the Helm chart. You can scale the gateway and
+control plane across pods. Your Ingress controller terminates TLS with certificates from
+cert-manager.
 
-Everything you configure later in the Admin Guide (tenants, providers, workspaces, policy) is
-identical to the VM appliance; only the install and lifecycle differ.
+Choose where to run PostgreSQL before you install. The database platform handles backups,
+high availability and storage. See [Backups, HA, and scaling](#backups-ha-and-scaling).
 
 ### What you need
 
-- A **Kubernetes cluster** (1.27+) and `kubectl` + `helm` (3.14+) configured against it — the
-  installer drives your own `helm` and `kubectl`, on the current context (`--kube-context` for
-  another).
+- **Kubernetes 1.27 or later**, `kubectl` and Helm 3.14 or later. Check your current context before
+  you start. The installer uses your local tools and that context unless you supply `--kube-context`.
 - **Docker** on the machine you install from, to fetch the installer (§ A).
-- A **managed Postgres** reachable from the cluster (Amazon RDS, Google Cloud SQL, AlloyDB, or any
-  PostgreSQL 18+). In-cluster Postgres is supported too — **CloudNativePG** for high availability, or a
-  single-pod database for evaluation only. Expert analysis reads only what was written before the
-  oldest transaction still open **anywhere on that PostgreSQL server**, so a transaction another
-  application leaves open (an `idle in transaction` session) pauses expert analysis until it ends.
-  On a server you share, set `idle_in_transaction_session_timeout` for the other applications' roles.
-- An **Ingress controller** (e.g. ingress-nginx) and **cert-manager** with a configured issuer
-  (e.g. a Let's Encrypt `ClusterIssuer`).
-- **DNS** records for your two public hostnames — the admin console and the gateway.
+- **PostgreSQL 18 or later**, reachable from the cluster. Use a managed service such as Amazon RDS,
+  Google Cloud SQL or AlloyDB, or choose CloudNativePG for in-cluster high availability. Use a single
+  database pod only for evaluation.
 
-The installer pulls the chart and names every image by digest. The release's packages are public,
-so the cluster needs no pull Secret, unless you install from a mirror that asks for a sign-in.
+  On a shared server, set `idle_in_transaction_session_timeout` for other applications' roles. Expert
+  analysis reads only data written before the oldest open transaction on the entire PostgreSQL server.
+  Even another application's `idle in transaction` session can delay analysis until that
+  transaction ends.
+- An **Ingress controller** such as ingress-nginx and **cert-manager** with an issuer such as a Let's
+  Encrypt `ClusterIssuer`.
+- **DNS records** for the console and gateway. By default the API shares the console origin. Add a
+  third record if you set `hostnames.adminApi`.
+
+The installer fetches the chart and pins each image by digest. You need a pull Secret only for a
+mirror that requires sign-in.
 
 ### Step 1 — Prepare the database
 
-There are **three database modes**; pick one with `postgres.mode`, then do that mode's one-time
-prep below:
+Set `postgres.mode` to one of the following values. Complete only the preparation for that mode.
 
 | Mode | Use it for | Backups / HA | Prep before install |
 |---|---|---|---|
@@ -2156,8 +2643,7 @@ prep below:
 | `cnpg` | **in-cluster high availability** via the CloudNativePG operator (a multi-instance Postgres cluster) | owned by CloudNativePG | install the CloudNativePG operator (below) |
 | `embedded` | **evaluation only** — a single Postgres pod, no high availability | none — do not run production data on it | nothing — the chart provisions it |
 
-Streamscope uses **two login roles** and three non-login roles, the same contract on every
-deployment:
+Every deployment uses two roles that can sign in and three roles that cannot.
 
 | Role | When | Privilege |
 |---|---|---|
@@ -2166,23 +2652,23 @@ deployment:
 | `streamscope_global`, `streamscope_ingest` | runtime, one transaction at a time | granted to `streamscope_app` so it can switch to them, **never inherited** |
 | `streamscope_lookup` | never logs in | granted to the **migration role only** — never to `streamscope_app` |
 
-**Connect directly, or through a session-mode pooler only.** Streamscope keeps per-connection state
-— which tenant a connection serves, which role it runs as — for as long as it holds the connection. A
-pooler in **transaction** mode (PgBouncer `pool_mode = transaction`, RDS Proxy connection
-multiplexing, a managed database's built-in transaction pooler) hands one database connection to
-several clients between their transactions, so that state would apply to another client's queries:
-one tenant could read another's data. Point `DATABASE_URL` at the database itself or at a pooler in
-**session** mode (PgBouncer `pool_mode = session`); RDS Proxy is fine only while it pins every
-connection, which you cannot rely on, so prefer the database endpoint.
+**Connect directly or use session pooling.** Set `DATABASE_URL` to the database endpoint or a session
+pooler such as PgBouncer with `pool_mode = session`.
 
-Streamscope refuses to start if `streamscope_app` holds the privileges of any of the three non-login
-roles implicitly (a plain `GRANT`, which inherits by default, or a grant through another role), or if
-one is missing — the grants must be exactly as below.
+Streamscope keeps the tenant and role on each connection. Transaction pooling can hand the same
+connection to another client between transactions. **This can expose one tenant's data to another.**
+Avoid `pool_mode = transaction`, managed transaction poolers and RDS Proxy multiplexing. RDS Proxy
+is safe here only while every connection stays pinned. Use the database endpoint if you cannot
+guarantee that.
 
-**`external` — managed Postgres.** A DBA does a one-time setup on the Postgres instance. The **migration
-role** (`<migration_role>` below) is the login role your automation connects as to run migrations —
-it can be the managed instance's existing owner/master user (e.g. the RDS master user, a Cloud SQL
-user) or a dedicated login you create; it needs the grants below but **no superuser**. Run once:
+**Check the grants exactly.** Startup fails if any of the three roles is missing or `streamscope_app`
+inherits its privileges. A plain `GRANT` inherits by default. Check indirect grants through other
+roles too.
+
+**Managed PostgreSQL (`external`).** Ask the database administrator to run the following setup once.
+Replace `<migration_role>` with the login your automation uses for migrations. You can use the
+existing owner, such as the RDS master user or a Cloud SQL user, or create a dedicated login. The
+grants below do not require superuser privileges for that role.
 
 ```sql
 -- 1. Create an empty database with Streamscope's locale (the database both connection URLs you
@@ -2205,56 +2691,57 @@ ALTER SCHEMA public OWNER TO <migration_role>;     -- (or grant CREATE on the sc
 GRANT CREATE ON DATABASE streamscope TO <migration_role>; -- to install the trusted pg_trgm and btree_gin extensions
 ```
 
-Streamscope requires **PostgreSQL 18 or later** and stops at start on an older server, or on a
-database whose locale is not the one above — every deploy shape creates its database with it, so
-search and case-insensitive matching treat accented and non-Latin letters the same everywhere. The
-first migration checks every role and grant above and stops with an error naming what is missing.
+Streamscope checks for PostgreSQL 18 or later and the locale shown above. A different locale can
+change search and case-insensitive matching for accented and non-Latin letters. Startup stops if the
+version or locale is wrong. The first migration also names any missing role or grant.
 
-With the runtime role pre-created this way, the chart leaves it untouched (it never resets a
-password it does not own). Nothing needs `SUPERUSER` at migrate or run time. The installer asks for
-the two connection strings at install (Step 3):
+The chart leaves the existing runtime role and password alone. Neither migration nor runtime requires
+`SUPERUSER`. In step 3, supply both connection strings.
 
 - `MIGRATION_DATABASE_URL` = `postgres://<migration_role>:<pw>@<db-host>:5432/streamscope`
 - `DATABASE_URL` = `postgres://streamscope_app:<pw>@<db-host>:5432/streamscope`
 
-> **Connections.** Each control-plane replica opens up to 32 database connections (30 pooled, one
-> held for notifications, one while it migrates at start), and the gateways open none. Size the
-> instance's `max_connections` for 32 per control-plane replica — counting both the old and the new
-> replica during a rolling update — plus your own tooling.
+**Allow enough connections.** Reserve up to 32 connections per control plane replica in
+`max_connections`. Each replica uses 30 pooled connections, one for notifications and one for startup
+migrations. Count both old and new replicas during rolling updates. Add capacity for your own tools.
+Gateways open no database connections.
 
-> **TLS.** Most managed providers require an encrypted connection; say so with `sslmode` on **both**
-> URLs. Without it the connection is encrypted when the server offers TLS, unverified (`prefer`);
-> unlike `psql`, there is no retry without TLS, so a server that offers TLS but fails the handshake,
-> or whose `pg_hba.conf` admits the role only as `hostnossl`, stops the control API from starting —
-> `sslmode=disable` connects without TLS.
-> - `DATABASE_URL`: `?sslmode=verify-full` (encrypted, the server's certificate and name verified —
->   recommended). It trusts the public certificate authorities of Mozilla's list; for a provider
->   that signs with its own CA (Amazon RDS, Cloud SQL), add that CA as `&sslrootcert=` followed by
->   its PEM certificate itself, every character but letters and digits percent-encoded — a `+`
->   left as it is reads as a space and the certificate no longer parses
->   (`python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(open(sys.argv[1]).read(), safe=""))' ca.pem`):
->   the container has no file to point at. That CA is trusted in addition to Mozilla's list, not
->   instead of it.
-> - `MIGRATION_DATABASE_URL`: `?sslmode=require` (encrypted, unverified). The installer's schema
->   check also connects with it, through `psql`, which reads `sslrootcert` only as a file path and
->   finds no CA file in its pod, so `verify-full` there fails that check.
+**Choose TLS settings for both URLs.** Most managed databases require encryption. The default `prefer`
+uses TLS when offered but does not verify the certificate. If the handshake fails or `pg_hba.conf`
+allows only `hostnossl` for this role, the control API cannot start. Unlike `psql`, it does not retry
+in plain text. `sslmode=disable` connects without encryption.
 
-**`cnpg` — in-cluster HA.** Install the [CloudNativePG](https://cloudnative-pg.io) operator, 1.27.1
-or later (the first to run PostgreSQL 18), into the cluster first (one-time, e.g. `kubectl apply -f` its release manifest). That is the
-only prep: CloudNativePG provisions the database — on the release's PostgreSQL, with the locale above
-— the migration role and the `streamscope_app` runtime role (with the passwords the installer
-generates for the release), and the three non-login roles with the grants above — so you **do not**
-pre-create roles or give any connection strings, and the cluster runs with **no superuser account at
-all**. To back the database up (*Backups, HA, and scaling*), also install CloudNativePG's [Barman
-Cloud Plugin](https://cloudnative-pg.io/plugin-barman-cloud/) beside the operator (it needs
-cert-manager).
+| URL | Recommended option | What it checks |
+|---|---|---|
+| `DATABASE_URL` | `?sslmode=verify-full` | Encrypts traffic and verifies the certificate and server name. |
+| `MIGRATION_DATABASE_URL` | `?sslmode=require` | Encrypts traffic without verifying the server. The installer also uses `psql` for schema checks. It expects a CA file path and has no CA file in its pod, so `verify-full` fails there. |
 
-**`embedded` — evaluation.** No prep. The chart runs a single Postgres pod with passwords the
-installer generates. Single-pod, no HA — never put production data on it.
+For the runtime URL, the default trust list comes from Mozilla. To add a private provider CA such as
+Amazon RDS or Cloud SQL, append `&sslrootcert=` followed by the percent-encoded PEM certificate
+itself. The container has no local CA file. This extends the Mozilla list.
+
+Encode the certificate with
+`python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(open(sys.argv[1]).read(), safe=""))' ca.pem`.
+A literal `+` would become a space and break the certificate.
+
+**In-cluster high availability (`cnpg`).** Install the [CloudNativePG
+operator](https://cloudnative-pg.io) once. Use version 1.27.1 or later for PostgreSQL 18. For example,
+use `kubectl apply -f` with the operator's release manifest.
+
+CloudNativePG creates the database with the release's PostgreSQL version and required locale. It
+creates the migration and `streamscope_app` logins with installer-generated passwords and grants the
+three non-login roles. You need no existing roles, connection strings or superuser account.
+
+For backups, install the [Barman Cloud Plugin](https://cloudnative-pg.io/plugin-barman-cloud/)
+alongside the operator. It requires cert-manager.
+
+**Evaluation (`embedded`).** No preparation is needed. The chart starts one PostgreSQL pod with
+generated passwords. There is no high availability. Keep production data off this database.
 
 ### Step 2 — Write your values
 
-Your values file holds what is yours to decide — hostnames, TLS issuer, database mode, scaling. Start from this:
+Save your choices in `values.yaml`. Start with this example and adapt the hostnames,
+TLS issuer, database mode and scaling settings to your cluster.
 
 ```yaml
 hostnames:
@@ -2272,37 +2759,38 @@ proxy:
   autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 10 }
 ```
 
-The secrets are not in it: the installer generates them, and asks for the inputs, into a Secret of
-the release's own (Step 3).
+Keep secrets out of this file. In step 3 the installer combines generated secrets and your answers in
+a Kubernetes Secret for the release.
 
-Web search and the prompt-injection classifier are extensions, connected in the console (§ E,
-*Extensions*).
+Connect [web search and classifier
+extensions](#extensions-web-search-and-the-prompt-injection-classifier) in the console.
 
-With cert-manager, each hostname's certificate has an **RSA-3072** key (CNSA 1.0), which every TLS
-client accepts; a release that changes the key re-issues the certificates once, with no step of
-yours. An issuer whose policy allows only RSA-2048 (some Vault PKI roles, private CAs) refuses the
-new request: the current certificate keeps serving until it expires, so widen the issuer's policy
-to RSA-3072 before then (`kubectl describe certificaterequest` names the refusal). What the controller offers — TLS versions, cipher suites, key exchanges — is the
-controller's setting, not the chart's. For CNSA 1.0, offer TLS 1.2 and 1.3 with the ECDHE-AES-GCM
-suites and the key exchanges `X25519MLKEM768` (post-quantum), `secp384r1` and the controller's
-defaults for older clients (ingress-nginx: `ssl-protocols`, `ssl-ciphers` and `ssl-ecdh-curve` in
-its ConfigMap); removing X25519 or P-256 refuses the clients that offer nothing else.
+**Check your certificate issuer.** cert-manager requests RSA-3072 keys (CNSA 1.0) for each hostname. A
+release that changes the key reissues certificates once automatically. If a Vault PKI role or private
+CA permits only RSA-2048, check `kubectl describe certificaterequest`. Allow RSA-3072 before the
+existing certificate expires.
 
-The Ingress sends `Strict-Transport-Security` whenever it terminates TLS, since that is the layer
-that knows whether the certificate is publicly trusted. If you front the cluster with a **private
-CA**, turn it off — `ingress.hsts.enabled: false`. An HSTS pin makes a certificate warning
-impossible to click through, so a browser that does not already trust your CA would be locked out of
-the console, and the pin outlives the deployment that set it. The annotation is written for
-**ingress-nginx**; on another controller set your own equivalent through `ingress.annotations` and
-disable this one.
+Configure TLS versions, ciphers and key exchanges on the controller. For CNSA 1.0, offer TLS 1.2 and
+1.3, ECDHE-AES-GCM suites, `X25519MLKEM768` (post-quantum), `secp384r1` and controller defaults for
+older clients. Removing X25519 or P-256 can exclude clients that offer only those options. For
+ingress-nginx, use `ssl-protocols`, `ssl-ciphers` and `ssl-ecdh-curve` in its ConfigMap.
 
-The Ingress also raises ingress-nginx's proxy read and send timeouts to 15 minutes
-(`ingress.proxyTimeoutSeconds`, default `900`). A request the gateway holds for upstream capacity
-sends nothing until it is served — up to `QOS_QUEUE_TTL_MAX_MS`, 9 minutes by default — and the
-controller's own 60-second default would end it with a 504 first. Keep the value above that maximum
-plus your longest answer; an annotation of the same name under `ingress.annotations` wins, and on
-another controller set its equivalent there. The chart has one Ingress for all three hostnames, so the
-console and API hosts get the same timeouts — harmless, since they answer quickly.
+**Check browser trust before enabling HSTS.** When Ingress terminates TLS it sends
+`Strict-Transport-Security`. With a private CA, set `ingress.hsts.enabled: false`. Otherwise
+browsers that do not trust the CA cannot bypass the warning. A stored HSTS policy can outlast the
+deployment.
+
+The annotation targets ingress-nginx. With another controller, disable it and supply your controller's
+equivalent under `ingress.annotations`.
+
+**Allow enough time for queued requests.** A request waiting for capacity sends no data for up to
+`QOS_QUEUE_TTL_MAX_MS` (nine minutes by default). The ingress-nginx default of 60 seconds can cause
+HTTP 504. The chart sets read and send timeouts to 900 seconds (15 minutes) with
+`ingress.proxyTimeoutSeconds`.
+
+Keep the timeout above the longest queue wait plus your longest answer. Matching `ingress.annotations`
+take precedence. Set equivalent annotations for other controllers. One Ingress handles the gateway,
+console and optional API host, so they share the timeouts.
 
 ### Step 3 — Install with `ssai-stow`
 
@@ -2310,78 +2798,91 @@ console and API hosts get the same timeouts — harmless, since they answer quic
 sh streamscopeai.sh k8s install --values values.yaml [--namespace streamscopeai] [--release streamscopeai]
 ```
 
-It asks the install answers (§ E) on a terminal — the platform administrator, the organisation, its
-administrator, and, with `external`, the two database URLs — never echoing a secret one. Without a terminal, give them with `--answers FILE`
-(a YAML map, `KEY: value`; keep it `0600`) or `--set KEY=VALUE`, and `--no-input`.
+In a terminal, the installer asks for the platform administrator, the organisation and its
+administrator. In `external` mode it also asks for both database URLs. It hides secret values
+as you type.
 
-Then it:
+For an unattended install, use `--no-input` with `--answers FILE` or `--set KEY=VALUE`.
+Store the answers as a YAML map (`KEY: value`) and restrict file permissions to `0600`.
 
-- creates the namespace if needed, and applies the release's Secret, **`<release>-stowage`**:
-  the generated secrets (§ E) and your answers. An existing one is reused — its values are never
-  generated or asked again;
-- runs `helm upgrade --install` of the release's chart, with its images pinned by digest, then your
-  `--values`, waiting (`--timeout`, default 10m) until every component is ready — a release that
-  does not become ready is rolled back;
-- once the release is ready, runs **provisioning** as the Job `<release>-stowage`: it creates the
-  platform administrator, the organisation and its administrator, generating each account's
-  password, an operator key and an organisation key. These are
-  recorded in the Secret **`<release>-stowage-provision`** — never in a pod log — and handed back to
-  every later run, so it is idempotent. The installer prints the names of what it recorded, never
-  the values; read one with
-  `kubectl -n <ns> get secret <release>-stowage-provision -o jsonpath='{.data.SETUP_ADMIN_PASSWORD}' | base64 -d`.
-  The Job runs again after every `k8s upgrade` and `k8s reset-db`, and is deleted once it ends, its
-  log copied to the installer's output. If it fails, the release keeps running and the error names
-  the fix; `ssai-stow k8s provision` runs it again (`--set KEY=VALUE` corrects a value it
-  recorded or gives one it did not record; `--set KEY=` drops one, generated anew only for an
-  account the run creates). `--no-provision` installs without it.
+The installer completes three steps.
 
-The account you install with needs, besides what helm needs for the chart, the grants that Job uses:
-create, get, list, watch and delete `jobs`; get, list and watch `pods` and get `pods/log`; create
-and patch `serviceaccounts`, `roles` and `rolebindings`; get, create and patch `secrets`; get
-`configmaps`. The installer checks them before it changes anything.
+1. It creates the namespace if needed and applies `<release>-stowage`. This Secret contains the
+   generated secrets and your answers. If it already exists, the installer reuses the values without
+   prompting or regenerating them.
+2. It runs `helm upgrade --install` with images pinned by digest and applies your `--values`. It
+   waits for readiness (`--timeout` defaults to 10m). If the release fails to become ready in time,
+   Helm rolls it back.
+3. It runs the `<release>-stowage` provisioning Job. The Job creates the platform administrator,
+   organisation and organisation administrator. It stores their generated passwords, operator key and
+   organisation key in `<release>-stowage-provision`. Later runs reuse them.
 
-**Network settings for the pods** (optional). `k8s install --unsafe-sysctls` (and `k8s upgrade`)
-gives the gateway, the API, the console and the embedded database the network settings of a busy
-server (listen queues, latency and MTU probing); a CloudNativePG database's pods are the operator's
-and get none. Each node's kubelet must allow them (`--allowed-unsafe-sysctls`), and the namespace's
-Pod Security level must accept them (`privileged`): the installer refuses a namespace that does not.
-`ssai-stow k8s tune` prints the settings, the kubelet setting they need, and how a node itself is
-tuned. Without the flag the pods run with the cluster's defaults.
+**Retrieve the credentials.** The installer prints credential names only. Passwords and keys do not appear in pod
+logs. For the platform password, run
+`kubectl -n <ns> get secret <release>-stowage-provision -o jsonpath='{.data.SETUP_ADMIN_PASSWORD}' | base64 -d`.
 
-`--dry-run` checks everything, then prints the Secret values it would add (secrets redacted), the
-values file and the helm command, and changes nothing. `--image-registry` and `--registry-ca` install
-from a mirror (§ A).
+The Job runs again after `k8s upgrade` and `k8s reset-db`. The installer copies its log to the
+output and deletes the completed Job. To install without provisioning, use `--no-provision`.
 
-Readiness probes hold each component out of rotation until it can actually serve, so the rollout
-only reports success once the system is live. Point your DNS at the Ingress address, then browse to
-`https://<console-host>/system` and sign in with the platform administrator. For ongoing **scripted
-provisioning** (tenants, providers, OIDC), mint an **operator key** rather than scripting a human
-login — see [§ D, Automating the admin API](#automating-the-admin-api-operator-key).
+If provisioning fails, the release keeps running. Follow the error message and retry with
+`ssai-stow k8s provision`. Use `--set KEY=VALUE` to supply or correct a value. `--set KEY=`
+clears it. The installer generates a replacement only when creating an account.
 
-**Keep the release's secrets off the cluster** — they hold `ENCRYPTION_KEY`, without which a
-restored database cannot decrypt its stored provider credentials. Export them encrypted to an age
-key of yours, in the same format as the VM's and Docker's secrets export:
+**Check installer permissions.** In addition to Helm's permissions for the chart, the installer checks
+these grants before making changes.
+
+| Resource | Required actions |
+|---|---|
+| `jobs` | create, get, list, watch, delete |
+| `pods` | get, list, watch |
+| `pods/log` and `configmaps` | get |
+| `serviceaccounts`, `roles` and `rolebindings` | create, patch |
+| `secrets` | get, create, patch |
+
+**Optional network tuning.** Run `ssai-stow k8s tune` to inspect the node settings and required
+kubelet configuration. Without `--unsafe-sysctls` the pods use cluster defaults.
+
+On `k8s install` or `k8s upgrade`, this flag adjusts listen queues, latency and MTU probing for
+the gateway, API, console and embedded database. It does not change CloudNativePG pods. Each kubelet
+must allow these settings through `--allowed-unsafe-sysctls`. The namespace must permit them at the
+`privileged` Pod Security level. The installer rejects an incompatible namespace.
+
+Use `--dry-run` to check the plan without changing anything. It prints proposed Secret additions with
+sensitive values hidden, the values file and the Helm command. For a
+[mirror](#sites-without-internet), use `--image-registry` and `--registry-ca`.
+
+Readiness probes keep each component out of service until it can accept requests. After rollout, point
+DNS at the Ingress address. Sign in at `https://<console-host>/system` as platform administrator. For
+tenants, providers and OIDC automation, use an [operator key](#automating-the-admin-api-operator-key).
+
+**Keep an encrypted copy of the release secrets outside the cluster.** Without the original
+`ENCRYPTION_KEY`, a restored database cannot decrypt provider credentials. Export to your age public
+key using the same format as VM and Docker.
 
 ```bash
 ssai-stow k8s secrets export --namespace <ns> --recipient age1… -o streamscope-secrets.age
 ```
 
-It carries the generated secrets, the secret inputs and the provisioned administrators'
-credentials, never the registry login — and from 2026.12.15 on what the install was given beyond
-them (its other inputs, the front's TLS mode and `byo` certificate, key and CA, its client CA), which
-an install from it takes back: export again once you run 2026.12.15 or later. A first install on a new cluster — or on any shape — takes
-the decrypted file back with `--secrets FILE` (`-` for standard input): `k8s install --secrets` is
-refused where the release's Secret already exists, and leaves provisioning to an explicit `k8s
-provision`, run once the old install's database is restored. Installing with 2026.11.89 or later
-from an export taken before it, add the top-level line `export: true` to the decrypted file first
-(see *Recovery playbook (appliance)*, scenario 6).
+The export includes generated secrets, secret inputs and administrator credentials. It excludes the
+registry login. Export again after moving to 2026.12.15 or later. Those exports also include other
+inputs, TLS mode and any `byo` certificate, key, CA and client CA.
+
+**Restore on a new cluster.** Supply the decrypted file at first installation with `--secrets FILE`
+or `-` for standard input. This also works for other deployment types. `k8s install --secrets`
+refuses an existing release Secret. Restore the original database before running `k8s provision`
+explicitly.
+
+If installing on 2026.11.89 or later from an older export, add `export: true` at the top level
+first. See [recovery scenario 6](#recovery-playbook-appliance).
 
 ### Step 4 — Verify the install
 
-admin-api binds only **after** migrations apply — a fresh install shows the pod `Pending`/`NotReady`
-until its startup probe (`/ready`) first succeeds, and the proxy stays not-ready until it has pulled
-config from a ready admin-api. The Deployments are named `<release>-streamscopeai-<component>` —
-with the default release (`streamscopeai`), `streamscopeai-streamscopeai-admin-api`:
+On a fresh install, the admin API applies database migrations before it starts listening.
+You may see `Pending` or `NotReady` until the startup probe succeeds at `/ready`.
+The gateway becomes ready after it gets its configuration from a ready admin API.
+
+Deployment names follow `<release>-streamscopeai-<component>`. For example, with the default
+release name, the admin API is `streamscopeai-streamscopeai-admin-api`.
 
 | # | Check | Pass criteria |
 |---|---|---|
@@ -2390,13 +2891,25 @@ with the default release (`streamscopeai`), `streamscopeai-streamscopeai-admin-a
 | 3 | `curl -I https://<console-host>/` | a redirect to the portal, valid cert from your issuer |
 | 4 | Browser → `https://<console-host>/admin` → sign in | lands on the dashboard |
 
-If a pod stays `Running` but never `Ready`, read its logs (next section) — a degraded boot (failed
-migration) holds `/ready` at `503 MIGRATION_FAILED` so it never serves traffic.
+If a pod stays `Running` without becoming `Ready`, check [its logs](#day-2--diagnostics--recovery). A
+failed migration makes `/ready` return HTTP 503 with `error.code` set to `migration_failed`.
+The pod receives no traffic. The chart checks `/ready` every five seconds during startup.
+After 60 consecutive failures (about five minutes), Kubernetes restarts the container.
+The liveness probe on `/health` only begins after the startup probe succeeds.
 
 ### Day-2 — Upgrade & rollback
 
-Upgrades and rollbacks go through the installer. As on the VM, read the changelog of every release
-between yours and the target first: a **BREAKING** entry names what to do around the upgrade.
+**Before upgrading**, check that gateways have delivered their buffered audit records.
+A rollout replaces their temporary storage. Prepare a database restore point. Read every changelog between your
+version and the target. Complete the steps marked **BREAKING**. Use the installer for both upgrades
+and rollbacks.
+
+The chart has no backup of its own. Choose the procedure for your database.
+
+| Database | What to do |
+|---|---|
+| Managed | Take a snapshot with your provider. |
+| `cnpg` | Run `kubectl cnpg backup -n <ns> <release>-streamscopeai-postgres --method=plugin --plugin-name=barman-cloud.cloudnative-pg.io`. Wait for `kubectl -n <ns> get backups` to show completion. |
 
 ```bash
 # Is a newer release out? The one `upgrade --version` would move to, with its changelog
@@ -2414,35 +2927,33 @@ sh streamscopeai.sh k8s upgrade --given answers-given.yaml
 sh streamscopeai.sh k8s rollback
 ```
 
-An upgrade reuses every value given before (`--values` adds to them — it is also how you change a
-value on the same release), adds to the Secret what the new release introduces (asked as at install),
-and waits for readiness (`--timeout`, default 6m): a release whose pods don't go Ready in time is
-rolled back by helm. `rollback` goes back to the latest revision that deployed before the one
-running; `helm -n <ns> history <release>` lists the revisions.
+Upgrades reuse your previous values. Add `--values` to override them, including on the same release.
+The installer prompts for new Secret entries and waits for readiness. The upgrade timeout defaults to
+6m (`--timeout`). Helm rolls back if the pods miss that deadline.
 
-The previous release reads past database changes it does not know, so a rollback also works after an
-upgrade that changed the database. A database change older releases cannot run on (its release says
-so in the changelog) is the exception: the older admin-api then answers `503 MIGRATION_FAILED`
-naming the reason and its pods never become ready, so the rolling update keeps the current admin-api
-pods serving — recover from the restore point taken before the upgrade instead.
+Use `helm -n <ns> history <release>` to see available revisions. By default, `rollback`
+selects the last successfully deployed revision before the current one.
 
-Take a restore point before every upgrade — a snapshot of the managed database, or with `cnpg` an
-on-demand backup with CloudNativePG's kubectl plugin (`kubectl cnpg backup -n <ns>
-<release>-streamscopeai-postgres --method=plugin --plugin-name=barman-cloud.cloudnative-pg.io`), then
-wait for its `Backup` to complete (`kubectl -n <ns> get backups`). The chart
-keeps no backup of its own to fall back on.
+**Check database compatibility.** The previous release normally ignores unfamiliar database changes.
+If a changelog identifies an incompatible migration, older admin API pods report
+HTTP 503 with `error.code` set to `migration_failed` and cannot become ready.
+Recover from the pre-upgrade restore point.
 
-**Rotating `AUTH_SECRET`**: `ssai-stow k8s secrets rotate AUTH_SECRET --stage`, then without a
-flag, then `--finish` (see *Rotating `AUTH_SECRET`* in § B); each pass restarts the pods that read it,
-one at a time, and nobody is signed out.
+**Rotate `AUTH_SECRET`.** Run `ssai-stow k8s secrets rotate AUTH_SECRET --stage`, then
+repeat without the flag. Each pass restarts the affected pods one at a time. Follow the [waiting
+period](#rotating-auth_secret) before `--finish` to avoid signing users out.
 
 ### Day-2 — Diagnostics & recovery
 
-Everything is driven with `ssai-stow k8s` plus ordinary `kubectl` + `helm` — there is no
-separate host daemon. The control plane splits liveness (`/health`, always 200) from readiness
-(`/ready`, 200 only when the database is reachable, the gateways' configuration has been prepared,
-and the boot isn't degraded), so a pod that is `Running` but not `Ready` is serving no traffic and
-is safe to inspect.
+Use `ssai-stow k8s`, `kubectl` and `helm` for diagnostics. You need no separate host daemon.
+A pod can be `Running` while it is still waiting to receive traffic.
+
+| Control plane check | What HTTP 200 means |
+|---|---|
+| `/health` | The process is alive. This endpoint always returns 200. |
+| `/ready` | The database is reachable, gateway configuration is ready and startup has not degraded. |
+
+If a pod is `Running` but never becomes `Ready`, you can inspect it while it receives no traffic.
 
 ```bash
 ssai-stow k8s status                                                       # what the release runs, helm status
@@ -2454,41 +2965,49 @@ ssai-stow k8s provision                                                    # pro
 helm -n <ns> history <release>                                           # revisions for rollback
 ```
 
-Common scenarios, least to most severe:
+Use the symptom to choose a recovery procedure.
 
-1. **An upgrade broke the rollout** — helm rolls back a release whose pods don't go Ready in time.
-   To go back further, `ssai-stow k8s rollback [--revision N]`.
-2. **Migration failed at boot** — admin-api does **not** exit; it stays `Running` and answers
-   `503 MIGRATION_FAILED` on `/ready`, leaving the database at the prior version as if the migration
-   never ran. Read the reason in the admin-api logs. Recover with `k8s rollback` to the prior release
-   (the database is still at the prior version) **or** fix forward with a corrected release. The
-   proxy stays not-ready until admin-api is ready again, so no traffic is served degraded.
-3. **Pods can't pull images** (`ImagePullBackOff`) — from `ghcr.io`, check that the nodes reach it
-   (egress, proxy); from a mirror, check your `imagePullSecrets` and that the nodes trust the
-   mirror's CA.
-4. **Console unreachable / no cert** — check the Ingress has an address and cert-manager issued the
-   certificate (`kubectl -n <ns> get ingress,certificate`); a stuck cert is usually a DNS record not
-   yet pointing at the Ingress, or a misconfigured issuer.
-5. **Starting over on an evaluation install** — `ssai-stow k8s reset-db [--yes]` uninstalls the
-   release, deletes the `embedded` database's volume and installs it again with the same Secret and
-   values; provisioning then seeds the empty database, with new passwords. With `cnpg` backups on,
-   give `postgres.cnpg.backup` a new `serverName` for the new cluster (or empty its folder in the
-   object store first): CloudNativePG refuses to archive into a folder that already holds another
-   cluster's WAL, and the new cluster would stay in setup. A database outside the release
-   (`external`) is not touched.
-6. **Database lost** — always with the release's Secret as it was: its `ENCRYPTION_KEY` must be
-   the one the data was written with. **The chart keeps no database backup of its own** (see
-   *Backups, HA, and scaling* below).
-   - `external` — restore through your provider (a snapshot or a point-in-time restore) behind the
-     endpoint the two URLs name, then restart the control plane
-     (`kubectl -n <ns> rollout restart deployment/<release>-streamscopeai-admin-api`).
-   - `cnpg`, from its backups — the cluster is created again from the object store. Delete what is
-     left of the lost one (`kubectl -n <ns> delete cluster <release>-streamscopeai-postgres`, which
-     also deletes its volumes), then upgrade the release with a values file that names the store to
-     restore from and a **new** folder to archive into — CloudNativePG refuses to archive into a
-     folder that already holds the lost cluster's WAL (the chart refuses a restore that would
-     archive into the very folder it reads; the same name in another store, or on another endpoint,
-     is fine):
+1. **The upgrade failed.** Helm attempts to roll back when pods miss the readiness deadline.
+   Check the release status and database compatibility before selecting an earlier revision
+   with `ssai-stow k8s rollback [--revision N]`. Helm does not undo database changes.
+2. **Migration failed at startup.** Check the admin API log if `/ready` returns HTTP 503
+   with `error.code` set to `migration_failed`. If the container restarted, use
+   `kubectl -n <ns> logs <pod> --previous` to read its previous log.
+
+   Only the failed migration file rolls back. Earlier files may have committed. Check the
+   changelog for incompatible changes before using `k8s rollback`. If the previous release
+   cannot use the database, install a corrected release or recover from the pre-upgrade
+   restore point with the matching release.
+
+3. **Pods show `ImagePullBackOff`.** Check node access to `ghcr.io` through the firewall and proxy.
+   For a mirror, verify `imagePullSecrets` and confirm that the nodes trust its CA.
+4. **You cannot open the console or get a certificate.** Run
+   `kubectl -n <ns> get ingress,certificate`. Check that Ingress has an address and DNS points
+   to it. If cert-manager has not issued a certificate, check the issuer configuration.
+5. **Start an evaluation again.** **This deletes the embedded database volume.**
+   `ssai-stow k8s reset-db [--yes]` uninstalls the release and reinstalls it with the same
+   Secret and values. Provisioning creates new passwords for the empty database. An `external`
+   database stays untouched.
+
+   With `cnpg` backups, give `postgres.cnpg.backup` a new `serverName` for the new cluster.
+   CloudNativePG refuses to write into a folder containing another cluster's write-ahead log (WAL).
+   The cluster stays in setup until the destination is empty. A new folder preserves your existing
+   backups.
+6. **You lost the database.** Keep the original release Secret. You need the same `ENCRYPTION_KEY`
+   that protected the data. The chart keeps no backup of its own. Use your [database
+   backups](#backups-ha-and-scaling).
+   - **`external`.** Use your provider's snapshot or point-in-time restore. Both database URLs must
+     reach the restored primary. Restart the control plane with
+     `kubectl -n <ns> rollout restart deployment/<release>-streamscopeai-admin-api`.
+   - **`cnpg`.** Confirm the backup source and choose a new archive destination before deleting
+     anything. **Deleting the old cluster also deletes its volumes.** For a lost cluster, remove its
+     remaining resources with
+     `kubectl -n <ns> delete cluster <release>-streamscopeai-postgres`. Prepare a values
+     file identifying the source store and the **new** archive folder.
+
+     CloudNativePG refuses to archive into the old cluster's WAL folder. The chart also rejects a
+     restore that reads and writes the same folder. You can reuse the name on another endpoint or in
+     another store.
 
      ```yaml
      postgres:
@@ -2501,48 +3020,50 @@ Common scenarios, least to most severe:
            serverName: <new-folder>
      ```
 
-     `sh streamscopeai.sh k8s upgrade --values restore.yaml --timeout 60m` — the same release the
-     backup was taken from, and a timeout long enough for the restore. The cluster is rebuilt from
-     the latest base backup and replays the archived WAL, the roles take the release's passwords
-     again, and the control plane reconnects on its own. Take an on-demand backup then (the new
-     folder holds none until the next scheduled one), and keep `backup.serverName` from then on; the
-     `recovery` values are read only when the cluster is created, so they may stay.
+     Use the release that created the backup. Run
+     `sh streamscopeai.sh k8s upgrade --values restore.yaml --timeout 60m`. Allow enough
+     time for the restore. The cluster loads the latest base backup, replays archived WAL and
+     reapplies the release passwords. The control plane reconnects automatically.
+
+     Take an on-demand backup now. The new folder otherwise has no base backup until the next
+     scheduled run. Keep `backup.serverName` for later upgrades. You can leave `recovery` in place
+     because the chart reads it only during cluster creation.
 
 ### Hardening
 
-The deployment ships hardened by default and matches the appliance's container posture: every
-workload runs as a non-root user with no privilege escalation, all Linux capabilities dropped, the
-default seccomp profile applied, and a **read-only root filesystem** (each writes only to a small
-scratch area), and none is given a Kubernetes API token. Every workload also carries **CPU and memory
-requests and limits** so it schedules predictably and cannot starve its neighbours; adjust them under
-each component's `resources` key. Each container is given only the secrets it reads, one key at a
-time.
+**Check workload defaults.** Application containers run as non-root users. They drop Linux
+capabilities, prevent privilege escalation and use the default seccomp profile. The root filesystem is
+read-only. Each container writes to a small temporary area and receives only the secret keys it needs.
+Application pods do not need a Kubernetes API token.
 
-One control is **opt-in** because it depends on your cluster's networking: set
-`networkPolicy.enabled: true` to apply a **default-deny network posture**. Public traffic then reaches
-the gateway and console only through your Ingress controller (`networkPolicy.ingressNamespace`); the
-control API accepts only the internal components that call it; the in-cluster evaluation database
-accepts only the control API; and outbound traffic is limited to DNS, the database, and web
-endpoints. If an upstream you use listens on a non-standard port, add it under
-`networkPolicy.extraEgress`. With the policy enabled the Prometheus metrics port is also closed by
-default — allowlist your monitoring namespace via `metrics.scrapeNamespaceSelector` (see § E
-Monitoring). This requires a CNI that enforces NetworkPolicy (Calico, Cilium, or an equivalent
-built-in controller); on a cluster whose CNI ignores NetworkPolicy the rules are inert, so confirm
-enforcement before relying on them.
+Use each component's `resources` to adjust CPU and memory requests and memory limits. The gateway and
+admin API have no CPU limit by default. See [CPU sizing](#backups-ha-and-scaling).
 
-Traffic between the chart's pods — the gateway to the control API, the control API to an `embedded`
-database — is not TLS: it stays inside the cluster network. A `cnpg` database offers TLS, so the
-control API reaches it encrypted but unverified; an `external` one is encrypted by its `sslmode`
-(Step 1). When the cluster network crosses machines you do not trust, encrypt it at the CNI (Cilium
-or Calico with WireGuard, or IPsec).
+**Restrict network access.** First confirm that your cluster network plugin enforces NetworkPolicy.
+Calico, Cilium and equivalent controllers can enforce it. If your plugin ignores these rules, enabling
+them offers no protection.
+
+Set `networkPolicy.enabled: true` to deny traffic by default. Check the following exceptions.
+
+| Traffic | What to allow |
+|---|---|
+| Public requests | Route through the Ingress controller in `networkPolicy.ingressNamespace`. |
+| Control API and database | Allow the internal callers that need the API. Only the control API needs the embedded database. |
+| Outbound connections | DNS, database and web ports are allowed. Add other upstream ports in `networkPolicy.extraEgress`. |
+| Prometheus | The metrics port starts closed. Set `metrics.scrapeNamespaceSelector` for your monitoring namespace. |
+
+**Protect traffic between nodes.** Gateway connections to the control API and control API connections
+to `embedded` PostgreSQL use the cluster network without TLS. With `cnpg`, database traffic is
+encrypted without certificate verification. With `external`, the URL's `sslmode` controls TLS. If
+traffic crosses untrusted machines, enable network encryption such as WireGuard with Cilium or Calico,
+or IPsec.
 
 ### Backups, HA, and scaling
 
-- **Backups belong to the database platform.** The chart runs no backup job of its own: on
-  Kubernetes the database owns backup, failover and elastic storage. With `external`, configure them
-  at your provider. With `cnpg`, give the chart CloudNativePG's backup configuration (it needs the
-  Barman Cloud Plugin, Step 1) — a continuous WAL archive plus a base backup every night, in an object
-  store of yours:
+- **Configure backups on the database platform.** It handles backups, failover and storage growth. The
+  chart has no separate backup job. With `external`, configure these through your provider. With
+  `cnpg`, install the Barman Cloud Plugin from step 1. This example uses your object store for
+  continuous WAL archiving and a nightly base backup.
 
   ```yaml
   postgres:
@@ -2560,89 +3081,82 @@ or Calico with WireGuard, or IPsec).
         schedule: "0 0 3 * * *"         # base backups; six fields, seconds first
   ```
 
-  `objectStore` takes every provider the plugin supports (S3 and compatibles, Azure Blob, Google
-  Cloud Storage) and workload identity in place of a key Secret; see the plugin's documentation. The
-  first base backup is taken as soon as backups are on; `kubectl -n <ns> get backups` lists them.
-  Keep the secrets export (Step 3) beside the backups: a restored database is unreadable
-  without its `ENCRYPTION_KEY`. Restoring: *Diagnostics & recovery*, scenario 6.
-- **Standby and failover, per database mode.**
-  - `external` — turn on the provider's high-availability option (RDS Multi-AZ, Cloud SQL high
-    availability, AlloyDB's primary instance) and give both connection URLs the endpoint that always
-    names the **current primary** — never a read replica or a reader endpoint: Streamscope writes
-    through every connection it opens. Prefer an option that replicates **synchronously**.
-  - `cnpg` — the cluster runs `postgres.cnpg.instances` instances (3 by default): one primary and
-    streaming standbys, which CloudNativePG promotes on a failure or on a switchover you ask for.
-    Streamscope connects to the cluster's read-write service, which always routes to the primary, so a
-    failover needs nothing from you. The cluster replicates **asynchronously** (CloudNativePG's
-    default).
-  - `embedded` — no standby, no failover, no backup: evaluation only.
+  `objectStore` supports the plugin's providers, including S3 and compatible stores, Azure Blob and
+  Google Cloud Storage. You can use workload identity instead of a key Secret. See the plugin
+  documentation.
 
-  With asynchronous replication, a failover loses the transactions the standby had not yet received
-  — including audit records the gateways had already delivered and dropped from their buffers.
-- **During a failover** (or any database outage) the control plane reports not ready, so Kubernetes
-  stops routing to it; it does not restart, and it is ready again on its own once the new primary
-  answers. Meanwhile the console, sign-in and the admin API are unavailable. The gateways keep
-  serving the traffic of every key they already know, with the configuration they hold; budgets and
-  rate limits are still enforced, against the last fleet-wide totals plus each gateway's own usage
-  since. Each gateway holds its audit records until the control plane is back — up to 1 GiB per
-  gateway by default (`EDGE_OUTBOX_MAX_MB`, Settings → System; past it the oldest records are
-  dropped and logged) — and the *pending locally-buffered audit records* metric shows how much is
-  waiting. That buffer is the gateway pod's temporary storage: a gateway pod replaced, drained or
-  scaled in while the control plane is unreachable loses the audit it still holds (with the control
-  plane up, a stopping pod first delivers what it can within its shutdown drain). Avoid restarting,
-  draining or scaling in gateway pods until the database is back; before planned database work,
-  raise `proxy.autoscaling.minReplicas` to the current count, since a gateway waiting on the
-  database uses little CPU and the autoscaler may scale it in.
-  A control-plane pod that *starts* while the database is unreachable exits after about 90 seconds
-  and is restarted by Kubernetes until it connects.
-- **Scaling.** The gateway (proxy) autoscales by default (a Horizontal Pod Autoscaler on CPU);
-  the control plane (admin-api) can opt into the same. Replicas coordinate through the database and
-  share request limits across the fleet, so adding pods adds throughput with no shared state to
-  manage. When the control plane autoscales, set its replica upper bound so per-pod rate limits add up
-  to the intended total (the chart wires this from the autoscaling `maxReplicas`).
-- **Per-pod memory.** The gateway and control-plane pods request 512 MiB and are limited to 1 GiB
-  each, the console to 384 MiB; for what large coding-agent turns cost while in flight, see *Users*
-  in § B. The autoscaler adds replicas on CPU, not memory.
-- **Per-pod CPU sizing.** Each gateway and control-plane pod sizes its internal worker pool to the
-  CPU it is granted, not to the node's core count. The chart sets no CPU *limit* by default (a CPU
-  limit would let the scheduler throttle the latency-sensitive gateway), so it pins a worker-thread
-  count instead: `proxy.workerThreads` and `adminApi.workerThreads` (default `2`) — raise these to
-  give each pod more CPU before the HPA adds replicas, or set `0` and add a `resources.limits.cpu` to
-  have each pod auto-size to that limit. The pod's reported CPU and memory reflect real container
-  usage (the same figures `kubectl top` shows).
-- **Availability during disruptions.** Any tier that runs more than one replica automatically gets a
-  **PodDisruptionBudget** (keeping at least one replica up through node drains and cluster upgrades)
-  and **soft anti-affinity** that spreads its replicas across nodes, so a single node loss cannot take
-  a whole tier down.
+  The first base backup starts when you enable backups. Check progress with
+  `kubectl -n <ns> get backups`. Keep the step 3 secrets export with your backups. Without its
+  `ENCRYPTION_KEY`, you cannot read encrypted credentials after
+  [recovery](#day-2--diagnostics--recovery).
+- **Choose how to handle a primary failure.**
+  - **`external`.** Enable provider high availability, for example RDS Multi-AZ, Cloud SQL high
+    availability or AlloyDB's primary instance. Both URLs must point to the **current primary**. Every
+    connection needs write access. Avoid reader endpoints and prefer synchronous replication.
+  - **`cnpg`.** `postgres.cnpg.instances` defaults to three, one primary and two streaming standbys.
+    CloudNativePG promotes a standby on failure or requested switchover. The read-write service
+    follows the primary automatically. Replication is asynchronous by default.
+  - **`embedded`.** Use only for evaluation. This mode has no standby, automatic failover or backup.
+
+  **Asynchronous replication can lose data.** A failover loses transactions the standby has not
+  received. This can include audit records already acknowledged and removed from gateway buffers.
+- **Prepare for database downtime.** Before planned maintenance, raise `proxy.autoscaling.minReplicas`
+  to the current count. Low CPU use during an outage can cause automatic scale-in. Avoid restarts,
+  drains and scale-in until the database returns.
+
+  **Gateway buffers use temporary pod storage.** Replacing a pod loses its undelivered records. During
+  normal shutdown a pod attempts delivery while the control plane is available. Each gateway holds up
+  to 1 GiB by default (`EDGE_OUTBOX_MAX_MB` under **Settings → System**). Above that limit, it drops
+  the oldest records and logs the loss. Watch `streamscope_proxy_pending_audit_records`.
+
+  During failover the console, sign-in and admin API are unavailable. Existing control plane pods
+  become unready. Kubernetes stops routing to them. They recover without a restart when the primary
+  answers. A pod starting during an outage exits after about 90 seconds and Kubernetes retries.
+
+  Gateways keep serving known keys with their last configuration. Each gateway enforces budgets and
+  rate limits using the last fleet totals plus its own subsequent usage.
+- **Scale replicas.** The gateway uses a CPU-based Horizontal Pod Autoscaler by default. You can
+  enable one for the admin API. Replicas coordinate through PostgreSQL. Choose the control plane's
+  `maxReplicas` so per-pod rate limits add up to the intended total. The chart uses that value in its
+  calculations.
+- **Size memory separately.** The autoscaler responds to CPU. Gateway and admin API pods each request
+  512 MiB and have a 1 GiB memory limit. The console limit is 384 MiB. See [VM sizing](#vm-sizing) for
+  measured memory per coding agent turn.
+- **Size CPU per pod.** By default the chart avoids a CPU limit to reduce throttling. It sets
+  `proxy.workerThreads` and `adminApi.workerThreads` to `2` each. Increase these values to use more
+  CPU per pod before adding replicas. To size automatically from a CPU quota, set the thread count to
+  `0` and supply `resources.limits.cpu`. Reported CPU and memory reflect container use, as in
+  `kubectl top`.
+- **Plan for disruptions.** Tiers with multiple replicas get a **PodDisruptionBudget** to keep at
+  least one replica available during voluntary disruptions such as node drains. Soft anti-affinity
+  encourages placement on separate nodes. Check actual placement before relying on it during a node
+  failure.
 
 ---
 
 ## G. Docker deployment
 
-The shortest path to a running system: one command on any machine that runs Docker. It brings up the
-gateway, the console and a database, generates every secret, and creates the platform
-administrator and an organisation with its administrator — from there, the organisation is set up
-in the console.
+Use Docker to evaluate Streamscope or run it on a single host. The installer starts the
+gateway, console and database. It generates the secrets and creates the platform administrator,
+an organisation and its administrator.
 
-Use it to evaluate Streamscope, and to run it where a single host is the right size. For elastic
-capacity or a managed database, use Kubernetes (section F); for an appliance with atomic A/B
-upgrades and off-host backups, use the VM (sections B–D). All three run the same containers, so
-anything you configure afterwards is identical.
+For horizontal scaling or a managed database, see [Kubernetes](#f-kubernetes-deployment).
+For a self-contained system with A/B upgrades, see [the VM appliance](#b-install-the-vm-appliance).
 
 ### What you need
 
-- A machine with **Docker** and its **Compose plugin** (`docker compose version` reports 2.20 or
-  newer). The separate `docker-compose` command is a retired version and is not supported.
-- About **4 GB of memory** free for the base stack, and 8 GB if you turn on the optional
-  prompt-injection guardrail. The services grow with the host: at every start the database, the
-  gateway and the admin API are each given a share of the host's memory (30 %, 20 % and 10 %, up
-  to 16 GB, 8 GB and 4 GB), never less than the base stack's own limits. The shares are ceilings:
-  the gateway and the admin API reach them only under load, while the database keeps a quarter of
-  its share as its cache, filled as data is read. On Docker Desktop, whose containers run in a VM of their own, the services
-  keep the base limits (512 MB for the gateway and the admin API), which hold a few large
-  coding-agent turns at once — what each costs is under *Users* in § B.
-- Access to the release registry (§ A). Nothing else — no source tree, no language runtimes, no
-  database to prepare.
+- **Docker with Compose 2.20 or later.** Check with `docker compose version`. The older standalone
+  `docker-compose` command is unsupported.
+- **Free memory.** Allow about 4 GB for the base services or 8 GB with the optional prompt-injection
+  guardrail. At startup, the database, gateway and admin API receive up to 30%, 20% and 10% of host
+  RAM respectively, capped at 16 GB, 8 GB and 4 GB. The base limits still apply as minimums.
+
+  These are ceilings. The gateway and admin API use more memory under load. PostgreSQL uses a quarter
+  of its share as a cache that fills as it reads data. Docker Desktop runs containers inside a VM and
+  keeps the base limits, including 512 MB each for the gateway and admin API. See [Estimate
+  memory](#estimate-memory-at-the-busiest-time) for the cost of simultaneous coding agent requests.
+- **Release images.** Check [registry access](#what-you-need) or prepare the offline images described
+  below. You need no source tree, language runtime or existing database.
 
 ### Step 1 — Install
 
@@ -2650,36 +3164,47 @@ anything you configure afterwards is identical.
 docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh && sh streamscopeai.sh
 ```
 
-It asks where to install (default `./streamscopeai`) and how to serve (default: only on this
-machine, plain HTTP on a loopback address), then the install answers of § E: the platform
-administrator's email — the one answer with no default — the organisation's name (`Default`) and
-short name (`default`), its administrator's email (the platform administrator's), and the addresses
-allowed to scrape metrics (none). It shows them for review, checks Docker, Compose and the ports,
-then:
+Enter the **platform administrator’s email**. This is the only required answer without
+a default. Review the other choices before you confirm.
 
-- writes the deployment into the install directory,
-- generates the encryption key, the signing secret and the database passwords,
-- pulls the release's images by digest, starts the stack and waits for it to be ready,
-- creates a platform administrator and an organisation with its own administrator,
-- and saves their credentials to `streamscopeai/credentials.txt` (readable only by you).
+| Setting | Default |
+|---|---|
+| Installation directory | `./streamscopeai` |
+| Network access | HTTP on this computer only (loopback) |
+| Organisation name and short name | `Default` and `default` |
+| Organisation administrator’s email | Same as the platform administrator’s email |
+| Addresses allowed to scrape metrics | None |
 
-Typing your email and pressing Enter at every other question gives an organisation named `Default`,
-whose administrator uses the platform administrator's email address. They are separate accounts,
-each with its own generated password.
+The installer checks Docker, Compose and the ports. It writes the deployment files, generates
+the encryption key, signing secret and database passwords, then pulls the images by digest.
+It starts the services and waits for them to become ready.
 
-When it finishes it prints the console's address, by default `http://127.0.0.1:3000`: the users'
-portal at `/`, the organisation's console at `/admin`, the platform's at `/system`. The gateway is
-on `http://127.0.0.1:8080/v1` and the admin API on `http://127.0.0.1:9090`;
-`streamscopeai/ssai-stow status` prints every route's URL.
+The installer creates **two separate accounts**, each with its own password, even if they
+share an email address. Only you can read `credentials.txt` in the installation directory.
 
-To install without being asked anything, add `--no-input` and give at least the administrator's
-email, `--set SETUP_ADMIN_EMAIL=you@example.com`; give other answers with `--set KEY=VALUE`
-or `--answers answers.yaml` (a YAML map, `KEY: value`, with an optional `tls` section — `mode`, `cert`,
-`key`, `ca`, paths relative to the file — so one file describes the whole install), or `--given FILE|-`
-(the same answers and TLS material as PEM, from a file or standard input: § D); add `--no-provision`
-to create even the platform administrator yourself, in the console's setup page.
+When installation finishes, check the console address the installer prints. With the default
+directory, run `streamscopeai/ssai-stow status` to see all the addresses.
 
-Useful options:
+| Service | Default address |
+|---|---|
+| User portal | `http://127.0.0.1:3000/` |
+| Organisation console | `http://127.0.0.1:3000/admin` |
+| Platform console | `http://127.0.0.1:3000/system` |
+| Gateway | `http://127.0.0.1:8080/v1` |
+| Admin API | `http://127.0.0.1:9090` |
+
+**Install without prompts.** Supply `--no-input` and at least
+`--set SETUP_ADMIN_EMAIL=you@example.com`. Choose how to provide the remaining answers.
+
+| Option | What to provide |
+|---|---|
+| `--set KEY=VALUE` | One answer at a time |
+| `--answers answers.yaml` | A YAML map of `KEY: value` entries. The optional `tls` section accepts `mode`, `cert`, `key` and `ca`. Paths are relative to the file. |
+| `--given FILE` or `--given -` | The same answers and PEM material from a file or standard input |
+
+To create the platform administrator yourself on the console setup page, add `--no-provision`.
+
+**Choose installation options.**
 
 | Option | What it does |
 |---|---|
@@ -2693,39 +3218,42 @@ Useful options:
 | `--offline` | use images already loaded on the host; no registry contact |
 | `--dry-run` | print every value it would record (secrets redacted), and change nothing |
 
-Nothing is pulled or written until every check has passed — free ports, Docker and Compose versions,
-and with `--offline` every image present — and a failed first install removes the directory it
-created, so running it again with the fixing option starts clean. For example, when something
-already holds port 3000:
+The installer checks available ports and Docker and Compose versions before downloading service images
+or writing the installation. With `--offline`, it also checks that all images are present. If the
+first installation fails, it removes the directory it created. Fix the problem and run the command
+again.
+
+For example, if another service uses port 3000, choose a different console port.
 
 ```bash
 sh streamscopeai.sh --ports console=3100
 ```
 
-**Without registry access**, prefer a mirror (§ A). Otherwise, load the release's images on the host
-(`docker load`, keeping the release's tags — including the TLS front end's,
-`ghcr.io/norvexlabs/streamscopeai-front:v<version>`) and install with `--offline`: each image is checked against
-the release, and any that is missing is named. Make the archive on a host with the same kind of
-Docker image store as the target.
+**Install offline.** Prefer a [local mirror](#sites-without-internet). If you have no registry, make
+an image archive on a host with the same type of Docker image store as the target. Use `docker load`
+on the target. Keep the release tags, including `ghcr.io/norvexlabs/streamscopeai-front:v<version>`.
+Run the installer with `--offline`. It verifies each image against the release and names any missing
+image.
 
 ### Step 2 — Set up the organisation in the console
 
-Sign in at `http://127.0.0.1:3000/admin` as the organisation administrator from `credentials.txt`, then,
-as the Admin Guide's *Getting started* describes:
+If your provider runs on a private network, allow access first. For example, for a local
+vLLM or Ollama server, sign in at `http://127.0.0.1:3000/system` as the **platform administrator**.
+Add the server to the `llm` list under **Settings → Egress**.
 
-1. add your model provider: **Gateways → LLM**, **+ Add Server** — its API key, or the address of
-   a self-hosted server;
-2. allow the **Default** workspace to use it: **Governance → Workspaces**, **Default**, its
-   **Access** tab;
-3. add yourself (or your users) to that workspace and create an **API key** for each, on the
-   **Keys** page — a key is minted only for a member of the workspace.
+Sign in at `http://127.0.0.1:3000/admin` as the **organisation administrator**.
+Use the password in `credentials.txt`. For the full walkthrough, see the [Admin Guide](ADMIN_GUIDE.md).
 
-A provider on your own network — a vLLM or Ollama server on the LAN, say — is a private address,
-which the platform refuses until it is listed: sign in as the platform administrator at
-`http://127.0.0.1:3000/system` and add it to the `llm` list under **Settings → Egress** first (§ E,
-*Internal-egress posture*).
+1. Open **Gateways → LLM** and select **+ Add Server**. Enter the provider's API key or
+   the address of your self-hosted server.
+2. Open **Governance → Workspaces → Default**. On the **Access** tab, allow the workspace
+   to use the provider.
+3. Add yourself and any other users to the workspace. On **Keys**, create an API key for
+   each user. Only workspace members can have a key for that workspace.
 
 ### Step 3 — Check it works
+
+Replace the two placeholders with your API key and a model name from the console.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -2734,8 +3262,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"<a model listed in the console>","messages":[{"role":"user","content":"hello"}]}'
 ```
 
-The request appears in the console under **Audit Log** within a second or two, with its cost, its tokens
-and the policy decisions that were applied to it.
+Open **Audit Log** in the console. Within a second or two you should see the request, its cost, token
+counts and policy decisions.
 
 ### Step 4 — Connect a coding agent or the CLI
 
@@ -2745,43 +3273,42 @@ ssai login http://127.0.0.1:3000/portal/t/<your organisation>
 ssai provision
 ```
 
-On Windows, install it from PowerShell instead (`irm http://127.0.0.1:3000/api/v1/cli/install.ps1 |
-iex`); `login` and `provision` are the same.
+On Windows, use PowerShell to install the CLI with
+`irm http://127.0.0.1:3000/api/v1/cli/install.ps1 | iex`. Then run the same `login` and
+`provision` commands.
 
-`provision` writes the configuration for whichever client you pick, with a key of its own. Everything
-the CLI needs is discovered from the console address you give it.
+The CLI discovers your settings from the console address. `provision` configures the client you choose
+and gives it its own key.
 
-One limitation on the loopback setup: `ssai run --sandbox` requires the gateway to be
-reachable over HTTPS, because the sandbox works by intercepting encrypted connections. Unsandboxed
-`ssai run` works as normal; for the sandbox, install with TLS as below.
+**For sandbox access, use HTTPS.** `ssai run` works on loopback. `ssai run --sandbox` intercepts
+encrypted connections and needs an HTTPS gateway. Follow the [TLS
+instructions](#going-beyond-your-own-machine) below. See the [Portal Guide](PORTAL_GUIDE.md) for
+running agents.
 
 ### Going beyond your own machine
 
-The default install listens on a loopback address only, which is what makes it safe to serve over
-plain HTTP. Serving that same setup on a network address would put sign-in credentials in the clear,
-so the installer never does.
+Plain HTTP is limited to this computer because sign-in credentials would be exposed on the network. To
+give other users access, choose a [TLS mode](#tls-modes). Point DNS for all five hostnames at the host
+before requesting certificates.
 
-To serve real users, give it hostnames and a TLS mode (the five routes and the modes are in
-*TLS modes*, § B):
+**Moving from loopback to TLS requires a new installation in a separate directory.** The same applies
+in reverse. To switch between TLS modes, run the installer again in the existing directory.
 
 ```bash
 sh streamscopeai.sh --tls acme --set STOWAGE_ACME_EMAIL=ops@example.com \
   --domains console=admin.example.com,api=api.example.com,gateway=gateway.example.com,metrics-api=metrics-api.example.com,metrics-gateway=metrics-gw.example.com
 ```
 
-That serves every route over HTTPS on ports 80 and 443 (`--http-port` / `--https-port` move them),
-and keeps the protection the loopback setup relaxes: session cookies are secure-only. Point DNS for
-every name at the host first, so the certificate request can be answered. `--tls internal` gives a
-self-signed setup for trying TLS out; `--tls byo --cert … --key …` takes your own certificate.
+The front end uses port 80 for HTTP and 443 for HTTPS. Change them with `--http-port` and
+`--https-port`. All routes use HTTPS and session cookies require secure connections.
 
-Loopback and TLS are two different installs: moving between them is a new install in another
-directory. Between TLS modes, a re-run moves (below).
+To try TLS with a local certificate, choose `--tls internal`. For your own certificate, use
+`--tls byo --cert … --key …`.
 
 ### Day-2 — Change settings, upgrade and roll back
 
-The install keeps its own installer, `streamscopeai/ssai-stow`. Run it again on the directory to
-change what was recorded — it changes what it is given, and only that, then brings the stack up again
-and runs provisioning:
+Use the copy of `ssai-stow` in your installation directory. When you change settings, it
+updates only the values you supply. It then starts the stack again and runs provisioning.
 
 ```bash
 streamscopeai/ssai-stow status --dir ./streamscopeai                  # release, URLs, settings, services
@@ -2792,26 +3319,38 @@ streamscopeai/ssai-stow --dir ./streamscopeai --ports gateway=8180
 streamscopeai/ssai-stow --dir ./streamscopeai --tls byo --cert cert.pem --key key.pem
 ```
 
-Each change is logged; the values it replaced are kept, so a re-run giving them back undoes it.
-`--address`, `--registry` and `--registry-ca` are fixed at the first install. When you move a port or
-a domain, update the same URL in the console under **Settings → Defaults**.
+The installer logs changes and keeps the previous values. To undo a change, supply the old values
+again. You can set `--address`, `--registry` and `--registry-ca` only during first installation. After
+changing a port or domain, update its URL under **Settings → Defaults**.
 
-The installer also runs the stack's services one at a time — `ps`, `logs <service>`, `restart`,
-`stop` and `start <service>`, `exec <service> -- <command>`. There is no command that stops the
-whole stack: `uninstall` takes it down, removing its containers and networks and keeping its data
-and the install directory, and running `streamscopeai/ssai-stow --dir ./streamscopeai` again brings
-it back on that data, with the same accounts and keys. `uninstall --data` also
-deletes the data **and the install directory** — its secrets (the encryption key included), the
-snapshots and the release kept for rollback: copy off what you want to keep first.
+**Manage services.** Use `ps` to list services and `logs <service>` to read a log. Use `restart`,
+`stop` or `start <service>` for one service at a time. To run a command inside one, use
+`exec <service> -- <command>`.
 
-**Network tuning.** Each container takes the host's network settings. The host itself is not
-changed: the install says in one line when its settings differ from what the gateway's load
-wants. `streamscopeai/ssai-stow tune` shows the difference, and `tune --apply` (as root, asked
-first) writes it; `--revert` puts the host back. The release tunes for a host serving the gateway's
-many connections (the `network` profile); on a host shared with other work, a re-run adding
-`--tune-profile default` asks for less (`--tune-profile release` returns to the release's own).
+There is no single stop command for the whole stack. Check what each operation keeps before you
+continue.
 
-**Upgrade** with the new release's installer, or name the version:
+| Action | Result |
+|---|---|
+| `uninstall` | Removes containers and networks. Keeps the installation directory and data. |
+| `streamscopeai/ssai-stow --dir ./streamscopeai` after uninstall | Starts the services on the saved data with the same accounts and keys. |
+| `uninstall --data` | **Deletes the data and installation directory**, including the encryption key, other secrets, snapshots and rollback release. Copy what you need off the host first. |
+
+**Network tuning.** Containers inherit host network settings. Installation reports differences from
+the recommended `network` profile without changing the host.
+
+1. Inspect the differences with `streamscopeai/ssai-stow tune`.
+2. On a shared host, consider rerunning the installer with `--tune-profile default` for less
+   aggressive settings. Use `--tune-profile release` to return to the release profile.
+3. To change the host, run `tune --apply` as root and confirm. Use `--revert` to restore the
+   previous settings.
+
+**Upgrade the installation.** Read the changelog of every release up to your target before starting.
+Follow the **BREAKING** instructions and schedule a short interruption. Docker runs one copy of each
+service, so they restart without a rolling update.
+
+Check the [audit buffer and session warnings](#updates--rollback) before you continue.
+Use the new release's installer or specify the target version.
 
 ```bash
 # Is a newer release out? The one `upgrade --version` would move to, with its changelog
@@ -2821,75 +3360,88 @@ streamscopeai/ssai-stow upgrade --dir ./streamscopeai --version <release>
 # or: docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:latest > streamscopeai.sh && sh streamscopeai.sh upgrade --dir ./streamscopeai
 ```
 
-`<release>` is the version you are moving to, e.g. `2026.11.1`; read the changelog of every release
-between yours and it first — a **BREAKING** entry names what to do around the upgrade. An upgrade checks the release's
-signature, pulls its images, and only then dumps the database to `streamscopeai/snapshots/`, keeps the
-running release to roll back to, carries every setting forward (asking for anything the new release
-introduces), starts the stack and runs provisioning. There is a short interruption while the services
-restart: this shape runs one of each service, so there is no rolling update.
+Replace `<release>` with a version listed by `updates` that your installer trusts. It checks the
+signature and downloads the images before dumping the database to `streamscopeai/snapshots/`. It saves
+the running release for rollback and carries your settings forward. Supply any new values when
+prompted. The installer then starts services and runs provisioning.
 
-If the upgrade does not come up, the most common reason is a database change that could not be
-applied. The deployment reports itself unhealthy rather than starting in a half-migrated state, and
-each change is applied whole or not at all — so nothing is left half-written. Go back with the
-installer the install now keeps:
+**If the upgrade fails**, check for a database migration error. Each database change either finishes
+or leaves its own changes unapplied. Earlier changes may already have succeeded. The deployment
+reports an unhealthy state. Use the installer now in the installation directory to go back.
 
 ```bash
 streamscopeai/ssai-stow rollback --dir ./streamscopeai
 ```
 
-**A rollback also works after the database changed.** The previous release reads past database
-changes it does not know — including the ones a partly-failed upgrade applied before a later change
-failed. The installer checks before doing anything, and refuses when the database carries a change
-older releases cannot run on (its release says so in the changelog), pointing you at the snapshot it
-took before the upgrade — restore that instead.
+**Check the rollback result.** The previous release normally tolerates unfamiliar database changes,
+including completed steps of a failed upgrade. The installer checks compatibility before changing
+anything. If a migration prevents rollback, the changelog identifies it and the installer points to
+the pre-upgrade snapshot. Restore that snapshot instead.
 
-Keep the snapshots in `streamscopeai/snapshots/` for as long as you might want to go back, and copy
-them off the host.
+Keep `streamscopeai/snapshots/` for as long as you might need to recover. Copy the snapshots off the
+host.
 
-**A release that starts a new database baseline cannot be upgraded to.** Rarely, a release resets the
-database's shape instead of changing it; its changelog entry is marked **BREAKING** and says so.
-The data does not carry across it: the new release's `reset-db --new-baseline` wipes it and installs
-that release with the install's settings, keeping the host, its keys, certificates and generated
-secrets, and provisions it afresh — set the organisation up again in the console. On Docker run the
-new release's installer, `streamscopeai/ssai-stow reset-db --new-baseline --dir ./streamscopeai`;
-on the VM `sudo ssai-stow reset-db --new-baseline [--version V]` (it writes the new release's
-system, and the boot into it does the crossing); on Kubernetes `k8s reset-db --new-baseline`, run by
-the new release's installer. With an `external` database the installer does not touch that
-database, so take the old release down first (`k8s uninstall`), drop the database and create it
-again with § F Step 1's `CREATE DATABASE` — on the PostgreSQL release the new release requires —
-and run Step 1's two statements on it again (`ALTER SCHEMA public OWNER TO …`, `GRANT CREATE ON
-DATABASE …`; the roles belong to the server and are kept). On a new server, run all of Step 1. Then
-install the new release with its installer. The installer refuses an `upgrade` to such a release,
-and a `rollback` from it to a release of the previous baseline, before anything changes — on the VM
-before it writes the new system — naming `reset-db --new-baseline` as the way across.
+**If a release starts a new database baseline**, stop and review the **BREAKING** entry. You cannot
+upgrade across that boundary or roll back across it. The installer refuses before making changes,
+including before writing a VM system.
 
-`streamscopeai/ssai-stow reset-db --dir ./streamscopeai` takes the install back to its first setup:
-it deletes the database and the gateway's buffers (the certificates are kept), starts again and
-provisions anew, with new passwords. Nothing is dumped first.
+**Before you reset Docker**, fetch the exact release you selected with
+`docker run --rm --pull always ghcr.io/norvexlabs/streamscopeai-installer:v<version> > streamscopeai.sh`.
+Use this downloaded script for the reset. The copy in the installation directory belongs
+to the existing release.
 
-Rotate the signing secret with `streamscopeai/ssai-stow secrets rotate AUTH_SECRET --dir ./streamscopeai`
-and its `--stage` / `--finish` passes (see *Rotating `AUTH_SECRET`*, § B); replace the internal
-service secret in one pass with `streamscopeai/ssai-stow secrets rotate INTERNAL_SERVICE_SECRET --dir
-./streamscopeai` (see *Replacing `INTERNAL_SERVICE_SECRET`*, § B).
+**`reset-db --new-baseline` erases the existing data.** The new release keeps installation settings,
+host, keys, certificates and generated secrets. It provisions an empty database. Set up the
+organisation again in the console.
+
+| Deployment | How to start the new baseline |
+|---|---|
+| Docker | Check `sh streamscopeai.sh --version` before running `sh streamscopeai.sh reset-db --new-baseline --dir ./streamscopeai`. |
+| VM | Run `sudo ssai-stow reset-db --new-baseline [--version V]`. The next boot into the new system changes the baseline. |
+| Kubernetes with a chart-managed database | Use the new installer with `k8s reset-db --new-baseline`. |
+
+**External PostgreSQL on Kubernetes.** The installer leaves this database untouched. Only proceed if
+you intend to discard its data.
+
+1. Take down the old release with `k8s uninstall`.
+2. On the required PostgreSQL version, drop and recreate the database using `CREATE DATABASE` from
+   [step 1](#step-1--prepare-the-database).
+3. On the same server, the roles remain. Repeat `ALTER SCHEMA public OWNER TO …` and
+   `GRANT CREATE ON DATABASE …`. On a new server, complete all of step 1.
+4. Install the new release with its own installer.
+
+**Reset the current Docker release.** `streamscopeai/ssai-stow reset-db --dir ./streamscopeai`
+deletes the database and gateway buffers **without taking a dump first**. It keeps certificates,
+restarts services and provisions new passwords.
+
+**Rotate secrets.** Follow the [three signing key passes](#rotating-auth_secret) with
+`streamscopeai/ssai-stow secrets rotate AUTH_SECRET --dir ./streamscopeai`. Use `--stage`
+first and `--finish` last. To [replace the internal service
+secret](#replacing-internal_service_secret) in one pass, run
+`streamscopeai/ssai-stow secrets rotate INTERNAL_SERVICE_SECRET --dir ./streamscopeai`.
 
 ### Hardening
 
-- **Keep it on loopback, or put it behind TLS.** There is no third option that is safe.
-- **Move the credentials off the host.** `credentials.txt` holds the two accounts' passwords and
-  their automation keys (the platform's operator key and the organisation's). Record them wherever you keep secrets and delete the file.
-- **Export the secrets.** The encryption key cannot be rotated once provider credentials have been
-  stored; it is generated for you and kept in the install directory. Keep an encrypted copy off the
-  host: `streamscopeai/ssai-stow secrets export --dir ./streamscopeai --recipient age1…`.
-- **Egress is closed by default.** The platform reaches no private network address until the
-  platform administrator lists it under **Settings → Egress**, and cloud metadata endpoints are
-  refused in every case. List only what you trust (see § E, *Internal-egress posture*).
-- **The database port is not published.** Reach it through the deployment when you need to.
+- **Limit access.** Keep HTTP on loopback. Use TLS for network access.
+- **Secure the credentials.** Move both administrator passwords, the platform operator key and
+  organisation automation key from `credentials.txt` to your secret store. Then delete the file.
+- **Export the secrets.** Run
+  `streamscopeai/ssai-stow secrets export --dir ./streamscopeai --recipient age1…` and
+  keep the encrypted export off the host. The generated encryption key lives in the installation
+  directory. Once you store provider credentials, you cannot rotate it.
+- **Review private destinations.** By default the platform blocks private addresses. As platform
+  administrator, allow only trusted services under [Settings →
+  Egress](#allow-access-to-private-services). Cloud metadata endpoints stay blocked.
+- **Keep the database internal.** The installation does not publish its port. Access it through the
+  deployment.
 
 ### Backups
 
-This shape runs one database on one host, with no standby and no failover: its answer to a lost
-database or a lost host is these backups. The same off-host backups as the VM appliance (§ D,
-*Backup & restore*), run by the install's own installer:
+Docker runs one database on one host. It has no standby or automatic failover. Keep backups
+on another host so you can recover if you lose the database or the machine.
+
+Use the installer in your installation directory to configure the same
+[off-host backups](#backup--restore) as the VM appliance.
 
 ```bash
 sudo streamscopeai/ssai-stow backup config --dir ./streamscopeai \
@@ -2901,144 +3453,194 @@ streamscopeai/ssai-stow backup status|list --dir ./streamscopeai
 sudo streamscopeai/ssai-stow restore <backup> --dir ./streamscopeai --identity key.txt
 ```
 
-Each backup is the database, encrypted to the age public keys given (the private keys stay with
-you) as it streams to the rclone destination. The schedule is a systemd timer of the install's own,
-set up when the installer runs as root on a host with systemd; elsewhere a backup runs when you run
-`backup run`. A restore loads the backup into a database of its own and swaps it in only once the
-load succeeded, then brings the stack up and runs provisioning. Every upgrade also dumps the
-database to `streamscopeai/snapshots/` first. Backups can also stay on the host and be pulled over
-SSH (`sudo streamscopeai/ssai-stow backup config --dir ./streamscopeai --keep-local N --recipient
-age1…`, then `backup export`, `backup run --output` and `restore --input`, each with `--dir`), as
-on the VM (§ D, *Backups kept on the appliance*) — except that an upgrade here dumps to
-`snapshots/` rather than adding a kept backup, and the disk-pressure watch reads the filesystem
-holding Docker's data, which may not be the one holding the install directory.
+**Check the schedule.** Each backup encrypts the database with your age public keys as it streams to
+the rclone destination. Keep the private keys with you. If the installer runs as root on a systemd
+host, it sets up a dedicated timer. Elsewhere, run `backup run` yourself.
 
-Keep the secrets export beside the backups — from 2026.12.15 on it also carries the install's other
-inputs and its front's TLS mode and `byo` material, so take a new one after upgrading: to rebuild on
-a new host, install with the decrypted
-export (`env STOWAGE_PINNED=1 sh streamscopeai.sh --secrets secrets.yaml`, with the installer of
-the backup's release: `streamscopeai-installer:v<version>`, or `v<version>-r<N>` for a later
-revision; with 2026.11.89 or later
-and an export taken before it, add the top-level line `export: true` first, see § D, *Recovery
-playbook (appliance)*, scenario 6) — it starts without
-provisioning and takes no backup, waiting for your data (`status` says so) — then `restore
---unrecorded` the backup into it (the new install
-took none of the lost one's backups, so it holds no record to check them against; see § D, *Backup &
-restore*). In the `acme` and `dns-cloudflare` modes the backups hold the front's certificates too,
-and the new install's front waits for the restore to put them back, as on the VM (§ D, *Recovery
-playbook (appliance)*, scenario 6). With `--tls internal`, the new
-install keeps the lost one's root, so the clients that trusted it still do. If the database must
-survive the loss of a host, run a managed database or CloudNativePG on Kubernetes (§ F, *Backups,
-HA, and scaling*).
+**Restore a backup.** The installer loads it into a separate database. Only a successful load replaces
+the current database. The installer then starts services and runs provisioning. Each upgrade also
+makes a local dump in `streamscopeai/snapshots/`.
 
-**Disk space.** On the same root-and-systemd hosts the install also runs the appliance's
-disk-pressure watch: every 10 minutes it reads the filesystem holding Docker's data and, past 75 %,
-has the platform purge the oldest audit data first; `ssai-stow status` shows the last reading.
+**Keep local copies.** Run
+`sudo streamscopeai/ssai-stow backup config --dir ./streamscopeai --keep-local N --recipient age1…`.
+Follow [local backup instructions](#backups-kept-on-the-appliance) for `backup export`,
+`backup run --output` and `restore --input`. Include `--dir` each time. Pull copies over SSH.
 
-**Certificates.** With your own certificate (`--tls byo`), `ssai-stow status` shows its expiry date
-and warns from 30 days before it; a certificate whose chain does not verify without `--ca` is
-refused at install, so give the full chain (or `--ca`).
+Docker upgrades write snapshots separately from retained backups. Check free space on both the
+installation filesystem and the Docker data filesystem. The disk monitor checks only the latter.
+
+**Rebuild on another host.** Store your encrypted secrets export with your backups. Export again after
+upgrading to 2026.12.15 or later. The export now also includes other installation inputs, TLS mode and
+`byo` material.
+
+1. Get the installer matching the backup, `streamscopeai-installer:v<version>` or `v<version>-r<N>`
+   for a later revision.
+2. Decrypt the export. For an installer from 2026.11.89 onwards and an older export, add
+   `export: true` at the top level first. See [recovery scenario 6](#recovery-playbook-appliance).
+3. Run `env STOWAGE_PINNED=1 sh streamscopeai.sh --secrets secrets.yaml`. Check `status`.
+   The installation should wait for data without provisioning or taking a backup.
+4. Restore the known backup with `restore --unrecorded`. The new installation has no original digest
+   record. [Check the source first](#backup--restore).
+
+In `acme` and `dns-cloudflare` modes, the front end waits for the certificates in the backup. In
+`internal` mode the exported root remains trusted by clients that trusted the old installation.
+
+For automatic recovery from host failure, consider [Kubernetes with managed PostgreSQL or
+CloudNativePG](#backups-ha-and-scaling).
+
+**Disk space.** On hosts with root installation and systemd, the monitor checks Docker's data
+filesystem every 10 minutes. Above 75% use, the platform purges the oldest audit data first. Check
+`ssai-stow status` for the latest reading.
+
+**Certificates.** With `--tls byo`, check `ssai-stow status` for the expiry date. Warnings begin
+30 days before expiry. Provide the full chain or supply `--ca` if verification needs it. The installer
+refuses a chain it cannot verify.
 
 ### Processor architecture
 
-The published images are built for **x86-64**. On an Apple Silicon or other ARM machine, Docker will
-run them through emulation: usable for evaluation, noticeably slower, and the optional
-prompt-injection guardrail may not run at all. Use an x86-64 host for anything beyond trying it out.
+Use an **x86-64** host for production. On Apple Silicon and other ARM systems, Docker emulates the
+published x86-64 images. This is slower but suitable for evaluation. The optional prompt-injection
+guardrail may not run under emulation.
 
 ---
 
+## Advanced topics
+
+Choose the topic that matches your setup. You can skip these procedures for a local evaluation.
+
+| When you need to | Where to start |
+|---|---|
+| Check the components of a signed release | [Audit a release](#audit-a-release) |
+| Replace signing keys without interrupting sessions | [Rotate the signing secret](#rotating-auth_secret) |
+| Supply your own certificates | [Choose a TLS mode](#tls-modes) |
+| Automate VM creation | [Use OpenTofu](#creating-the-vm-with-opentofu-truenas-and-others) |
+| Keep storage credentials off the VM | [Pull backups over SSH](#backups-kept-on-the-appliance) |
+| Use an authentication proxy | [Protect the console and API](#browser-access-and-proxy-authentication) |
+| Run your own inference engines | [Configure vLLM](#h-serving-your-own-models-with-vllm) |
+
 ## H. Serving your own models with vLLM
 
-Streamscope forwards to a self-hosted vLLM like any other OpenAI-compatible server. When one engine
-is not enough, run **replicas** and add each as an **endpoint** of one upstream server (Admin Guide,
-*Replica endpoints*): the gateway pins each conversation to one replica, so that replica's prefix
-cache keeps serving the conversation's earlier turns, and moves it to another replica only when its
-replica fails.
+**The idea.** Streamscope connects to vLLM as an OpenAI-compatible server. If you run
+several copies of a model (replicas), the gateway sends each conversation to the same replica
+unless it fails. That replica can reuse the cached beginning of the conversation (the prefix cache).
 
-**Replicas or tensor parallelism.** If the model fits on one GPU, run one vLLM process per GPU and
-add each as an endpoint: that gives more total throughput than one process spanning the GPUs, and
-the gateway sees each queue on its own. Use tensor parallelism (`--tensor-parallel-size`) when the
-model does not fit on one GPU, when long agent contexts need one large KV cache, or for the lowest
-per-token latency (it needs a fast GPU interconnect). Do not also enable vLLM's internal data-parallel
-load balancer behind the gateway — the gateway cannot see its ranks, so it cannot keep a
-conversation on one of them.
+**Example.** If the model fits on one GPU and you have several GPUs, run one vLLM process
+per GPU. Add each process as an **endpoint** of the same upstream server. See *Replica endpoints*
+in the [Admin Guide](ADMIN_GUIDE.md).
 
-**Start every replica the same way.** The gateway treats replicas as one model, so they must answer
-to the same name and serve the same weights:
+| What you need | How to run vLLM |
+|---|---|
+| Higher total throughput when the model fits on one GPU | Use one replica per GPU. The gateway can see each queue separately. |
+| A model too large for one GPU, one large KV cache for long contexts, or the lowest per-token latency | Use tensor parallelism (`--tensor-parallel-size`) with a fast GPU interconnect. |
 
-- `--served-model-name <name>` on every replica. Without it the model's name is its weights path,
-  which differs between hosts and makes each replica a different model.
-- The same weights and the same `--max-model-len`. When replicas report different context windows,
-  clients are shown the smallest; the server page flags the difference.
-- Tool calling needs `--enable-auto-tool-choice --tool-call-parser <parser>`. Without it the engine
-  serves no tools, but the model is assumed to support them unless you turn the capability off on
-  the model.
-- LoRA adapters (`--enable-lora`, `--lora-modules`) may differ between replicas: an adapter is sent
-  only to the replicas that list it.
+Leave vLLM's internal data-parallel load balancer disabled behind the gateway. It hides the individual
+workers, so the gateway cannot keep a conversation on the same worker.
 
-**Let the gateway reach the model list.** Each replica's `GET /v1/models` must be reachable from the
-gateway with the server's credential. An endpoint whose list cannot be read is assumed to serve every
-model of its server — fine for identical replicas, wrong for replicas that load different adapters.
+### Configure the replicas
 
-**Price the model.** vLLM publishes no prices, so a vLLM model is *unpriced* until you set its rates
-(free, or an internal chargeback rate) — and a budget cannot be enforced on an unpriced model.
+**The idea.** Give each copy of the same model a consistent identity.
 
-**Engine metrics are read by default.** For a vLLM server, every gateway replica reads each
-endpoint's `/metrics` every few seconds (`QOS_METRICS_POLL_SECS`, default 2) so the server's
-dashboard can show the engine's queue, KV cache and throughput — so that path must be reachable from
-the gateways. It is read at the engine's root even when the endpoint is an OpenAI-style base URL ending
-in `/v1`. Turn it off per server on its **QoS** tab if the port is not reachable; the
-tab's **Probe engines** shows what each endpoint answers.
+**Example.** Two engines may store the same weights in different directories. Set the same
+served model name on both so the gateway can route requests to either one.
 
-**Capacity, so the gateway can queue instead of the engine.** A saturated engine queues internally,
-where the gateway can no longer choose who goes first. Give the server the *Gateway-managed* mode on
-its server page (**QoS**), and the gateway holds the overflow itself:
+The gateway treats the replicas as one model. Check the following settings on each engine.
 
-- **Requests in flight per engine** — how many the gateway may have running at one endpoint at
-  once, counted by **each gateway replica**: with N replicas an engine can receive N times it, so
-  divide the engine's capacity by the replicas (the tab shows how many are connected, and **Probe
-  engines** suggests a value once an engine has been seen keeping requests waiting). Start from what
-  the engine sustains — vLLM's `--max-num-seqs` is a cap, not a capacity — and lower it if the
-  engine still builds a queue. The server's **QoS** tab lists the vLLM settings that decide when an
-  engine queues.
-- **Engine queue allowed** — how long that replica's own waiting queue may grow before the gateway
-  stops sending it more. `0` means "send nothing while anything is waiting there". The gateway reads
-  this from the replica's `/metrics`, so that endpoint must be reachable from the gateway — leave it
-  unset if it is not, and the in-flight count alone will bound the replica. The read presents the
-  server's own credential as a bearer token, so an engine behind a proxy that checks one is
-  satisfied; a plain engine ignores it. A proxy that expects some other scheme refuses the read, and
-  so does one in front of a server whose models are not routed to any alias yet — in both cases the
-  gateway says so in the log instead of letting the silence pass for an engine with nothing queued. A
-  reading that stops
-  arriving (the engine restarted, the port went away, the path now refuses) expires after three
-  polling intervals and the gateway falls back to that count, rather than holding traffic against a
-  number nobody is refreshing — and names the endpoint in the log the first time it goes quiet, so a
-  bound that has silently stopped applying is something you are told about rather than something you
-  have to notice. Several gateway replicas
-  reading the same engine share that number, which is what stops them filling it independently.
-- Set both on the server for every replica, or override one replica on its own row when a machine is
-  smaller or larger than its siblings.
+- Set `--served-model-name <name>` to the same name everywhere. Otherwise vLLM uses the weights
+  path, which can differ between hosts and make replicas appear as different models.
+- Use the same weights and `--max-model-len`. If context windows differ, clients see the smallest
+  window. The server page highlights the mismatch.
+- For tool calls, supply `--enable-auto-tool-choice --tool-call-parser <parser>`. Without these
+  flags the engine cannot serve tools. If you do not support tools, disable the model capability so
+  the gateway knows.
+- You can load different LoRA adapters with `--enable-lora` and `--lora-modules`. The gateway sends an
+  adapter request only to replicas that list it.
 
-**If something of yours sits in front of Streamscope.** A held request sends nothing to the client
-until the gateway dispatches it — up to the deployment's maximum hold (`QOS_QUEUE_TTL_MAX_MS`,
-9 minutes unless you change it; the Background class waits up to 2 minutes), *before* the upstream
-call starts and on top of the model's own answer time. A reverse proxy, load balancer or CDN of
-yours whose idle or read timeout is shorter than that turns a hold into a gateway timeout its caller
-cannot tell apart from a dead upstream, and which nothing in Streamscope records. The TLS front end
-shipped with the appliance and the Docker deployment sets no such timeout, and the Helm chart sets
-ingress-nginx's to 15 minutes (§ F); anything you add in front is yours to raise — or lower
-`QOS_QUEUE_TTL_MAX_MS` below it. A replica that is shutting down refuses every held request at once
-(the client is told to retry), so a long hold never delays a restart.
+**Check model discovery.** From the gateway, verify that the server credential can read
+`GET /v1/models` on each replica. If the list is unavailable, the gateway assumes the endpoint
+serves all the server's models. This can send requests to the wrong replica when adapters differ.
 
-**Priority, only if you started vLLM for it.** With the *Engine priority only* mode, or the
-*Gateway-managed* mode with "the engines run with --scheduling-policy priority" ticked, the gateway
-also tells the engine what each request it hands over is worth. That requires the engine
-to run `--scheduling-policy priority`: vLLM's API documents a non-zero priority as an error on a
-server that does not, and priority there only reorders what is waiting — it never interrupts a
-request already running. Leave it unticked (the default) and the ordering stays entirely the
-gateway's, which works on any engine.
+**Set the price.** vLLM provides no rates. Set the model to free or enter an internal chargeback rate.
+Until you do, the model is unpriced and budgets cannot be enforced.
 
-**Admission limits.** vLLM's own `--max-num-queued-reqs` / `--max-num-queued-tokens` refuse with
-HTTP 503 once its queue is full. The gateway treats that as "this replica is full", moves the
-request to another replica if one can serve it, and otherwise holds it — but it is a blunt backstop:
-with the capacity settings above, the gateway stops sending long before the engine has to refuse.
+### Check engine metrics
+
+**The idea.** The gateway reads engine load to decide when to send more requests.
+
+**Example.** For a model endpoint at `https://ai.example.com/v1`, check that the gateway
+can reach `https://ai.example.com/metrics`.
+
+Open the server's **QoS** tab and select **Probe engines** to see each endpoint's response. By
+default, every gateway replica polls each engine every two seconds (`QOS_METRICS_POLL_SECS`). The
+dashboard uses these readings for queue length, KV cache use and throughput.
+
+Allow gateway access to `/metrics` at the engine root, even if the configured model URL ends in `/v1`.
+If the port is unreachable, turn off polling for that server on **QoS**.
+
+### Set capacity per engine
+
+**The idea.** Once requests queue inside vLLM, the gateway cannot choose which one runs first. Choose
+**Gateway-managed** under **QoS** to keep waiting requests at the gateway.
+
+**Example.** If an engine sustains 12 simultaneous requests and three gateway replicas send it
+traffic, start with **4 requests per gateway replica** (12 ÷ 3). Adjust this when the number of
+gateways changes.
+
+- **Requests in flight per engine** limits how many requests each gateway replica can send to one
+  endpoint at once. Divide the engine's sustained capacity by the number of connected gateway replicas
+  shown on **QoS**. `--max-num-seqs` is an upper bound. Measure what the engine sustains. **Probe
+  engines** can suggest a value after it observes a queue. Lower the limit if the queue continues to
+  grow. The tab also lists vLLM settings that affect queueing.
+- **Engine queue allowed** limits how many requests can wait inside the engine before the gateway
+  pauses dispatch. Set `0` to pause whenever any request is waiting. All gateway replicas see the same
+  engine queue. If you cannot reach `/metrics`, leave this setting unset and rely on the in-flight
+  limit.
+
+  The gateway sends the server credential as a bearer token. A plain engine ignores it. A proxy may
+  reject the request if it expects another scheme or if the server has no models routed to an alias.
+  Check the gateway log for the refusal.
+
+  If an engine restarts, the port closes or the path stops responding, the gateway logs the endpoint
+  when readings stop. After three polling intervals the last reading expires. The gateway then uses
+  only the in-flight limit until readings resume.
+- Set both values on the server to cover all replicas. Override an endpoint on its own row if its
+  capacity differs.
+
+### Set timeouts for queued requests
+
+**The idea.** A proxy must keep the connection open while the gateway waits for an engine.
+
+**Example.** A 60-second proxy timeout can end a request that spends two minutes in the queue.
+
+A waiting request sends no data to the client before dispatch. Allow time for **the queue wait plus
+the model's answer**. `QOS_QUEUE_TTL_MAX_MS` defaults to nine minutes. The Background class waits up
+to two minutes.
+
+| Component | What to check |
+|---|---|
+| VM or Docker TLS front end | There is no idle timeout of this kind. |
+| Kubernetes with ingress-nginx | The chart sets 15 minutes. See [Ingress settings](#step-2--write-your-values). |
+| Your reverse proxy, load balancer or CDN | Raise the idle or read timeout, or lower `QOS_QUEUE_TTL_MAX_MS` enough to leave time for the answer. |
+
+A timeout at an external proxy can look like an upstream failure to the client. Streamscope has no
+record of that timeout. A gateway shutting down releases waiting requests immediately and tells
+clients to retry. Queued requests do not delay the restart.
+
+### Choose where to apply priority
+
+**The idea.** The gateway orders requests before dispatch. The engine can also order its own queue.
+
+**Example.** If a high-priority request arrives while an engine is busy, it can move ahead
+of waiting requests. It must still wait for running work to finish.
+
+Leave engine priority off by default. The gateway then controls the order of waiting requests and can
+work with any engine.
+
+Only use **Engine priority only** or enable **the engines run with --scheduling-policy priority** in
+**Gateway-managed** mode if you started vLLM with `--scheduling-policy priority`. Otherwise a
+non-zero priority can cause a vLLM API error. Priority reorders waiting requests. It cannot interrupt
+work already running.
+
+**Admission limits.** When its queue fills, vLLM can return HTTP 503 under `--max-num-queued-reqs` or
+`--max-num-queued-tokens`. The gateway tries another eligible replica. If none is available, it holds
+the request. Set capacity limits so the gateway normally pauses dispatch before vLLM has to refuse
+requests.

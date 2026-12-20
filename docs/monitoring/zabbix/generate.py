@@ -733,6 +733,7 @@ def proxy_sections(t):
         one(t, "Held now (queue depth)", t.gauge("streamscope_proxy_dispatch_queue_depth")),
         one(t, "In flight at gated endpoints", t.gauge("streamscope_proxy_dispatch_in_flight")),
         one(t, "Requests held", t.rate("streamscope_proxy_dispatch_held_total")),
+        one(t, "Over their limit, sent on spare capacity", t.rate("streamscope_proxy_dispatch_over_limit_total")),
         rates_by(t, "Refusals by reason", "streamscope_proxy_dispatch_refused_total", "reason", bars=True),
         quantiles("Time at the gate, dispatched", t.percentiles(wait, by="outcome", value="dispatched")),
         quantiles("Time at the gate, refused", t.percentiles(wait, by="outcome", value="refused")),

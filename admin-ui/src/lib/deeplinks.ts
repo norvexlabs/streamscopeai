@@ -23,7 +23,7 @@ import type { components } from '#lib/generated/api-types.js';
 export const AUDIT_FILTER_KEYS = [
   // Cross-kind (applied on every arm; `has_guardrail` ignored on MCP).
   'user_email', 'user_id', 'workspace_ids', 'app_id', 'app', 'error_category',
-  'search', 'kind', 'jti', 'has_guardrail', 'badges', 'key_id',
+  'search', 'kind', 'jti', 'has_guardrail', 'badges', 'key_id', 'run_id',
   // The page's order (`latency` under one kind; `cost` / `tokens` under `llm`).
   'sort',
   // LLM-only.
@@ -81,6 +81,21 @@ export function sessionsHref(
   params: Partial<Record<SessionsFilterKey | PeriodLinkKey | 'workspace_id', string | null>>,
 ): string {
   return buildHref('/sessions', params);
+}
+
+// ── /sessions?tab=runs ────────────────────────────────────────────────────────
+
+/** Filter keys the Runs tab of the /sessions page reads from the URL. Those it
+ *  shares with the Sessions tab follow the viewer from one to the other. */
+export const RUNS_FILTER_KEYS = ['user_email', 'user_id', 'workspace_ids', 'app_id', 'run_id'] as const;
+
+type RunsFilterKey = (typeof RUNS_FILTER_KEYS)[number];
+
+/** Build a tenant-relative link to the Runs tab. `workspace_id` is the portal's. */
+export function runsHref(
+  params: Partial<Record<RunsFilterKey | PeriodLinkKey | 'workspace_id', string | null>>,
+): string {
+  return buildHref('/sessions', { tab: 'runs', ...params });
 }
 
 // ── /tool-calls ─────────────────────────────────────────────────────────────

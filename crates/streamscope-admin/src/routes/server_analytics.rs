@@ -72,6 +72,9 @@ pub struct ServerTraffic {
     /// Requests moved to another replica of the server because theirs had no
     /// room. Per endpoint: the ones moved TO it.
     pub spilled: i64,
+    /// Requests sent here over their caller's rate limit, on capacity nobody
+    /// within their limit wanted.
+    pub over_limit: i64,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     /// Upstream latency of the requests served here, excluding any wait for

@@ -1172,6 +1172,11 @@ tokens, cost and status, and you cannot open a request.
     period of 31 days at most.
 - **Sessions** shows each session's attention badges (click one to filter by it). It filters and
   sorts as the console does: by badge, and by the most turns, cost or tokens.
+- **Runs**, the second tab of Sessions, has one row for each `ssai run`: the tool, the sandbox, the
+  number of requests and the cost. Click a row to see its sessions, or **View requests** to see its
+  requests. A run is listed when your workspace asks for the sandbox and the tool has sent a request.
+  **Outside the sandbox** opens the requests you sent without one.
+  The tab is not there when your administrator hides the Requests page.
 - **A session** opens in the same conversation viewer as the console, with its linked parent and
   child sessions, the web calls a turn made, and the before-and-after view of a changed message.
 - Every field the console shows is shown, including the provider server and address that answered a
@@ -1236,6 +1241,11 @@ Rates are counted separately for models, MCP and A2A. Budgets count over the UTC
 period. A refused request names the limit that refused it (`bucket`: `organisation`, `workspace`,
 `member` or `key`). Home's **My limits** shows each limit with what you used
 ([section 7](#7-home--your-dashboard)).
+
+When you reach a rate limit, your requests are refused until the next minute. Your administrator can let
+the workspace use spare capacity instead: your meter then says *extra requests use spare capacity*. Your
+extra requests are answered when the model is free, after everyone who is within their limit, and refused
+when it is not. Budgets always refuse.
 
 You can belong to several workspaces. Each one has its own limits and usage for you. The portal
 header's workspace picker sets the one you work in. When an administrator removes you from a

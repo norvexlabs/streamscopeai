@@ -44,6 +44,7 @@
   import AppFilter from '#lib/components/filter/AppFilter.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
+  import OutsideSandboxToggle from '#lib/components/filter/OutsideSandboxToggle.svelte';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
   import { offeredBadgeFilter, type BadgeSurface } from '#lib/badges.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
@@ -253,7 +254,7 @@
   // until Enter reloads the list.
   const EXACT_FILTERS = [
     'app', 'model_used', 'model_requested', 'host', 'web_query', 'resource', 'cache', 'cache_mode',
-    'upstream_server_id', 'methods',
+    'upstream_server_id', 'methods', 'run_id',
   ] as const;
   const exactSet = () => EXACT_FILTERS.filter((k) => !!filters.values[k]);
   let exactShown = $state<string[]>(exactSet());
@@ -355,6 +356,12 @@
         <TextInput bind:value={filters.values.app} onkeydown={handleFilterKeydown} mono data-testid="filter-app-exact" />
       </FilterField>
     {/if}
+    <!-- One `ssai run`, set by the Runs list's link: shown only while set. -->
+    {#if exactShown.includes('run_id')}
+      <FilterField label={m.browse_filter_run()} class="min-w-40">
+        <TextInput bind:value={filters.values.run_id} onkeydown={handleFilterKeydown} mono data-testid="filter-run" />
+      </FilterField>
+    {/if}
     <!-- A gateway column: narrows every arm of the interleaved view. -->
     <FilterField label={m.browse_filter_error()} class="min-w-32.5">
       <SelectInput bind:value={filters.values.error_category} onchange={applyFilters}>
@@ -376,6 +383,7 @@
     </FilterField>
     <!-- Any of the picked badges, on every arm the kind lists. -->
     <BadgePicker bind:value={filters.values.badges} surfaces={badgeSurfaces} onchange={applyFilters} />
+    <OutsideSandboxToggle bind:value={filters.values.badges} onchange={applyFilters} />
     {#if !p.portal && options.keys.length > 0}
       <FilterField label={m.browse_filter_key()} class="min-w-40">
         <SelectInput bind:value={filters.values.key_id} onchange={applyFilters}>

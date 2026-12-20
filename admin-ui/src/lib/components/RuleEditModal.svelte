@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '#lib/components/Icon.svelte';
   import FormModal from '#lib/components/forms/FormModal.svelte';
   import FormField from '#lib/components/forms/FormField.svelte';
   import TextInput from '#lib/components/forms/TextInput.svelte';
@@ -58,6 +59,7 @@
   let appFilter = $state('');
   let mcpServerFilter = $state('');
   let a2aAgentFilter = $state('');
+  let outsideSandboxOnly = $state(false);
   let phase = $state<Phase>('request');
   let scope = $state<Scope>('tool_definitions');
   let conditions = $state<MatchCondition[]>([]);
@@ -85,7 +87,7 @@
   function fieldSignature() {
     return JSON.stringify([
       idField, title, description, risk, enabled, priority, modelFilter, appFilter,
-      mcpServerFilter, a2aAgentFilter,
+      mcpServerFilter, a2aAgentFilter, outsideSandboxOnly,
       phase, scope, conditions, actionKind, replaceRegex, replaceWith, replaceDrop,
       toolDef, interceptKind, frameworkRefs,
     ]);
@@ -214,6 +216,8 @@
       app_filter: appFilter || null,
       mcp_server_filter: mcpServerFilter || null,
       a2a_agent_filter: a2aAgentFilter || null,
+      // Accepted on a block rule only: the box is hidden for any other action.
+      outside_sandbox_only: actionKind === 'block' && outsideSandboxOnly,
       framework_refs: frameworkRefs,
     };
   }
@@ -314,6 +318,7 @@
       appFilter = initial.app_filter ?? '';
       mcpServerFilter = initial.mcp_server_filter ?? '';
       a2aAgentFilter = initial.a2a_agent_filter ?? '';
+      outsideSandboxOnly = initial.outside_sandbox_only ?? false;
       frameworkRefs = [...(initial.framework_refs ?? [])];
     } else {
       idField = '';
@@ -335,6 +340,7 @@
       appFilter = '';
       mcpServerFilter = '';
       a2aAgentFilter = '';
+      outsideSandboxOnly = false;
       frameworkRefs = [];
     }
     error = null;
@@ -482,6 +488,7 @@
             app_filter: body.app_filter,
             mcp_server_filter: body.mcp_server_filter,
             a2a_agent_filter: body.a2a_agent_filter,
+            outside_sandbox_only: body.outside_sandbox_only,
             framework_refs: body.framework_refs,
           },
         },
@@ -510,6 +517,7 @@
           app_filter: body.app_filter,
           mcp_server_filter: body.mcp_server_filter,
           a2a_agent_filter: body.a2a_agent_filter,
+          outside_sandbox_only: body.outside_sandbox_only,
           framework_refs: body.framework_refs,
           profile_id: defaultProfileId,
         },
@@ -666,6 +674,21 @@
         {#snippet help()}Pipe-separated glob over the A2A agent slug — the pivot of the <code>agent_calls</code> scope. Empty = any agent.{/snippet}
       </FormField>
     </div>
+
+    {#if actionKind === 'block'}
+      <div class="p-3 rounded-lg border border-(--border)">
+        <label class="flex items-center gap-2 cursor-pointer" for="rule-outside-sandbox">
+          <input id="rule-outside-sandbox" type="checkbox" bind:checked={outsideSandboxOnly} class="w-4 h-4" aria-describedby="rule-outside-sandbox-help" />
+          <Icon name="sandboxOff" size="sm" />
+          <span class="text-sm">Only outside the sandbox</span>
+        </label>
+        <p id="rule-outside-sandbox-help" class="mt-1.5 text-xs text-(--text-secondary)">
+          Block a request only when it is marked <strong>Outside the sandbox</strong>. It needs the workspace's Sandbox
+          setting on Observe or Enforce: where it is Off, this rule blocks nothing. Service accounts and MCP sign-ins are
+          never marked; pass-through keys (<code>vk-</code>) always are, even in a sandboxed run.
+        </p>
+      </div>
+    {/if}
 
     <div class="p-3 rounded-lg bg-(--bg-primary)/50 text-xs text-(--text-secondary) border border-(--border)">
       {actionHelp}

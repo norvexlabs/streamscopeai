@@ -38,6 +38,7 @@ use streamscope_core::middleware::body_deadline;
 use streamscope_core::proxy::client::UpstreamClient;
 use streamscope_core::proxy::{self, outcome, AppState};
 
+mod admission;
 mod log_level;
 
 mod a2a;
@@ -354,6 +355,7 @@ async fn run() -> anyhow::Result<()> {
         audit_task_tracker: audit_task_tracker.clone(),
         config_ready: config_ready.clone(),
         dispatch_gate: dispatch_gate.clone(),
+        app_door: streamscope_core::proxy::app_door::AppDoor::new(Arc::new(admission::AdminService::new())),
     });
 
     // Read each capacity-limited endpoint's own load, so several replicas of

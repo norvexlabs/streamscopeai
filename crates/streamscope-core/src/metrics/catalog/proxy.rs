@@ -243,6 +243,15 @@ pub const PROXY_DISPATCH_REFUSED_TOTAL: Family = Family {
     canonical: "Envoy: upstream_rq_pending_overflow",
     ..P
 };
+pub const PROXY_DISPATCH_OVER_LIMIT_TOTAL: Family = Family {
+    name: "streamscope_proxy_dispatch_over_limit_total",
+    kind: Kind::Counter,
+    unit: "requests",
+    help: "Requests over their caller's rate limit that the gate sent on spare capacity (the workspace's setting), since this replica started. Those it does not send are rate-limit refusals, and neither their refusals nor their waits are in the other dispatch figures.",
+    category: DispatchGate,
+    canonical: "none (a soft rate limit served from spare capacity)",
+    ..P
+};
 pub const PROXY_DISPATCH_QUEUE_DEPTH: Family = Family {
     name: "streamscope_proxy_dispatch_queue_depth",
     unit: "requests",
@@ -874,6 +883,7 @@ pub const PROXY_FAMILIES: &[Family] = &[
     PROXY_TOKENS_TOTAL,
     PROXY_DISPATCH_HELD_TOTAL,
     PROXY_DISPATCH_REFUSED_TOTAL,
+    PROXY_DISPATCH_OVER_LIMIT_TOTAL,
     PROXY_DISPATCH_QUEUE_DEPTH,
     PROXY_DISPATCH_IN_FLIGHT,
     PROXY_DISPATCH_WAIT_SECONDS,

@@ -32,12 +32,12 @@ export function isPageHiddenAnswer(status: number, body: unknown): boolean {
  * What a refused portal route was hidden by, from its path: the Sessions
  * page's own routes and every route serving conversation content (a request's
  * detail, its web calls, its media, its tool definitions) by `sessions`; the
- * request list by `requests`; the filter options, refused only when both are
+ * request list and the runs by `requests`, a run's sessions by `sessions`; the filter options, refused only when both are
  * hidden, by both. A refusal names its own pages, so one that lands after the
  * viewer moved on says nothing about the page they are on now.
  */
 export function pagesOfRoute(pathname: string): PortalPage[] {
-	const route = /\/api\/v1\/portal\/(sessions|audit)(\/.*)?$/.exec(pathname);
+	const route = /\/api\/v1\/portal\/(sessions|audit|runs)(\/.*)?$/.exec(pathname);
 	if (!route) return [];
 	if (route[1] === 'sessions') return ['sessions'];
 	const rest = (route[2] ?? '').replace(/\/$/, '');

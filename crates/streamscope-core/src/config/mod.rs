@@ -299,7 +299,7 @@ pub struct TenantConfig {
     /// allocation (Default-as-base): a Layered profile's bucket is the Default's
     /// rules (minus the ones it forked) ∪ its own; the Default and any Standalone
     /// bucket is its own rules. Built via [`Self::build_profile_buckets`].
-    pub tool_rules_by_profile: HashMap<uuid::Uuid, Vec<crate::config::tool_rules::Rule>>,
+    pub tool_rules_by_profile: HashMap<uuid::Uuid, ProfileRules>,
     /// The tool profiles that observe ([`tool_enforcement::resolve`], once per
     /// snapshot): their block and rewrite rules are recorded, never applied.
     /// Read through [`Self::effective_tool_enforcement`].
@@ -431,12 +431,12 @@ pub struct TenantConfig {
     /// through [`crate::auth::authenticate`], which takes both from one
     /// [`Registry`] load.
     pub keys: HashMap<[u8; 32], std::sync::Arc<crate::auth::UserContext>>,
-    /// The tenant's app connections ready to verify tokens, by connection id.
-    /// Published in the same value as [`Self::keys`] for the same reason: a
-    /// connection's baked context routes on this configuration. Read through
-    /// [`crate::auth::idp::authenticate_idp`], which selects one by its
-    /// `(token_issuer, audience)` in [`Registry::idp_connection`].
-    pub idp_connections: HashMap<uuid::Uuid, std::sync::Arc<crate::auth::idp::IdpConnection>>,
+    /// The tenant's apps ready to verify tokens, with the provider it signs in
+    /// with; `None` while it has none. Published in the same value as
+    /// [`Self::keys`] for the same reason: an app's baked context routes on this
+    /// configuration. Read through [`crate::auth::apps::judge`], which selects
+    /// one by its `(token_issuer, audience)` in [`Registry::app`].
+    pub apps: Option<std::sync::Arc<crate::auth::apps::TenantApps>>,
     /// Each upstream server's stored credential, opened, by server id.
     pub credentials: crate::config::credentials::ServerCredentials,
     /// The tenant's default agent loop guard. Read through
@@ -497,7 +497,7 @@ impl Default for TenantConfig {
             api_public_url: None,
             default_workspace_id: None,
             keys: HashMap::new(),
-            idp_connections: HashMap::new(),
+            apps: None,
             credentials: crate::config::credentials::ServerCredentials::default(),
             loop_guard: crate::config::loop_guard::LoopGuardSettings::default(),
             workspace_sandbox: HashMap::new(),
@@ -593,15 +593,20 @@ impl TenantConfig {
     /// is the Default's rules ⊕ its own; a Standalone's is its own only). A tenant
     /// with no profile resolvable (no default — the SYSTEM tenant) degrades to an
     /// empty set (there is no shared baseline).
+    ///
+    /// `provenance` is where the request comes from: a rule that acts only on
+    /// requests from outside the sandbox is left out here for every other one
+    /// ([`ProfileRules::for_request`]), so no enforcement site tests the flag.
     pub fn effective_tool_rules(
         &self,
         workspace_id: uuid::Uuid,
+        provenance: crate::auth::provenance::Provenance,
     ) -> std::borrow::Cow<'_, [crate::config::tool_rules::Rule]> {
         match self.effective_profile(workspace_id, ProfileKind::Tools) {
             // Explicitly off → no tool rules at all (every tool allowed).
             EffectiveProfile::Off => std::borrow::Cow::Borrowed(&[]),
             EffectiveProfile::Use(pid) => match self.tool_rules_by_profile.get(&pid) {
-                Some(rules) => std::borrow::Cow::Borrowed(rules.as_slice()),
+                Some(rules) => std::borrow::Cow::Borrowed(rules.for_request(provenance)),
                 // Profile resolvable but no rules bucketed under it → empty set.
                 None => std::borrow::Cow::Borrowed(&[]),
             },
@@ -699,9 +704,8 @@ impl TenantConfig {
         reachable_profile_ids: &[uuid::Uuid],
         default_profile_id: Option<uuid::Uuid>,
         standalone: &std::collections::HashSet<uuid::Uuid>,
-    ) -> HashMap<uuid::Uuid, Vec<crate::config::tool_rules::Rule>> {
-        let mut by_profile: HashMap<uuid::Uuid, Vec<crate::config::tool_rules::Rule>> =
-            HashMap::new();
+    ) -> HashMap<uuid::Uuid, ProfileRules> {
+        let mut by_profile: HashMap<uuid::Uuid, ProfileRules> = HashMap::new();
         for &pid in reachable_profile_ids {
             let layered = Some(pid) != default_profile_id && !standalone.contains(&pid);
             let bucket: Vec<crate::config::tool_rules::Rule> = if layered {
@@ -731,7 +735,7 @@ impl TenantConfig {
                     .cloned()
                     .collect()
             };
-            by_profile.insert(pid, bucket);
+            by_profile.insert(pid, ProfileRules::new(bucket));
         }
         by_profile
     }
@@ -774,6 +778,39 @@ impl TenantConfig {
             by_profile.insert(pid, bucket);
         }
         by_profile
+    }
+}
+
+/// One tool profile's rules, ready to evaluate, for a request from outside the
+/// sandbox and for any other.
+#[derive(Debug, Clone, Default)]
+pub struct ProfileRules {
+    all: Vec<crate::config::tool_rules::Rule>,
+    /// `all` without its `outside_sandbox_only` rules; `None` when it has none.
+    /// Filtered from the finished bucket, never from the rules it is built
+    /// from: a fork left out here still replaces its Default origin, which
+    /// would otherwise come back inside the sandbox.
+    not_outside: Option<Vec<crate::config::tool_rules::Rule>>,
+}
+
+impl ProfileRules {
+    pub fn new(all: Vec<crate::config::tool_rules::Rule>) -> Self {
+        let not_outside = all
+            .iter()
+            .any(|r| r.outside_sandbox_only)
+            .then(|| all.iter().filter(|r| !r.outside_sandbox_only).cloned().collect());
+        Self { all, not_outside }
+    }
+
+    /// The rules a request from `provenance` meets. Outside is what
+    /// [`crate::auth::provenance::settle`] calls unattested, the same requests
+    /// the `unattested` badge marks: a request that was asked nothing is not.
+    pub fn for_request(&self, provenance: crate::auth::provenance::Provenance) -> &[crate::config::tool_rules::Rule] {
+        use crate::auth::provenance::Provenance;
+        match provenance {
+            Provenance::Unattested => &self.all,
+            Provenance::NotAsked | Provenance::Run(_) => self.not_outside.as_ref().unwrap_or(&self.all),
+        }
     }
 }
 
@@ -838,11 +875,11 @@ pub struct Registry {
     /// `mcp_slugs`. Rebuilt on every publish: one fixed-size insert per live
     /// key of every tenant.
     key_tenants: HashMap<[u8; 32], TenantId>,
-    /// Which tenant's connection each `(token_issuer, audience)` selects, as
-    /// issuer → audience → (tenant, connection id) — derived from the tenants'
-    /// own [`TenantConfig::idp_connections`] under the same invariant as
-    /// `mcp_slugs`. A pair two connections carry selects neither.
-    idp_index: HashMap<String, HashMap<String, (TenantId, uuid::Uuid)>>,
+    /// Which tenant's app each `(token_issuer, audience)` selects, as issuer →
+    /// audience → (tenant, app id) — derived from the tenants' own
+    /// [`TenantConfig::apps`] under the same invariant as `mcp_slugs`. A pair two
+    /// apps carry selects neither.
+    app_index: HashMap<String, HashMap<String, (TenantId, uuid::Uuid)>>,
 }
 
 impl Registry {
@@ -877,7 +914,7 @@ impl Registry {
             refuse(&id, "two tenants carry it");
             key_tenants.remove(&id);
         }
-        let idp_index = Self::idp_index(&tenants);
+        let app_index = Self::app_index(&tenants);
         for cfg in tenants.values() {
             for (slug, vs_id) in &cfg.mcp.virtual_server_by_slug {
                 let entry = mcp_slugs.entry(slug.clone()).or_default();
@@ -894,7 +931,7 @@ impl Registry {
                 }
             }
         }
-        Self { tenants, mcp_slugs, key_tenants, idp_index }
+        Self { tenants, mcp_slugs, key_tenants, app_index }
     }
 
     /// The key whose SHA-256 is `hash`, and the configuration of its tenant —
@@ -905,57 +942,54 @@ impl Registry {
         Some((config.keys.get(digest)?, config))
     }
 
-    /// The `(token_issuer, audience)` index of every tenant's app connections.
-    /// The database holds a pair once across tenants; were one ever carried
-    /// twice, it selects neither — picking one would hand a token to whichever
-    /// tenant the index met last — and so does a connection naming another
-    /// tenant than the one carrying it.
-    fn idp_index(
+    /// The `(token_issuer, audience)` index of every tenant's apps. An audience
+    /// carries its tenant's id; were a pair ever carried twice, it selects
+    /// neither — picking one would hand a token to whichever tenant the index
+    /// met last — and so does an app naming another tenant than the one carrying
+    /// it.
+    fn app_index(
         tenants: &HashMap<TenantId, Arc<TenantConfig>>,
     ) -> HashMap<String, HashMap<String, (TenantId, uuid::Uuid)>> {
         let refuse = |iss: &str, aud: &str, why: &str| {
-            if crate::log_throttle::due(&format!("idp:{iss} {aud}"), std::time::Instant::now()) {
-                tracing::error!(issuer = %iss, audience = %aud, "refusing an app connection: {why} (logged once per connection every {} s)", crate::log_throttle::EVERY.as_secs());
+            if crate::log_throttle::due(&format!("app:{iss} {aud}"), std::time::Instant::now()) {
+                tracing::error!(issuer = %iss, audience = %aud, "refusing an app: {why} (logged once per app every {} s)", crate::log_throttle::EVERY.as_secs());
             }
         };
         let mut index: HashMap<String, HashMap<String, (TenantId, uuid::Uuid)>> = HashMap::new();
-        let mut ambiguous: Vec<(String, String)> = Vec::new();
+        let mut ambiguous: Vec<(&str, &str)> = Vec::new();
         for (tid, cfg) in tenants {
-            for connection in cfg.idp_connections.values() {
-                let spec = &connection.spec;
-                if spec.context.tenant_id != tid.0 {
-                    refuse(&spec.token_issuer, &spec.audience, "it names another tenant than the one carrying it");
+            let Some(apps) = &cfg.apps else { continue };
+            let issuer = apps.issuer.token_issuer.as_str();
+            for app in apps.apps.values() {
+                if app.context.tenant_id != tid.0 {
+                    refuse(issuer, &app.audience, "it names another tenant than the one carrying it");
                     continue;
                 }
-                if index
-                    .entry(spec.token_issuer.clone())
-                    .or_default()
-                    .insert(spec.audience.clone(), (*tid, spec.id))
-                    .is_some()
-                {
-                    ambiguous.push((spec.token_issuer.clone(), spec.audience.clone()));
+                if index.entry(issuer.to_string()).or_default().insert(app.audience.clone(), (*tid, app.id)).is_some() {
+                    ambiguous.push((issuer, &app.audience));
                 }
             }
         }
         for (iss, aud) in ambiguous {
-            refuse(&iss, &aud, "two connections carry its issuer and audience");
-            if let Some(by_aud) = index.get_mut(&iss) {
-                by_aud.remove(&aud);
+            refuse(iss, aud, "two apps carry its issuer and audience");
+            if let Some(by_aud) = index.get_mut(iss) {
+                by_aud.remove(aud);
             }
         }
         index
     }
 
-    /// The app connection `(issuer, audience)` selects, and the configuration
-    /// of its tenant — from this one registry.
-    pub fn idp_connection(
+    /// The app `(issuer, audience)` selects, with its tenant's apps and
+    /// configuration — from this one registry.
+    pub fn app(
         &self,
         issuer: &str,
         audience: &str,
-    ) -> Option<(&Arc<crate::auth::idp::IdpConnection>, &Arc<TenantConfig>)> {
-        let (tid, id) = self.idp_index.get(issuer)?.get(audience)?;
+    ) -> Option<(&crate::auth::apps::AppSpec, &Arc<crate::auth::apps::TenantApps>, &Arc<TenantConfig>)> {
+        let (tid, id) = self.app_index.get(issuer)?.get(audience)?;
         let config = self.tenants.get(tid)?;
-        Some((config.idp_connections.get(id)?, config))
+        let apps = config.apps.as_ref()?;
+        Some((apps.apps.get(id)?, apps, config))
     }
 
     /// The `/mcp/<slug>` mount, if any tenant publishes it. `None` is the honest
@@ -1174,6 +1208,7 @@ mod profile_bucket_tests {
             app_filter: None,
             mcp_server_filter: None,
             a2a_agent_filter: None,
+            outside_sandbox_only: false,
             enabled: true,
             framework_refs: vec![],
             is_builtin: false,
@@ -1198,7 +1233,7 @@ mod profile_bucket_tests {
             TenantConfig::build_profile_buckets(&rules, &[pd, p1, p2], Some(pd), &standalone);
 
         let ids = |p: &uuid::Uuid| -> Vec<String> {
-            buckets[p].iter().map(|r| r.id.clone()).collect()
+            buckets[p].for_request(Default::default()).iter().map(|r| r.id.clone()).collect()
         };
         // Default bucket = its own rules; Layered = Default ⊕ own (seq order
         // preserved); Standalone = own only (ignores the Default).
@@ -1221,13 +1256,35 @@ mod profile_bucket_tests {
         let buckets =
             TenantConfig::build_profile_buckets(&rules, &[pd, p1, p2], Some(pd), &standalone);
         let ids = |p: &uuid::Uuid| -> Vec<String> {
-            buckets[p].iter().map(|r| r.id.clone()).collect()
+            buckets[p].for_request(Default::default()).iter().map(|r| r.id.clone()).collect()
         };
         // p1 (Layered) sees its fork, NOT the Default origin; p2 (Layered) sees the
         // Default rule; the Default profile shows its own rule.
         assert_eq!(ids(&p1), vec!["p1-fork-of-x"]);
         assert_eq!(ids(&p2), vec!["default-x"]);
         assert_eq!(ids(&pd), vec!["default-x"]);
+
+        // The fork acts only outside the sandbox: inside, neither it nor the
+        // origin it replaces.
+        let mut rules = rules;
+        rules.iter_mut().find(|r| r.id == "p1-fork-of-x").expect("the fork").outside_sandbox_only = true;
+        let buckets =
+            TenantConfig::build_profile_buckets(&rules, &[pd, p1, p2], Some(pd), &standalone);
+        let met = |p: &uuid::Uuid, from| -> Vec<String> {
+            buckets[p].for_request(from).iter().map(|r| r.id.clone()).collect()
+        };
+        use crate::auth::provenance::{Provenance, Run};
+        use streamscope_mcp_auth::run_key::{Assurance, Attestation, RunOs, SandboxTier};
+        let run = Provenance::Run(Run {
+            id: uuid::Uuid::nil(),
+            attestation: Attestation::Sandbox { tier: SandboxTier::Native, os: RunOs::Linux },
+            assurance: Assurance::Asserted,
+        });
+        assert_eq!(met(&p1, Provenance::Unattested), vec!["p1-fork-of-x"]);
+        assert!(met(&p1, run).is_empty(), "the origin stays replaced inside");
+        assert!(met(&p1, Provenance::NotAsked).is_empty(), "a request that was asked nothing is not outside");
+        assert_eq!(met(&p2, run), vec!["default-x"], "a rule without the flag acts everywhere");
+        assert_eq!(met(&p2, Provenance::Unattested), vec!["default-x"]);
     }
 }
 
@@ -1288,7 +1345,7 @@ mod profile_kind_tests {
         cfg.workspace_profiles
             .insert((ws, ProfileKind::Guardrail), WorkspaceProfile::Off);
         // Off → no tool rules at all (every tool allowed).
-        assert!(cfg.effective_tool_rules(ws).is_empty());
+        assert!(cfg.effective_tool_rules(ws, Default::default()).is_empty());
         // Off → a fully-inert guardrail, never the (possibly PII-on) default.
         let g = cfg.effective_guardrail(ws);
         assert!(!g.enabled);

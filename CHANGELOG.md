@@ -5,6 +5,135 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.51]
+
+### Added
+
+- **Spare capacity over a rate limit** (workspace → **Limits** → **When an LLM rate limit is reached**): a chat
+  request over its requests or tokens per minute can be served instead of refused, when its model is on a
+  *Gateway-managed* server that has room. It always goes after every request within its limit, never goes to a
+  hosted fallback, and does not count toward the per-minute limits. Budgets still count it and still refuse. It is
+  off until you turn it on. The audit entry says **Over limit, spare capacity**, and Dashboard → **Servers** counts
+  these requests.
+
+### Changed
+
+- A request refused for a rate limit (HTTP 429) now carries `Retry-After`: the seconds until the limit starts again.
+
+## [2026.12.50]
+
+### Added
+
+- **Apps** (**Auth → Apps**): an application your people already sign in to with AD FS or Keycloak, such as
+  LibreChat, moves behind the gateway with one short setup. Its people do nothing: they keep their sign-in, never
+  open the portal, and join the app's workspace with their first request. Each request is recorded under the person.
+  The page makes the workspace, gives the values to copy for the provider and the application, and checks a pasted
+  token, saying which check fails and what to change.
+- Removing a person from a workspace, or deleting them, says first when an app will bring them back, and offers to
+  disable the account instead.
+
+### Changed
+
+- **BREAKING:** this release cannot be rolled back to an earlier one: it removes tables that earlier releases read.
+  `ssai-stow rollback` refuses it and says so. To go back, restore the backup taken before the upgrade.
+- **BREAKING:** app connections (a workspace's **Access** tab) are replaced by apps and are not carried over: an
+  application connected before 2026.12.50 is refused until you add it as an app. The audience is now made by the
+  gateway: put the new one at your identity provider. The API `/api/v1/admin/idp-connections` is replaced by
+  `/api/v1/admin/oidc-apps`.
+- **BREAKING:** an app's people are recognised by the identifier of the identity provider, no longer by their address:
+  an address given to a new colleague does not open the former colleague's account. With AD FS, the app's Web API needs the
+  **Primary SID** rule (Admin Guide, *Apps*); without it, requests are refused and the answer names the rule.
+
+### Security
+
+- After a change of the **Issuer URL**, somebody who was given the address of a colleague with a protected AD FS
+  account (Primary SID) could be linked to that account at sign-in. Another person of the same Windows domain is now
+  refused.
+  A sign-in from AD FS without the Primary SID is refused on such an account too, also after a change of the **Issuer
+  URL**: add the claim rule at the new address first.
+- The Primary SID is read from AD FS only. An account that 2026.12.49 gave one from another provider is recognised by that
+  provider's identifier again.
+
+## [2026.12.49]
+
+### Security
+
+- **AD FS:** a new person who was given a former colleague's user name could sign in to that colleague's
+  console and portal accounts, because AD FS gives both the same identifier. The gateway now recognises
+  people by their Windows account number (Primary SID) as soon as AD FS sends it. **To do:** add one claim
+  rule on AD FS, *Pass Through or Filter an Incoming Claim* with the type *Primary SID* (Admin Guide, *AD FS*).
+  Each account moves at its person's next sign-in, and the **Auth** page counts those still to move. **Also remove
+  the accounts of people who left:** they never sign in again, so they stay open to whoever gets their user name.
+  Identity providers that never reuse an identifier, as OpenID Connect requires, are not affected.
+
+### Added
+
+- **Unlink** (Accounts → Edit) now also covers the console account. Use it when a person was created
+  again at your identity provider, or after you changed the **Issuer URL**.
+
+### Fixed
+
+- A console administrator whose account the group sync had switched off gets it back when they return to
+  the group, also when their address changed meanwhile.
+- Single sign-on that gives a switched-off console account back also removes its old password.
+
+## [2026.12.48]
+
+### Added
+
+- A tool rule that blocks can act **Only outside the sandbox**: it blocks the requests marked **Outside the
+  sandbox** and no other. It is a step between the Sandbox settings Observe and Enforce. It needs one of the
+  two: where the setting is Off, no request is marked and the rule does nothing. A person's pass-through key
+  (`vk-`) is always marked, in a sandboxed run too.
+
+## [2026.12.47]
+
+### Changed
+
+- Single sign-on to the portal links an account to the person, by the identifier the identity provider
+  gives them, as the console does. A changed address keeps the account, and somebody who is given
+  another person's old address no longer reaches it. Each person is linked at their next sign-in. To
+  give an account to another sign-in: Accounts → Edit → **Unlink**.
+- Accounts → Edit changes a person's email address, for the console and the portal together.
+
+### Fixed
+
+- Many requests without a valid key no longer push the records of real requests out of the audit trail.
+  The gateway records the first 600, then one a second, and counts them all.
+- Deleting a workspace also ends the MCP sign-ins it gave access to.
+- Deleting an MCP client also ends a sign-in it had started and not finished.
+- Revoking an MCP token ends its whole sign-in. Its refresh token could make a new one before.
+- Revoking an MCP client, or removing access to an MCP server, no longer misses a token renewed at the
+  same moment.
+
+## [2026.12.46]
+
+### Added
+
+- **Sessions → Runs**, in the console and the portal: one row for each `ssai run`, with the person, the
+  tool, the sandbox, the number of requests and the cost. A row opens the run's sessions and its
+  requests, and a request's **Run** line opens its run. Runs are listed where the workspace asks for
+  the sandbox (Observe or Enforce).
+- One click lists what was sent from **Outside the sandbox**: a button in the filters of Audit Log,
+  Requests and Sessions.
+- The audit and portal request lists take a `run_id` filter.
+
+## [2026.12.45]
+
+### Added
+
+- App connections accept **Keycloak** access tokens, as they do AD FS ones: an app that signs its users
+  in with Keycloak sends each person's token, and the request is recorded as that person.
+- Admin Guide: how to set up sign-in with Keycloak, checked with Keycloak 26.8.
+
+### Fixed
+
+- App connections: a person whose email domain was taken off **Allowed domains** is refused, as at
+  sign-in. An address with a look-alike letter no longer matches another person's. A token bound to
+  a key or a client certificate is refused.
+- Where a workspace asks for the sandbox, a tool keeps the key of its run when another tool of the
+  same workspace was set up with `STREAMSCOPE_GATEWAY_KEY`.
+
 ## [2026.12.44]
 
 ### Added

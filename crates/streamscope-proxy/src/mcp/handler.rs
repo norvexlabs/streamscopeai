@@ -644,25 +644,25 @@ fn resolve_addressed_vs(
     Ok(vs.id)
 }
 
-/// Resolve a request bearer that might be a proxy-issued `sk-*` key, an app
-/// connection's token, or a proxy-issued spec-OAuth JWT. Tried in order:
+/// Resolve a request bearer that might be a proxy-issued `sk-*` key, an app's
+/// token, or a proxy-issued spec-OAuth JWT. Tried in order:
 ///
 ///   1. A three-segment JWT whose `kid` has our own MCP tokens' shape
 ///      (`<generation>.<tenant uuid>`) → `validate_jwt_bearer`, whatever its
 ///      `iss` and `aud` say.
 ///   2. Any other three-segment JWT whose unverified `(iss, aud)` names an app
-///      connection → `authenticate_idp`, then the workspace's MCP grants like a
+///      → `AppState::authenticate_app`, then the workspace's MCP grants like a
 ///      key (`mcp_scope` is `None`: bounded by the grants, not by a scope).
 ///   3. Any other three-segment JWT → `validate_jwt_bearer` (per-tenant
 ///      signature + audience-binding + revocation).
 ///   4. Otherwise → an `sk-*` key, authenticated against the registry.
 ///
-/// Steps 1–2 are one decision, `idp::names_a_connection`. On every path we
+/// Steps 1–2 are one decision, `apps::names_an_app`. On every path we
 /// return the same `Identity` shape so downstream code is blind to which auth
 /// flow ran. A company token arrives only in this request's `Authorization`,
 /// which is the gateway credential here and is never sent upstream: a virtual
 /// server taking the client's own `Authorization` is reachable only on `/fwd`,
-/// where no app connection token is accepted.
+/// where no app's token is accepted.
 async fn resolve_identity_with_jwt(
     state: &AppState,
     headers: &HeaderMap,
@@ -670,13 +670,11 @@ async fn resolve_identity_with_jwt(
 ) -> Result<Identity, AppError> {
     let bearer = extract_bearer(headers).ok_or(AppError::Auth(AuthError::MissingHeader))?;
     if super::spec_oauth::looks_like_jwt(&bearer) {
-        let registry = state.tenant_registry.load();
-        if streamscope_core::auth::idp::names_a_connection(&bearer, &registry) {
-            let ctx = streamscope_core::auth::idp::authenticate_idp(&bearer, &registry)?;
+        if streamscope_core::auth::apps::names_an_app(&bearer, &state.tenant_registry.load()) {
+            let ctx = state.authenticate_app(&bearer).await?;
             let virtual_server_id = resolve_addressed_vs(&ctx, slug, &bearer)?;
             return Ok(Identity::new(ctx, virtual_server_id));
         }
-        drop(registry);
         let ctx = super::spec_oauth::validate_jwt_bearer(state, slug, &bearer).await?;
         let virtual_server_id = resolve_addressed_vs(&ctx, slug, &bearer)?;
         return Ok(Identity::new(ctx, virtual_server_id));
@@ -2354,7 +2352,7 @@ async fn handle_authenticated_request(
     let policy_app_id = identity.app_id.clone();
     let policy_detection_method = identity.detection_method.clone();
     // Tenant rules with this request's workspace overrides layered on.
-    let effective_tool_rules = tenant_cfg.effective_tool_rules(identity.user.workspace_id);
+    let effective_tool_rules = tenant_cfg.effective_tool_rules(identity.user.workspace_id, identity.user.provenance);
     let policy_decision = if let Some(server_name) = policy_mcp_server.as_deref() {
         let policy_ctx = super::policy::PolicyContext {
             field_profiles: Some(&tenant_cfg.tool_field_profiles),
@@ -9424,6 +9422,10 @@ fn observe_answer(request_end: Option<&OutcomeCell>, method: &str, reason: Reaso
     }
 }
 
+/// The method a request refused at auth is recorded and counted under: its body
+/// was not read.
+const UNAUTHENTICATED: &str = "<unauthenticated>";
+
 /// Emit an audit row for a request that was rejected at auth — no identity
 /// resolved, so we record the SYSTEM tenant + nil user_id. The slug is
 /// intentionally dropped since the key never proved tenant ownership.
@@ -9439,6 +9441,12 @@ async fn emit_unauthenticated_audit(
     reason: Reason,
     refused: Option<&streamscope_core::error::RefusedCaller>,
 ) {
+    // Counted whether or not it is recorded.
+    observe_answer(OutcomeCell::current().as_ref(), UNAUTHENTICATED, reason);
+    let user_id = refused.map_or(Uuid::nil(), |r| r.user_id);
+    if !streamscope_core::audit::admit_record(user_id) {
+        return;
+    }
     let now = chrono::Utc::now();
     let total_ms = started.elapsed().as_millis() as u64;
     let record = McpAuditRecord {
@@ -9448,7 +9456,7 @@ async fn emit_unauthenticated_audit(
         // was known and refused for where the request comes from.
         tenant_id: refused.map_or(streamscope_core::config::TenantId::SYSTEM.0, |r| r.tenant_id),
         workspace_id: refused.map_or(Uuid::nil(), |r| r.workspace_id),
-        user_id: refused.map_or(Uuid::nil(), |r| r.user_id),
+        user_id,
         key_id: refused.and_then(|r| r.key_id),
         provenance: refused.and_then(|_| streamscope_core::auth::provenance::Provenance::Unattested.record()),
         stream_account: None,
@@ -9465,7 +9473,7 @@ async fn emit_unauthenticated_audit(
         virtual_server_id: Uuid::nil(),
         upstream_server_id: None,
         mcp_session_id,
-        method: "<unauthenticated>".to_string(),
+        method: UNAUTHENTICATED.to_string(),
         tool_id: None,
         prompt_id: None,
         resource_uri: None,
@@ -9482,7 +9490,6 @@ async fn emit_unauthenticated_audit(
         badges: build_mcp_audit_badges(None, Some(AUTH_REQUIRED)),
         transform_diff: serde_json::Value::Object(Default::default()),
     };
-    observe_answer(OutcomeCell::current().as_ref(), &record.method, reason);
     if let Err(e) = state.mcp.mcp_audit_tx.deliver(record).await {
         tracing::error!("mcp audit channel send failed (auth path): {e}");
     }
@@ -9564,6 +9571,9 @@ async fn rate_limited_response(
     // that refused it.
     let mut resp = resp;
     resp.extensions_mut().insert(Reason::of_error(&err));
+    if let Some(secs) = err.retry_after_secs() {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+    }
     resp
 }
 

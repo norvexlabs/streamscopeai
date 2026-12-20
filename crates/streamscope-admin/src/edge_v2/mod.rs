@@ -14,6 +14,7 @@ pub mod content_links;
 pub mod events;
 pub mod history;
 pub mod ingest;
+pub mod admit;
 pub mod replay;
 pub mod status;
 pub mod sync;
@@ -40,6 +41,7 @@ pub fn edge_v2_router() -> Router<Arc<AdminState>> {
         .route("/ingest", post(ingest::ingest_handler))
         .route("/blobs/{tenant}/{blob_type}/{content_hash}", put(blobs::put_blob_handler))
         .route("/mcp-sse-replay", post(replay::replay_handler))
+        .route("/admit", post(admit::admit_handler))
         // Left out of the request-duration histogram (still counted by class):
         // a quiet sync is held open for seconds by design, and ingest has its
         // own histogram.

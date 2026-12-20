@@ -60,9 +60,9 @@ pub enum WorkerLock {
     /// held lock, and the pass it then runs once the holder has stamped every
     /// tenant is a no-op, since a tenant is stamped only after a clean pass.
     SeedSync,
-    /// Re-reads the signing keys of every enabled app connection's identity
-    /// provider (see [`crate::oidc::issuer_keys`]), rewriting a connection's
-    /// keys only when the provider's set changed. Single-runner so the
+    /// Re-reads the signing keys of the identity provider of every organisation
+    /// with apps (see [`crate::oidc::issuer_keys`]), rewriting them only when the
+    /// provider's set changed. Single-runner so the
     /// providers are asked once per cadence fleet-wide. Cadence is fixed at
     /// 5 minutes ([`crate::oidc::issuer_keys::REFRESH_INTERVAL`]).
     IdpKeys,
@@ -131,6 +131,10 @@ pub const LOCK_CONFIG_BUMPS: i64 = 737011;
 /// `pg_advisory_xact_lock(class, hashtext(tenant))`, a key space apart from
 /// the one-key locks above.
 pub const LOCK_ORG_CEILING: i32 = 737013;
+/// The class of the transaction lock that orders one tenant's MCP grants with
+/// what withdraws them (`mcp_oauth::share_mcp_grants`,
+/// `mcp_oauth::hold_mcp_grants`): two keys, as [`LOCK_ORG_CEILING`].
+pub const LOCK_MCP_GRANTS: i32 = 737015;
 
 /// What became of one attempt to take a worker lock (the `result` label).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -180,6 +180,7 @@ pub(crate) fn badges_without_content(badges: &mut [AuditBadge]) {
             | AuditBadge::CacheSemanticSkipped { .. }
             | AuditBadge::Queued { .. }
             | AuditBadge::Spilled
+            | AuditBadge::OverLimitAdmitted { .. }
             | AuditBadge::Unpriced
             | AuditBadge::Unattested
             | AuditBadge::UpstreamAdapted { .. }

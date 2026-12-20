@@ -184,12 +184,63 @@ pub fn check_rate_limit(user: &UserContext, usage: &UsageTracker, surface: RateS
     Ok(())
 }
 
+/// The rate limit a model request is over while its workspace uses spare
+/// capacity ([`admit_llm`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverLimit {
+    pub bucket: LimitBucket,
+    surface: Option<RateSurface>,
+    message: String,
+    resets_at_ms: Option<u64>,
+}
+
+impl OverLimit {
+    /// The refusal the limit gives when no spare capacity takes the request.
+    pub fn refusal(&self) -> AppError {
+        AppError::RateLimited {
+            message: self.message.clone(),
+            bucket: Some(self.bucket),
+            surface: self.surface,
+            resets_at_ms: self.resets_at_ms,
+        }
+    }
+}
+
+/// The LLM rate limits (requests, then tokens per minute) of a model request.
+///
+/// `Ok(None)`: within them, and counted. `Ok(Some(over))`: over one, in a
+/// workspace that uses spare capacity (`spare`) — not refused yet, and NOT
+/// counted: what a caller takes beyond a limit must not use up the pool its
+/// colleagues share, nor delay its own return within the limit.
+pub fn admit_llm(user: &UserContext, usage: &UsageTracker, spare: bool) -> Result<Option<OverLimit>, AppError> {
+    // Tokens first where the request may go on: one over that limit alone must
+    // leave the request counters as they were.
+    let within = if spare {
+        check_tpm_limit(user, usage).and_then(|()| check_rate_limit(user, usage, RateSurface::Llm))
+    } else {
+        check_rate_limit(user, usage, RateSurface::Llm).and_then(|()| check_tpm_limit(user, usage))
+    };
+    match within {
+        Ok(()) => Ok(None),
+        Err(AppError::RateLimited { message, bucket: Some(bucket), surface, resets_at_ms }) if spare => {
+            Ok(Some(OverLimit { bucket, surface, message, resets_at_ms }))
+        }
+        Err(refused) => Err(refused),
+    }
+}
+
 /// [`check_rate_limit`]'s refusal without its increment: a request the
 /// surface does not count (a token count beside its model requests) is still
 /// refused while the key is over its limit, so the gateway reads no body for
 /// a caller it would refuse.
 pub fn refuse_over_rate_limit(user: &UserContext, usage: &UsageTracker, surface: RateSurface) -> Result<(), AppError> {
     rate_limited_scopes(user, usage, surface, crate::usage::now_ms()).map(drop)
+}
+
+/// When the clock minute `now_ms` is in ends: the per-minute counters start
+/// again then.
+fn minute_ends_at(now_ms: u64) -> u64 {
+    (now_ms / 60_000 + 1) * 60_000
 }
 
 /// The buckets a request on `surface` counts in, or the refusal of the first
@@ -220,6 +271,7 @@ fn rate_limited_scopes(
                 message: format!("{} {} requests-per-minute limit reached", bucket.owner(), surface.label()),
                 bucket: Some(bucket),
                 surface: Some(surface),
+                resets_at_ms: Some(minute_ends_at(now_ms)),
             });
         }
         pending.push(scope);
@@ -248,6 +300,7 @@ pub fn check_tpm_limit(user: &UserContext, usage: &UsageTracker) -> Result<(), A
                 message: format!("{} tokens-per-minute limit reached", bucket.owner()),
                 bucket: Some(bucket),
                 surface: None,
+                resets_at_ms: Some(minute_ends_at(now_ms)),
             });
         }
     }
@@ -786,6 +839,69 @@ mod tests {
         assert_matches!(check_budget(&u, &usage, crate::pricing::Currency::USD), Err(AppError::BudgetExceeded { .. }));
     }
 
+    /// One use: the requests counted in the workspace and member buckets.
+    fn requests_counted(usage: &UsageTracker, ws: Uuid, user: Uuid) -> (u64, u64) {
+        let of = |scope_kind, scope_id| {
+            let scope = UsageScope { tenant_id: Uuid::nil(), scope_kind, scope_id, metric: UsageMetric::RequestsPerMinute };
+            usage.estimate(scope, UsageWindowKind::Minute, crate::usage::now_ms())
+        };
+        (of(UsageScopeKind::Workspace, ws), of(UsageScopeKind::User, member_scope_id(ws, user)))
+    }
+
+    /// Over a limit, a workspace that uses spare capacity is told which limit
+    /// and refused nothing yet — and what goes beyond counts in no bucket, so
+    /// it takes nothing from the pool the others share.
+    #[test]
+    fn a_request_over_its_limit_is_named_and_not_counted_where_spare_capacity_is_used() {
+        let usage = UsageTracker::new();
+        let (ws, user) = (Uuid::from_u128(80), Uuid::from_u128(81));
+        let rpm = |n| RateLimitConfig { requests_per_minute: n, ..RateLimitConfig::unlimited() };
+        let u = ctx(ws, user, rpm(100), Some(rpm(2)));
+        for _ in 0..2 {
+            assert_eq!(admit_llm(&u, &usage, true).expect("within"), None);
+        }
+        assert_eq!(requests_counted(&usage, ws, user), (2, 2));
+        for _ in 0..5 {
+            let over = admit_llm(&u, &usage, true).expect("goes on").expect("over");
+            assert_eq!(over.bucket, LimitBucket::Member);
+            assert_matches!(
+                over.refusal(),
+                AppError::RateLimited { bucket: Some(LimitBucket::Member), surface: Some(RateSurface::Llm), .. }
+            );
+        }
+        assert_eq!(requests_counted(&usage, ws, user), (2, 2), "what goes beyond is not counted");
+        // The same caller in a workspace that does not is refused.
+        assert_matches!(admit_llm(&u, &usage, false), Err(AppError::RateLimited { bucket: Some(LimitBucket::Member), .. }));
+    }
+
+    /// The limit keeps the minute it was reached in, however long the request
+    /// waits for spare capacity before it is refused with it.
+    #[test]
+    fn a_limit_is_reached_until_the_minute_it_was_reached_in_ends() {
+        for (now, ends) in [(0, 60_000), (59_999, 60_000), (60_000, 120_000)] {
+            assert_eq!(minute_ends_at(now), ends);
+        }
+        let over = OverLimit { bucket: LimitBucket::Member, surface: None, message: "reached".into(), resets_at_ms: Some(60_000) };
+        assert_matches!(over.refusal(), AppError::RateLimited { resets_at_ms: Some(60_000), .. });
+    }
+
+    /// Over the token limit alone, the request counters stay as they were too.
+    #[test]
+    fn a_request_over_its_token_limit_alone_is_not_counted_either() {
+        let usage = UsageTracker::new();
+        let (ws, user) = (Uuid::from_u128(82), Uuid::from_u128(83));
+        let pool = RateLimitConfig { requests_per_minute: 10, tokens_per_minute: 50, ..RateLimitConfig::unlimited() };
+        let u = ctx(ws, user, pool, None);
+        update_token_usage(u.tenant_id, ws, user, false, 49, &usage);
+        assert_eq!(admit_llm(&u, &usage, true).expect("one token under"), None);
+        assert_eq!(requests_counted(&usage, ws, user).0, 1);
+        update_token_usage(u.tenant_id, ws, user, false, 1, &usage);
+        let over = admit_llm(&u, &usage, true).expect("goes on").expect("at the cap");
+        assert_eq!(over.bucket, LimitBucket::Workspace);
+        assert_matches!(over.refusal(), AppError::RateLimited { surface: None, .. });
+        assert_eq!(requests_counted(&usage, ws, user).0, 1);
+    }
+
     fn tpm(n: u32) -> RateLimitConfig {
         RateLimitConfig { tokens_per_minute: n, ..RateLimitConfig::unlimited() }
     }
@@ -915,7 +1031,7 @@ mod tests {
         let u = ctx(Uuid::from_u128(72), Uuid::from_u128(73), RateLimitConfig::unlimited(), Some(rpm(1)));
         assert!(check_rate_limit(&u, &usage, RateSurface::Llm).is_ok());
         match check_rate_limit(&u, &usage, RateSurface::Llm) {
-            Err(AppError::RateLimited { message, bucket, surface }) => {
+            Err(AppError::RateLimited { message, bucket, surface, .. }) => {
                 assert_eq!(bucket, Some(LimitBucket::Member));
                 assert_eq!(surface, Some(RateSurface::Llm));
                 assert!(message.contains("your member LLM"), "{message}");

@@ -180,6 +180,22 @@ export interface paths {
         patch: operations["update_admin_account"];
         trace?: never;
     };
+    "/api/v1/admin/admin-accounts/{id}/actions/unlink-sso": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["unlink_admin_sso"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/admin-audit": {
         parameters: {
             query?: never;
@@ -1844,54 +1860,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/admin/idp-connections": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_idp_connections"];
-        put?: never;
-        post: operations["create_idp_connection"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/idp-connections/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["get_idp_connection"];
-        put?: never;
-        post?: never;
-        delete: operations["delete_idp_connection"];
-        options?: never;
-        head?: never;
-        patch: operations["update_idp_connection"];
-        trace?: never;
-    };
-    "/api/v1/admin/idp-connections/{id}/actions/refresh-keys": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["refresh_idp_connection_keys"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/admin/keys": {
         parameters: {
             query?: never;
@@ -2628,6 +2596,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/oidc-apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_oidc_apps"];
+        put?: never;
+        post: operations["create_oidc_app"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/oidc-apps/actions/refresh-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["refresh_oidc_app_keys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/oidc-apps/readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["oidc_apps_readiness"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/oidc-apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_oidc_app"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_oidc_app"];
+        options?: never;
+        head?: never;
+        patch: operations["update_oidc_app"];
+        trace?: never;
+    };
+    "/api/v1/admin/oidc-apps/{id}/actions/check-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["check_oidc_app_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/portal-audit": {
         parameters: {
             query?: never;
@@ -2967,6 +3015,43 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["update_route_policy"];
+        trace?: never;
+    };
+    "/api/v1/admin/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The runs of `ssai run` whose requests fall in the window, the one with the
+         *     newest request first.
+         */
+        get: operations["list_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/runs/{run_id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The sessions one run's requests went to, the oldest first. */
+        get: operations["list_run_sessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/admin/security-audit": {
@@ -4180,6 +4265,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["sign_out_user"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/users/{id}/actions/unlink-sso": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["unlink_sso"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5780,6 +5881,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The caller's own runs, or a sharing workspace's. */
+        get: operations["my_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/portal/runs/{run_id}/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The sessions one run's requests went to, among those the caller may read. */
+        get: operations["my_run_sessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/sessions": {
         parameters: {
             query?: never;
@@ -6084,6 +6219,22 @@ export interface paths {
         get: operations["get_tenant_auth_info"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/edge/admit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["admit_handler"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6579,6 +6730,11 @@ export interface components {
             /** Format: date-time */
             last_login?: string | null;
             role: string;
+            /**
+             * @description Whether single sign-on has linked the account to one person at the identity
+             *     provider. The first sign-in under its address links one that is not.
+             */
+            sso_linked: boolean;
         };
         /** @description One row in `GET /api/v1/admin/admin-audit`. */
         AdminAuditRow: {
@@ -6631,6 +6787,28 @@ export interface components {
             status_code: number;
             /** Format: uuid */
             tenant_id: string;
+        };
+        AdmitRequest: {
+            /** @description The access token as the app sent it. */
+            token: string;
+        };
+        AdmitResponse: {
+            /**
+             * Format: uuid
+             * @description The app the token was found to be for.
+             */
+            app_id: string;
+            /**
+             * @description Who to serve the request as: `link` (the identifier the account is
+             *     linked to), `user_id`, `email`, `display_name` and their own limit.
+             */
+            member: Record<string, never>;
+            /** @enum {string} */
+            type: "admitted";
+        } | {
+            message: string;
+            /** @enum {string} */
+            type: "refused";
         };
         /**
          * @description Request body for adopting a catalog entry: one of its remotes (the gateway
@@ -6864,7 +7042,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -6893,6 +7071,23 @@ export interface components {
             /** @description User-Agent substrings used for detection (case-insensitive). */
             ua_patterns?: string[];
             url?: string;
+        };
+        /**
+         * @description Who the requests of an app are.
+         * @enum {string}
+         */
+        AppMode: "each_user" | "app";
+        /**
+         * @description What keeps an app from serving anybody.
+         * @enum {string}
+         */
+        AppProblem: "sign_in_not_oidc" | "provider_unsupported" | "proxy_url_unset" | "keys_not_read" | "account_claim_unvouched" | "service_account_missing" | "workspace_refused" | "sandbox_required";
+        /** @description What a token would get, check by check. */
+        AppTokenReport: {
+            /** @description In order; the last one is the failing one when `ok` is false. */
+            checks: components["schemas"]["TokenCheck"][];
+            /** @description Whether a request with this token would be served. */
+            ok: boolean;
         };
         /** @description The persistent partition's space. */
         ApplianceDisk: {
@@ -7641,6 +7836,10 @@ export interface components {
             /** @enum {string} */
             code: "spilled";
         } | {
+            bucket: components["schemas"]["LimitBucket"];
+            /** @enum {string} */
+            code: "over_limit_admitted";
+        } | {
             /** @enum {string} */
             code: "unpriced";
         } | {
@@ -7684,7 +7883,7 @@ export interface components {
          *     (locked by `a_badge_code_spells_the_stored_tag_of_every_variant`).
          * @enum {string}
          */
-        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "unpriced" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error";
+        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "over_limit_admitted" | "unpriced" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error";
         /**
          * @description The audit list's response-cache filter (LLM rows).
          * @enum {string}
@@ -8451,6 +8650,7 @@ export interface components {
              */
             oidc_response_mode: string;
             oidc_scopes: string;
+            primary_sid?: components["schemas"]["PrimarySidStatus"] | null;
             /**
              * @description IdP group whose members get console role `ReadOnly` (OIDC mode).
              *     `admin_group` wins if a user is in both.
@@ -9307,6 +9507,13 @@ export interface components {
             content_hash: string;
             media_type: string;
             size_bytes: number;
+        };
+        CheckAppTokenRequest: {
+            /**
+             * @description An access token the app received. It is judged and forgotten: never stored,
+             *     logged or audited.
+             */
+            token: string;
         };
         /**
          * @description One CIMD client observed holding tokens in this tenant.
@@ -10499,36 +10706,6 @@ export interface components {
              */
             wire_field?: string | null;
         };
-        CreateIdpConnectionRequest: {
-            /**
-             * @description The audience the provider puts in tokens for the gateway (AD FS: the
-             *     Web API's identifier). It starts with this organisation's prefix,
-             *     `<proxy public URL>/t/<organisation id>/`, followed by a name.
-             */
-            audience: string;
-            /** @description The applications whose tokens are accepted. At least one. */
-            client_ids: string[];
-            /** @description The provider's OIDC issuer, exact (AD FS: `https://<host>/adfs`). */
-            discovery_issuer: string;
-            /** @description Default `true`. */
-            enabled?: boolean | null;
-            mode: components["schemas"]["IdpConnectionMode"];
-            name: string;
-            /** @description Only `adfs` is accepted for now. */
-            provider_kind: components["schemas"]["IdpProviderKind"];
-            required_role?: string | null;
-            /**
-             * Format: uuid
-             * @description Required in `app` mode, refused in `each_user` mode.
-             */
-            service_account_user_id?: string | null;
-            /**
-             * Format: uuid
-             * @description The workspace whose routes, grants and limits the connection's
-             *     requests get. It never changes.
-             */
-            workspace_id: string;
-        };
         CreateInviteRequest: {
             email?: string | null;
             /** @description Emergency recovery invite — resets tenant auth_mode to internal. */
@@ -10759,6 +10936,28 @@ export interface components {
             name: string;
             redirect_uris: string[];
             registration_method: string;
+        };
+        CreateOidcAppRequest: {
+            /** @description Default `true`. */
+            add_people?: boolean | null;
+            /** @description The application's client id at the identity provider. */
+            client_id: string;
+            mode?: components["schemas"]["AppMode"] | null;
+            name: string;
+            /** @description Create a workspace of this name for the app. */
+            new_workspace_name?: string | null;
+            required_role?: string | null;
+            /**
+             * Format: uuid
+             * @description Required in `app` mode, refused otherwise. It is added to the workspace.
+             */
+            service_account_user_id?: string | null;
+            /**
+             * Format: uuid
+             * @description An existing workspace. Exactly one of this and `new_workspace_name`. It
+             *     never changes.
+             */
+            workspace_id?: string | null;
         };
         CreatePortalKeyRequest: {
             /**
@@ -11089,6 +11288,11 @@ export interface components {
              */
             mcp_server_filter?: string | null;
             model_filter?: string | null;
+            /**
+             * @description Act only on a request sent from outside the sandbox
+             *     ([`ToolRule::outside_sandbox_only`]). Default `false`: any request.
+             */
+            outside_sandbox_only?: boolean;
             phase: components["schemas"]["Phase"];
             /** Format: int32 */
             priority?: number;
@@ -12295,6 +12499,11 @@ export interface components {
             layers: components["schemas"]["LimitLayer"][];
             /** Format: uuid */
             user_id: string;
+            /**
+             * @description Whether the member's LLM requests over a rate limit use spare capacity
+             *     where the gateway manages the model's server, instead of being refused.
+             */
+            uses_spare_capacity: boolean;
             /** Format: uuid */
             workspace_id: string;
         };
@@ -13428,87 +13637,6 @@ export interface components {
             src: string;
             theme?: string | null;
         };
-        /** @description One app connection. */
-        IdpConnection: {
-            /** @description The audience the provider puts in tokens for the gateway. */
-            audience: string;
-            /** @description The applications (client ids) whose tokens are accepted. */
-            client_ids: string[];
-            /** Format: date-time */
-            created_at: string;
-            /**
-             * @description The issuer whose discovery document was read, as the administrator
-             *     entered it.
-             */
-            discovery_issuer: string;
-            enabled: boolean;
-            /** Format: uuid */
-            id: string;
-            jwks_uri: string;
-            /**
-             * Format: int64
-             * @description How many signing keys the connection holds.
-             */
-            key_count: number;
-            /**
-             * @description Why the last key fetch failed; `null` after a success. The keys
-             *     fetched before stay in use.
-             */
-            keys_error?: string | null;
-            /**
-             * Format: date-time
-             * @description When the provider's keys were last fetched successfully.
-             */
-            keys_fetched_at?: string | null;
-            mode: components["schemas"]["IdpConnectionMode"];
-            name: string;
-            provider_kind: components["schemas"]["IdpProviderKind"];
-            /**
-             * @description A role every token must carry in its role claim (AD FS: `role`), if
-             *     any.
-             */
-            required_role?: string | null;
-            /**
-             * Format: uuid
-             * @description The service account the requests are made as (`app` mode only). `null`
-             *     in `app` mode means the account was deleted: the connection then
-             *     serves nothing until another is chosen.
-             */
-            service_account_user_id?: string | null;
-            /** @description The values the application needs, ready to copy. */
-            setup: components["schemas"]["IdpConnectionSetup"];
-            /**
-             * @description The `iss` the provider's access tokens carry, read from its discovery
-             *     document (`access_token_issuer` when it states one, else `issuer`).
-             */
-            token_issuer: string;
-            /** Format: date-time */
-            updated_at: string;
-            /** Format: uuid */
-            workspace_id: string;
-        };
-        /**
-         * @description Who the requests of a connection are.
-         * @enum {string}
-         */
-        IdpConnectionMode: "each_user" | "app";
-        /** @description What to configure in the application so it sends its token to the gateway. */
-        IdpConnectionSetup: {
-            /** @description The audience the application requests its token for. */
-            audience: string;
-            /**
-             * @description The gateway's OpenAI-compatible base URL (the proxy public URL with
-             *     `/v1`); `null` while no proxy public URL is configured.
-             */
-            base_url?: string | null;
-            librechat?: components["schemas"]["LibreChatSetup"] | null;
-        };
-        /**
-         * @description The identity provider's product. It decides which claim carries the client
-         *     id and how an app-only token is told from a user's.
-         * @enum {string}
-         */
-        IdpProviderKind: "adfs" | "entra" | "okta" | "keycloak";
         /** @description Returned on `?dry_run=true` — preview of how many users/keys are affected. */
         ImpactCheck: {
             /** Format: int64 */
@@ -14084,25 +14212,21 @@ export interface components {
          */
         LibreChatSetup: {
             /**
-             * @description The `Authorization` header of the custom endpoint and of each MCP
-             *     server in `librechat.yaml`.
+             * @description The `Authorization` header of the custom endpoint and of each MCP server in
+             *     `librechat.yaml`.
              */
             authorization_header: string;
             /**
-             * @description `mcpSettings.allowedDomains`: the gateway's host, which LibreChat
-             *     refuses to reach otherwise when it is private. Empty while no proxy
-             *     public URL is configured.
+             * @description `mcpSettings.allowedDomains`: the gateway's host, which LibreChat refuses to
+             *     reach otherwise when it is private.
              */
             mcp_allowed_domains: string[];
             /**
-             * @description `OPENID_REUSE_TOKENS`: always `true` — LibreChat then forwards the
-             *     sign-in's access token and renews it.
+             * @description `OPENID_REUSE_TOKENS`: always `true` — LibreChat then forwards the sign-in's
+             *     access token and renews it.
              */
             openid_reuse_tokens: boolean;
-            /**
-             * @description `OPENID_SCOPE`. AD FS takes the token's audience from a scope prefixed
-             *     with the Web API's identifier.
-             */
+            /** @description `OPENID_SCOPE`. */
             openid_scope: string;
         };
         /**
@@ -15089,6 +15213,11 @@ export interface components {
             /** Format: date-time */
             last_login?: string | null;
             role: string;
+            /**
+             * @description Whether single sign-on has linked the account to one person at the identity
+             *     provider. The first sign-in under its address links one that is not.
+             */
+            sso_linked: boolean;
         } & {
             /**
              * @description True when this deployment is the Kairos VM appliance (the host daemon is
@@ -16800,82 +16929,6 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
-        OffsetPage_IdpConnection: {
-            has_more: boolean;
-            items: {
-                /** @description The audience the provider puts in tokens for the gateway. */
-                audience: string;
-                /** @description The applications (client ids) whose tokens are accepted. */
-                client_ids: string[];
-                /** Format: date-time */
-                created_at: string;
-                /**
-                 * @description The issuer whose discovery document was read, as the administrator
-                 *     entered it.
-                 */
-                discovery_issuer: string;
-                enabled: boolean;
-                /** Format: uuid */
-                id: string;
-                jwks_uri: string;
-                /**
-                 * Format: int64
-                 * @description How many signing keys the connection holds.
-                 */
-                key_count: number;
-                /**
-                 * @description Why the last key fetch failed; `null` after a success. The keys
-                 *     fetched before stay in use.
-                 */
-                keys_error?: string | null;
-                /**
-                 * Format: date-time
-                 * @description When the provider's keys were last fetched successfully.
-                 */
-                keys_fetched_at?: string | null;
-                mode: components["schemas"]["IdpConnectionMode"];
-                name: string;
-                provider_kind: components["schemas"]["IdpProviderKind"];
-                /**
-                 * @description A role every token must carry in its role claim (AD FS: `role`), if
-                 *     any.
-                 */
-                required_role?: string | null;
-                /**
-                 * Format: uuid
-                 * @description The service account the requests are made as (`app` mode only). `null`
-                 *     in `app` mode means the account was deleted: the connection then
-                 *     serves nothing until another is chosen.
-                 */
-                service_account_user_id?: string | null;
-                /** @description The values the application needs, ready to copy. */
-                setup: components["schemas"]["IdpConnectionSetup"];
-                /**
-                 * @description The `iss` the provider's access tokens carry, read from its discovery
-                 *     document (`access_token_issuer` when it states one, else `issuer`).
-                 */
-                token_issuer: string;
-                /** Format: date-time */
-                updated_at: string;
-                /** Format: uuid */
-                workspace_id: string;
-            }[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
         OffsetPage_McpLocalServer: {
             has_more: boolean;
             items: {
@@ -17066,6 +17119,59 @@ export interface components {
                 registration_method: string;
                 /** Format: date-time */
                 updated_at: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_OidcApp: {
+            has_more: boolean;
+            items: {
+                /** @description Whether a person is added to the workspace on their first request. */
+                add_people: boolean;
+                blocked?: components["schemas"]["OidcAppBlocked"] | null;
+                /** @description The application's client id at the identity provider. */
+                client_id: string;
+                /** Format: date-time */
+                created_at: string;
+                enabled: boolean;
+                /** Format: uuid */
+                id: string;
+                mode: components["schemas"]["AppMode"];
+                name: string;
+                /**
+                 * @description A role every token must carry (AD FS: in `role`, Keycloak: a realm role),
+                 *     if any.
+                 */
+                required_role?: string | null;
+                /**
+                 * Format: uuid
+                 * @description The service account the requests are made as (`app` mode only). `null` in
+                 *     `app` mode means the account was deleted.
+                 */
+                service_account_user_id?: string | null;
+                /** @description The values to configure, ready to copy. */
+                setup: components["schemas"]["OidcAppSetup"];
+                /** Format: date-time */
+                updated_at: string;
+                /**
+                 * Format: uuid
+                 * @description The workspace whose models, MCP servers and limits the app's requests get.
+                 */
+                workspace_id: string;
+                workspace_name: string;
             }[];
             /** Format: int64 */
             limit: number;
@@ -17381,6 +17487,58 @@ export interface components {
                 name: string;
                 /** Format: uuid */
                 workspace_id: string;
+            }[];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /**
+             * @description `true` when a text search stopped at its scan budget before it could
+             *     fill the page: more matches may exist past what was scanned, and
+             *     `has_more` says nothing about them — narrow the window or the term.
+             *     Always `false` for a list without a search.
+             */
+            scan_cut: boolean;
+        };
+        /**
+         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
+         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
+         */
+        OffsetPage_RunSummary: {
+            has_more: boolean;
+            items: {
+                /** @description The apps the run's requests came from; empty when none was detected. */
+                app_ids: string[];
+                attestation?: components["schemas"]["RecordedAttestation"] | null;
+                /**
+                 * Format: int64
+                 * @description Those that failed.
+                 */
+                failed_count: number;
+                /**
+                 * Format: date-time
+                 * @description The run's first request in the window. When the run itself started or
+                 *     ended is not known: `ssai` does not report it.
+                 */
+                first_request_at: string;
+                /** Format: date-time */
+                last_request_at: string;
+                /**
+                 * Format: int64
+                 * @description Requests of every kind: models, MCP, A2A and web.
+                 */
+                request_count: number;
+                /**
+                 * Format: uuid
+                 * @description The id the developer's `ssai` gave the run: unique for one person, so a
+                 *     run is named by this and `user_id`.
+                 */
+                run_id: string;
+                spend?: components["schemas"]["SpendTotal"] | null;
+                user_email?: string | null;
+                /** Format: uuid */
+                user_id: string;
+                workspace_names: string[];
             }[];
             /** Format: int64 */
             limit: number;
@@ -17952,6 +18110,15 @@ export interface components {
                 mcp_server_filter?: string | null;
                 /** @description Optional pipe-separated glob over the resolved upstream model name. */
                 model_filter?: string | null;
+                /**
+                 * @description Act only on a request sent from outside the sandbox: one whose workspace
+                 *     asks for a sandboxed run and that came from none
+                 *     ([`crate::auth::provenance::Provenance::Unattested`]). It adds a
+                 *     restriction and never lifts one: what a run key states is asserted by
+                 *     the client. Accepted on a [`RuleAction::Block`] alone. Read by [`crate::config::TenantConfig::effective_tool_rules`]
+                 *     alone.
+                 */
+                outside_sandbox_only?: boolean;
                 phase: components["schemas"]["Phase"];
                 /**
                  * Format: int32
@@ -18494,6 +18661,84 @@ export interface components {
              */
             scan_cut: boolean;
         };
+        /** @description One app. */
+        OidcApp: {
+            /** @description Whether a person is added to the workspace on their first request. */
+            add_people: boolean;
+            blocked?: components["schemas"]["OidcAppBlocked"] | null;
+            /** @description The application's client id at the identity provider. */
+            client_id: string;
+            /** Format: date-time */
+            created_at: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            mode: components["schemas"]["AppMode"];
+            name: string;
+            /**
+             * @description A role every token must carry (AD FS: in `role`, Keycloak: a realm role),
+             *     if any.
+             */
+            required_role?: string | null;
+            /**
+             * Format: uuid
+             * @description The service account the requests are made as (`app` mode only). `null` in
+             *     `app` mode means the account was deleted.
+             */
+            service_account_user_id?: string | null;
+            /** @description The values to configure, ready to copy. */
+            setup: components["schemas"]["OidcAppSetup"];
+            /** Format: date-time */
+            updated_at: string;
+            /**
+             * Format: uuid
+             * @description The workspace whose models, MCP servers and limits the app's requests get.
+             */
+            workspace_id: string;
+            workspace_name: string;
+        };
+        /** @description What keeps an app from serving, and what to do about it. */
+        OidcAppBlocked: {
+            message: string;
+            problem: components["schemas"]["AppProblem"];
+        };
+        /**
+         * @description What to configure at the identity provider and in the application. The values
+         *     are `null` while no proxy public URL is configured.
+         */
+        OidcAppSetup: {
+            /**
+             * @description The audience the provider puts in the app's tokens (AD FS: the Web API's
+             *     identifier; Keycloak: the audience mapper's value).
+             */
+            audience?: string | null;
+            /** @description The gateway's OpenAI-compatible base URL. */
+            base_url?: string | null;
+            librechat?: components["schemas"]["LibreChatSetup"] | null;
+            /** @description The scope the application asks for at sign-in. */
+            scope?: string | null;
+        };
+        /** @description Whether the organisation is ready for apps, before one is set up. */
+        OidcAppsReadiness: {
+            /** @description The issuer the organisation signs in with. */
+            issuer?: string | null;
+            /**
+             * @description Why the last read failed; `null` after a success. The keys read before stay
+             *     in use.
+             */
+            keys_error?: string | null;
+            /**
+             * Format: date-time
+             * @description When the provider's keys were last read successfully.
+             */
+            keys_fetched_at?: string | null;
+            /**
+             * @description What is missing, in the order to fix it. `account_claim_unvouched` keeps back
+             *     only an app each person uses; `keys_not_read` is settled by saving an app.
+             */
+            missing: components["schemas"]["OidcAppBlocked"][];
+            provider_kind?: components["schemas"]["ProviderKind"] | null;
+        };
         /** @description Request body for the internal OIDC exchange. */
         OidcExchangeRequest: {
             email: string;
@@ -18501,6 +18746,11 @@ export interface components {
             groups?: string[] | null;
             oidc_issuer: string;
             oidc_sub: string;
+            /**
+             * @description The person's Windows SID, where the identity source states one (AD FS's
+             *     `primarysid`). An account that was linked to one is refused without it.
+             */
+            primary_sid?: string | null;
             tenant_slug: string;
         };
         OidcTestRequest: {
@@ -19582,6 +19832,25 @@ export interface components {
             unconvertible: string[];
         };
         /**
+         * @description AD FS derives the subject it names a person by from their user name, so a new
+         *     person given a former one's name cannot be told from them by it. The Windows
+         *     SID can, once AD FS sends it (the `primarysid` claim).
+         */
+        PrimarySidStatus: {
+            /**
+             * Format: int64
+             * @description Console and portal accounts a sign-in gave their SID. One that only an app has
+             *     linked is not among them: it says nothing of what the sign-in sends.
+             */
+            by_sid: number;
+            /**
+             * Format: int64
+             * @description Console and portal accounts still recognised by the subject. Each moves at
+             *     its person's next sign-in that carries the SID.
+             */
+            by_subject: number;
+        };
+        /**
          * @description Body for `POST /api/v1/admin/settings/cache/actions/probe-embedding`.
          *
          *     The alias is passed explicitly rather than read from the stored settings so
@@ -19865,6 +20134,13 @@ export interface components {
             /** Format: uuid */
             upstream_server_id?: string | null;
         };
+        /**
+         * @description Which identity provider the organisation signs in with. It decides the claim
+         *     that carries the client id, how an app-only token is told from a person's,
+         *     and which claims may name that person.
+         * @enum {string}
+         */
+        ProviderKind: "adfs" | "keycloak";
         ProviderMeta: {
             /**
              * @description Provider seed's chat-completions endpoint path override (null = canonical
@@ -20748,6 +21024,15 @@ export interface components {
             mcp_server_filter?: string | null;
             /** @description Optional pipe-separated glob over the resolved upstream model name. */
             model_filter?: string | null;
+            /**
+             * @description Act only on a request sent from outside the sandbox: one whose workspace
+             *     asks for a sandboxed run and that came from none
+             *     ([`crate::auth::provenance::Provenance::Unattested`]). It adds a
+             *     restriction and never lifts one: what a run key states is asserted by
+             *     the client. Accepted on a [`RuleAction::Block`] alone. Read by [`crate::config::TenantConfig::effective_tool_rules`]
+             *     alone.
+             */
+            outside_sandbox_only?: boolean;
             phase: components["schemas"]["Phase"];
             /**
              * Format: int32
@@ -20816,6 +21101,41 @@ export interface components {
          * @enum {string}
          */
         RunSandbox: "native" | "docker";
+        /** @description One `ssai run`, as its requests in the window show it. */
+        RunSummary: {
+            /** @description The apps the run's requests came from; empty when none was detected. */
+            app_ids: string[];
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
+            /**
+             * Format: int64
+             * @description Those that failed.
+             */
+            failed_count: number;
+            /**
+             * Format: date-time
+             * @description The run's first request in the window. When the run itself started or
+             *     ended is not known: `ssai` does not report it.
+             */
+            first_request_at: string;
+            /** Format: date-time */
+            last_request_at: string;
+            /**
+             * Format: int64
+             * @description Requests of every kind: models, MCP, A2A and web.
+             */
+            request_count: number;
+            /**
+             * Format: uuid
+             * @description The id the developer's `ssai` gave the run: unique for one person, so a
+             *     run is named by this and `user_id`.
+             */
+            run_id: string;
+            spend?: components["schemas"]["SpendTotal"] | null;
+            user_email?: string | null;
+            /** Format: uuid */
+            user_id: string;
+            workspace_names: string[];
+        };
         /**
          * @description The operating system of the developer's machine.
          * @enum {string}
@@ -21481,6 +21801,12 @@ export interface components {
             latency_p95_ms?: number | null;
             /** Format: double */
             latency_p99_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Requests sent here over their caller's rate limit, on capacity nobody
+             *     within their limit wanted.
+             */
+            over_limit: number;
             /**
              * Format: int64
              * @description Of `refusals`, the ones the request moved on from.
@@ -22567,6 +22893,18 @@ export interface components {
             buckets: components["schemas"]["TimeseriesBucket"][];
             interval: string;
         };
+        /** @description One line of a token check. */
+        TokenCheck: {
+            check: components["schemas"]["TokenCheckKind"];
+            /** @description What was found, or what is wrong and what to change. */
+            detail: string;
+            ok: boolean;
+        };
+        /**
+         * @description What one check of a pasted token looked at.
+         * @enum {string}
+         */
+        TokenCheckKind: "app" | "token" | "role" | "person" | "address" | "account";
         TokenRequest: {
             client_id: string;
             /** @description Required when `grant_type=authorization_code`. Ignored for `refresh_token`. */
@@ -23248,6 +23586,15 @@ export interface components {
             mcp_server_filter?: string | null;
             /** @description Optional pipe-separated glob over the resolved upstream model name. */
             model_filter?: string | null;
+            /**
+             * @description Act only on a request sent from outside the sandbox: one whose workspace
+             *     asks for a sandboxed run and that came from none
+             *     ([`crate::auth::provenance::Provenance::Unattested`]). It adds a
+             *     restriction and never lifts one: what a run key states is asserted by
+             *     the client. Accepted on a [`RuleAction::Block`] alone. Read by [`crate::config::TenantConfig::effective_tool_rules`]
+             *     alone.
+             */
+            outside_sandbox_only?: boolean;
             phase: components["schemas"]["Phase"];
             /**
              * Format: int32
@@ -23501,6 +23848,11 @@ export interface components {
                 /** Format: date-time */
                 last_login?: string | null;
                 role: string;
+                /**
+                 * @description Whether single sign-on has linked the account to one person at the identity
+                 *     provider. The first sign-in under its address links one that is not.
+                 */
+                sso_linked: boolean;
             }[];
             /** Format: int64 */
             limit: number;
@@ -24741,6 +25093,11 @@ export interface components {
                 /** Format: uuid */
                 id: string;
                 is_active: boolean;
+                /**
+                 * @description Whether single sign-on has linked the account to one person at the identity
+                 *     provider the organisation uses now. The first sign-in under its address links one that is not.
+                 */
+                sso_linked: boolean;
                 /** Format: uuid */
                 tenant_id: string;
                 /**
@@ -25327,23 +25684,6 @@ export interface components {
              */
             threshold: number | null;
         };
-        /**
-         * @description A partial update. An absent field is kept; `null` clears a clearable one.
-         *     A new `discovery_issuer` is read again (discovery and keys) before it is
-         *     saved, and so is the provider of a disabled connection being enabled: a
-         *     failed read refuses the update.
-         */
-        UpdateIdpConnectionRequest: {
-            audience?: string | null;
-            client_ids?: string[] | null;
-            discovery_issuer?: string | null;
-            enabled?: boolean | null;
-            mode?: components["schemas"]["IdpConnectionMode"] | null;
-            name?: string | null;
-            required_role?: string | null;
-            /** Format: uuid */
-            service_account_user_id?: string | null;
-        };
         UpdateKeyRequest: {
             budget?: components["schemas"]["KeyBudget"] | null;
             /**
@@ -25521,6 +25861,17 @@ export interface components {
             name?: string | null;
             redirect_uris?: string[] | null;
         };
+        /** @description A partial update. An absent field is kept; `null` clears a clearable one. */
+        UpdateOidcAppRequest: {
+            add_people?: boolean | null;
+            client_id?: string | null;
+            enabled?: boolean | null;
+            mode?: components["schemas"]["AppMode"] | null;
+            name?: string | null;
+            required_role?: string | null;
+            /** Format: uuid */
+            service_account_user_id?: string | null;
+        };
         UpdatePresetRequest: {
             /** @description Replaces the parameters a `listed` posture lets the client set. */
             client_params?: components["schemas"]["Knob"][] | null;
@@ -25697,6 +26048,7 @@ export interface components {
              *     "field absent".
              */
             model_filter?: string | null;
+            outside_sandbox_only?: boolean | null;
             phase?: components["schemas"]["Phase"] | null;
             /**
              * @description Move the rule to this 0-based position in the list. Equal-priority
@@ -25831,6 +26183,11 @@ export interface components {
              *     back to the tenant default; absent leaves it unchanged.
              */
             qos_class_id?: string | null;
+            /**
+             * @description Whether LLM requests over a rate limit use spare capacity instead of
+             *     being refused. Absent leaves it unchanged.
+             */
+            use_spare_capacity?: boolean | null;
         };
         /**
          * @description Forwarded to `POST /v1/upgrade` as is. No channel and no version: the
@@ -26095,6 +26452,11 @@ export interface components {
             /** Format: uuid */
             id: string;
             is_active: boolean;
+            /**
+             * @description Whether single sign-on has linked the account to one person at the identity
+             *     provider the organisation uses now. The first sign-in under its address links one that is not.
+             */
+            sso_linked: boolean;
             /** Format: uuid */
             tenant_id: string;
             /**
@@ -26568,6 +26930,12 @@ export interface components {
             tenant_id: string;
             /** Format: date-time */
             updated_at: string;
+            /**
+             * @description What an LLM request over a rate limit does: `true` = it is served when
+             *     its model's server is managed by the gateway and has capacity nobody
+             *     within their limit wants; `false` = it is refused. Budgets refuse either way.
+             */
+            use_spare_capacity: boolean;
         };
         WorkspaceA2aAgent: {
             description?: string | null;
@@ -26623,6 +26991,12 @@ export interface components {
             tenant_id: string;
             /** Format: date-time */
             updated_at: string;
+            /**
+             * @description What an LLM request over a rate limit does: `true` = it is served when
+             *     its model's server is managed by the gateway and has capacity nobody
+             *     within their limit wants; `false` = it is refused. Budgets refuse either way.
+             */
+            use_spare_capacity: boolean;
         } & {
             a2a_agents: components["schemas"]["WorkspaceA2aAgent"][];
             /** @description Per-kind profile selections (`workspace_profile_assignments` → `profiles`). */
@@ -26692,8 +27066,19 @@ export interface components {
              *     default.
              */
             member_defaults_allowed: boolean;
+            /**
+             * Format: int64
+             * @description Chat models (aliases) the workspace's providers offer.
+             */
+            model_count: number;
             /** @description The workspace pool as stored (`null` = unset). */
             pool: components["schemas"]["WorkspaceRateLimits"];
+            /**
+             * Format: int64
+             * @description Of them, the ones a request over a rate limit can use spare capacity
+             *     on: served by at least one server the gateway manages.
+             */
+            spare_capacity_model_count: number;
             /**
              * Format: double
              * @description The tenant default budget a pool budget left unset inherits, in the
@@ -27731,6 +28116,65 @@ export interface operations {
             };
             /** @description The database could not be reached */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    unlink_admin_sso: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Admin account ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unlinked, with the portal account of the same address, and their sign-ins ended: the next single sign-on under the address links them */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description The last active admin of an organisation on single sign-on */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Account not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -28864,6 +29308,8 @@ export interface operations {
                 badges?: string;
                 /** @description The API key the request authenticated with. Applies to every `kind`. */
                 key_id?: string;
+                /** @description The `ssai run` the request was sent from. Applies to every `kind`. */
+                run_id?: string;
                 /** @description LLM-side: what the response cache did — a dashboard's cache figure. */
                 cache?: components["schemas"]["AuditCacheFilter"];
                 /** @description LLM-side: the cache mode the request ran under. */
@@ -34161,315 +34607,6 @@ export interface operations {
             };
         };
     };
-    list_idp_connections: {
-        parameters: {
-            query?: {
-                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
-                limit?: number;
-                /** @description Number of items to skip from the beginning. Default 0. */
-                offset?: number;
-                /** @description Only the connections of this workspace. */
-                workspace_id?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Paginated app-connection list */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_IdpConnection"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    create_idp_connection: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateIdpConnectionRequest"];
-            };
-        };
-        responses: {
-            /** @description App connection created, its provider's keys fetched */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IdpConnection"];
-                };
-            };
-            /** @description Refused (the code names the check), or the provider's discovery or keys could not be read */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Workspace not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description A connection with this issuer and audience exists */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    get_idp_connection: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description App connection ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description App connection */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IdpConnection"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    delete_idp_connection: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description App connection ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description App connection deleted */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    update_idp_connection: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description App connection ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["UpdateIdpConnectionRequest"];
-            };
-        };
-        responses: {
-            /** @description Updated app connection */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["IdpConnection"];
-                };
-            };
-            /** @description Refused (the code names the check), or a new issuer could not be read */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description A connection with this issuer and audience exists */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    refresh_idp_connection_keys: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description App connection ID */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The provider's discovery document and keys read again; stored when they changed, with a new access-token issuer the document names */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description The discovery document or the keys could not be read (the stored keys stay in use and the reason is recorded), or the new access-token issuer is refused (the code names the check) */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description The new access-token issuer and the audience are another connection's */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     list_keys: {
         parameters: {
             query?: {
@@ -35954,7 +36091,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Revoked */
+            /** @description Revoked, with every other token of the same sign-in */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -37417,6 +37554,368 @@ export interface operations {
             };
         };
     };
+    list_oidc_apps: {
+        parameters: {
+            query?: {
+                /** @description Maximum number of items to return. Default 50, capped at `MAX_LIMIT`. */
+                limit?: number;
+                /** @description Number of items to skip from the beginning. Default 0. */
+                offset?: number;
+                /** @description Only the apps of this workspace. */
+                workspace_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated app list */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_OidcApp"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_oidc_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateOidcAppRequest"];
+            };
+        };
+        responses: {
+            /** @description App created, the identity provider's keys read */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcApp"];
+                };
+            };
+            /** @description Refused (the code names the check), or the provider could not be read */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Workspace not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    refresh_oidc_app_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The identity provider's keys read again */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description The provider could not be read (the stored keys stay in use and the reason is recorded), or there is none apps can use */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    oidc_apps_readiness: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description What the organisation still needs before an app can serve */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcAppsReadiness"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_oidc_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description App */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcApp"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_oidc_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description App deleted; its workspace and the people in it stay */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_oidc_app: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateOidcAppRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated app */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcApp"];
+                };
+            };
+            /** @description Refused (the code names the check) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    check_oidc_app_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description App ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckAppTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description What a request with this token would get; nothing is changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppTokenReport"];
+                };
+            };
+            /** @description No token */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_portal_audit: {
         parameters: {
             query?: {
@@ -38846,6 +39345,138 @@ export interface operations {
             };
             /** @description Route policy not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_runs: {
+        parameters: {
+            query?: {
+                user_id?: string;
+                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
+                workspace_ids?: string;
+                /** @description A piece of the person's email. */
+                user_email?: string;
+                /**
+                 * @description A piece of an app's id or registry name, case ignored: the runs that
+                 *     used it at least once, each with all its requests.
+                 */
+                app_id?: string;
+                run_id?: string;
+                /** @description Inclusive window start (RFC3339). Default: 7 days before `end`. */
+                start?: string;
+                /** @description Exclusive window end (RFC3339), at most 31 days after `start`. Default: now. */
+                end?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated runs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_RunSummary"];
+                };
+            };
+            /** @description `start` is not before `end`, or the window is over 31 days */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_run_sessions: {
+        parameters: {
+            query: {
+                /** @description Whose run: two people's runs can have the same id. */
+                user_id: string;
+                /**
+                 * @description Comma-separated workspace ids (UUIDs): the run's requests in these
+                 *     alone, as the runs list counted them. Omit for all workspaces.
+                 */
+                workspace_ids?: string;
+                /**
+                 * @description The window of the run's requests (its `first_request_at`). Default: 7
+                 *     days before `end`.
+                 */
+                start?: string;
+                /** @description Exclusive, at most 31 days after `start`. Default: now. */
+                end?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Run id */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run's sessions; empty for a run with none in the window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_SessionSummary"];
+                };
+            };
+            /** @description `start` is not before `end`, or the window is over 31 days */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -44225,6 +44856,65 @@ export interface operations {
             };
         };
     };
+    unlink_sso: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unlinked, with the console account of the same address, and their sign-ins ended: the next single sign-on under the address links them */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionResponse"];
+                };
+            };
+            /** @description A service account has no sign-in, or the last active admin of an organisation on single sign-on */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description User not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_user_usage: {
         parameters: {
             query?: {
@@ -47596,6 +48286,8 @@ export interface operations {
                  *     code is a 400.
                  */
                 badges?: string;
+                /** @description The `ssai run` the request was sent from. */
+                run_id?: string;
                 /** @description Order of the page. Default `newest`; see the console's `sort`. */
                 sort?: components["schemas"]["AuditSort"];
                 limit?: number;
@@ -49145,6 +49837,155 @@ export interface operations {
             };
         };
     };
+    my_runs: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Read this workspace's runs instead of only your own, when the workspace
+                 *     shares with its members. Absent = your own runs.
+                 */
+                workspace_id?: string;
+                /** @description A teammate's email (substring), in a shared-workspace view only. */
+                user_email?: string;
+                /**
+                 * @description A piece of an app's id or registry name, case ignored: the runs that
+                 *     used it at least once, each with all its requests.
+                 */
+                app_id?: string;
+                run_id?: string;
+                /** @description Inclusive window start (RFC3339). Default: 7 days before `end`. */
+                start?: string;
+                /** @description Exclusive window end (RFC3339), at most 31 days after `start`. Default: now. */
+                end?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The runs the caller may read */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_RunSummary"];
+                };
+            };
+            /** @description `start` is not before `end`, or the window is over 31 days */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The Requests page is hidden for the caller's workspaces (`portal_page_hidden`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    my_run_sessions: {
+        parameters: {
+            query: {
+                /** @description The workspace being viewed, as the runs list was read. */
+                workspace_id?: string;
+                /** @description Whose run; it narrows what the caller may read, and never widens it. */
+                user_id: string;
+                /**
+                 * @description The window of the run's requests (its `first_request_at`). Default: 7
+                 *     days before `end`.
+                 */
+                start?: string;
+                /** @description Exclusive, at most 31 days after `start`. Default: now. */
+                end?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Run id */
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run's sessions the caller may read; empty for a run that is not theirs to read */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OffsetPage_SessionSummary"];
+                };
+            };
+            /** @description `start` is not before `end`, or the window is over 31 days */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The Sessions page is hidden for the caller's workspaces (`portal_page_hidden`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     my_sessions: {
         parameters: {
             query?: {
@@ -50510,6 +51351,57 @@ export interface operations {
             };
             /** @description The database did not answer */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    admit_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdmitRequest"];
+            };
+        };
+        responses: {
+            /** @description Whether the person may use the app, as whom, or why not */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdmitResponse"];
+                };
+            };
+            /** @description Malformed request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or unknown edge token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request larger than a token may be */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };

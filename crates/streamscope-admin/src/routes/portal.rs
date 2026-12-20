@@ -1050,6 +1050,8 @@ pub struct PortalAuditQuery {
     /// code is a 400.
     #[param(value_type = Option<String>)]
     pub badges: Option<BadgeCodes>,
+    /// The `ssai run` the request was sent from.
+    pub run_id: Option<Uuid>,
     /// Order of the page. Default `newest`; see the console's `sort`.
     pub sort: Option<AuditSort>,
     pub limit: Option<i64>,
@@ -1059,7 +1061,7 @@ pub struct PortalAuditQuery {
 /// A teammate filter applies only where teammates' rows are in view: on the
 /// caller's own rows it is ignored — narrowing never widens, and a filter that
 /// emptied the caller's own list would say nothing useful.
-fn teammate_filter(scope: &PortalDataScope, user_email: Option<String>) -> Option<String> {
+pub(crate) fn teammate_filter(scope: &PortalDataScope, user_email: Option<String>) -> Option<String> {
     user_email.filter(|_| scope.user_id().is_none())
 }
 
@@ -1262,6 +1264,7 @@ pub async fn my_audit(
     // A badge says THAT something happened, never what: the codes are
     // metadata, applied whether or not content is withheld.
     query.badges = q.badges;
+    query.run_id = q.run_id;
     query.sort = q.sort;
 
     let mut page = list_audit_rows(db.conn(), &query, &scope, limit, offset).await?;

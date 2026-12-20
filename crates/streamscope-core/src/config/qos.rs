@@ -11,7 +11,7 @@
 //! A suppressed or deleted class never reaches this table, so a key or workspace
 //! still pointing at one resolves as if it named nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -97,6 +97,10 @@ pub struct QosTable {
     /// A workspace's share of a saturated pool (≥ 1). Absent = 1.
     #[serde(default)]
     pub workspace_weight: HashMap<Uuid, u32>,
+    /// The workspaces whose LLM requests over a rate limit use spare capacity
+    /// instead of being refused. Ordered, so one table has one serialisation.
+    #[serde(default)]
+    pub spare_capacity_workspaces: BTreeSet<Uuid>,
     /// The classes a route target accepts. A route absent here accepts every
     /// class, so the common unrestricted fleet ships no entry at all.
     #[serde(default)]
@@ -136,6 +140,20 @@ impl QosTable {
     /// The workspace's share of a saturated pool.
     pub fn weight(&self, workspace_id: Uuid) -> u32 {
         self.workspace_weight.get(&workspace_id).copied().unwrap_or(1).max(1)
+    }
+
+    /// Whether a workspace's LLM requests over a rate limit may use capacity
+    /// nobody within their limit wants.
+    pub fn uses_spare_capacity(&self, workspace_id: Uuid) -> bool {
+        self.spare_capacity_workspaces.contains(&workspace_id)
+    }
+
+    /// The rank an engine is told for a request over its rate limit: behind
+    /// every class, and behind a request that names none (an engine reads no
+    /// priority as 0). The engine orders by rank alone, so the request's own
+    /// class would put it ahead of requests within their limit there.
+    pub fn over_limit_rank(&self) -> i32 {
+        self.classes.values().map(|c| c.rank).max().unwrap_or(0).max(0).saturating_add(1)
     }
 
     /// Whether a route target may serve this class. A target that names no
@@ -206,6 +224,25 @@ mod tests {
         let ws = Uuid::new_v4();
         t.workspace_class.insert(ws, s);
         assert_eq!(t.effective_class(ws, Some(sibling_id), false).map(|c| c.id), Some(sibling_id));
+    }
+
+    #[test]
+    fn a_request_over_its_limit_ranks_behind_every_class_and_behind_no_class() {
+        let (t, ..) = table();
+        assert_eq!(t.over_limit_rank(), 21);
+        assert_eq!(QosTable::default().over_limit_rank(), 1, "no class is priority 0 to an engine");
+        let mut ahead = QosTable::default();
+        let urgent = class(-5, "Urgent");
+        ahead.classes.insert(urgent.id, urgent);
+        assert_eq!(ahead.over_limit_rank(), 1);
+    }
+
+    #[test]
+    fn only_a_workspace_that_asks_for_it_uses_spare_capacity() {
+        let (asks, does_not) = (Uuid::new_v4(), Uuid::new_v4());
+        let t = QosTable { spare_capacity_workspaces: [asks].into(), ..Default::default() };
+        assert!(t.uses_spare_capacity(asks));
+        assert!(!t.uses_spare_capacity(does_not));
     }
 
     #[test]

@@ -365,7 +365,7 @@ pub async fn callback(
             return finish(
                 &state,
                 &flow,
-                &cfg.claims,
+                &cfg,
                 id_token
                     .claims(&verifier, &nonce)
                     .map_err(|e| OidcError::Verification(e.to_string()))?,
@@ -376,17 +376,18 @@ pub async fn callback(
         Err(e) => return Err(OidcError::Verification(e.to_string()).into()),
     };
 
-    finish(&state, &flow, &cfg.claims, claims, id_token.to_string()).await
+    finish(&state, &flow, &cfg, claims, id_token.to_string()).await
 }
 
 /// Provision the verified identity on the plane the login was started for.
 async fn finish(
     state: &Arc<AdminState>,
     flow: &FlowState,
-    mapping: &ClaimMapping,
+    cfg: &TenantOidc,
     claims: &crate::oidc::types::SsIdTokenClaims,
     id_token: String,
 ) -> Result<Json<CallbackResponse>, ApiError> {
+    let mapping = &cfg.claims;
     let all_claims = claim_map(claims);
     let email = login_address(&all_claims, &mapping.email_claim)?;
     let groups = all_claims.get(&mapping.groups_claim).cloned().unwrap_or_default();
@@ -396,6 +397,11 @@ async fn finish(
         mapping.allow_unverified_email,
     );
 
+    let sid = crate::oidc::identity::primary_sid(
+        &cfg.issuer,
+        claims.additional_claims().0.get(crate::oidc::identity::PRIMARY_SID_CLAIM),
+    )?;
+
     let mut db = TenantConn::acquire(&state.db, TenantId::from_credential(flow.tenant_id))
         .await
         .map_err(|e| {
@@ -403,6 +409,9 @@ async fn finish(
             ApiError::service_unavailable("internal error")
         })?;
 
+    // Before the account is read: a sign-out or an unlink from here on is later
+    // than the session, and so ends it.
+    let signed_in_at = chrono::Utc::now();
     match flow.plane {
         Plane::Portal => {
             let display_name = claims
@@ -415,6 +424,14 @@ async fn finish(
                 &email,
                 display_name.as_deref(),
                 &all_claims,
+                Some(crate::oidc::identity::PortalSubject {
+                    person: crate::oidc::identity::PersonId {
+                        issuer: cfg.issuer.trim_end_matches('/'),
+                        subject: claims.subject(),
+                        sid: sid.as_deref(),
+                    },
+                    client_id: &cfg.client_id,
+                }),
                 assurance,
             )
             .await?;
@@ -422,6 +439,7 @@ async fn finish(
                 &user.id,
                 &user.email,
                 flow.tenant_id,
+                signed_in_at,
             )?;
             tracing::info!(email = %user.email, tenant = %flow.tenant_slug, "oidc login: portal");
             Ok(Json(CallbackResponse {
@@ -441,6 +459,7 @@ async fn finish(
                 email: email.clone(),
                 assurance,
                 subject: claims.subject().to_string(),
+                sid,
                 issuer: flow.issuer.clone(),
                 groups,
             };
@@ -451,7 +470,7 @@ async fn finish(
                 &identity.console(),
             )
             .await?;
-            let token = crate::routes::admin_auth::generate_session_jwt(&account, flow.tenant_id)?;
+            let token = crate::routes::admin_auth::generate_session_jwt(&account, flow.tenant_id, signed_in_at)?;
             tracing::info!(email = %account.email, tenant = %flow.tenant_slug, "oidc login: console");
             Ok(Json(CallbackResponse {
                 plane: "admin".to_string(),

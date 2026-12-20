@@ -1460,7 +1460,7 @@ mod tests {
             AuditRecord {
                 request_id: uuid::Uuid::new_v4(),
                 tenant_id: tenant,
-                request_memory: Some(streamscope_core::proxy::request_memory::shared(hold)),
+                request_memory: Some(streamscope_core::proxy::request_memory::shared(hold, None)),
                 ..Default::default()
             }
         };

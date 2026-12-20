@@ -8,24 +8,27 @@
 // is being viewed. Nothing here can widen a member's scope.
 
 import type { paths } from '#lib/generated/api-types.js';
-import type { AuditLogRow, ConversationResponse, CrossSessionIssue, LinkedSessionsResponse, SessionSummary } from '#lib/api-types.js';
+import type { AuditLogRow, ConversationResponse, CrossSessionIssue, LinkedSessionsResponse, RunSummary, SessionSummary } from '#lib/api-types.js';
 import type { components } from '#lib/generated/api-types.js';
 import { adminApi } from '#lib/api-client.js';
 import { portalApi } from '#lib/portal-client.js';
 import { fetchAllPages } from '#lib/api-helpers.js';
 import type { ExportLevel } from '#lib/sessionExport.js';
-import { AUDIT_FILTER_KEYS, CONSOLE_ONLY_AUDIT_KEYS, SESSIONS_FILTER_KEYS } from '#lib/deeplinks.js';
+import { AUDIT_FILTER_KEYS, CONSOLE_ONLY_AUDIT_KEYS, RUNS_FILTER_KEYS, SESSIONS_FILTER_KEYS } from '#lib/deeplinks.js';
 import { PERIOD_FILTER_DEFAULTS, consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
 
 type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
 
 type PortalAuditQuery = NonNullable<paths['/api/v1/portal/audit']['get']['parameters']['query']>;
+type PortalRunQuery = NonNullable<paths['/api/v1/portal/runs']['get']['parameters']['query']>;
 type PortalSessionQuery = NonNullable<paths['/api/v1/portal/sessions']['get']['parameters']['query']>;
 
 /** The audit filters both planes apply: the portal's query without its scope. */
 export type AuditFilterQuery = Omit<PortalAuditQuery, 'workspace_id'>;
 /** The session filters both planes apply: the portal's query without its scope. */
 export type SessionFilterQuery = Omit<PortalSessionQuery, 'workspace_id'>;
+/** The run filters both planes apply: the portal's query without its scope. */
+export type RunFilterQuery = Omit<PortalRunQuery, 'workspace_id'>;
 /** Which linked sessions a read returns beside the parent, on both planes. */
 type LinkedFilter = NonNullable<paths['/api/v1/admin/sessions/{session_id}/linked']['get']['parameters']['query']>;
 
@@ -63,12 +66,18 @@ export interface BrowsePlane {
   readonly auditKeys: readonly string[];
   /** URL filter keys of the Sessions view (scope keys included). */
   readonly sessionKeys: readonly string[];
+  /** URL filter keys of the Runs view (scope keys included). */
+  readonly runKeys: readonly string[];
   /** Default period, omitted from the URL. */
   readonly periodDefaults: Readonly<Record<string, string>>;
   /** Whether the period follows the viewer across the views (console only). */
   readonly persistPeriod: boolean;
   listAudit(q: AuditFilterQuery, scope: Record<string, string>): Promise<Answer<ListPage<AuditLogRow>>>;
   listSessions(q: SessionFilterQuery, scope: Record<string, string>): Promise<Answer<ListPage<SessionSummary>>>;
+  listRuns(q: RunFilterQuery, scope: Record<string, string>): Promise<Answer<ListPage<RunSummary>>>;
+  /** The sessions `run`'s requests went to, the oldest first, in the scope the
+   *  run was listed under. */
+  runSessions(run: RunSummary, scope: Record<string, string>, limit: number): Promise<Answer<ListPage<SessionSummary>>>;
   auditOptions(): Promise<AuditOptions>;
   /** app_id → display name: the Sessions list's one option. */
   apps(): Promise<Map<string, { name?: string }>>;
@@ -91,6 +100,13 @@ export interface BrowsePlane {
   filtersByUser(scope: Record<string, string>): boolean;
 }
 
+/** A run's own span as the window of a read: from its first request up to and
+ *  including its last one (an end is exclusive). */
+export const runSpan = (run: RunSummary) => ({
+  start: run.first_request_at,
+  end: new Date(Date.parse(run.last_request_at) + 1).toISOString(),
+});
+
 const blank = (v: string | undefined) => (v ? v : undefined);
 const ws = (workspaceId: string | undefined) => (workspaceId ? { workspace_id: workspaceId } : {});
 /** The portal's teammate filter, sent only in a team view (the server ignores
@@ -109,6 +125,7 @@ export const consolePlane: BrowsePlane = {
   scopeKeys: CONSOLE_SCOPE_KEYS,
   auditKeys: AUDIT_FILTER_KEYS,
   sessionKeys: SESSIONS_FILTER_KEYS,
+  runKeys: RUNS_FILTER_KEYS,
   periodDefaults: PERIOD_FILTER_DEFAULTS,
   persistPeriod: true,
   listAudit: (q, scope) =>
@@ -132,6 +149,29 @@ export const consolePlane: BrowsePlane = {
           user_email: blank(scope.user_email),
           user_id: blank(scope.user_id),
           ...workspaceIdsQuery(scope.workspace_ids ?? '', consoleScope.workspaces), // workspace-reload-ok: called only from the browse components' usePeriodicLoad loaders
+        },
+      },
+    }),
+  listRuns: (q, scope) =>
+    adminApi.GET('/api/v1/admin/runs', {
+      params: {
+        query: {
+          ...q,
+          user_email: blank(scope.user_email),
+          user_id: blank(scope.user_id),
+          ...workspaceIdsQuery(scope.workspace_ids ?? '', consoleScope.workspaces), // workspace-reload-ok: called only from the browse components' usePeriodicLoad loaders
+        },
+      },
+    }),
+  runSessions: (run, scope, limit) =>
+    adminApi.GET('/api/v1/admin/runs/{run_id}/sessions', {
+      params: {
+        path: { run_id: run.run_id },
+        query: {
+          user_id: run.user_id,
+          ...workspaceIdsQuery(scope.workspace_ids ?? '', consoleScope.workspaces), // workspace-reload-ok: called only for a row of a list loaded by usePeriodicLoad
+          ...runSpan(run),
+          limit,
         },
       },
     }),
@@ -187,6 +227,7 @@ export const portalPlane: BrowsePlane = {
   scopeKeys: PORTAL_SCOPE_KEYS,
   auditKeys: [...AUDIT_FILTER_KEYS.filter((k) => !CONSOLE_ONLY.has(k)), 'workspace_id'],
   sessionKeys: [...SESSIONS_FILTER_KEYS.filter((k) => !CONSOLE_ONLY.has(k)), 'workspace_id'],
+  runKeys: [...RUNS_FILTER_KEYS.filter((k) => !CONSOLE_ONLY.has(k)), 'workspace_id'],
   periodDefaults: { days: '7' },
   persistPeriod: false,
   listAudit: (q, scope) =>
@@ -196,6 +237,14 @@ export const portalPlane: BrowsePlane = {
   listSessions: (q, scope) =>
     portalApi.GET('/api/v1/portal/sessions', {
       params: { query: { ...q, ...ws(scope.workspace_id), user_email: teammate(scope) } },
+    }),
+  listRuns: (q, scope) =>
+    portalApi.GET('/api/v1/portal/runs', {
+      params: { query: { ...q, ...ws(scope.workspace_id), user_email: teammate(scope) } },
+    }),
+  runSessions: (run, scope, limit) =>
+    portalApi.GET('/api/v1/portal/runs/{run_id}/sessions', {
+      params: { path: { run_id: run.run_id }, query: { user_id: run.user_id, ...ws(scope.workspace_id), ...runSpan(run), limit } },
     }),
   async auditOptions() {
     const { data } = await portalApi.GET('/api/v1/portal/audit/filter-options', {});

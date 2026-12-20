@@ -51,6 +51,13 @@ describe('auditFilterFields', () => {
     expect(auditFilterFields({ upstream_server_id: id }, 'web', false).upstream_server_id).toBeUndefined();
   });
 
+  it('sends a run under every kind, hidden content or not', () => {
+    const run_id = '00000000-0000-4000-8000-000000000001';
+    for (const kind of ['all', 'llm', 'mcp', 'web', 'a2a'] as const) {
+      expect(auditFilterFields({ run_id }, kind, true).run_id, kind).toBe(run_id);
+    }
+  });
+
   it('refuses a cache value the API does not name', () => {
     expect(auditFilterFields({ cache: 'lookedup' }, 'llm', false).cache).toBeUndefined();
     expect(auditFilterFields({ cache: 'looked_up' }, 'llm', false).cache).toBe('looked_up');

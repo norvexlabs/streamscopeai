@@ -111,12 +111,12 @@ impl HiddenPages {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageFence {
     /// The Sessions page's own reads: the session list, a session's
-    /// conversation and its linked sessions.
+    /// conversation and its linked sessions, a run's sessions.
     Sessions,
     /// Conversation content, wherever it is opened from: a request's detail,
     /// its web calls, its media, its tool definitions.
     Content,
-    /// The Requests page's list.
+    /// The Requests page's list, and the runs its requests came from.
     Requests,
     /// The filter options both pages read; they carry no content.
     Options,
@@ -183,7 +183,7 @@ pub async fn options_fence(Extension(hidden): Extension<HiddenPages>, req: Reque
 /// The routes of [`PageFence::Sessions`] (`portal_sessions_router`).
 #[cfg(test)]
 pub(crate) const SESSIONS_ROUTES: &[&str] =
-    &["/sessions", "/sessions/{id}/conversation", "/sessions/{id}/linked", "/sessions/{id}/export"];
+    &["/sessions", "/sessions/{id}/conversation", "/sessions/{id}/linked", "/runs/{run_id}/sessions", "/sessions/{id}/export"];
 
 /// The routes of [`PageFence::Content`] (`portal_content_router`).
 #[cfg(test)]
@@ -196,7 +196,7 @@ pub(crate) const CONTENT_ROUTES: &[&str] = &[
 
 /// The routes of [`PageFence::Requests`] (`portal_requests_router`).
 #[cfg(test)]
-pub(crate) const REQUESTS_ROUTES: &[&str] = &["/audit"];
+pub(crate) const REQUESTS_ROUTES: &[&str] = &["/audit", "/runs"];
 
 /// The routes of [`PageFence::Options`] (`portal_activity_options_router`).
 #[cfg(test)]

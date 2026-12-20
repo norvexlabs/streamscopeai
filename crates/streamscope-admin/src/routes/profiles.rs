@@ -358,13 +358,13 @@ async fn copy_profile_content(
                    (tenant_id, rule_id, profile_id, seq, title, description, risk, phase, \
                     scope, conditions, action, priority, model_filter, app_filter, \
                     mcp_server_filter, a2a_agent_filter, enabled, framework_refs, forked_from, \
-                    is_builtin, suppressed) \
+                    is_builtin, suppressed, outside_sandbox_only) \
                  SELECT tenant_id, gen_random_uuid()::text, $3, \
                         (SELECT COALESCE(MAX(seq), 0) FROM tool_policy_rules WHERE tenant_id = $1) \
                           + 1024 * (row_number() OVER (ORDER BY seq, id))::bigint, \
                         title, description, risk, phase, scope, conditions, action, priority, \
                         model_filter, app_filter, mcp_server_filter, a2a_agent_filter, enabled, \
-                        framework_refs, NULL, false, false \
+                        framework_refs, NULL, false, false, outside_sandbox_only \
                  FROM tool_policy_rules \
                  WHERE tenant_id = $1 AND profile_id = $2 AND NOT suppressed",
             )

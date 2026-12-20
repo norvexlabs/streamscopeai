@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::api::sse::ApiVersion;
+use crate::middleware::rate_limit::LimitBucket;
 
 /// Which side of the request/response cycle emitted this badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -442,6 +443,12 @@ pub enum AuditBadge {
     /// around it.
     Spilled,
 
+    /// The caller was over a rate limit (`bucket`: whose) and the request was
+    /// sent all the same, on capacity nobody within their limit wanted: its
+    /// workspace uses spare capacity. Without it the row would look like a
+    /// limit that does not hold.
+    OverLimitAdmitted { bucket: LimitBucket },
+
     /// No price is known for the model this request used, so its recorded cost is
     /// a floor of zero rather than a real figure.
     ///
@@ -576,6 +583,7 @@ badge_codes! {
     CacheSemanticSkipped => "cache_semantic_skipped",
     Queued => "queued",
     Spilled => "spilled",
+    OverLimitAdmitted => "over_limit_admitted",
     Unpriced => "unpriced",
     Unattested => "unattested",
     ToolLoop => "tool_loop",
@@ -656,6 +664,7 @@ impl AuditBadge {
             Self::CacheSemanticSkipped { .. } => AuditBadgeCode::CacheSemanticSkipped,
             Self::Queued { .. } => AuditBadgeCode::Queued,
             Self::Spilled => AuditBadgeCode::Spilled,
+            Self::OverLimitAdmitted { .. } => AuditBadgeCode::OverLimitAdmitted,
             Self::Unpriced => AuditBadgeCode::Unpriced,
             Self::Unattested => AuditBadgeCode::Unattested,
             Self::ToolLoop { .. } => AuditBadgeCode::ToolLoop,
@@ -781,6 +790,7 @@ pub struct BadgeBuilder {
     /// Whether the request ended up on a replica other than the one it was
     /// routed to.
     spilled: bool,
+    over_limit_admitted: Option<LimitBucket>,
     unpriced: bool,
     /// The agent loop guard's finding (one per request).
     tool_loop: Option<AuditBadge>,
@@ -1015,6 +1025,9 @@ impl BadgeBuilder {
             }
             AuditBadge::Spilled => {
                 self.spilled = true;
+            }
+            AuditBadge::OverLimitAdmitted { bucket } => {
+                self.over_limit_admitted = Some(bucket);
             }
             AuditBadge::Unpriced => {
                 self.unpriced = true;
@@ -1407,6 +1420,9 @@ impl BadgeBuilder {
         if other.spilled {
             self.spilled = true;
         }
+        if let Some(bucket) = other.over_limit_admitted {
+            self.over_limit_admitted = Some(bucket);
+        }
         if let Some(tool_loop) = other.tool_loop {
             self.tool_loop = Some(tool_loop);
         }
@@ -1462,6 +1478,7 @@ impl BadgeBuilder {
             && self.cache_semantic_skipped.is_none()
             && self.queued_wait_ms.is_none()
             && !self.spilled
+            && self.over_limit_admitted.is_none()
             && !self.unpriced
             && self.tool_loop.is_none()
     }
@@ -1659,6 +1676,9 @@ impl BadgeBuilder {
         }
         if self.spilled {
             out.push(AuditBadge::Spilled);
+        }
+        if let Some(bucket) = self.over_limit_admitted {
+            out.push(AuditBadge::OverLimitAdmitted { bucket });
         }
         if self.unpriced {
             out.push(AuditBadge::Unpriced);
@@ -1981,6 +2001,7 @@ mod tests {
             AuditBadge::McpSamplingIntercepted => {}
             AuditBadge::Queued { .. } => {}
             AuditBadge::Spilled => {}
+            AuditBadge::OverLimitAdmitted { .. } => {}
             AuditBadge::Unpriced => {}
             AuditBadge::Unattested => {}
             AuditBadge::ToolLoop { .. } => {}
@@ -2125,6 +2146,7 @@ mod tests {
             },
             AuditBadge::Queued { wait_ms: 1_500 },
             AuditBadge::Spilled,
+            AuditBadge::OverLimitAdmitted { bucket: LimitBucket::Workspace },
             AuditBadge::Unpriced,
             AuditBadge::Unattested,
             AuditBadge::ToolLoop {
@@ -2483,6 +2505,7 @@ mod tests {
             cache_semantic_skipped: Some("embedding_failed".into()),
             queued_wait_ms: Some(1_234),
             spilled: true,
+            over_limit_admitted: Some(LimitBucket::Member),
             unpriced: true,
             tool_loop: Some(AuditBadge::ToolLoop {
                 streak: 3,

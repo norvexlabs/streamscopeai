@@ -47,6 +47,7 @@ export function auditFilterFields(v: FilterValues, kind: AuditKind, contentHidde
     has_guardrail: v.has_guardrail === 'true' ? true : undefined,
     app_id: v.app_id || undefined,
     app: v.app || undefined,
+    run_id: v.run_id || undefined,
     surface: when(['web'], v.surface),
     operation: when(['web'], v.operation),
     host: content(when(['web'], v.host)),

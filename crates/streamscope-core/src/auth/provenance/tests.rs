@@ -185,8 +185,8 @@ fn a_run_key_of_another_signer_or_past_its_end_is_refused() {
 }
 
 /// Through the doors the routes use, in both headers a client sends it in: a
-/// run key has three segments after its prefix, and is never read as an app
-/// connection's token.
+/// run key has three segments after its prefix, and is never read as an
+/// app's token.
 #[test]
 fn a_run_key_passes_every_door_that_also_takes_a_token() {
     let registry = registry(SandboxRequirement::Enforce, &[(PARENT, user(TENANT))]);
@@ -195,8 +195,9 @@ fn a_run_key_passes_every_door_that_also_takes_a_token() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(name, value.parse().unwrap());
         let credential = crate::auth::extract_api_token(&headers).unwrap();
-        for door in [crate::auth::idp::authenticate_proxy_or_idp, crate::auth::idp::authenticate_or_idp] {
-            let seen = door(&headers, &credential, &registry).map(|c| c.user.provenance);
+        assert!(!crate::auth::apps::carries_an_app_token(&headers, &credential), "{name}");
+        for door in [crate::auth::authenticate_proxy, crate::auth::authenticate] {
+            let seen = door(&credential, &registry).map(|c| c.user.provenance);
             assert_matches!(seen, Ok(Provenance::Run(_)), "{name}");
         }
     }

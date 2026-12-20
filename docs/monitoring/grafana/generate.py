@@ -369,6 +369,7 @@ def proxy_sections(cat):
         gauge(cat, P, "streamscope_proxy_dispatch_queue_depth", "Held now (queue depth)"),
         gauge(cat, P, "streamscope_proxy_dispatch_in_flight", "In flight at gated endpoints"),
         counter(cat, P, "streamscope_proxy_dispatch_held_total", "Requests held", per_replica=True),
+        counter(cat, P, "streamscope_proxy_dispatch_over_limit_total", "Over their limit, sent on spare capacity", per_replica=True),
         counter(cat, P, "streamscope_proxy_dispatch_refused_total", "Refusals by reason", label="reason", bars=True),
         latency(cat, P, WAIT, "Time at the gate, dispatched", extra=eq("outcome", "dispatched")),
         latency(cat, P, WAIT, "Time at the gate, refused", extra=eq("outcome", "refused")),

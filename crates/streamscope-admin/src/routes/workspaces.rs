@@ -164,6 +164,10 @@ pub struct Workspace {
     /// This workspace's share of a saturated model against the other
     /// workspaces backlogged on it (1–100; 1 is the default share).
     pub fairness_weight: i32,
+    /// What an LLM request over a rate limit does: `true` = it is served when
+    /// its model's server is managed by the gateway and has capacity nobody
+    /// within their limit wants; `false` = it is refused. Budgets refuse either way.
+    pub use_spare_capacity: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -244,6 +248,10 @@ pub struct UpdateWorkspaceRequest {
     /// unchanged.
     #[serde(default)]
     pub fairness_weight: Option<i32>,
+    /// Whether LLM requests over a rate limit use spare capacity instead of
+    /// being refused. Absent leaves it unchanged.
+    #[serde(default)]
+    pub use_spare_capacity: Option<bool>,
     /// Per-kind profile choices to apply. A map entry sets that kind's
     /// assignment three-state; a kind **absent** from the map is left unchanged.
     /// The target profile (for `profile`) must exist in this tenant and match the
@@ -512,6 +520,11 @@ pub struct WorkspaceLimitsOverview {
     pub tenant_default_loop_guard: LoopGuardSettings,
     /// False on the Agent workspace, which is never guarded.
     pub loop_guard_allowed: bool,
+    /// Chat models (aliases) the workspace's providers offer.
+    pub model_count: i64,
+    /// Of them, the ones a request over a rate limit can use spare capacity
+    /// on: served by at least one server the gateway manages.
+    pub spare_capacity_model_count: i64,
 }
 
 /// A workspace's agent loop guard: its own setting, and the tenant default it
@@ -802,29 +815,41 @@ pub async fn create_workspace(
             ApiError::internal("failed to create workspace")
         }
     };
-    // The workspace and its starting member limit land together.
     let mut tx = db.conn().begin().await.map_err(failed("begin"))?;
+    let rule = oidc_claim_name.as_deref().zip(oidc_claim_pattern.as_deref());
+    let ws = insert_standard_workspace(&mut tx, tenant_id, req.name.trim(), req.description.as_deref(), rule)
+        .await
+        .map_err(failed("insert"))?;
+    tx.commit().await.map_err(failed("commit"))?;
+
+    Ok((axum::http::StatusCode::CREATED, Json(ws)))
+}
+
+/// A new workspace and its starting member limit, which land together: the caller
+/// commits. `rule` is its claim name and pattern, checked by the caller.
+pub(crate) async fn insert_standard_workspace(
+    tx: &mut Scoped,
+    tenant_id: Uuid,
+    name: &str,
+    description: Option<&str>,
+    rule: Option<(&str, &str)>,
+) -> Result<Workspace, sqlx::Error> {
     let ws = sqlx::query_as::<_, Workspace>(
         "INSERT INTO workspaces (tenant_id, name, description, oidc_claim_name, oidc_claim_pattern, role) \
          VALUES ($1, $2, $3, $4, $5, 'standard') \
          RETURNING id, tenant_id, name, description, oidc_claim_name, oidc_claim_pattern, role, \
-                   member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, \
+                   member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, \
                    created_at, updated_at",
     )
     .bind(tenant_id)
-    .bind(req.name.trim())
-    .bind(&req.description)
-    .bind(oidc_claim_name)
-    .bind(oidc_claim_pattern)
+    .bind(name)
+    .bind(description)
+    .bind(rule.map(|(claim, _)| claim))
+    .bind(rule.map(|(_, pattern)| pattern))
     .fetch_one(&mut *tx)
-    .await
-    .map_err(failed("insert"))?;
-    write_member_defaults(&mut tx, tenant_id, ws.id, &new_workspace_member_defaults())
-        .await
-        .map_err(failed("member defaults"))?;
-    tx.commit().await.map_err(failed("commit"))?;
-
-    Ok((axum::http::StatusCode::CREATED, Json(ws)))
+    .await?;
+    write_member_defaults(tx, tenant_id, ws.id, &new_workspace_member_defaults()).await?;
+    Ok(ws)
 }
 
 #[utoipa::path(
@@ -845,7 +870,7 @@ pub async fn get_workspace(
 ) -> Result<Json<WorkspaceDetail>, ApiError> {
     let workspace = sqlx::query_as::<_, Workspace>(
         "SELECT id, tenant_id, name, description, oidc_claim_name, oidc_claim_pattern, role, \
-                member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, \
+                member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, \
                 created_at, updated_at \
          FROM workspaces WHERE id = $1",
     )
@@ -1052,10 +1077,11 @@ pub async fn update_workspace(
             counts_toward_tenant_budget = COALESCE($10, counts_toward_tenant_budget), \
             qos_class_id = CASE WHEN $11 THEN $12 ELSE qos_class_id END, \
             fairness_weight = COALESCE($13, fairness_weight), \
+            use_spare_capacity = COALESCE($14, use_spare_capacity), \
             updated_at = now() \
          WHERE id = $1 \
          RETURNING id, tenant_id, name, description, oidc_claim_name, oidc_claim_pattern, role, \
-                   member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, \
+                   member_visibility, counts_toward_tenant_budget, qos_class_id, fairness_weight, use_spare_capacity, \
                    created_at, updated_at",
     )
     .bind(id)
@@ -1071,6 +1097,7 @@ pub async fn update_workspace(
     .bind(req.qos_class_id.is_some())
     .bind(req.qos_class_id.flatten())
     .bind(req.fairness_weight)
+    .bind(req.use_spare_capacity)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -1222,15 +1249,21 @@ pub async fn delete_workspace(
     }
 
     // FK ON DELETE CASCADE removes members, access rows, rate limits, overrides,
-    // and api_keys bound to this workspace.
+    // and api_keys bound to this workspace. The MCP sign-ins its grants carried
+    // are not keys: they end here, with it.
+    let failed = |e: sqlx::Error| {
+        tracing::error!("delete workspace: {e}");
+        ApiError::internal("failed to delete workspace")
+    };
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
     sqlx::query("DELETE FROM workspaces WHERE id = $1")
         .bind(id)
-        .execute(db.conn())
+        .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            tracing::error!("delete workspace: {e}");
-            ApiError::internal("failed to delete workspace")
-        })?;
+        .map_err(failed)?;
+    super::mcp_oauth::revoke_orphaned_mcp_tokens(&mut tx, tenant_id).await?;
+    tx.commit().await.map_err(failed)?;
 
     Ok(Json(ActionResponse::ok().with_message("workspace deleted")))
 }
@@ -1425,7 +1458,7 @@ pub(crate) async fn remove_membership(
         .map_err(failed("membership"))?;
     // After the membership delete: the sweep revokes bearers whose grant the
     // deleted membership carried.
-    super::mcp_oauth::revoke_orphaned_mcp_tokens_conn(&mut *tx, tenant_id).await?;
+    super::mcp_oauth::revoke_orphaned_mcp_tokens(&mut *tx, tenant_id).await?;
     // Revoked, never deleted: the audit trail must keep resolving what the
     // keys did.
     let ended = sqlx::query(
@@ -1834,19 +1867,23 @@ pub async fn remove_mcp_server(
     axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
 ) -> Result<Json<ActionResponse>, ApiError> {
     workspace_role(&mut db, id).await?;
+    let failed = |e: sqlx::Error| {
+        tracing::error!("remove mcp server: {e}");
+        ApiError::internal("failed to remove MCP server")
+    };
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
     sqlx::query("DELETE FROM workspace_mcp_access WHERE workspace_id = $1 AND virtual_server_id = $2")
         .bind(id)
         .bind(server_id)
-        .execute(db.conn())
+        .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            tracing::error!("remove mcp server: {e}");
-            ApiError::internal("failed to remove MCP server")
-        })?;
+        .map_err(failed)?;
     // The next config body cuts the `sk-` keys; only revocation withdraws an
     // OAuth bearer, which otherwise renews for thirty days. Runs in this
     // request so the revoked jtis ride the same config body.
-    super::mcp_oauth::revoke_orphaned_mcp_tokens(&mut db).await?;
+    super::mcp_oauth::revoke_orphaned_mcp_tokens(&mut tx, tenant_id).await?;
+    tx.commit().await.map_err(failed)?;
     audit_sink.set(
         serde_json::json!({ "workspace_id": id, "virtual_server_id": server_id }),
         serde_json::Value::Null,
@@ -2758,7 +2795,11 @@ pub(crate) async fn limits_overview(
     .fetch_one(db.conn())
     .await
     .map_err(internal)?;
+    let (model_count, spare_capacity_model_count) =
+        crate::limits::spare_capacity_reach(db.conn(), id).await.map_err(internal)?;
     Ok(WorkspaceLimitsOverview {
+        model_count,
+        spare_capacity_model_count,
         pool,
         tenant_default_daily_budget: default.daily,
         tenant_default_monthly_budget: default.monthly,

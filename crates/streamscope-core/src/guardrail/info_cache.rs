@@ -469,10 +469,13 @@ mod tests {
     #[tokio::test]
     async fn a_first_read_outlives_a_cancelled_caller() {
         use axum::routing::get;
+        // Answers once the first caller is gone, however slow the machine is.
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let gone = cancelled.clone();
         let app = axum::Router::new().route(
             "/info",
-            get(|| async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            get(move || async move {
+                gone.notified().await;
                 axum::Json(serde_json::json!({
                     "model_type": {"classifier": {"id2label": {"0": "SAFE", "1": "INJECTION"}}},
                     "max_input_length": 512
@@ -485,6 +488,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.ok() });
         let client = reqwest::Client::new();
         assert!(tokio::time::timeout(Duration::from_millis(10), discover(&client, &url)).await.is_err());
+        cancelled.notify_one();
         let info = discover(&client, &url).await.expect("the read in flight lands");
         assert_eq!(info.max_input_tokens, 512);
     }

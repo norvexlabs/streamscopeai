@@ -613,7 +613,13 @@ mod tests {
         let root = Uuid::new_v4();
         let mut f = Fake::default();
         f.add(root, 500, 0, Vec::new());
-        let doc = async || collect(&mut f.clone(), root, ExportLevel::Full, Limits::DEFAULT, &permit()).await.expect("collects");
+        // One export time for all three: its text is shorter when its nanoseconds
+        // end in zeros.
+        let doc = async || {
+            let mut doc = collect(&mut f.clone(), root, ExportLevel::Full, Limits::DEFAULT, &permit()).await.expect("collects");
+            doc.exported_at = chrono::DateTime::UNIX_EPOCH;
+            doc
+        };
         let len = finish(doc().await, usize::MAX).expect("finishes").len();
         assert!(finish(doc().await, len).is_ok(), "exactly the limit is allowed");
         let over = finish(doc().await, len - 1).expect_err("one byte over is refused");

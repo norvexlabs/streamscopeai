@@ -198,6 +198,7 @@ pub const SYSTEM_ALLOWED_MUTATIONS: &[&str] = &[
     // Super-admin console account management
     "admin-accounts",
     "admin-accounts/{id}",
+    "admin-accounts/{id}/actions/unlink-sso",
     // Operator / super_admin automation principals (scope re-checked in the handler)
     "service-accounts",
     "service-accounts/{id}",
@@ -350,6 +351,7 @@ mod tests {
             "config/actions/test",
             "admin-accounts",
             "admin-accounts/{id}",
+            "admin-accounts/{id}/actions/unlink-sso",
             "service-accounts",
             "service-accounts/{id}/keys",
             "service-accounts/{id}/keys/{key_id}/actions/rotate",

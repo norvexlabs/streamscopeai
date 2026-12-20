@@ -390,52 +390,65 @@ pub async fn delete_oauth_client(
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
-    // Revoke the client's issued tokens before deleting the client row. The
-    // proxy rejects a token only when its `jti` is in the tenant's
-    // revoked-jti set — so without this a deleted client keeps working until
-    // natural token expiry (up to 30 days for a refresh token). Revoke first:
-    // if the DELETE below fails, the worst case is an over-revoked client the
-    // operator can retry — never a deleted client with live tokens.
+    // The tokens, the codes and the client row go in one transaction. The proxy
+    // rejects a token only when its `jti` is in the tenant's revoked-jti set, so
+    // a client deleted with live tokens would keep working until they expire (up
+    // to 30 days for a refresh token), and a code not yet exchanged is a claim
+    // on a fresh pair.
     //
     // A CIMD row's tokens can carry EITHER identity: the client may present
     // its `mco-` id or, since a published metadata URL is a `client_id` in its
     // own right, that URL. Revoking only the former would leave the client
     // running on tokens the operator believes they just killed.
-    sqlx::query(
-        r#"UPDATE oauth_issued_tokens
-              SET revoked_at = NOW(), revoked_by_user_id = $2
-            WHERE client_id IN (
-                    SELECT client_id FROM mcp_oauth_clients WHERE id = $1
-                    UNION ALL
-                    SELECT client_id_metadata_url FROM mcp_oauth_clients
-                     WHERE id = $1 AND client_id_metadata_url IS NOT NULL
-                  )
-              AND surface = 'mcp'
-              AND revoked_at IS NULL"#,
+    let failed = |e: sqlx::Error| {
+        tracing::error!("delete mcp_oauth_client: {e}");
+        ApiError::internal("failed to delete OAuth client")
+    };
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    hold_mcp_grants(&mut tx, tenant_id).await?;
+    let deleted: Option<(String, Option<String>)> = sqlx::query_as(
+        "DELETE FROM mcp_oauth_clients WHERE id = $1 RETURNING client_id, client_id_metadata_url",
     )
     .bind(id)
-    .bind(ctx.admin_account_id)
-    .execute(db.conn())
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| {
-        tracing::error!("delete mcp_oauth_client: revoke issued tokens: {e}");
-        ApiError::internal("failed to revoke the client's issued tokens")
-    })?;
-
-    let result = sqlx::query("DELETE FROM mcp_oauth_clients WHERE id = $1")
-        .bind(id)
-        .execute(db.conn())
-        .await
-        .map_err(|e| {
-            tracing::error!("delete mcp_oauth_client: {e}");
-            ApiError::internal("failed to delete OAuth client")
-        })?;
-    if result.rows_affected() == 0 {
-        return Err(
-            ApiError::not_found("OAuth client not found", ApiErrorCode::McpOauthClientNotFound)
-        );
+    .map_err(failed)?;
+    let Some((client_id, metadata_url)) = deleted else {
+        return Err(ApiError::not_found("OAuth client not found", ApiErrorCode::McpOauthClientNotFound));
+    };
+    for identity in std::iter::once(client_id).chain(metadata_url) {
+        withdraw_client(&mut tx, &identity, ctx.admin_account_id).await?;
     }
+    tx.commit().await.map_err(failed)?;
     Ok(Json(ActionResponse::ok()))
+}
+
+/// End everything a client holds under `client_id`: its tokens, access and
+/// refresh alike (a live refresh token would mint a fresh pair), and the codes
+/// it has not exchanged. Returns how many tokens were live. The caller holds
+/// the tenant's grants ([`hold_mcp_grants`]).
+async fn withdraw_client(tx: &mut Scoped, client_id: &str, by: Uuid) -> Result<u64, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("withdraw mcp client: {e}");
+        ApiError::internal("failed to revoke the client's tokens")
+    };
+    let revoked = sqlx::query(
+        "UPDATE oauth_issued_tokens SET revoked_at = NOW(), revoked_by_user_id = $2 \
+          WHERE surface = 'mcp' AND client_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(client_id)
+    .bind(by)
+    .execute(&mut *tx)
+    .await
+    .map_err(failed)?
+    .rows_affected();
+    sqlx::query("DELETE FROM oauth_authorization_codes WHERE client_id = $1 AND surface = 'mcp'")
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    Ok(revoked)
 }
 
 // ===========================================================================
@@ -554,43 +567,15 @@ pub async fn revoke_cimd_client(
         )
         .code(ApiErrorCode::McpOauthClientNotFound));
     }
-    // Retire every row of every chain this client holds, not just the live
-    // access tokens: leaving a refresh token alive lets the client mint a fresh
-    // pair on its next rotation and the revoke would appear to have done
-    // nothing. `retire_chain_on_reuse` handles one chain; this is the same
-    // reasoning applied to the whole client at once.
-    let revoked = sqlx::query(
-        r#"UPDATE oauth_issued_tokens
-              SET revoked_at = NOW(), revoked_by_user_id = $2
-            WHERE surface = 'mcp'
-              AND client_id = $1
-              AND revoked_at IS NULL"#,
-    )
-    .bind(&body.client_id)
-    .bind(ctx.admin_account_id)
-    .execute(db.conn())
-    .await
-    .map_err(|e| {
+    let failed = |e: sqlx::Error| {
         tracing::error!("revoke cimd client: {e}");
         ApiError::internal("failed to revoke the client's tokens")
-    })?
-    .rows_affected();
-
-    // An authorization code the client has not yet exchanged is a live claim on
-    // a fresh token pair. Leaving one behind bounds the revoke by the code TTL
-    // rather than making it immediate — the client redeems it seconds later and
-    // is back, having been reported cut off.
-    sqlx::query(
-        "DELETE FROM oauth_authorization_codes WHERE client_id = $1 AND surface = 'mcp'",
-    )
-    .bind(&body.client_id)
-    .execute(db.conn())
-    .await
-    .map_err(|e| {
-        tracing::error!("revoke cimd client: purge codes: {e}");
-        ApiError::internal("failed to revoke the client's tokens")
-    })?;
-
+    };
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    hold_mcp_grants(&mut tx, tenant_id).await?;
+    let revoked = withdraw_client(&mut tx, &body.client_id, ctx.admin_account_id).await?;
+    tx.commit().await.map_err(failed)?;
 
     // A summary, not the generic single-row snapshot: this client has no row of
     // its own — that absence is the whole reason this surface exists — so there
@@ -907,7 +892,7 @@ pub async fn list_issued_tokens(
     tag = "MCP OAuth",
     params(("jti" = Uuid, Path, description = "Token JTI")),
     responses(
-        (status = 200, description = "Revoked", body = ActionResponse),
+        (status = 200, description = "Revoked, with every other token of the same sign-in", body = ActionResponse),
         (status = 404, description = "Not found", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -917,27 +902,40 @@ pub async fn revoke_issued_token(
     mut db: TenantConn,
     Path(jti): Path<Uuid>,
 ) -> Result<Json<ActionResponse>, ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("revoke mcp_issued_token: {e}");
+        ApiError::internal("failed to revoke token")
+    };
+    let gone = || ApiError::not_found("token not found or already revoked", ApiErrorCode::McpOauthTokenNotFound);
+    let mut tx = db.conn().begin().await.map_err(failed)?;
     // `surface = 'mcp'`: this endpoint owns the MCP-shaped tokens it lists, and
     // nothing else. A CLI login is revoked through its own surface, which knows
     // that revocation needs no config body change.
-    let result = sqlx::query(
-        r#"UPDATE oauth_issued_tokens
-           SET revoked_at = NOW(), revoked_by_user_id = $2
-           WHERE jti = $1 AND surface = 'mcp' AND revoked_at IS NULL"#,
+    let chain: Option<Uuid> = sqlx::query_scalar(
+        "SELECT login_chain FROM oauth_issued_tokens WHERE jti = $1 AND surface = 'mcp' AND revoked_at IS NULL",
     )
     .bind(jti)
-    .bind(ctx.admin_account_id)
-    .execute(db.conn())
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| {
-        tracing::error!("revoke mcp_issued_token: {e}");
-        ApiError::internal("failed to revoke token")
-    })?;
-    if result.rows_affected() == 0 {
-        return Err(
-            ApiError::not_found("token not found or already revoked", ApiErrorCode::McpOauthTokenNotFound),
-        );
+    .map_err(failed)?;
+    let chain = chain.ok_or_else(gone)?;
+    // The sign-in, not the one row (RFC 7009 § 2.1): its refresh token would make
+    // another. Under the chain's lock, as a refresh is, so none is missed.
+    super::cli_oauth::lock_login_chain(&mut tx, chain, "mcp revoke").await?;
+    super::cli_oauth::lock_chain_subject(&mut tx, chain).await?;
+    let revoked = sqlx::query(
+        "UPDATE oauth_issued_tokens SET revoked_at = NOW(), revoked_by_user_id = $2 \
+          WHERE login_chain = $1 AND surface = 'mcp' AND revoked_at IS NULL",
+    )
+    .bind(chain)
+    .bind(ctx.admin_account_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(failed)?;
+    if revoked.rows_affected() == 0 {
+        return Err(gone());
     }
+    tx.commit().await.map_err(failed)?;
     Ok(Json(ActionResponse::ok().with_message("token revoked")))
 }
 
@@ -1437,6 +1435,44 @@ struct McpVirtualServerStub {
     oauth_enabled: bool,
 }
 
+/// Taken by every transaction that issues an MCP code or token, until it ends.
+/// Shared, so two sign-ins never wait for each other.
+///
+/// **Invariant: once a withdrawal commits, nothing it withdrew is live.** A
+/// withdrawal retires the rows it can see, and a pair being issued is not one
+/// of them until its transaction commits; [`hold_mcp_grants`] waits for that,
+/// and whatever is issued after it reads the access as withdrawn.
+///
+/// Taken AFTER the chain, user and virtual-server locks and BEFORE any code or
+/// token row: its holder then waits for nothing a withdrawal may hold.
+async fn share_mcp_grants(tx: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1, hashtext($2::text))")
+        .bind(crate::leader::LOCK_MCP_GRANTS)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!("mcp grant: lock: {e}");
+            ApiError::internal("failed to issue the token")
+        })?;
+    Ok(())
+}
+
+/// The other side of [`share_mcp_grants`]: taken by every withdrawal of a client
+/// or of access (the end of one sign-in takes its chain's lock), in its transaction, before it looks for the rows to retire.
+async fn hold_mcp_grants(tx: &mut Scoped, tenant_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+        .bind(crate::leader::LOCK_MCP_GRANTS)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!("mcp withdrawal: lock: {e}");
+            ApiError::internal("failed to revoke MCP tokens")
+        })?;
+    Ok(())
+}
+
 /// Revoke every live MCP OAuth token whose access path no longer exists.
 ///
 /// Removing a workspace member, or a workspace's grant on a virtual server,
@@ -1451,20 +1487,15 @@ struct McpVirtualServerStub {
 /// its virtual server, which is the same question asked at mint time. Sweeping
 /// the whole tenant rather than the pair that changed is what makes it
 /// impossible to miss a case; the table holds only live grants.
+///
+/// On the transaction that removes the access, after the removal: the two
+/// commit or roll back together, and the lock orders them with a sign-in being
+/// issued ([`share_mcp_grants`]).
 pub(crate) async fn revoke_orphaned_mcp_tokens(
-    db: &mut TenantConn,
-) -> Result<u64, ApiError> {
-    let tenant_id = db.tenant_uuid();
-    revoke_orphaned_mcp_tokens_conn(db.conn(), tenant_id).await
-}
-
-/// [`revoke_orphaned_mcp_tokens`] on a connection the caller holds — for a path
-/// that removes access inside its own transaction, so the revocation commits
-/// or rolls back with the removal. The connection must be tenant-scoped.
-pub(crate) async fn revoke_orphaned_mcp_tokens_conn(
-    conn: &mut Scoped,
+    tx: &mut Scoped,
     tenant_id: Uuid,
 ) -> Result<u64, ApiError> {
+    hold_mcp_grants(tx, tenant_id).await?;
     let result = sqlx::query(
         r#"UPDATE oauth_issued_tokens t
               SET revoked_at = NOW()
@@ -1486,7 +1517,7 @@ pub(crate) async fn revoke_orphaned_mcp_tokens_conn(
                   )"#,
     )
     .bind(tenant_id)
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         tracing::error!("revoke_orphaned_mcp_tokens: {e}");
@@ -1824,6 +1855,24 @@ pub async fn authorize_approve(
         ApiError::internal("failed to issue authorization code")
     })?;
     super::oauth_common::hold_portal_session(&mut tx, &portal).await?;
+    hold_virtual_server(&mut tx, Some(vs.id)).await?;
+    share_mcp_grants(&mut tx, tenant_id).await?;
+    // Read again under the lock: a registered client deleted since it was
+    // resolved gets no code, as deleting it purged those it had.
+    if !looks_like_cimd_client_id(&client.client_id) {
+        let registered: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_oauth_clients WHERE client_id = $1)")
+                .bind(&client.client_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    tracing::error!("authorize_approve: client re-check: {e}");
+                    ApiError::internal("failed to issue authorization code")
+                })?;
+        if !registered {
+            return Err(ApiError::not_found("OAuth client not found", ApiErrorCode::McpOauthClientNotFound));
+        }
+    }
     sqlx::query(
         r#"INSERT INTO oauth_authorization_codes
                (code, tenant_id, surface, client_id, user_id, virtual_server_id,
@@ -2473,6 +2522,7 @@ async fn token_authorization_code(
         super::cli_oauth::lock_subject(&mut tx, user).await?;
         hold_virtual_server(&mut tx, server).await?;
     }
+    share_mcp_grants(&mut tx, tenant_id).await?;
 
     // Atomically consume the code in one statement so concurrent /token calls
     // can't both pass the "not yet consumed" check. The RETURNING clause
@@ -2741,6 +2791,7 @@ async fn token_refresh(
         }
         hold_virtual_server(&mut tx, server).await?;
     }
+    share_mcp_grants(&mut tx, token_tenant_id).await?;
     // Atomically revoke the presented refresh-jti — same race-safety pattern
     // as the authorization-code consume path. If RETURNING is empty, the
     // refresh was already used / revoked / never issued.

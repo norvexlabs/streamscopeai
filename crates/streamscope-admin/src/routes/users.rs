@@ -50,6 +50,19 @@ pub struct UpdateUserRequest {
     pub is_active: Option<bool>,
 }
 
+/// Whether a `users` row is linked as `identity::sign_in_by_address` reads it: a
+/// link made under another issuer is none, nor is one by subject as another client.
+/// A SID still holds the account when AD FS is only called something else now.
+macro_rules! sso_linked_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM tenant_auth_configs c WHERE c.tenant_id = users.tenant_id AND users.oidc_sub IS NOT NULL \
+           AND CASE WHEN users.oidc_sid IS NULL \
+                    THEN users.oidc_issuer = rtrim(c.oidc_issuer_url, '/') AND users.oidc_client_id = c.oidc_client_id \
+                    ELSE users.oidc_issuer = rtrim(c.oidc_issuer_url, '/') \
+                         OR lower(rtrim(c.oidc_issuer_url, '/')) LIKE '%/adfs' END) AS sso_linked"
+    };
+}
+
 #[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct UserResponse {
     pub id: Uuid,
@@ -58,6 +71,9 @@ pub struct UserResponse {
     pub tenant_id: Uuid,
     pub is_active: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Whether single sign-on has linked the account to one person at the identity
+    /// provider the organisation uses now. The first sign-in under its address links one that is not.
+    pub sso_linked: bool,
     /// Workspaces this user belongs to, with their per-workspace role. Populated
     /// by the list endpoint (one batched query, not per-row); empty on the
     /// single-row create/update responses. Lets the unified Accounts view render
@@ -203,6 +219,7 @@ pub async fn create_user(
             tenant_id,
             is_active: true,
             created_at: now,
+            sso_linked: false,
             workspaces: Vec::new(),
         }),
     ))
@@ -273,12 +290,12 @@ pub async fn list_users(
     })?;
 
     let mut rows = sqlx::query_as::<_, UserResponse>(
-        "SELECT id, email, display_name, tenant_id, is_active, created_at \
+        concat!("SELECT id, email, display_name, tenant_id, is_active, created_at, ", sso_linked_sql!(), " \
          FROM users \
          WHERE tenant_id = $1 \
            AND ($2::text IS NULL OR email ILIKE $2 OR display_name ILIKE $2) \
            AND ($5::bool IS NULL OR (auth_source IS NOT DISTINCT FROM 'service') = $5) \
-         ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+         ORDER BY created_at DESC LIMIT $3 OFFSET $4"),
     )
     .bind(tenant_id)
     .bind(&pattern)
@@ -358,7 +375,7 @@ pub async fn get_user(
     Path(id): Path<Uuid>,
 ) -> Result<Json<UserDetailResponse>, ApiError> {
     let row = sqlx::query_as::<_, UserResponse>(
-        "SELECT id, email, display_name, tenant_id, is_active, created_at FROM users WHERE id = $1"
+        concat!("SELECT id, email, display_name, tenant_id, is_active, created_at, ", sso_linked_sql!(), " FROM users WHERE id = $1")
     )
     .bind(id)
     .fetch_optional(db.conn())
@@ -476,8 +493,8 @@ pub async fn update_user(
     // propagated to the sibling console-admin row. The audit before/after diff
     // is captured generically by the audit middleware.
     let before = sqlx::query_as::<_, UserResponse>(
-        "SELECT id, email, display_name, tenant_id, is_active, created_at \
-         FROM users WHERE id = $1",
+        concat!("SELECT id, email, display_name, tenant_id, is_active, created_at, ", sso_linked_sql!(), " \
+         FROM users WHERE id = $1"),
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -489,12 +506,12 @@ pub async fn update_user(
 
 
     let row = sqlx::query_as::<_, UserResponse>(
-        r#"UPDATE users SET
+        concat!(r#"UPDATE users SET
             email = COALESCE($2, email),
             display_name = CASE WHEN $3 THEN $4 ELSE display_name END,
             is_active = COALESCE($5, is_active)
         WHERE id = $1
-        RETURNING id, email, display_name, tenant_id, is_active, created_at"#,
+        RETURNING id, email, display_name, tenant_id, is_active, created_at, "#, sso_linked_sql!()),
     )
     .bind(id)
     .bind(req.email.as_deref())
@@ -518,7 +535,7 @@ pub async fn update_user(
     if let Some(b) = &before
         && b.email != row.email
     {
-        super::admin_auth::sync_email_rename(&mut tx, row.tenant_id, &b.email, &row.email).await?;
+        super::admin_auth::sync_email_rename(&mut tx, row.tenant_id, &b.email, &row.email, super::admin_auth::LoginPlane::Portal).await?;
     }
 
     // Synced password (one identity ⇒ one credential): the one writer of both
@@ -609,7 +626,10 @@ pub async fn sign_out_user(
         ApiError::internal("failed to sign the user out")
     };
     let mut tx = db.conn().begin().await.map_err(failed)?;
-    let found: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+    // Held from here: the sign-ins are ended by address, which another
+    // administrator may be changing.
+    super::admin_auth::lock_tenant_admins(&mut tx, tenant_id).await?;
+    let found: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
@@ -621,6 +641,49 @@ pub async fn sign_out_user(
     super::admin_auth::end_sign_ins(&mut tx, tenant_id, &email).await?;
     tx.commit().await.map_err(failed)?;
     Ok(Json(ActionResponse::ok().with_message("Signed out everywhere.")))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/users/{id}/actions/unlink-sso",
+    tag = "Users",
+    params(("id" = Uuid, Path, description = "User ID")),
+    responses(
+        (status = 200, description = "Unlinked, with the console account of the same address, and their sign-ins ended: the next single sign-on under the address links them", body = ActionResponse),
+        (status = 400, description = "A service account has no sign-in, or the last active admin of an organisation on single sign-on", body = ApiErrorResponse),
+        (status = 404, description = "User not found", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn unlink_sso(
+    mut db: TenantConn,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ActionResponse>, ApiError> {
+    let tenant_id = db.tenant_uuid();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("unlink sso: {e}");
+        ApiError::internal("failed to update user")
+    };
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    // Held from here, as in [`sign_out_user`].
+    super::admin_auth::lock_tenant_admins(&mut tx, tenant_id).await?;
+    let found: Option<(String, bool)> =
+        sqlx::query_as("SELECT email, auth_source IS NOT DISTINCT FROM 'service' FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(failed)?;
+    let Some((email, is_service)) = found else {
+        return Err(ApiError::not_found("user not found", ApiErrorCode::UserNotFound));
+    };
+    if is_service {
+        return Err(ApiError::bad_request("a service account has no sign-in").code(ApiErrorCode::ValidationFailed));
+    }
+    super::admin_auth::unlink_identity(&mut tx, tenant_id, &email).await?;
+    tx.commit().await.map_err(failed)?;
+    Ok(Json(ActionResponse::ok().with_message("The next sign-in under this address links the account.")))
 }
 
 #[utoipa::path(

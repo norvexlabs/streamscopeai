@@ -94,6 +94,28 @@ pub struct AuthConfigResponse {
     /// `client_id_metadata_url` at `/register` — closing the one path on which
     /// an unauthenticated caller can name a URL this deployment will fetch.
     pub mcp_oauth_cimd_enabled: bool,
+    /// How far the organisation's accounts are recognised by their Windows SID.
+    /// `null` unless people sign in with AD FS, the one provider that needs it.
+    pub primary_sid: Option<PrimarySidStatus>,
+}
+
+/// AD FS derives the subject it names a person by from their user name, so a new
+/// person given a former one's name cannot be told from them by it. The Windows
+/// SID can, once AD FS sends it (the `primarysid` claim).
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
+pub struct PrimarySidStatus {
+    /// Console and portal accounts a sign-in gave their SID. One that only an app has
+    /// linked is not among them: it says nothing of what the sign-in sends.
+    pub by_sid: i64,
+    /// Console and portal accounts still recognised by the subject. Each moves at
+    /// its person's next sign-in that carries the SID.
+    pub by_subject: i64,
+}
+
+/// Whether an issuer is AD FS's, as apps read it too.
+fn is_adfs_issuer(issuer: &str) -> bool {
+    use streamscope_core::auth::apps::ProviderKind;
+    ProviderKind::of_issuer(issuer) == Some(ProviderKind::Adfs)
 }
 
 /// Partial update. Absent leaves a field as stored; `null` clears a nullable
@@ -243,7 +265,31 @@ pub(crate) async fn get_auth_config(
             allowed_domains: None,
             mcp_oauth_delegate_to_oidc: false,
             mcp_oauth_cimd_enabled: true,
+            primary_sid: None,
         }));
+    };
+
+    let primary_sid = match r.oidc_issuer_url.as_deref() {
+        Some(issuer) if r.auth_mode == "oidc" && is_adfs_issuer(issuer) => Some(
+            sqlx::query_as::<_, PrimarySidStatus>(
+                // An app stores the SID as the subject too: no sign-in brought it.
+                "SELECT COUNT(*) FILTER (WHERE oidc_sid <> oidc_sub) AS by_sid, \
+                        COUNT(*) FILTER (WHERE oidc_sid IS NULL) AS by_subject \
+                 FROM (SELECT oidc_sid, oidc_sub FROM users WHERE tenant_id = current_tenant_id() \
+                         AND (oidc_sid IS NOT NULL OR oidc_issuer = rtrim($1, '/')) \
+                       UNION ALL \
+                       SELECT oidc_sid, oidc_sub FROM admin_accounts WHERE tenant_id = current_tenant_id()) a \
+                 WHERE oidc_sub <> ''",
+            )
+            .bind(issuer)
+            .fetch_one(db.conn())
+            .await
+            .map_err(|e| {
+                tracing::error!("get auth config accounts: {e}");
+                ApiError::internal("failed to get auth config")
+            })?,
+        ),
+        _ => None,
     };
 
     // Mask client secret (last 4 chars only).
@@ -264,6 +310,7 @@ pub(crate) async fn get_auth_config(
         allowed_domains: r.allowed_domains,
         mcp_oauth_delegate_to_oidc: r.mcp_oauth_delegate_to_oidc,
         mcp_oauth_cimd_enabled: r.mcp_oauth_cimd_enabled,
+        primary_sid,
     }))
 }
 
@@ -282,6 +329,7 @@ pub(crate) async fn get_auth_config(
     security(("bearer_auth" = []))
 )]
 pub(crate) async fn update_auth_config(
+    State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
     Json(req): Json<UpdateAuthConfigRequest>,
 ) -> Result<Json<AuthConfigResponse>, ApiError> {
@@ -439,6 +487,10 @@ pub(crate) async fn update_auth_config(
         tracing::error!("update auth config: {e}");
         ApiError::internal("failed to update auth config")
     })?;
+    crate::oidc::issuer_keys::forget_left_provider(&mut tx).await.map_err(|e| {
+        tracing::error!("update auth config app keys: {e}");
+        ApiError::internal("failed to update auth config")
+    })?;
     tx.commit().await.map_err(|e| {
         tracing::error!("update auth config commit: {e}");
         ApiError::internal("failed to update auth config")
@@ -449,6 +501,12 @@ pub(crate) async fn update_auth_config(
     // error for another minute and left wondering whether the fix took.
     if let Some(Some(issuer)) = req.oidc_issuer_url.as_ref() {
         crate::routes::oidc_rp::forget_provider_failure(issuer).await;
+    }
+    // Apps take the sign-in provider's tokens: read the new one's keys now rather
+    // than at the next round. In the background, as the save stands either way; a
+    // failure is recorded for the Apps page.
+    if req.oidc_issuer_url.is_some() || req.auth_mode.is_some() {
+        crate::routes::oidc_apps::refresh_in_background(&state, db.tenant_id());
     }
 
     // Note: password-only accounts are NOT auto-disabled on mode switch.

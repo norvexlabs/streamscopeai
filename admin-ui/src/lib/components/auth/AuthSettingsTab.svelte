@@ -280,6 +280,24 @@
               class="w-full px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-sm text-(--text-primary) font-mono" />
           </div>
         </div>
+        {#if authConfig?.primary_sid && authConfig.primary_sid.by_sid === 0}
+          <div class="mt-4 p-3 rounded-lg text-xs bg-(--warning)/10 text-(--text-primary)" data-testid="primary-sid-warning">
+            <strong class="text-(--warning)">AD FS does not send the Primary SID.</strong>
+            AD FS gives a new person who takes a former colleague's user name the same identifier, so that
+            person can open the former colleague's accounts. On the web API in AD FS, add a claim rule
+            <em>Pass Through or Filter an Incoming Claim</em> with the type <em>Primary SID</em>. Nothing changes here: each
+            account moves at its person's next sign-in. Remove the accounts of people who left: they never move.
+          </div>
+        {:else if authConfig?.primary_sid && authConfig.primary_sid.by_subject > 0}
+          <div class="mt-4 p-3 rounded-lg text-xs bg-(--warning)/10 text-(--text-primary)" data-testid="primary-sid-progress">
+            <strong class="text-(--warning)">
+              {authConfig.primary_sid.by_subject}
+              {authConfig.primary_sid.by_subject === 1 ? 'account does' : 'accounts do'} not use the Primary SID yet.
+            </strong>
+            Each moves at its person's next sign-in; {authConfig.primary_sid.by_sid} already did. Remove the accounts of
+            people who left: they never move, and a new person who gets the same user name can open them.
+          </div>
+        {/if}
         <label class="flex items-start gap-2 mt-4">
           <input type="checkbox" bind:checked={editAllowUnverifiedEmail} class="mt-0.5" />
           <span class="text-sm text-(--text-primary)">

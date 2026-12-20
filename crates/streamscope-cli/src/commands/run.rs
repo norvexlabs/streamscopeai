@@ -463,8 +463,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
 /// for.
 #[derive(Clone)]
 struct ParentKey {
-    /// The workspace and the key's id; `None` for a key the gateway did not
-    /// name (`STREAMSCOPE_GATEWAY_KEY`), which can have no run key.
+    /// The workspace and the key's id; `None` where no workspace is recorded,
+    /// and the key can have no run key.
     named: Option<(uuid::Uuid, uuid::Uuid)>,
     plaintext: String,
     /// The launched client's own. Not, where it runs on the developer's own
@@ -478,8 +478,11 @@ struct ParentKey {
 
 impl ParentKey {
     fn of(ws: &crate::state::WorkspaceManifest, client: &ManagedClient) -> Option<Self> {
+        // A client written with an out-of-band key (`STREAMSCOPE_GATEWAY_KEY`)
+        // records no id. `external_key_sha256` says nothing of this client: it
+        // is the workspace's, set by whichever tool was written last.
         let key = ws.keys.get(&client.key_id?).filter(|k| !k.forward_auth)?;
-        let named = ws.workspace_id.filter(|_| ws.external_key_sha256.is_none()).map(|w| (w, key.id));
+        let named = ws.workspace_id.map(|w| (w, key.id));
         Some(Self { named, plaintext: key.plaintext.clone(), own: true, models: client.provider_id.is_some() })
     }
 
@@ -1458,6 +1461,22 @@ mod tests {
         assert_eq!(ids("claude-code"), ["claude-code", "claude-finance"]);
         assert_eq!(ids("codex"), ["codex"]);
         assert!(ids("nothing").is_empty());
+    }
+
+    /// Another tool of the workspace written with an out-of-band key takes
+    /// nothing from this one: its key still has a run key. The other has none.
+    #[test]
+    fn a_tool_on_an_out_of_band_key_leaves_the_others_their_run_key() {
+        let (id, workspace) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let mut own = client("claude-code");
+        own["key_id"] = id.to_string().into();
+        let mut w = ws(vec![own, client("opencode")]);
+        w["workspace_id"] = workspace.to_string().into();
+        w["external_key_sha256"] = "digest".into();
+        w["keys"][id.to_string()] = serde_json::json!({ "id": id, "name": "k", "plaintext": "sk-x", "forward_auth": false });
+        let w: crate::state::WorkspaceManifest = serde_json::from_value(w).unwrap();
+        assert_eq!(ParentKey::of(&w, &w.clients[0]).unwrap().named, Some((workspace, id)));
+        assert!(ParentKey::of(&w, &w.clients[1]).is_none());
     }
 
     #[test]

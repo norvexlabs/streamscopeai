@@ -206,6 +206,23 @@ impl std::fmt::Debug for UpstreamTarget {
 }
 
 impl UpstreamTarget {
+    /// This target's replica as the dispatch gate is told of it, bounded or
+    /// not; `None` for a pass-through, which has no replica to name.
+    pub fn endpoint_bounds(&self) -> Option<super::dispatch_gate::GateEndpoint> {
+        self.endpoint_id.map(|id| super::dispatch_gate::GateEndpoint {
+            id,
+            max_in_flight: self.gate_max_in_flight,
+            waiting_threshold: self.gate_waiting_threshold,
+            adaptive: self.gate_adaptive,
+        })
+    }
+
+    /// The same, only where the gate bounds it: where the gateway decides who
+    /// is sent, and when.
+    pub fn gate_endpoint(&self) -> Option<super::dispatch_gate::GateEndpoint> {
+        self.endpoint_bounds().filter(|e| e.gated())
+    }
+
     /// The output-cap spelling this target reads, if it speaks Chat Completions.
     pub fn chat_cap_field(&self) -> crate::api::domain_request::ChatCapField {
         crate::api::domain_request::ChatCapField::for_upstream(&self.provider, self.transport, &self.url)

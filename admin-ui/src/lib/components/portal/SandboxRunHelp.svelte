@@ -3,6 +3,7 @@
   // reaches, the container's upkeep and the other options. Static text — no
   // workspace data. Examples name `<client>`, never a real client: one named
   // here may be disabled for the reader.
+  import Icon from '#lib/components/Icon.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
   type Row = { cmd?: string; text: string };
@@ -46,7 +47,7 @@
 </script>
 
 <details class="text-xs text-(--text-secondary)" data-testid="sandbox-run-help">
-  <summary class="cursor-pointer hover:text-(--text-primary) select-none">{m.portal_qs_run_help_summary()}</summary>
+  <summary class="cursor-pointer hover:text-(--text-primary) select-none"><span class="inline-flex items-center gap-1.5 align-middle"><Icon name="sandbox" size="sm" />{m.portal_qs_run_help_summary()}</span></summary>
   <div class="mt-2 space-y-3 pl-2 border-l-2 border-(--border)">
     <p>{m.portal_qs_run_help_intro()}</p>
     {#each sections as section, i (section.title)}

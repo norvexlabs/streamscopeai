@@ -203,6 +203,7 @@ export class UrlFilters<K extends string = string> {
 	private keys: readonly string[];
 	private defaults: Readonly<Partial<Record<K, string>>>;
 	private ready = $state(false);
+	private gone = false;
 	// Debounce handle so a typing user doesn't trigger one `goto()` per
 	// keystroke (200 ms idle window — long enough to coalesce typing,
 	// short enough to feel instant when the user pauses).
@@ -226,6 +227,13 @@ export class UrlFilters<K extends string = string> {
 			seed[k] = fromUrl ?? (defaults[k] ?? '');
 		}
 		this.values = seed;
+
+		// A view that is gone writes no URL: its load may still end, and flush,
+		// after a tab on the same path took its place.
+		$effect(() => () => {
+			this.gone = true;
+			if (this.flushTimer != null) clearTimeout(this.flushTimer);
+		});
 
 		// Push state → URL whenever any value changes (after arm()),
 		// debounced so per-keystroke binding doesn't fire one `goto()`
@@ -289,6 +297,7 @@ export class UrlFilters<K extends string = string> {
 	 *  Values matching their declared default are omitted to keep URLs
 	 *  short and consistent. Idempotent. */
 	private flush() {
+		if (this.gone) return;
 		const next = new URLSearchParams(page.url.search);
 		const defaults = this.defaults as Record<string, string | undefined>;
 		for (const k of this.keys) {
@@ -378,7 +387,8 @@ export function useAuditPeriod(
 	// the link on an empty list whenever that scope holds none of the linked
 	// rows — e.g. a remembered Agent-workspace filter over user/LLM traffic). The
 	// "a link wins on load" contract, enforced all-or-nothing per visit.
-	const urlIsBare = page.url.search === '';
+	// `tab` says which list is shown, never what it is filtered on.
+	const urlIsBare = [...page.url.searchParams.keys()].every((k) => k === 'tab');
 	if (urlIsBare) {
 		const saved = loadPersistedAuditFilters();
 		const patch: Record<string, string> = {};

@@ -27,6 +27,13 @@
 //! nature: it orders the requests this replica is holding right now, and merging
 //! that across the fleet would both lag and multiply the idle-return lift. Spend
 //! and quota stay on the fleet-convergent counters, which is where they belong.
+//!
+//! A request over its rate limit whose workspace uses spare capacity
+//! ([`GateRequest::over_limit`]) takes only what everyone within their limit
+//! leaves: it is released after every one of them that could take the same
+//! engine, whatever the classes; it gives its place up to any of them; it goes
+//! only to an engine whose room is known ([`Room::proven`]); and it waits for
+//! no engine of its own, so it never keeps one closed to anybody.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -112,6 +119,9 @@ pub struct GateRequest {
     pub class_id: Option<Uuid>,
     /// A sheddable class is refused instead of held.
     pub sheddable: bool,
+    /// The caller is over a rate limit and may use only spare capacity: behind
+    /// every request within its limit, and only where room is known.
+    pub over_limit: bool,
     /// The fairness identity: one user inside one workspace.
     pub scope: (Uuid, Uuid),
     /// The workspace's share of the pool (≥ 1).
@@ -130,7 +140,9 @@ pub struct GateRequest {
     /// arrival takes its place in the queue and the copy is refused
     /// [`GateRefusal::Superseded`]. A copy already dispatched, or waiting for
     /// another pool, is never touched. Per process: a re-send reaching another
-    /// replica finds nothing to replace. `None` replaces nothing.
+    /// replica finds nothing to replace. `None` replaces nothing. A request
+    /// over its limit replaces only a copy that is over it too: one within it was
+    /// counted, and keeps the place its caller is entitled to.
     pub resend_key: Option<[u8; 32]>,
 }
 
@@ -149,7 +161,7 @@ pub struct GateEndpoint {
 
 impl GateEndpoint {
     /// An endpoint that declares no bound, fixed or learned, is not gated.
-    fn gated(&self) -> bool {
+    pub fn gated(&self) -> bool {
         self.max_in_flight.is_some() || self.waiting_threshold.is_some() || self.adaptive
     }
 }
@@ -199,6 +211,8 @@ pub struct GateStats {
     /// Requests refused because the process was shutting down: never let in,
     /// or still waiting when the queues were cleared.
     pub shutting_down_total: u64,
+    /// Requests over their rate limit dispatched on spare capacity.
+    pub over_limit_total: u64,
     pub queue_depth: u64,
     pub in_flight: u64,
     /// The time each decided request spent at the gate, by
@@ -586,19 +600,47 @@ impl Drop for QueuedGuard<'_> {
     }
 }
 
-/// A waiter's place in the release order, lowest first: its class rank,
-/// whether it would miss its session's endpoint, its caller's weighted
-/// consumption, and its place in arrival order ([`Waiter::place`],
-/// [`Inner::next_release`]).
-type ReleaseOrder = (i32, bool, f64, u64);
+/// A waiter's place in the release order, lowest first: whether it is over its
+/// rate limit, its class rank, whether it would miss its session's endpoint,
+/// its caller's weighted consumption, and its place in arrival order
+/// ([`Waiter::place`], [`Inner::next_release`]).
+type ReleaseOrder = (bool, i32, bool, f64, u64);
 
-/// A waiter's place in the give-way order, highest first: its class rank, its
-/// caller's weighted consumption, and its place in arrival order
-/// ([`Inner::least_important_waiter`]).
-type GiveWayOrder = (i32, f64, u64);
+/// A waiter's place in the give-way order, highest first: whether it is over
+/// its rate limit, its class rank, its caller's weighted consumption, and its
+/// place in arrival order ([`Inner::least_important_waiter`]).
+type GiveWayOrder = (bool, i32, f64, u64);
+
+/// What a waiter that gave its place up was.
+struct GaveWay {
+    place: u64,
+    passed_over_at: Option<Instant>,
+    over_limit: bool,
+}
+
+/// What an endpoint has to give now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Room {
+    /// Nothing says it is full.
+    free: bool,
+    /// Something says it is not: an in-flight limit applies, or its engine
+    /// reported its own queue recently. Without either, `free` is only silence
+    /// — enough for a request within its limit, never for one over it.
+    proven: bool,
+}
+
+impl Room {
+    const NONE: Self = Self { free: false, proven: false };
+
+    fn serves(self, over_limit: bool) -> bool {
+        self.free && (self.proven || !over_limit)
+    }
+}
 
 /// One waiting request.
 struct Waiter {
+    /// [`GateRequest::over_limit`].
+    over_limit: bool,
     rank: i32,
     class_id: Option<Uuid>,
     scope: (Uuid, Uuid),
@@ -606,7 +648,8 @@ struct Waiter {
     order: Vec<Uuid>,
     /// The one its session prefers ([`GateRequest::preferred`]), when it is
     /// among them — where its earlier turns ran, and so where their prefix is
-    /// cached. `None`: it has no engine of its own to wait for.
+    /// cached. `None`: it has no engine of its own to wait for, as no waiter
+    /// over its limit has.
     preferred: Option<Uuid>,
     /// Until when it may still wait for its own engine rather than take another
     /// ([`affinity_ends`]).
@@ -645,10 +688,18 @@ impl Waiter {
             && self.passed_over_at.is_none_or(|t| now < t + AFFINITY_GRACE)
     }
 
+    /// The engines it may look at: `open` leaves out those a more important
+    /// waiter keeps for itself, which a waiter in the last stretch of its own
+    /// hold ([`affinity_ends`]) need not respect — unless it is over its limit:
+    /// that one never takes what a request within its limit turned down.
+    fn view<'a, T>(&self, now: Instant, open: &'a T, room: &'a T) -> &'a T {
+        if self.over_limit || now < self.affinity_ends { open } else { room }
+    }
+
     /// Where it would go now: its own engine when that has room, else the
     /// first in its routing order that does.
-    fn endpoint_in(&self, room: &HashMap<Uuid, bool>) -> Option<Uuid> {
-        let has_room = |id: &Uuid| room.get(id).copied().unwrap_or(false);
+    fn endpoint_in(&self, room: &HashMap<Uuid, Room>) -> Option<Uuid> {
+        let has_room = |id: &Uuid| room.get(id).is_some_and(|r| r.serves(self.over_limit));
         self.preferred.filter(has_room).or_else(|| self.order.iter().copied().find(has_room))
     }
 }
@@ -657,6 +708,14 @@ impl Waiter {
 /// give-way order and the pass-over test all read; never a different one.
 fn consumption(counters: &HashMap<(Uuid, Uuid), Counter>, scope: (Uuid, Uuid)) -> f64 {
     counters.get(&scope).map_or(0.0, |c| c.weighted)
+}
+
+/// The fairness account of what a user takes beyond their limit: apart from
+/// their own, so spare capacity used while nobody wanted it never puts their
+/// requests within the limit behind a colleague's — and orders the requests
+/// beyond a limit among themselves.
+fn over_limit_scope((workspace, user): (Uuid, Uuid)) -> (Uuid, Uuid) {
+    (workspace, Uuid::from_u128(!user.as_u128()))
 }
 
 /// What one user has consumed here, in weighted tokens.
@@ -714,6 +773,8 @@ struct Inner {
     queues: HashMap<Vec<Uuid>, Vec<Waiter>>,
     /// Weighted consumption per (workspace, user).
     counters: HashMap<(Uuid, Uuid), Counter>,
+    /// Which of them are [`over_limit_scope`] accounts. Cleared with them.
+    over_limit_accounts: std::collections::HashSet<(Uuid, Uuid)>,
     held: usize,
     seq: u64,
     shutting_down: bool,
@@ -746,6 +807,7 @@ pub struct DispatchGate {
     overloaded_total: AtomicU64,
     superseded_total: AtomicU64,
     shutting_down_total: AtomicU64,
+    over_limit_total: AtomicU64,
     /// The time at the gate of every request it decided on, by
     /// [`WaitOutcome`]: observed once, in [`DispatchGate::acquire`].
     wait: [WaitSeries; 2],
@@ -775,6 +837,7 @@ impl DispatchGate {
             overloaded_total: AtomicU64::new(0),
             superseded_total: AtomicU64::new(0),
             shutting_down_total: AtomicU64::new(0),
+            over_limit_total: AtomicU64::new(0),
             wait: Default::default(),
         }
     }
@@ -1014,6 +1077,7 @@ impl DispatchGate {
             overloaded_total: self.overloaded_total.load(Ordering::Relaxed),
             superseded_total: self.superseded_total.load(Ordering::Relaxed),
             shutting_down_total: self.shutting_down_total.load(Ordering::Relaxed),
+            over_limit_total: self.over_limit_total.load(Ordering::Relaxed),
             queue_depth: inner.held as u64,
             in_flight: inner.in_flight.values().map(|v| u64::from(*v)).sum(),
             wait: self.wait.each_ref().map(WaitSeries::read),
@@ -1081,14 +1145,22 @@ impl DispatchGate {
     /// time it was held before it (zero for one refused on arrival). A pool
     /// the gate does not manage decided nothing and is not observed; a request
     /// whose caller is dropped while held never comes back here, so its wait
-    /// is not observed either.
+    /// is not observed either. Nor is one over its rate limit, here or in the
+    /// refusal totals: that spare capacity ran out is the limit doing its work,
+    /// not a pool short of capacity, which is what these figures (and the
+    /// alerts on them) say.
     pub async fn acquire(
         self: &Arc<Self>,
-        req: GateRequest,
+        mut req: GateRequest,
     ) -> Result<GatePermit, Refused> {
+        let over_limit = req.over_limit;
+        if over_limit {
+            req.scope = over_limit_scope(req.scope);
+        }
         let decided = self.decide(req).await;
         match &decided {
             Ok(permit) if permit.gate.is_none() => {}
+            _ if over_limit => {}
             Ok(permit) => self.wait[WaitOutcome::Dispatched as usize].record(permit.waited),
             Err(refused) => self.wait[WaitOutcome::Refused as usize].record(refused.waited),
         }
@@ -1112,6 +1184,9 @@ impl DispatchGate {
         let (mut rx, seq, key) = {
             let mut inner = self.lock();
             inner.remember(&gated);
+            if req.over_limit {
+                inner.over_limit_accounts.insert(req.scope);
+            }
             // What the request costs its user when it goes out: the prompt, at
             // admission, so a long one is not free until its answer exists.
             let charge = f64::from(req.input_tokens) / f64::from(req.weight.max(1));
@@ -1124,13 +1199,15 @@ impl DispatchGate {
             let order: Vec<Uuid> = gated.iter().map(|e| e.id).collect();
             let mut queue_key = order.clone();
             queue_key.sort_unstable();
-            let preferred = req.preferred.filter(|p| order.contains(p));
             // Shutting down refuses what would have to WAIT, not what can go out
             // now: the replica stays in its load balancer's rotation for some
             // seconds after SIGTERM, and turning away requests it could serve
             // would make an ordinary rolling restart look like an outage. A
-            // sheddable class is refused instead of held.
-            let may_wait = !inner.shutting_down && !req.sheddable;
+            // sheddable class is refused instead of held, and so is a request
+            // over its limit where no engine's room is known.
+            let may_wait = !inner.shutting_down
+                && !req.sheddable
+                && (!req.over_limit || gated.iter().any(|e| inner.room_of(e).proven));
             // A copy of this request still waiting is one its client gave up
             // on: refused here, before anything is measured, so the re-send
             // takes its place rather than being refused for the room the copy
@@ -1138,12 +1215,13 @@ impl DispatchGate {
             let inherited = req
                 .resend_key
                 .filter(|_| may_wait)
-                .and_then(|k| inner.supersede(&queue_key, k, started.checked_sub(self.settings.resend_min_age)));
+                .and_then(|k| inner.supersede(&queue_key, k, started.checked_sub(self.settings.resend_min_age), req.over_limit));
             if inherited.is_some() {
                 self.superseded_total.fetch_add(1, Ordering::Relaxed);
             }
+            let preferred = req.preferred.filter(|p| !req.over_limit && order.contains(p));
 
-            let picked = inner.pick(&gated);
+            let picked = inner.pick(&gated, req.over_limit);
             // Every adaptive endpoint passed over was full: its window was
             // pressed against, which is what lets it grow — while its reading
             // is fresh. Unheard, the window is not what refused.
@@ -1171,7 +1249,7 @@ impl DispatchGate {
                 return Ok(self.permit(endpoint, &req, GateOutcome::Immediate, Duration::ZERO));
             }
             if picked.is_none() && !may_wait {
-                return Err(Refused::at_once(self.unwaited_refusal(inner.shutting_down)));
+                return Err(Refused::at_once(self.unwaited_refusal(&req, inner.shutting_down)));
             }
             // Two bounds, because one is not enough. The process-wide budget is
             // what stops the gateway holding more than it can afford; the
@@ -1190,7 +1268,9 @@ impl DispatchGate {
             // widened, sharing an endpoint with it), even when only the
             // process-wide budget is full: an endpoint is one tenant's, and a
             // class rank is that tenant's own number, so reaching further would
-            // let one tenant refuse another's requests.
+            // let one tenant refuse another's requests. A waiter over its
+            // limit is the exception: it holds only spare places, so it gives
+            // a process-wide one up to any request within its limit.
             //
             // When the pool's own share is what is full, only a waiter of that
             // pool makes room in it: one taken from an overlapping pool would
@@ -1210,16 +1290,17 @@ impl DispatchGate {
             let budget_full = may_wait && (pool_full || inner.held >= self.settings.max_held);
             inner.held += 1;
             inner.queues.entry(queue_key.clone()).or_default().push(Waiter {
+                over_limit: req.over_limit,
                 rank,
                 class_id: req.class_id,
                 scope: req.scope,
                 preferred: preferred.filter(|_| may_wait && !budget_full),
                 order,
                 affinity_ends: affinity_ends(started, ttl),
-                passed_over_at: inherited.and_then(|(_, passed_over_at)| passed_over_at),
+                passed_over_at: inherited.as_ref().and_then(|copy| copy.passed_over_at),
                 charge,
                 seq,
-                place: inherited.map_or(seq, |(place, _)| place),
+                place: inherited.as_ref().map_or(seq, |copy| copy.place),
                 resend_key: req.resend_key,
                 since: started,
                 tx,
@@ -1248,18 +1329,23 @@ impl DispatchGate {
             }
             if !may_wait {
                 leave(&mut inner);
-                return Err(Refused::at_once(self.unwaited_refusal(inner.shutting_down)));
+                return Err(Refused::at_once(self.unwaited_refusal(&req, inner.shutting_down)));
             }
             // Measured again: the pump may have released others and freed the
             // budget it was full of.
             let pool_full = inner.queues.get(&queue_key).map_or(0, |w| w.len().saturating_sub(1)) >= self.settings.max_held_per_pool;
             if budget_full && (pool_full || inner.held.saturating_sub(1) >= self.settings.max_held) {
-                self.overloaded_total.fetch_add(1, Ordering::Relaxed);
-                let Some((key, index)) = inner.least_important_waiter(&queue_key, pool_full, rank) else {
+                let refused = inner.least_important_waiter(&queue_key, pool_full, (req.over_limit, rank));
+                let Some((key, index)) = refused else {
+                    if !req.over_limit {
+                        self.overloaded_total.fetch_add(1, Ordering::Relaxed);
+                    }
                     leave(&mut inner);
                     return Err(Refused::at_once(GateRefusal::Overloaded));
                 };
-                inner.give_way(&key, index, GateRefusal::Overloaded);
+                if inner.give_way(&key, index, GateRefusal::Overloaded).is_some_and(|gone| !gone.over_limit) {
+                    self.overloaded_total.fetch_add(1, Ordering::Relaxed);
+                }
                 // Held now, it waits for its own engine as any held request
                 // does; the one refused may have been closing engines.
                 if let Some(w) = own_index(&inner).and_then(|i| inner.queues.get_mut(&queue_key)?.get_mut(i)) {
@@ -1331,7 +1417,9 @@ impl DispatchGate {
             _ = tokio::time::sleep(ttl) => {
                 queued.armed = false;
                 if self.forget_waiter(&queued.key, seq) {
-                    self.timeout_total.fetch_add(1, Ordering::Relaxed);
+                    if !req.over_limit {
+                        self.timeout_total.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Err(held(GateRefusal::Timeout));
                 }
                 match rx.await {
@@ -1345,13 +1433,49 @@ impl DispatchGate {
         }
     }
 
+    /// Whether a request over its limit could be dispatched or held on these
+    /// endpoints now. A quick answer before the gateway works on a request it
+    /// would refuse: [`Self::acquire`] decides, and may still refuse. A re-send
+    /// whose copy waits here ([`GateRequest::resend_key`]) takes its place.
+    pub fn has_spare_capacity(
+        &self,
+        endpoints: &[GateEndpoint],
+        rank: Option<i32>,
+        sheddable: bool,
+        resend_key: Option<[u8; 32]>,
+    ) -> bool {
+        let gated: Vec<GateEndpoint> = endpoints.iter().copied().filter(GateEndpoint::gated).collect();
+        let inner = self.lock();
+        if inner.pick(&gated, true).is_some() {
+            return true;
+        }
+        // A replica going away answers so itself: another one can take it now.
+        if inner.shutting_down && !gated.is_empty() {
+            return true;
+        }
+        if sheddable || !gated.iter().any(|e| inner.room_of(e).proven) {
+            return false;
+        }
+        let mut pool: Vec<Uuid> = gated.iter().map(|e| e.id).collect();
+        pool.sort_unstable();
+        let given_up_by = Instant::now().checked_sub(self.settings.resend_min_age);
+        if resend_key.is_some_and(|k| inner.waiting_copy(&pool, k, given_up_by, true).is_some()) {
+            return true;
+        }
+        let pool_full = inner.queues.get(&pool).map_or(0, Vec::len) >= self.settings.max_held_per_pool;
+        !(pool_full || inner.held >= self.settings.max_held)
+            || inner.least_important_waiter(&pool, pool_full, (true, rank.unwrap_or(0))).is_some()
+    }
+
     /// Why a request that may not wait is refused: the replica is shutting
     /// down, or its class is shed rather than held (counted).
-    fn unwaited_refusal(&self, shutting_down: bool) -> GateRefusal {
+    fn unwaited_refusal(&self, req: &GateRequest, shutting_down: bool) -> GateRefusal {
         if shutting_down {
             return self.shutting_down();
         }
-        self.shed_total.fetch_add(1, Ordering::Relaxed);
+        if !req.over_limit {
+            self.shed_total.fetch_add(1, Ordering::Relaxed);
+        }
         GateRefusal::Shed
     }
 
@@ -1368,6 +1492,9 @@ impl DispatchGate {
         outcome: GateOutcome,
         waited: Duration,
     ) -> GatePermit {
+        if req.over_limit {
+            self.over_limit_total.fetch_add(1, Ordering::Relaxed);
+        }
         GatePermit {
             gate: Some(self.clone()),
             endpoint,
@@ -1393,6 +1520,7 @@ impl DispatchGate {
         // is competing over any more.
         if inner.queues.is_empty() && inner.in_flight.values().all(|n| *n == 0) {
             inner.counters.clear();
+            inner.over_limit_accounts.clear();
         }
     }
 
@@ -1463,7 +1591,7 @@ impl DispatchGate {
                     inner.finish(endpoint, scope);
                 }
             }
-            room.insert(endpoint, inner.headroom_for_id(endpoint));
+            room.insert(endpoint, inner.room_for_id(endpoint));
         }
     }
 
@@ -1602,18 +1730,24 @@ impl Inner {
 
     /// The first endpoint with room for one more request, in routing order,
     /// and its position.
-    fn pick(&self, endpoints: &[GateEndpoint]) -> Option<(usize, Uuid)> {
-        endpoints.iter().position(|e| self.has_headroom(e)).map(|i| (i, endpoints[i].id))
+    fn pick(&self, endpoints: &[GateEndpoint], over_limit: bool) -> Option<(usize, Uuid)> {
+        endpoints.iter().position(|e| self.room_of(e).serves(over_limit)).map(|i| (i, endpoints[i].id))
     }
 
-    fn has_headroom(&self, e: &GateEndpoint) -> bool {
+    fn room_of(&self, e: &GateEndpoint) -> Room {
         let (max, threshold) = self.bounds_of(e);
-        if let Some(max) = self.limit_of(e.id, max)
-            && self.in_flight.get(&e.id).copied().unwrap_or(0) >= max
-        {
-            return false;
+        self.room_under(e.id, max, threshold)
+    }
+
+    /// What endpoint `id` has to give under its fixed limit (or ceiling) and
+    /// its queue bound.
+    fn room_under(&self, id: Uuid, max: Option<u32>, threshold: Option<u32>) -> Room {
+        let limit = self.limit_of(id, max);
+        let in_flight = self.in_flight.get(&id).copied().unwrap_or(0);
+        Room {
+            free: limit.is_none_or(|max| in_flight < max) && self.queue_ok(id, threshold),
+            proven: limit.is_some() || (threshold.is_some() && self.fresh(id)),
         }
-        self.queue_ok(e.id, threshold)
     }
 
     /// An endpoint's fixed limit (or ceiling) and queue bound: the
@@ -1781,7 +1915,7 @@ impl Inner {
 
     /// Charge a user, lifting an idle user to the floor first.
     fn charge_scope(&mut self, scope: (Uuid, Uuid), amount: f64) {
-        let floor = self.active_floor();
+        let floor = self.active_floor(self.over_limit_accounts.contains(&scope));
         let counter = self.counters.entry(scope).or_default();
         // With nobody working there is nothing to catch up to, and `floor` is
         // then infinite — lifting to it would put this user permanently out of
@@ -1806,31 +1940,40 @@ impl Inner {
     }
 
     /// The lowest counter among users with something in flight, or infinity
-    /// when none of them is working.
-    fn active_floor(&self) -> f64 {
+    /// when none of them is working. Accounts of use beyond a limit
+    /// (`over_limit`) and accounts of use within one level only their own kind:
+    /// across the two, either would move the order of the other.
+    fn active_floor(&self, over_limit: bool) -> f64 {
         self.counters
-            .values()
-            .filter(|c| c.active > 0)
-            .map(|c| c.weighted)
+            .iter()
+            .filter(|(scope, c)| c.active > 0 && self.over_limit_accounts.contains(*scope) == over_limit)
+            .map(|(_, c)| c.weighted)
             .fold(f64::INFINITY, f64::min)
     }
 
 
-    /// The waiter that gives way when a full budget admits a request of class
-    /// `rank` for `pool`: among the waiters of `pool` alone (`own_pool_only`,
-    /// when its share is what is full) or of every pool sharing an endpoint
-    /// with it, the least important class, then the caller who has consumed
-    /// the most, then the newest arrival — the release order without its
-    /// affinity tie-break, which depends on which engine frees next and so
-    /// says nothing yet. Only a waiter of a strictly less important class is a
-    /// candidate.
-    fn least_important_waiter(&self, pool: &[Uuid], own_pool_only: bool, rank: i32) -> Option<(Vec<Uuid>, usize)> {
+    /// The waiter that gives way when a full budget admits a request of
+    /// standing `(over its limit, class rank)` for `pool`: among the waiters of
+    /// `pool` alone (`own_pool_only`, when its share is what is full) or of
+    /// every pool sharing an endpoint with it, one over its limit first, then
+    /// the least important class, then the caller who has consumed the most,
+    /// then the newest arrival — the release order without its affinity
+    /// tie-break, which depends on which engine frees next and so says nothing
+    /// yet. Only a waiter of strictly lesser standing is a candidate. When the
+    /// process-wide budget is what is full and the request is within its
+    /// limit, a waiter over its limit is a candidate in any pool: the places
+    /// it holds are spare.
+    fn least_important_waiter(&self, pool: &[Uuid], own_pool_only: bool, standing: (bool, i32)) -> Option<(Vec<Uuid>, usize)> {
         let mut last: Option<(GiveWayOrder, &Vec<Uuid>, usize)> = None;
-        let eligible = |k: &Vec<Uuid>| if own_pool_only { k.as_slice() == pool } else { k.iter().any(|id| pool.contains(id)) };
-        for (key, waiters) in self.queues.iter().filter(|(k, _)| eligible(k)) {
+        for (key, waiters) in &self.queues {
+            let eligible = if own_pool_only { key.as_slice() == pool } else { key.iter().any(|id| pool.contains(id)) };
+            let spare_places = !own_pool_only && !standing.0;
             for (i, w) in waiters.iter().enumerate() {
-                let place = (w.rank, consumption(&self.counters, w.scope), w.place);
-                if w.rank > rank && last.is_none_or(|(p, ..)| place > p) {
+                if !(eligible || (spare_places && w.over_limit)) || (w.over_limit, w.rank) <= standing {
+                    continue;
+                }
+                let place = (w.over_limit, w.rank, consumption(&self.counters, w.scope), w.place);
+                if last.is_none_or(|(p, ..)| place > p) {
                     last = Some((place, key, i));
                 }
             }
@@ -1840,12 +1983,12 @@ impl Inner {
 
     /// Refuse a waiter to make room for another request: out of the queue,
     /// out of the hold budget, and told why.
-    /// Returns the place it held and when it was first passed over.
-    fn give_way(&mut self, key: &[Uuid], index: usize, refusal: GateRefusal) -> Option<(u64, Option<Instant>)> {
+    /// Returns what it was.
+    fn give_way(&mut self, key: &[Uuid], index: usize, refusal: GateRefusal) -> Option<GaveWay> {
         let waiter = self.take_waiter(key, index)?;
         // A caller already gone has nobody to tell.
         let _ = waiter.tx.send(Err(refusal));
-        Some((waiter.place, waiter.passed_over_at))
+        Some(GaveWay { place: waiter.place, passed_over_at: waiter.passed_over_at, over_limit: waiter.over_limit })
     }
 
     /// Refuse the waiting copy of a request sent again
@@ -1853,24 +1996,29 @@ impl Inner {
     /// `pool` — the re-send's own — no later than `joined_by`. Only there does
     /// the copy's place free the room the re-send takes; a copy waiting for
     /// another pool is another attempt. `None` for `joined_by` (the monotonic
-    /// clock is younger than the minimum age) matches nothing. Returns the copy's place
-    /// and when it was first passed over, for the re-send to keep.
-    fn supersede(&mut self, pool: &[Uuid], key: [u8; 32], joined_by: Option<Instant>) -> Option<(u64, Option<Instant>)> {
+    /// clock is younger than the minimum age) matches nothing. Returns what the
+    /// copy was, for the re-send to keep.
+    fn supersede(&mut self, pool: &[Uuid], key: [u8; 32], joined_by: Option<Instant>, over_limit: bool) -> Option<GaveWay> {
+        let index = self.waiting_copy(pool, key, joined_by, over_limit)?;
+        self.give_way(pool, index, GateRefusal::Superseded)
+    }
+
+    /// Where the copy [`Self::supersede`] would refuse waits in `pool`, for a
+    /// re-send of standing `over_limit`.
+    fn waiting_copy(&self, pool: &[Uuid], key: [u8; 32], joined_by: Option<Instant>, over_limit: bool) -> Option<usize> {
         let joined_by = joined_by?;
-        let index = self
-            .queues
+        self.queues
             .get(pool)?
             .iter()
-            .position(|w| w.resend_key == Some(key) && w.since <= joined_by)?;
-        self.give_way(pool, index, GateRefusal::Superseded)
+            .position(|w| w.resend_key == Some(key) && w.since <= joined_by && (w.over_limit || !over_limit))
     }
 
     /// Whether each endpoint a waiter names has room now. Room is a property
     /// of the endpoint, so it is read once per endpoint, not once per waiter.
-    fn room(&self) -> HashMap<Uuid, bool> {
+    fn room(&self) -> HashMap<Uuid, Room> {
         let mut room = HashMap::new();
         for id in self.queues.keys().flatten() {
-            room.entry(*id).or_insert_with(|| self.headroom_for_id(*id));
+            room.entry(*id).or_insert_with(|| self.room_for_id(*id));
         }
         room
     }
@@ -1894,7 +2042,8 @@ impl Inner {
     }
 
     /// The next waiter to release, and the endpoint it goes to, if any
-    /// endpoint has room for it: the most important class first; within it,
+    /// endpoint has room for it: a waiter within its rate limit before any
+    /// over it; then the most important class; within it,
     /// a waiter that would go to the endpoint its session prefers before one
     /// that would land on another engine's cold cache ([`Waiter::misses`]);
     /// then the user who has consumed the least.
@@ -1927,7 +2076,7 @@ impl Inner {
     fn next_release(
         &mut self,
         now: Instant,
-        room: &HashMap<Uuid, bool>,
+        room: &HashMap<Uuid, Room>,
         closed: &mut std::collections::HashSet<Uuid>,
     ) -> Option<(Vec<Uuid>, usize, Uuid)> {
         // Engines a more important waiter turned down in this pump (`closed`)
@@ -1936,9 +2085,9 @@ impl Inner {
         // engine must not run it out either. Each round closes at least one
         // more engine, so this ends.
         // Copied only once something is closed: most pumps close nothing.
-        let mut closed_view: Option<HashMap<Uuid, bool>> = (!closed.is_empty()).then(|| {
+        let mut closed_view: Option<HashMap<Uuid, Room>> = (!closed.is_empty()).then(|| {
             let mut open = room.clone();
-            open.extend(closed.iter().map(|id| (*id, false)));
+            open.extend(closed.iter().map(|id| (*id, Room::NONE)));
             open
         });
         loop {
@@ -1946,9 +2095,9 @@ impl Inner {
             let mut best: Option<(ReleaseOrder, &Vec<Uuid>, usize, Uuid)> = None;
             for (key, waiters) in &self.queues {
                 for (i, w) in waiters.iter().enumerate() {
-                    let view = if now < w.affinity_ends { open } else { room };
+                    let view = w.view(now, open, room);
                     let Some(endpoint) = w.endpoint_in(view) else { continue };
-                    let order = (w.rank, w.misses(endpoint, now), consumption(&self.counters, w.scope), w.place);
+                    let order = (w.over_limit, w.rank, w.misses(endpoint, now), consumption(&self.counters, w.scope), w.place);
                     if best.as_ref().is_none_or(|(b, ..)| order < *b) {
                         best = Some((order, key, i, endpoint));
                     }
@@ -1958,7 +2107,7 @@ impl Inner {
             // is a quarter of a million allocations per burst, every one of
             // them under the gate's own lock.
             let (winner, key, index, endpoint) = best.map(|(o, k, i, e)| (o, k.clone(), i, e))?;
-            if winner.1 {
+            if winner.2 {
                 let w = self.queues.get_mut(&key).and_then(|waiters| waiters.get_mut(index))?;
                 let since = *w.passed_over_at.get_or_insert(now);
                 let ends = (since + AFFINITY_GRACE).min(w.affinity_ends);
@@ -1973,7 +2122,7 @@ impl Inner {
                 let Inner { queues, grace_wake, .. } = self;
                 for w in queues.values_mut().flat_map(|waiters| waiters.iter_mut()) {
                     let Some(e) = w.endpoint_in(open) else { continue };
-                    if !closing.contains(&e) || now >= w.affinity_ends {
+                    if w.over_limit || !closing.contains(&e) || now >= w.affinity_ends {
                         continue;
                     }
                     if w.passed_over_at.is_none() && w.misses(e, now) {
@@ -1985,7 +2134,7 @@ impl Inner {
                 let view = closed_view.get_or_insert_with(|| room.clone());
                 for id in closing {
                     closed.insert(id);
-                    view.insert(id, false);
+                    view.insert(id, Room::NONE);
                 }
                 continue;
             }
@@ -2006,11 +2155,11 @@ impl Inner {
                 .flat_map(|(_, waiters)| waiters.iter_mut())
                 .filter(|w| w.passed_over_at.is_none());
             for w in candidates {
-                let view = if now < w.affinity_ends { open } else { room };
+                let view = w.view(now, open, room);
                 if w.endpoint_in(view) != Some(endpoint) || !w.misses(endpoint, now) {
                     continue;
                 }
-                if (w.rank, false, consumption(counters, w.scope), w.place) < winner {
+                if (w.over_limit, w.rank, false, consumption(counters, w.scope), w.place) < winner {
                     w.passed_over_at = Some(now);
                 }
             }
@@ -2022,11 +2171,8 @@ impl Inner {
     /// holds the endpoint's declared bounds. What the waiter declared is what
     /// admitted it to this queue, so the live in-flight count against the last
     /// known limit is what decides now.
-    fn headroom_for_id(&self, id: Uuid) -> bool {
-        let in_flight = self.in_flight.get(&id).copied().unwrap_or(0);
-        let limit = self.limit_of(id, self.limits.get(&id).copied());
-        self.queue_ok(id, self.thresholds.get(&id).copied())
-            && limit.is_none_or(|max| in_flight < max)
+    fn room_for_id(&self, id: Uuid) -> Room {
+        self.room_under(id, self.limits.get(&id).copied(), self.thresholds.get(&id).copied())
     }
 }
 
@@ -2046,6 +2192,7 @@ mod tests {
             rank: Some(rank),
             class_id: None,
             sheddable: false,
+            over_limit: false,
             scope,
             weight: 1,
             input_tokens: 0,
@@ -2767,6 +2914,222 @@ mod tests {
         background.pop().expect("one left").await.expect("task").expect("the oldest is still served");
     }
 
+    fn over(endpoints: &[GateEndpoint], rank: i32) -> GateRequest {
+        GateRequest { over_limit: true, ttl: Duration::from_secs(60), ..request(endpoints, user(), rank) }
+    }
+
+    fn spawn_over(gate: &Arc<DispatchGate>, endpoints: &[GateEndpoint], rank: i32) -> tokio::task::JoinHandle<Result<GatePermit, Refused>> {
+        let (gate, req) = (gate.clone(), over(endpoints, rank));
+        tokio::spawn(async move { gate.acquire(req).await })
+    }
+
+    #[tokio::test]
+    async fn a_request_over_its_limit_takes_a_free_slot_and_then_waits_behind_every_class() {
+        let gate = gate();
+        let ep = endpoint(1);
+        let busy = gate.acquire(over(&[ep], 0)).await.expect("a free slot");
+        assert_eq!(busy.outcome, GateOutcome::Immediate);
+        assert_eq!(gate.stats().over_limit_total, 1);
+
+        // The over-limit one is Interactive and came first; Background is not.
+        let beyond = spawn_over(&gate, &[ep], 0);
+        until_held(&gate, 1).await;
+        let background = spawn_acquire(&gate, &[ep], 20);
+        until_held(&gate, 2).await;
+        drop(busy);
+        let first = background.await.expect("task").expect("within its limit, first");
+        assert!(!beyond.is_finished());
+        drop(first);
+        assert_eq!(beyond.await.expect("task").expect("then the other").outcome, GateOutcome::Held);
+        assert_eq!(gate.stats().over_limit_total, 2, "counted as it is sent, never as it waits");
+    }
+
+    #[tokio::test]
+    async fn an_arrival_within_its_limit_goes_ahead_of_everyone_waiting_over_theirs() {
+        // The pool has a free slot only for the arrival: a waiter over its
+        // limit whose engine's room is unknown keeps the queue non-empty.
+        let gate = gate();
+        let unread = GateEndpoint { id: Uuid::new_v4(), max_in_flight: None, waiting_threshold: Some(0), adaptive: false };
+        let bounded = endpoint(1);
+        let busy = gate.acquire(request(&[bounded], user(), 0)).await.expect("dispatched");
+        let beyond = spawn_over(&gate, &[bounded, unread], 0);
+        until_held(&gate, 1).await;
+        let arrival = gate.acquire(GateRequest { preferred: None, ..request(&[unread], user(), 20) }).await.expect("sent");
+        assert_eq!((arrival.endpoint(), arrival.outcome), (Some(unread.id), GateOutcome::Immediate));
+        drop(busy);
+        assert_eq!(beyond.await.expect("task").expect("released").endpoint(), Some(bounded.id));
+    }
+
+    #[tokio::test]
+    async fn room_nobody_confirms_is_no_room_for_a_request_over_its_limit() {
+        // No in-flight limit, and the engine has never been heard: a request
+        // within its limit goes out, one over it is refused at once.
+        let gate = gate();
+        let ep = GateEndpoint { id: Uuid::new_v4(), max_in_flight: None, waiting_threshold: Some(2), adaptive: false };
+        drop(gate.acquire(request(&[ep], user(), 0)).await.expect("silence is not busy"));
+        assert!(!gate.has_spare_capacity(&[ep], Some(0), false, None));
+        let refused = gate.acquire(over(&[ep], 0)).await.unwrap_err();
+        assert_eq!(refused.waited, Duration::ZERO);
+        // Heard, it is served up to the bound and held past it.
+        let reading = |waiting, gate: &Arc<DispatchGate>| EndpointLoad {
+            ranks: 1, kv_capacity_tokens: None, waiting, running: None, kv_usage: None, read_at: Instant::now(),
+            mark: gate.dispatch_mark(ep.id), counters: Default::default(),
+        };
+        gate.record_load(ep.id, reading(0, &gate));
+        assert!(gate.has_spare_capacity(&[ep], Some(0), false, None));
+        drop(gate.acquire(over(&[ep], 0)).await.expect("the engine says it has room"));
+        gate.record_load(ep.id, reading(3, &gate));
+        let held = spawn_over(&gate, &[ep], 0);
+        until_held(&gate, 1).await;
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_drops_whoever_is_over_their_limit_first() {
+        let gate = Arc::new(DispatchGate::new(GateSettings { max_held: 8, max_held_per_pool: 2, ..GateSettings::default() }));
+        let ep = endpoint(1);
+        let _busy = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
+        let _background = hold(&gate, &[ep], 20, 1).await;
+        let beyond = spawn_over(&gate, &[ep], 0);
+        until_held(&gate, 2).await;
+        assert!(!gate.has_spare_capacity(&[ep], Some(0), false, None), "the queue is full of nobody it may displace");
+        assert_eq!(gate.acquire(over(&[ep], 0)).await.unwrap_err().reason, GateRefusal::Overloaded);
+        // Equal in class to the background waiter: it takes the other's place.
+        let _arrival = spawn_acquire(&gate, &[ep], 20);
+        assert_eq!(beyond.await.expect("task").unwrap_err().reason, GateRefusal::Overloaded);
+        assert_eq!(gate.stats().queue_depth, 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_over_its_limit_never_replaces_its_copy_within_it() {
+        let gate = resend_gate(GateSettings { max_held_per_pool: 2, ..GateSettings::default() });
+        let ep = endpoint(1);
+        let busy = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
+        let send = |over_limit, key| {
+            let (gate, req) = (gate.clone(), GateRequest { over_limit, ..resend(&[ep], user(), key, Duration::from_secs(60)) });
+            tokio::spawn(async move { gate.acquire(req).await })
+        };
+        let within = send(false, 7);
+        until_held(&gate, 1).await;
+        let beyond = send(true, 7);
+        until_held(&gate, 2).await;
+        assert_eq!(gate.stats().superseded_total, 0);
+        // The queue is full, but for the copy over the limit it would replace.
+        assert!(!gate.has_spare_capacity(&[ep], Some(0), false, None));
+        assert!(gate.has_spare_capacity(&[ep], Some(0), false, Some([7; 32])));
+        let again = send(true, 7);
+        assert_eq!(beyond.await.expect("task").unwrap_err().reason, GateRefusal::Superseded);
+        // A re-send within the limit replaces either, its own standing first.
+        let resent = send(false, 7);
+        assert_eq!(within.await.expect("task").unwrap_err().reason, GateRefusal::Superseded);
+        drop(busy);
+        drop(resent.await.expect("task").expect("first"));
+        again.await.expect("task").expect("then the one over the limit");
+    }
+
+    #[tokio::test]
+    async fn what_a_user_takes_beyond_the_limit_never_puts_them_behind_within_it() {
+        let gate = gate();
+        let (ep, other) = (endpoint(1), endpoint(1));
+        // Keeps the gate from going quiet, which would forget every account.
+        let _elsewhere = gate.acquire(request(&[other], user(), 0)).await.expect("dispatched");
+        let (dana, ben) = (user(), user());
+        drop(gate.acquire(GateRequest { input_tokens: 100, ..request(&[ep], ben, 0) }).await.expect("ben"));
+        let extra = gate.acquire(GateRequest { scope: dana, input_tokens: 10_000, ..over(&[ep], 0) }).await.expect("spare");
+        extra.charge_output(10_000);
+        // The slot is busy with Dana's extra; Ben waits first, then Dana.
+        let wait = |scope| {
+            let (gate, req) = (gate.clone(), GateRequest { ttl: Duration::from_secs(60), ..request(&[ep], scope, 0) });
+            tokio::spawn(async move { gate.acquire(req).await })
+        };
+        let ben_waits = wait(ben);
+        until_held(&gate, 1).await;
+        let dana_waits = wait(dana);
+        until_held(&gate, 2).await;
+        drop(extra);
+        let first = dana_waits.await.expect("task").expect("she has used less within her limit");
+        assert!(!ben_waits.is_finished());
+        drop(first);
+        ben_waits.await.expect("task").expect("then ben");
+    }
+
+    #[tokio::test]
+    async fn use_beyond_a_limit_and_use_within_one_never_level_each_other() {
+        let gate = gate();
+        let ep = endpoint(8);
+        let used = |scope| gate.lock().counters.get(&scope).map(|c| c.weighted);
+        let ask = |scope, input_tokens, over_limit| {
+            gate.acquire(GateRequest { scope, input_tokens, over_limit, ..request(&[ep], user(), 0) })
+        };
+        let (dana, alice, ben) = (user(), user(), user());
+        // A cheap one beyond the limit runs beside Alice's heavy work.
+        let _cheap = ask(dana, 10, true).await.expect("spare");
+        let alices = ask(alice, 50_000, false).await.expect("alice");
+        assert_eq!(used(alice), Some(50_000.0), "not lifted to, nor from, the other kind");
+        let _bens = ask(ben, 1, false).await.expect("ben");
+        assert_eq!(used(ben), Some(50_001.0), "level with who works within the limit");
+        // And Dana's own account within the limit follows Alice's, not hers beyond.
+        drop(alices);
+        let _danas = ask(dana, 1, false).await.expect("dana");
+        assert_eq!(used(dana), Some(50_002.0));
+        assert_eq!(used(over_limit_scope(dana)), Some(10.0));
+    }
+
+    #[tokio::test]
+    async fn a_request_over_its_limit_is_in_no_figure_of_a_pool_short_of_capacity() {
+        let gate = Arc::new(DispatchGate::new(GateSettings { max_held_per_pool: 1, ..GateSettings::default() }));
+        let ep = endpoint(1);
+        let _busy = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
+        let before = gate.stats();
+        // Timed out, shed, refused by a full queue, and giving its place up.
+        assert!(gate.acquire(GateRequest { ttl: Duration::from_millis(20), ..over(&[ep], 0) }).await.is_err());
+        assert!(gate.acquire(GateRequest { sheddable: true, ..over(&[ep], 0) }).await.is_err());
+        let waiting = spawn_over(&gate, &[ep], 0);
+        until_held(&gate, 1).await;
+        assert!(gate.acquire(over(&[ep], 0)).await.is_err());
+        let _within = spawn_acquire(&gate, &[ep], 0);
+        assert!(waiting.await.expect("task").is_err());
+        let after = gate.stats();
+        assert_eq!(
+            (after.shed_total, after.timeout_total, after.overloaded_total, after.wait),
+            (before.shed_total, before.timeout_total, before.overloaded_total, before.wait)
+        );
+        // Positive control: within the limit, each counts.
+        assert!(gate.acquire(request(&[ep], user(), 0)).await.is_err());
+        assert_eq!(gate.stats().overloaded_total, before.overloaded_total + 1);
+    }
+
+    #[tokio::test]
+    async fn a_full_gateway_takes_a_place_held_over_a_limit_from_any_pool() {
+        // The process-wide budget is full of requests over their limit on
+        // engine A. One within its limit, for engine B, takes a place there;
+        // another over its limit does not.
+        let gate = Arc::new(DispatchGate::new(GateSettings { max_held: 1, max_held_per_pool: 8, ..GateSettings::default() }));
+        let (a, b) = (endpoint(1), endpoint(1));
+        let _busy_a = gate.acquire(request(&[a], user(), 0)).await.expect("dispatched");
+        let _busy_b = gate.acquire(request(&[b], user(), 0)).await.expect("dispatched");
+        let beyond = spawn_over(&gate, &[a], 0);
+        until_held(&gate, 1).await;
+        assert_eq!(gate.acquire(over(&[b], 0)).await.unwrap_err().reason, GateRefusal::Overloaded);
+        let _within = spawn_acquire(&gate, &[b], 20);
+        assert_eq!(beyond.await.expect("task").unwrap_err().reason, GateRefusal::Overloaded);
+        assert_eq!(gate.stats().queue_depth, 1);
+    }
+
+    #[tokio::test]
+    async fn the_quick_answer_agrees_with_the_gate_on_a_sheddable_class_and_a_free_slot() {
+        let gate = gate();
+        let ep = endpoint(1);
+        assert!(gate.has_spare_capacity(&[ep], Some(0), true, None));
+        let _busy = gate.acquire(request(&[ep], user(), 0)).await.expect("dispatched");
+        assert!(!gate.has_spare_capacity(&[ep], Some(0), true, None), "never held");
+        assert!(gate.has_spare_capacity(&[ep], Some(0), false, None), "held");
+        assert!(!gate.has_spare_capacity(&[], Some(0), false, None), "no gated target");
+        gate.begin_shutdown();
+        assert!(gate.has_spare_capacity(&[ep], Some(0), false, None), "the gate says it is shutting down");
+        assert_eq!(gate.acquire(over(&[ep], 0)).await.unwrap_err().reason, GateRefusal::ShuttingDown);
+    }
+
     #[tokio::test]
     async fn a_full_pool_refuses_the_waiter_fairness_would_serve_last() {
         // A heavy user's background flood fills the pool before a light user's
@@ -3132,6 +3495,7 @@ mod tests {
 
     fn waiter(rank: i32, scope: (Uuid, Uuid), order: &[Uuid], affinity_ends: Instant, seq: u64) -> Waiter {
         Waiter {
+            over_limit: false,
             rank,
             class_id: None,
             scope,
@@ -3373,6 +3737,43 @@ mod tests {
     }
 
     proptest! {
+        /// Whoever is over their limit never goes before someone within it
+        /// who could take an engine, whatever the classes, the wait or the
+        /// consumption; and never to an engine a waiter within its limit is
+        /// keeping for itself. NOT claimed: that one over its limit goes at all.
+        #[test]
+        fn nobody_over_their_limit_goes_before_anybody_within_it(
+            room in prop_oneof![Just((true, false)), Just((false, true)), Just((true, true))],
+            waiters in proptest::collection::vec(
+                (any::<bool>(), 0i32..3, any::<bool>(), 0u32..1000, any::<bool>(), any::<bool>()), 1..12),
+        ) {
+            let (mut inner, lo, hi) = two_endpoints(room.0, room.1);
+            let now = Instant::now() + Duration::from_secs(60);
+            let mut queue = Vec::new();
+            for (seq, (over, rank, on_lo, used, grace_over, last_stretch)) in waiters.iter().copied().enumerate() {
+                let scope = user();
+                consumed(&mut inner, scope, f64::from(used));
+                let order = if on_lo { [lo, hi] } else { [hi, lo] };
+                let ends = if last_stretch { now } else { now + Duration::from_secs(600) };
+                let mut w = waiter(rank, scope, &order, ends, seq as u64);
+                if over {
+                    w.over_limit = true;
+                    w.preferred = None;
+                } else if grace_over {
+                    w.passed_over_at = Some(now - AFFINITY_GRACE);
+                }
+                queue.push(w);
+            }
+            let within = queue.iter().filter(|w| !w.over_limit).count();
+            let everyone_over = within == 0;
+            inner.queues.insert(vec![lo, hi], queue);
+            match released(&mut inner, now) {
+                Some((index, _)) => prop_assert_eq!(inner.queues[&vec![lo, hi]][index].over_limit, everyone_over),
+                // Every engine with room is kept by somebody within the limit.
+                None => prop_assert!(!everyone_over),
+            }
+        }
+
         /// Whatever waits, on whatever engine: a release is of the most
         /// important class waiting, to an endpoint with room — its own when its
         /// own has room — and never sends a waiter away from its own engine
@@ -4020,7 +4421,7 @@ mod tests {
         other.charge_output(5_000);
 
         let scope = user();
-        let floor = gate.lock().active_floor();
+        let floor = gate.lock().active_floor(false);
         assert!(floor > 0.0, "the other caller has consumed something to come back to");
         {
             let mut inner = gate.lock();

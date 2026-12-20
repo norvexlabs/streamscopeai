@@ -543,6 +543,7 @@ pub fn render_gate_prometheus(
     // In `catalog::DISPATCH_REFUSAL_REASONS` order.
     let refused = [gate.shed_total, gate.timeout_total, gate.overloaded_total, gate.shutting_down_total, gate.superseded_total];
     labelled_values(buf, &c::PROXY_DISPATCH_REFUSED_TOTAL, "reason", &c::DISPATCH_REFUSAL_REASONS, &refused);
+    counter(buf, &c::PROXY_DISPATCH_OVER_LIMIT_TOTAL, gate.over_limit_total);
     gauge(buf, &c::PROXY_DISPATCH_QUEUE_DEPTH, gate.queue_depth);
     gauge(buf, &c::PROXY_DISPATCH_IN_FLIGHT, gate.in_flight);
     // Both outcomes on every scrape, an empty one at zero.

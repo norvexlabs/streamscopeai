@@ -616,7 +616,7 @@ async fn analyze_request(
     );
 
     let capture_diffs = ctx.config.content_logging_enabled;
-    let effective_tool_rules = ctx.config.effective_tool_rules(ctx.user.workspace_id);
+    let effective_tool_rules = ctx.config.effective_tool_rules(ctx.user.workspace_id, ctx.user.provenance);
     let effective_transforms = ctx.config.effective_transforms(ctx.user.workspace_id);
     let phase = crate::pipeline::run_request_phase(
         &mut api_request,

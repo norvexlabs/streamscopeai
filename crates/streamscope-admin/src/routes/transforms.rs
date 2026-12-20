@@ -1684,6 +1684,7 @@ pub async fn approve_tool_rule_suggestion(
         app_filter,
         mcp_server_filter,
         a2a_agent_filter: None,
+        outside_sandbox_only: false,
         enabled: true,
         framework_refs: framework_refs
             .as_deref()

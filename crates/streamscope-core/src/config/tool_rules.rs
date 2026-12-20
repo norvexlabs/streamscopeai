@@ -307,6 +307,14 @@ pub struct Rule {
     /// filter set; `None` means "any agent".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a2a_agent_filter: Option<String>,
+    /// Act only on a request sent from outside the sandbox: one whose workspace
+    /// asks for a sandboxed run and that came from none
+    /// ([`crate::auth::provenance::Provenance::Unattested`]). It adds a
+    /// restriction and never lifts one: what a run key states is asserted by
+    /// the client. Accepted on a [`RuleAction::Block`] alone. Read by [`crate::config::TenantConfig::effective_tool_rules`]
+    /// alone.
+    #[serde(default)]
+    pub outside_sandbox_only: bool,
     /// Inert when false; preserved in storage. `extract_for` skips disabled rules.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -1456,6 +1464,10 @@ pub enum ValidationError {
     /// `[redacted]` sentinel. Almost always an operator footgun: require an
     /// explicit choice of one of (regex+with) | (with) | (drop: true).
     AmbiguousReplaceAction,
+    /// `outside_sandbox_only` on a rule that does not block. A matching
+    /// classify or replace can end the evaluation, so ahead of a block it
+    /// would let through from outside what the block refuses inside.
+    OutsideSandboxOnlyNeedsBlock { action: ActionKind },
 }
 
 const VALID_RISK_LEVELS: &[&str] = &["safe", "caution", "danger", "unknown"];
@@ -1538,6 +1550,9 @@ pub fn validate(rule: &Rule) -> Result<(), ValidationError> {
             scope: rule.scope,
             action: rule.action.kind(),
         });
+    }
+    if rule.outside_sandbox_only && rule.action.kind() != ActionKind::Block {
+        return Err(ValidationError::OutsideSandboxOnlyNeedsBlock { action: rule.action.kind() });
     }
     if let Some(filter) = &rule.model_filter
         && filter.trim().is_empty()
@@ -2519,6 +2534,7 @@ mod tests {
             app_filter: None,
             mcp_server_filter: None,
             a2a_agent_filter: None,
+            outside_sandbox_only: false,
             enabled: true,
             framework_refs: vec![],
             is_builtin: false,
@@ -4181,6 +4197,37 @@ mod tests {
             }
         }
         all
+    }
+
+    /// A rule that acts only outside the sandbox blocks, and does nothing else:
+    /// every other action is refused, and each is accepted without the flag.
+    #[test]
+    fn a_rule_for_outside_the_sandbox_only_blocks() {
+        let rule = |scope: &str, phase: &str, action: Value, outside: bool| -> Rule {
+            serde_json::from_value(serde_json::json!({
+                "id": "T-1", "risk": "danger", "phase": phase, "scope": scope, "match": [],
+                "action": action, "outside_sandbox_only": outside,
+            }))
+            .expect("rule")
+        };
+        let tool = serde_json::json!({"name": "t", "parameters": {}});
+        let web = serde_json::json!({"type": "web_executor", "kind": "search"});
+        for (scope, phase, action) in [
+            ("tool_calls", "response", serde_json::json!({"kind": "classify"})),
+            ("tool_calls", "response", serde_json::json!({"kind": "replace", "with": "x"})),
+            ("tool_definitions", "request", serde_json::json!({"kind": "substitute", "with": tool, "intercept": web})),
+            ("tool_definitions", "request", serde_json::json!({"kind": "intercept_only", "handler": web})),
+        ] {
+            assert!(validate(&rule(scope, phase, action.clone(), false)).is_ok(), "{action}");
+            assert!(
+                matches!(
+                    validate(&rule(scope, phase, action.clone(), true)),
+                    Err(ValidationError::OutsideSandboxOnlyNeedsBlock { .. })
+                ),
+                "{action}"
+            );
+        }
+        assert!(validate(&rule("tool_calls", "response", serde_json::json!({"kind": "block"}), true)).is_ok());
     }
 
     /// One rule, on every operator: **an empty pattern matches nothing.**

@@ -99,6 +99,7 @@ fn rig_with_metadata_cap(metadata_cap: u32) -> TestRig {
         ),
         audit_task_tracker: tokio_util::task::TaskTracker::new(),
         config_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        app_door: streamscope_core::proxy::app_door::AppDoor::new(std::sync::Arc::new(crate::admission::AdminService::new())),
         dispatch_gate: std::sync::Arc::new(
             streamscope_core::proxy::dispatch_gate::DispatchGate::new(Default::default()),
         ),
@@ -1257,6 +1258,21 @@ async fn no_mcp_or_a2a_error_path_counts_unclassified() {
     let mut counted = counted;
     counted.sort();
     assert_eq!(counted, expected, "{statuses:?}");
+}
+
+/// A refusal past the budget of unattributed records is not recorded, and is
+/// still counted for what it is.
+#[tokio::test]
+async fn a_refusal_that_is_not_recorded_is_still_counted_as_auth() {
+    while streamscope_core::audit::admit_record(uuid::Uuid::nil()) {}
+    let rig = rig();
+    publish_mcp_tenant(&rig);
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
+    let resp = rig.app.clone().oneshot(mcp_post("/mcp/srv", None).body(Body::from(body)).unwrap()).await.expect("router responds");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+    let counted = outcomes(&rig.stats);
+    assert!(counted.len() == 1 && counted[0].contains("reason=\"auth\""), "{counted:?}");
 }
 
 /// The heartbeat's request figure counts the model and media requests a

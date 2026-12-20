@@ -670,6 +670,7 @@ mod tests {
                 ),
                 audit_task_tracker: tokio_util::task::TaskTracker::new(),
                 config_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                app_door: streamscope_core::proxy::app_door::AppDoor::new(std::sync::Arc::new(crate::admission::AdminService::new())),
                 dispatch_gate: std::sync::Arc::new(
                     streamscope_core::proxy::dispatch_gate::DispatchGate::new(Default::default()),
                 ),

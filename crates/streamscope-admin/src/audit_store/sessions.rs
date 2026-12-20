@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use uuid::Uuid;
 
-use super::filters::app_matches_sql;
+use super::filters::{app_matches_sql, window_sql};
 use super::scope::AuditScope;
 use super::search::{SearchRows, SearchWalk};
 use crate::sql_pattern::{contains_pattern, search_pattern};
@@ -447,6 +447,74 @@ async fn linked_sessions(
     Ok(LinkedSessions { parent, children: summaries })
 }
 
+/// One run's sessions, as [`sessions_of_run`] reads them. A run is a person
+/// and a run id (`audit_store::runs`).
+pub(crate) struct RunSessions {
+    pub run_id: Uuid,
+    pub user_id: Uuid,
+    /// The window of the run's requests, not of its sessions: one continued
+    /// after the run still lists.
+    pub window: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+}
+
+/// [`sessions_of_run`]'s statement: the run at `$1` / `$2`, the window at `$3` /
+/// `$4`, `scope`'s view at `$5` / `$6`, the page at `$7` / `$8`, the workspaces
+/// the run's requests are read in at `$9` (NULL: all).
+///
+/// A request's session is its turn's, else the one it was sent under. A
+/// session with no turn, whose id is the client's name for a conversation of
+/// the same run, folds into it as on the session list.
+fn run_sessions_sql(scope: &AuditScope) -> String {
+    let view = LinkedView::at(5, 6, scope);
+    format!(
+        "WITH sent AS MATERIALIZED (SELECT DISTINCT COALESCE(ct.session_id, g.session_id) AS session_id \
+           FROM gateway_audit g \
+           LEFT JOIN conversation_turns ct ON ct.request_id = g.request_id AND ct.timestamp = g.timestamp{turn_window} \
+           WHERE g.run_id = $1 AND g.user_id = $2 AND ($9::uuid[] IS NULL OR g.workspace_id = ANY($9)){window}), \
+         page AS MATERIALIZED (SELECT s.session_id, s.created_at FROM sent JOIN sessions s ON s.session_id = sent.session_id \
+           WHERE {admits} AND NOT (s.turn_count = 0 AND (s.alert_level IS NULL OR NOT ({shown})) \
+             AND EXISTS (SELECT 1 FROM sent other \
+             JOIN sessions ps ON ps.session_id = other.session_id \
+             WHERE ps.correlation_id = s.session_id AND {parent_admits})) \
+           ORDER BY s.created_at, s.session_id LIMIT $7 OFFSET $8) \
+         SELECT {cols} FROM page p JOIN sessions s ON s.session_id = p.session_id \
+         {join} {MODEL_REQUESTED_JOIN} {WORKSPACE_JOIN} ORDER BY p.created_at, p.session_id",
+        turn_window = window_sql(&["ct.timestamp"], 3, 4),
+        window = window_sql(&["g.timestamp"], 3, 4),
+        admits = view.admits_row("s"),
+        shown = view.alerts_shown(),
+        parent_admits = view.admits_row("ps"),
+        cols = session_cols(),
+        join = view.join(),
+    )
+}
+
+/// The sessions a run's requests went to, the oldest first. A portal scope
+/// confines them by the session's own user and workspace, as it does a linked
+/// session; `limit` as given (the caller overfetches for `has_more`).
+pub(crate) async fn sessions_of_run(
+    conn: &mut Scoped,
+    run: &RunSessions,
+    scope: &AuditScope,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<Vec<SessionSummary>> {
+    let (view_user, view_workspaces) = scope.linked_view();
+    let rows: Vec<SessionSummaryRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*run_sessions_sql(scope)))
+        .bind(run.run_id)
+        .bind(run.user_id)
+        .bind(run.window.0)
+        .bind(run.window.1)
+        .bind(view_user)
+        .bind(view_workspaces)
+        .bind(limit)
+        .bind(offset)
+        .bind(scope.workspace_ids())
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(into_summaries(conn, rows).await)
+}
+
 /// A session's alert, links and `app_id`, for its conversation.
 #[derive(Default)]
 pub(crate) struct ConversationSessionRow {
@@ -550,11 +618,11 @@ const MODEL_REQUESTED_JOIN: &str = "LEFT JOIN LATERAL ( \
  ) mr ON true";
 
 /// `ak` supplies the issuing key's name/prefix, which only a key-authenticated
-/// session has; `ic` the app connection's name, a session's `key_id` being the
+/// session has; `ic` the app's name, a session's `key_id` being the
 /// connection there. The workspace badge comes from the session's own column,
 /// so it still resolves for a session whose `key_id` is a spec-OAuth token's jti.
 const WORKSPACE_JOIN: &str = "LEFT JOIN api_keys ak ON ak.id = s.key_id \
-     LEFT JOIN idp_connections ic ON ic.id = s.key_id \
+     LEFT JOIN oidc_apps ic ON ic.id = s.key_id \
      LEFT JOIN workspaces ws ON ws.id = s.workspace_id";
 
 /// Where a session stands in the order its turns landed: the id of the ingest

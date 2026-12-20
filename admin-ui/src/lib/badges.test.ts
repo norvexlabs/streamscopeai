@@ -7,6 +7,7 @@ import {
 	needsAttention,
 	offeredBadgeFilter,
 	parseBadgeFilter,
+	toggleBadgeFilter,
 	turnScopedBadges,
 	type AuditBadge,
 	type BadgeCode,
@@ -120,6 +121,7 @@ describe('needsAttention', () => {
   it('flags other attention codes and nothing else', () => {
     expect(needsAttention({ code: 'unpriced' })).toBe(true);
     expect(needsAttention({ code: 'spilled' })).toBe(false);
+    expect(needsAttention({ code: 'over_limit_admitted', bucket: 'member' })).toBe(false);
   });
 });
 
@@ -201,5 +203,14 @@ describe('guardrail_error tooltip', () => {
 		expect(tooltip('credential')).toContain('no usable credential');
 		expect(tooltip('credential_refused')).toContain('credential was rejected');
 		expect(tooltip('credential')).not.toContain('detector errored');
+	});
+});
+
+describe('toggleBadgeFilter', () => {
+	it('sets and clears its own code and keeps the others', () => {
+		expect(toggleBadgeFilter('', 'unattested')).toBe('unattested');
+		expect(toggleBadgeFilter('guardrail', 'unattested')).toBe('guardrail,unattested');
+		expect(toggleBadgeFilter('guardrail,unattested', 'unattested')).toBe('guardrail');
+		expect(toggleBadgeFilter('unattested', 'unattested')).toBe('');
 	});
 });

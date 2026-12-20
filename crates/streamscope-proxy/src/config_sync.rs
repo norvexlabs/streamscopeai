@@ -560,11 +560,10 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
         workspace_sandbox: resp.workspace_sandbox.clone(),
         workspace_loop_guard: resp.workspace_loop_guard.clone(),
         keys: tenant_keys(resp),
-        idp_connections: resp
-            .idp_connections
-            .iter()
-            .map(|c| (c.id, Arc::new(streamscope_core::auth::idp::IdpConnection::compile(c.clone()))))
-            .collect(),
+        apps: resp
+            .apps
+            .as_ref()
+            .map(|apps| Arc::new(streamscope_core::auth::apps::TenantApps::compile(apps.clone()))),
         credentials: {
             let stored = snapshot_credentials(resp);
             if stored.is_empty() {
@@ -1181,7 +1180,7 @@ pub(crate) mod tests {
         ConfigResponse {
             model_mappings,
             api_keys: vec![],
-            idp_connections: vec![],
+            apps: None,
             settings: HashMap::new(),
             transform_programs: vec![],
             mcp_upstream_servers: vec![],
@@ -1408,7 +1407,7 @@ pub(crate) mod tests {
         let resp_with = ConfigResponse {
             model_mappings: vec![],
             api_keys: vec![],
-            idp_connections: vec![],
+            apps: None,
             settings,
             transform_programs: vec![],
             mcp_upstream_servers: vec![],
@@ -1682,7 +1681,7 @@ pub(crate) mod tests {
         let resp_with = ConfigResponse {
             model_mappings: vec![],
             api_keys: vec![],
-            idp_connections: vec![],
+            apps: None,
             settings,
             transform_programs: vec![],
             mcp_upstream_servers: vec![],
@@ -1809,7 +1808,7 @@ pub(crate) mod tests {
         let resp = ConfigResponse {
             model_mappings: vec![],
             api_keys: vec![],
-            idp_connections: vec![],
+            apps: None,
             settings,
             transform_programs: vec![],
             mcp_upstream_servers: vec![],
@@ -1870,7 +1869,7 @@ pub(crate) mod tests {
         let resp = ConfigResponse {
             model_mappings: vec![],
             api_keys: vec![],
-            idp_connections: vec![],
+            apps: None,
             settings,
             transform_programs: vec![],
             mcp_upstream_servers: vec![],

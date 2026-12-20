@@ -48,6 +48,9 @@ pub struct EmissionStats {
     /// the writer task alone: the records a forwarder answers it lost, or a
     /// whole batch whose forwarder errored.
     pub writer_dropped: AtomicU64,
+    /// Records of requests without a valid credential left out past their budget
+    /// ([`admit_record`]): never sent, so in no stage above.
+    pub unattributed_unrecorded: AtomicU64,
 }
 
 impl EmissionStats {
@@ -58,6 +61,7 @@ impl EmissionStats {
             "channel_sent": self.channel_sent.load(Ordering::Relaxed),
             "channel_lost": self.channel_lost.load(Ordering::Relaxed),
             "writer_dropped": self.writer_dropped.load(Ordering::Relaxed),
+            "unattributed_unrecorded": self.unattributed_unrecorded.load(Ordering::Relaxed),
         })
     }
 }
@@ -239,6 +243,59 @@ pub fn record_dropped() {
     }
 }
 
+/// How many unattributed records are kept at once, and then each second, by one
+/// gateway process.
+const UNATTRIBUTED_BURST: f64 = 600.0;
+const UNATTRIBUTED_PER_SEC: f64 = 1.0;
+
+/// What bounds the records of requests nobody is known to have sent: a missing,
+/// unknown, revoked or expired credential.
+///
+/// **Invariant: a caller without a credential never costs a record of one who
+/// has one.** Every record shares the outbox, which evicts its oldest past its
+/// size cap, so as many bad keys as a client can send would push out the trail
+/// of real requests. The bound is on these records together and not by source
+/// address: an address costs a distributed caller nothing, and the request is
+/// answered 401 either way. Every refusal stays counted in
+/// `streamscope_proxy_request_outcomes_total`.
+struct UnattributedBudget(std::sync::Mutex<Option<(f64, std::time::Instant)>>);
+
+impl UnattributedBudget {
+    /// Whether one more record is kept at `now`, spending it if so.
+    fn admit(&self, now: std::time::Instant) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (left, at) = state.unwrap_or((UNATTRIBUTED_BURST, now));
+        let earned = now.saturating_duration_since(at).as_secs_f64() * UNATTRIBUTED_PER_SEC;
+        let left = (left + earned).min(UNATTRIBUTED_BURST);
+        let kept = left >= 1.0;
+        *state = Some((if kept { left - 1.0 } else { left }, at.max(now)));
+        kept
+    }
+}
+
+static UNATTRIBUTED: UnattributedBudget = UnattributedBudget(std::sync::Mutex::new(None));
+
+/// Whether the record of a request by `user_id` is to be stored: any that names
+/// its user, and an unattributed one (nil) while their budget lasts. Every sender
+/// of a refused caller's record asks, whatever its kind: they share one outbox.
+/// One left out is counted
+/// ([`EmissionStats::unattributed_unrecorded`]) and logged now and then.
+pub fn admit_record(user_id: uuid::Uuid) -> bool {
+    let now = std::time::Instant::now();
+    if !user_id.is_nil() || UNATTRIBUTED.admit(now) {
+        return true;
+    }
+    let total = EMISSION_STATS.unattributed_unrecorded.fetch_add(1, Ordering::Relaxed) + 1;
+    if crate::log_throttle::due("audit/unattributed", now) {
+        tracing::warn!(
+            unrecorded_total = total,
+            "many requests without a valid credential: they are refused and counted, and only one a second is still \
+             recorded"
+        );
+    }
+    false
+}
+
 /// Global emission accounting for the LLM audit pipeline.
 pub static EMISSION_STATS: EmissionStats = EmissionStats {
     stream_tasks_spawned: AtomicU64::new(0),
@@ -246,6 +303,7 @@ pub static EMISSION_STATS: EmissionStats = EmissionStats {
     channel_sent: AtomicU64::new(0),
     channel_lost: AtomicU64::new(0),
     writer_dropped: AtomicU64::new(0),
+    unattributed_unrecorded: AtomicU64::new(0),
 };
 
 pub mod a2a;
@@ -1092,6 +1150,30 @@ mod tests {
         assert_eq!(pending.get(), 1);
     }
 
+    /// The burst is kept whole, the next record is not, and a second buys one.
+    #[test]
+    fn unattributed_records_are_kept_for_a_burst_and_then_one_a_second() {
+        let budget = UnattributedBudget(std::sync::Mutex::new(None));
+        let start = std::time::Instant::now();
+        let kept = |at: std::time::Instant, n: usize| (0..n).filter(|_| budget.admit(at)).count();
+        assert_eq!(kept(start, 600), 600);
+        assert_eq!(kept(start, 1), 0);
+        assert_eq!(kept(start + Duration::from_millis(999), 1), 0);
+        assert_eq!(kept(start + Duration::from_secs(1), 2), 1);
+        // A clock read earlier on another thread earns nothing.
+        assert_eq!(kept(start, 1), 0);
+        // A quiet day buys back the burst, never more.
+        assert_eq!(kept(start + Duration::from_secs(86_400), 1_000), 600);
+    }
+
+    /// A caller with a key is recorded whatever others send without one.
+    #[test]
+    fn a_record_that_names_its_user_is_always_kept() {
+        let left_out = (0..2_000).filter(|_| !admit_record(uuid::Uuid::nil())).count();
+        assert!(left_out >= 1_000, "the budget holds: {left_out}");
+        assert!((0..2_000).all(|_| admit_record(uuid::Uuid::new_v4())));
+    }
+
     /// Failing open, a record that finds its channel full is
     /// dropped and counted at once, never waited for; one with room is taken.
     #[tokio::test]
@@ -1137,7 +1219,7 @@ mod tests {
         let record = |kib: u64| {
             let mut hold = budget.hold();
             hold.grow_to(kib * KIB).expect("room");
-            AuditRecord { request_memory: Some(crate::proxy::request_memory::shared(hold)), ..Default::default() }
+            AuditRecord { request_memory: Some(crate::proxy::request_memory::shared(hold, None)), ..Default::default() }
         };
         let open = crate::settings::AuditFailMode::Open;
         let (tx, mut rx) = counted_channel::<AuditRecord>(1);

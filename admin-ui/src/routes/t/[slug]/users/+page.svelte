@@ -40,6 +40,7 @@
       tenant_id: '',
       is_active: sa.is_active,
       created_at: sa.created_at,
+      sso_linked: false,
       workspaces: [],
       owner_kind: sa.is_builtin ? ('agent' as const) : ('service' as const),
     }));

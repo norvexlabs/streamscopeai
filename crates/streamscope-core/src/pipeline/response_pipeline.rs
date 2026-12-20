@@ -1191,7 +1191,7 @@ impl ResponsePipeline {
         // ── Block accumulator setup ──
         let tc = &self.tenant_config;
         // Tenant rules + transforms with this request's workspace overrides layered on.
-        let effective_tool_rules = tc.effective_tool_rules(self.meta.workspace_id);
+        let effective_tool_rules = tc.effective_tool_rules(self.meta.workspace_id, self.meta.provenance);
         let effective_transforms = tc.effective_transforms(self.meta.workspace_id);
         let model_alias = Some(self.meta.model_requested.as_str());
         let app_id = self.meta.app_id.as_deref();
@@ -3028,7 +3028,7 @@ impl ResponsePipeline {
                 // Each call is decided by the response-phase tool-call rules on
                 // its healed arguments before anything runs it, with the same
                 // rules and model this path's own response policy pass reads.
-                let sub_tool_rules = self.tenant_config.effective_tool_rules(self.meta.workspace_id);
+                let sub_tool_rules = self.tenant_config.effective_tool_rules(self.meta.workspace_id, self.meta.provenance);
                 let sub_observe = self.tenant_config.effective_tool_enforcement(self.meta.workspace_id).observes();
                 let sub_model = self.api_request.as_ref().map(|r| r.model().to_string());
                 for p in &mut pending {
@@ -4064,7 +4064,7 @@ impl ResponsePipeline {
             // Tenant rules with this request's workspace overrides layered on.
             let effective_tool_rules = self
                 .tenant_config
-                .effective_tool_rules(self.meta.workspace_id);
+                .effective_tool_rules(self.meta.workspace_id, self.meta.provenance);
             let response_policy_acts = response_blocks::response_tool_policy_acts(
                 &effective_tool_rules,
                 model.as_deref(),
@@ -5648,7 +5648,7 @@ fn police_replayed_answer(
     tenant_config: &crate::config::TenantConfig,
     ts: &mut TransformState,
 ) {
-    let tool_rules = tenant_config.effective_tool_rules(meta.workspace_id);
+    let tool_rules = tenant_config.effective_tool_rules(meta.workspace_id, meta.provenance);
     let model = Some(meta.model_requested.as_str());
     let app_id = meta.app_id.as_deref();
     if ts.accumulated_tool_calls.is_empty()
@@ -12517,14 +12517,14 @@ mod tests {
         let profile = uuid::Uuid::new_v4();
         let mut cfg = crate::config::TenantConfig::default();
         cfg.default_profiles.insert(crate::config::ProfileKind::Tools, profile);
-        cfg.tool_rules_by_profile.insert(profile, vec![serde_json::from_value(serde_json::json!({
+        cfg.tool_rules_by_profile.insert(profile, crate::config::ProfileRules::new(vec![serde_json::from_value(serde_json::json!({
             "id": "T-11645",
             "phase": "response",
             "scope": "tool_calls",
             "match": [{"target": "arg.file_path", "op": "glob", "value": "/etc/*"}],
             "action": {"kind": "replace", "regex": "/etc/shadow", "with": "/dev/null"},
             "risk": "danger",
-        })).expect("rule")]);
+        })).expect("rule")]));
         cfg.tool_field_profiles = std::sync::Arc::new(FieldProfileSet::new(vec![FieldProfile {
             id: Some("test-Read".into()),
             description: None,

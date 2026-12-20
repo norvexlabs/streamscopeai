@@ -2247,6 +2247,65 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
+          "description": "Requests over their caller's rate limit that the gate sent on spare capacity (the workspace's setting), since this replica started. Those it does not send are rate-limit refusals, and neither their refusals nor their waits are in the other dispatch figures.",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "lineWidth": 1,
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                }
+              },
+              "min": 0,
+              "unit": "reqps"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 80
+          },
+          "id": 31,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (instance) (rate(streamscope_proxy_dispatch_over_limit_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+              "instant": false,
+              "legendFormat": "{{instance}}",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Over their limit, sent on spare capacity",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
           "description": "Requests the dispatch gate refused, by reason: shed (a sheddable class on a saturated pool), queue_timeout (held to its deadline), gateway_saturated (this replica holds as many as it may), shutting_down, superseded (replaced by the same request sent again).",
           "fieldConfig": {
             "defaults": {
@@ -2345,10 +2404,10 @@
           "gridPos": {
             "h": 8,
             "w": 8,
-            "x": 0,
+            "x": 8,
             "y": 80
           },
-          "id": 31,
+          "id": 32,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -2450,10 +2509,10 @@
           "gridPos": {
             "h": 8,
             "w": 8,
-            "x": 8,
+            "x": 16,
             "y": 80
           },
-          "id": 32,
+          "id": 33,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -2579,10 +2638,10 @@
           "gridPos": {
             "h": 8,
             "w": 8,
-            "x": 16,
-            "y": 80
+            "x": 0,
+            "y": 88
           },
-          "id": 33,
+          "id": 34,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -2640,9 +2699,9 @@
             "h": 2,
             "w": 24,
             "x": 0,
-            "y": 88
+            "y": 96
           },
-          "id": 34,
+          "id": 35,
           "options": {
             "content": "**Engine readings** — Each gateway reads the load an inference engine (vLLM) publishes about itself, so several gateways can share one engine. A quiet engine means its waiting-queue bound is not being applied.",
             "mode": "markdown"
@@ -2725,9 +2784,9 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 90
+            "y": 98
           },
-          "id": 35,
+          "id": 36,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -2784,9 +2843,9 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 90
+            "y": 98
           },
-          "id": 36,
+          "id": 37,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -2820,9 +2879,9 @@
             "h": 2,
             "w": 24,
             "x": 0,
-            "y": 98
+            "y": 106
           },
-          "id": 37,
+          "id": 38,
           "options": {
             "content": "**Adaptive concurrency** — Endpoints whose in-flight limit is learned from the engine's memory and token latency: what each learned window is doing now, and the decisions it took.",
             "mode": "markdown"
@@ -2995,9 +3054,9 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 100
+            "y": 108
           },
-          "id": 38,
+          "id": 39,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3115,9 +3174,9 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 100
+            "y": 108
           },
-          "id": 39,
+          "id": 40,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3158,7 +3217,7 @@
         "x": 0,
         "y": 70
       },
-      "id": 40,
+      "id": 41,
       "panels": [
         {
           "gridPos": {
@@ -3167,7 +3226,7 @@
             "x": 0,
             "y": 71
           },
-          "id": 41,
+          "id": 42,
           "options": {
             "content": "**Upstream health** — Each gateway takes an endpoint that stops answering out of rotation, then tries it again after a cooldown. Open breakers mean a provider or engine is down.",
             "mode": "markdown"
@@ -3237,7 +3296,7 @@
             "x": 0,
             "y": 73
           },
-          "id": 42,
+          "id": 43,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3342,7 +3401,7 @@
             "x": 12,
             "y": 73
           },
-          "id": 43,
+          "id": 44,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3378,7 +3437,7 @@
             "x": 0,
             "y": 81
           },
-          "id": 44,
+          "id": 45,
           "options": {
             "content": "**Response cache** — Answers kept in memory and served again to identical (or, in semantic mode, equivalent) requests. Evictions rising against flat occupancy mean the cache is too small for its traffic.",
             "mode": "markdown"
@@ -3478,7 +3537,7 @@
             "x": 0,
             "y": 83
           },
-          "id": 45,
+          "id": 46,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3553,7 +3612,7 @@
             "x": 8,
             "y": 83
           },
-          "id": 46,
+          "id": 47,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3632,7 +3691,7 @@
             "x": 16,
             "y": 83
           },
-          "id": 47,
+          "id": 48,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3691,7 +3750,7 @@
             "x": 0,
             "y": 91
           },
-          "id": 48,
+          "id": 49,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3796,7 +3855,7 @@
             "x": 8,
             "y": 91
           },
-          "id": 49,
+          "id": 50,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3925,7 +3984,7 @@
             "x": 16,
             "y": 91
           },
-          "id": 50,
+          "id": 51,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -3990,7 +4049,7 @@
         "x": 0,
         "y": 71
       },
-      "id": 51,
+      "id": 52,
       "panels": [
         {
           "gridPos": {
@@ -3999,7 +4058,7 @@
             "x": 0,
             "y": 72
           },
-          "id": 52,
+          "id": 53,
           "options": {
             "content": "**Audit pipeline** — Every request's audit record goes to an in-memory queue, then a buffer on the gateway's disk, then the control plane. Drops, evictions and a growing buffer mean audit records are at risk.",
             "mode": "markdown"
@@ -4038,7 +4097,7 @@
             "x": 0,
             "y": 74
           },
-          "id": 53,
+          "id": 54,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4117,7 +4176,7 @@
             "x": 8,
             "y": 74
           },
-          "id": 54,
+          "id": 55,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4207,7 +4266,7 @@
             "x": 16,
             "y": 74
           },
-          "id": 55,
+          "id": 56,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4324,7 +4383,7 @@
             "x": 0,
             "y": 82
           },
-          "id": 56,
+          "id": 57,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4438,7 +4497,7 @@
             "x": 8,
             "y": 82
           },
-          "id": 57,
+          "id": 58,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4509,7 +4568,7 @@
             "x": 16,
             "y": 82
           },
-          "id": 58,
+          "id": 59,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4568,7 +4627,7 @@
             "x": 0,
             "y": 90
           },
-          "id": 59,
+          "id": 60,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4658,7 +4717,7 @@
             "x": 8,
             "y": 90
           },
-          "id": 60,
+          "id": 61,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4717,7 +4776,7 @@
             "x": 16,
             "y": 90
           },
-          "id": 61,
+          "id": 62,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4753,7 +4812,7 @@
             "x": 0,
             "y": 98
           },
-          "id": 62,
+          "id": 63,
           "options": {
             "content": "**Configuration sync** — When the gateway last held everything the control plane had for it, the bodies it refused, and whether central settings wait for its restart. A stale value means revoked keys or removed providers may still be served.",
             "mode": "markdown"
@@ -4808,7 +4867,7 @@
             "x": 0,
             "y": 100
           },
-          "id": 63,
+          "id": 64,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4867,7 +4926,7 @@
             "x": 8,
             "y": 100
           },
-          "id": 64,
+          "id": 65,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4926,7 +4985,7 @@
             "x": 16,
             "y": 100
           },
-          "id": 65,
+          "id": 66,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -4962,7 +5021,7 @@
             "x": 0,
             "y": 108
           },
-          "id": 66,
+          "id": 67,
           "options": {
             "content": "**Session tracking** — The recent turns each gateway keeps to recognise which conversation a request continues. A user evicted at the limit starts a new session on their next turn.",
             "mode": "markdown"
@@ -5001,7 +5060,7 @@
             "x": 0,
             "y": 110
           },
-          "id": 67,
+          "id": 68,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5060,7 +5119,7 @@
             "x": 6,
             "y": 110
           },
-          "id": 68,
+          "id": 69,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5119,7 +5178,7 @@
             "x": 12,
             "y": 110
           },
-          "id": 69,
+          "id": 70,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5178,7 +5237,7 @@
             "x": 18,
             "y": 110
           },
-          "id": 70,
+          "id": 71,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5214,7 +5273,7 @@
             "x": 0,
             "y": 118
           },
-          "id": 71,
+          "id": 72,
           "options": {
             "content": "**Budget and rate counters** — Budget and rate counters each gateway tracks and converges across the fleet through the control plane.",
             "mode": "markdown"
@@ -5253,7 +5312,7 @@
             "x": 0,
             "y": 120
           },
-          "id": 72,
+          "id": 73,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5294,7 +5353,7 @@
         "x": 0,
         "y": 72
       },
-      "id": 73,
+      "id": 74,
       "panels": [
         {
           "gridPos": {
@@ -5303,7 +5362,7 @@
             "x": 0,
             "y": 73
           },
-          "id": 74,
+          "id": 75,
           "options": {
             "content": "**MCP gateway** — MCP client sessions, the upstream connections behind them and the notification streams held open (and how their connections ended), with the entries refused at each map's limit.",
             "mode": "markdown"
@@ -5342,7 +5401,7 @@
             "x": 0,
             "y": 75
           },
-          "id": 75,
+          "id": 76,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5449,7 +5508,7 @@
             "x": 8,
             "y": 75
           },
-          "id": 76,
+          "id": 77,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5569,7 +5628,7 @@
             "x": 16,
             "y": 75
           },
-          "id": 77,
+          "id": 78,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5674,7 +5733,7 @@
             "x": 0,
             "y": 83
           },
-          "id": 78,
+          "id": 79,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5757,7 +5816,7 @@
             "x": 8,
             "y": 83
           },
-          "id": 79,
+          "id": 80,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5816,7 +5875,7 @@
             "x": 16,
             "y": 83
           },
-          "id": 80,
+          "id": 81,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -5852,7 +5911,7 @@
             "x": 0,
             "y": 91
           },
-          "id": 81,
+          "id": 82,
           "options": {
             "content": "**Web tools** — How each built-in web search and fetch ended, the memory the fetches may hold together, the fetches refused for want of it, and the pages waiting for text extraction.",
             "mode": "markdown"
@@ -5911,7 +5970,7 @@
             "x": 0,
             "y": 93
           },
-          "id": 82,
+          "id": 83,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6001,7 +6060,7 @@
             "x": 8,
             "y": 93
           },
-          "id": 83,
+          "id": 84,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6060,7 +6119,7 @@
             "x": 16,
             "y": 93
           },
-          "id": 84,
+          "id": 85,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6119,7 +6178,7 @@
             "x": 0,
             "y": 101
           },
-          "id": 85,
+          "id": 86,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6178,7 +6237,7 @@
             "x": 8,
             "y": 101
           },
-          "id": 86,
+          "id": 87,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6219,7 +6278,7 @@
         "x": 0,
         "y": 73
       },
-      "id": 87,
+      "id": 88,
       "panels": [
         {
           "gridPos": {
@@ -6228,7 +6287,7 @@
             "x": 0,
             "y": 74
           },
-          "id": 88,
+          "id": 89,
           "options": {
             "content": "**Process resources** — CPU, memory against the container limit, and restarts of each process.",
             "mode": "markdown"
@@ -6267,7 +6326,7 @@
             "x": 0,
             "y": 76
           },
-          "id": 89,
+          "id": 90,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6346,7 +6405,7 @@
             "x": 8,
             "y": 76
           },
-          "id": 90,
+          "id": 91,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6405,7 +6464,7 @@
             "x": 16,
             "y": 76
           },
-          "id": 91,
+          "id": 92,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6465,7 +6524,7 @@
             "x": 0,
             "y": 84
           },
-          "id": 92,
+          "id": 93,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6524,7 +6583,7 @@
             "x": 8,
             "y": 84
           },
-          "id": 93,
+          "id": 94,
           "options": {
             "legend": {
               "displayMode": "list",
@@ -6571,7 +6630,7 @@
             "x": 16,
             "y": 84
           },
-          "id": 94,
+          "id": 95,
           "options": {
             "cellHeight": "sm",
             "showHeader": true

@@ -8,6 +8,7 @@
   // The list is a tree (`#lib/browse/sessionTree.js`): its rows are the top
   // level, and a row's sub-agents badge loads them under it. A search, or a
   // Linked choice, lists flat — each sub-agent then carries its parent chip.
+  import type { Snippet } from 'svelte';
   import type { SessionSummary } from '#lib/api-types.js';
   import type { BrowsePlane, SessionFilterQuery } from '#lib/browse/planes.js';
   import { ALERT_LEVELS, LINKAGE_CHOICES, oneOf } from '#lib/filter-values.js';
@@ -34,18 +35,21 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
+  import OutsideSandboxToggle from '#lib/components/filter/OutsideSandboxToggle.svelte';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
   import { offeredBadgeFilter } from '#lib/badges.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
   import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
+    /** The page's tabs, above the filters. */
+    tabs: Snippet;
     plane: BrowsePlane;
     /** The heading, given the name of the team being viewed (portal only). */
     heading: (team: string | undefined) => { title: string; subtitle: string };
   }
 
-  let { plane, heading }: Props = $props();
+  let { plane, heading, tabs }: Props = $props();
 
   // The plane is fixed for the component's life.
   // svelte-ignore state_referenced_locally
@@ -262,6 +266,7 @@
 </script>
 
 <Page title={head.title} subtitle={head.subtitle}>
+  {@render tabs()}
   <!-- No Kind filter: a session is a conversation; its MCP and web calls show
        inside its turns. -->
   <FilterBar>
@@ -293,6 +298,7 @@
     </FilterField>
     <!-- The badges a session's LLM turns carried, any of them. -->
     <BadgePicker bind:value={filters.values.badges} surfaces={['llm']} onchange={applyFilters} />
+    <OutsideSandboxToggle bind:value={filters.values.badges} onchange={applyFilters} />
     <FilterField label={m.browse_sort()} class="min-w-32.5">
       <SelectInput
         bind:value={filters.values.sort}

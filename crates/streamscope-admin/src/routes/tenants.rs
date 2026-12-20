@@ -29,7 +29,7 @@ use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery,
 use crate::AdminState;
 use crate::db::tenant::{TenantConn, TenantId};
 use crate::db::Global;
-use crate::routes::admin_auth::{hash_password, validate_slug, AdminAccountResponse};
+use crate::routes::admin_auth::{admin_account_columns, hash_password, validate_slug, AdminAccountResponse};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -519,6 +519,10 @@ pub(crate) async fn create_invite(
                 tracing::error!("emergency invite: failed to reset auth mode: {e}");
                 ApiError::internal("internal error")
             })?;
+        crate::oidc::issuer_keys::forget_left_provider(db.conn()).await.map_err(|e| {
+            tracing::error!("emergency invite: failed to delete the provider's app keys: {e}");
+            ApiError::internal("internal error")
+        })?;
         tracing::warn!(slug = %slug, "emergency invite: tenant auth mode reset to internal");
     }
 
@@ -713,8 +717,8 @@ pub(crate) async fn list_tenant_admins(
             ApiError::internal("internal error")
         })?;
     let rows = sqlx::query_as::<_, AdminAccountResponse>(
-        "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-         FROM admin_accounts ORDER BY created_at LIMIT $1 OFFSET $2",
+        concat!("SELECT ", admin_account_columns!(), " \
+         FROM admin_accounts ORDER BY created_at LIMIT $1 OFFSET $2"),
     )
     .bind(limit)
     .bind(offset)
@@ -939,9 +943,9 @@ pub(crate) async fn accept_invite(
 
     // Step 2: Create admin account inside the same transaction.
     let account = sqlx::query_as::<_, AdminAccountResponse>(
-        "INSERT INTO admin_accounts (email, password_hash, role, auth_source, tenant_id, last_login) \
+        concat!("INSERT INTO admin_accounts (email, password_hash, role, auth_source, tenant_id, last_login) \
          VALUES ($1, $2, $3, 'local', $4, NOW()) \
-         RETURNING id, email, display_name, role, is_super_admin, is_active, created_at, last_login",
+         RETURNING ", admin_account_columns!()),
     )
     .bind(&req.email)
     .bind(&password_hash)
@@ -985,6 +989,7 @@ pub(crate) async fn accept_invite(
         &account.role,
         &tenant_id.to_string(),
         false,
+        chrono::Utc::now(),
     )?;
 
     // The tenant slug lets the frontend scope the session cookie to /t/<slug>.

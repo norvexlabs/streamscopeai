@@ -14,9 +14,11 @@
     fmt: (n: number) => string;
     /** Where this cap comes from, when it is not the layer's own. */
     note?: string;
+    /** Said instead of "limit reached" when reaching it refuses nothing at once. */
+    reachedNote?: string;
   }
 
-  let { label, used, cap, fmt, note }: Props = $props();
+  let { label, used, cap, fmt, note, reachedNote }: Props = $props();
 
   const ratio = $derived(used == null ? null : meterRatio(used, cap));
   const tone = $derived(meterTone(ratio));
@@ -43,6 +45,6 @@
     <div class="h-1.5 rounded-full bg-(--bg-primary) overflow-hidden" role="presentation">
       <div class="h-full rounded-full" style="width: {Math.min(100, ratio * 100)}%; background: {TONE_VAR[tone]}"></div>
     </div>
-    {#if tone === 'error'}<p class="text-[10px] font-medium text-(--error-text)">{m.limits_reached()}</p>{/if}
+    {#if tone === 'error'}<p class="text-[10px] font-medium {reachedNote ? 'text-(--text-secondary)' : 'text-(--error-text)'}">{reachedNote ?? m.limits_reached()}</p>{/if}
   {/if}
 </div>

@@ -1615,7 +1615,7 @@ async fn run_tool_inventory_expert_cycle(
     // so it doesn't propose duplicates.
     let existing_rules = {
         let mut db = TenantConn::acquire(pool, TenantId::from_row(tenant_id)).await?;
-        crate::routes::analytics::load_risk_rules(db.conn()).await
+        crate::routes::analytics::load_every_rule(db.conn()).await
     };
     if !existing_rules.is_empty() {
         context.push_str("\n## Existing Rules\n\n");

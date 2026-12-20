@@ -4,6 +4,8 @@
     id: string;
     role: string; // 'admin' | 'read_only'
     isActive: boolean;
+    /** Whether single sign-on has linked the account to one person. */
+    ssoLinked: boolean;
   }
   export interface WsRole {
     workspace_id: string;
@@ -13,6 +15,8 @@
   export interface GatewayCap {
     id: string;
     isActive: boolean;
+    /** Whether single sign-on has linked the account to one person. */
+    ssoLinked: boolean;
     workspaces: WsRole[];
   }
   export interface Identity {

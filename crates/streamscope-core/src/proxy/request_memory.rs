@@ -40,7 +40,9 @@
 //! Half the largest body the whole budget admits caps the body limit
 //! ([`body_limit`]), so a body at the limit is admitted beside others in
 //! flight, and one the budget could never admit is a 413 — never a 429 a
-//! client would retry for ever. The [`Hold`] drops with what it accounts for —
+//! client would retry for ever. Requests over
+//! their rate limit that use spare capacity hold at most half the budget
+//! together ([`read_over_limit_body_held`]). The [`Hold`] drops with what it accounts for —
 //! the request's audit record once stored or lost, a token count's answer —
 //! on every path, a client gone included. Content no request charged stays
 //! outside it: a buffered upstream answer, an out-of-band analysis record. Every read is after authentication and the per-key
@@ -112,6 +114,26 @@ fn budget_bytes(explicit_mib: Option<u64>, limit: Option<u64>) -> u64 {
 /// other's reads, and retried together, for ever.
 static READING: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(GLOBAL.limit_bytes() / 2));
 
+/// What requests over their rate limit may hold together: half the whole
+/// budget, so the other half is always there for those within theirs. Nothing
+/// else bounds them — they count in no per-minute limit
+/// (`rate_limit::admit_llm`) and may wait for capacity with their body held.
+/// Half admits one body of any size the gateway reads ([`body_limit`]).
+static OVER_LIMIT: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(GLOBAL.limit_bytes() / 2));
+
+fn advertised_length(headers: &axum::http::HeaderMap) -> Option<u64> {
+    headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// What the uploads of requests over their limit may hold while they are read:
+/// a cap of their own, not [`READING`], which they could otherwise fill for
+/// those within theirs. A quarter of the budget, half their share, so one of
+/// them can always be admitted too.
+static READING_OVER_LIMIT: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(OVER_LIMIT.limit_bytes() / 2));
+
 impl RequestMemory {
     /// The process's budget.
     pub fn global() -> &'static MemoryBudget {
@@ -162,7 +184,22 @@ pub async fn read_request_body_held(
     body: Body,
     limit: usize,
 ) -> Result<(Bytes, Hold), AppError> {
-    read_held(headers, body, limit, RequestMemory::global(), &READING).await
+    read_held(headers, body, limit, RequestMemory::global(), &READING, None).await
+}
+
+/// [`read_request_body_held`] for a request over its rate limit, which holds
+/// the same share against [`OVER_LIMIT`] too, by the same rule: what it has
+/// received while it reads, the full footprint once it is whole. The second
+/// [`Hold`] is that one; it is kept, shrunk ([`forwarded`]) and given back
+/// ([`shared`]) beside the first.
+pub async fn read_over_limit_body_held(
+    headers: &axum::http::HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<(Bytes, Hold, Hold), AppError> {
+    let mut beside = OVER_LIMIT.hold();
+    let (bytes, hold) = read_held(headers, body, limit, RequestMemory::global(), &READING_OVER_LIMIT, Some(&mut beside)).await?;
+    Ok((bytes, hold, beside))
 }
 
 /// The request was forwarded and nothing will re-encode its body again: its
@@ -180,11 +217,14 @@ fn forwarded_bytes(body_len: usize, messages: usize) -> u64 {
 /// A request's share once its meta exists: held by every copy of the meta (a
 /// stream's audit task keeps one) and by its audit record, and given back when
 /// the last of them drops.
-pub type SharedHold = Arc<Hold>;
+pub type SharedHold = Arc<(Hold, Option<Hold>)>;
 
 /// The share of a request about to be handed to the pipeline.
-pub fn shared(hold: Hold) -> SharedHold {
-    Arc::new(hold)
+/// `over_limit` is its [`read_over_limit_body_held`] share, if it has one: the two are one
+/// body, so they are given back together, or requests over their limit would
+/// hold past their half for as long as they stream.
+pub fn shared(hold: Hold, over_limit: Option<Hold>) -> SharedHold {
+    Arc::new((hold, over_limit))
 }
 
 /// A body as it is read: large frames kept as received, runs of small ones
@@ -246,11 +286,10 @@ async fn read_held(
     limit: usize,
     budget: &MemoryBudget,
     reading: &MemoryBudget,
+    // Another share that must have room for the body too.
+    mut beside: Option<&mut Hold>,
 ) -> Result<(Bytes, Hold), AppError> {
-    let advertised = headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
+    let advertised = advertised_length(headers);
     if advertised.is_some_and(|len| len > limit as u64) {
         return Err(AppError::PayloadTooLarge { limit });
     }
@@ -277,16 +316,23 @@ async fn read_held(
         // The whole budget counts the refusal once, whichever share had no
         // room: its own grow counts itself, the reads' cap is counted on it.
         let no_room = if read_hold.grow_to(len).is_err() {
-            budget.count_busy();
+            // Not for a request over its limit, whose reads have a cap of their
+            // own: it is refused for its limit, with memory to spare.
+            if beside.is_none() {
+                budget.count_busy();
+            }
             true
         } else {
-            hold.grow_to(len).is_err()
+            beside.as_mut().is_some_and(|b| b.grow_to(len).is_err()) || hold.grow_to(len).is_err()
         };
         if no_room {
             busy = true;
             buf = BodyBuf::default();
             hold = budget.hold();
             read_hold = reading.hold();
+            if let Some(b) = &mut beside {
+                b.shrink_to(0);
+            }
             continue;
         }
         buf.push(chunk);
@@ -300,6 +346,9 @@ async fn read_held(
     }
     // No longer a read: its room goes back to the uploads still arriving.
     drop(read_hold);
+    if beside.is_some_and(|b| b.grow_to(len.saturating_mul(FOOTPRINT_PER_BODY_BYTE)).is_err()) {
+        return Err(busy_refusal);
+    }
     match hold.grow_to(len.saturating_mul(FOOTPRINT_PER_BODY_BYTE)) {
         Ok(()) => {}
         Err(Refused::Busy) => return Err(busy_refusal),
@@ -336,6 +385,30 @@ mod tests {
     /// read: room enough that it never decides a test that is not about it.
     fn reading_of(budget: &MemoryBudget) -> MemoryBudget {
         MemoryBudget::exactly(budget.limit_bytes())
+    }
+
+    /// A request over its limit holds its body against the share of those like
+    /// it: refused once that is full, with room left in the whole budget; what
+    /// it reserves is what it sent, never what it might send.
+    #[tokio::test]
+    async fn requests_over_their_limit_hold_no_more_than_their_share() {
+        let budget = budget_for_bodies(100 * KIB);
+        let reading = reading_of(&budget);
+        let share = budget_for_bodies(10 * KIB);
+        let read = async |len: u64, stated: bool| {
+            let mut beside = share.hold();
+            let body = Body::from(vec![b'x'; len as usize]);
+            let read = read_held(&headers(stated.then_some(len)), body, 50 * KIB as usize, &budget, &reading, Some(&mut beside)).await;
+            read.map(|(_, hold)| (hold, beside))
+        };
+        let first = read(4 * KIB, false).await.expect("no stated length takes only its own");
+        let second = read(6 * KIB, true).await.expect("exactly full");
+        assert_matches!(read(KIB, true).await, Err(AppError::RequestMemoryBusy { .. }));
+        let mut unbounded = budget.hold();
+        unbounded.grow_to(80 * KIB * FOOTPRINT_PER_BODY_BYTE).expect("the rest of the budget is the others'");
+        drop(second);
+        read(6 * KIB, true).await.expect("given back when it ended");
+        drop(first);
     }
 
     /// A body sent in `chunks` chunks of `size` bytes, with no length.
@@ -392,7 +465,7 @@ mod tests {
     #[tokio::test]
     async fn a_whole_body_is_admitted_at_its_footprint_until_the_hold_drops() {
         let budget = budget_for_bodies(100 * KIB);
-        let (body, hold) = read_held(&headers(None), chunked(4, 10 * 1024), 100 * KIB as usize, &budget, &reading_of(&budget)).await.expect("fits");
+        let (body, hold) = read_held(&headers(None), chunked(4, 10 * 1024), 100 * KIB as usize, &budget, &reading_of(&budget), None).await.expect("fits");
         assert_eq!(body.len(), 40 * 1024);
         assert_eq!(body.as_ref(), vec![b'x'; 40 * 1024].as_slice(), "the chunks joined in order");
         assert_eq!(budget.held_bytes(), 40 * KIB * FOOTPRINT_PER_BODY_BYTE, "the body times its footprint");
@@ -407,7 +480,7 @@ mod tests {
         tx.try_send(Ok(Bytes::from(vec![b'x'; 20 * 1024]))).expect("send");
         let no_length = headers(None);
         let reading = reading_of(&budget);
-        let mut read = Box::pin(read_held(&no_length, Body::from_stream(rx), 100 * KIB as usize, &budget, &reading));
+        let mut read = Box::pin(read_held(&no_length, Body::from_stream(rx), 100 * KIB as usize, &budget, &reading, None));
         // The client stalls after its first chunk: the read holds that chunk
         // as received, never its footprint, while it waits for more.
         let out = tokio::time::timeout(std::time::Duration::from_millis(50), &mut read).await;
@@ -425,12 +498,12 @@ mod tests {
         let mut other = budget.hold();
         // Exactly room for a 30 KiB body at its footprint: admitted.
         other.grow_to(600 * KIB - 30 * KIB * FOOTPRINT_PER_BODY_BYTE).expect("room");
-        let (_, held) = read_held(&headers(None), chunked(3, 10 * 1024), 100 * KIB as usize, &budget, &reading_of(&budget)).await.expect("exactly the rest");
+        let (_, held) = read_held(&headers(None), chunked(3, 10 * 1024), 100 * KIB as usize, &budget, &reading_of(&budget), None).await.expect("exactly the rest");
         drop(held);
         // One KiB less: the body fits as read (1×), not as admitted (6×).
         other.grow_to(600 * KIB - 30 * KIB * FOOTPRINT_PER_BODY_BYTE + KIB).expect("room");
         let (body, taken) = counted(3, 10 * 1024);
-        let refused = read_held(&headers(Some(30 * 1024)), body, 100 * KIB as usize, &budget, &reading_of(&budget)).await;
+        let refused = read_held(&headers(Some(30 * 1024)), body, 100 * KIB as usize, &budget, &reading_of(&budget), None).await;
         assert_matches!(refused, Err(AppError::RequestMemoryBusy { retry_after_secs: 1 }));
         assert_eq!(taken.load(Ordering::SeqCst), 3, "refused only once the upload was read to its end");
         assert_eq!(budget.held_bytes(), other.held() as u64 * KIB, "the refused body holds nothing");
@@ -443,14 +516,14 @@ mod tests {
         let mut others = reading.hold();
         // Exactly room left under the reads' cap for a 10 KiB body: admitted.
         others.grow_to(300 * KIB - 10 * KIB).expect("room");
-        let (_, held) = read_held(&headers(None), chunked(1, 10 * 1024), 100 * KIB as usize, &budget, &reading).await.expect("fits");
+        let (_, held) = read_held(&headers(None), chunked(1, 10 * 1024), 100 * KIB as usize, &budget, &reading, None).await.expect("fits");
         assert_eq!(reading.held_bytes(), 290 * KIB, "an admitted body gives its read share back");
         drop(held);
         // One KiB less: refused though the whole budget is free, its upload
         // read to its end, the refusal counted on the whole budget.
         others.grow_to(291 * KIB).expect("room");
         let (body, taken) = counted(1, 10 * 1024);
-        let refused = read_held(&headers(None), body, 100 * KIB as usize, &budget, &reading).await;
+        let refused = read_held(&headers(None), body, 100 * KIB as usize, &budget, &reading, None).await;
         assert_matches!(refused, Err(AppError::RequestMemoryBusy { .. }));
         assert_eq!(taken.load(Ordering::SeqCst), 1);
         assert_eq!(budget.held_bytes(), 0);
@@ -464,14 +537,14 @@ mod tests {
         other.grow_to(600 * KIB - 5 * KIB).expect("room");
         // The first 10 KiB chunk does not fit in the 5 KiB free.
         let (body, taken) = counted(3, 10 * 1024);
-        let refused = read_held(&headers(None), body, 100 * KIB as usize, &budget, &reading_of(&budget)).await;
+        let refused = read_held(&headers(None), body, 100 * KIB as usize, &budget, &reading_of(&budget), None).await;
         assert_matches!(refused, Err(AppError::RequestMemoryBusy { .. }));
         assert_eq!(taken.load(Ordering::SeqCst), 3, "the rest was read and dropped");
         assert_eq!(budget.held_bytes(), 595 * KIB, "nothing kept for it");
         assert_eq!(budget.refusals(), (1, 0), "one refusal, counted once");
         // Its rest past the limit is still a 413.
         let (body, _) = counted(3, 10 * 1024);
-        let too_large = read_held(&headers(None), body, 25 * 1024, &budget, &reading_of(&budget)).await;
+        let too_large = read_held(&headers(None), body, 25 * 1024, &budget, &reading_of(&budget), None).await;
         assert_matches!(too_large, Err(AppError::PayloadTooLarge { limit: 25600 }));
     }
 
@@ -479,11 +552,11 @@ mod tests {
     async fn an_advertised_length_past_the_limit_is_413_at_once_and_one_within_it_reserves_nothing() {
         let budget = budget_for_bodies(100 * KIB);
         let (body, taken) = counted(1, 1024);
-        let too_large = read_held(&headers(Some(100 * KIB + 1)), body, 100 * KIB as usize, &budget, &reading_of(&budget)).await;
+        let too_large = read_held(&headers(Some(100 * KIB + 1)), body, 100 * KIB as usize, &budget, &reading_of(&budget), None).await;
         assert_matches!(too_large, Err(AppError::PayloadTooLarge { limit }) if limit == 100 * KIB as usize);
         assert_eq!(taken.load(Ordering::SeqCst), 0, "refused before the body");
         // The limit itself is not refused for its length; a body never sent holds nothing.
-        let (body, hold) = read_held(&headers(Some(100 * KIB)), chunked(0, 0), 100 * KIB as usize, &budget, &reading_of(&budget)).await.expect("fits");
+        let (body, hold) = read_held(&headers(Some(100 * KIB)), chunked(0, 0), 100 * KIB as usize, &budget, &reading_of(&budget), None).await.expect("fits");
         assert!(body.is_empty());
         assert_eq!(hold.held(), 0, "a length announced reserves nothing");
     }
@@ -491,11 +564,11 @@ mod tests {
     #[tokio::test]
     async fn a_body_past_the_limit_is_413_and_holds_nothing() {
         let budget = budget_for_bodies(100 * KIB);
-        let refused = read_held(&headers(None), chunked(3, 10 * 1024), 25 * 1024, &budget, &reading_of(&budget)).await;
+        let refused = read_held(&headers(None), chunked(3, 10 * 1024), 25 * 1024, &budget, &reading_of(&budget), None).await;
         assert_matches!(refused, Err(AppError::PayloadTooLarge { limit: 25600 }));
         assert_eq!(budget.held_bytes(), 0);
         // Exactly the limit is read.
-        let (body, _held) = read_held(&headers(None), chunked(3, 10 * 1024), 30 * 1024, &budget, &reading_of(&budget)).await.expect("the limit itself");
+        let (body, _held) = read_held(&headers(None), chunked(3, 10 * 1024), 30 * 1024, &budget, &reading_of(&budget), None).await.expect("the limit itself");
         assert_eq!(body.len(), 30 * 1024);
     }
 
@@ -506,7 +579,7 @@ mod tests {
             Ok::<_, std::io::Error>(Bytes::from_static(b"x")),
             Err(std::io::Error::other("reset")),
         ]));
-        assert_matches!(read_held(&headers(None), broken, 16, &budget, &reading_of(&budget)).await, Err(AppError::BadRequest(_)));
+        assert_matches!(read_held(&headers(None), broken, 16, &budget, &reading_of(&budget), None).await, Err(AppError::BadRequest(_)));
         assert_eq!(budget.held_bytes(), 0);
     }
 
@@ -538,19 +611,19 @@ mod tests {
             expected.extend_from_slice(f);
         }
         let body = Body::from_stream(futures::stream::iter(frames.into_iter().map(Ok::<_, std::io::Error>)));
-        let (read, hold) = read_held(&headers(None), body, 1024 * KIB as usize, &budget, &reading_of(&budget)).await.expect("fits");
+        let (read, hold) = read_held(&headers(None), body, 1024 * KIB as usize, &budget, &reading_of(&budget), None).await.expect("fits");
         assert_eq!(read.as_ref(), expected.as_slice());
         assert_eq!(hold.held() as u64, (expected.len() as u64 * FOOTPRINT_PER_BODY_BYTE).div_ceil(KIB));
         // A body of one large frame is that frame, not a copy of it.
         let single = Body::from_stream(futures::stream::iter([Ok::<_, std::io::Error>(large.clone())]));
-        let (read, _hold) = read_held(&headers(None), single, 1024 * KIB as usize, &budget, &reading_of(&budget)).await.expect("fits");
+        let (read, _hold) = read_held(&headers(None), single, 1024 * KIB as usize, &budget, &reading_of(&budget), None).await.expect("fits");
         assert_eq!(read.as_ptr(), large.as_ptr());
     }
 
     #[tokio::test]
     async fn a_forwarded_body_shrinks_to_what_its_answer_keeps_and_never_grows() {
         let budget = budget_for_bodies(100 * KIB);
-        let (body, mut hold) = read_held(&headers(None), chunked(1, 10 * 1024), 100 * KIB as usize, &budget, &reading_of(&budget)).await.expect("fits");
+        let (body, mut hold) = read_held(&headers(None), chunked(1, 10 * 1024), 100 * KIB as usize, &budget, &reading_of(&budget), None).await.expect("fits");
         assert_eq!(budget.held_bytes(), 10 * KIB * FOOTPRINT_PER_BODY_BYTE);
         // Many messages hold more than three times the body: at most what
         // was admitted (the floor past 6x is never grown into).

@@ -10,6 +10,7 @@ const me: Me = {
   is_super_admin: false,
   created_at: '2026-10-20T00:00:00Z',
   appliance: false,
+  sso_linked: false,
   tenant_slug: 'acme',
 };
 

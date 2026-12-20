@@ -4,7 +4,7 @@
   import Badge from '#lib/components/Badge.svelte';
   import { dedupeBadgesByCode } from '#lib/badges.js';
   import CopyButton from '#lib/components/CopyButton.svelte';
-  import { runOrigin } from '#lib/runOrigin.js';
+  import RunField from '#lib/components/audit/RunField.svelte';
   import DetailField from '#lib/components/audit/DetailField.svelte';
   import MetricChip from '#lib/components/audit/MetricChip.svelte';
   import StatusPill from '#lib/components/audit/StatusPill.svelte';
@@ -39,11 +39,7 @@
       <CopyButton text={row.request_id} />
     </DetailField>
     <DetailField label={m.browse_detail_time()} value={formatDateTime(row.timestamp)} />
-    {#if runOrigin(row.attestation)}
-      <DetailField label={m.audit_detail_run()}>
-        <span class="text-(--text-primary)" title={row.run_id ? m.audit_run_id({ id: row.run_id }) : undefined}>{runOrigin(row.attestation)}</span>
-      </DetailField>
-    {/if}
+    <RunField {row} />
     <DetailField label={m.browse_filter_surface()} value={row.surface === 'substitution' ? 'substitution' : '/mcp/web'} />
     {#if row.user_email}
       <DetailField label={m.browse_detail_user()}>

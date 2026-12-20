@@ -306,7 +306,7 @@ pub(crate) async fn turns(
          LEFT JOIN llm_audit a ON t.request_id = a.request_id AND t.timestamp = a.timestamp \
          LEFT JOIN upstream_servers us ON us.id = a.upstream_server_id \
          LEFT JOIN api_keys ak ON ak.id = g.key_id \
-         LEFT JOIN idp_connections ic ON ic.id = g.key_id \
+         LEFT JOIN oidc_apps ic ON ic.id = g.key_id \
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
          LEFT JOIN users u ON g.user_id = u.id \
          CROSS JOIN (SELECT c.request_id AS first, c.timestamp AS first_ts FROM conversation_turns c \
@@ -349,7 +349,7 @@ pub(crate) async fn correlated_media(
          LEFT JOIN llm_audit a ON t.request_id = a.request_id AND t.timestamp = a.timestamp {a_window} \
          LEFT JOIN upstream_servers us ON us.id = a.upstream_server_id \
          LEFT JOIN api_keys ak ON ak.id = g.key_id \
-         LEFT JOIN idp_connections ic ON ic.id = g.key_id \
+         LEFT JOIN oidc_apps ic ON ic.id = g.key_id \
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
          LEFT JOIN users u ON g.user_id = u.id \
          CROSS JOIN (SELECT false AS opens_view, false AS reads_whole) v \

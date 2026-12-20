@@ -459,6 +459,7 @@ async fn advance_cors_origins(
         routes::users::get_user,
         routes::users::update_user,
         routes::users::sign_out_user,
+        routes::users::unlink_sso,
         routes::users::get_user_usage,
         routes::users::delete_user,
         // Servers
@@ -577,12 +578,14 @@ async fn advance_cors_origins(
         routes::cache_presets::create_cache_preset,
         routes::cache_presets::update_cache_preset,
         routes::cache_presets::delete_cache_preset,
-        routes::idp_connections::list_idp_connections,
-        routes::idp_connections::get_idp_connection,
-        routes::idp_connections::create_idp_connection,
-        routes::idp_connections::update_idp_connection,
-        routes::idp_connections::delete_idp_connection,
-        routes::idp_connections::refresh_idp_connection_keys,
+        routes::oidc_apps::list_oidc_apps,
+        routes::oidc_apps::get_oidc_app,
+        routes::oidc_apps::create_oidc_app,
+        routes::oidc_apps::update_oidc_app,
+        routes::oidc_apps::delete_oidc_app,
+        routes::oidc_apps::oidc_apps_readiness,
+        routes::oidc_apps::refresh_oidc_app_keys,
+        routes::oidc_apps::check_oidc_app_token,
         routes::route_policies::list_route_policies,
         routes::route_policies::create_route_policy,
         routes::route_policies::update_route_policy,
@@ -671,6 +674,8 @@ async fn advance_cors_origins(
         routes::portal::my_sessions,
         routes::portal::my_session_conversation,
         routes::portal::my_session_linked,
+        routes::runs::my_runs,
+        routes::runs::my_run_sessions,
         routes::session_export::my_session_export,
         routes::portal::my_audit,
         routes::portal::my_trace,
@@ -734,6 +739,7 @@ async fn advance_cors_origins(
         crate::edge_v2::ingest::ingest_handler,
         crate::edge_v2::blobs::put_blob_handler,
         crate::edge_v2::replay::replay_handler,
+        crate::edge_v2::admit::admit_handler,
         crate::edge_v2::status::edge_sync_status,
         crate::edge_v2::status::tenant_sync_status,
         // Admin-action audit
@@ -749,6 +755,7 @@ async fn advance_cors_origins(
         routes::admin_auth::get_admin_account,
         routes::admin_auth::update_admin_account,
         routes::admin_auth::delete_admin_account,
+        routes::admin_auth::unlink_admin_sso,
         // Authentication
         routes::admin_auth::login,
         routes::admin_auth::logout,
@@ -848,6 +855,8 @@ async fn advance_cors_origins(
         routes::audit::get_session_conversation,
         routes::audit::list_sessions,
         routes::audit::get_session_linked,
+        routes::runs::list_runs,
+        routes::runs::list_run_sessions,
         routes::session_export::export_session,
         // Platform runtime config
         routes::runtime_config::get_runtime_config,
@@ -996,6 +1005,8 @@ async fn advance_cors_origins(
         streamscope_edge_api::replay::ReplayRequest,
         streamscope_edge_api::replay::ReplayResponse,
         streamscope_edge_api::replay::ReplayEvent,
+        streamscope_edge_api::admit::AdmitRequest,
+        streamscope_edge_api::admit::AdmitResponse,
         crate::edge_v2::status::EdgeSyncStatus,
         crate::edge_v2::status::EdgeInstanceSync,
         crate::edge_v2::status::TenantSyncStatus,
@@ -1136,13 +1147,20 @@ async fn advance_cors_origins(
         routes::cache_presets::CachePreset,
         routes::cache_presets::CreateCachePresetRequest,
         routes::cache_presets::UpdateCachePresetRequest,
-        routes::idp_connections::IdpConnection,
-        routes::idp_connections::IdpConnectionSetup,
-        routes::idp_connections::LibreChatSetup,
-        routes::idp_connections::IdpProviderKind,
-        routes::idp_connections::IdpConnectionMode,
-        routes::idp_connections::CreateIdpConnectionRequest,
-        routes::idp_connections::UpdateIdpConnectionRequest,
+        routes::oidc_apps::OidcApp,
+        routes::oidc_apps::OidcAppSetup,
+        routes::oidc_apps::LibreChatSetup,
+        routes::oidc_apps::OidcAppBlocked,
+        routes::oidc_apps::OidcAppsReadiness,
+        routes::oidc_apps::CreateOidcAppRequest,
+        routes::oidc_apps::UpdateOidcAppRequest,
+        routes::oidc_apps::CheckAppTokenRequest,
+        routes::oidc_apps::AppTokenReport,
+        oidc::admission::TokenCheck,
+        oidc::admission::TokenCheckKind,
+        oidc::apps::AppProblem,
+        streamscope_core::auth::apps::ProviderKind,
+        streamscope_core::auth::apps::AppMode,
         routes::ActionImpact,
         routes::route_policies::RoutePolicyRow,
         routes::route_policies::CreateRoutePolicy,
@@ -1335,6 +1353,7 @@ async fn advance_cors_origins(
         routes::tenants::AcceptInviteResponse,
         // Auth Config types
         routes::auth_config::AuthConfigResponse,
+        routes::auth_config::PrimarySidStatus,
         routes::auth_config::UpdateAuthConfigRequest,
         routes::auth_config::TenantAuthInfoResponse,
         routes::auth_config::OidcTestRequest,
@@ -1768,7 +1787,7 @@ async fn advance_cors_origins(
         (name = "Invites", description = "Tenant invite management — create, list, revoke, and accept invites"),
         (name = "Auth Config", description = "OIDC and authentication configuration per tenant"),
         (name = "API Keys", description = "Virtual API key lifecycle — create, list, revoke, usage stats"),
-        (name = "App Connections", description = "Applications that forward the company identity provider's access token as their credential"),
+        (name = "Apps", description = "Applications that forward the company identity provider's access token as their credential"),
         (name = "Model Catalog", description = "Model catalog entries for standardized model metadata"),
         (name = "MCP Catalog", description = "Catalog of MCP servers to browse and adopt: a remote as an upstream, a package as a local server"),
         (name = "MCP Local Servers", description = "MCP servers a developer's machine starts: the command lines written into client configs"),
@@ -2377,11 +2396,11 @@ async fn bring_up() -> anyhow::Result<()> {
         })));
     }
 
-    // App-connection key refresh — leader-elected. Re-reads the discovery
-    // document and signing keys of every enabled app connection's identity
-    // provider, each provider once, a bounded number at a time; a connection's
-    // keys are rewritten only when the provider's set changed, so a quiet poll
-    // bumps no config. A failed fetch keeps the stored keys and records why.
+    // App key refresh — leader-elected. Re-reads the discovery document and signing
+    // keys of the identity provider of every organisation with an enabled app,
+    // each provider once, a bounded number at a time; keys are rewritten only when
+    // the provider's set changed, so a quiet poll bumps no config. A failed fetch
+    // keeps the stored keys and records why.
     {
         let pool = state.db.clone();
         let token = root_token.child_token();

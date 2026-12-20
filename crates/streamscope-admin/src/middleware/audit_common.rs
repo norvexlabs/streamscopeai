@@ -875,7 +875,7 @@ fn diff_target_table(base: &str) -> Option<(&'static str, &'static str)> {
         "/mcp/issued-tokens" => Some(("oauth_issued_tokens", "jti")),
         "/route-policies" => row("route_policies"),
         "/cache-presets" => row("cache_presets"),
-        "/idp-connections" => row("idp_connections"),
+        "/oidc-apps" => row("oidc_apps"),
         "/profiles" => row("profiles"),
         "/destination-lists" => row("destination_lists"),
         "/qos-classes" => row("qos_classes"),

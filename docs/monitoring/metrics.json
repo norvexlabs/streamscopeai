@@ -514,6 +514,19 @@
       "unit": "requests"
     },
     {
+      "canonical": "none (a soft rate limit served from spare capacity)",
+      "category": "dispatch_gate",
+      "dashboard_omitted": null,
+      "help": "Requests over their caller's rate limit that the gate sent on spare capacity (the workspace's setting), since this replica started. Those it does not send are rate-limit refusals, and neither their refusals nor their waits are in the other dispatch figures.",
+      "labels": [],
+      "name": "streamscope_proxy_dispatch_over_limit_total",
+      "presence": "always",
+      "samples": "every",
+      "service": "proxy",
+      "type": "counter",
+      "unit": "requests"
+    },
+    {
       "canonical": "vLLM: vllm:num_requests_waiting",
       "category": "dispatch_gate",
       "dashboard_omitted": null,

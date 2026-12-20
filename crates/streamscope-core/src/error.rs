@@ -31,6 +31,9 @@ pub enum AppError {
         message: String,
         bucket: Option<crate::middleware::rate_limit::LimitBucket>,
         surface: Option<crate::middleware::rate_limit::RateSurface>,
+        /// When the minute the limit was reached in ends (unix ms): its count
+        /// starts again then. `None` outside the four limit buckets.
+        resets_at_ms: Option<u64>,
     },
 
     /// A budget refused the request; `bucket` names which one.
@@ -225,6 +228,12 @@ impl AppError {
     }
 }
 
+/// Whole seconds from `now_ms` until `at_ms`, rounded up; 1 once it has passed,
+/// never 0.
+fn secs_until(at_ms: u64, now_ms: u64) -> u64 {
+    at_ms.saturating_sub(now_ms).div_ceil(1000).max(1)
+}
+
 impl IntoResponse for AppError {
     /// The OpenAI grammar. A route that speaks another protocol re-renders the
     /// error through `envelope::render_errors_in`, which reads the
@@ -251,14 +260,7 @@ impl IntoResponse for AppError {
 
         let error = self.client_error();
 
-        // A capacity refusal is the one error here that can say WHEN to come
-        // back, and a client that retries immediately makes a busy pool worse.
-        let retry_after = match &self {
-            AppError::Saturated { retry_after_secs, .. } | AppError::RequestMemoryBusy { retry_after_secs } => {
-                axum::http::HeaderValue::from_str(&retry_after_secs.to_string()).ok()
-            }
-            _ => None,
-        };
+        let retry_after = self.retry_after_secs().map(axum::http::HeaderValue::from);
         let mut response = error.into_response(ApiVersion::ChatCompletions);
         // What the request ended on, read by the surface's outcome layer
         // (`proxy::outcome::observe`) with the status line.
@@ -547,7 +549,23 @@ impl AppError {
     /// A limit refusal without a bucket — for a throttle outside the four limit
     /// buckets (the pre-auth IP limiter).
     pub fn rate_limited(message: impl Into<String>) -> Self {
-        AppError::RateLimited { message: message.into(), bucket: None, surface: None }
+        AppError::RateLimited { message: message.into(), bucket: None, surface: None, resets_at_ms: None }
+    }
+
+    /// How long the client should wait before it tries again (`Retry-After`),
+    /// where the refusal can say: a client that retries immediately makes a
+    /// busy pool worse, and a reached limit answers it the same way until its
+    /// minute ends. Every surface that renders a refusal itself sends this.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            AppError::Saturated { retry_after_secs, .. } | AppError::RequestMemoryBusy { retry_after_secs } => {
+                Some(*retry_after_secs)
+            }
+            // Measured from now, not from when the limit was reached: a
+            // request over it may have waited for spare capacity since.
+            AppError::RateLimited { resets_at_ms, .. } => resets_at_ms.map(|at| secs_until(at, crate::usage::now_ms())),
+            _ => None,
+        }
     }
 
     /// Which surface's requests-per-minute cap refused the request.
@@ -875,6 +893,30 @@ mod tests {
         assert_eq!(e.audit_error_info().0, 504);
     }
 
+    /// A reached limit says when its minute ends, 1 once it has; a throttle
+    /// outside the limit buckets, whose window is its own, says nothing.
+    #[test]
+    fn a_reached_rate_limit_says_when_the_minute_ends() {
+        let retry_after = |resets_at_ms| {
+            let refusal = AppError::RateLimited { message: "reached".into(), bucket: None, surface: None, resets_at_ms };
+            let response = refusal.into_response();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            response.headers().get(axum::http::header::RETRY_AFTER).map(|v| v.to_str().unwrap().parse::<u64>().unwrap())
+        };
+        let now = crate::usage::now_ms();
+        let secs = retry_after(Some(now + 40_000)).expect("says when");
+        assert!((35..=40).contains(&secs), "{secs}");
+        assert_eq!(retry_after(Some(now - 5_000)), Some(1), "the minute ended while it waited");
+        assert_eq!(retry_after(None), None);
+    }
+
+    #[test]
+    fn the_wait_is_rounded_up_and_never_zero() {
+        for (at, now, secs) in [(60_000, 0, 60), (60_000, 1, 60), (60_000, 59_000, 1), (60_000, 59_999, 1), (60_000, 60_000, 1), (60_000, 99_000, 1)] {
+            assert_eq!(secs_until(at, now), secs, "{at} {now}");
+        }
+    }
+
     #[test]
     fn only_a_gate_refusal_carries_a_refusal_reason() {
         let refusal = AppError::Saturated {
@@ -884,7 +926,7 @@ mod tests {
         };
         assert_eq!(refusal.gate_refusal(), Some("queue_timeout"));
         // A rate limit is also a 429, and is not a capacity refusal.
-        let limited = AppError::RateLimited { message: "slow down".into(), bucket: None, surface: None };
+        let limited = AppError::RateLimited { message: "slow down".into(), bucket: None, surface: None, resets_at_ms: None };
         assert_eq!(limited.gate_refusal(), None);
     }
 

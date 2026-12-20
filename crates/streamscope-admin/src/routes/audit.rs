@@ -215,6 +215,8 @@ pub struct AuditQuery {
     pub badges: Option<BadgeCodes>,
     /// The API key the request authenticated with. Applies to every `kind`.
     pub key_id: Option<Uuid>,
+    /// The `ssai run` the request was sent from. Applies to every `kind`.
+    pub run_id: Option<Uuid>,
     /// LLM-side: what the response cache did — a dashboard's cache figure.
     pub cache: Option<AuditCacheFilter>,
     /// LLM-side: the cache mode the request ran under.

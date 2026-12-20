@@ -454,6 +454,9 @@ pub struct EffectiveLimitStack {
     pub binding: Option<LimitBucket>,
     /// The tenant's accounting currency the budgets are expressed in.
     pub currency: String,
+    /// Whether the member's LLM requests over a rate limit use spare capacity
+    /// where the gateway manages the model's server, instead of being refused.
+    pub uses_spare_capacity: bool,
 }
 
 /// How many meters a layer carries, in the order every per-metric array uses:
@@ -681,6 +684,36 @@ fn use_slot(metric: &str, window: &str, total: i64) -> Option<(usize, f64)> {
     }
 }
 
+/// How many chat models a workspace's providers offer, and how many of them a
+/// request over a rate limit can use spare capacity on.
+///
+/// An alias names a model inside one provider; it counts where one of its
+/// enabled targets has an endpoint the dispatch gate bounds
+/// (`EndpointConfig::gated`, on the resolved knobs). Chat models only: no other
+/// kind reaches the gate.
+pub async fn spare_capacity_reach(conn: &mut Scoped, workspace_id: Uuid) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(
+        concat!(r#"SELECT COUNT(*), COUNT(*) FILTER (WHERE gated) FROM (
+               SELECT bool_or(EXISTS (
+                          SELECT 1 FROM upstream_server_endpoints e
+                           WHERE e.tenant_id = s.tenant_id AND e.server_id = s.id AND e.enabled
+                             AND (s.adaptive_concurrency
+                                  OR COALESCE(e.max_in_flight, s.max_in_flight) IS NOT NULL
+                                  OR COALESCE(e.waiting_threshold, s.waiting_threshold) IS NOT NULL))) AS gated
+                 FROM workspace_downstream_access a
+                 JOIN downstream_routes r ON r.tenant_id = a.tenant_id AND r.provider_id = a.downstream_provider_id
+                 JOIN upstream_models m ON m.tenant_id = r.tenant_id AND m.id = r.model_id
+                 JOIN upstream_servers s ON s.tenant_id = m.tenant_id AND s.id = m.server_id
+                WHERE a.workspace_id = $1 AND "#, live_route_sql!(), r#" AND
+                      --{judge_capable}
+                GROUP BY r.provider_id, r.alias) models"#)
+            .replace(crate::routes::JUDGE_CAPABLE_MARKER, crate::routes::JUDGE_CAPABLE),
+    ))
+    .bind(workspace_id)
+    .fetch_one(&mut *conn)
+    .await
+}
+
 /// Build the effective-limit stack for `user_id` in `workspace_id`, on a
 /// tenant-scoped connection, as `viewer` may see it. The same resolvers the
 /// key bake uses, so this is exactly what the gateway enforces; the binding
@@ -696,13 +729,16 @@ pub async fn effective_stack(
     // Each layer beside the counter scope its use is read from.
     let mut layers: Vec<(LimitLayer, (&'static str, Uuid))> = Vec::new();
 
-    let (counts_toward_tenant, pool_shared): (bool, bool) = sqlx::query_as(
-        "SELECT counts_toward_tenant_budget, member_visibility = 'members' FROM workspaces WHERE id = $1",
+    let (counts_toward_tenant, pool_shared, uses_spare_capacity): (bool, bool, bool) = sqlx::query_as(
+        "SELECT counts_toward_tenant_budget, member_visibility = 'members', use_spare_capacity FROM workspaces WHERE id = $1",
     )
     .bind(workspace_id)
     .fetch_optional(&mut *conn)
     .await?
-    .unwrap_or((true, false));
+    .unwrap_or((true, false, false));
+    // Only where it applies to a model: told otherwise, a member whose every
+    // extra request is refused would read that it is served.
+    let uses_spare_capacity = uses_spare_capacity && spare_capacity_reach(&mut *conn, workspace_id).await?.1 > 0;
     let settings = load_tenant_budget_settings(&mut *conn).await?;
     if counts_toward_tenant && (settings.org_daily > 0.0 || settings.org_monthly > 0.0) {
         let c = RateLimitConfig::budget_only(settings.org_daily, settings.org_monthly, settings.org_alert_only);
@@ -797,7 +833,7 @@ pub async fn effective_stack(
         }
     }
     let currency = crate::routes::pricing::accounting_currency(&mut *conn).await.to_string();
-    Ok(EffectiveLimitStack { workspace_id, user_id, layers, binding, currency })
+    Ok(EffectiveLimitStack { workspace_id, user_id, layers, binding, currency, uses_spare_capacity })
 }
 
 #[cfg(test)]

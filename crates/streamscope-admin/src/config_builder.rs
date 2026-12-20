@@ -11,6 +11,7 @@
 //! list is checked against the scans each build actually made
 //! ([`untracked_reads`]).
 
+use crate::oidc::apps::{APP_SELECT, AppRow, SignIn, StoredIssuer};
 use std::collections::HashMap;
 
 use streamscope_core::config::ProfileKind;
@@ -37,8 +38,6 @@ pub const BODY_TABLES: &[&str] = &[
     "downstream_providers",
     "downstream_routes",
     "guardrail_policies",
-    "idp_connections",
-    "idp_issuer_keys",
     "mcp_upstream_servers",
     "mcp_user_credentials",
     "mcp_user_inputs",
@@ -47,6 +46,9 @@ pub const BODY_TABLES: &[&str] = &[
     "model_catalog",
     "model_presets",
     "oauth_issued_tokens",
+    "oidc_app_issuers",
+    "oidc_app_keys",
+    "oidc_apps",
     "platform_egress",
     "platform_setting_overrides",
     "profiles",
@@ -500,7 +502,7 @@ pub async fn build_tenant_body(
     .await?;
 
     // The grants, limits and budgets every credential of a workspace is baked
-    // with — a key and an app connection alike, through the one function.
+    // with — a key and an app alike, through the one function.
     let bake = CredentialBake {
         routes_by_provider: &routes_by_provider,
         byok_downstream_info: &byok_downstream_info,
@@ -839,11 +841,11 @@ pub async fn build_tenant_body(
     let admin_public_url = layered("admin_public_url");
     let api_public_url = layered("api_public_url");
 
-    // App connections: their audiences carry the tenant's prefix, built from
-    // the proxy public URL just resolved and the tenant's id.
+    // Apps: their audiences carry the tenant's prefix, built from the proxy public
+    // URL just resolved and the tenant's id.
     let audience_prefix =
-        proxy_public_url.as_deref().map(|url| streamscope_core::auth::idp::audience_prefix(url, tenant_id));
-    let idp_connections = load_idp_connections(&mut *conn, tenant_id, audience_prefix.as_deref(), &bake).await?;
+        proxy_public_url.as_deref().map(|url| streamscope_core::auth::apps::audience_prefix(url, tenant_id));
+    let apps = load_apps(&mut *conn, tenant_id, audience_prefix.as_deref(), &bake).await?;
 
     tracing::debug!(
         model_mappings = model_mappings.len(),
@@ -866,7 +868,7 @@ pub async fn build_tenant_body(
         tenant_slug,
         model_mappings,
         api_keys,
-        idp_connections,
+        apps,
         settings,
         transform_programs,
         mcp_upstream_servers,
@@ -907,7 +909,7 @@ pub async fn build_tenant_body(
 }
 
 /// The rows the grants, limits and budgets of a credential are baked from —
-/// read once per build, shared by every key and app connection.
+/// read once per build, shared by every key and app.
 struct CredentialBake<'a> {
     routes_by_provider: &'a HashMap<String, Vec<&'a EdgeModelMapping>>,
     byok_downstream_info: &'a HashMap<uuid::Uuid, streamscope_core::config::model_map::ByokPassthrough>,
@@ -932,7 +934,7 @@ struct KeyRow {
 }
 
 /// One credential of a workspace: an `api_keys` row (with its user), or an app
-/// connection (its id as `key_id`, its service account or no user yet).
+/// (its id as `key_id`, its service account or no user yet).
 #[derive(sqlx::FromRow)]
 struct Credential {
     user_id: uuid::Uuid,
@@ -1225,222 +1227,101 @@ fn build_model_map(routes: &[&EdgeModelMapping]) -> ModelMap {
     model_map
 }
 
-/// An `idp_connections` row with its service account, as the build reads it.
+/// A linked member of a workspace that `each_user` apps use.
 #[derive(sqlx::FromRow)]
-struct IdpConnectionRow {
-    id: uuid::Uuid,
-    workspace_id: uuid::Uuid,
-    name: String,
-    provider_kind: String,
-    discovery_issuer: String,
-    token_issuer: String,
-    audience: String,
-    client_ids: Vec<String>,
-    mode: String,
-    required_role: Option<String>,
-    /// The role of the connection's workspace (`workspaces.role`).
-    workspace_role: String,
-    /// The service account (`app` mode); all `None` when the connection names
-    /// none.
-    sa_id: Option<uuid::Uuid>,
-    sa_email: Option<String>,
-    sa_display_name: Option<String>,
-    sa_auth_source: Option<String>,
-    sa_active: Option<bool>,
-    /// Whether the service account is a member of the connection's workspace.
-    sa_member: bool,
-}
-
-/// A user who may be named by an `each_user` token of a workspace.
-struct WorkspaceMemberRow {
+struct AppMemberRow {
     workspace_id: uuid::Uuid,
     user_id: uuid::Uuid,
     email: String,
     display_name: Option<String>,
     auth_source: Option<String>,
+    oidc_sid: Option<String>,
+    /// The subject, where it is one of the issuer the tenant signs in with.
+    subject: Option<String>,
 }
 
-/// How the tenant signs in, as an `each_user` connection needs it: its
-/// `auth_mode`, sign-in issuer, account claim, and whether the sign-in accepts
-/// that claim with no verification statement.
-struct TenantSignIn {
-    account_claim: String,
-    auth_mode: String,
-    issuer: Option<String>,
-    allow_unverified: bool,
-}
-
-/// The tenant's app connections, baked: the enabled ones with at least one
-/// signing key, each through [`CredentialBake::context`] like a key of its
-/// workspace. `audience_prefix` is the tenant's (`None` without a proxy
-/// public URL).
-async fn load_idp_connections(
+/// The tenant's enabled apps, with the provider whose tokens they take and the
+/// members those may name; `None` when none can serve.
+async fn load_apps(
     conn: &mut Scoped,
     tenant_id: uuid::Uuid,
     audience_prefix: Option<&str>,
     bake: &CredentialBake<'_>,
-) -> Result<Vec<streamscope_edge_api::config::EdgeIdpConnection>, sqlx::Error> {
-    let connections: Vec<IdpConnectionRow> = sqlx::query_as(
-        r#"SELECT c.id, c.workspace_id, c.name, c.provider_kind, c.discovery_issuer, c.token_issuer, c.audience,
-                  c.client_ids, c.mode, c.required_role, w.role AS workspace_role,
-                  u.id AS sa_id, u.email AS sa_email, u.display_name AS sa_display_name,
-                  u.auth_source AS sa_auth_source, u.is_active AS sa_active,
-                  EXISTS (SELECT 1 FROM workspace_members wm
-                          WHERE wm.tenant_id = c.tenant_id AND wm.workspace_id = c.workspace_id
-                            AND wm.user_id = c.service_account_user_id) AS sa_member
-           FROM idp_connections c
-           JOIN workspaces w ON w.tenant_id = c.tenant_id AND w.id = c.workspace_id
-           LEFT JOIN users u ON u.id = c.service_account_user_id
-           WHERE c.enabled
-           ORDER BY c.id"#,
-    )
-    .fetch_all(&mut *conn)
-    .await?;
-    if connections.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut keys: HashMap<uuid::Uuid, Vec<streamscope_core::auth::idp::IdpKey>> = HashMap::new();
-    let key_rows: Vec<(uuid::Uuid, String, serde_json::Value)> =
-        sqlx::query_as("SELECT connection_id, kid, jwk FROM idp_issuer_keys ORDER BY connection_id, kid")
+) -> Result<Option<streamscope_edge_api::config::EdgeApps>, sqlx::Error> {
+    let apps: Vec<AppRow> =
+        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("{APP_SELECT} WHERE a.tenant_id = $1 AND a.enabled ORDER BY a.id")))
+            .bind(tenant_id)
             .fetch_all(&mut *conn)
             .await?;
-    for (connection_id, kid, jwk) in key_rows {
-        keys.entry(connection_id).or_default().push(streamscope_core::auth::idp::IdpKey { kid, jwk });
+    if apps.is_empty() {
+        return Ok(None);
     }
-
-    // Only the workspaces an `each_user` connection serves: a membership
-    // elsewhere is in no body.
-    let members: Vec<WorkspaceMemberRow> = sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, String, Option<String>, Option<String>)>(
-        r#"SELECT wm.workspace_id, u.id, u.email, u.display_name, u.auth_source
+    let sign_in = SignIn::load(&mut *conn).await?;
+    let stored = StoredIssuer::load(&mut *conn).await?;
+    // Only the workspaces an `each_user` app uses: a membership elsewhere is in no
+    // body. An account nobody is linked to is left out: its person's first
+    // request asks, and links it.
+    let members: Vec<AppMemberRow> = sqlx::query_as(
+        r#"SELECT wm.workspace_id, u.id AS user_id, u.email, u.display_name, u.auth_source, u.oidc_sid,
+                  CASE WHEN u.oidc_issuer = $2 THEN u.oidc_sub END AS subject
            FROM workspace_members wm
-           JOIN users u ON u.id = wm.user_id
-           WHERE u.is_active
-             AND wm.workspace_id IN (SELECT workspace_id FROM idp_connections WHERE enabled AND mode = 'each_user')
+           JOIN users u ON u.tenant_id = wm.tenant_id AND u.id = wm.user_id
+           WHERE wm.tenant_id = $1 AND u.is_active
+             AND (u.oidc_sid IS NOT NULL OR (u.oidc_issuer = $2 AND u.oidc_sub IS NOT NULL))
+             AND wm.workspace_id IN (SELECT workspace_id FROM oidc_apps WHERE tenant_id = $1 AND enabled AND mode = 'each_user')
            ORDER BY wm.workspace_id, u.id"#,
     )
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .map(|(workspace_id, user_id, email, display_name, auth_source)| WorkspaceMemberRow {
-        workspace_id,
-        user_id,
-        email,
-        display_name,
-        auth_source,
-    })
-    .collect();
-
-    // How the tenant signs in: the claim its sign-in keys accounts on, and
-    // whether it signs in with an identity provider (which). A tenant with no
-    // sign-in settings keys on `email` (the column's default) with passwords.
-    let sign_in = sqlx::query_as::<_, (String, String, Option<String>, bool)>(
-        "SELECT oidc_email_claim, auth_mode, oidc_issuer_url, oidc_allow_unverified_email \
-         FROM tenant_auth_configs WHERE tenant_id = $1",
-    )
     .bind(tenant_id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .map_or_else(
-        || TenantSignIn {
-            account_claim: "email".to_string(),
-            auth_mode: "internal".to_string(),
-            issuer: None,
-            allow_unverified: false,
-        },
-        |(account_claim, auth_mode, issuer, allow_unverified)| TenantSignIn {
-            account_claim,
-            auth_mode,
-            issuer,
-            allow_unverified,
-        },
-    );
-
-    Ok(bake_idp_connections(tenant_id, connections, keys, &members, &sign_in, audience_prefix, bake))
+    .bind(sign_in.oidc_issuer())
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(bake_apps(tenant_id, &apps, members, &sign_in, stored.as_ref(), audience_prefix, bake))
 }
 
-/// Bake app connections from their rows — a pure function of them. Left out,
-/// each logged: a connection of a provider kind this release does not verify,
-/// of an unknown mode, on the Agent or Inline AI workspace, whose token issuer
-/// is not an absolute http(s) URL or is the gateway's own, whose audience is
-/// not under the tenant's prefix (its proxy public URL changed since the save,
-/// or no proxy public URL is set), in `each_user` mode while the tenant does
-/// not sign in with the connection's provider or its sign-in does not vouch
-/// for the account claim, or in `app` mode without an active service account
-/// (deleted, disabled, or not a service account) that is a member of the
-/// connection's workspace. `each_user` members are the
-/// active non-service users with a membership in the connection's workspace,
-/// each with the member limit a key of theirs carries there. A connection has
-/// no budget of its own: the workspace's and the member's limits apply.
-fn bake_idp_connections(
+/// Bake the apps from their rows — a pure function of them. An organisation that
+/// cannot take any provider's tokens has none, and an app that cannot serve is
+/// left out: both for a reason the console shows
+/// ([`crate::oidc::apps::AppProblem`]).
+///
+/// Members are the active people of each `each_user` app's workspace, each with the
+/// member limit a key of theirs carries there, by the identifier their account is
+/// linked to: the SID alone where it has one. The allowed domains travel beside them
+/// (`IssuerSpec::addresses`): they are judged on what each token states. An app has no budget of its own: the workspace's and
+/// the member's limits apply.
+fn bake_apps(
     tenant_id: uuid::Uuid,
-    connections: Vec<IdpConnectionRow>,
-    mut keys: HashMap<uuid::Uuid, Vec<streamscope_core::auth::idp::IdpKey>>,
-    members: &[WorkspaceMemberRow],
-    sign_in: &TenantSignIn,
+    apps: &[AppRow],
+    members: Vec<AppMemberRow>,
+    sign_in: &SignIn,
+    stored: Option<&StoredIssuer>,
     audience_prefix: Option<&str>,
     bake: &CredentialBake<'_>,
-) -> Vec<streamscope_edge_api::config::EdgeIdpConnection> {
-    use streamscope_core::auth::idp::{
-        IdpConnectionSpec, IdpMember, IdpMode, IdpProviderKind, audience_in_tenant, token_issuer_acceptable,
-    };
-    let mut out = Vec::new();
-    for c in connections {
-        let skip = |why: &str| tracing::warn!(connection_id = %c.id, "app connection not sent to the gateways: {why}");
-        let Some(provider_kind) = IdpProviderKind::parse(&c.provider_kind) else {
-            skip("its provider kind is not verified by this release");
-            continue;
-        };
-        let Some(mode) = IdpMode::parse(&c.mode) else {
-            skip("unknown mode");
-            continue;
-        };
-        if !crate::routes::idp_connections::workspace_takes_connections(&c.workspace_role) {
-            skip("its workspace is the Agent or Inline AI workspace");
+) -> Option<streamscope_edge_api::config::EdgeApps> {
+    use streamscope_core::auth::apps::{AppMember, AppMode, AppsSpec, PersonLink, WorkspaceMembers};
+
+    let issuer = crate::oidc::apps::issuer_spec(sign_in, stored).ok()?;
+    let audience_prefix = audience_prefix?;
+    let mut peoples_workspaces = std::collections::BTreeSet::new();
+    let mut specs = Vec::new();
+    for app in apps {
+        let Some(mode) = app.mode() else { continue };
+        if app.problem(mode, issuer.provider_kind, sign_in).is_some() {
             continue;
         }
-        if !token_issuer_acceptable(&c.token_issuer) {
-            skip("its token issuer is not an absolute http(s) URL, or is the gateway's own");
-            continue;
-        }
-        if !audience_prefix.is_some_and(|p| audience_in_tenant(&c.audience, p)) {
-            skip("its audience is not under the organisation's prefix (proxy public URL and organisation id)");
-            continue;
-        }
-        if mode == IdpMode::EachUser
-            && !crate::routes::idp_connections::signs_in_with(
-                Some((sign_in.auth_mode.as_str(), sign_in.issuer.as_deref())),
-                &c.discovery_issuer,
-            )
-        {
-            skip("each user, but the organisation does not sign in with this provider");
-            continue;
-        }
-        if mode == IdpMode::EachUser
-            && !crate::routes::idp_connections::account_claim_vouched(&sign_in.account_claim, sign_in.allow_unverified)
-        {
-            skip("each user, but the organisation's sign-in does not accept the account claim unverified");
-            continue;
-        }
-        let Some(keys) = keys.remove(&c.id).filter(|k| !k.is_empty()) else {
-            continue;
-        };
-        // The principal of the credential: the service account in `app` mode;
-        // in `each_user` mode none yet — the person is put in per request.
-        let (user_id, email, display_name, auth_source) = match mode {
-            IdpMode::App => match (c.sa_id, c.sa_active) {
-                (Some(id), Some(true))
-                    if c.sa_auth_source.as_deref() == Some(crate::service_account::SERVICE_AUTH_SOURCE)
-                        && c.sa_member =>
-                {
-                    (id, c.sa_email.clone(), c.sa_display_name.clone(), c.sa_auth_source.clone())
-                }
-                _ => {
-                    skip("app mode without an active service account that is a member of the workspace");
-                    continue;
-                }
-            },
-            IdpMode::EachUser => (uuid::Uuid::nil(), None, None, None),
+        // The principal of the credential: the service account in `app` mode; in
+        // `each_user` mode none yet — the person is put in per request.
+        let (user_id, email, display_name, auth_source) = match (mode, app.service_account_user_id) {
+            (AppMode::App, Some(id)) => (
+                id,
+                app.sa_email.clone(),
+                app.sa_display_name.clone(),
+                Some(crate::service_account::SERVICE_AUTH_SOURCE.to_string()),
+            ),
+            (AppMode::App, None) => continue,
+            (AppMode::EachUser, _) => {
+                peoples_workspaces.insert(app.workspace_id);
+                (uuid::Uuid::nil(), None, None, None)
+            }
         };
         let context = bake.context(Credential {
             user_id,
@@ -1449,10 +1330,9 @@ fn bake_idp_connections(
             display_name,
             auth_source,
             expires_at: None,
-            key_id: c.id,
-            workspace_id: c.workspace_id,
+            key_id: app.id,
+            workspace_id: app.workspace_id,
             forward_auth: false,
-            // A connection has no budget of its own.
             daily_budget: None,
             monthly_budget: None,
             budget_mode: "enforce".to_string(),
@@ -1461,42 +1341,34 @@ fn bake_idp_connections(
             qos_class_elevated: false,
             made_by_other: false,
         });
-        let members = match mode {
-            IdpMode::App => Vec::new(),
-            IdpMode::EachUser => members
-                .iter()
-                .filter(|m| m.workspace_id == c.workspace_id)
-                .filter(|m| m.auth_source.as_deref() != Some(crate::service_account::SERVICE_AUTH_SOURCE))
-                .map(|m| IdpMember {
-                    account: m.email.to_lowercase(),
-                    user_id: m.user_id,
-                    email: Some(m.email.clone()),
-                    display_name: m.display_name.clone(),
-                    user_rate_override: streamscope_core::auth::member_limits::resolve_member_limit(
-                        bake.member_limit_defaults.get(&c.workspace_id),
-                        bake.member_limit_exceptions.get(&(c.workspace_id, m.user_id)),
-                        crate::service_account::member_kind(m.auth_source.as_deref()),
-                    ),
-                })
-                .collect(),
-        };
-        out.push(IdpConnectionSpec {
-            id: c.id,
-            workspace_id: c.workspace_id,
-            name: c.name,
-            provider_kind,
-            token_issuer: c.token_issuer,
-            audience: c.audience,
-            client_ids: c.client_ids,
-            mode,
-            required_role: c.required_role,
-            account_claim: sign_in.account_claim.clone(),
-            keys,
-            context,
-            members,
+        specs.push(app.spec(mode, audience_prefix, context));
+    }
+    if specs.is_empty() {
+        return None;
+    }
+
+    let mut by_workspace: std::collections::BTreeMap<uuid::Uuid, Vec<AppMember>> = Default::default();
+    for m in members {
+        let person = m.auth_source.as_deref() != Some(crate::service_account::SERVICE_AUTH_SOURCE);
+        if !person || !peoples_workspaces.contains(&m.workspace_id) {
+            continue;
+        }
+        let Some(link) = m.oidc_sid.map(PersonLink::Sid).or(m.subject.map(PersonLink::Subject)) else { continue };
+        by_workspace.entry(m.workspace_id).or_default().push(AppMember {
+            link,
+            user_id: m.user_id,
+            display_name: m.display_name,
+            user_rate_override: streamscope_core::auth::member_limits::resolve_member_limit(
+                bake.member_limit_defaults.get(&m.workspace_id),
+                bake.member_limit_exceptions.get(&(m.workspace_id, m.user_id)),
+                crate::service_account::member_kind(m.auth_source.as_deref()),
+            ),
+            email: Some(m.email),
         });
     }
-    out
+    let members =
+        by_workspace.into_iter().map(|(workspace_id, members)| WorkspaceMembers { workspace_id, members }).collect();
+    Some(AppsSpec { issuer, apps: specs, members })
 }
 
 /// A stored profile `kind` this release knows and sends to an edge
@@ -1546,11 +1418,11 @@ mod tests {
         assert!(scanned_outside(&after, &after, &[]).is_empty());
     }
 
-    mod idp {
+    mod apps {
         use super::super::*;
         use std::collections::BTreeSet;
         use streamscope_core::auth::RateLimitConfig;
-        use streamscope_core::auth::idp::IdpMode;
+        use streamscope_core::auth::apps::{AppMode, IssuerKey, PersonLink, ProviderKind};
         use streamscope_core::auth::member_limits::MemberLimits;
 
         fn id(n: u128) -> uuid::Uuid {
@@ -1615,270 +1487,137 @@ mod tests {
             }
         }
 
-        type ServiceAccount = Option<(uuid::Uuid, String, Option<String>, Option<String>, bool)>;
-
         const ISSUER: &str = "https://adfs.example.com/adfs";
         const PREFIX: &str = "https://ai.example.com/t/00000000-0000-0000-0000-000000000001/";
+        const SID: &str = "S-1-5-21-1-2-3-1104";
 
-        /// The tenant signs in with the connections' provider.
-        fn oidc() -> TenantSignIn {
-            TenantSignIn {
-                account_claim: "upn".into(),
+        /// The tenant signs in with AD FS and accepts its addresses.
+        fn oidc() -> SignIn {
+            SignIn {
                 auth_mode: "oidc".into(),
                 issuer: Some(format!("{ISSUER}/")),
+                client_id: Some("gateway".into()),
+                account_claim: "upn".into(),
                 allow_unverified: true,
+                allowed_domains: None,
             }
         }
 
-        fn baked(
-            conns: Vec<IdpConnectionRow>,
-            ids: &[u128],
-            members: &[WorkspaceMemberRow],
-            sign_in: &TenantSignIn,
-            b: &CredentialBake<'_>,
-        ) -> Vec<streamscope_edge_api::config::EdgeIdpConnection> {
-            bake_idp_connections(id(TENANT), conns, keys_for(ids), members, sign_in, Some(PREFIX), b)
-        }
-
-        fn connection(n: u128, mode: &str, service_account: ServiceAccount) -> IdpConnectionRow {
-            let (sa_id, sa_email, sa_display_name, sa_auth_source, sa_active) = match service_account {
-                Some((id, email, name, source, active)) => (Some(id), Some(email), name, source, Some(active)),
-                None => (None, None, None, None, None),
-            };
-            IdpConnectionRow {
-                id: id(n),
-                workspace_id: id(WS),
-                name: format!("conn {n}"),
-                provider_kind: "adfs".into(),
+        fn stored() -> StoredIssuer {
+            StoredIssuer {
                 discovery_issuer: ISSUER.into(),
                 token_issuer: "http://adfs.example.com/adfs/services/trust".into(),
-                audience: format!("{PREFIX}app-{n}"),
-                client_ids: vec!["librechat".into()],
-                mode: mode.into(),
-                required_role: None,
-                workspace_role: "standard".into(),
-                sa_id,
-                sa_email,
-                sa_display_name,
-                sa_auth_source,
-                sa_active,
-                sa_member: sa_id.is_some(),
+                keys: vec![IssuerKey { kid: "k1".into(), jwk: serde_json::json!({}) }],
             }
         }
 
-        fn keys_for(ids: &[u128]) -> HashMap<uuid::Uuid, Vec<streamscope_core::auth::idp::IdpKey>> {
-            ids.iter()
-                .map(|n| (id(*n), vec![streamscope_core::auth::idp::IdpKey { kid: "k1".into(), jwk: serde_json::json!({}) }]))
-                .collect()
-        }
-
-        fn sa(n: u128, source: &str, active: bool) -> ServiceAccount {
-            Some((id(n), format!("svc{n}@example.com"), None, Some(source.into()), active))
-        }
-
-        /// An app connection serves its service account and nothing else: one
-        /// whose account was deleted (NULL), disabled, or is a person is not
-        /// sent at all — beside the positive control that is.
-        #[test]
-        fn an_app_connection_without_an_active_service_account_is_left_out() {
-            let r = rows();
-            let conns = vec![
-                connection(1, "app", None),
-                connection(2, "app", sa(201, "service", false)),
-                connection(3, "app", sa(202, "oidc", true)),
-                connection(4, "app", sa(203, "service", true)),
-            ];
-            let baked = baked(conns, &[1, 2, 3, 4], &[], &oidc(), &bake(&r));
-            assert_eq!(baked.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4)]);
-            let c = &baked[0];
-            assert_eq!(c.mode, IdpMode::App);
-            assert_eq!(c.context.user_id, id(203));
-            assert_eq!(c.context.email.as_deref(), Some("svc203@example.com"));
-            assert!(c.members.is_empty());
-        }
-
-        /// A connection is baked by the same code as a key of its workspace:
-        /// routes, grants, the workspace pool, the tenant ceiling, no budget of
-        /// its own, and never a forward key.
-        #[test]
-        fn a_connection_is_baked_like_a_key_of_its_workspace() {
-            let r = rows();
-            let b = bake(&r);
-            let baked = baked(vec![connection(4, "app", sa(203, "service", true))], &[4], &[], &oidc(), &b);
-            let key = b.context(Credential {
-                user_id: id(203),
-                tenant_id: id(TENANT),
-                email: Some("svc203@example.com".into()),
-                display_name: None,
-                auth_source: Some("service".into()),
-                expires_at: None,
-                key_id: id(4),
+        fn app(n: u128, mode: &str) -> AppRow {
+            let own = mode == "app";
+            AppRow {
+                id: id(n),
                 workspace_id: id(WS),
-                forward_auth: false,
-                daily_budget: None,
-                monthly_budget: None,
-                budget_mode: "enforce".into(),
-                bound_downstream_id: None,
-                qos_class_id: None,
-                qos_class_elevated: false,
-                made_by_other: false,
-            });
-            let ctx = &baked[0].context;
-            assert_eq!(serde_json::to_value(ctx).unwrap(), serde_json::to_value(&key).unwrap());
-            assert_eq!(ctx.key_id, Some(id(4)));
-            assert!(ctx.model_map.mappings.contains_key("gpt"));
-            assert_eq!(ctx.allowed_provider_ids, [id(PROVIDER)]);
-            assert_eq!(ctx.allowed_virtual_server_ids, [id(40)]);
-            assert_eq!(ctx.allowed_a2a_agent_ids, [id(50)]);
-            assert_eq!(ctx.rate_limit.requests_per_minute, 7);
-            assert!(ctx.key_budget.is_none(), "no budget of its own");
-            assert!(ctx.tenant_budget.is_some());
-            assert!(!ctx.forward_auth);
-            assert!(ctx.mcp_scope.is_none());
+                workspace_name: "ws".into(),
+                workspace_role: "standard".into(),
+                name: format!("app {n}"),
+                client_id: "librechat".into(),
+                audience_name: format!("app-{n}"),
+                mode: mode.into(),
+                required_role: None,
+                add_people: true,
+                enabled: true,
+                service_account_user_id: own.then(|| id(200)),
+                sa_email: own.then(|| "svc@example.com".into()),
+                sa_display_name: None,
+                sa_usable: own,
+                created_at: chrono::DateTime::UNIX_EPOCH,
+                updated_at: chrono::DateTime::UNIX_EPOCH,
+            }
         }
 
-        /// Each-user members: the active non-service users with a membership
-        /// in the connection's workspace (the query reads only active users),
-        /// keyed by the lowercased email, each with the member limit a key of
-        /// theirs carries; the account claim is the tenant's.
-        #[test]
-        fn each_user_members_are_the_workspaces_people_with_their_limits() {
-            let r = rows();
-            let member = |ws: u128, user: u128, email: &str, source: Option<&str>| WorkspaceMemberRow {
+        fn member(ws: u128, user: u128, sid: Option<&str>, subject: Option<&str>) -> AppMemberRow {
+            AppMemberRow {
                 workspace_id: id(ws),
                 user_id: id(user),
-                email: email.into(),
-                display_name: Some(format!("user {user}")),
-                auth_source: source.map(str::to_string),
+                email: format!("u{user}@example.com"),
+                display_name: None,
+                auth_source: Some("oidc".into()),
+                oidc_sid: sid.map(str::to_string),
+                subject: subject.map(str::to_string),
+            }
+        }
+
+        fn baked(apps: &[AppRow], members: Vec<AppMemberRow>, sign_in: &SignIn) -> Option<streamscope_edge_api::config::EdgeApps> {
+            bake_apps(id(TENANT), apps, members, sign_in, Some(&stored()), Some(PREFIX), &bake(&rows()))
+        }
+
+        fn ids(apps: &Option<streamscope_edge_api::config::EdgeApps>) -> Vec<u128> {
+            apps.as_ref().map(|a| a.apps.iter().map(|a| a.id.as_u128()).collect()).unwrap_or_default()
+        }
+
+        #[test]
+        fn an_app_is_baked_like_a_key_of_its_workspace() {
+            let baked = baked(&[app(1, "each_user"), app(2, "app")], vec![member(WS, 100, Some(SID), None)], &oidc()).unwrap();
+            assert_eq!(baked.issuer.provider_kind, ProviderKind::Adfs);
+            assert_eq!(baked.issuer.token_issuer, "http://adfs.example.com/adfs/services/trust");
+            let [each, own] = &baked.apps[..] else { panic!("two apps") };
+            assert_eq!((each.mode, each.audience.as_str()), (AppMode::EachUser, &*format!("{PREFIX}app-1")));
+            assert_eq!((each.context.user_id, each.context.key_id), (uuid::Uuid::nil(), Some(id(1))));
+            assert!(each.context.model_map.mappings.contains_key("gpt"));
+            assert_eq!(each.context.allowed_virtual_server_ids, [id(40)]);
+            assert_eq!(each.context.allowed_a2a_agent_ids, [id(50)]);
+            assert_eq!(each.context.rate_limit.requests_per_minute, 7);
+            assert!(each.context.key_budget.is_none(), "an app has no budget of its own");
+            assert_eq!((own.mode, own.context.user_id), (AppMode::App, id(200)));
+        }
+
+        /// Each with its positive control: the same app, the state right.
+        #[test]
+        fn an_organisation_or_an_app_that_cannot_serve_is_left_out() {
+            let each = [app(1, "each_user")];
+            let with = |sign_in: &SignIn, stored: Option<&StoredIssuer>, prefix: Option<&str>| {
+                ids(&bake_apps(id(TENANT), &each, vec![], sign_in, stored, prefix, &bake(&rows())))
             };
-            let members = [
-                member(WS, 100, "Dana@Example.com", Some("oidc")),
-                member(WS, 101, "lee@example.com", None),
-                member(WS, 102, "svc@example.com", Some("service")),
-                member(OTHER_WS, 103, "other@example.com", Some("oidc")),
+            assert_eq!(with(&oidc(), Some(&stored()), Some(PREFIX)), [1]);
+            assert!(with(&oidc(), None, Some(PREFIX)).is_empty(), "no keys read");
+            assert!(with(&oidc(), Some(&stored()), None).is_empty(), "no proxy public URL");
+            assert!(with(&SignIn { auth_mode: "internal".into(), ..oidc() }, Some(&stored()), Some(PREFIX)).is_empty());
+            let moved = SignIn { issuer: Some("https://new.example.com/adfs".into()), ..oidc() };
+            assert!(with(&moved, Some(&stored()), Some(PREFIX)).is_empty(), "the keys are another provider's");
+            let strict = SignIn { allow_unverified: false, ..oidc() };
+            assert!(with(&strict, Some(&stored()), Some(PREFIX)).is_empty(), "no address is vouched for");
+
+            let no_account = AppRow { sa_usable: false, ..app(3, "app") };
+            let agent = AppRow { workspace_role: "agent".into(), ..app(4, "each_user") };
+            let unknown = AppRow { mode: "later".into(), ..app(5, "each_user") };
+            assert_eq!(ids(&baked(&[app(2, "app"), no_account, agent, unknown], vec![], &oidc())), [2]);
+            // An app on its own account names nobody by an address.
+            assert_eq!(ids(&baked(&[app(2, "app")], vec![], &strict)), [2]);
+        }
+
+        #[test]
+        fn members_are_the_linked_people_of_the_apps_workspaces() {
+            let service = AppMemberRow { auth_source: Some("service".into()), ..member(WS, 102, None, Some("svc")) };
+            let members = || vec![
+                member(WS, 100, Some(SID), Some("shared")),
+                member(WS, 101, None, Some("s101")),
+                member(WS, 104, None, None),
+                member(OTHER_WS, 105, None, Some("s105")),
             ];
-            let baked = baked(vec![connection(5, "each_user", None)], &[5], &members, &oidc(), &bake(&r));
-            let c = &baked[0];
-            assert_eq!(c.account_claim, "upn");
-            assert_eq!(c.context.user_id, uuid::Uuid::nil(), "no person until a token names one");
-            let got: Vec<_> = c
-                .members
-                .iter()
-                .map(|m| (m.account.as_str(), m.user_id, m.email.as_deref(), m.user_rate_override.as_ref().map(|l| l.requests_per_minute)))
-                .collect();
-            assert_eq!(
-                got,
-                [
-                    ("dana@example.com", id(100), Some("Dana@Example.com"), Some(5)),
-                    ("lee@example.com", id(101), Some("lee@example.com"), Some(9)),
-                ]
-            );
-        }
-
-        /// A connection with no stored key, of a provider kind not verified
-        /// yet, or of an unknown mode is not sent.
-        #[test]
-        fn a_connection_that_cannot_verify_is_left_out() {
-            let r = rows();
-            let mut entra = connection(6, "each_user", None);
-            entra.provider_kind = "entra".into();
-            let conns = vec![connection(5, "each_user", None), connection(7, "each_user", None), entra, connection(8, "both", None)];
-            let baked = baked(conns, &[5, 6, 8], &[], &oidc(), &bake(&r));
-            assert_eq!(baked.iter().map(|c| c.id).collect::<Vec<_>>(), [id(5)]);
-        }
-
-        /// An audience no longer under the tenant's prefix (its slug or proxy
-        /// public URL changed) is not sent, nor is any connection while no
-        /// proxy public URL is set.
-        #[test]
-        fn a_connection_whose_audience_left_the_tenants_prefix_is_left_out() {
-            let r = rows();
-            let mut moved = connection(9, "app", sa(203, "service", true));
-            moved.audience = "https://ai.example.com/t/acme/app-9".into();
-            let mut bare = connection(10, "app", sa(203, "service", true));
-            bare.audience = PREFIX.into();
-            let conns = vec![connection(4, "app", sa(203, "service", true)), moved, bare];
-            let got = baked(conns, &[4, 9, 10], &[], &oidc(), &bake(&r));
-            assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4)]);
-            let none = bake_idp_connections(
-                id(TENANT),
-                vec![connection(4, "app", sa(203, "service", true))],
-                keys_for(&[4]),
-                &[],
-                &oidc(),
-                None,
-                &bake(&r),
-            );
-            assert!(none.is_empty());
-        }
-
-        /// Each user is sent only while the tenant signs in with the
-        /// connection's provider; an app connection does not depend on it.
-        #[test]
-        fn each_user_is_left_out_unless_the_tenant_signs_in_with_its_provider() {
-            let r = rows();
-            let conns = || vec![connection(5, "each_user", None), connection(4, "app", sa(203, "service", true))];
-            let ids = |v: Vec<streamscope_edge_api::config::EdgeIdpConnection>| v.iter().map(|c| c.id).collect::<Vec<_>>();
-            assert_eq!(ids(baked(conns(), &[4, 5], &[], &oidc(), &bake(&r))), [id(5), id(4)]);
-            let password = TenantSignIn { auth_mode: "internal".into(), ..oidc() };
-            assert_eq!(ids(baked(conns(), &[4, 5], &[], &password, &bake(&r))), [id(4)]);
-            let other = TenantSignIn { issuer: Some("https://other.example.com/adfs".into()), ..oidc() };
-            assert_eq!(ids(baked(conns(), &[4, 5], &[], &other, &bake(&r))), [id(4)]);
-        }
-
-        /// An app connection whose service account is not a member of the
-        /// workspace is not sent (a removed membership drops it at the next
-        /// build) — beside the member that is.
-        #[test]
-        fn an_app_connection_whose_service_account_left_the_workspace_is_left_out() {
-            let r = rows();
-            let mut gone = connection(9, "app", sa(204, "service", true));
-            gone.sa_member = false;
-            let conns = vec![connection(4, "app", sa(203, "service", true)), gone];
-            let got = baked(conns, &[4, 9], &[], &oidc(), &bake(&r));
-            assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4)]);
-        }
-
-        /// A connection on the Agent or Inline AI workspace (or a role this
-        /// release does not know) is not sent; the Default workspace's is.
-        #[test]
-        fn a_connection_on_the_agent_or_inline_workspace_is_left_out() {
-            let r = rows();
-            let on = |n: u128, role: &str| {
-                let mut c = connection(n, "app", sa(203, "service", true));
-                c.workspace_role = role.into();
-                c
-            };
-            let conns = vec![on(4, "default"), on(5, "agent"), on(6, "inline"), on(7, "future"), on(8, "standard")];
-            let got = baked(conns, &[4, 5, 6, 7, 8], &[], &oidc(), &bake(&r));
-            assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4), id(8)]);
-        }
-
-        /// Each user is sent only while the sign-in accepts the account claim
-        /// with no verification statement; an app connection does not depend
-        /// on it.
-        #[test]
-        fn each_user_is_left_out_unless_the_sign_in_vouches_for_the_account_claim() {
-            let r = rows();
-            let conns = || vec![connection(5, "each_user", None), connection(4, "app", sa(203, "service", true))];
-            let ids = |v: Vec<streamscope_edge_api::config::EdgeIdpConnection>| v.iter().map(|c| c.id).collect::<Vec<_>>();
-            assert_eq!(ids(baked(conns(), &[4, 5], &[], &oidc(), &bake(&r))), [id(5), id(4)]);
-            let strict = TenantSignIn { account_claim: "email".into(), allow_unverified: false, ..oidc() };
-            assert_eq!(ids(baked(conns(), &[4, 5], &[], &strict, &bake(&r))), [id(4)]);
-        }
-
-        /// A token issuer that is not an absolute http(s) URL, or is the
-        /// gateway's own MCP issuer, is never sent.
-        #[test]
-        fn a_connection_whose_token_issuer_is_not_a_url_or_ours_is_left_out() {
-            let r = rows();
-            let mut ours = connection(9, "app", sa(203, "service", true));
-            ours.token_issuer = streamscope_mcp_auth::TOKEN_ISSUER.into();
-            let mut relative = connection(10, "app", sa(203, "service", true));
-            relative.token_issuer = "adfs/services/trust".into();
-            let conns = vec![connection(4, "app", sa(203, "service", true)), ours, relative];
-            let got = baked(conns, &[4, 9, 10], &[], &oidc(), &bake(&r));
-            assert_eq!(got.iter().map(|c| c.id).collect::<Vec<_>>(), [id(4)]);
+            let mut all = members();
+            all.push(service);
+            let only = SignIn { allowed_domains: Some(vec!["elsewhere.example".into()]), ..oidc() };
+            let spec = baked(&[app(1, "each_user"), app(2, "each_user")], all, &only).unwrap();
+            let [workspace] = &spec.members[..] else { panic!("one workspace, once") };
+            let found: Vec<_> = workspace.members.iter().map(|m| (m.user_id.as_u128(), m.link.clone())).collect();
+            assert_eq!(found, [(100, PersonLink::Sid(SID.into())), (101, PersonLink::Subject("s101".into()))]);
+            let limits: Vec<_> =
+                workspace.members.iter().map(|m| m.user_rate_override.as_ref().map(|l| l.requests_per_minute)).collect();
+            assert_eq!(limits, [Some(5), Some(9)], "the workspace's default, and their own exception");
+            // The rules an address is judged by travel with them.
+            assert_eq!(spec.issuer.addresses.account_claim, "upn");
+            assert_eq!(spec.issuer.addresses.allowed_domains, Some(vec!["elsewhere.example".to_string()]));
+            // An app on its own account lists nobody.
+            assert!(baked(&[app(2, "app")], members(), &oidc()).unwrap().members.is_empty());
         }
     }
 }

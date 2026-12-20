@@ -8,6 +8,7 @@
 //! Audit is mandatory: [`send_audit`] blocks under backpressure rather than
 //! dropping records. Stats collection is pluggable via [`ProxyStatsTrait`].
 
+pub mod app_door;
 pub mod adaptive_concurrency;
 pub mod analyze;
 pub mod azure_entra;
@@ -104,6 +105,9 @@ pub async fn send_audit(
     request_id: &str,
 ) {
     use std::sync::atomic::Ordering;
+    if !crate::audit::admit_record(record.user_id) {
+        return;
+    }
     match audit_tx.deliver(record).await {
         Err(_) => {
             crate::audit::EMISSION_STATS
@@ -287,6 +291,9 @@ pub struct AppState {
     /// declares a capacity. A pool whose endpoints declare none is not gated and
     /// pays nothing. See [`crate::proxy::dispatch_gate`].
     pub dispatch_gate: Arc<dispatch_gate::DispatchGate>,
+    /// Asks the admin service about a person an app's token names and this
+    /// configuration does not list. See [`crate::proxy::app_door`].
+    pub app_door: app_door::AppDoor,
 }
 
 impl AppState {
@@ -542,6 +549,9 @@ struct ErrorAuditContext<'a> {
     /// to see: it says the first replica had no room AND the one it moved to
     /// did not answer.
     spilled: bool,
+    /// The limit the request is over, once the gate has dispatched the attempt
+    /// under way on spare capacity all the same.
+    over_limit_admitted: Option<crate::middleware::rate_limit::LimitBucket>,
     /// The upstream the request was last sent to, or whose pool refused it.
     attempted: AttemptedUpstream,
 }
@@ -654,6 +664,9 @@ async fn send_error_audit(state: &AppState, ctx: &ErrorAuditContext<'_>, error: 
     }
     if ctx.spilled {
         record.badges.push(crate::audit::AuditBadge::Spilled);
+    }
+    if let Some(bucket) = ctx.over_limit_admitted {
+        record.badges.push(crate::audit::AuditBadge::OverLimitAdmitted { bucket });
     }
     record.cost = ctx.embedding_cost;
     if !ctx.embedding_priced {
@@ -917,6 +930,22 @@ fn output_token_weight(target: &routing::UpstreamTarget) -> f64 {
     }
 }
 
+/// Whether one of these gated targets could take, or hold, a request over its
+/// limit now. Each route's replicas are one pool, as the gate is asked below.
+fn over_limit_has_room(
+    state: &AppState,
+    targets: &[&routing::UpstreamTarget],
+    class: Option<&crate::config::qos::QosClass>,
+    resend_key: [u8; 32],
+) -> bool {
+    let mut pools: std::collections::BTreeMap<usize, Vec<dispatch_gate::GateEndpoint>> = Default::default();
+    for t in targets {
+        pools.entry(t.route_slot).or_default().extend(t.gate_endpoint());
+    }
+    let (rank, sheddable) = (class.map(|c| c.rank), class.is_some_and(|c| c.sheddable));
+    pools.values().any(|pool| state.dispatch_gate.has_spare_capacity(pool, rank, sheddable, Some(resend_key)))
+}
+
 /// Turn a refusal from the gate into the answer the caller gets. Every one of
 /// them is "come back later", so every one carries how long to wait.
 fn saturated_error(
@@ -1144,6 +1173,7 @@ async fn proxy_handler_inner(
         queue_wait_ms: 0,
         qos_class_id: None,
         spilled: false,
+        over_limit_admitted: None,
         request_id,
         user_id: uuid::Uuid::nil(),
         // Default to SYSTEM tenant for pre-auth errors. With RLS, nil UUID
@@ -1186,7 +1216,7 @@ async fn proxy_handler_inner(
                 return Err(e);
             }
         };
-        let authenticated = auth::idp::authenticate_proxy_or_idp(&headers, &bearer, &state.tenant_registry.load());
+        let authenticated = state.authenticate_request(&headers, &bearer, app_door::Mount::Proxy).await;
         match authenticated {
             Ok(c) => c,
             Err(e) => {
@@ -1208,18 +1238,21 @@ async fn proxy_handler_inner(
     // 2. Rate limit check (RPM + TPM). A bucket with no configured cap (the
     // unlimited default) short-circuits inside the check, so these run for every
     // request — enforcement happens iff a workspace/user cap is set.
+    // Over one, in a workspace that uses spare capacity, the request goes on as
+    // one to serve behind everyone within their limit, or refuse with this.
+    let over_limit = match crate::middleware::rate_limit::admit_llm(
+        &ctx.user,
+        &state.usage,
+        ctx.config.qos.uses_spare_capacity(ctx.user.workspace_id),
+    ) {
+        Ok(over) => over,
+        Err(e) => {
+            send_error_audit(&state, &err_ctx, &e).await;
+            state.proxy_stats.inc_errors();
+            return Err(e);
+        }
+    };
     {
-        if let Err(e) = crate::middleware::rate_limit::check_rate_limit(&ctx.user, &state.usage, crate::middleware::rate_limit::RateSurface::Llm) {
-            send_error_audit(&state, &err_ctx, &e).await;
-            state.proxy_stats.inc_errors();
-            return Err(e);
-        }
-        if let Err(e) = crate::middleware::rate_limit::check_tpm_limit(&ctx.user, &state.usage) {
-            send_error_audit(&state, &err_ctx, &e).await;
-            state.proxy_stats.inc_errors();
-            return Err(e);
-        }
-
         // Budget check (daily + monthly)
         if let Err(e) = crate::middleware::rate_limit::check_budget(
             &ctx.user,
@@ -1235,7 +1268,17 @@ async fn proxy_handler_inner(
     // 4. Buffer and parse request body. Its share of the request memory rides
     //    the request's meta, so it is held until the request's audit is done.
     let body_limit = request_memory::body_limit(core_settings().max_body_size);
-    let (body_bytes, mut body_hold) = match request_memory::read_request_body_held(&headers, body, body_limit).await {
+    // Over the limit, it is read only within what such requests may hold
+    // together, since nothing else bounds how many arrive; with no room there
+    // its limit is what refuses it.
+    let read = match &over_limit {
+        None => request_memory::read_request_body_held(&headers, body, body_limit).await.map(|(b, hold)| (b, hold, None)),
+        Some(limit) => request_memory::read_over_limit_body_held(&headers, body, body_limit)
+            .await
+            .map(|(b, hold, beside)| (b, hold, Some(beside)))
+            .map_err(|e| if matches!(e, AppError::RequestMemoryBusy { .. }) { limit.refusal() } else { e }),
+    };
+    let (body_bytes, mut body_hold, mut over_limit_hold) = match read {
         Ok(b) => b,
         Err(err) => {
             send_error_audit(&state, &err_ctx, &err).await;
@@ -1405,6 +1448,32 @@ async fn proxy_handler_inner(
         }
     }
 
+    // A request over its limit goes only where the gate decides: never to a
+    // target it does not bound, where nothing says whether there is room — a
+    // hosted provider takes it and bills it. And not a step further when no
+    // target could take it or hold it now: the guardrails and the cache below
+    // would work for a request about to be refused. Before the breaker, whose
+    // ordering may hand out a server's one recovery trial, which a request
+    // that goes nowhere would use up. A request no target could serve at all
+    // keeps that refusal, which waiting does not change.
+    if let Some(limit) = &over_limit {
+        let serves = |t: &routing::UpstreamTarget| {
+            crate::pipeline::capabilities::validate_capabilities(&api_request, &t.capabilities, t.chat_dialect()).is_ok()
+        };
+        if all_targets.iter().any(serves) {
+            all_targets.retain(|t| t.gate_endpoint().is_some());
+            // Those that cannot serve it stay in the list for the capability
+            // pass below, which says on the row why the first was passed over.
+            let able: Vec<_> = all_targets.iter().filter(|t| serves(t)).collect();
+            if !over_limit_has_room(&state, &able, qos_class.as_ref(), request_key) {
+                let e = limit.refusal();
+                send_error_audit(&state, &err_ctx, &e).await;
+                state.proxy_stats.inc_errors();
+                return Err(e);
+            }
+        }
+    }
+
     // 7a. Circuit breaker: reorder by upstream-server health so a server that has
     //     stopped responding is tried after a healthy sibling (or, once cooldown
     //     elapses, promoted to a single half-open trial at the front). Fail-open:
@@ -1485,7 +1554,7 @@ async fn proxy_handler_inner(
     // separate toggle (the diff lives in the buffered-content path anyway).
     let capture_diffs = ctx.config.content_logging_enabled;
     // Tenant rules + transforms with the request's workspace overrides layered on.
-    let effective_tool_rules = ctx.config.effective_tool_rules(ctx.user.workspace_id);
+    let effective_tool_rules = ctx.config.effective_tool_rules(ctx.user.workspace_id, ctx.user.provenance);
     let effective_transforms = ctx.config.effective_transforms(ctx.user.workspace_id);
     // Request phase: the transform chain followed by the inbound-prompt
     // injection guardrail (P1/P2 — opt-in via `guardrail.scan_inbound`, a
@@ -1668,7 +1737,9 @@ async fn proxy_handler_inner(
     // near-match behind the same exact prefix guard. Deliberately after the
     // exact lookup above — a repeated identical request is answered without ever
     // calling the embedding model.
-    if let Some(c) = &mut cache_ctx {
+    // Nor for a request over its limit: the gate may still refuse it, and what
+    // the embedding cost would count in no limit and no budget.
+    if let Some(c) = cache_ctx.as_mut().filter(|_| over_limit.is_none()) {
         response_cache::semantic_lookup(
             &state,
             &ctx.user,
@@ -1790,6 +1861,9 @@ async fn proxy_handler_inner(
         .unwrap_or(state.dispatch_gate.settings().default_ttl)
         .min(state.dispatch_gate.settings().max_ttl);
     let mut actual_target = upstream_target.clone();
+    // The priority the engine is told, of the attempt under way: at loop exit
+    // the answering one's, which the rounds sent after it keep.
+    let mut wire_rank = qos_class.as_ref().map(|c| c.rank);
     let mut upstream_response = None;
     let mut last_err = None;
     // Set when the loop rotates off the primary target. The cache key was built
@@ -1842,6 +1916,7 @@ async fn proxy_handler_inner(
         // where it was sent, and a claim left over from an earlier one would
         // contradict the row's own `failed_over`.
         err_ctx.spilled = false;
+        err_ctx.over_limit_admitted = None;
         // Whatever the last attempt held, it is not being used now. Released
         // BEFORE asking for the next slot, or a request failing over would keep
         // the replica it just left out of service for the whole of its wait.
@@ -1960,19 +2035,7 @@ async fn proxy_handler_inner(
                 Vec::new()
             } else {
                 slot.iter()
-                    .filter_map(|(j, t)| {
-                        t.endpoint_id.map(|id| {
-                            (
-                                *j,
-                                dispatch_gate::GateEndpoint {
-                                    id,
-                                    max_in_flight: t.gate_max_in_flight,
-                                    waiting_threshold: t.gate_waiting_threshold,
-                                    adaptive: t.gate_adaptive,
-                                },
-                            )
-                        })
-                    })
+                    .filter_map(|(j, t)| t.endpoint_bounds().map(|e| (*j, e)))
                     .collect()
             };
         // An attempt begins here, at the gate: the one before it, if any, is
@@ -1997,6 +2060,7 @@ async fn proxy_handler_inner(
                 rank: qos_class.as_ref().map(|c| c.rank),
                 class_id: qos_class.as_ref().map(|c| c.id),
                 sheddable: qos_class.as_ref().is_some_and(|c| c.sheddable),
+                over_limit: over_limit.is_some(),
                 scope: (ctx.user.workspace_id, ctx.user.user_id),
                 weight: ctx.config.qos.weight(ctx.user.workspace_id),
                 input_tokens: estimated_input_tokens,
@@ -2014,7 +2078,15 @@ async fn proxy_handler_inner(
                 // whether this class may go there. Settle the slot and try the
                 // next one; the refusal only answers the client if nothing else
                 // does.
-                let e = saturated_error(refusal, gate_budget);
+                //
+                // A request over its limit is refused for that: there was no
+                // spare capacity, which is not the caller's to wait for. A
+                // replica going away and a copy its client sent again say so
+                // themselves — another replica, or the copy, answers.
+                let limit = over_limit.as_ref().filter(|_| {
+                    !matches!(refusal, dispatch_gate::GateRefusal::ShuttingDown | dispatch_gate::GateRefusal::Superseded)
+                });
+                let e = limit.map_or_else(|| saturated_error(refusal, gate_budget), crate::middleware::rate_limit::OverLimit::refusal);
                 tracing::info!(
                     reason = refusal.as_str(),
                     model = %target.model,
@@ -2033,8 +2105,15 @@ async fn proxy_handler_inner(
                 err_ctx.qos_class_id = qos_class.as_ref().map(|c| c.id);
                 err_ctx.queue_wait_ms = queue_wait.as_millis() as u64;
                 err_ctx.pool_wait_ms = pool_wait.as_millis() as u64;
-                err_ctx.attempted = AttemptedUpstream::refused_by_pool_of(target);
-                err_ctx.attempts.refused(target, refusal.as_str(), pool_wait);
+                // A limit refusal is nobody's server's: neither its row nor
+                // the attempts it moved on from name one.
+                err_ctx.attempted = match limit {
+                    Some(_) => AttemptedUpstream::default(),
+                    None => AttemptedUpstream::refused_by_pool_of(target),
+                };
+                if limit.is_none() {
+                    err_ctx.attempts.refused(target, refusal.as_str(), pool_wait);
+                }
                 last_err = Some(e);
                 // A superseded copy has no reader: its client sent it again,
                 // and the re-send is the one waiting. Another target would
@@ -2054,6 +2133,25 @@ async fn proxy_handler_inner(
         err_ctx.queue_wait_ms = queue_wait.as_millis() as u64;
         err_ctx.pool_wait_ms = pool_wait.as_millis() as u64;
         err_ctx.qos_class_id = qos_class.as_ref().map(|c| c.id);
+        err_ctx.over_limit_admitted = over_limit.as_ref().map(|o| o.bucket);
+        // No per-minute limit bounds how many requests over theirs wait here,
+        // and each passed the budget check before those ahead of it were paid
+        // for: it is asked again as each one is about to go out.
+        if over_limit.is_some()
+            && let Err(e) = crate::middleware::rate_limit::check_budget(
+                &ctx.user,
+                &state.usage,
+                ctx.config.pricing.accounting_currency,
+            )
+        {
+            // Not sent: its row names no server, not even one an earlier
+            // attempt failed on, which the attempts moved on from already do.
+            err_ctx.over_limit_admitted = None;
+            err_ctx.attempted = AttemptedUpstream::default();
+            send_error_audit(&state, &err_ctx, &e).await;
+            state.proxy_stats.inc_errors();
+            return Err(e);
+        }
         // The gate may have chosen another replica of this route; that is the
         // one this attempt goes to.
         let chosen = permit
@@ -2095,9 +2193,15 @@ async fn proxy_handler_inner(
         // scheduling dialect. Per ACTUAL target, so a vLLM replica is told the
         // class and a hosted fallback on the same alias is told nothing.
         let mut priority_header: Option<(&'static str, i32)> = None;
+        // The engine orders its own queue by this alone, so a request over its
+        // limit goes there behind everyone too, whatever its class.
+        wire_rank = match err_ctx.over_limit_admitted {
+            Some(_) => Some(ctx.config.qos.over_limit_rank()),
+            None => qos_class.as_ref().map(|c| c.rank),
+        };
         let wire = qos_dialect::priority_wire(
             target.scheduling_dialect,
-            qos_class.as_ref().map(|c| c.rank),
+            wire_rank,
             fwd_version,
         );
         let body = match wire {
@@ -2114,7 +2218,7 @@ async fn proxy_handler_inner(
                 Ok(mut v) => {
                     priority_header = qos_dialect::apply_priority(
                         target.scheduling_dialect,
-                        qos_class.as_ref().map(|c| c.rank),
+                        wire_rank,
                         fwd_version,
                         &mut v,
                     );
@@ -2287,6 +2391,11 @@ async fn proxy_handler_inner(
     if err_ctx.spilled {
         badges.add(crate::audit::AuditBadge::Spilled);
     }
+    // Nor may a limit that did not stop the request go unsaid. A cached answer
+    // took no capacity at all, so it is not one the gate admitted.
+    if let Some(bucket) = err_ctx.over_limit_admitted {
+        badges.add(crate::audit::AuditBadge::OverLimitAdmitted { bucket });
+    }
     // Taken here, before `err_ctx`'s borrowed fields move into `meta` below.
     let moved_on_from = std::mem::take(&mut err_ctx.attempts).into_moved_on_from();
     // A request that waited says so on its own row: it is the only thing that
@@ -2305,6 +2414,9 @@ async fn proxy_handler_inner(
     if intercept_bindings.is_empty() {
         let messages = content_meta.as_ref().map_or(0, |c| c.link_hashes.len());
         request_memory::forwarded(&mut body_hold, body_bytes.len(), messages);
+        if let Some(hold) = &mut over_limit_hold {
+            request_memory::forwarded(hold, body_bytes.len(), messages);
+        }
     }
     // The client's bytes are not read again: the parsed request and the
     // captured content are what the answer keeps.
@@ -2314,7 +2426,9 @@ async fn proxy_handler_inner(
         user_id: ctx.user.user_id,
         tenant_id: ctx.user.tenant_id,
         workspace_id: ctx.user.workspace_id,
-        tpm_capped: {
+        // What a request over its limit uses is not counted against the limit
+        // (`rate_limit::admit_llm`); its cost still is, against every budget.
+        tpm_capped: err_ctx.over_limit_admitted.is_none() && {
             let ws = &ctx.user.rate_limit;
             (!ws.exempt && ws.tokens_per_minute > 0)
                 || ctx
@@ -2351,7 +2465,7 @@ async fn proxy_handler_inner(
         program_outcomes: std::mem::take(&mut program_outcomes),
         flags,
         content: content_meta,
-        request_memory: Some(request_memory::shared(body_hold)),
+        request_memory: Some(request_memory::shared(body_hold, over_limit_hold)),
         request_started_at,
         estimated_input_tokens,
         upstream_server_id: actual_target.upstream_server_id.clone(),
@@ -2477,7 +2591,7 @@ async fn proxy_handler_inner(
             client_translated: client_api_version != upstream_api_version,
             adapted: Default::default(),
             scheduling_dialect: actual_target.scheduling_dialect,
-            qos_rank: qos_class.as_ref().map(|c| c.rank),
+            qos_rank: wire_rank,
         })
     } else {
         None
@@ -2619,17 +2733,36 @@ pub async fn count_tokens_handler(
     // Auth + tenant context. Mount-agnostic: token-counting forwards no
     // upstream credential, so both `sk-*` and `vk-*` keys are valid (the
     // `/fwd/.../count_tokens` wrapper injects an already-validated `vk-*` key).
-    // An app connection's token is read only from `Authorization: Bearer`.
+    // An app's token is read only from `Authorization: Bearer`.
     let bearer = auth::extract_api_token(&headers)?;
-    let ctx = auth::idp::authenticate_or_idp(&headers, &bearer, &state.tenant_registry.load())?;
+    let ctx = state.authenticate_request(&headers, &bearer, app_door::Mount::Any).await?;
     // A caller over its model request rate never has the gateway read (and
     // hold) its body. A token count is refused there but not counted: it is
-    // no model request.
-    crate::middleware::rate_limit::refuse_over_rate_limit(&ctx.user, &state.usage, crate::middleware::rate_limit::RateSurface::Llm)?;
-
-    // Read body, holding its share of the request memory to the answer.
+    // no model request. A workspace that uses spare capacity may still send the
+    // request being counted, so its count is answered, within what requests
+    // over their limit may hold together.
     let body_limit = request_memory::body_limit(core_settings().max_body_size);
-    let (body_bytes, _request_memory) = request_memory::read_request_body_held(&headers, body, body_limit).await?;
+    let refused = crate::middleware::rate_limit::refuse_over_rate_limit(
+        &ctx.user,
+        &state.usage,
+        crate::middleware::rate_limit::RateSurface::Llm,
+    )
+    .err();
+    // Read body, holding its share of the request memory to the answer.
+    let (body_bytes, _request_memory) = match refused {
+        None => {
+            let (bytes, hold) = request_memory::read_request_body_held(&headers, body, body_limit).await?;
+            (bytes, (hold, None))
+        }
+        Some(refused) if ctx.config.qos.uses_spare_capacity(ctx.user.workspace_id) => {
+            match request_memory::read_over_limit_body_held(&headers, body, body_limit).await {
+                Ok((bytes, hold, beside)) => (bytes, (hold, Some(beside))),
+                Err(AppError::RequestMemoryBusy { .. }) => return Err(refused),
+                Err(e) => return Err(e),
+            }
+        }
+        Some(refused) => return Err(refused),
+    };
 
     // Parse request and extract text content for better estimation
     let input_tokens = if let Ok(req) =
@@ -2789,8 +2922,8 @@ pub async fn models_handler(
     // Mount-agnostic auth: this lists the key's model_map and forwards no
     // upstream credential, so both `sk-*` and `vk-*` keys are valid here — the
     // `/fwd/{key}/v1/models` wrapper injects an already-validated `vk-*` key.
-    // An app connection's token is read only from `Authorization: Bearer`.
-    let ctx = auth::idp::authenticate_or_idp(&headers, &bearer, &state.tenant_registry.load())?;
+    // An app's token is read only from `Authorization: Bearer`.
+    let ctx = state.authenticate_request(&headers, &bearer, app_door::Mount::Any).await?;
 
     // Return models from the user's per-key model_map + tenant config model_map.
     let mut models: Vec<serde_json::Value> = Vec::new();

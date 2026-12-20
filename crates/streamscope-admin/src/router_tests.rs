@@ -119,6 +119,8 @@ async fn unauthenticated_requests_are_rejected_before_any_handler() {
         ("GET", "/api/v1/portal/auth/me"),
         ("GET", "/api/v1/portal/sessions"),
         ("GET", "/api/v1/portal/audit"),
+        ("GET", "/api/v1/admin/runs"),
+        ("GET", "/api/v1/portal/runs"),
         ("GET", "/api/v1/portal/audit/00000000-0000-0000-0000-000000000000"),
         (
             "GET",
@@ -1155,9 +1157,10 @@ async fn an_outage_never_reads_as_a_refused_session() {
         "admin",
         &tenant.to_string(),
         false,
+        chrono::Utc::now(),
     )
     .expect("console jwt");
-    let portal = crate::routes::portal_auth::generate_portal_jwt(&uuid::Uuid::new_v4(), "u@corp.test", tenant)
+    let portal = crate::routes::portal_auth::generate_portal_jwt(&uuid::Uuid::new_v4(), "u@corp.test", tenant, chrono::Utc::now())
         .expect("portal jwt");
     let other = streamscope_mcp_auth::keys::Keyring::new("another-secret-entirely-long-enough-for-hs256", None)
         .expect("ring");
@@ -1168,6 +1171,7 @@ async fn an_outage_never_reads_as_a_refused_session() {
         "admin",
         &tenant.to_string(),
         false,
+        chrono::Utc::now(),
     )
     .expect("forged jwt");
     let app = router(test_state(1000));

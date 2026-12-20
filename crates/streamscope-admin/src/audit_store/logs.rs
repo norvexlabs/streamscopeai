@@ -313,7 +313,7 @@ fn llm_list_sql(
          LEFT JOIN users u ON g.user_id = u.id \
          LEFT JOIN upstream_servers us ON us.id = a.upstream_server_id \
          LEFT JOIN api_keys ak ON ak.id = g.key_id \
-         LEFT JOIN idp_connections ic ON ic.id = g.key_id \
+         LEFT JOIN oidc_apps ic ON ic.id = g.key_id \
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
          LEFT JOIN conversation_turns ct ON ct.request_id = a.request_id AND ct.timestamp = a.timestamp{} \
          LEFT JOIN LATERAL (SELECT COALESCE(ct.session_id, g.session_id) AS session_id OFFSET 0) sk ON true \
@@ -477,7 +477,7 @@ struct LlmFilters {
 
 /// The filters every arm applies the same way, appended after its own and
 /// bound by [`bind_shared_filters`] in the same order: the badge codes (any of
-/// them, on the arm's `badges` column) and the API key.
+/// them, on the arm's `badges` column), the API key and the run.
 fn push_shared_filters(sql: &mut String, query: &AuditQuery, badges: &'static str, bind_idx: &mut u32) {
     if BadgeCodes::codes(&query.badges).is_some() {
         // One bound `jsonb[]` of `[{"code": …}]` probes: containment matches
@@ -488,6 +488,10 @@ fn push_shared_filters(sql: &mut String, query: &AuditQuery, badges: &'static st
     }
     if query.key_id.is_some() {
         sql.push_str(&format!(" AND g.key_id = ${}", *bind_idx));
+        *bind_idx += 1;
+    }
+    if query.run_id.is_some() {
+        sql.push_str(&format!(" AND g.run_id = ${}", *bind_idx));
         *bind_idx += 1;
     }
 }
@@ -504,6 +508,9 @@ fn bind_shared_filters<'q, T>(
     }
     if let Some(key_id) = query.key_id {
         q = q.bind(key_id);
+    }
+    if let Some(run_id) = query.run_id {
+        q = q.bind(run_id);
     }
     q
 }
@@ -1733,10 +1740,11 @@ mod tests {
     }
 
     #[test]
-    fn every_arm_applies_the_badge_and_key_filters_on_its_own_columns_and_its_order() {
+    fn every_arm_applies_the_badge_key_and_run_filters_on_its_own_columns_and_its_order() {
         let mut query = AuditQuery::default();
         query.badges = Some("tool_blocked,guardrail".parse().expect("codes"));
         query.key_id = Some(Uuid::nil());
+        query.run_id = Some(Uuid::nil());
         query.sort = Some(AuditSort::Latency);
         for (arm, sql, _) in arm_statements(ArmRead::Rows, &query) {
             let alias = match arm {
@@ -1747,6 +1755,7 @@ mod tests {
             };
             assert!(sql.contains(&format!(" AND {alias}.badges @> ANY($")), "{arm}: {sql}");
             assert!(sql.contains(" AND g.key_id = $"), "{arm}: {sql}");
+            assert!(sql.contains(" AND g.run_id = $"), "{arm}: {sql}");
             // The LLM statement stops before its ORDER BY: its read appends
             // `figure_order`, held by `an_arm_orders_by_the_figure_asked_then_newest_first`.
             if arm != "llm" {
@@ -1760,6 +1769,7 @@ mod tests {
         // order is by time alone.
         for (arm, sql, _) in arm_statements(ArmRead::Rows, &AuditQuery::default()) {
             assert!(!sql.contains(".badges @> ANY(") && !sql.contains("g.key_id = $"), "{arm}: {sql}");
+            assert!(!sql.contains("g.run_id = $"), "{arm}: {sql}");
             assert!(!sql.contains("latency_total_ms DESC"), "{arm}: {sql}");
         }
     }

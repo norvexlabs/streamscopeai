@@ -8,7 +8,8 @@
   import { formatAmount } from '#lib/formatters.js';
   import { accountingCurrency } from '#lib/currency.svelte.js';
   import WorkspaceProfilePicker from '#lib/components/workspaces/WorkspaceProfilePicker.svelte';
-  import AppConnections from '#lib/components/workspaces/AppConnections.svelte';
+  import WorkspaceApps from '#lib/components/workspaces/WorkspaceApps.svelte';
+  import { comesBack, type OidcApp } from '#lib/oidcApps.js';
   import type {
     WorkspaceDetail,
     WorkspaceMemberRow,
@@ -36,6 +37,7 @@
   import { isOffPassthrough } from '#lib/endpoints.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import Callout from '#lib/components/Callout.svelte';
+  import ScopePicker from '#lib/components/forms/ScopePicker.svelte';
   import LimitField from '#lib/components/limits/LimitField.svelte';
   import LimitMeter from '#lib/components/limits/LimitMeter.svelte';
   import EffectiveLimitStack from '#lib/components/limits/EffectiveLimitStack.svelte';
@@ -218,8 +220,11 @@
     exceptionOpen = false;
     exceptionUserId = null;
     removeTarget = null;
+    leaving = null;
+    confirmDelete = false;
+    apps = [];
     exceptionForm.markClean();
-    await Promise.all([loadDetail(), loadMembers(), loadOverrides(), loadLimits(), loadReference(), loadQosClasses()]);
+    await Promise.all([loadDetail(), loadMembers(), loadOverrides(), loadLimits(), loadReference(), loadQosClasses(), loadApps()]);
     loading = false;
   }
 
@@ -254,8 +259,28 @@
       countsTowardTenantBudget = detail.counts_toward_tenant_budget;
       editQosClassId = detail.qos_class_id ?? '';
       editFairnessWeight = detail.fairness_weight;
+      overLimit = detail.use_spare_capacity ? 'spare' : 'refuse';
     }
   });
+
+  // ── When an LLM rate limit is reached ──
+  let overLimit = $state<'refuse' | 'spare'>('refuse');
+  let savingOverLimit = $state(false);
+  const OVER_LIMIT_CHOICES = [
+    { value: 'refuse', label: 'Refuse the request', description: 'The client is told which limit it reached, and when the minute ends.' },
+    { value: 'spare', label: 'Use spare capacity', description: 'A request over its requests or tokens per minute is still served when the model has room: after everyone within their limit, whatever their class, and only on a server whose QoS mode is Gateway-managed. With no room it is refused as above.' },
+  ] satisfies { value: 'refuse' | 'spare'; label: string; description: string }[];
+
+  async function saveOverLimit() {
+    savingOverLimit = true;
+    const { error } = await adminApi.PATCH('/api/v1/admin/workspaces/{id}', {
+      params: { path: { id } },
+      body: { use_spare_capacity: overLimit === 'spare' },
+    });
+    if (error) toast.error('Failed to save', { body: extractError(error) });
+    else { toast.success('Saved'); await loadDetail(); }
+    savingOverLimit = false;
+  }
 
   // ── Priority under load ──
   let qosClasses = $state<components['schemas']['QosClass'][]>([]);
@@ -379,6 +404,23 @@
       body: { role },
     });
     if (error) { toast.error('Failed to update role', { body: extractError(error) }); await loadMembers(); }
+  }
+
+  // The apps whose requests this workspace serves. One that adds people brings a
+  // removed member back, so a removal says it first.
+  let apps = $state<OidcApp[]>([]);
+  let leaving = $state<string | null>(null);
+  const returning = $derived(comesBack(apps));
+  async function loadApps() {
+    const forId = id;
+    try {
+      const all = await fetchAllPages<OidcApp>((offset, limit) =>
+        adminApi.GET('/api/v1/admin/oidc-apps', { params: { query: { workspace_id: forId, offset, limit } } }),
+      );
+      if (forId === id) apps = all;
+    } catch (e: unknown) {
+      toast.error('Failed to load the apps', { body: e instanceof Error ? e.message : String(e) });
+    }
   }
 
   async function removeMember(userId: string) {
@@ -863,7 +905,7 @@
                       </td>
                       <td class="px-6 py-3 text-right whitespace-nowrap">
                         <a href={thref(slug, `/users?owner=${m.user_id}`)} class="text-xs text-(--accent) hover:underline mr-3" title="View this member's keys">Keys</a>
-                        <button onclick={() => removeMember(m.user_id)} class="text-xs text-(--error) hover:underline">Remove</button>
+                        <button onclick={() => (returning ? (leaving = m.user_id) : removeMember(m.user_id))} class="text-xs text-(--error) hover:underline">Remove</button>
                       </td>
                     </tr>
                     {#if openMemberId === m.user_id}
@@ -988,7 +1030,7 @@
           <!-- The Agent and Inline AI workspaces hold the gateway's own
                service keys; no app signs its users in to them. -->
           {#if !isAgent && !isInlineAi}
-            <AppConnections workspaceId={id} tenantId={detail?.tenant_id ?? null} mcpServers={mcpServers.filter((s) => s.enabled)} />
+            <WorkspaceApps {apps} />
           {/if}
 
           <!-- Per-kind profile assignment -->
@@ -1106,6 +1148,29 @@
               <p class="text-xs text-(--text-secondary)">{l.member_count} member{l.member_count === 1 ? '' : 's'} · {l.exception_count} with an exception. A value above the pool changes nothing — the pool still applies.</p>
               <button onclick={saveMemberDefaults} disabled={savingDefaults || ![defRpm, defRpmMcp, defRpmA2a, defTpm, defDaily, defMonthly].every(isValidLimit)} class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{savingDefaults ? 'Saving…' : 'Save member default'}</button>
             {/if}
+          </section>
+
+          <!-- What an LLM request over a rate limit does -->
+          <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-3" data-testid="limits-over-limit">
+            <div class="flex items-baseline justify-between">
+              <h3 class="text-sm font-semibold text-(--text-primary)">When an LLM rate limit is reached</h3>
+              <span class="text-xs text-(--text-secondary)">pool and members</span>
+            </div>
+            <ScopePicker label="A request over the limit" options={OVER_LIMIT_CHOICES} bind:value={overLimit} />
+            {#if overLimit === 'spare'}
+              {#if l.spare_capacity_model_count > 0}
+                <p class="text-xs text-(--text-secondary)" data-testid="over-limit-reach">
+                  Applies to {l.spare_capacity_model_count} of the {l.model_count} chat model{l.model_count === 1 ? '' : 's'} this workspace can use. Requests for the others are still refused over the limit.
+                </p>
+              {:else}
+                <div data-testid="over-limit-reach"><Callout severity="warning" title="No model this applies to">
+                  None of this workspace's chat models is on a Gateway-managed server, so every request over a limit is still refused. Set the mode on a server's QoS tab, under
+                  <a href={thref(slug, '/gateways/llm?tab=upstream')} class="text-(--accent) hover:underline">LLM servers</a>.
+                </Callout></div>
+              {/if}
+            {/if}
+            <p class="text-xs text-(--text-secondary)">Budgets always refuse. MCP, A2A, media and <code>/v1/analyze</code> requests over their limit are always refused.</p>
+            <button onclick={saveOverLimit} disabled={savingOverLimit} data-testid="ws-over-limit-save" class="px-4 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">{savingOverLimit ? 'Saving…' : 'Save'}</button>
           </section>
 
           <!-- Agent loop guard: inherit the organisation default, or own -->
@@ -1290,9 +1355,23 @@
 />
 
 <ConfirmDialog
+  open={leaving !== null}
+  title="Remove member"
+  message={leaving ? `Remove ${memberEmail(leaving)} from this workspace? ${returning ?? ''}` : ''}
+  confirmLabel="Remove"
+  destructive
+  onconfirm={() => {
+    const userId = leaving;
+    leaving = null;
+    if (userId) void removeMember(userId);
+  }}
+  oncancel={() => (leaving = null)}
+/>
+
+<ConfirmDialog
   open={confirmDelete}
   title="Delete workspace"
-  message="Delete this workspace? Its keys are revoked and members lose access. This cannot be undone."
+  message={`Delete this workspace? Its keys are revoked and members lose access.${apps.length > 0 ? ` ${apps.map((a) => a.name).join(', ')} ${apps.length === 1 ? 'is deleted with it and its' : 'are deleted with it and their'} requests are refused.` : ''} This cannot be undone.`}
   confirmLabel="Delete"
   destructive
   onconfirm={deleteWorkspace}

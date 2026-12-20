@@ -4,14 +4,14 @@
 //! at a class it does not know as naming none, which is exactly what a deleted
 //! class should mean.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use streamscope_core::config::qos::{QosClass, QosTable};
 use uuid::Uuid;
 use crate::db::tenant::Scoped;
 
-/// Every live class, the tenant default, each workspace's class and weight, and
-/// the classes each route target restricts itself to.
+/// Every live class, the tenant default, each workspace's class, weight and use
+/// of spare capacity, and the classes each route target restricts itself to.
 pub(crate) async fn load_qos_table(
     conn: &mut Scoped,
 ) -> Result<QosTable, sqlx::Error> {
@@ -40,13 +40,17 @@ pub(crate) async fn load_qos_table(
         );
     }
 
-    let workspace_rows: Vec<(Uuid, Option<Uuid>, i32)> =
-        sqlx::query_as("SELECT id, qos_class_id, fairness_weight FROM workspaces")
+    let workspace_rows: Vec<(Uuid, Option<Uuid>, i32, bool)> =
+        sqlx::query_as("SELECT id, qos_class_id, fairness_weight, use_spare_capacity FROM workspaces")
             .fetch_all(&mut *conn)
             .await?;
     let mut workspace_class = HashMap::new();
     let mut workspace_weight = HashMap::new();
-    for (id, class_id, weight) in workspace_rows {
+    let mut spare_capacity_workspaces = BTreeSet::new();
+    for (id, class_id, weight, use_spare_capacity) in workspace_rows {
+        if use_spare_capacity {
+            spare_capacity_workspaces.insert(id);
+        }
         if let Some(class_id) = class_id.filter(|c| classes.contains_key(c)) {
             workspace_class.insert(id, class_id);
         }
@@ -68,5 +72,5 @@ pub(crate) async fn load_qos_table(
         }
     }
 
-    Ok(QosTable { classes, default_class, workspace_class, workspace_weight, route_classes })
+    Ok(QosTable { classes, default_class, workspace_class, workspace_weight, spare_capacity_workspaces, route_classes })
 }

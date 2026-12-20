@@ -133,6 +133,13 @@ export const ICON = {
   /** Shield with check — "Policy" leaf (distinct from `reliability`). */
   policy:
     'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z',
+  /** A sandbox: its walls, a mound of sand and a flag — a tool run in the
+   *  developer's sandbox, wherever one is named. */
+  sandbox:
+    'M3.5 9.5v8a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-8M2 9.5h3M19 9.5h3M3.5 16.5c3 0 4.5-5 8.5-5s5.5 5 8.5 5M12 11.5V3.5l4.5 2-4.5 2',
+  /** [`sandbox`] struck through: a request from outside one. */
+  sandboxOff:
+    'M3.5 9.5v8a3 3 0 0 0 3 3h11M20.5 9.5v7M2 9.5h3M19 9.5h3M3.5 16.5c2.4 0 3.8-3.2 6-4.5M12 8V3.5l4.5 2-4.5 2M3 3l18 18',
   /** Hex prism — "Gateways" subtree parent. */
   cube:
     'M21 7.5l-9-5.25L3 7.5m18 0l-9 5.25m9-5.25v9l-9 5.25M3 7.5l9 5.25M3 7.5v9l9 5.25m0-9v9',
@@ -273,6 +280,8 @@ export const ICON_TONE: Record<IconName, Tone> = {
   audit: 'neutral',
   bag: 'neutral',
   policy: 'neutral',
+  sandbox: 'info',
+  sandboxOff: 'warning',
   cube: 'neutral',
   building: 'neutral',
   globe: 'neutral',

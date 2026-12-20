@@ -551,6 +551,7 @@ fn candidate_rule(proposal: &ProposedToolRule) -> Result<streamscope_core::confi
         // Experts do not propose agent-scoped rules — the analysis prompt has
         // no A2A axis; an operator adds the filter when adopting a rule.
         a2a_agent_filter: None,
+        outside_sandbox_only: false,
         enabled: true,
         framework_refs: proposal.framework_refs.clone(),
         is_builtin: false,

@@ -15,7 +15,7 @@ export const REQUIREMENTS: { value: Requirement; label: string; explained: strin
     value: 'enforce',
     label: 'Enforce',
     explained:
-      'A person\u2019s request is refused unless it comes from `ssai run` in a sandbox. Service accounts are never refused. Pass-through keys are marked, not refused. App connections that send each user\u2019s own sign-in are refused.',
+      'A person\u2019s request is refused unless it comes from `ssai run` in a sandbox. Service accounts are never refused. Pass-through keys are marked, not refused. Apps that send each person\u2019s own sign-in are refused.',
   },
 ];
 

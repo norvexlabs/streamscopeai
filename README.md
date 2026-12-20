@@ -103,6 +103,7 @@ only what the admin's destination lists allow, and it can commit, from a linked 
 admin chooses which clients the portal and the CLI offer — one a new release adds arrives switched
 off until enabled — and can require the sandbox, so `ssai run` will not launch an agent unconfined. The gateway can check it too:
 each run gets its own short-lived key, and a request from outside the sandbox is marked, or refused.
+The console lists the runs: who ran which tool, in which sandbox, and what it cost.
 
 | Sandbox | How it confines the agent | Git hooks, git config and `.streamscopeai/` |
 |---|---|---|
@@ -117,12 +118,13 @@ handed to a laptop. People and automations get scoped gateway keys that can be r
 Clients that must use their own provider key can pass it through, and Codex can run on the
 developer's own ChatGPT sign-in; both are governed and audited just the same.
 
-**Apps that sign users in pass their sign-in through.** An application that signs its users in with
-AD FS, such as LibreChat, can send each person's own access token to the gateway instead of a
-gateway key. The gateway checks the token itself against AD FS's published signing keys, and every
-chat, media request and MCP tool call is recorded, budgeted and governed as that person — or, if you
-choose, as one service account. There is no gateway key to hand out or rotate for the app, and
-turning a connection off takes effect within seconds.
+**The apps people already use move behind the gateway, and nobody notices.** An application that signs its
+people in with AD FS or Keycloak, such as LibreChat, sends each person's own access token to the gateway
+instead of a gateway key. The administrator does one short setup and copies three values. The people do
+nothing: the gateway checks the token against the provider's published signing keys, adds each person on
+their first request, and every chat, media request and MCP tool call is recorded, budgeted and governed as
+that person — or, if you choose, as one service account. Your company directory decides who may come, and
+turning an app off takes effect within seconds.
 
 **Budgets that hold across a fleet.** Budgets and RPM/TPM limits per workspace, member and key,
 enforced at the edge and converged across every gateway replica, so ten replicas never grant ten
@@ -348,7 +350,7 @@ appliance, Kubernetes, and installing without internet from a mirror — see the
   settings reference.
 - **[Admin Guide](docs/ADMIN_GUIDE.md)** — **configure the product through the web console.** Opens
   with how Streamscope works and a half-hour
-  **[Getting started](docs/ADMIN_GUIDE.md#getting-started)**, then walks through sign-in and OIDC, app connections,
+  **[Getting started](docs/ADMIN_GUIDE.md#getting-started)**, then walks through sign-in and OIDC, apps,
   providers, workspaces, users and keys, automation, MCP, web search, tool policy, experts,
   observability, and handing the portal to your users.
 - **[Portal Guide](docs/PORTAL_GUIDE.md)** — **for the people who use the gateway**: sign in to the

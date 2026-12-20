@@ -21,6 +21,7 @@
   import IdentityCard, { type Identity } from '#lib/components/auth/IdentityCard.svelte';
   import { usePeriodicLoad, useDirtyForm } from '#lib/hooks.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
+  import { comesBack, type OidcApp } from '#lib/oidcApps.js';
   import { page } from '$app/state';
 
   let isSystemTenant = $derived(page.data?.user?.tenant_slug === 'system');
@@ -52,6 +53,7 @@
   let confirmDisable = $state<{ identity: Identity; plane: 'console' | 'gateway' } | null>(null);
   let confirmEnable = $state<Identity | null>(null);
   let signOutOnEnable = $state(false);
+  let confirmUnlink = $state<Identity | null>(null);
   let impactModal = $state<{
     open: boolean; title: string; message: string; affectedKeys: number; affectedUsers: number;
     affectedSessions: number; confirmLabel: string; onconfirm: () => void;
@@ -77,7 +79,7 @@
       for (const a of adminItems) {
         const id = get(a.email);
         if (a.display_name) id.displayName = a.display_name;
-        id.console = { id: a.id, role: a.role, isActive: a.is_active };
+        id.console = { id: a.id, role: a.role, isActive: a.is_active, ssoLinked: a.sso_linked };
       }
       for (const u of userItems) {
         const id = get(u.email);
@@ -85,6 +87,7 @@
         id.gateway = {
           id: u.id,
           isActive: u.is_active,
+          ssoLinked: u.sso_linked,
           workspaces: (u.workspaces ?? []).map((w) => ({
             workspace_id: w.workspace_id,
             workspace_name: w.workspace_name,
@@ -187,7 +190,7 @@
    *  removals (a "No access" pick deletes that capability) in merged per-plane
    *  requests. Removals preview their impact in a confirm step first. */
   async function saveIdentity() {
-    if (modalMode === 'add' && !formEmail.trim()) {
+    if (!formEmail.trim()) {
       formError = 'Email is required.';
       return;
     }
@@ -218,6 +221,19 @@
       keys = impact?.affected_keys ?? 0;
       sessions = impact?.affected_oauth_sessions ?? 0;
     }
+    // An app that adds people brings a deleted person back with a new account.
+    let returning: string | null = null;
+    if (removeGateway) {
+      try {
+        returning = comesBack(
+          await fetchAllPages<OidcApp>((offset, limit) => adminApi.GET('/api/v1/admin/oidc-apps', { params: { query: { offset, limit } } })),
+        );
+      } catch (e: unknown) {
+        formError = e instanceof Error ? e.message : 'Failed to preview impact';
+        formBusy = false;
+        return;
+      }
+    }
     formBusy = false;
     const parts = [
       removeConsole ? 'console access (the console account is permanently deleted)' : '',
@@ -226,7 +242,7 @@
     impactModal = {
       open: true,
       title: 'Remove access?',
-      message: `Saving removes ${parts.join(' and ')} for ${editing!.email}. This cannot be undone.`,
+      message: `Saving removes ${parts.join(' and ')} for ${editing!.email}. This cannot be undone.${returning ? ` ${returning}` : ''}`,
       affectedKeys: keys,
       affectedSessions: sessions,
       affectedUsers: removeGateway ? 1 : 0,
@@ -241,16 +257,20 @@
   async function performSave(removeConsole: boolean, removeGateway: boolean) {
     formBusy = true;
     formError = '';
-    const email = modalMode === 'add' ? formEmail.trim() : editing!.email;
     const password = !isOidc && formPassword ? formPassword : undefined;
     try {
       const hasConsole = !!editing?.console;
       const hasGateway = !!editing?.gateway;
       const nameChanged = formDisplayName !== (editing?.displayName ?? '');
+      // The server moves the other plane's account with it.
+      const newEmail = editing && formEmail.trim() !== editing.email ? formEmail.trim() : undefined;
       const consoleRole = formConsole === 'read_only' || formConsole === 'admin' ? formConsole : undefined;
 
       const gatewayKept = hasGateway && !removeGateway;
       const consoleKept = hasConsole && !removeConsole;
+      // A grant beside a kept account uses that account's address, and the rename
+      // below moves both; with none kept, the new account starts at the new one.
+      const email = editing && (gatewayKept || consoleKept) ? editing.email : formEmail.trim();
       // A new password signs the person out everywhere, so on an account that
       // stays it is set last, on its own: an administrator editing their own
       // account would lose the steps after it. A grant takes it along only when
@@ -280,18 +300,19 @@
       // Updates on existing capability rows (merged: one request per plane).
       // Profile edits ride the plane that SURVIVES this Save — a plane being
       // removed below must not be the carrier, or the edit is silently lost.
-      if (gatewayKept && nameChanged) {
+      if (gatewayKept && (nameChanged || newEmail)) {
         const { error: err } = await adminApi.PATCH('/api/v1/admin/users/{id}', {
           params: { path: { id: editing!.gateway!.id } },
-          body: { display_name: formDisplayName || null },
+          body: { email: newEmail, display_name: nameChanged ? formDisplayName || null : undefined },
         });
         if (err) throw new Error(extractError(err, 'Failed to save'));
       }
       const roleChanged = hasConsole && !!consoleRole && consoleRole !== editing!.console!.role;
-      if (consoleKept && (roleChanged || (!gatewayKept && nameChanged))) {
+      if (consoleKept && (roleChanged || (!gatewayKept && (nameChanged || newEmail)))) {
         const { error: err } = await adminApi.PATCH('/api/v1/admin/admin-accounts/{id}', {
           params: { path: { id: editing!.console!.id } },
           body: {
+            email: gatewayKept ? undefined : newEmail,
             display_name: !gatewayKept && nameChanged ? formDisplayName || null : undefined,
             role: roleChanged ? consoleRole : undefined,
           },
@@ -339,7 +360,10 @@
       // retry recomputes grants/removals against what actually exists.
       if (modalMode === 'edit' && editing) {
         await loadAccounts();
-        editing = identities.find((i) => i.email === editing!.email) ?? editing;
+        // By the account, never the typed address: that may be somebody else's.
+        const { gateway, console: admin } = editing;
+        editing = identities.find((i) =>
+          (!!gateway && i.gateway?.id === gateway.id) || (!!admin && i.console?.id === admin.id)) ?? editing;
       }
     } finally {
       formBusy = false;
@@ -400,6 +424,23 @@
     await runToggle(identity, 'gateway');
   }
 
+  async function runConfirmedUnlink() {
+    const identity = confirmUnlink;
+    confirmUnlink = null;
+    if (!identity) return;
+    // Either call unlinks the console and the gateway account of the address.
+    const { error: err } = identity.gateway
+      ? await adminApi.POST('/api/v1/admin/users/{id}/actions/unlink-sso', { params: { path: { id: identity.gateway.id } } })
+      : await adminApi.POST('/api/v1/admin/admin-accounts/{id}/actions/unlink-sso', { params: { path: { id: identity.console!.id } } });
+    if (err) {
+      toast.error(extractError(err, 'Failed to unlink the sign-in'));
+      return;
+    }
+    toast.success(`The next sign-in as ${identity.email} links this account.`);
+    await loadAccounts();
+    if (editing) editing = identities.find((i) => i.email === identity.email) ?? editing;
+  }
+
   async function runConfirmedDisable() {
     const target = confirmDisable;
     confirmDisable = null;
@@ -447,14 +488,15 @@
     <div class="space-y-4">
       <FormError message={formError} />
 
-      {#if modalMode === 'add'}
-        <div>
-          <label for="acct-email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Email</label>
-          <input id="acct-email" type="email" bind:value={formEmail} oninput={dirty.markDirty} placeholder="jane@acme.com"
-            class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
-                   text-(--text-primary) text-sm focus:outline-hidden focus:border-(--accent)" />
-        </div>
-      {/if}
+      <div>
+        <label for="acct-email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Email</label>
+        <input id="acct-email" type="email" bind:value={formEmail} oninput={dirty.markDirty} placeholder="jane@acme.com"
+          class="w-full px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border)
+                 text-(--text-primary) text-sm focus:outline-hidden focus:border-(--accent)" />
+        {#if modalMode === 'edit'}
+          <p class="text-xs text-(--text-secondary) mt-1">One address covers console and portal. Change it when the person's address changed.</p>
+        {/if}
+      </div>
 
       <div>
         <label for="acct-display-name" class="block text-sm font-medium text-(--text-secondary) mb-1.5">Display Name</label>
@@ -488,11 +530,23 @@
       {:else}
         <p class="text-xs text-(--text-secondary)">The system tenant runs no gateway workloads — accounts here are console-only.</p>
       {/if}
+      <!-- In password mode too: an emergency invite leaves the organisation there, with the old links. -->
+      {#if editing?.gateway?.ssoLinked || editing?.console?.ssoLinked}
+        <div class="flex items-start justify-between gap-4">
+          <p class="text-xs text-(--text-secondary)">
+            Single sign-on is linked to one person at your identity provider. Someone else given this address cannot use the account.
+          </p>
+          <button type="button" onclick={() => (confirmUnlink = editing)}
+            class="shrink-0 px-3 py-1.5 rounded-lg border border-(--border) text-(--text-secondary) text-xs hover:bg-(--bg-elevated) transition-colors">
+            Unlink
+          </button>
+        </div>
+      {/if}
 
       <div class="flex justify-end gap-3 pt-2">
         <button onclick={closeModal}
           class="px-4 py-2 rounded-lg border border-(--border) text-(--text-secondary) text-sm hover:bg-(--bg-elevated) transition-colors">Cancel</button>
-        <button onclick={saveIdentity} disabled={formBusy || (modalMode === 'add' && !formEmail)}
+        <button onclick={saveIdentity} disabled={formBusy || !formEmail}
           class="px-4 py-2 rounded-lg bg-(--accent) text-(--accent-fg) text-sm font-medium hover:bg-(--accent-hover) transition-colors disabled:opacity-50">
           {formBusy ? 'Saving…' : modalMode === 'add' ? 'Create' : 'Save'}
         </button>
@@ -537,6 +591,18 @@
   confirmLabel="Enable"
   onconfirm={runConfirmedEnable}
   oncancel={() => (confirmEnable = null)}
+/>
+
+<ConfirmDialog
+  open={confirmUnlink !== null}
+  title="Unlink sign-in"
+  message={confirmUnlink
+    ? `The next person who signs in as ${confirmUnlink.email} gets this account, with its ${confirmUnlink.console?.ssoLinked ? 'console access' : ''}${confirmUnlink.console?.ssoLinked && confirmUnlink.gateway?.ssoLinked ? ', ' : ''}${confirmUnlink.gateway?.ssoLinked ? 'keys, sessions and budget' : ''}. Everyone signed in to it now is signed out. Continue only if the address still belongs to the same person.`
+    : ''}
+  confirmLabel="Unlink"
+  destructive
+  onconfirm={runConfirmedUnlink}
+  oncancel={() => (confirmUnlink = null)}
 />
 
 <ImpactModal

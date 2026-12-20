@@ -298,6 +298,7 @@ mod tests {
             app_filter: None,
             mcp_server_filter: None,
             a2a_agent_filter: None,
+            outside_sandbox_only: false,
             enabled: true,
             framework_refs: vec![],
             is_builtin: false,

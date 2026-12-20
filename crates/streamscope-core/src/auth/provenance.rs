@@ -12,9 +12,9 @@
 //! | Credential | `observe` | `enforce` |
 //! |---|---|---|
 //! | a run key | its attestation recorded | same |
-//! | a person's `sk-` key, an each-user app connection | recorded unattested | refused |
+//! | a person's `sk-` key, an each-user app | recorded unattested | refused |
 //! | a person's `vk-` key | recorded unattested | recorded unattested |
-//! | a service account's key or app connection | not asked | not asked |
+//! | a service account's key or app | not asked | not asked |
 //! | the Agent and Inline AI workspaces' keys | their requirement is `off` | same |
 //! | an MCP OAuth token | not asked: it does not pass here | same |
 

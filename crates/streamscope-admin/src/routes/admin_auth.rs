@@ -12,7 +12,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
 use streamscope_mcp_auth::keys::{self, Keyring};
 use streamscope_mcp_auth::TOKEN_ISSUER;
@@ -92,7 +92,19 @@ pub struct AdminAccountResponse {
     pub is_active: bool,
     pub created_at: chrono::DateTime<Utc>,
     pub last_login: Option<chrono::DateTime<Utc>>,
+    /// Whether single sign-on has linked the account to one person at the identity
+    /// provider. The first sign-in under its address links one that is not.
+    pub sso_linked: bool,
 }
+
+/// The columns [`AdminAccountResponse`] is read from.
+macro_rules! admin_account_columns {
+    () => {
+        "id, email, display_name, role, is_super_admin, is_active, created_at, last_login, \
+         COALESCE(oidc_sub, '') <> '' AS sso_linked"
+    };
+}
+pub(crate) use admin_account_columns;
 
 #[derive(Deserialize, ToSchema)]
 pub struct LoginRequest {
@@ -698,9 +710,9 @@ pub async fn create_admin_account(
         ApiError::internal("internal error")
     })?;
     let row = sqlx::query_as::<_, AdminAccountResponse>(
-        "INSERT INTO admin_accounts (email, display_name, password_hash, tenant_id, is_super_admin, role) \
+        concat!("INSERT INTO admin_accounts (email, display_name, password_hash, tenant_id, is_super_admin, role) \
          VALUES ($1, $2, $3, $4, $5, $6) \
-         RETURNING id, email, display_name, role, is_super_admin, is_active, created_at, last_login",
+         RETURNING ", admin_account_columns!()),
     )
     .bind(&req.email)
     .bind(req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
@@ -869,6 +881,45 @@ pub(crate) async fn end_sign_ins(conn: &mut Scoped, tenant_id: Uuid, email: &str
     }
 }
 
+/// Take the single sign-on link off the identity at `email`, console and portal
+/// account alike, and end its sign-ins: whoever is signed in may not be who links
+/// it next. Both in one transaction of the caller's, since an administrator who
+/// unlinks themselves has no session for a second request.
+///
+/// Refused for the last active administrator of an organisation on single sign-on,
+/// under the caller's [`lock_tenant_admins`]: the way back is the stored address,
+/// which the provider may no longer state.
+pub(crate) async fn unlink_identity(conn: &mut Scoped, tenant_id: Uuid, email: &str) -> Result<(), ApiError> {
+    let failed = |e: sqlx::Error| {
+        tracing::error!("unlink identity: {e}");
+        super::db_read_error(&e, "account could not be updated")
+    };
+    let admin = sqlx::query_as::<_, AdminAccountResponse>(concat!(
+        "SELECT ", admin_account_columns!(), " FROM admin_accounts WHERE tenant_id = $1 AND email = $2 \
+         AND EXISTS (SELECT 1 FROM tenant_auth_configs c WHERE c.tenant_id = $1 AND c.auth_mode = 'oidc')"
+    ))
+    .bind(tenant_id)
+    .bind(email)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(failed)?;
+    if let Some(admin) = admin.filter(|a| a.sso_linked && counts_as_console_admin(a, tenant_id))
+        && other_active_admins(conn, tenant_id, admin.id).await? == 0
+    {
+        return Err(ApiError::bad_request("cannot unlink the last active admin")
+            .code(ApiErrorCode::LastAdminAccount));
+    }
+    for sql in [
+        "UPDATE admin_accounts SET oidc_issuer = NULL, oidc_sub = NULL, oidc_sid = NULL \
+         WHERE tenant_id = $1 AND email = $2",
+        "UPDATE users SET oidc_issuer = NULL, oidc_client_id = NULL, oidc_sub = NULL, oidc_sid = NULL \
+         WHERE tenant_id = $1 AND email = $2",
+    ] {
+        sqlx::query(sql).bind(tenant_id).bind(email).execute(&mut *conn).await.map_err(failed)?;
+    }
+    end_sign_ins(conn, tenant_id, email).await
+}
+
 /// End every sign-in of a gateway user: portal sessions, `ssai` and MCP tokens,
 /// and the codes not yet exchanged. Keys stay.
 ///
@@ -964,14 +1015,36 @@ pub async fn sync_display_name_for_email(
 /// Keep the two planes correlated when an email is renamed: point both the
 /// `admin_accounts` and `users` rows for `old_email` at `new_email`. The caller's
 /// own table row is already at `new_email`, so its `WHERE email = old_email` is a
-/// no-op there; only the sibling row is moved. A genuine collision (another
-/// account already owns `new_email` in the sibling table) surfaces as an error.
+/// no-op there; only the sibling row is moved. An address an account of the other
+/// plane already has is refused, whether or not there is a sibling to move: the
+/// two would read as one person's from then on.
 pub async fn sync_email_rename(
     conn: &mut Scoped,
     tenant_id: Uuid,
     old_email: &str,
     new_email: &str,
+    renamed: LoginPlane,
 ) -> Result<(), ApiError> {
+    let on_both_planes: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM admin_accounts WHERE tenant_id = $1 AND email = $2) \
+            AND EXISTS (SELECT 1 FROM users WHERE tenant_id = $1 AND email = $2)",
+    )
+    .bind(tenant_id)
+    .bind(new_email)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!("sync email rename (taken): {e}");
+        ApiError::internal("internal error")
+    })?;
+    if on_both_planes {
+        // Named for whose address it is: the other plane's.
+        let code = match renamed {
+            LoginPlane::Console => ApiErrorCode::UserEmailTaken,
+            LoginPlane::Portal => ApiErrorCode::AccountEmailTaken,
+        };
+        return Err(ApiError::conflict("email already in use", code));
+    }
     for table in ["admin_accounts", "users"] {
         sqlx::query(sqlx::AssertSqlSafe(&*format!(
             "UPDATE {table} SET email = $3 WHERE tenant_id = $1 AND email = $2"
@@ -1101,8 +1174,8 @@ pub async fn list_admin_accounts(
             ApiError::internal("internal error")
         })?;
     let rows = sqlx::query_as::<_, AdminAccountResponse>(
-        "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-         FROM admin_accounts ORDER BY created_at LIMIT $1 OFFSET $2",
+        concat!("SELECT ", admin_account_columns!(), " \
+         FROM admin_accounts ORDER BY created_at LIMIT $1 OFFSET $2"),
     )
     .bind(limit)
     .bind(offset)
@@ -1133,8 +1206,8 @@ pub async fn get_admin_account(
     Path(id): Path<Uuid>,
 ) -> Result<Json<AdminAccountResponse>, ApiError> {
     let row = sqlx::query_as::<_, AdminAccountResponse>(
-        "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-         FROM admin_accounts WHERE id = $1",
+        concat!("SELECT ", admin_account_columns!(), " \
+         FROM admin_accounts WHERE id = $1"),
     )
     .bind(id)
     .fetch_optional(db.conn())
@@ -1195,8 +1268,8 @@ pub async fn update_admin_account(
     lock_tenant_admins(&mut tx, tenant_id).await?;
 
     let current = sqlx::query_as::<_, AdminAccountResponse>(
-        "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-         FROM admin_accounts WHERE id = $1",
+        concat!("SELECT ", admin_account_columns!(), " \
+         FROM admin_accounts WHERE id = $1"),
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -1245,10 +1318,10 @@ pub async fn update_admin_account(
     // disable holds against the next OIDC or header sign-in (only the group
     // sync's own revoke is undone by a sign-in).
     let row = sqlx::query_as::<_, AdminAccountResponse>(
-        "UPDATE admin_accounts SET email = $2, is_active = $3, role = $4, \
+        concat!("UPDATE admin_accounts SET email = $2, is_active = $3, role = $4, \
          revoked_by_group = CASE WHEN $7 THEN false ELSE revoked_by_group END, \
          display_name = CASE WHEN $5 THEN $6 ELSE display_name END WHERE id = $1 \
-         RETURNING id, email, display_name, role, is_super_admin, is_active, created_at, last_login",
+         RETURNING ", admin_account_columns!()),
     )
         .bind(id)
         .bind(&new_email)
@@ -1271,7 +1344,7 @@ pub async fn update_admin_account(
     // Email is the identity key: propagate a rename to the sibling gateway user
     // row so the two planes stay correlated (one email, one identity).
     if new_email != current.email {
-        sync_email_rename(&mut tx, tenant_id, &current.email, &new_email).await?;
+        sync_email_rename(&mut tx, tenant_id, &current.email, &new_email, LoginPlane::Console).await?;
     }
 
     // Synced password (one identity ⇒ one credential): write to both planes.
@@ -1327,8 +1400,8 @@ pub async fn delete_admin_account(
     })?;
     lock_tenant_admins(&mut tx, tenant_id).await?;
     let current = sqlx::query_as::<_, AdminAccountResponse>(
-        "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-         FROM admin_accounts WHERE id = $1",
+        concat!("SELECT ", admin_account_columns!(), " \
+         FROM admin_accounts WHERE id = $1"),
     )
     .bind(id)
     .fetch_optional(&mut *tx)
@@ -1361,6 +1434,44 @@ pub async fn delete_admin_account(
     })?;
 
     Ok(Json(ActionResponse::ok()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/admin/admin-accounts/{id}/actions/unlink-sso",
+    tag = "Admin Accounts",
+    params(("id" = Uuid, Path, description = "Admin account ID")),
+    responses(
+        (status = 200, description = "Unlinked, with the portal account of the same address, and their sign-ins ended: the next single sign-on under the address links them", body = ActionResponse),
+        (status = 400, description = "The last active admin of an organisation on single sign-on", body = ApiErrorResponse),
+        (status = 401, description = "Unauthorized", body = ApiErrorResponse),
+        (status = 404, description = "Account not found", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn unlink_admin_sso(
+    mut db: TenantConn,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ActionResponse>, ApiError> {
+    let tenant_id = db.tenant_uuid();
+    let failed = |e: sqlx::Error| {
+        tracing::error!("unlink admin sso: {e}");
+        super::db_read_error(&e, "account could not be updated")
+    };
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    lock_tenant_admins(&mut tx, tenant_id).await?;
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM admin_accounts WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+    let Some(email) = email else {
+        return Err(ApiError::not_found("account not found", ApiErrorCode::AccountNotFound));
+    };
+    unlink_identity(&mut tx, tenant_id, &email).await?;
+    tx.commit().await.map_err(failed)?;
+    Ok(Json(ActionResponse::ok().with_message("The next sign-in under this address links the account.")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,9 +1604,9 @@ pub async fn setup(
 
     // Create super-admin account in SYSTEM tenant.
     let row = sqlx::query_as::<_, AdminAccountResponse>(
-        "INSERT INTO admin_accounts (email, password_hash, role, is_super_admin, tenant_id, last_login) \
+        concat!("INSERT INTO admin_accounts (email, password_hash, role, is_super_admin, tenant_id, last_login) \
          VALUES ($1, $2, 'admin', true, $3, NOW()) \
-         RETURNING id, email, display_name, role, is_super_admin, is_active, created_at, last_login",
+         RETURNING ", admin_account_columns!()),
     )
     .bind(&req.email)
     .bind(&password_hash)
@@ -1527,7 +1638,7 @@ pub async fn setup(
 
     // Generate JWT with per-tenant key.
     let tenant_str = TenantId::SYSTEM.as_uuid().to_string();
-    let token = generate_jwt(&ring, &row.id, &row.email, "admin", &tenant_str, true)?;
+    let token = generate_jwt(&ring, &row.id, &row.email, "admin", &tenant_str, true, Utc::now())?;
 
     tracing::info!(email = %req.email, "setup wizard: super-admin account created");
 
@@ -1624,11 +1735,13 @@ pub async fn login(
             .code(ApiErrorCode::PasswordLoginDisabled));
     }
 
+    // Before the account is read (see `generate_jwt`).
+    let signed_in_at = Utc::now();
     // Fetch account by email (RLS-scoped to tenant).
-    type LoginRow = (Uuid, String, Option<String>, Option<String>, String, bool, bool, chrono::DateTime<Utc>, Option<chrono::DateTime<Utc>>, Option<String>);
+    type LoginRow = (Uuid, String, Option<String>, Option<String>, String, bool, bool, chrono::DateTime<Utc>, bool, Option<String>);
     let row: Option<LoginRow> =
         sqlx::query_as(
-            "SELECT id, email, display_name, password_hash, role, is_super_admin, is_active, created_at, last_login, last_seen_version \
+            "SELECT id, email, display_name, password_hash, role, is_super_admin, is_active, created_at, COALESCE(oidc_sub, '') <> '', last_seen_version \
              FROM admin_accounts WHERE email = $1",
         )
         .bind(&req.email)
@@ -1641,7 +1754,7 @@ pub async fn login(
             super::db_read_error(&e, "sign-in could not be checked")
         })?;
 
-    let Some((id, email, display_name, password_hash, role, is_super_admin, account_active, created_at, _last_login, last_seen_version)) = row
+    let Some((id, email, display_name, password_hash, role, is_super_admin, account_active, created_at, sso_linked, last_seen_version)) = row
     else {
         // Unknown email — still run one Argon2 verify so the response time is
         // indistinguishable from a wrong-password attempt (no user enumeration).
@@ -1671,7 +1784,7 @@ pub async fn login(
 
     // Generate per-tenant JWT.
     let tenant_str = tenant_id.to_string();
-    let token = generate_jwt(&ring, &id, &email, &role, &tenant_str, is_super_admin)?;
+    let token = generate_jwt(&ring, &id, &email, &role, &tenant_str, is_super_admin, signed_in_at)?;
 
     if !record_login(db.conn(), LoginPlane::Console, id, password_hash.as_deref()).await? {
         return Err(ApiError::unauthorized("invalid credentials"));
@@ -1693,6 +1806,7 @@ pub async fn login(
             is_active: account_active,
             created_at,
             last_login: Some(now),
+            sso_linked,
         },
     }))
 }
@@ -1787,6 +1901,7 @@ pub async fn me(
             // added to console provisioning belongs in `oidc::identity`, never
             // in a branch here — a second copy of these rules drifts silently,
             // and the drift is an admin who keeps access they should have lost.
+            let signed_in_at = Utc::now();
             let account = crate::oidc::identity::provision_admin(
                 &mut db,
                 tenant_uuid,
@@ -1804,7 +1919,7 @@ pub async fn me(
             .await?;
 
             let tenant_str = tenant_uuid.to_string();
-            let token = generate_jwt(&ring, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin)?;
+            let token = generate_jwt(&ring, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin, signed_in_at)?;
 
             Ok(Json(MeResponse {
                 user: account,
@@ -1852,8 +1967,8 @@ pub async fn me(
                 })?;
 
             let row = sqlx::query_as::<_, AdminAccountResponse>(
-                "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-                 FROM admin_accounts WHERE id = $1 AND is_active = true",
+                concat!("SELECT ", admin_account_columns!(), " \
+                 FROM admin_accounts WHERE id = $1 AND is_active = true"),
             )
             .bind(id)
             .fetch_optional(db.conn())
@@ -2122,6 +2237,9 @@ pub(crate) fn session_is_revoked(
 /// **The one place a console session is minted.** Every path that hands a
 /// browser an admin token comes through here, so the lifetime, the claim shape,
 /// and the key that signs it are stated once.
+///
+/// `signed_in_at` is a time read BEFORE the account was, so that whatever ends the
+/// account's sessions after that read ends this one.
 pub(crate) fn generate_jwt(
     ring: &Keyring,
     id: &Uuid,
@@ -2129,10 +2247,11 @@ pub(crate) fn generate_jwt(
     role: &str,
     tenant_id: &str,
     is_super_admin: bool,
+    signed_in_at: DateTime<Utc>,
 ) -> Result<String, ApiError> {
     let (header, signing_key) = ring.signing_header(tenant_id);
 
-    let now = Utc::now();
+    let now = signed_in_at;
     let iat = now.timestamp() as usize;
     let claims = AdminClaims {
         sub: id.to_string(),
@@ -2158,6 +2277,7 @@ pub(crate) fn generate_jwt(
 pub(crate) fn generate_session_jwt(
     account: &AdminAccountResponse,
     tenant_id: Uuid,
+    signed_in_at: DateTime<Utc>,
 ) -> Result<String, ApiError> {
     let ring =
         keyring().ok_or_else(crate::routes::no_signing_key)?;
@@ -2168,6 +2288,7 @@ pub(crate) fn generate_session_jwt(
         &account.role,
         &tenant_id.to_string(),
         account.is_super_admin,
+        signed_in_at,
     )
 }
 
@@ -2182,6 +2303,9 @@ pub struct OidcExchangeRequest {
     pub email_verified: Option<bool>,
     pub oidc_sub: String,
     pub oidc_issuer: String,
+    /// The person's Windows SID, where the identity source states one (AD FS's
+    /// `primarysid`). An account that was linked to one is refused without it.
+    pub primary_sid: Option<String>,
     pub groups: Option<Vec<String>>,
     pub tenant_slug: String,
 }
@@ -2256,6 +2380,7 @@ pub async fn oidc_exchange(
         super::db_read_error(&e, "account could not be checked")
     })?
     .unwrap_or_else(|| (crate::oidc::identity::STANDARD_EMAIL_CLAIM.to_string(), false));
+    let asserted_sid = req.primary_sid.clone().map(serde_json::Value::String);
     let identity = crate::oidc::identity::VerifiedOidcIdentity {
         email: req.email.clone(),
         assurance: crate::oidc::identity::oidc_email_assurance(
@@ -2264,15 +2389,17 @@ pub async fn oidc_exchange(
             allow_unverified,
         ),
         subject: req.oidc_sub.clone(),
+        sid: crate::oidc::identity::primary_sid(&req.oidc_issuer, asserted_sid.as_ref())?,
         issuer: req.oidc_issuer.clone(),
         groups: req.groups.clone().unwrap_or_default(),
     };
+    let signed_in_at = Utc::now();
     let account =
         crate::oidc::identity::provision_admin(&mut db, tenant_uuid, &req.tenant_slug, &identity.console())
             .await?;
 
     let tenant_str = tenant_uuid.to_string();
-    let jwt = generate_jwt(&ring, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin)?;
+    let jwt = generate_jwt(&ring, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin, signed_in_at)?;
 
     // Fetch tenant name.
     let tenant_name: Option<String> = sqlx::query_scalar("SELECT name FROM tenants WHERE id = $1")
@@ -2754,7 +2881,7 @@ mod tests {
     #[test]
     fn generate_jwt_stamps_the_expected_claims() {
         let id = Uuid::new_v4();
-        let token = generate_jwt(&ring(SECRET), &id, "a@example.com", "read_only", TENANT_A, false)
+        let token = generate_jwt(&ring(SECRET), &id, "a@example.com", "read_only", TENANT_A, false, Utc::now())
             .expect("generate_jwt");
         let claims = decode_minted(&token);
 
@@ -2778,7 +2905,7 @@ mod tests {
     /// being the sole console minter is what makes covering it here enough.
     #[test]
     fn generate_jwt_lifetime_follows_the_configured_expiry() {
-        let token = generate_jwt(&ring(SECRET), &Uuid::new_v4(), "a@example.com", "admin", TENANT_A, true)
+        let token = generate_jwt(&ring(SECRET), &Uuid::new_v4(), "a@example.com", "admin", TENANT_A, true, Utc::now())
             .expect("generate_jwt");
         let claims = decode_minted(&token);
 
@@ -2788,7 +2915,7 @@ mod tests {
 
     #[test]
     fn generate_jwt_carries_super_admin() {
-        let token = generate_jwt(&ring(SECRET), &Uuid::new_v4(), "a@example.com", "admin", TENANT_A, true)
+        let token = generate_jwt(&ring(SECRET), &Uuid::new_v4(), "a@example.com", "admin", TENANT_A, true, Utc::now())
             .expect("generate_jwt");
         let claims = decode_minted(&token);
         assert!(claims.is_super_admin);

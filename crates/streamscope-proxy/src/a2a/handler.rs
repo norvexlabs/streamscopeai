@@ -661,7 +661,7 @@ fn effective_policy(
     let ws = identity.user.workspace_id;
     (
         ToolPolicy {
-            rules: identity.config.effective_tool_rules(ws).into_owned(),
+            rules: identity.config.effective_tool_rules(ws, identity.user.provenance).into_owned(),
             observe: identity.config.effective_tool_enforcement(ws).observes(),
         },
         identity.config.effective_guardrail(ws).clone(),

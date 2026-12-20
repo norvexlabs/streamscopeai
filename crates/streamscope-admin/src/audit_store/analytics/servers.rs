@@ -45,7 +45,8 @@ const ENDED_ATTEMPT: &str = r#"
      END)::bigint AS ttft_ms,
     COALESCE(a.prompt_tokens, 0)::bigint AS prompt_tokens,
     COALESCE(a.completion_tokens, 0)::bigint AS completion_tokens,
-    a.badges @> '[{"code":"spilled"}]'::jsonb AS spilled"#;
+    a.badges @> '[{"code":"spilled"}]'::jsonb AS spilled,
+    a.badges @> '[{"code":"over_limit_admitted"}]'::jsonb AS over_limit"#;
 
 /// The same columns for an attempt a row moved on from, `m` being one entry
 /// of its `moved_on_from` ([`MOVED_ON_FROM`]). It answered nothing, so it has
@@ -66,6 +67,7 @@ const MOVED_ATTEMPT: &str = r#"
     NULL::bigint,
     0::bigint,
     0::bigint,
+    false,
     false"#;
 
 /// Each attempt a row moved on from, as `m`. Spliced after the audit join, with
@@ -95,6 +97,7 @@ const TRAFFIC_COLUMNS: &str = r#"
     COUNT(*) FILTER (WHERE t.wait_ms > 0 AND t.outcome <> 'refused')::bigint AS queued,
     COALESCE(SUM(t.wait_ms), 0)::bigint AS wait_ms_total,
     COUNT(*) FILTER (WHERE t.spilled)::bigint AS spilled,
+    COUNT(*) FILTER (WHERE t.over_limit)::bigint AS over_limit,
     COALESCE(SUM(t.prompt_tokens), 0)::bigint AS prompt_tokens,
     COALESCE(SUM(t.completion_tokens), 0)::bigint AS completion_tokens,
     (PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.latency_ms)

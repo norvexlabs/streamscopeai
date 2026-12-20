@@ -245,6 +245,12 @@ export function parseBadgeFilter(value: string | undefined): BadgeCode[] {
   return [...seen];
 }
 
+/** A `badges` filter value with `code` added, or taken off where it was set. */
+export function toggleBadgeFilter(value: string | undefined, code: BadgeCode): string {
+  const codes = parseBadgeFilter(value);
+  return (codes.includes(code) ? codes.filter((c) => c !== code) : [...codes, code]).join(',');
+}
+
 /** Collapse badges to one per code, preserving first-seen order. Several audit
  *  badges legitimately repeat on a single row — e.g. one `tool_blocked` per
  *  blocked call — but the chips are at-a-glance indicators and the
@@ -995,6 +1001,19 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     classes: 'bg-(--tag-blue-bg) text-(--tag-blue-text) border border-(--accent)/30',
     iconName: 'refresh',
   },
+  over_limit_admitted: {
+    label: 'Over limit, spare capacity',
+    help: () => m.badge_help_over_limit_admitted(),
+    family: 'capacity',
+    surfaces: ['llm'],
+    tooltip: (b) => {
+      if (b.code !== 'over_limit_admitted') return '';
+      const whose = { organisation: "the organisation's", workspace: "the workspace pool's", member: "the member's", key: "the key's" }[b.bucket];
+      return `This request was over ${whose} requests or tokens per minute. The workspace uses spare capacity, and the model had room nobody within their limit wanted, so the request was served instead of refused. It does not count toward the per-minute limit; its cost counts toward every budget.`;
+    },
+    classes: 'bg-(--tag-blue-bg) text-(--tag-blue-text) border border-(--accent)/30',
+    iconName: 'trendingUp',
+  },
   unpriced: {
     label: 'Unpriced',
     help: () => m.badge_help_unpriced(),
@@ -1012,7 +1031,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm', 'mcp', 'web', 'a2a'],
     tooltip: () => m.badge_help_unattested(),
     classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
-    iconName: 'alert',
+    iconName: 'sandboxOff',
   },
   tool_loop: {
     label: 'Tool loop',

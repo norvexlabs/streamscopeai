@@ -55,6 +55,7 @@ export type TransformStatsResponse = components['schemas']['TransformStatsRespon
 export type ProxyDashboardData = components['schemas']['ProxyDashboard'];
 
 // ─── Sessions ───
+export type RunSummary = components['schemas']['RunSummary'];
 export type SessionSummary = components['schemas']['SessionSummary'];
 export type ConversationResponse = components['schemas']['ConversationResponse'];
 /** Discriminated union from the generated spec — narrows via `event.type ===

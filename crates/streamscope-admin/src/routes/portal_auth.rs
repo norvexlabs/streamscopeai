@@ -271,9 +271,9 @@ pub async fn portal_auth(
 
     // The account and its organisation, as they are now: the token says only
     // what was true when it was minted.
-    type UserRow = (Uuid, bool, Option<chrono::DateTime<chrono::Utc>>, bool);
+    type UserRow = (Uuid, String, bool, Option<chrono::DateTime<chrono::Utc>>, bool);
     let user_row: Result<Option<UserRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT u.tenant_id, u.is_active, u.sessions_valid_after, t.is_active \
+        "SELECT u.tenant_id, u.email, u.is_active, u.sessions_valid_after, t.is_active \
          FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = $1",
     )
     .bind(user_id)
@@ -284,7 +284,7 @@ pub async fn portal_auth(
         Err(e) => return Ok(lookup_failed("user read", &e)),
     };
 
-    let (tenant_id, is_active, sessions_valid_after, tenant_active) =
+    let (tenant_id, email, is_active, sessions_valid_after, tenant_active) =
         user_row.ok_or_else(rejected_credential)?;
     if !tenant_active {
         return Err(ApiError::forbidden("tenant suspended").code(ApiErrorCode::TenantInactive));
@@ -399,7 +399,7 @@ pub async fn portal_auth(
         user_id,
         session_iat: Some(claims.iat),
         cli_login,
-        email: claims.email,
+        email,
         tenant_id,
         key_id: None,
         key_workspace_id: None,
@@ -647,6 +647,8 @@ pub async fn portal_login(
             .code(ApiErrorCode::PasswordLoginDisabled));
     }
 
+    // Before the account is read (see `generate_portal_jwt`).
+    let signed_in_at = Utc::now();
     // Service accounts are login-less principals — never authenticate one via
     // password, even if a password hash somehow landed on the row.
     let row: Option<(Uuid, String, Option<String>, Option<String>, bool)> = sqlx::query_as(
@@ -690,7 +692,7 @@ pub async fn portal_login(
     state.login_rate_limiter.reset(&rate_key);
 
     // Generate portal JWT (includes tenant_id for efficient middleware lookup).
-    let token = generate_portal_jwt(&id, &email, found_tenant_id)?;
+    let token = generate_portal_jwt(&id, &email, found_tenant_id, signed_in_at)?;
 
     if !super::admin_auth::record_login(db.conn(), super::admin_auth::LoginPlane::Portal, id, password_hash.as_deref())
         .await?
@@ -962,18 +964,20 @@ async fn header_me_session(
     // A reverse proxy authenticated this request before it arrived, so there is
     // no `email_verified` claim to inspect and nothing here to verify — see
     // `EmailAssurance`. The OIDC path states its assurance from the ID token.
+    let signed_in_at = Utc::now();
     let user = crate::oidc::identity::provision_portal_user(
         &mut db,
         tenant_id,
         email,
         display_name,
         &claims,
+        None,
         crate::oidc::identity::EmailAssurance::ProxyAuthenticated,
     )
     .await?;
 
     // Generate portal JWT (includes tenant_id for efficient middleware lookup).
-    let token = generate_portal_jwt(&user.id, &user.email, tenant_id)?;
+    let token = generate_portal_jwt(&user.id, &user.email, tenant_id, signed_in_at)?;
 
     Ok(Json(PortalLoginResponse {
         token,
@@ -991,15 +995,18 @@ async fn header_me_session(
 // JWT helpers
 // ---------------------------------------------------------------------------
 
+/// A portal session that began at `signed_in_at`: a time read BEFORE the account
+/// was, so that whatever ends the account's sessions after that read ends this one.
 pub(crate) fn generate_portal_jwt(
     id: &Uuid,
     email: &str,
     tenant_id: Uuid,
+    signed_in_at: chrono::DateTime<Utc>,
 ) -> Result<String, ApiError> {
     let ring =
         keyring().ok_or_else(crate::routes::no_signing_key)?;
 
-    let now = Utc::now();
+    let now = signed_in_at;
     let iat = now.timestamp() as usize;
     let claims = PortalClaims {
         sub: id.to_string(),

@@ -49,13 +49,14 @@ pub mod portal_mcp_connections;
 pub mod portal_mcp_test;
 pub mod portal_pages;
 pub mod run_keys;
+pub mod runs;
 pub mod session_export;
 pub mod cli_dist;
 pub mod cli_floor;
 pub mod provision;
 pub mod quickstart;
 pub mod cache_presets;
-pub mod idp_connections;
+pub mod oidc_apps;
 pub mod cache_settings;
 pub mod route_policies;
 pub mod runtime_config;
@@ -982,37 +983,28 @@ pub enum ApiErrorCode {
     /// route of another provider would send other clients' requests onto one
     /// person's subscription. Append-only.
     SignInRouteRefused,
-    /// No app connection with that id in this organisation. Append-only.
+    /// No longer returned (app connections became apps). Append-only.
     IdpConnectionNotFound,
-    /// Another app connection of this organisation already accepts tokens
-    /// with this issuer and audience: the gateway finds a token's connection
-    /// from the pair (409). Append-only.
+    /// No longer returned. Append-only.
     IdpConnectionTaken,
-    /// An app connection names a provider kind the gateway does not accept
-    /// yet (only AD FS for now). Append-only.
+    /// Apps accept the tokens of AD FS and Keycloak only, and the organisation
+    /// signs in with another provider. Append-only.
     IdpProviderUnsupported,
-    /// An app connection's issuer is not an https URL with a host and no
-    /// credentials, query or fragment, or the access-token issuer its
-    /// discovery document names is not an absolute http(s) URL (or is the
-    /// gateway's own). Append-only.
+    /// No longer returned. Append-only.
     IdpIssuerInvalid,
-    /// An app connection's issuer (or the token issuer its discovery document
-    /// names) is on one of this gateway's own public addresses. Append-only.
+    /// No longer returned. Append-only.
     IdpIssuerOwnOrigin,
-    /// An app connection names Entra's `common` or `organizations` issuer
-    /// instead of one tenant's. Append-only.
+    /// No longer returned. Append-only.
     IdpIssuerMultiTenant,
-    /// An app connection allows no client id. Append-only.
+    /// No longer returned. Append-only.
     IdpClientIdsRequired,
-    /// An app connection's audience equals one of its allowed client ids,
-    /// which would accept ID tokens. Append-only.
+    /// No longer returned. Append-only.
     IdpAudienceIsClientId,
-    /// A connection for each user names an issuer other than the
-    /// organisation's own sign-in provider, or the organisation does not sign
-    /// in with its identity provider. Append-only.
+    /// An app needs the organisation to sign in with its identity provider.
+    /// Append-only.
     IdpIssuerNotSignIn,
-    /// An app-mode connection names no service account, or one that is not
-    /// a service account of this organisation. Append-only.
+    /// An app that acts on its own account names no active service account of
+    /// this organisation. Append-only.
     IdpServiceAccountRequired,
     /// The provider's discovery document could not be fetched or read; the
     /// message names why. Append-only.
@@ -1020,28 +1012,23 @@ pub enum ApiErrorCode {
     /// The provider's signing keys could not be fetched or hold no usable
     /// key; the message names why. Append-only.
     IdpKeysFetchFailed,
-    /// An app connection's audience does not start with this organisation's
-    /// prefix (`<proxy public URL>/t/<organisation id>/`) followed by a name.
-    /// Append-only.
+    /// No longer returned. Append-only.
     IdpAudienceNotTenantScoped,
-    /// The organisation already has as many enabled app connections as it
-    /// may hold. Append-only.
+    /// No longer returned. Append-only.
     IdpConnectionLimit,
-    /// An app-mode connection's service account is not a member of the
-    /// connection's workspace. Append-only.
+    /// No longer returned. Append-only.
     IdpServiceAccountNotMember,
-    /// An app connection names the Agent or the Inline AI workspace, which
-    /// hold the gateway's own service keys. Append-only.
+    /// An app names the Agent or the Inline AI workspace, which hold the
+    /// gateway's own service keys. Append-only.
     IdpWorkspaceRefused,
-    /// A connection for each user, while the organisation's sign-in does not
-    /// accept the account claim without a verification statement (an access
-    /// token carries none). Append-only.
+    /// An app for each person, while the organisation's sign-in does not accept
+    /// the account claim without a verification statement (an AD FS access token
+    /// carries none). Append-only.
     IdpAccountClaimUnvouched,
-    /// A connection for each user, in a workspace that refuses people's
-    /// requests from outside a sandboxed run. Append-only.
+    /// An app for each person, in a workspace that refuses people's requests from
+    /// outside a sandboxed run. Append-only.
     IdpSandboxRequired,
-    /// The app connection changed while the request ran (it was disabled
-    /// between the read and the write); send the request again. Append-only.
+    /// No longer returned. Append-only.
     IdpConnectionChanged,
     /// The new address is on another host and the write does not bring the
     /// stored credential again. Append-only.
@@ -1049,6 +1036,8 @@ pub enum ApiErrorCode {
     /// The A2A agent changed while the request ran; reload it and send the
     /// request again. Append-only.
     A2aAgentChanged,
+    /// No app with that id in this organisation. Append-only.
+    OidcAppNotFound,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.
@@ -2634,33 +2623,7 @@ pub fn catalog_join(model: &'static str, server: &'static str) -> String {
 // Shared auth helpers
 // ---------------------------------------------------------------------------
 
-/// The domain of a plain address — exactly one `@`, a non-empty local part and
-/// domain, and no whitespace or control characters — or `None` for anything else.
-///
-/// An address is the login identifier and the domain is what `allowed_domains`
-/// judges, so both must come from one unambiguous reading: with two `@`s,
-/// `mallory@evil.test@corp.test` would read as a `corp.test` address to a
-/// last-`@` split while naming a mailbox somewhere else entirely.
-pub(crate) fn address_domain(address: &str) -> Option<&str> {
-    let (local, domain) = address.split_once('@')?;
-    let plain = |s: &str| !s.is_empty() && !s.chars().any(|c| c == '@' || c.is_whitespace() || c.is_control());
-    (plain(local) && plain(domain)).then_some(domain)
-}
-
-/// An address as the product stores and compares it: surrounding whitespace
-/// removed and ASCII letters lower-cased. Login addresses are identities
-/// compared without regard to case (an AD FS UPN is often
-/// `Ada.Lovelace@Contoso.com` for an account created lower-case), so every
-/// place an address ENTERS — a login, an invite, an account created or renamed,
-/// an identity provider's claim, a proxy header — passes it through here, and
-/// everything behind those doors compares exactly.
-///
-/// ASCII only, deliberately: Unicode case folding maps look-alikes onto ASCII
-/// (KELVIN SIGN U+212A to `k`), which would put a different mailbox on an
-/// existing account.
-pub(crate) fn normalize_email(email: &str) -> String {
-    email.trim().to_ascii_lowercase()
-}
+pub(crate) use streamscope_core::auth::email_assurance::{address_domain, domain_allowed, normalize_email};
 
 /// Refuse anything but one plain address as a login identifier — applied, after
 /// [`normalize_email`], at every place an address is stored: a blank or
@@ -2678,14 +2641,10 @@ pub(crate) fn require_address(email: &str) -> Result<(), ApiError> {
 /// Check email against tenant's `allowed_domains` whitelist.
 /// Returns `Ok(())` if no restriction is configured or the domain matches.
 pub(crate) fn check_allowed_domains(email: &str, allowed_domains: &Option<Vec<String>>) -> Result<(), ApiError> {
-    let domains = match allowed_domains {
-        Some(d) if !d.is_empty() => d,
-        _ => return Ok(()),
-    };
-    let Some(email_domain) = address_domain(email).map(str::to_lowercase) else {
+    if allowed_domains.as_ref().is_some_and(|d| !d.is_empty()) && address_domain(email).is_none() {
         return Err(ApiError::forbidden("invalid email address").code(ApiErrorCode::ValidationFailed));
-    };
-    if domains.iter().any(|d| d.to_lowercase() == email_domain) {
+    }
+    if domain_allowed(email, allowed_domains.as_deref()) {
         Ok(())
     } else {
         tracing::warn!(email = %email, "access denied — email domain not in allowed_domains");
@@ -2702,6 +2661,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         .route("/users", get(users::list_users))
         .route("/users/{id}", get(users::get_user).patch(users::update_user).delete(users::delete_user))
         .route("/users/{id}/actions/sign-out", post(users::sign_out_user))
+        .route("/users/{id}/actions/unlink-sso", post(users::unlink_sso))
         .route("/users/{id}/usage", get(users::get_user_usage))
         // API Keys — revoke is an action on the retained row, not a destroy
         .route("/keys", post(keys::create_key))
@@ -2774,6 +2734,8 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             get(audit::get_session_conversation),
         )
         .route("/sessions", get(audit::list_sessions))
+        .route("/runs", get(runs::list_runs))
+        .route("/runs/{run_id}/sessions", get(runs::list_run_sessions))
         .route(
             "/sessions/{session_id}/linked",
             get(audit::get_session_linked),
@@ -2900,6 +2862,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             "/admin-accounts/{id}",
             get(admin_auth::get_admin_account).patch(admin_auth::update_admin_account).delete(admin_auth::delete_admin_account),
         )
+        .route("/admin-accounts/{id}/actions/unlink-sso", post(admin_auth::unlink_admin_sso))
         // Downstream Providers
         .route("/downstream-providers", post(downstream::create_provider).get(downstream::list_providers))
         .route("/downstream-providers/{id}", get(downstream::get_provider).put(downstream::update_provider).delete(downstream::delete_provider))
@@ -3176,9 +3139,9 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
         // Response-cache presets: named policies a route's `cache_preset_id`
         // points at (mode, TTL, threshold, sharing scope).
         .nest("/cache-presets", cache_presets::cache_presets_router())
-        // App connections: applications that forward the company identity
-        // provider's access token as their credential.
-        .nest("/idp-connections", idp_connections::idp_connections_router())
+        // Apps: applications that forward the company identity provider's access
+        // token as their credential.
+        .nest("/oidc-apps", oidc_apps::oidc_apps_router())
         // Config sync status (tenant-scoped)
         .route("/config-sync/tenant-status", get(crate::edge_v2::status::tenant_sync_status))
         // Changelog
@@ -3357,6 +3320,7 @@ pub fn portal_sessions_router() -> Router<Arc<AdminState>> {
         .route("/sessions", get(portal::my_sessions))
         .route("/sessions/{id}/conversation", get(portal::my_session_conversation))
         .route("/sessions/{id}/linked", get(portal::my_session_linked))
+        .route("/runs/{run_id}/sessions", get(runs::my_run_sessions))
         .route("/sessions/{id}/export", session_export::portal_export_route())
         .route_layer(axum::middleware::from_fn(portal_pages::sessions_fence))
 }
@@ -3375,11 +3339,13 @@ pub fn portal_content_router() -> Router<Arc<AdminState>> {
         .route_layer(axum::middleware::from_fn(portal_pages::content_fence))
 }
 
-/// The Requests page's list — refused while `requests` is hidden for the
-/// caller; answered without content while `sessions` is.
+/// The Requests page's list, and the runs (figures of those requests, no
+/// content) — refused while `requests` is hidden for the caller; the list is
+/// answered without content while `sessions` is.
 pub fn portal_requests_router() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/audit", get(portal::my_audit))
+        .route("/runs", get(runs::my_runs))
         .route_layer(axum::middleware::from_fn(portal_pages::requests_fence))
 }
 

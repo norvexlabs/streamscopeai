@@ -306,7 +306,7 @@
       subtitle: t?.queue_wait_p95_ms != null
         ? `P50 ${t.queue_wait_p50_ms != null ? formatDuration(t.queue_wait_p50_ms) : '--'} · P95 ${formatDuration(t.queue_wait_p95_ms)}`
         : 'No request waited',
-      subtitle2: t ? `${formatCount(t.queued)} requests · ${formatCount(t.spilled)} moved replica` : undefined,
+      subtitle2: t ? `${formatCount(t.queued)} requests · ${formatCount(t.spilled)} moved replica${t.over_limit > 0 ? ` · ${formatCount(t.over_limit)} over limit` : ''}` : undefined,
       icon: 'clock' as const,
       iconTone: 'warning' as const,
       trendValue: t?.queued,

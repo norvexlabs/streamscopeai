@@ -17,10 +17,12 @@
 
 use std::collections::BTreeMap;
 
+pub use streamscope_core::auth::email_assurance::{EmailAssurance, STANDARD_EMAIL_CLAIM, oidc_email_assurance};
 use uuid::Uuid;
 
-use crate::db::tenant::TenantConn;
+use crate::db::tenant::{Scoped, TenantConn};
 use crate::routes::admin_auth::{
+    admin_account_columns,
     counts_as_console_admin, derive_console_role, lock_tenant_admins, other_active_admins,
     AdminAccountResponse,
 };
@@ -38,72 +40,113 @@ pub struct VerifiedOidcIdentity {
     pub email: String,
     pub assurance: EmailAssurance,
     pub subject: String,
+    /// The person's Windows SID, when the provider states it ([`primary_sid`]).
+    pub sid: Option<String>,
     pub issuer: String,
     pub groups: Vec<String>,
 }
 
-/// What the gateway knows about the address it is about to key an account on.
+/// Who a provider says is signing in, as an account stores it.
 ///
-/// The two arms are not two settings of one dial — they are different sources
-/// of authentication, and stating which one applies is the caller's job. Making
-/// it a parameter rather than an inspection of ambient configuration is what
-/// stops the guard from being silently right on one path and silently absent on
-/// another.
+/// `subject` alone does not name one person at every provider: AD FS derives it
+/// from the user name, so whoever is given a former colleague's name gets their
+/// subject too. `sid` is what Windows gives one person and never again, so an
+/// account that has one is recognised by it alone ([`linked_to_sql`]).
 #[derive(Debug, Clone, Copy)]
-pub enum EmailAssurance {
-    /// An identity provider stated whether it had verified the address.
-    ///
-    /// `None` means it said nothing at all, which is treated exactly like `false`:
-    /// an address nobody proved they hold is what this guard exists to refuse,
-    /// and email is the sole login identifier. Some providers (Entra among them)
-    /// omit the claim for accounts they consider externally managed.
-    IdpClaim(Option<bool>),
-    /// The provider made no statement about the address, and the tenant's
-    /// admin chose to accept it anyway (`oidc_allow_unverified_email`) — the
-    /// position of an IdP whose directory, not the user, sets the address, which
-    /// is AD FS's. Never reached from an explicit `email_verified: false`.
-    TenantAcceptsUnstated,
-    /// A reverse proxy in front of the deployment authenticated the request
-    /// before it arrived (header auth mode). There is no claim to inspect and
-    /// nothing for this process to verify — the proxy *is* the authentication,
-    /// and demanding a claim here would lock out every such deployment.
-    ProxyAuthenticated,
+pub struct PersonId<'a> {
+    pub issuer: &'a str,
+    pub subject: &'a str,
+    pub sid: Option<&'a str>,
 }
 
-impl EmailAssurance {
-    /// Whether the address may be used to create a new account.
-    pub(crate) fn vouched_for(self) -> bool {
-        match self {
-            Self::IdpClaim(claim) => claim == Some(true),
-            Self::TenantAcceptsUnstated | Self::ProxyAuthenticated => true,
+/// Whether the row of `$table` is linked to the person with this subject and SID
+/// (NULL when the sign-in carried none).
+///
+/// An account with a SID is recognised by it alone, under any issuer: Windows
+/// gives it to one account of one domain, whatever AD FS is called. It never falls
+/// back to the subject, also for a sign-in that carries no SID: that is what keeps
+/// the next holder of the name out. An account without one is recognised by issuer
+/// and subject until [`store_sid`] gives it one.
+macro_rules! linked_to_sql {
+    ($table:literal, $same_issuer:literal, $sub:literal, $sid:literal) => {
+        concat!(
+            "(", $table, ".oidc_sid = ", $sid, " OR (", $table, ".oidc_sid IS NULL AND ",
+            $same_issuer, " AND ", $table, ".oidc_sub = ", $sub, "))"
+        )
+    };
+}
+pub(crate) use linked_to_sql;
+
+/// Whether the SID on the row of `$table` shows that the sign-in of `$sid` at `$issuer`
+/// is not its holder's, whatever the issuer was called when it was linked:
+///
+/// - it brings another account of the same Windows domain. Another domain's says
+///   nothing: a company that moved its people to a new one gave everybody a new SID;
+/// - it brings none, at AD FS. Nothing then tells its holder from the next person who
+///   was given the name, and the claim rule that would is the administrator's to add.
+///
+/// False where the row has no SID, or the provider is one that has none.
+macro_rules! sid_refuses_sql {
+    ($table:literal, $issuer:literal, $sid:literal) => {
+        concat!(
+            "COALESCE(CASE WHEN ", $table, ".oidc_sid IS NULL THEN false \
+             WHEN ", $sid, " IS NULL THEN lower(rtrim(", $issuer, ", '/')) LIKE '%/adfs' \
+             ELSE ", $table, ".oidc_sid <> ", $sid, " AND regexp_replace(", $table, ".oidc_sid, '-[0-9]+$', '') = \
+             regexp_replace(", $sid, ", '-[0-9]+$', '') END, false)"
+        )
+    };
+}
+pub(crate) use sid_refuses_sql;
+
+pub use streamscope_core::auth::apps::PRIMARY_SID_CLAIM;
+
+/// The person's Windows SID, from the raw [`PRIMARY_SID_CLAIM`]; `None` when `issuer`
+/// is not AD FS's or sends no such claim. One rule with an app's token
+/// ([`streamscope_core::auth::apps::primary_sid`]): a claim that is there and is
+/// not exactly one account SID refuses the sign-in.
+pub fn primary_sid(issuer: &str, claim: Option<&serde_json::Value>) -> Result<Option<String>, ApiError> {
+    use streamscope_core::auth::apps::{ProviderKind, primary_sid};
+    primary_sid(ProviderKind::of_issuer(issuer), claim).map_err(|_| {
+        tracing::warn!("oidc provisioning: refused a `primarysid` claim that is not one account SID");
+        ApiError::bad_request(
+            "the identity provider released a `primarysid` claim that is not one account SID — cannot sign in",
+        )
+        .code(ApiErrorCode::OidcExchangeFailed)
+    })
+}
+
+/// Give the accounts that are recognised by this person's subject their SID, so
+/// that they stop being recognised by the subject.
+///
+/// Both planes at any sign-in, since somebody who uses only the portal may hold a
+/// console account too. And committed before the sign-in is decided: a refused one
+/// (out of the group, disabled, a domain no longer allowed) proves who the account
+/// belongs to as well as any. An account left on the subject opens to the next
+/// person who is given the user name.
+///
+/// `NOT EXISTS`: a person who has an account by SID never takes over one that a
+/// former holder of their name left on the same subject.
+async fn store_sid(conn: &mut Scoped, person: PersonId<'_>) -> Result<(), ApiError> {
+    let Some(sid) = person.sid else { return Ok(()) };
+    for sql in [
+        "UPDATE users a SET oidc_sid = $3 \
+         WHERE a.oidc_issuer = rtrim($1, '/') AND a.oidc_sub = $2 AND a.oidc_sid IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM users b WHERE b.oidc_sid = $3)",
+        "UPDATE admin_accounts a SET oidc_sid = $3 \
+         WHERE rtrim(a.oidc_issuer, '/') = rtrim($1, '/') AND a.oidc_sub = $2 AND a.oidc_sid IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM admin_accounts b WHERE b.oidc_sid = $3)",
+    ] {
+        match sqlx::query(sql).bind(person.issuer).bind(person.subject).bind(sid).execute(&mut *conn).await {
+            Ok(_) => {}
+            // Another sign-in of this person stored it at the same moment.
+            Err(e) if crate::routes::is_unique_violation(&e) => {}
+            Err(e) => {
+                tracing::error!("sign-in (store sid): {e}");
+                return Err(crate::routes::db_read_error(&e, "account could not be checked"));
+            }
         }
     }
-}
-
-/// The name of the standard OIDC address claim — the only claim the provider's
-/// `email_verified` describes.
-pub const STANDARD_EMAIL_CLAIM: &str = "email";
-
-/// What an ID token establishes about the address a login is keyed on.
-///
-/// `email_verified` is a statement about the standard `email` claim and nothing
-/// else, so when the tenant keys accounts on another claim (`upn`,
-/// `preferred_username`) the provider has said nothing about that value, and it
-/// is unstated whatever `email_verified` reads.
-///
-/// The tenant's opt-in accepts an UNSTATED address only. A provider that
-/// explicitly says `false` has told us the address is unconfirmed, and no
-/// setting overrides that.
-pub fn oidc_email_assurance(
-    email_claim: &str,
-    email_verified: Option<bool>,
-    allow_unverified: bool,
-) -> EmailAssurance {
-    let stated = if email_claim == STANDARD_EMAIL_CLAIM { email_verified } else { None };
-    match stated {
-        None if allow_unverified => EmailAssurance::TenantAcceptsUnstated,
-        stated => EmailAssurance::IdpClaim(stated),
-    }
+    Ok(())
 }
 
 /// How this process came to believe an identity, and what that lets it do.
@@ -116,9 +159,9 @@ pub fn oidc_email_assurance(
 #[derive(Debug, Clone, Copy)]
 pub enum IdentitySource<'a> {
     /// An ID token this process verified against the tenant's configured
-    /// issuer. The account binds to `oidc_sub` on first link and is recognised
-    /// by that subject afterwards.
-    Oidc { subject: &'a str, issuer: &'a str },
+    /// issuer. The account is linked to the person on first sign-in and is
+    /// recognised by [`PersonId`] afterwards.
+    Oidc(PersonId<'a>),
     /// A reverse proxy in front of the deployment authenticated the request
     /// before it arrived (`AUTH_MODE=header`). There is no subject to bind to,
     /// so the account is found by email — the proxy is the authentication.
@@ -137,14 +180,14 @@ impl IdentitySource<'_> {
     /// forbids would refuse every header login on every deployment.
     fn required_auth_mode(self) -> Option<&'static str> {
         match self {
-            Self::Oidc { .. } => Some("oidc"),
+            Self::Oidc(_) => Some("oidc"),
             Self::ProxyHeader => None,
         }
     }
 
     fn auth_source_column(self) -> &'static str {
         match self {
-            Self::Oidc { .. } => "oidc",
+            Self::Oidc(_) => "oidc",
             Self::ProxyHeader => "header",
         }
     }
@@ -165,13 +208,24 @@ impl<'a> VerifiedOidcIdentity {
         ConsoleIdentity {
             email: &self.email,
             groups: &self.groups,
-            source: IdentitySource::Oidc {
-                subject: &self.subject,
+            source: IdentitySource::Oidc(PersonId {
+                // As stated: the previous release compares it with the setting as
+                // typed. The lookups here ignore a trailing slash instead.
                 issuer: &self.issuer,
-            },
+                subject: &self.subject,
+                sid: self.sid.as_deref(),
+            }),
             assurance: self.assurance,
         }
     }
+}
+
+/// A console account found by its link, switched off or not.
+#[derive(sqlx::FromRow)]
+struct LinkedAdmin {
+    #[sqlx(flatten)]
+    account: AdminAccountResponse,
+    revoked_by_group: bool,
 }
 
 /// Resolve an authenticated identity to a console account, creating or linking
@@ -188,8 +242,8 @@ pub async fn provision_admin(
     identity: &ConsoleIdentity<'_>,
 ) -> Result<AdminAccountResponse, ApiError> {
     let ConsoleIdentity { email, groups, source, assurance } = *identity;
-    if let IdentitySource::Oidc { subject, .. } = source {
-        require_usable_subject(subject)?;
+    if let IdentitySource::Oidc(person) = source {
+        require_usable_subject(person.subject)?;
     }
 
     // --- Reject a login the tenant's auth mode does not admit. ---
@@ -219,7 +273,7 @@ pub async fn provision_admin(
     }
 
     // --- Validate issuer against tenant's configured OIDC issuer URL. ---
-    if let IdentitySource::Oidc { issuer, .. } = source {
+    if let IdentitySource::Oidc(PersonId { issuer, .. }) = source {
         let configured_issuer: Option<String> = sqlx::query_scalar(
             "SELECT oidc_issuer_url FROM tenant_auth_configs WHERE tenant_id = $1",
         )
@@ -253,6 +307,10 @@ pub async fn provision_admin(
     let email = normalized.as_str();
     crate::routes::require_address(email)?;
 
+    if let IdentitySource::Oidc(person) = source {
+        store_sid(db.conn(), person).await?;
+    }
+
     // From here on, one transaction under the tenant's admin-row lock: the
     // account lookups, the last-admin guards and the role write or revoke they
     // decide must all read and write as one, or a sign-in's group sync racing a
@@ -266,35 +324,53 @@ pub async fn provision_admin(
     })?;
     lock_tenant_admins(&mut tx, tenant_uuid).await?;
 
-    // --- Step 1: Find the account this identity already resolves to. ---
-    let (linked_account, was_already_linked) = match source {
-        IdentitySource::Oidc { subject, issuer } => {
-            let linked = sqlx::query_as::<_, AdminAccountResponse>(
-                "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-                 FROM admin_accounts WHERE oidc_sub = $1 AND oidc_issuer = $2 AND is_active = true",
-            )
-            .bind(subject)
-            .bind(issuer)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| {
-                tracing::error!("oidc provisioning lookup: {e}");
-                crate::routes::db_read_error(&e, "account could not be checked")
-            })?;
-            let found = linked.is_some();
-            (linked, found)
-        }
+    // --- Step 1: Find the account this person is linked to. ---
+    //
+    // One that is switched off counts too: looked past, an administrator's
+    // Disable would end when the person came back under an address that names no
+    // account, which creates one.
+    let linked = match source {
+        IdentitySource::Oidc(person) => sqlx::query_as::<_, LinkedAdmin>(concat!(
+            "SELECT ", admin_account_columns!(), ", revoked_by_group FROM admin_accounts \
+             WHERE ", linked_to_sql!("admin_accounts", "rtrim(oidc_issuer, '/') = rtrim($1, '/')", "$2", "$3"),
+            " ORDER BY oidc_sid NULLS LAST, oidc_issuer = $1 DESC LIMIT 1"
+        ))
+        .bind(person.issuer)
+        .bind(person.subject)
+        .bind(person.sid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!("oidc provisioning lookup: {e}");
+            crate::routes::db_read_error(&e, "account could not be checked")
+        })?,
         // Header mode has no subject to bind, so email is the identity on every
         // login and there is no separate "link" step to have happened already.
-        IdentitySource::ProxyHeader => (None, false),
+        IdentitySource::ProxyHeader => None,
+    };
+    let was_already_linked = linked.is_some();
+    // The group sync revoked the linked account: a console group switches it back
+    // on below, under its own address whatever the provider states now.
+    let mut revoked_email: Option<String> = None;
+    let linked_account = match linked {
+        Some(l) if l.account.is_active => Some(l.account),
+        Some(l) if l.revoked_by_group => {
+            revoked_email = Some(l.account.email);
+            None
+        }
+        Some(l) => {
+            tracing::warn!(email = %l.account.email, "console provisioning: refused — the account was disabled by an admin");
+            return Err(ApiError::forbidden("account disabled").code(ApiErrorCode::PermissionDenied));
+        }
+        None => None,
     };
 
     // --- Step 2: If not linked, find the account this email names. ---
     //
     // Under OIDC this is the one-time auto-link, guarded twice: the provider
-    // must have verified the address, and the account must carry no `oidc_sub`
-    // yet — so an account already bound to some other subject cannot be reached
-    // by asserting its address.
+    // must have verified the address, and the account must not be linked yet — so
+    // an account that belongs to somebody else cannot be reached by asserting
+    // its address.
     //
     // Header mode has **no** such guard, deliberately. There is no subject to
     // compare against: the proxy authenticated the request and email is the only
@@ -304,18 +380,17 @@ pub async fn provision_admin(
     // OIDC to header auth — refusing a legitimate operator with a message about
     // an identity mismatch that never happened.
     let email_lookup_sql = match source {
-        IdentitySource::Oidc { .. } => {
-            "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-             FROM admin_accounts WHERE email = $1 AND is_active = true \
-             AND (oidc_sub IS NULL OR oidc_sub = '')"
-        }
-        IdentitySource::ProxyHeader => {
-            "SELECT id, email, display_name, role, is_super_admin, is_active, created_at, last_login \
-             FROM admin_accounts WHERE email = $1 AND is_active = true"
-        }
+        IdentitySource::Oidc(_) => concat!(
+            "SELECT ", admin_account_columns!(), " FROM admin_accounts \
+             WHERE email = $1 AND is_active = true AND (oidc_sub IS NULL OR oidc_sub = '')"
+        ),
+        IdentitySource::ProxyHeader => concat!(
+            "SELECT ", admin_account_columns!(), " FROM admin_accounts WHERE email = $1 AND is_active = true"
+        ),
     };
     let existing_account = match linked_account {
         Some(acct) => Some(acct),
+        None if was_already_linked => None,
         None if assurance.vouched_for() => sqlx::query_as::<_, AdminAccountResponse>(email_lookup_sql)
             .bind(email)
             .fetch_optional(&mut *tx)
@@ -331,8 +406,8 @@ pub async fn provision_admin(
     // directly — email is the login identifier, so an unverified address mints
     // an account under a name nobody proved they hold — and linking requires it
     // for the same reason. A provider that omits the claim entirely is treated
-    // as not having vouched. Existing accounts recognised by `oidc_sub` are past
-    // this: the subject, not the address, is what identified them. Decided
+    // as not having vouched. Linked accounts are past this: the person, not the
+    // address, is what identified them. Decided
     // BEFORE the role: an unvouched address with no console group would
     // otherwise be refused as "no console access", pointing the operator at
     // groups when what is missing is the address.
@@ -473,25 +548,30 @@ pub async fn provision_admin(
         crate::routes::db_read_error(&e, "account could not be checked")
     })?
     .flatten();
-    check_allowed_domains(email, &allowed_domains)?;
+    // Judged by the stated address where it is vouched for, else by the account's:
+    // a linked account signs in without one, and anybody may claim an address.
+    let judged = existing_account.as_ref().filter(|_| !assurance.vouched_for()).map_or(email, |a| a.email.as_str());
+    check_allowed_domains(judged, &allowed_domains)?;
 
     // The write is the one place the two sources genuinely diverge: OIDC binds
     // the account to a subject, header auth has none to bind. Both clear
     // `password_hash`, so a tenant switched back to internal auth cannot be
     // entered with a credential that predates the switch. Only the OIDC arm
-    // carries the `oidc_sub` guard — see Step 2 for why the header arm must not.
+    // carries the link guard — see Step 2 for why the header arm must not.
     let auth_source = source.auth_source_column();
     let super_to_apply = super_admin_to_apply(is_system, groups_configured, role_to_apply, is_super);
     let account = if let Some(acct) = existing_account {
         let result = match source {
-            IdentitySource::Oidc { subject, issuer } => sqlx::query(
-                "UPDATE admin_accounts SET last_login = NOW(), oidc_sub = $2, oidc_issuer = $3, \
-                 auth_source = 'oidc', password_hash = NULL, role = $4, is_super_admin = $5 \
-                 WHERE id = $1 AND (oidc_sub IS NULL OR oidc_sub = '' OR oidc_sub = $2)",
-            )
+            IdentitySource::Oidc(person) => sqlx::query(concat!(
+                "UPDATE admin_accounts SET last_login = NOW(), oidc_sub = $2, oidc_sid = $3, oidc_issuer = $4, \
+                 auth_source = 'oidc', password_hash = NULL, role = $5, is_super_admin = $6 \
+                 WHERE id = $1 AND (oidc_sub IS NULL OR oidc_sub = '' OR ",
+                linked_to_sql!("admin_accounts", "rtrim(admin_accounts.oidc_issuer, '/') = rtrim($4, '/')", "$2", "$3"), ")"
+            ))
             .bind(acct.id)
-            .bind(subject)
-            .bind(issuer)
+            .bind(person.subject)
+            .bind(person.sid)
+            .bind(person.issuer)
             .bind(role_to_apply.as_str())
             .bind(super_to_apply),
             IdentitySource::ProxyHeader => sqlx::query(
@@ -519,13 +599,14 @@ pub async fn provision_admin(
             tracing::warn!(email = %acct.email, "console provisioning: account already linked to a different identity");
             return Err(ApiError::forbidden("account already linked to different OIDC identity").code(ApiErrorCode::OidcIdentityConflict));
         }
-        if !was_already_linked && matches!(source, IdentitySource::Oidc { .. }) {
+        if !was_already_linked && matches!(source, IdentitySource::Oidc(_)) {
             tracing::info!(email = %acct.email, "oidc provisioning: auto-linked OIDC identity to existing admin account");
         }
         Some(AdminAccountResponse {
             last_login: Some(chrono::Utc::now()),
             role: role_to_apply.as_str().to_string(),
             is_super_admin: super_to_apply,
+            sso_linked: acct.sso_linked || matches!(source, IdentitySource::Oidc(_)),
             ..acct
         })
     } else {
@@ -533,27 +614,33 @@ pub async fn provision_admin(
         // the group sync revoked (`revoked_by_group`) and that has since regained
         // a console group; neither touches an account an admin disabled — the
         // DO UPDATE skips it and returns nothing, and the read-back below says
-        // why. The OIDC arm's guard additionally refuses to overwrite an account
-        // already bound to a different subject.
+        // why. The OIDC arm's guard additionally refuses an account that is
+        // linked to somebody else.
+        let email = revoked_email.as_deref().unwrap_or(email);
         match source {
-            IdentitySource::Oidc { subject, issuer } => sqlx::query_as::<_, AdminAccountResponse>(
-                "INSERT INTO admin_accounts (email, auth_source, oidc_sub, oidc_issuer, role, tenant_id, last_login, is_super_admin) \
-                 VALUES ($1, 'oidc', $2, $3, $4, $5, NOW(), $6) \
+            IdentitySource::Oidc(person) => sqlx::query_as::<_, AdminAccountResponse>(concat!(
+                "INSERT INTO admin_accounts (email, auth_source, oidc_sub, oidc_sid, oidc_issuer, role, tenant_id, last_login, is_super_admin) \
+                 VALUES ($1, 'oidc', $2, $3, $4, $5, $6, NOW(), $7) \
                  ON CONFLICT (tenant_id, email) DO UPDATE SET \
-                    last_login = NOW(), oidc_sub = EXCLUDED.oidc_sub, oidc_issuer = EXCLUDED.oidc_issuer, \
-                    auth_source = 'oidc', role = EXCLUDED.role, is_super_admin = EXCLUDED.is_super_admin, \
+                    last_login = NOW(), oidc_sub = EXCLUDED.oidc_sub, oidc_sid = EXCLUDED.oidc_sid, \
+                    oidc_issuer = EXCLUDED.oidc_issuer, \
+                    auth_source = 'oidc', password_hash = NULL, role = EXCLUDED.role, is_super_admin = EXCLUDED.is_super_admin, \
                     is_active = true, revoked_by_group = false \
-                 WHERE (admin_accounts.oidc_sub IS NULL OR admin_accounts.oidc_sub = '' OR admin_accounts.oidc_sub = EXCLUDED.oidc_sub) \
+                 WHERE (admin_accounts.oidc_sub IS NULL OR admin_accounts.oidc_sub = '' OR ",
+                // Any issuer: the address is the same too, so a renamed
+                // provider's administrators are not locked out.
+                linked_to_sql!("admin_accounts", "true", "EXCLUDED.oidc_sub", "EXCLUDED.oidc_sid"), ") \
                    AND (admin_accounts.is_active OR admin_accounts.revoked_by_group) \
-                 RETURNING id, email, display_name, role, is_super_admin, is_active, created_at, last_login",
-            )
+                 RETURNING ", admin_account_columns!()
+            ))
             .bind(email)
-            .bind(subject)
-            .bind(issuer)
+            .bind(person.subject)
+            .bind(person.sid)
+            .bind(person.issuer)
             .bind(role_to_apply.as_str())
             .bind(tenant_uuid)
             .bind(super_to_apply),
-            IdentitySource::ProxyHeader => sqlx::query_as::<_, AdminAccountResponse>(
+            IdentitySource::ProxyHeader => sqlx::query_as::<_, AdminAccountResponse>(concat!(
                 "INSERT INTO admin_accounts (email, auth_source, role, tenant_id, last_login, is_super_admin) \
                  VALUES ($1, 'header', $2, $3, NOW(), $4) \
                  ON CONFLICT (tenant_id, email) DO UPDATE SET \
@@ -561,8 +648,8 @@ pub async fn provision_admin(
                     role = EXCLUDED.role, is_super_admin = EXCLUDED.is_super_admin, \
                     is_active = true, revoked_by_group = false \
                  WHERE admin_accounts.is_active OR admin_accounts.revoked_by_group \
-                 RETURNING id, email, display_name, role, is_super_admin, is_active, created_at, last_login",
-            )
+                 RETURNING ", admin_account_columns!()
+            ))
             .bind(email)
             .bind(role_to_apply.as_str())
             .bind(tenant_uuid)
@@ -639,7 +726,16 @@ pub(crate) fn require_usable_subject(subject: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Who is signing in to the portal, and the client the provider named them to: a
+/// subject may be another one for another client.
+#[derive(Debug, Clone, Copy)]
+pub struct PortalSubject<'a> {
+    pub person: PersonId<'a>,
+    pub client_id: &'a str,
+}
+
 /// A portal user resolved from an authenticated identity.
+#[derive(sqlx::FromRow)]
 pub struct ProvisionedPortalUser {
     pub id: Uuid,
     pub email: String,
@@ -654,6 +750,11 @@ pub struct ProvisionedPortalUser {
 /// names the claim its rule reads (`oidc_claim_name`), so the whole map travels
 /// rather than one pre-chosen list.
 ///
+/// `identity` decides which account this is. Single sign-on is recognised by the
+/// provider's identifier of the person ([`sign_in_linked`]); the address links
+/// an account once. `None` is a reverse proxy, which supplies an address and nothing
+/// else, so there the address is the identity.
+///
 /// The portal has no role model to derive — every portal user is a user — so
 /// this is smaller than [`provision_admin`]: a domain check, an upsert, and the
 /// group-driven workspace join.
@@ -663,8 +764,12 @@ pub async fn provision_portal_user(
     email: &str,
     display_name: Option<&str>,
     claims: &BTreeMap<String, Vec<String>>,
+    identity: Option<PortalSubject<'_>>,
     assurance: EmailAssurance,
 ) -> Result<ProvisionedPortalUser, ApiError> {
+    if let Some(identity) = identity {
+        require_usable_subject(identity.person.subject)?;
+    }
     // The platform tenant holds no workload — no users, keys or sessions — so no
     // identity source may mint a portal user in it. Refused here, the one door
     // every portal provisioning path goes through, rather than per caller.
@@ -679,29 +784,6 @@ pub async fn provision_portal_user(
     let email = normalized.as_str();
     crate::routes::require_address(email)?;
 
-    // The address must be one somebody vouched for — for **every** login, not
-    // only the one that creates the account.
-    //
-    // This is stricter than the console's rule, and deliberately so. A console
-    // account binds to `oidc_sub` on first link, so afterwards it is recognised
-    // by that subject and the address stops being what identifies it. A portal
-    // user has no such binding: `users` is keyed by `(tenant_id, email)` alone,
-    // so the address IS the identity on every login. Gating only creation would
-    // leave the more valuable half of the attack open — an address the provider
-    // never confirmed would still be handed an existing colleague's account,
-    // with its keys, sessions and budget.
-    if !assurance.vouched_for() {
-        tracing::warn!(
-            %email,
-            assurance = ?assurance,
-            "portal provisioning: refused an unverified email"
-        );
-        return Err(ApiError::forbidden(
-            "the identity provider did not verify this email address",
-        )
-        .code(ApiErrorCode::OidcEmailNotVerified));
-    }
-
     let allowed_domains: Option<Vec<String>> = sqlx::query_scalar(
         "SELECT allowed_domains FROM tenant_auth_configs WHERE tenant_id = $1",
     )
@@ -714,57 +796,29 @@ pub async fn provision_portal_user(
     })?
     .flatten();
 
-    check_allowed_domains(email, &allowed_domains)?;
-
-    let db_err = |e: sqlx::Error| {
-        tracing::error!("portal provisioning: {e}");
-        crate::routes::db_read_error(&e, "account could not be checked")
-    };
-
-    // Atomic upsert: auto-provision or link an existing account. ON CONFLICT
-    // rather than check-then-insert, so concurrent logins cannot race.
-    //
-    // Two kinds of existing row are never touched: a service account
-    // (`auth_source='service'`) — adopting it would hand the sign-in that
-    // account's session, keys and workspace authority — and a disabled account,
-    // which a refused sign-in must leave exactly as it was (its password, its
-    // last login). The conditional DO UPDATE skips both and RETURNS NOTHING;
-    // which one it was is read back below only to say why.
-    let upserted: Option<(Uuid, String, Option<String>, bool)> = sqlx::query_as(
-        "INSERT INTO users (id, tenant_id, email, display_name, auth_source, is_active, created_at, last_login_at) \
-         VALUES ($1, $2, $3, $4, 'oidc', true, NOW(), NOW()) \
-         ON CONFLICT (tenant_id, email) DO UPDATE \
-           SET auth_source = 'oidc', \
-               password_hash = CASE WHEN users.auth_source = 'oidc' THEN users.password_hash ELSE NULL END, \
-               last_login_at = NOW() \
-           WHERE users.auth_source IS DISTINCT FROM 'service' AND users.is_active \
-         RETURNING id, email, display_name, is_active",
-    )
-    .bind(Uuid::new_v4())
-    .bind(tenant_id)
-    .bind(email)
     // A display name is shown, never matched, so a U+0000 the provider put in
     // it is kept visible as U+FFFD rather than failing the login.
-    .bind(display_name.map(|n| streamscope_core::pg_text::storable_str(n).into_owned()))
-    .fetch_optional(db.conn())
-    .await
-    .map_err(db_err)?;
-    let Some((user_id, user_email, user_display_name, is_active)) = upserted else {
-        let is_service: bool = sqlx::query_scalar(
-            "SELECT auth_source = 'service' FROM users WHERE tenant_id = $1 AND email = $2",
-        )
-        .bind(tenant_id)
-        .bind(email)
-        .fetch_optional(db.conn())
-        .await
-        .map_err(db_err)?
-        .flatten()
-        .unwrap_or(false);
-        if is_service {
-            tracing::warn!(%email, "portal provisioning: refused — the address belongs to a service account");
-            return Err(ApiError::forbidden("this address belongs to a service account"));
+    let display_name = display_name.map(|n| streamscope_core::pg_text::storable_str(n).into_owned());
+    let linked = match identity {
+        Some(identity) => sign_in_linked(db, tenant_id, identity, email, &allowed_domains, assurance).await?,
+        None => None,
+    };
+    let user = match linked {
+        Some(user) => user,
+        None => {
+            check_allowed_domains(email, &allowed_domains)?;
+            require_vouched(email, assurance)?;
+            match sign_in_by_address(db.conn(), tenant_id, identity, email, display_name.as_deref()).await? {
+                Some(user) => user,
+                // Another sign-in linked this identity at the same moment: theirs,
+                // if it was this person's (two tabs), is the account.
+                None => match identity {
+                    Some(identity) => sign_in_linked(db, tenant_id, identity, email, &allowed_domains, assurance).await?,
+                    None => None,
+                }
+                .ok_or_else(not_this_identity)?,
+            }
         }
-        return Err(ApiError::forbidden("account disabled"));
     };
 
     // Add the user to every workspace whose OIDC rule matches: the workspace
@@ -803,7 +857,7 @@ pub async fn provision_portal_user(
     .await;
     match rules {
         Err(e) => {
-            tracing::warn!(email = %user_email, "OIDC workspace membership sync failed: {e}");
+            tracing::warn!(email = %user.email, "OIDC workspace membership sync failed: {e}");
         }
         Ok(rules) => {
             for (workspace_id, claim_name) in rules {
@@ -828,7 +882,7 @@ pub async fn provision_portal_user(
                     ") \
                      ON CONFLICT (tenant_id, workspace_id, user_id) DO NOTHING"
                 ))
-                .bind(user_id)
+                .bind(user.id)
                 .bind(tenant_id)
                 .bind(workspace_id)
                 .bind(&claim_name)
@@ -837,7 +891,7 @@ pub async fn provision_portal_user(
                 .await;
                 if let Err(e) = joined {
                     tracing::warn!(
-                        email = %user_email,
+                        email = %user.email,
                         %workspace_id,
                         "OIDC workspace membership sync failed for this workspace: {e}"
                     );
@@ -846,12 +900,178 @@ pub async fn provision_portal_user(
         }
     }
 
-    Ok(ProvisionedPortalUser {
-        id: user_id,
-        email: user_email,
-        display_name: user_display_name,
-        is_active,
+    Ok(user)
+}
+
+/// Refuse an address nobody vouched for. Wherever an address decides which
+/// account a sign-in gets, an unconfirmed one would hand over a colleague's,
+/// with its keys, sessions and budget.
+fn require_vouched(email: &str, assurance: EmailAssurance) -> Result<(), ApiError> {
+    if assurance.vouched_for() {
+        return Ok(());
+    }
+    tracing::warn!(%email, ?assurance, "portal provisioning: refused an unverified email");
+    Err(ApiError::forbidden("the identity provider did not verify this email address")
+        .code(ApiErrorCode::OidcEmailNotVerified))
+}
+
+/// Sign in to the portal user `identity` is linked to; `None` when there is none.
+///
+/// The account keeps its address whatever the provider states now, as a console
+/// account does: changing it is an administrator's edit, which moves both planes.
+/// The allowed domains judge the stated address where the provider vouches for
+/// it, else the account's own, since anybody may claim one.
+async fn sign_in_linked(
+    db: &mut TenantConn,
+    tenant_id: Uuid,
+    identity: PortalSubject<'_>,
+    email: &str,
+    allowed_domains: &Option<Vec<String>>,
+    assurance: EmailAssurance,
+) -> Result<Option<ProvisionedPortalUser>, ApiError> {
+    let PortalSubject { person, client_id } = identity;
+    store_sid(db.conn(), person).await?;
+    let linked: Option<ProvisionedPortalUser> = sqlx::query_as(concat!(
+        "SELECT id, email, display_name, is_active FROM users \
+         WHERE tenant_id = $1 AND ", linked_to_sql!("users", "oidc_issuer = $2", "$3", "$4"),
+        " ORDER BY oidc_sid NULLS LAST LIMIT 1"
+    ))
+    .bind(tenant_id)
+    .bind(person.issuer)
+    .bind(person.subject)
+    .bind(person.sid)
+    .fetch_optional(db.conn())
+    .await
+    .map_err(portal_db_err)?;
+    let Some(user) = linked else { return Ok(None) };
+    if !user.is_active {
+        // Named, since it may stand under another address than the stated one.
+        tracing::warn!(email = %user.email, stated = %email, "portal provisioning: refused — the linked account is disabled");
+        return Err(ApiError::forbidden("account disabled"));
+    }
+    check_allowed_domains(if assurance.vouched_for() { email } else { &user.email }, allowed_domains)?;
+    // Linked still: an administrator may have unlinked or disabled it since. An app's
+    // token brings the SID as the subject: it never replaces the sign-in's own.
+    let signed_in = sqlx::query(concat!(
+        "UPDATE users SET last_login_at = NOW(), oidc_issuer = $3, oidc_sid = $5, oidc_client_id = $6, \
+             oidc_sub = CASE WHEN $4 = $5 THEN oidc_sub ELSE $4 END \
+         WHERE tenant_id = $1 AND id = $2 AND is_active AND ",
+        linked_to_sql!("users", "oidc_issuer = $3", "$4", "$5")
+    ))
+    .bind(tenant_id)
+    .bind(user.id)
+    .bind(person.issuer)
+    .bind(person.subject)
+    .bind(person.sid)
+    .bind(client_id)
+    .execute(db.conn())
+    .await
+    .map_err(|e| {
+        // Another account was linked to this SID at the same moment.
+        if crate::routes::is_unique_violation(&e) { not_this_identity() } else { portal_db_err(e) }
+    })?;
+    if signed_in.rows_affected() == 0 {
+        return Err(not_this_identity());
+    }
+    Ok(Some(user))
+}
+
+/// Create the portal user `email` names, or sign in to the one it names. `None`
+/// when another account was linked to `identity` meanwhile.
+///
+/// With an `identity` (single sign-on) this links the account to it, and is
+/// refused where the account is linked to somebody else at this provider: the
+/// address was given to another person, or the same one was created again there.
+/// An administrator's **Unlink** clears the link, so the next sign-in sets it
+/// anew. An account linked under another issuer counts as not linked — unless its SID
+/// shows that this is somebody else ([`sid_refuses_sql`]) — and so does
+/// one linked by subject as another client: an administrator changed the provider
+/// or registered the gateway there again, and those subjects say nothing of
+/// these. A SID is the same for every client, so there the link holds.
+async fn sign_in_by_address(
+    conn: &mut Scoped,
+    tenant_id: Uuid,
+    identity: Option<PortalSubject<'_>>,
+    email: &str,
+    display_name: Option<&str>,
+) -> Result<Option<ProvisionedPortalUser>, ApiError> {
+    // Atomic upsert: ON CONFLICT rather than check-then-insert, so concurrent
+    // logins cannot race on the address. On the identity they can (`idx_users_oidc`
+    // is not the conflict target): that is `None`, for the caller to look again.
+    //
+    // Two kinds of existing row are never touched: a service account
+    // (`auth_source='service'`) — adopting it would hand the sign-in that
+    // account's session, keys and workspace authority — and a disabled account,
+    // which a refused sign-in must leave exactly as it was (its password, its
+    // last login). The conditional DO UPDATE skips those and a refused link,
+    // and RETURNS NOTHING; which it was is read back below only to say why.
+    let upserted: Result<Option<ProvisionedPortalUser>, sqlx::Error> = sqlx::query_as(concat!(
+        "INSERT INTO users (id, tenant_id, email, display_name, auth_source, is_active, created_at, last_login_at, oidc_issuer, oidc_sub, oidc_client_id, oidc_sid) \
+         VALUES ($1, $2, $3, $4, 'oidc', true, NOW(), NOW(), $5, $6, $7, $8) \
+         ON CONFLICT (tenant_id, email) DO UPDATE \
+           SET auth_source = 'oidc', \
+               password_hash = CASE WHEN users.auth_source = 'oidc' THEN users.password_hash ELSE NULL END, \
+               last_login_at = NOW(), \
+               oidc_issuer = COALESCE($5, users.oidc_issuer), \
+               oidc_sub = COALESCE($6, users.oidc_sub), \
+               oidc_client_id = COALESCE($7, users.oidc_client_id), \
+               oidc_sid = CASE WHEN $6::text IS NULL THEN users.oidc_sid ELSE $8 END \
+           WHERE users.auth_source IS DISTINCT FROM 'service' AND users.is_active \
+             AND ($6::text IS NULL \
+                  OR users.oidc_sub IS NULL \
+                  OR (users.oidc_issuer IS DISTINCT FROM $5 AND NOT ", sid_refuses_sql!("users", "$5", "$8"), ") \
+                  OR (users.oidc_sid IS NULL AND users.oidc_client_id IS DISTINCT FROM $7) \
+                  OR ", linked_to_sql!("users", "users.oidc_issuer = $5", "$6", "$8"), ") \
+         RETURNING id, email, display_name, is_active"
+    ))
+    .bind(Uuid::new_v4())
+    .bind(tenant_id)
+    .bind(email)
+    .bind(display_name)
+    .bind(identity.map(|i| i.person.issuer))
+    .bind(identity.map(|i| i.person.subject))
+    .bind(identity.map(|i| i.client_id))
+    .bind(identity.and_then(|i| i.person.sid))
+    .fetch_optional(&mut *conn)
+    .await;
+    match upserted {
+        Ok(Some(user)) => return Ok(Some(user)),
+        Ok(None) => {}
+        Err(e) if crate::routes::is_unique_violation(&e) => return Ok(None),
+        Err(e) => return Err(portal_db_err(e)),
+    }
+    let existing: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT auth_source IS NOT DISTINCT FROM 'service', is_active FROM users WHERE tenant_id = $1 AND email = $2",
+    )
+    .bind(tenant_id)
+    .bind(email)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(portal_db_err)?;
+    Err(match existing {
+        Some((true, _)) => {
+            tracing::warn!(%email, "portal provisioning: refused — the address belongs to a service account");
+            ApiError::forbidden("this address belongs to a service account")
+        }
+        Some((_, true)) => {
+            tracing::warn!(%email, "portal provisioning: refused — the account is linked to another identity");
+            not_this_identity()
+        }
+        _ => ApiError::forbidden("account disabled"),
     })
+}
+
+fn portal_db_err(e: sqlx::Error) -> ApiError {
+    tracing::error!("portal provisioning: {e}");
+    crate::routes::db_read_error(&e, "account could not be checked")
+}
+
+fn not_this_identity() -> ApiError {
+    ApiError::forbidden(
+        "this address belongs to an account linked to another sign-in: \
+         an administrator can unlink it",
+    )
+    .code(ApiErrorCode::OidcIdentityConflict)
 }
 
 #[cfg(test)]

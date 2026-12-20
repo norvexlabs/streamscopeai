@@ -1,64 +1,59 @@
-//! The signing keys of an app connection's identity provider.
+//! The identity provider's signing keys, for the tokens apps forward.
 //!
-//! An app connection accepts access tokens the company's identity provider
+//! An app forwards access tokens the provider the organisation signs in with
 //! signed. The edge verifies them against public keys it finds in its config
 //! body, and never calls the provider itself: admin-api fetches the keys here —
-//! when a connection is saved, when an administrator asks, and every
-//! [`REFRESH_INTERVAL`] from the leader worker — through the same guarded
-//! transport as every other OIDC hop ([`GuardedOidcHttpClient`]: the platform's
-//! `oidc` egress list, the deployment's custom CA, a capped body).
+//! when an app is saved, when an administrator asks, when the sign-in's issuer
+//! changes, and every [`REFRESH_INTERVAL`] from the leader worker — through the
+//! same guarded transport as every other OIDC hop ([`GuardedOidcHttpClient`]: the
+//! platform's `oidc` egress list, the deployment's custom CA, a capped body).
 //!
 //! Invariants:
+//! - One key set per organisation, read from its sign-in's issuer and from
+//!   nowhere an app could name. Who answers for that issuer already decides who
+//!   signs in, so whatever its discovery document says now (a moved key set, a
+//!   new access-token issuer) is taken.
 //! - Only public signing keys of an accepted kind are stored: `use` absent or
 //!   `sig`; RSA of at least [`MIN_RSA_BITS`] bits, or EC on P-256 / P-384; a
 //!   key's own `alg`, when it states one, must be the one its kind verifies
 //!   with. Private members are never copied: a stored key is rebuilt from the
 //!   public members alone ([`usable_signing_keys`]).
-//! - A connection's key rows are rewritten only when the provider's key set
-//!   differs from the stored one, so a poll that finds nothing new bumps no
-//!   config ([`apply_fetch`]). The fetch outcome lives in
-//!   `idp_key_fetches`, outside the config body, for the same reason.
+//! - Rows are rewritten only when the provider's answer differs from them, so a
+//!   poll that finds nothing new bumps no config ([`apply`]). The outcome lives
+//!   in `oidc_app_key_fetches`, outside the config body, for the same reason.
 //! - A failed fetch keeps the stored keys and records why, in words that carry
 //!   nothing the provider sent ([`IssuerFetchError`]).
-//! - A refresh reads the discovery document again and follows a moved
-//!   `jwks_uri` (still https, the document still naming the connection's
-//!   issuer and access-token issuer). Keys are written only while the row
-//!   still holds the issuer and key-set address the fetch started from
-//!   (checked under the row lock), so a refresh racing an issuer change never
-//!   stores the old provider's keys under the new issuer.
-//! - A fetch never overwrites a newer one: each records when it started (the
-//!   database's clock), and its outcome — keys and status alike — is dropped
-//!   when a fetch stored after that moment ([`superseded`]).
-//! - A discovery document naming a new access-token issuer is accepted only
-//!   by the administrator's explicit refresh ([`NewTokenIssuer::Accept`]),
-//!   which checks it as a save does and stores it with the keys under the row
-//!   lock; the worker refuses it and records why.
+//! - What a fetch brought is stored only while the organisation still signs in
+//!   with the issuer it read, under the lock of its sign-in row, and only when no
+//!   fetch that started later stored first ([`superseded`], on the database's
+//!   clock).
+//! - Stored keys are of the provider the organisation signs in with now: whoever
+//!   changes the sign-in forgets the others ([`forget_left_provider`]).
 //! - The worker reads each provider once per round, at most
-//!   [`REFRESH_CONCURRENCY`] at a time, tenants interleaved, and at most the
-//!   per-tenant connection cap per tenant: a provider that hangs delays the
-//!   others by no more than its own timeout in one slot.
-//! - The discovery document and the keys are fetched over `https` only, as
-//!   the console sign-in's are: a `jwks_uri` on another scheme is refused.
+//!   [`REFRESH_CONCURRENCY`] at a time: one that hangs delays the others by no
+//!   more than its own timeout in one slot.
+//! - The discovery document and the keys are fetched over `https` only, as the
+//!   console sign-in's are: a `jwks_uri` on another scheme is refused.
 //! - Every fetch first re-reads the deployment's custom CA
-//!   ([`crate::custom_ca::refresh_from_conn`]: the cache is per process), and
-//!   no pooled connection is held across a fetch: a slow provider must not
-//!   hold a pool slot for its whole timeout.
+//!   ([`crate::custom_ca::refresh_from_conn`]: the cache is per process), and no
+//!   pooled connection is held across a fetch: a slow provider must not hold a
+//!   pool slot for its whole timeout.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use openidconnect::{AsyncHttpClient, HttpRequest};
 use serde_json::{Map, Value};
-use uuid::Uuid;
 
 use super::http::{GuardedOidcHttpClient, OidcHttpError};
+use super::apps::{AppProblem, SignIn};
 use super::provider::normalize_issuer;
 use crate::db::Db;
 use crate::db::tenant::{Scoped, TenantConn, TenantId};
 
-/// How often the leader worker re-reads every enabled connection's keys. A
+/// How often the leader worker re-reads the keys of every provider with apps. A
 /// provider may roll its key at any time and announces it only by signing with
 /// it; Entra asks relying parties not to re-fetch on an unknown key more often
 /// than every 5 minutes, which is the floor this poll sits at.
@@ -66,9 +61,9 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 // The smallest RSA modulus accepted is the edge's own floor, measured the same
 // way, so a key stored here always verifies there.
-use streamscope_core::auth::idp::{MIN_RSA_BITS, bit_length};
+use streamscope_core::auth::apps::{IssuerKey, MIN_RSA_BITS, ProviderKind, bit_length, token_issuer_acceptable};
 
-/// The most keys one connection may carry. A provider publishes a handful (the
+/// The most keys one provider may publish. A provider publishes a handful (the
 /// current key and the next); every key travels to every edge in the config
 /// body, so a set past this is refused rather than shipped.
 pub const MAX_KEYS: usize = 32;
@@ -100,18 +95,11 @@ pub enum IssuerFetchError {
     NoUsableKey,
     #[error("the key set holds more than {MAX_KEYS} usable signing keys")]
     TooManyKeys,
-    #[error("the discovery document now names another access-token issuer: use \"Refresh keys now\" on the connection to accept it")]
-    TokenIssuerChanged,
+    #[error("the discovery document names an access-token issuer that is not an http(s) address")]
+    BadTokenIssuer,
 }
 
-/// One stored key: its id and its public members as a JWK.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssuerKey {
-    pub kid: String,
-    pub jwk: Value,
-}
-
-/// What a discovery document says about the tokens a connection accepts.
+/// What a discovery document says about the tokens apps forward.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discovery {
     /// The `iss` access tokens carry.
@@ -119,7 +107,7 @@ pub struct Discovery {
     pub jwks_uri: String,
 }
 
-/// A provider's discovery and keys, fetched for a save.
+/// A provider's discovery and keys.
 #[derive(Debug, Clone)]
 pub struct FetchedIssuer {
     pub discovery: Discovery,
@@ -187,6 +175,10 @@ pub fn read_discovery(issuer: &str, doc: &Value) -> Result<Discovery, IssuerFetc
         return Err(IssuerFetchError::KeysNotHttps);
     }
     let token_issuer = text("access_token_issuer").unwrap_or(declared);
+    // Never the gateway's own issuer: its tokens would be read as an app's.
+    if !token_issuer_acceptable(token_issuer) {
+        return Err(IssuerFetchError::BadTokenIssuer);
+    }
     Ok(Discovery { token_issuer: token_issuer.to_string(), jwks_uri: jwks_uri.to_string() })
 }
 
@@ -284,8 +276,7 @@ fn usable_key(key: &Map<String, Value>) -> Option<IssuerKey> {
 }
 
 /// The usable signing keys of a JWK Set, ordered by `kid`. A `kid` the set
-/// repeats keeps its first usable key: the edge selects a key by `kid`, so a
-/// connection holds one key per id. A document with no `keys` array is not a
+/// repeats keeps its first usable key: the edge selects a key by `kid`. A document with no `keys` array is not a
 /// key set.
 pub fn usable_signing_keys(set: &Value) -> Result<Vec<IssuerKey>, IssuerFetchError> {
     let keys = set.get("keys").and_then(Value::as_array).ok_or(IssuerFetchError::BadKeySet)?;
@@ -300,107 +291,31 @@ pub fn usable_signing_keys(set: &Value) -> Result<Vec<IssuerKey>, IssuerFetchErr
     Ok(out)
 }
 
-/// A connection's stored keys, ordered by `kid`.
-pub async fn stored_keys(conn: &mut Scoped, connection_id: Uuid) -> Result<Vec<IssuerKey>, sqlx::Error> {
+/// The organisation's stored keys, ordered by `kid`.
+pub async fn stored_keys(conn: &mut Scoped) -> Result<Vec<IssuerKey>, sqlx::Error> {
     let rows: Vec<(String, Value)> =
-        sqlx::query_as("SELECT kid, jwk FROM idp_issuer_keys WHERE connection_id = $1 ORDER BY kid")
-            .bind(connection_id)
-            .fetch_all(&mut *conn)
+        sqlx::query_as("SELECT kid, jwk FROM oidc_app_keys WHERE tenant_id = current_tenant_id() ORDER BY kid")
+            .fetch_all(conn)
             .await?;
     Ok(rows.into_iter().map(|(kid, jwk)| IssuerKey { kid, jwk }).collect())
 }
 
-/// Replace a connection's keys with `keys` when they differ from the stored
-/// set. Returns whether anything was written. Run inside the caller's
-/// transaction, after it locked the connection row.
-pub async fn store_keys_if_changed(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    connection_id: Uuid,
-    keys: &[IssuerKey],
-) -> Result<bool, sqlx::Error> {
-    if stored_keys(conn, connection_id).await? == keys {
-        return Ok(false);
-    }
-    sqlx::query("DELETE FROM idp_issuer_keys WHERE connection_id = $1")
-        .bind(connection_id)
-        .execute(&mut *conn)
+/// When the keys were last read, and why the last attempt failed.
+#[derive(Debug, Clone, Default, sqlx::FromRow)]
+pub struct LastFetch {
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
+}
+
+impl LastFetch {
+    pub async fn load(conn: &mut Scoped) -> Result<Self, sqlx::Error> {
+        let row = sqlx::query_as(
+            "SELECT fetched_at, error FROM oidc_app_key_fetches WHERE tenant_id = current_tenant_id()",
+        )
+        .fetch_optional(conn)
         .await?;
-    let kids: Vec<&str> = keys.iter().map(|k| k.kid.as_str()).collect();
-    let jwks: Vec<Value> = keys.iter().map(|k| k.jwk.clone()).collect();
-    sqlx::query(
-        "INSERT INTO idp_issuer_keys (tenant_id, connection_id, kid, jwk) \
-         SELECT $1, $2, k.kid, k.jwk FROM UNNEST($3::text[], $4::jsonb[]) AS k(kid, jwk)",
-    )
-    .bind(tenant_id)
-    .bind(connection_id)
-    .bind(kids)
-    .bind(jwks)
-    .execute(&mut *conn)
-    .await?;
-    Ok(true)
-}
-
-/// Record a fetch's outcome: a success stamps `fetched_at` and clears the
-/// error; a failure keeps the last success's time and records why. The caller
-/// of a success holds the row lock and checked [`superseded`]; the worker and
-/// the refresh record a failure through [`record_failure`].
-pub async fn record_fetch(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    connection_id: Uuid,
-    outcome: Result<(), &IssuerFetchError>,
-) -> Result<(), sqlx::Error> {
-    let error = outcome.err().map(ToString::to_string);
-    sqlx::query(
-        "INSERT INTO idp_key_fetches (tenant_id, connection_id, fetched_at, error, attempted_at) \
-         VALUES ($1, $2, CASE WHEN $3::text IS NULL THEN NOW() END, $3, NOW()) \
-         ON CONFLICT (tenant_id, connection_id) DO UPDATE SET \
-             fetched_at = CASE WHEN $3::text IS NULL THEN NOW() ELSE idp_key_fetches.fetched_at END, \
-             error = $3, attempted_at = NOW()",
-    )
-    .bind(tenant_id)
-    .bind(connection_id)
-    .bind(error)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
-}
-
-/// Record a failed fetch that started at `started_at`, unless a fetch stored
-/// after that moment: an older failure never hides a newer success. The
-/// condition is [`superseded`]'s, in SQL, so it holds without the row lock.
-async fn record_failure(
-    conn: &mut Scoped,
-    tenant_id: Uuid,
-    connection_id: Uuid,
-    error: &IssuerFetchError,
-    started_at: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO idp_key_fetches (tenant_id, connection_id, fetched_at, error, attempted_at) \
-         VALUES ($1, $2, NULL, $3, NOW()) \
-         ON CONFLICT (tenant_id, connection_id) DO UPDATE SET error = $3, attempted_at = NOW() \
-         WHERE idp_key_fetches.fetched_at IS NULL OR idp_key_fetches.fetched_at <= $4",
-    )
-    .bind(tenant_id)
-    .bind(connection_id)
-    .bind(error.to_string())
-    .bind(started_at)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
-}
-
-/// When the connection's keys were last stored. Read after the row lock is
-/// taken (every writer of a success holds it), never joined into the locking
-/// statement, whose other rows are not re-read after a wait.
-pub async fn last_success(conn: &mut Scoped, connection_id: Uuid) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
-    sqlx::query_scalar("SELECT fetched_at FROM idp_key_fetches WHERE connection_id = $1")
-        .bind(connection_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map(Option::flatten)
+        Ok(row.unwrap_or_default())
+    }
 }
 
 /// Whether a fetch that started at `started_at` is older than the keys stored
@@ -410,39 +325,13 @@ pub fn superseded(started_at: DateTime<Utc>, last_success: Option<DateTime<Utc>>
     last_success.is_some_and(|stored| stored > started_at)
 }
 
-/// Whether a refresh accepts a discovery document naming a new access-token
-/// issuer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NewTokenIssuer {
-    /// The worker, and an enable: the connection keeps the tokens it was saved
-    /// for, and the failure tells the administrator how to accept the new one.
-    Refuse,
-    /// The administrator's "Refresh keys now": the caller checked the new
-    /// issuer as a save does; it is stored with the keys.
-    Accept,
-}
-
-/// What one refresh did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Refreshed {
-    /// The stored key set changed.
-    pub changed: bool,
-    pub key_count: usize,
-    /// A new access-token issuer was stored with the keys
-    /// ([`NewTokenIssuer::Accept`] only).
-    pub token_issuer_changed: bool,
-    /// Nothing was stored: a fetch that started later stored its keys first
-    /// ([`superseded`]).
-    pub superseded: bool,
-}
-
 /// Why a refresh did not store keys.
 #[derive(Debug)]
 pub enum RefreshError {
-    /// No such connection in this tenant (or it was deleted meanwhile).
-    NotFound,
-    /// The fetch failed at `FetchStep`; the stored keys are kept and the
-    /// reason recorded.
+    /// The organisation has no provider whose tokens apps can forward.
+    NoProvider(AppProblem),
+    /// The fetch failed at `FetchStep`; the stored keys are kept and the reason
+    /// recorded.
     Fetch(FetchStep, IssuerFetchError),
     Db(sqlx::Error),
 }
@@ -457,219 +346,180 @@ impl From<sqlx::Error> for RefreshError {
 /// answers holds one slot for one timeout; the others go on.
 pub const REFRESH_CONCURRENCY: usize = 8;
 
-/// A connection's provider as a refresh reads it, before the fetch.
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct RefreshTarget {
-    pub id: Uuid,
-    pub discovery_issuer: String,
-    pub token_issuer: String,
-    pub jwks_uri: String,
-    /// The database's clock when the row was read, before the fetch: what
-    /// [`superseded`] compares the stored keys' time with.
+/// An organisation's provider as a refresh starts.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub issuer: String,
+    pub kind: ProviderKind,
+    /// The database's clock before the fetch: what [`superseded`] compares the
+    /// stored keys' time with.
     pub started_at: DateTime<Utc>,
 }
 
-/// The columns of a [`RefreshTarget`]; `started_at` is the clock at the
-/// statement, not at its transaction's start.
-const TARGET_COLUMNS: &str = "id, discovery_issuer, token_issuer, jwks_uri, clock_timestamp() AS started_at";
-
-/// What a refresh found at the provider, judged against what the connection
-/// holds: the discovery document is read again, so a provider that moved its
-/// key set (`jwks_uri`) is followed there. The document must still name the
-/// connection's issuer ([`read_discovery`]). A new access-token issuer changes
-/// which tokens the connection accepts: only [`NewTokenIssuer::Accept`] takes
-/// it; otherwise it is a failure the administrator settles with "Refresh keys
-/// now".
-pub fn judge(
-    target: &RefreshTarget,
-    fetched: Result<FetchedIssuer, (FetchStep, IssuerFetchError)>,
-    policy: NewTokenIssuer,
-) -> Result<FetchedIssuer, (FetchStep, IssuerFetchError)> {
-    let f = fetched?;
-    if f.discovery.token_issuer != target.token_issuer && policy == NewTokenIssuer::Refuse {
-        return Err((FetchStep::Discovery, IssuerFetchError::TokenIssuerChanged));
-    }
-    Ok(f)
+/// Read which provider to ask, and re-read the custom CA the fetch will trust.
+/// The caller releases `db` before fetching.
+pub async fn load_target(db: &mut TenantConn) -> Result<Target, RefreshError> {
+    crate::custom_ca::refresh_from_conn(db.conn()).await;
+    let sign_in = SignIn::load(db.conn()).await?;
+    let (issuer, kind) = sign_in.provider().map_err(RefreshError::NoProvider)?;
+    let started_at = sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(db.conn()).await?;
+    Ok(Target { issuer: issuer.to_string(), kind, started_at })
 }
 
-/// Store what a fetch for `target` brought. A failure records why and keeps
-/// the stored keys. A success is written under the row lock, and only when
-/// the row still names the provider the fetch read (a save that changed the
-/// issuer meanwhile stored that provider's keys itself) and no fetch stored
-/// since this one started ([`superseded`]); a moved `jwks_uri` — and, under
-/// [`NewTokenIssuer::Accept`], a new access-token issuer — is stored with the
-/// keys. Rows change only when something differs. A new token issuer another
-/// connection already uses with this audience fails the write with a unique
-/// violation ([`RefreshError::Db`]).
-pub async fn apply_fetch(
+/// Store what a fetch for `target` brought. Returns how many keys are stored.
+///
+/// A failure records why and keeps the stored keys. A success is written under
+/// the lock of the organisation's sign-in row, and only while that row still names
+/// the issuer read (whoever changed it reads the new one) and no fetch stored
+/// since this one started ([`superseded`]). Rows change only when something
+/// differs.
+pub async fn apply(
     pool: &Db,
     tenant: TenantId,
-    target: &RefreshTarget,
+    target: &Target,
     fetched: Result<FetchedIssuer, (FetchStep, IssuerFetchError)>,
-    policy: NewTokenIssuer,
-) -> Result<Refreshed, RefreshError> {
+) -> Result<usize, RefreshError> {
     let tenant_id = tenant.as_uuid();
-    let connection_id = target.id;
     let mut db = pool.tenant(tenant).await?;
-    let f = match judge(target, fetched, policy) {
+    let fetched = match fetched {
         Ok(f) => f,
         Err((step, e)) => {
-            // The connection may have gone meanwhile: the insert then fails its
-            // foreign key, and there is nothing left to record against.
-            if let Err(db_err) = record_failure(db.conn(), tenant_id, connection_id, &e, target.started_at).await {
-                tracing::debug!(%connection_id, "idp keys: the failure was not recorded: {db_err}");
-            }
+            // The condition is `superseded`'s: an older failure never hides a newer
+            // success.
+            sqlx::query(
+                "INSERT INTO oidc_app_key_fetches (tenant_id, fetched_at, error, attempted_at) \
+                 VALUES ($1, NULL, $2, NOW()) \
+                 ON CONFLICT (tenant_id) DO UPDATE SET error = $2, attempted_at = NOW() \
+                 WHERE oidc_app_key_fetches.fetched_at IS NULL OR oidc_app_key_fetches.fetched_at <= $3",
+            )
+            .bind(tenant_id)
+            .bind(e.to_string())
+            .bind(target.started_at)
+            .execute(db.conn())
+            .await?;
             return Err(RefreshError::Fetch(step, e));
         }
     };
 
     let mut tx = db.conn().begin().await?;
-    let locked: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT discovery_issuer, token_issuer, jwks_uri FROM idp_connections WHERE id = $1 FOR UPDATE",
+    sqlx::query("SELECT 1 FROM tenant_auth_configs WHERE tenant_id = $1 FOR UPDATE")
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let sign_in = SignIn::load(&mut tx).await?;
+    // Read after the lock, which every writer of a success holds.
+    let last = LastFetch::load(&mut tx).await?;
+    if sign_in.oidc_issuer() != Some(&*target.issuer) || superseded(target.started_at, last.fetched_at) {
+        tracing::info!(tenant_id = %tenant, issuer = %target.issuer, "app keys: the sign-in changed or a newer read stored first; this one is dropped");
+        return Ok(stored_keys(&mut tx).await?.len());
+    }
+    sqlx::query(
+        "INSERT INTO oidc_app_issuers (tenant_id, provider_kind, discovery_issuer, token_issuer) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (tenant_id) DO UPDATE \
+             SET provider_kind = $2, discovery_issuer = $3, token_issuer = $4, updated_at = NOW() \
+             WHERE (oidc_app_issuers.provider_kind, oidc_app_issuers.discovery_issuer, oidc_app_issuers.token_issuer) \
+                   IS DISTINCT FROM ($2, $3, $4)",
     )
-    .bind(connection_id)
-    .fetch_optional(&mut *tx)
+    .bind(tenant_id)
+    .bind(target.kind.as_str())
+    .bind(&target.issuer)
+    .bind(&fetched.discovery.token_issuer)
+    .execute(&mut *tx)
     .await?;
-    let Some((discovery_issuer, token_issuer, jwks_uri)) = locked else {
-        return Err(RefreshError::NotFound);
-    };
-    let unchanged = Refreshed { changed: false, key_count: 0, token_issuer_changed: false, superseded: false };
-    if discovery_issuer != target.discovery_issuer || token_issuer != target.token_issuer || jwks_uri != target.jwks_uri {
-        // The connection changed while this fetch ran; the save that changed
-        // it stored its own provider's keys.
-        tx.rollback().await?;
-        return Ok(Refreshed { key_count: stored_keys(db.conn(), connection_id).await?.len(), ..unchanged });
+    if stored_keys(&mut tx).await? != fetched.keys {
+        sqlx::query("DELETE FROM oidc_app_keys WHERE tenant_id = $1").bind(tenant_id).execute(&mut *tx).await?;
+        let kids: Vec<&str> = fetched.keys.iter().map(|k| k.kid.as_str()).collect();
+        let jwks: Vec<&Value> = fetched.keys.iter().map(|k| &k.jwk).collect();
+        sqlx::query(
+            "INSERT INTO oidc_app_keys (tenant_id, kid, jwk) \
+             SELECT $1, k.kid, k.jwk FROM UNNEST($2::text[], $3::jsonb[]) AS k(kid, jwk)",
+        )
+        .bind(tenant_id)
+        .bind(kids)
+        .bind(jwks)
+        .execute(&mut *tx)
+        .await?;
+        tracing::info!(tenant_id = %tenant, keys = fetched.keys.len(), "app keys: the provider's key set changed");
     }
-    let stored_at = last_success(tx.conn(), connection_id).await?;
-    if superseded(target.started_at, stored_at) {
-        // Logged: were the database's clock set back, every fetch would land
-        // here until it caught up.
-        tracing::info!(%connection_id, started_at = %target.started_at, ?stored_at, "idp keys: a newer fetch stored first; this one is dropped");
-        tx.rollback().await?;
-        return Ok(Refreshed { key_count: stored_keys(db.conn(), connection_id).await?.len(), superseded: true, ..unchanged });
-    }
-    let token_issuer_changed = f.discovery.token_issuer != token_issuer;
-    if token_issuer_changed {
-        // Only `Accept` gets here (`judge`); the caller checked the issuer.
-        sqlx::query("UPDATE idp_connections SET token_issuer = $2, jwks_uri = $3, updated_at = NOW() WHERE id = $1")
-            .bind(connection_id)
-            .bind(&f.discovery.token_issuer)
-            .bind(&f.discovery.jwks_uri)
-            .execute(&mut *tx)
-            .await?;
-        tracing::info!(%connection_id, "idp keys: the administrator accepted the provider's new access-token issuer");
-    } else if f.discovery.jwks_uri != jwks_uri {
-        sqlx::query("UPDATE idp_connections SET jwks_uri = $2 WHERE id = $1")
-            .bind(connection_id)
-            .bind(&f.discovery.jwks_uri)
-            .execute(&mut *tx)
-            .await?;
-        tracing::info!(%connection_id, "idp keys: the provider moved its key set; the new address is stored");
-    }
-    let changed = store_keys_if_changed(tx.conn(), tenant_id, connection_id, &f.keys).await?;
-    record_fetch(tx.conn(), tenant_id, connection_id, Ok(())).await?;
+    sqlx::query(
+        "INSERT INTO oidc_app_key_fetches (tenant_id, fetched_at, error, attempted_at) VALUES ($1, NOW(), NULL, NOW()) \
+         ON CONFLICT (tenant_id) DO UPDATE SET fetched_at = NOW(), error = NULL, attempted_at = NOW()",
+    )
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(Refreshed { changed, key_count: f.keys.len(), token_issuer_changed, superseded: false })
+    Ok(fetched.keys.len())
 }
 
-/// Read the connection's provider as a refresh starts, and re-read the custom
-/// CA the fetch will trust. The caller releases `db` before fetching.
-pub async fn load_target(db: &mut TenantConn, connection_id: Uuid) -> Result<RefreshTarget, RefreshError> {
-    crate::custom_ca::refresh_from_conn(db.conn()).await;
-    sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT {TARGET_COLUMNS} FROM idp_connections WHERE id = $1")))
-        .bind(connection_id)
-        .fetch_optional(db.conn())
-        .await?
-        .ok_or(RefreshError::NotFound)
-}
-
-/// The enabled connections of the tenant `db` is scoped to, at most
-/// `MAX_ENABLED_CONNECTIONS` of them (the cap a save enforces; two saves
-/// racing past it do not widen a tenant's share of a round).
-/// Their `started_at` is the listing's time, before any fetch of the round:
-/// earlier than the fetch itself, so [`superseded`] errs towards dropping a
-/// result, which the next round reads again.
-pub async fn tenant_targets(db: &mut TenantConn) -> Result<Vec<RefreshTarget>, sqlx::Error> {
-    crate::custom_ca::refresh_from_conn(db.conn()).await;
-    sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {TARGET_COLUMNS} FROM idp_connections WHERE enabled ORDER BY id LIMIT $1"
-    )))
-    .bind(crate::routes::idp_connections::MAX_ENABLED_CONNECTIONS)
-    .fetch_all(db.conn())
-    .await
-}
-
-/// One provider read for one round, and the connections it serves.
-type ProviderWork = (String, Vec<(TenantId, RefreshTarget)>);
-
-/// A tenant's connections as a round lists them.
-type TenantTargets = (TenantId, Vec<RefreshTarget>);
-
-/// Group a round's connections by provider (one fetch per discovery issuer,
-/// whichever tenants name it), in round-robin order across tenants: each
-/// tenant's first provider comes before any tenant's second, so one tenant's
-/// many connections never queue ahead of the others'.
-pub fn plan_round(per_tenant: Vec<TenantTargets>) -> Vec<ProviderWork> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::HashMap<String, Vec<(TenantId, RefreshTarget)>> = std::collections::HashMap::new();
-    let mut queues: Vec<(TenantId, std::collections::VecDeque<RefreshTarget>)> =
-        per_tenant.into_iter().map(|(t, v)| (t, v.into())).collect();
-    loop {
-        let mut any = false;
-        for (tenant, queue) in &mut queues {
-            if let Some(target) = queue.pop_front() {
-                any = true;
-                let entry = groups.entry(target.discovery_issuer.clone()).or_insert_with(|| {
-                    order.push(target.discovery_issuer.clone());
-                    Vec::new()
-                });
-                entry.push((*tenant, target));
-            }
-        }
-        if !any {
-            break;
-        }
+/// Delete the stored keys when the organisation no longer signs in with the provider
+/// they are of. Nobody reads them from then on, so were it to return, they could be
+/// ones the provider has since withdrawn. In the transaction that changes the sign-in.
+pub async fn forget_left_provider(conn: &mut Scoped) -> Result<(), sqlx::Error> {
+    let sign_in = SignIn::load(&mut *conn).await?;
+    for sql in [
+        "DELETE FROM oidc_app_keys WHERE tenant_id = current_tenant_id() AND NOT EXISTS ( \
+             SELECT 1 FROM oidc_app_issuers i WHERE i.tenant_id = oidc_app_keys.tenant_id AND i.discovery_issuer = $1)",
+        "DELETE FROM oidc_app_issuers WHERE tenant_id = current_tenant_id() AND discovery_issuer IS DISTINCT FROM $1",
+    ] {
+        sqlx::query(sql).bind(sign_in.oidc_issuer()).execute(&mut *conn).await?;
     }
-    order.into_iter().filter_map(|issuer| groups.remove(&issuer).map(|g| (issuer, g))).collect()
+    Ok(())
 }
 
-/// One round of the leader worker: every tenant's enabled connections
-/// (listed one tenant connection at a time, released before any fetch), each
-/// provider read once, [`REFRESH_CONCURRENCY`] providers at a time. A failure
-/// is logged and recorded per connection; it never stops the others.
+/// Read one organisation's provider now. The caller holds no pooled connection.
+pub async fn refresh_tenant(pool: &Db, tenant: TenantId) -> Result<usize, RefreshError> {
+    let mut db = pool.tenant(tenant).await?;
+    let target = load_target(&mut db).await?;
+    drop(db);
+    let fetched = fetch_issuer(&target.issuer).await;
+    apply(pool, tenant, &target, fetched).await
+}
+
+/// One round of the leader worker: every organisation with an enabled app (listed
+/// one tenant connection at a time, released before any fetch), each provider
+/// read once, [`REFRESH_CONCURRENCY`] providers at a time. A failure is logged and
+/// recorded per organisation; it never stops the others.
 pub async fn refresh_all(pool: &Db) -> Result<(), sqlx::Error> {
     use futures::StreamExt as _;
 
-    let listed: std::sync::Arc<std::sync::Mutex<Vec<TenantTargets>>> = Default::default();
+    type Round = BTreeMap<String, Vec<(TenantId, Target)>>;
+    let round: std::sync::Arc<std::sync::Mutex<Round>> = Default::default();
     crate::db::tenant::for_each_tenant(pool, |mut db| {
-        let listed = listed.clone();
+        let round = round.clone();
         async move {
             let tenant = db.tenant_id();
-            match tenant_targets(&mut db).await {
-                Ok(targets) if !targets.is_empty() => {
-                    listed.lock().unwrap_or_else(|e| e.into_inner()).push((tenant, targets));
+            let has_apps: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM oidc_apps WHERE tenant_id = $1 AND enabled)")
+                .bind(tenant.as_uuid())
+                .fetch_one(db.conn())
+                .await?;
+            if !has_apps {
+                return Ok(());
+            }
+            match load_target(&mut db).await {
+                Ok(target) => {
+                    let mut round = round.lock().unwrap_or_else(|e| e.into_inner());
+                    round.entry(target.issuer.clone()).or_default().push((tenant, target));
                 }
-                Ok(_) => {}
-                Err(e) => tracing::error!(tenant_id = %tenant, "idp keys: list connections: {e}"),
+                // Shown on the Apps page; there is nothing to read.
+                Err(RefreshError::NoProvider(_) | RefreshError::Fetch(..)) => {}
+                Err(RefreshError::Db(e)) => tracing::error!(tenant_id = %tenant, "app keys: read the sign-in: {e}"),
             }
             Ok(())
         }
     })
     .await?;
-    let per_tenant = std::mem::take(&mut *listed.lock().unwrap_or_else(|e| e.into_inner()));
+    let round = std::mem::take(&mut *round.lock().unwrap_or_else(|e| e.into_inner()));
 
-    futures::stream::iter(plan_round(per_tenant))
+    futures::stream::iter(round)
         .map(|(issuer, targets)| async move {
             let fetched = fetch_issuer(&issuer).await;
             for (tenant, target) in targets {
-                let id = target.id;
-                match apply_fetch(pool, tenant, &target, fetched.clone(), NewTokenIssuer::Refuse).await {
-                    Ok(r) if r.changed => {
-                        tracing::info!(connection_id = %id, keys = r.key_count, "idp keys: the provider's key set changed");
-                    }
-                    Ok(_) | Err(RefreshError::NotFound) => {}
-                    Err(RefreshError::Fetch(_, e)) => tracing::warn!(connection_id = %id, "idp keys: {e}"),
-                    Err(RefreshError::Db(e)) => tracing::error!(connection_id = %id, "idp keys: {e}"),
+                match apply(pool, tenant, &target, fetched.clone()).await {
+                    Ok(_) | Err(RefreshError::NoProvider(_)) => {}
+                    Err(RefreshError::Fetch(_, e)) => tracing::warn!(tenant_id = %tenant, "app keys: {e}"),
+                    Err(RefreshError::Db(e)) => tracing::error!(tenant_id = %tenant, "app keys: {e}"),
                 }
             }
         })
@@ -854,89 +704,14 @@ mod tests {
         assert_matches!(fetch_keys("http://127.0.0.1:1/jwks.json").await, Err(IssuerFetchError::KeysNotHttps));
     }
 
-    fn target(id: u128, issuer: &str) -> RefreshTarget {
-        RefreshTarget {
-            id: Uuid::from_u128(id),
-            discovery_issuer: issuer.into(),
-            token_issuer: "http://idp.test/trust".into(),
-            jwks_uri: "https://idp.test/k".into(),
-            started_at: DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap(),
-        }
-    }
-
-    fn fetched(token_issuer: &str, jwks_uri: &str) -> FetchedIssuer {
-        FetchedIssuer {
-            discovery: Discovery { token_issuer: token_issuer.into(), jwks_uri: jwks_uri.into() },
-            keys: Vec::new(),
-        }
-    }
-
-    /// A refresh follows a moved key set (the document's new `jwks_uri`), but
-    /// the worker refuses a new access-token issuer, and a failed fetch stays
-    /// one.
-    #[test]
-    fn a_refresh_follows_a_moved_key_set_but_not_a_new_token_issuer() {
-        use NewTokenIssuer::Refuse;
-        let t = target(1, "https://idp.test");
-        let same = judge(&t, Ok(fetched("http://idp.test/trust", "https://idp.test/k")), Refuse).unwrap();
-        assert_eq!(same.discovery.jwks_uri, "https://idp.test/k");
-        let moved = judge(&t, Ok(fetched("http://idp.test/trust", "https://idp.test/keys-2")), Refuse).unwrap();
-        assert_eq!(moved.discovery.jwks_uri, "https://idp.test/keys-2");
-        let refused = judge(&t, Ok(fetched("http://other.test/trust", "https://idp.test/k")), Refuse);
-        assert_matches!(refused, Err((FetchStep::Discovery, IssuerFetchError::TokenIssuerChanged)));
-        assert!(
-            IssuerFetchError::TokenIssuerChanged.to_string().contains("\"Refresh keys now\""),
-            "the recorded reason names the action that accepts the new issuer"
-        );
-        assert_matches!(
-            judge(&t, Err((FetchStep::Keys, IssuerFetchError::Unreachable)), Refuse),
-            Err((FetchStep::Keys, IssuerFetchError::Unreachable))
-        );
-    }
-
-    /// The administrator's "Refresh keys now" takes a new access-token issuer
-    /// (the caller checked it as a save does); a failed fetch stays one.
-    #[test]
-    fn the_refresh_action_accepts_a_new_token_issuer() {
-        use NewTokenIssuer::Accept;
-        let t = target(1, "https://idp.test");
-        let accepted = judge(&t, Ok(fetched("http://other.test/trust", "https://idp.test/k2")), Accept).unwrap();
-        assert_eq!(accepted.discovery.token_issuer, "http://other.test/trust");
-        assert_eq!(accepted.discovery.jwks_uri, "https://idp.test/k2");
-        assert_matches!(
-            judge(&t, Err((FetchStep::Discovery, IssuerFetchError::IssuerMismatch)), Accept),
-            Err((FetchStep::Discovery, IssuerFetchError::IssuerMismatch))
-        );
-    }
-
-    /// A fetch is dropped only when keys were stored after it started: a
-    /// success at the same instant, an earlier one, or none, leave it to store.
     #[test]
     fn a_fetch_older_than_the_stored_keys_stores_nothing() {
-        let started = target(1, "https://idp.test").started_at;
+        let started = Utc::now();
         let ms = chrono::Duration::milliseconds(1);
         assert!(superseded(started, Some(started + ms)), "stored after this fetch started");
         assert!(!superseded(started, Some(started)), "stored at the same instant");
         assert!(!superseded(started, Some(started - ms)), "stored before");
         assert!(!superseded(started, None), "never stored");
-    }
-
-    /// One fetch per provider whatever the tenants naming it, and the tenants
-    /// interleaved: a tenant's second provider comes after every tenant's
-    /// first.
-    #[test]
-    fn a_round_reads_each_provider_once_with_tenants_interleaved() {
-        let a = TenantId::from_row(Uuid::from_u128(0xa));
-        let b = TenantId::from_row(Uuid::from_u128(0xb));
-        let round = plan_round(vec![
-            (a, vec![target(1, "https://a1"), target(2, "https://a2"), target(3, "https://a3")]),
-            (b, vec![target(4, "https://shared"), target(5, "https://a1")]),
-        ]);
-        let order: Vec<&str> = round.iter().map(|(issuer, _)| issuer.as_str()).collect();
-        assert_eq!(order, ["https://a1", "https://shared", "https://a2", "https://a3"]);
-        let a1: Vec<u128> = round[0].1.iter().map(|(_, t)| t.id.as_u128()).collect();
-        assert_eq!(a1, [1, 5], "both tenants' connections ride the one fetch");
-        assert!(plan_round(Vec::new()).is_empty());
     }
 
     #[test]

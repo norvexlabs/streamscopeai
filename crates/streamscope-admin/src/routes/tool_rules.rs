@@ -175,6 +175,10 @@ pub struct CreateToolRule {
     /// rule to specific agents; only meaningful on the `agent_calls` scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a2a_agent_filter: Option<String>,
+    /// Act only on a request sent from outside the sandbox
+    /// ([`ToolRule::outside_sandbox_only`]). Default `false`: any request.
+    #[serde(default)]
+    pub outside_sandbox_only: bool,
     pub enabled: Option<bool>,
     #[serde(default)]
     pub framework_refs: Vec<String>,
@@ -207,6 +211,7 @@ impl CreateToolRule {
             app_filter: self.app_filter,
             mcp_server_filter: self.mcp_server_filter,
             a2a_agent_filter: self.a2a_agent_filter,
+            outside_sandbox_only: self.outside_sandbox_only,
             enabled: self.enabled.unwrap_or(true),
             framework_refs: self.framework_refs,
             is_builtin: false,
@@ -252,6 +257,7 @@ pub struct UpdateToolRule {
     pub mcp_server_filter: Option<Option<String>>,
     #[serde(default, deserialize_with = "super::double_option::deserialize")]
     pub a2a_agent_filter: Option<Option<String>>,
+    pub outside_sandbox_only: Option<bool>,
     pub enabled: Option<bool>,
     pub framework_refs: Option<Vec<String>>,
     /// Reassign the rule to another tool profile. Absent = unchanged. A rule
@@ -701,6 +707,12 @@ pub async fn update_tool_rule(
         }
         rule.a2a_agent_filter = a2a_agent_filter;
     }
+    if let Some(outside_sandbox_only) = body.outside_sandbox_only {
+        if rule.outside_sandbox_only != outside_sandbox_only {
+            content_changed = true;
+        }
+        rule.outside_sandbox_only = outside_sandbox_only;
+    }
     if let Some(enabled) = body.enabled {
         // Toggling enabled alone does NOT promote a builtin to custom —
         // operators may want to disable a builtin without "owning" it.
@@ -875,15 +887,15 @@ pub async fn reset_tool_rules(
             "INSERT INTO tool_policy_rules \
                (tenant_id, rule_id, profile_id, seq, title, description, risk, phase, scope, \
                 conditions, action, priority, model_filter, app_filter, mcp_server_filter, \
-                a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin, suppressed) \
-             VALUES ($1,$2,$16,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$17,true,$15,NULL,true,false) \
+                a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin, suppressed, outside_sandbox_only) \
+             VALUES ($1,$2,$16,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$17,true,$15,NULL,true,false,$18) \
              ON CONFLICT (tenant_id, rule_id) DO UPDATE SET \
                 profile_id = $16, seq = EXCLUDED.seq, title = EXCLUDED.title, \
                 description = EXCLUDED.description, risk = EXCLUDED.risk, phase = EXCLUDED.phase, \
                 scope = EXCLUDED.scope, conditions = EXCLUDED.conditions, action = EXCLUDED.action, \
                 priority = EXCLUDED.priority, model_filter = EXCLUDED.model_filter, \
                 app_filter = EXCLUDED.app_filter, mcp_server_filter = EXCLUDED.mcp_server_filter, \
-                a2a_agent_filter = EXCLUDED.a2a_agent_filter, \
+                a2a_agent_filter = EXCLUDED.a2a_agent_filter, outside_sandbox_only = EXCLUDED.outside_sandbox_only, \
                 enabled = true, framework_refs = EXCLUDED.framework_refs, forked_from = NULL, \
                 is_builtin = true, suppressed = false, updated_at = now()",
         )
@@ -904,6 +916,7 @@ pub async fn reset_tool_rules(
         .bind(&rule.framework_refs)
         .bind(default_tool_id)
         .bind(rule.a2a_agent_filter.as_deref())
+        .bind(rule.outside_sandbox_only)
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -1229,6 +1242,10 @@ fn map_validate(result: Result<(), ValidationError>) -> Result<(), ApiError> {
             streamscope_core::config::tool_rules_detectors::detector_names().join(", ")
         ))
         .code(ApiErrorCode::ValidationFailed)),
+        Err(ValidationError::OutsideSandboxOnlyNeedsBlock { action }) => Err(ApiError::bad_request(format!(
+            "outside_sandbox_only is accepted on a block rule only, not on {action:?}"
+        ))
+        .code(ApiErrorCode::ToolRiskRuleActionInvalid)),
         Err(ValidationError::AmbiguousReplaceAction) => Err(ApiError::bad_request(
             "Replace action must specify at least one of `regex`, `with`, or `drop: true` — \
              omitting all three is almost always unintentional",
@@ -1256,6 +1273,7 @@ struct RuleRow {
     app_filter: Option<String>,
     mcp_server_filter: Option<String>,
     a2a_agent_filter: Option<String>,
+    outside_sandbox_only: bool,
     enabled: bool,
     framework_refs: Vec<String>,
     forked_from: Option<String>,
@@ -1282,6 +1300,7 @@ impl RuleRow {
             app_filter: self.app_filter,
             mcp_server_filter: self.mcp_server_filter,
             a2a_agent_filter: self.a2a_agent_filter,
+            outside_sandbox_only: self.outside_sandbox_only,
             enabled: self.enabled,
             framework_refs: self.framework_refs,
             is_builtin: self.is_builtin,
@@ -1303,7 +1322,7 @@ struct RuleSeqRow {
 /// [`RuleRow`]).
 const RULE_COLUMNS: &str = "rule_id, profile_id, title, description, risk, phase, scope, \
     conditions, action, priority, model_filter, app_filter, mcp_server_filter, \
-    a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin";
+    a2a_agent_filter, outside_sandbox_only, enabled, framework_refs, forked_from, is_builtin";
 
 /// Gap between adjacent `seq` values so a reorder usually lands at the midpoint
 /// of two neighbours with a single-row update (no renumber). Seed-sync spaces
@@ -1359,8 +1378,8 @@ pub(crate) async fn load_rules(
 pub(crate) async fn load_rules_rls(executor: &mut Scoped) -> Result<Vec<ToolRule>, sqlx::Error> {
     let rows = sqlx::query_as::<_, RuleRow>(
         "SELECT rule_id, profile_id, title, description, risk, phase, scope, conditions, action, \
-                priority, model_filter, app_filter, mcp_server_filter, a2a_agent_filter, enabled, \
-                framework_refs, forked_from, is_builtin \
+                priority, model_filter, app_filter, mcp_server_filter, a2a_agent_filter, \
+                outside_sandbox_only, enabled, framework_refs, forked_from, is_builtin \
          FROM tool_policy_rules WHERE NOT suppressed ORDER BY seq, id",
     )
     .fetch_all(executor)
@@ -1409,15 +1428,15 @@ async fn insert_rule(
         "INSERT INTO tool_policy_rules \
            (tenant_id, rule_id, profile_id, seq, title, description, risk, phase, scope, \
             conditions, action, priority, model_filter, app_filter, mcp_server_filter, \
-            a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin, suppressed) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$19,$16,$17,$18,false,false) \
+            a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin, suppressed, outside_sandbox_only) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$19,$16,$17,$18,false,false,$20) \
          ON CONFLICT (tenant_id, rule_id) DO UPDATE SET \
             profile_id = EXCLUDED.profile_id, seq = EXCLUDED.seq, title = EXCLUDED.title, \
             description = EXCLUDED.description, risk = EXCLUDED.risk, phase = EXCLUDED.phase, \
             scope = EXCLUDED.scope, conditions = EXCLUDED.conditions, action = EXCLUDED.action, \
             priority = EXCLUDED.priority, model_filter = EXCLUDED.model_filter, \
             app_filter = EXCLUDED.app_filter, mcp_server_filter = EXCLUDED.mcp_server_filter, \
-            a2a_agent_filter = EXCLUDED.a2a_agent_filter, \
+            a2a_agent_filter = EXCLUDED.a2a_agent_filter, outside_sandbox_only = EXCLUDED.outside_sandbox_only, \
             enabled = EXCLUDED.enabled, framework_refs = EXCLUDED.framework_refs, \
             forked_from = EXCLUDED.forked_from, is_builtin = false, suppressed = false, \
             updated_at = now() \
@@ -1444,6 +1463,7 @@ async fn insert_rule(
     .bind(&rule.framework_refs)
     .bind(rule.forked_from.as_deref())
     .bind(rule.a2a_agent_filter.as_deref())
+    .bind(rule.outside_sandbox_only)
     .fetch_optional(conn)
     .await
     .map_err(|e| {
@@ -1472,19 +1492,19 @@ async fn insert_rule(
 pub(crate) const TOOL_RULE_UPSERT: &str = "INSERT INTO tool_policy_rules \
            (tenant_id, rule_id, profile_id, seq, title, description, risk, phase, scope, \
             conditions, action, priority, model_filter, app_filter, mcp_server_filter, \
-            a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin, suppressed) \
-         VALUES ($1,$2,$17,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$18,$15,$16,NULL,true,false) \
+            a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin, suppressed, outside_sandbox_only) \
+         VALUES ($1,$2,$17,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$18,$15,$16,NULL,true,false,$19) \
          ON CONFLICT (tenant_id, rule_id) DO UPDATE SET \
             title = EXCLUDED.title, description = EXCLUDED.description, risk = EXCLUDED.risk, \
             phase = EXCLUDED.phase, scope = EXCLUDED.scope, conditions = EXCLUDED.conditions, \
             action = EXCLUDED.action, priority = EXCLUDED.priority, \
             model_filter = EXCLUDED.model_filter, app_filter = EXCLUDED.app_filter, \
             mcp_server_filter = EXCLUDED.mcp_server_filter, \
-            a2a_agent_filter = EXCLUDED.a2a_agent_filter, framework_refs = EXCLUDED.framework_refs, \
+            a2a_agent_filter = EXCLUDED.a2a_agent_filter, outside_sandbox_only = EXCLUDED.outside_sandbox_only, framework_refs = EXCLUDED.framework_refs, \
             updated_at = now() \
          WHERE tool_policy_rules.is_builtin AND NOT tool_policy_rules.suppressed \
-           AND (tool_policy_rules.title, tool_policy_rules.description, tool_policy_rules.risk, tool_policy_rules.phase, tool_policy_rules.scope, tool_policy_rules.conditions, tool_policy_rules.action, tool_policy_rules.priority, tool_policy_rules.model_filter, tool_policy_rules.app_filter, tool_policy_rules.mcp_server_filter, tool_policy_rules.a2a_agent_filter, tool_policy_rules.framework_refs) \
-               IS DISTINCT FROM (EXCLUDED.title, EXCLUDED.description, EXCLUDED.risk, EXCLUDED.phase, EXCLUDED.scope, EXCLUDED.conditions, EXCLUDED.action, EXCLUDED.priority, EXCLUDED.model_filter, EXCLUDED.app_filter, EXCLUDED.mcp_server_filter, EXCLUDED.a2a_agent_filter, EXCLUDED.framework_refs)";
+           AND (tool_policy_rules.title, tool_policy_rules.description, tool_policy_rules.risk, tool_policy_rules.phase, tool_policy_rules.scope, tool_policy_rules.conditions, tool_policy_rules.action, tool_policy_rules.priority, tool_policy_rules.model_filter, tool_policy_rules.app_filter, tool_policy_rules.mcp_server_filter, tool_policy_rules.a2a_agent_filter, tool_policy_rules.outside_sandbox_only, tool_policy_rules.framework_refs) \
+               IS DISTINCT FROM (EXCLUDED.title, EXCLUDED.description, EXCLUDED.risk, EXCLUDED.phase, EXCLUDED.scope, EXCLUDED.conditions, EXCLUDED.action, EXCLUDED.priority, EXCLUDED.model_filter, EXCLUDED.app_filter, EXCLUDED.mcp_server_filter, EXCLUDED.a2a_agent_filter, EXCLUDED.outside_sandbox_only, EXCLUDED.framework_refs)";
 
 /// Seed-sync UPSERT for one builtin rule: insert it on the **Default tool
 /// profile** (`default_profile_id` — the shared base; `profile_id` is NOT NULL),
@@ -1521,6 +1541,7 @@ pub(crate) async fn upsert_builtin_rule(
     .bind(&rule.framework_refs)
     .bind(default_profile_id)
     .bind(rule.a2a_agent_filter.as_deref())
+    .bind(rule.outside_sandbox_only)
     .execute(conn)
     .await?;
     Ok(())
@@ -1566,8 +1587,8 @@ pub(crate) async fn seed_rules_onto_profile(
             "INSERT INTO tool_policy_rules \
                (tenant_id, rule_id, profile_id, seq, title, description, risk, phase, scope, \
                 conditions, action, priority, model_filter, app_filter, mcp_server_filter, \
-                a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin, suppressed) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$19,$16,$17,NULL,$18,false)",
+                a2a_agent_filter, enabled, framework_refs, forked_from, is_builtin, suppressed, outside_sandbox_only) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$19,$16,$17,NULL,$18,false,$20)",
         )
         .bind(tenant_id)
         .bind(&rule_id)
@@ -1588,6 +1609,7 @@ pub(crate) async fn seed_rules_onto_profile(
         .bind(&rule.framework_refs)
         .bind(as_default)
         .bind(rule.a2a_agent_filter.as_deref())
+        .bind(rule.outside_sandbox_only)
         .execute(&mut *conn)
         .await
         .map_err(|e| {
@@ -1624,7 +1646,7 @@ async fn write_rule(
         "UPDATE tool_policy_rules SET \
             profile_id = $3, title = $4, description = $5, risk = $6, phase = $7, scope = $8, \
             conditions = $9, action = $10, priority = $11, model_filter = $12, app_filter = $13, \
-            mcp_server_filter = $14, a2a_agent_filter = $18, enabled = $15, \
+            mcp_server_filter = $14, a2a_agent_filter = $18, outside_sandbox_only = $19, enabled = $15, \
             framework_refs = $16, is_builtin = $17, updated_at = now() \
          WHERE tenant_id = $1 AND rule_id = $2",
     )
@@ -1646,6 +1668,7 @@ async fn write_rule(
     .bind(&rule.framework_refs)
     .bind(rule.is_builtin)
     .bind(rule.a2a_agent_filter.as_deref())
+    .bind(rule.outside_sandbox_only)
     .execute(conn)
     .await
     .map_err(|e| {

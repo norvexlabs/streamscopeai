@@ -6,6 +6,7 @@
    * settings (`{#key}`), so a save shows what was stored; a refused one puts
    * the stored values back.
    */
+  import IconTile from '#lib/components/IconTile.svelte';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
@@ -56,9 +57,12 @@
 
 <div class="rounded-lg border border-(--border) bg-(--bg-card) px-5 py-4 space-y-3" data-testid="sandbox-requirement">
   <div class="flex items-start justify-between gap-4">
-    <div class="min-w-0">
-      <p class="font-medium text-(--text-primary)">Ask for the sandbox</p>
-      <p class="text-xs text-(--text-secondary) mt-0.5">{explained}</p>
+    <div class="flex items-start gap-3 min-w-0">
+      <IconTile name="sandbox" />
+      <div class="min-w-0">
+        <p class="font-medium text-(--text-primary)">Ask for the sandbox</p>
+        <p class="text-xs text-(--text-secondary) mt-0.5">{explained}</p>
+      </div>
     </div>
     <SegmentedControl label="Ask for the sandbox" bind:value={mode} options={REQUIREMENTS} onchange={pick} />
   </div>
@@ -105,7 +109,7 @@
 <ConfirmDialog
   open={confirming}
   title="Refuse requests from outside the sandbox"
-  message="In the workspaces on this profile, the gateway refuses a person's request unless it comes from `ssai run` in a sandbox, and app connections that send each user's own sign-in. Observe first: when no request is marked “Outside the sandbox” any more, nobody is cut off."
+  message="In the workspaces on this profile, the gateway refuses a person's request unless it comes from `ssai run` in a sandbox, and any app that sends each person's own sign-in. Observe first: when no request is marked “Outside the sandbox” any more, nobody is cut off."
   confirmLabel="Enforce"
   destructive
   onconfirm={() => {
