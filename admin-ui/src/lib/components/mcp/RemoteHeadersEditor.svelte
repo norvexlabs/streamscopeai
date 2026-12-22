@@ -85,7 +85,7 @@
   {/if}
 
   {#each rows as row, i (i)}
-    {@const warnings = rowWarnings(row)}
+    {const warnings = $derived(rowWarnings(row))}
     <div class="border border-(--border) rounded-lg p-3 space-y-2 bg-(--bg-primary)" data-testid="header-row" data-header-name={row.name}>
       <div class="grid grid-cols-12 gap-2 items-end">
         <label class="col-span-5 block">

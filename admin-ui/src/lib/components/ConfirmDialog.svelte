@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { focusTrap } from '#lib/actions/focusTrap.js';
 
   let {
@@ -46,7 +47,9 @@
   }
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') oncancel();
-    if (e.key === 'Enter' && requireOk) onconfirm();
+    // Enter confirms from the typed-text field only. A focused button answers
+    // Enter with its own click: Cancel, where the focus starts, must cancel.
+    if (e.key === 'Enter' && requireText && requireOk && e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') onconfirm();
   }
 </script>
 
@@ -58,12 +61,12 @@
     onkeydown={handleKeydown}
   >
     <div
-      class="bg-(--bg-secondary) border border-(--border) rounded-xl w-full max-w-sm p-6 space-y-4 shadow-(--shadow-pop)"
+      class="bg-(--bg-secondary) border border-(--border) rounded-xl animate-dialog-in w-full max-w-sm p-6 space-y-4 shadow-(--shadow-pop)"
       role="dialog"
       aria-modal="true"
       aria-label={title}
       tabindex="-1"
-      use:focusTrap={{ autoFocus: requireText ? 'first-input' : 'close-button' }}
+      {@attach fromAction(focusTrap, () => ({ autoFocus: requireText ? 'first-input' as const : 'close-button' as const }))}
     >
       <h3 class="text-base font-semibold text-(--text-primary)">{title}</h3>
       <p class="text-sm text-(--text-secondary)">{message}</p>

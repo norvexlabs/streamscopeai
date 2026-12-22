@@ -15,6 +15,7 @@
 
 export type LoginFailure =
   | 'access_denied'
+  | 'address_refused'
   | 'email_missing'
   | 'email_unverified'
   | 'idp_refused'
@@ -23,12 +24,16 @@ export type LoginFailure =
 
 const LOGIN_FAILURES: readonly LoginFailure[] = [
   'access_denied',
+  'address_refused',
   'email_missing',
   'email_unverified',
   'idp_refused',
   'sign_in_failed',
   'unavailable',
 ];
+
+/** The gateway's code for an address the operator does not accept administration from. */
+export const ADMIN_ADDRESS_REFUSED = 'admin_address_refused';
 
 /**
  * Classify the gateway's refusal of a callback by its machine code — never the
@@ -37,7 +42,8 @@ const LOGIN_FAILURES: readonly LoginFailure[] = [
  * to another identity) are decisions about THIS identity, which a different
  * account may pass. A tenant-configuration refusal carries its own code
  * (`auth_mode_mismatch`, `oidc_exchange_failed`, `validation_failed`) and is a
- * failed sign-in, which no account switch fixes. An outage — the gateway's
+ * failed sign-in, which no account switch fixes. `admin_address_refused` is about
+ * the network the user is on, not about the account. An outage — the gateway's
  * database (`maintenance_in_progress`) or the identity provider
  * (`oidc_provider_unreachable`) not answering — is temporary: try again.
  */
@@ -51,6 +57,8 @@ export function classifyCallbackRefusal(code: string | null | undefined): LoginF
     case 'oidc_identity_conflict':
     case 'domain_not_allowed':
       return 'access_denied';
+    case ADMIN_ADDRESS_REFUSED:
+      return 'address_refused';
     case 'maintenance_in_progress':
     case 'oidc_provider_unreachable':
       return 'unavailable';
@@ -64,14 +72,16 @@ export function classifyCallbackRefusal(code: string | null | undefined): LoginF
  * the gateway says its database or the identity provider could not be asked
  * (`maintenance_in_progress`, `oidc_provider_unreachable`) or when a proxy answered for an unreachable gateway: its 502/503/504 carries
  * no API code (a request that got no response at all is the caller's to treat
- * as unavailable). Every
+ * as unavailable). `address_refused` when the console may not be administered
+ * from the user's network. Every
  * other refusal — no OIDC config, a suspended tenant, an unknown one — is the
  * tenant's configuration.
  */
 export function classifyBeginRefusal(
   code: string | null | undefined,
   status: number,
-): 'unavailable' | 'not_configured' {
+): 'unavailable' | 'address_refused' | 'not_configured' {
+  if (code === ADMIN_ADDRESS_REFUSED) return 'address_refused';
   if (code === 'maintenance_in_progress' || code === 'oidc_provider_unreachable') return 'unavailable';
   // A deployment missing a secret answers 503 too, but no retry fixes it.
   if (code === 'server_misconfigured') return 'not_configured';

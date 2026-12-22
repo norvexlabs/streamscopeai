@@ -14,12 +14,13 @@
   import BudgetSettingsSection from '#lib/components/settings/BudgetSettingsSection.svelte';
   import LoopGuardSettingsSection from '#lib/components/settings/LoopGuardSettingsSection.svelte';
   import AccountingSettingsSection from '#lib/components/settings/AccountingSettingsSection.svelte';
+  import PlatformStorageSection from '#lib/components/settings/PlatformStorageSection.svelte';
   import { adminApi } from '#lib/api-client.js';
   import { extractInheritedDefaults } from '#lib/api-helpers.js';
   import { page } from '$app/state';
   import { onMount } from 'svelte';
 
-  type Tab = 'system' | 'egress' | 'defaults' | 'budget' | 'accounting' | 'proxy' | 'audit-retention' | 'scripts' | 'agents' | 'guardrail' | 'cache' | 'priority';
+  type Tab = 'system' | 'egress' | 'storage' | 'defaults' | 'budget' | 'accounting' | 'proxy' | 'audit-retention' | 'scripts' | 'agents' | 'guardrail' | 'cache' | 'priority';
   type Audience = 'system' | 'tenant' | 'both';
 
   const isSuperAdmin = !!page.data?.user?.is_super_admin;
@@ -28,6 +29,7 @@
   const TABS: { id: Tab; label: string; audience: Audience; superAdmin?: boolean }[] = [
     { id: 'system',          label: 'System',          audience: 'system', superAdmin: true },
     { id: 'egress',          label: 'Egress',          audience: 'system', superAdmin: true },
+    { id: 'storage',         label: 'Database',        audience: 'system', superAdmin: true },
     { id: 'defaults',        label: 'Defaults',        audience: 'both' },
     { id: 'budget',          label: 'Budget',          audience: 'tenant' },
     { id: 'accounting',      label: 'Accounting',      audience: 'tenant' },
@@ -90,6 +92,8 @@
       <AdvancedSettingsSection />
     {:else if active === 'egress'}
       <EgressSettingsSection />
+    {:else if active === 'storage'}
+      <PlatformStorageSection />
     {:else if active === 'defaults'}
       <DefaultsSettingsSection {isSystemTenant} />
     {:else if active === 'budget'}

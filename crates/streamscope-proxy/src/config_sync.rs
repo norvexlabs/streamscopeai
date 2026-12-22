@@ -31,7 +31,8 @@ pub fn convert_transform_programs(
             scope: p.scope.clone(),
             priority: p.priority,
             enabled: p.enabled,
-            version_hash: format!("v{}", p.version),
+            // The source itself: an upgrade rewrites a builtin without moving its version.
+            version_hash: streamscope_core::scripting::source_hash(&p.source),
             model_filter: p.model_filter.clone(),
             app_filter: p.app_filter.clone(),
             trigger_regex: p.trigger_regex.clone(),
@@ -311,19 +312,7 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
     // absent) into one resolved `GuardrailSettings` per profile.
     let (guardrail_by_profile, guardrail_default) = {
         // Backend.
-        let backend = s
-            .get("guardrail")
-            .and_then(|v| match serde_json::from_value::<
-                streamscope_core::guardrail::GuardrailBackendSettings,
-            >(v.clone())
-            {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    tracing::warn!(error = %e, raw = %v, "skipping invalid guardrail backend settings");
-                    None
-                }
-            })
-            .unwrap_or_default();
+        let backend = streamscope_core::guardrail::GuardrailBackendSettings::from_stored(s.get("guardrail"));
         // Per-profile policy map (id → GuardrailPolicy); absent/invalid → none.
         let policies: std::collections::HashMap<uuid::Uuid, streamscope_core::guardrail::GuardrailPolicy> = s
             .get("guardrail_profiles")
@@ -410,8 +399,8 @@ fn build_tenant_config(resp: &ConfigResponse) -> streamscope_core::config::Tenan
             .unwrap_or(defaults.content_logging_enabled),
         sanitize_tool_names: setting_bool(s, "sanitize_tool_names")
             .unwrap_or(defaults.sanitize_tool_names),
-        rhai_fail_mode: setting_str(s, "rhai_fail_mode")
-            .unwrap_or_else(|| defaults.rhai_fail_mode.clone()),
+        script_fail_mode: setting_str(s, "script_fail_mode")
+            .unwrap_or_else(|| defaults.script_fail_mode.clone()),
         log_level: setting_str(s, "log_level")
             .unwrap_or_else(|| defaults.log_level.clone()),
         tool_rules,
@@ -986,7 +975,6 @@ pub fn install_egress(lists: &std::collections::BTreeMap<String, Vec<String>>) {
 #[derive(Clone)]
 pub struct ConfigTargets {
     pub tenant_registry: TenantRegistry,
-    pub script_engine: Arc<streamscope_core::scripting::ScriptEngine>,
     pub active_programs: Arc<arc_swap::ArcSwap<Vec<streamscope_core::scripting::TransformProgram>>>,
     pub config_ready: Arc<std::sync::atomic::AtomicBool>,
     pub response_cache: Arc<streamscope_core::proxy::response_cache::ResponseCache>,
@@ -1005,7 +993,6 @@ pub fn apply_update(targets: &ConfigTargets, update: &IncrementalConfigUpdate) {
     let programs = collect_programs_from_registry(&targets.tenant_registry);
     tracing::info!(count = programs.len(), "applying transform programs (incremental)");
     targets.active_programs.store(Arc::new(programs));
-    targets.script_engine.clear_cache();
 }
 
 /// Apply an incremental config update — only modify affected tenants.

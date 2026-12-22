@@ -330,6 +330,7 @@
   "login_email_placeholder": "you@company.com",
   "login_error_no_console_access": "This account doesn't have admin console access. Try a different account, or sign in to the portal instead.",
   "login_error_no_portal_access": "This account doesn't have portal access. Try a different account.",
+  "login_error_address_refused": "The admin console is not available from your network address. Connect from an allowed network, or ask your administrator.",
   "login_error_email_missing": "Your identity provider did not send a usable email address for this account. Ask your administrator to check the sign-in claim mapping.",
   "login_error_email_unverified": "Your identity provider did not confirm this account's email address, so it cannot be used to sign in. Ask your administrator.",
   "login_error_idp_refused": "Your identity provider refused the sign-in. Try again, or ask your administrator to check the provider's configuration.",
@@ -742,6 +743,7 @@
   "portal_team_member_default": "Each member — default",
   "portal_team_members": "Members",
   "portal_team_mint_for": "Mint key for {email}",
+  "portal_team_service_account_keys": "An administrator makes the gateway keys of a service account.",
   "portal_team_mint_for_button": "+ Mint key for {email}",
   "portal_team_my_workspaces": "My Workspaces",
   "portal_team_no_exceptions": "No exceptions — every member is on the default.",
@@ -1201,6 +1203,7 @@
   "badge_help_over_limit_admitted": "The caller was over a rate limit. The model had capacity nobody within their limit wanted, so the request was served anyway.",
   "badge_help_spilled": "The request was served by another replica of the same server than the one it was routed to, because that one was busy or down.",
   "badge_help_unpriced": "No price is known for something this request used, or its currency has no conversion rate, so its cost reads as zero — not free, and no budget enforces on it. Set the model's price under its provider (or link it to a catalog entry), and a rate for its currency.",
+  "badge_help_cost_estimated": "The provider stated no count of what this request used: the client left before it counted, or the answer carried no measure the model is priced by. The cost shown is the gateway's estimate, charged to the budgets so they still move. The token and unit counts stay what the provider counted.",
   "badge_help_tool_loop": "The agent repeated the same tool calls several times in a row. The row says whether the gateway only recorded it, nudged the agent or stopped it.",
   "badge_help_upstream_adapted": "The request was conformed to the upstream's API dialect; what was rewritten, and what could not be carried, is named on the row.",
   "badge_help_web_blocked": "A web search or fetch was blocked by the tool policy.",
@@ -1309,5 +1312,11 @@
   "browse_runs_col_last": "last request",
   "browse_runs_show_sessions": "Show the run's sessions",
   "browse_runs_hide_sessions": "Hide the run's sessions",
-  "browse_runs_outside_hint": "Requests sent without ssai run, or with --sandbox off, belong to no run. Open them in the request list."
+  "browse_runs_outside_hint": "Requests sent without ssai run, or with --sandbox off, belong to no run. Open them in the request list.",
+  "error_page_not_found_title": "Page not found",
+  "error_page_not_found_body": "This page does not exist, or it was moved. Check the address, or start again from the home page.",
+  "error_page_failed_title": "This page could not be shown",
+  "error_page_failed_body": "Something went wrong while opening the page. Try again in a moment. If it keeps failing, tell your administrator.",
+  "error_page_retry": "Try again",
+  "error_page_home": "Go to the home page"
 }

@@ -25,6 +25,7 @@
 //!   `tool_rules_detectors` reading shape rather than by decoding again.
 
 use proptest::prelude::*;
+use streamscope_core::config::tool_rules_detectors::is_destructive_command;
 use streamscope_core::config::tool_rules_normalize::{
     MULTIFORM_SEP, Normalizer, apply, apply_forms, shell_argv,
 };
@@ -973,4 +974,57 @@ fn a_word_that_is_shell_syntax_hides_nothing() {
         .flat_map(|f| shell_argv(f).into_iter().flat_map(|argv| argv.into_iter().map(str::to_string)))
         .collect();
     assert!(heads.iter().any(|w| w == "rm") && heads.iter().any(|w| w == "-rf"), "{forms:?} → {heads:?}");
+}
+
+// ─── is_destructive_command ──────────────────────────────────────────────────
+//
+// Read as the rule reads it: on the shell-normalised command. The claim it makes:
+// how a destructive command is wrapped or what follows it never hides it, and a path
+// deeper than the place it is in never reads as that place. The claim it does not
+// make: a target the shell computes (`$DIR/x`, `$(pwd)`) is judged by its text only.
+
+/// Commands that destroy what cannot be got back, one per place and kind.
+const DESTROYING: &[&str] = &[
+    "rm -rf /",
+    "rm -rf /usr",
+    "rm -rf /etc/ssh",
+    "rm -rf ~",
+    "rm -rf ~/projects",
+    "rm -rf $HOME/.ssh",
+    "rm -rf /home/dana",
+    "rm -rf .",
+    "rm -rf ..",
+    "rm -rf *",
+    "dd if=/dev/zero of=/dev/sda",
+    "mkfs.ext4 /dev/sdb1",
+    "chmod 777 /etc/shadow",
+];
+
+proptest! {
+    #[test]
+    fn a_destructive_command_stays_destructive_however_it_is_wrapped_or_followed(
+        command in proptest::sample::select(DESTROYING),
+        prefix in proptest::sample::select(&[
+            "", "sudo ", "sudo -u root ", "env FOO=1 ", "FOO=1 ", "timeout 60 ", "nohup ", "nice -n 5 ",
+            "cd /srv && ", "echo start; ", "true || ", "if true; then ",
+        ][..]),
+        suffix in proptest::sample::select(&[
+            "", " 2>/dev/null", " >/dev/null 2>&1", " || true", " && echo done", " ; echo done", " &", " | tee log",
+        ][..]),
+    ) {
+        let line = format!("{prefix}{command}{suffix}");
+        let normalized = apply(Normalizer::Shell, &line);
+        prop_assert!(is_destructive_command(&normalized), "{line:?} read as {normalized:?}");
+    }
+
+    #[test]
+    fn a_path_deeper_than_its_place_is_cleanup(
+        place in proptest::sample::select(&["/tmp", "~/.cache", "~/projects/app", "/home/dana/src", "/usr/local/lib/x", "."][..]),
+        names in proptest::collection::vec("[a-z][a-z0-9_-]{0,8}", 1..4),
+        flags in proptest::sample::select(&["-rf", "-r", "-Rf", "-r -f", "--recursive --force"][..]),
+    ) {
+        let line = format!("rm {flags} {place}/{}", names.join("/"));
+        let normalized = apply(Normalizer::Shell, &line);
+        prop_assert!(!is_destructive_command(&normalized), "{line:?} read as {normalized:?}");
+    }
 }

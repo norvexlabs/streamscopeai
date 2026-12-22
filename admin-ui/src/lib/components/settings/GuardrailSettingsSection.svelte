@@ -14,8 +14,7 @@
   type ClassifierTest = components['schemas']['GuardrailClassifierTestResponse'];
 
   let classifierUrl = $state('');
-  let protocol = $state<ClassifierProtocol>('hf_text_classification');
-  let positiveLabel = $state('INJECTION');
+  let protocol = $state<ClassifierProtocol>('guardrail_check');
   // Core's own defaults (`GuardrailBackendSettings`), named once because they are
   // needed twice: as what the form shows before a load lands, and as the fallback
   // when the API omits an optional field. A load that fails leaves the form
@@ -41,7 +40,7 @@
   // Every field as last saved, to tell whether the form holds unsaved edits.
   let savedBody = $state('');
   // The protocol the test ran with: the saved one, whatever the form shows.
-  let savedProtocol = $state<ClassifierProtocol>('hf_text_classification');
+  let savedProtocol = $state<ClassifierProtocol>('guardrail_check');
   let testing = $state(false);
   let testResult = $state<ClassifierTest | null>(null);
   // A hosted classifier's credential: write-only, typed fresh to set it.
@@ -51,14 +50,15 @@
   let projectId = $state('');
   let serviceAccount = $state('');
   let clearCredential = $state(false);
+  // The stored settings cannot be read: the form shows defaults, not what was saved.
+  let unreadable = $state(false);
 
   // Every field is `#[serde(default)]` on the wire, so the generated type marks
   // them optional. Fall back to the core defaults when absent so the form never
   // lands on `undefined`.
   function applyBackend(s: GuardrailBackend) {
     classifierUrl = s.classifier_url ?? '';
-    protocol = s.protocol ?? 'hf_text_classification';
-    positiveLabel = s.positive_label ?? 'INJECTION';
+    protocol = s.protocol ?? 'guardrail_check';
     timeoutMs = s.timeout_ms ?? DEFAULT_TIMEOUT_MS;
     spotlight = s.spotlight ?? true;
     maxWindows = s.max_windows ?? DEFAULT_MAX_WINDOWS;
@@ -67,13 +67,14 @@
     // The typed credential is dropped before the saved snapshot is taken: the
     // form then sends none, and the snapshot never holds a secret.
     credentialState = s.credential_state;
+    unreadable = s.settings_unreadable;
     apiKey = '';
     projectId = s.credential_project_id ?? '';
     serviceAccount = '';
     clearCredential = false;
     savedUrl = s.classifier_url ?? '';
     savedBody = JSON.stringify(buildBody());
-    savedProtocol = s.protocol ?? 'hf_text_classification';
+    savedProtocol = s.protocol ?? 'guardrail_check';
   }
 
   async function load() {
@@ -94,7 +95,6 @@
     return {
       classifier_url: classifierUrl.trim() === '' ? null : classifierUrl.trim(),
       protocol,
-      positive_label: positiveLabel.trim() === '' ? null : positiveLabel.trim(),
       timeout_ms: timeoutMs,
       spotlight,
       max_windows: maxWindows,
@@ -157,10 +157,6 @@
   };
   const formDiffersFromSaved = $derived(JSON.stringify(buildBody()) !== savedBody);
 
-  function kib(bytes: number): string {
-    return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
-  }
-
   onMount(load);
 </script>
 
@@ -182,7 +178,13 @@
         configure it under <span class="text-(--text-primary)">Governance → Guardrail</span>.
       </p>
 
-      {#if !hasClassifier}
+      {#if unreadable}
+        <p class="text-xs mt-3 px-3 py-2 rounded-lg bg-(--error-bg) text-(--error-text) border border-(--error-border)">
+          The saved classifier settings cannot be read, so every check fails: messages pass unchecked, or are
+          withheld where a profile says so. Enter the classifier again and save. Saving is off while the
+          endpoint is empty, because that would turn the checks off.
+        </p>
+      {:else if !hasClassifier}
         <p class="text-xs mt-3 px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">
           No classifier endpoint set — every guardrail profile stays inert until one is set below.
         </p>
@@ -193,7 +195,7 @@
     <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Classifier</h3>
       <p class="text-xs text-(--text-secondary) mt-1 mb-3">
-        The classifier endpoint: a self-hosted text-classification server, an
+        The classifier endpoint: the classifier extension, an
         OpenAI-moderations-compatible service, or a hosted prompt-attack detector.
       </p>
 
@@ -220,26 +222,13 @@
             bind:value={protocol}
             class="mt-1.5"
           >
-            <option value="hf_text_classification">HuggingFace text-classification (TEI / bundled)</option>
+            <option value="guardrail_check">Guardrail check (classifier extension)</option>
             <option value="openai_moderations">OpenAI moderations (external)</option>
             {#each Object.entries(VENDORS) as [value, info] (value)}
               <option {value}>{info?.label}</option>
             {/each}
           </SelectInput>
         </label>
-
-        {#if protocol === 'hf_text_classification'}
-          <label class="block">
-            <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Positive Label</span>
-            <span class="block text-xs text-(--text-secondary) mt-0.5 normal-case tracking-normal">Label the model emits for an injection (e.g. INJECTION)</span>
-            <input
-              type="text"
-              bind:value={positiveLabel}
-              placeholder="INJECTION"
-              class="w-full mt-1.5 px-2.5 py-1.5 bg-(--bg-primary) border border-(--border) rounded-lg text-sm font-mono text-(--text-primary) focus:outline-hidden focus:border-(--accent) transition-colors"
-            />
-          </label>
-        {/if}
       </div>
 
       {#if vendor}
@@ -318,26 +307,29 @@
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <NumberSetting
           label="Detector Timeout"
-          description="Per-request budget; on expiry the per-profile fail-mode decides the outcome."
+          description="The most one check may hold a request; on expiry the per-profile fail-mode decides the outcome."
           bind:value={timeoutMs}
           min={1}
           max={10000}
           unit="ms"
         />
-        <NumberSetting
-          label="Max Windows (prompts)"
-          description="Sliding windows a long prompt or response is split into before classification."
-          bind:value={maxWindows}
-          min={1}
-          max={64}
-        />
-        <NumberSetting
-          label="Max Windows (fetched content)"
-          description="Same cap for web results and agent replies the gateway fetched. Higher by default — that content is the largest and the likeliest to hide an injection. Content past the cap is never classified and is reported as an incomplete scan, in observe as well as enforce."
-          bind:value={maxWindowsContent}
-          min={1}
-          max={64}
-        />
+        <!-- The classifier extension takes whole texts: only the others have limits here. -->
+        {#if protocol !== 'guardrail_check'}
+          <NumberSetting
+            label="Max Windows (prompts)"
+            description="Sliding windows a long prompt or response is split into before classification."
+            bind:value={maxWindows}
+            min={1}
+            max={64}
+          />
+          <NumberSetting
+            label="Max Windows (fetched content)"
+            description="Same cap for web results and agent replies the gateway fetched. Higher by default — that content is the largest and the likeliest to hide an injection. Content past the cap is never classified and is reported as an incomplete scan, in observe as well as enforce."
+            bind:value={maxWindowsContent}
+            min={1}
+            max={64}
+          />
+        {/if}
       </div>
     </div>
 
@@ -345,7 +337,7 @@
     <div class="flex items-center gap-3">
       <button
         onclick={save}
-        disabled={saving}
+        disabled={saving || (unreadable && classifierUrl.trim() === '')}
         class="px-4 py-2 bg-(--accent) hover:bg-(--accent-hover) text-(--accent-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
       >
         {saving ? 'Saving…' : 'Save Backend'}
@@ -376,37 +368,16 @@
             <dd class="font-mono text-(--text-primary)">{testResult.sample_scores.benign.toFixed(3)}</dd>
             <dt class="text-(--text-secondary)">Injection sample</dt>
             <dd class="font-mono text-(--text-primary)">{testResult.sample_scores.injection.toFixed(3)}</dd>
+            {#if testResult.long_text_ms != null}
+              <dt class="text-(--text-secondary)">Time for 8 KB of text</dt>
+              <dd class="font-mono text-(--text-primary)">{testResult.long_text_ms} ms</dd>
+            {/if}
+            {#if testResult.model}
+              <dt class="text-(--text-secondary)">Model</dt>
+              <dd class="font-mono text-(--text-primary) break-all">{testResult.model}</dd>
+            {/if}
           </dl>
         {/if}
-        <dl class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs">
-          {#if testResult.described}
-            <dt class="text-(--text-secondary)">Model</dt>
-            <dd class="font-mono text-(--text-primary)">{testResult.described.model ?? '—'}</dd>
-            <dt class="text-(--text-secondary)">Labels</dt>
-            <dd class="font-mono text-(--text-primary)">{testResult.described.labels.join(', ')}</dd>
-            <dt class="text-(--text-secondary)">Longest input</dt>
-            <dd class="font-mono text-(--text-primary)">{testResult.described.max_input_tokens} tokens</dd>
-            <dt class="text-(--text-secondary)">Tokens per window</dt>
-            <dd class="font-mono text-(--text-primary)">{testResult.plan.token_limit ?? '—'}</dd>
-          {:else if savedProtocol === 'hf_text_classification'}
-            <dt class="text-(--text-secondary)">Self-description</dt>
-            <dd class="text-(--text-primary)">None — fixed 2,000-byte windows, not counted</dd>
-          {/if}
-          <dt class="text-(--text-secondary)">Positive label</dt>
-          <dd class="font-mono text-(--text-primary)">{testResult.positive_label ?? '—'}</dd>
-          <dt class="text-(--text-secondary)">Window</dt>
-          <dd class="font-mono text-(--text-primary)">{kib(testResult.plan.window_bytes)}</dd>
-          <dt class="text-(--text-secondary)">Per request</dt>
-          <dd class="font-mono text-(--text-primary)">
-            {testResult.plan.request_tokens != null
-              ? `${testResult.plan.request_tokens} tokens`
-              : `${testResult.plan.max_request_windows} windows`}
-          </dd>
-          {#if testResult.plan.round_tokens != null}
-            <dt class="text-(--text-secondary)">Per screening round</dt>
-            <dd class="font-mono text-(--text-primary)">{testResult.plan.round_tokens} tokens</dd>
-          {/if}
-        </dl>
         {#each testResult.warnings as w (w)}
           <p class="text-xs px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">{w}</p>
         {/each}

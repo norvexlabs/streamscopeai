@@ -141,7 +141,7 @@ pub enum AuditBadge {
     /// exceeded the buffered-event cap during script analysis.
     BlockOverflow { kind: BlockKind, count: u32 },
 
-    /// Rhai script chain failed in fail-closed mode.
+    /// script chain failed in fail-closed mode.
     /// Tooltip lists the offending program names.
     ScriptError {
         phase: Phase,
@@ -459,6 +459,14 @@ pub enum AuditBadge {
     /// model on its upstream, or by linking it to a catalog entry.
     Unpriced,
 
+    /// The request's cost is an estimate the gateway made, because the
+    /// provider stated no count of what it would bill: the client left before
+    /// the provider counted anything, or a media answer carried no measure
+    /// the model is priced by. The estimate is charged so the budget moves;
+    /// the row's token and unit counts stay what the provider counted (none
+    /// for what was estimated), and its billed lines hold no estimated line.
+    CostEstimated,
+
     /// The workspace asks for requests from a sandboxed run and this one named
     /// none. Stamped when the record is stored, from the record's own
     /// provenance, for every kind of request.
@@ -585,6 +593,7 @@ badge_codes! {
     Spilled => "spilled",
     OverLimitAdmitted => "over_limit_admitted",
     Unpriced => "unpriced",
+    CostEstimated => "cost_estimated",
     Unattested => "unattested",
     ToolLoop => "tool_loop",
     UpstreamAdapted => "upstream_adapted",
@@ -666,6 +675,7 @@ impl AuditBadge {
             Self::Spilled => AuditBadgeCode::Spilled,
             Self::OverLimitAdmitted { .. } => AuditBadgeCode::OverLimitAdmitted,
             Self::Unpriced => AuditBadgeCode::Unpriced,
+            Self::CostEstimated => AuditBadgeCode::CostEstimated,
             Self::Unattested => AuditBadgeCode::Unattested,
             Self::ToolLoop { .. } => AuditBadgeCode::ToolLoop,
             Self::UpstreamAdapted { .. } => AuditBadgeCode::UpstreamAdapted,
@@ -792,6 +802,7 @@ pub struct BadgeBuilder {
     spilled: bool,
     over_limit_admitted: Option<LimitBucket>,
     unpriced: bool,
+    cost_estimated: bool,
     /// The agent loop guard's finding (one per request).
     tool_loop: Option<AuditBadge>,
 }
@@ -1031,6 +1042,9 @@ impl BadgeBuilder {
             }
             AuditBadge::Unpriced => {
                 self.unpriced = true;
+            }
+            AuditBadge::CostEstimated => {
+                self.cost_estimated = true;
             }
             badge @ AuditBadge::ToolLoop { .. } => {
                 self.tool_loop = Some(badge);
@@ -1414,6 +1428,9 @@ impl BadgeBuilder {
         if other.unpriced {
             self.unpriced = true;
         }
+        if other.cost_estimated {
+            self.cost_estimated = true;
+        }
         if let Some(wait_ms) = other.queued_wait_ms {
             self.queued_wait_ms = Some(wait_ms);
         }
@@ -1480,6 +1497,7 @@ impl BadgeBuilder {
             && !self.spilled
             && self.over_limit_admitted.is_none()
             && !self.unpriced
+            && !self.cost_estimated
             && self.tool_loop.is_none()
     }
 
@@ -1682,6 +1700,9 @@ impl BadgeBuilder {
         }
         if self.unpriced {
             out.push(AuditBadge::Unpriced);
+        }
+        if self.cost_estimated {
+            out.push(AuditBadge::CostEstimated);
         }
         if let Some(tool_loop) = self.tool_loop {
             out.push(tool_loop);
@@ -2003,6 +2024,7 @@ mod tests {
             AuditBadge::Spilled => {}
             AuditBadge::OverLimitAdmitted { .. } => {}
             AuditBadge::Unpriced => {}
+            AuditBadge::CostEstimated => {}
             AuditBadge::Unattested => {}
             AuditBadge::ToolLoop { .. } => {}
             AuditBadge::UpstreamAdapted { .. } => {}
@@ -2148,6 +2170,7 @@ mod tests {
             AuditBadge::Spilled,
             AuditBadge::OverLimitAdmitted { bucket: LimitBucket::Workspace },
             AuditBadge::Unpriced,
+            AuditBadge::CostEstimated,
             AuditBadge::Unattested,
             AuditBadge::ToolLoop {
                 streak: 3,
@@ -2507,6 +2530,7 @@ mod tests {
             spilled: true,
             over_limit_admitted: Some(LimitBucket::Member),
             unpriced: true,
+            cost_estimated: true,
             tool_loop: Some(AuditBadge::ToolLoop {
                 streak: 3,
                 call_streak: 3,

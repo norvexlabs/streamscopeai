@@ -79,11 +79,7 @@ pub fn rewrite_card(upstream_card: &Value, mount_url: &str, allow_streaming: boo
     };
 
     let mut card = serde_json::Map::new();
-    for field in CARD_DESCRIPTIVE_FIELDS {
-        if let Some(v) = upstream.get(*field) {
-            card.insert((*field).to_string(), v.clone());
-        }
-    }
+    copy_fields(upstream, CARD_DESCRIPTIVE_FIELDS, &mut card);
     // No `provider` block: the spec requires BOTH `organization` and `url` on
     // it, and the upstream's `url` must never be served — an incomplete
     // provider is spec-invalid to strict clients, and a fabricated gateway URL
@@ -134,7 +130,7 @@ pub fn rewrite_card(upstream_card: &Value, mount_url: &str, allow_streaming: boo
     let mut capabilities = serde_json::Map::new();
     for field in CARD_CAPABILITY_FIELDS {
         if let Some(v) = upstream_card.pointer(&format!("/capabilities/{field}")) {
-            capabilities.insert((*field).to_string(), v.clone());
+            capabilities.insert((*field).to_string(), json!(v == &Value::Bool(true)));
         }
     }
     capabilities.insert("pushNotifications".into(), json!(false));
@@ -155,13 +151,13 @@ pub fn rewrite_card(upstream_card: &Value, mount_url: &str, allow_streaming: boo
 /// (the 0.3 endpoint fields — the whole reason this is an allowlist),
 /// `provider.url`, `documentationUrl`, `iconUrl`, `signatures`, and every vendor
 /// extension.
-const CARD_DESCRIPTIVE_FIELDS: &[&str] = &[
-    "name",
-    "description",
-    "version",
-    "protocolVersion",
-    "defaultInputModes",
-    "defaultOutputModes",
+const CARD_DESCRIPTIVE_FIELDS: &[(&str, Field)] = &[
+    ("name", Field::Text),
+    ("description", Field::Text),
+    ("version", Field::Text),
+    ("protocolVersion", Field::Text),
+    ("defaultInputModes", Field::Texts),
+    ("defaultOutputModes", Field::Texts),
 ];
 
 /// Capability flags copied from the upstream card. `streaming` and
@@ -176,14 +172,14 @@ const CARD_CAPABILITY_FIELDS: &[&str] = &["extendedAgentCard"];
 /// Skill fields copied verbatim. A skill is pure documentation — it addresses
 /// nothing — but it is still allowlisted, because a vendor field on a skill
 /// reaches the client exactly like one on the card.
-const SKILL_FIELDS: &[&str] = &[
-    "id",
-    "name",
-    "description",
-    "tags",
-    "examples",
-    "inputModes",
-    "outputModes",
+const SKILL_FIELDS: &[(&str, Field)] = &[
+    ("id", Field::Text),
+    ("name", Field::Text),
+    ("description", Field::Text),
+    ("tags", Field::Texts),
+    ("examples", Field::Texts),
+    ("inputModes", Field::Texts),
+    ("outputModes", Field::Texts),
 ];
 
 fn rewrite_skill(skill: &Value) -> Value {
@@ -191,12 +187,29 @@ fn rewrite_skill(skill: &Value) -> Value {
         return json!({});
     };
     let mut out = serde_json::Map::new();
-    for field in SKILL_FIELDS {
-        if let Some(v) = obj.get(*field) {
-            out.insert((*field).to_string(), v.clone());
-        }
-    }
+    copy_fields(obj, SKILL_FIELDS, &mut out);
     Value::Object(out)
+}
+
+/// What a copied field may hold. One of another type is left out: the screen
+/// reads a field by its type, so a text in a wrong one would be served unread.
+#[derive(Clone, Copy)]
+enum Field {
+    /// Text, screened (`domain::card_text_slots`).
+    Text,
+    /// A list of texts, each screened.
+    Texts,
+}
+
+fn copy_fields(from: &serde_json::Map<String, Value>, fields: &[(&str, Field)], to: &mut serde_json::Map<String, Value>) {
+    for (name, kind) in fields {
+        let value = match (kind, from.get(*name)) {
+            (Field::Text, Some(Value::String(text))) => Value::from(text.clone()),
+            (Field::Texts, Some(Value::Array(items))) => items.iter().filter(|v| v.is_string()).cloned().collect(),
+            _ => continue,
+        };
+        to.insert((*name).to_string(), value);
+    }
 }
 
 fn minimal_card(mount_url: &str) -> Value {

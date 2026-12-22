@@ -271,7 +271,7 @@
         <div class="space-y-2 rounded-lg border border-(--border) p-3" data-testid="adopt-fillers">
           <span class="block text-xs uppercase tracking-wide text-(--text-secondary)">Who fills each header</span>
           {#each headers as h (h.header)}
-            {@const d = inputs.find((x) => x.id === h.ids[0])}
+            {const d = $derived(inputs.find((x) => x.id === h.ids[0]))}
             <label class="block space-y-1">
               <span class="text-xs font-mono text-(--text-primary)">{h.header}</span>
               {#if d?.input.description}<span class="text-xs text-(--text-secondary) ml-1">{d.input.description}</span>{/if}

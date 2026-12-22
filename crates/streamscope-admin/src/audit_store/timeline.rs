@@ -5,6 +5,7 @@
 
 use uuid::Uuid;
 
+use super::scope::TurnsView;
 use crate::db::tenant::Scoped;
 use crate::routes::audit::{A2aTransformDiff, McpTransformDiff, SessionTurnSummary};
 use crate::routes::spend_total;
@@ -281,11 +282,17 @@ impl RawJson {
 // SQL, so a session is never loaded turns × history.
 const TURN_COLUMNS: &str = "t.request_id, t.timestamp, t.turn_number, t.is_baseline, t.response_content, t.response_tool_calls, t.response_citations, CASE WHEN $2 OR v.opens_view THEN t.system_prompt_hash END AS system_prompt_hash, t.transform_diff - 'effective_messages' AS transform_diff, v.reads_whole, CASE WHEN v.reads_whole THEN t.message_hashes ELSE t.added_hashes END AS message_hashes, t.message_count, t.parent_request_id, t.added_from, t.tools_available_hash, t.tools_effective_hash, t.request_params, t.event_type, t.api_version, a.prompt_tokens, a.completion_tokens, a.cache_creation_tokens, a.cache_read_tokens, a.reasoning_tokens, a.cost, a.cost_currency, a.finish_reason, a.latency_ttft_ms, g.latency_total_ms, a.model_used, a.model_requested, a.badges, g.error_category, g.status_code, g.error_detail, a.provider, a.media_call, a.chat_media_summary, us.name as upstream_server_name, ws.name as workspace_name, u.email as user_email, COALESCE(ak.name, ic.name) as key_name, ak.key_prefix, g.client_ip, g.end_user, g.end_user_groups, g.session_id AS gateway_session_id";
 
-/// Every turn of a session with its audit row, ordered by turn number.
+/// The turns of a session `view` admits, with their audit rows, ordered by turn
+/// number. A tenant-wide reader is admitted to every one.
+///
+/// A turn belongs to the workspace of its own request, whatever workspace its
+/// session is listed in, with everything that request carried. A parent the view does not admit is still a row
+/// walked before its child: the child reads the slice it added, its prefix
+/// being the hidden turn's.
 ///
 /// A turn's history is read whole on the session's first turn (one row: the
-/// first by turn number, timestamp and request id — the order the rows come
-/// in), on a baseline turn, on a turn whose slice is counted from
+/// first the view admits by turn number, timestamp and request id — the order
+/// the rows come in), on a baseline turn, on a turn whose slice is counted from
 /// no landed parent (`added_from = 0`, where the slice IS the whole history),
 /// and on a turn whose parent is not a row walked before it (expired with its
 /// week, or never in this session): its prefix renders nowhere else. Every
@@ -299,8 +306,22 @@ pub(crate) async fn turns(
     conn: &mut Scoped,
     session_id: Uuid,
     every_prompt: bool,
+    view: &TurnsView,
 ) -> sqlx::Result<Vec<TimelineTurn>> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let confined = !view.is_everything();
+    let (in_view, first_in_view) = if confined {
+        (
+            format!(" AND {}", turn_view_sql("g", 1, 3)),
+            format!(
+                "LEFT JOIN gateway_audit cg ON cg.request_id = c.request_id AND cg.timestamp = c.timestamp \
+                 WHERE c.session_id = $1 AND {}",
+                turn_view_sql("cg", 1, 3)
+            ),
+        )
+    } else {
+        (String::new(), "WHERE c.session_id = $1".to_string())
+    };
+    let sql = format!(
         "SELECT {TURN_COLUMNS} \
          FROM conversation_turns_resolved t \
          LEFT JOIN gateway_audit g ON t.request_id = g.request_id AND t.timestamp = g.timestamp \
@@ -311,7 +332,7 @@ pub(crate) async fn turns(
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
          LEFT JOIN users u ON g.user_id = u.id \
          CROSS JOIN (SELECT c.request_id AS first, c.timestamp AS first_ts FROM conversation_turns c \
-                     WHERE c.session_id = $1 \
+                     {first_in_view} \
                      ORDER BY c.turn_number, c.timestamp, c.request_id LIMIT 1) f \
          CROSS JOIN LATERAL (SELECT o.opens_view, \
                                     o.opens_view OR t.added_from = 0 OR NOT EXISTS ( \
@@ -323,13 +344,38 @@ pub(crate) async fn turns(
                                            AND (p.turn_number, p.timestamp, p.request_id) \
                                              < (t.turn_number, t.timestamp, t.request_id)) AS reads_whole \
                              FROM (SELECT t.is_baseline OR t.request_id = f.first AS opens_view) o) v \
-         WHERE t.session_id = $1 \
+         WHERE t.session_id = $1{in_view} \
          ORDER BY t.turn_number, t.timestamp, t.request_id",
-    )))
-    .bind(session_id)
-    .bind(every_prompt)
-    .fetch_all(&mut *conn)
-    .await
+    );
+    let mut query = sqlx::query_as::<_, TimelineTurn>(sqlx::AssertSqlSafe(sql)).bind(session_id).bind(every_prompt);
+    if confined {
+        query = query.bind(view.person).bind(view.user).bind(&view.workspaces);
+    }
+    query.fetch_all(&mut *conn).await
+}
+
+/// Whether a [`TurnsView`] admits a turn of the session bound at `$session`,
+/// its gateway row joined as `g` and the view's person, user and workspaces
+/// bound from `$first` on. Never NULL: a turn with no gateway row is admitted
+/// to the person whose session it is, and to nobody by its workspace.
+fn turn_view_sql(g: &'static str, session: u32, first: u32) -> String {
+    format!(
+        "(({own} OR ({row})) IS TRUE)",
+        own = own_session_sql(session, first),
+        row = row_view_sql(g, first + 1, first + 2),
+    )
+}
+
+/// Whether the session bound at `$session` is the one of the person bound at
+/// `$p`: one person's turns alone make a session. Read once per statement.
+pub(super) fn own_session_sql(session: u32, p: u32) -> String {
+    format!("(${p}::uuid = (SELECT os.user_id FROM sessions os WHERE os.session_id = ${session}))")
+}
+
+/// The condition that the gateway row `g` is of the user bound at `$u` and of
+/// the workspaces bound at `$w`, each absent for any.
+pub(super) fn row_view_sql(g: &'static str, u: u32, w: u32) -> String {
+    format!("(${u}::uuid IS NULL OR {g}.user_id = ${u}) AND (${w}::uuid[] IS NULL OR {g}.workspace_id = ANY(${w}))")
 }
 
 /// The media calls made under the client session ids a conversation's turns
@@ -392,7 +438,7 @@ pub(crate) struct CallScope {
 /// The view condition of a correlated read on `g`, its user bound at `$u` and
 /// its workspaces at `$w`.
 fn call_view_sql(u: u32, w: u32) -> String {
-    format!(" AND (${u}::uuid IS NULL OR g.user_id = ${u}) AND (${w}::uuid[] IS NULL OR g.workspace_id = ANY(${w}))")
+    format!(" AND {}", row_view_sql("g", u, w))
 }
 
 /// The session's MCP gateway calls — those under the client session ids its

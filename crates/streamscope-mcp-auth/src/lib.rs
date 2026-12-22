@@ -22,6 +22,7 @@
 //! endpoints (admin API) and the routes that validate JWT bearers (proxy).
 
 pub mod egress;
+pub mod ip_prefix;
 pub mod jwt;
 pub mod keys;
 pub mod metadata;

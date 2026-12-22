@@ -83,8 +83,8 @@ impl AuditDiffSink {
     /// column NULL. Use this for the handlers the generic middleware capture
     /// can't express (settings stored as a `system_settings` JSON blob, bulk /
     /// sync summaries, composite-keyed sub-resources). Secret-shaped fields are
-    /// scrubbed centrally by the middleware on the way out, so pass the natural
-    /// struct — no hand-picked safe projection needed.
+    /// masked when the middleware takes the diff ([`Self::take`]), so pass the
+    /// natural struct — no hand-picked safe projection needed.
     pub fn record<B: serde::Serialize, A: serde::Serialize>(
         &self,
         before: Option<&B>,
@@ -101,8 +101,13 @@ impl AuditDiffSink {
         }
     }
 
+    /// The diff the handler stamped, with every secret-shaped field masked
+    /// ([`redact_in_place`]). Both audit middlewares read the handler's diff
+    /// only here, so no stamp reaches a row unredacted, whatever it holds.
     pub(crate) fn take(&self) -> Option<Value> {
-        self.0.lock().ok().and_then(|mut g| g.diff.take())
+        let mut diff = self.0.lock().ok().and_then(|mut g| g.diff.take())?;
+        redact_in_place(&mut diff);
+        Some(diff)
     }
 }
 
@@ -1604,6 +1609,25 @@ mod tests {
         let (resp, json) = capture_error_body(error, 500).await;
         assert_eq!(json, None);
         assert_eq!(axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap(), big.as_bytes());
+    }
+
+    /// A handler stamps its natural struct; the middleware reads it masked.
+    /// The ordinary field beside the secret is the positive control: the
+    /// masking is of the secret, not of the diff.
+    #[test]
+    fn a_secret_a_handler_stamps_reaches_the_row_masked() {
+        let sink = AuditDiffSink::default();
+        sink.record(
+            Some(&json!({"agent_api_key": "sk-old", "name": "before", "nested": {"client_secret": "s1"}})),
+            Some(&json!({"agent_api_key": "sk-new", "name": "after", "nested": {"client_secret": "s2"}})),
+        );
+        let diff = sink.take().expect("the stamped diff");
+        for side in ["before", "after"] {
+            assert_eq!(diff[side]["agent_api_key"], "[REDACTED]", "{diff}");
+            assert_eq!(diff[side]["nested"]["client_secret"], "[REDACTED]", "{diff}");
+        }
+        assert_eq!((diff["before"]["name"].as_str(), diff["after"]["name"].as_str()), (Some("before"), Some("after")));
+        assert!(sink.take().is_none(), "taken once");
     }
 
     #[test]

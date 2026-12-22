@@ -105,7 +105,7 @@
           {row.finish_reason_display || formatFinishReason(row.finish_reason)}
         </span>
         {#if row.error_category}
-          {@const errColor = errorCategoryColor(row.error_category)}
+          {const errColor = $derived(errorCategoryColor(row.error_category))}
           <span
             class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border"
             style="color: {errColor}; border-color: color-mix(in srgb, {errColor} 19%, transparent); background-color: color-mix(in srgb, {errColor} 6%, transparent)"

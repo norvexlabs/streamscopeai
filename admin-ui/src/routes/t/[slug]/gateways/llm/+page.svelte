@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
+  import { focusTrap } from '#lib/actions/focusTrap.js';
   import { adminApi } from '#lib/api-client.js';
   import { extractError, extractErrorCode, fetchAllPages, orphanedRoutes } from '#lib/api-helpers.js';
   import { catalogPatch } from '#lib/catalog-patch.js';
@@ -1674,9 +1676,10 @@
 
 <!-- ===== Delete Confirmation Modal ===== -->
 {#if deleteTarget}
-  <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') cancelDelete(); }}>
     <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={cancelDelete} tabindex="-1" aria-label="Close dialog"></button>
-    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-modal-in" role="dialog" aria-modal="true" tabindex="-1">
+    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
@@ -1713,9 +1716,10 @@
 
 <!-- ===== Bulk Disable All Models Confirmation ===== -->
 {#if bulkModelConfirm}
-  <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') bulkModelConfirm = null; }}>
     <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={() => bulkModelConfirm = null} tabindex="-1" aria-label="Close dialog"></button>
-    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-modal-in" role="dialog" aria-modal="true" tabindex="-1">
+    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
@@ -1738,9 +1742,10 @@
 
 <!-- ===== Catalog Bulk Action Confirmation ===== -->
 {#if catalogBulkAction}
-  <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') catalogBulkAction = null; }}>
     <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={() => catalogBulkAction = null} tabindex="-1" aria-label="Close dialog"></button>
-    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-modal-in" role="dialog" aria-modal="true" tabindex="-1">
+    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
@@ -1793,7 +1798,7 @@
       <p class="text-sm text-(--error)">{syncError}</p>
     </div>
   {:else if syncResult}
-    {@const sync = syncResult}
+    {const sync = $derived(syncResult)}
     {#if sync.endpoints.length > 1 || sync.endpoints.some((e) => !e.answered || e.kept)}
       <div class="mb-6 space-y-1" data-testid="sync-endpoints">
         <h4 class="text-sm font-semibold text-(--text-secondary) mb-1">Endpoints</h4>
@@ -1951,13 +1956,13 @@
 {/if}
 
 {#snippet providerBody(provider: DownstreamProvider, keepRoute: (route: DownstreamRoute) => boolean)}
-              {@const providerRoutes = allProviderRoutes[provider.id] ?? []}
-              {@const visibleRoutes = providerRoutes.filter(keepRoute)}
-              {@const ptPolicies = passthroughPolicies[provider.id] ?? []}
-              {@const ptExpanded = passthroughExpanded.has(provider.id)}
-              {@const ptLoading = passthroughLoading[provider.id] ?? false}
-              {@const ptError = passthroughError[provider.id] ?? ''}
-              {@const ptShowAdd = passthroughShowAdd.has(provider.id)}
+              {const providerRoutes = $derived(allProviderRoutes[provider.id] ?? [])}
+              {const visibleRoutes = $derived(providerRoutes.filter(keepRoute))}
+              {const ptPolicies = $derived(passthroughPolicies[provider.id] ?? [])}
+              {const ptExpanded = $derived(passthroughExpanded.has(provider.id))}
+              {const ptLoading = $derived(passthroughLoading[provider.id] ?? false)}
+              {const ptError = $derived(passthroughError[provider.id] ?? '')}
+              {const ptShowAdd = $derived(passthroughShowAdd.has(provider.id))}
               <div class="border-t border-(--border)">
                   {#if provider.byok}
                     <p class="px-5 py-3 text-xs text-(--text-secondary) border-b border-(--border)">
@@ -2295,7 +2300,7 @@
     {:else}
       <div class="space-y-4">
         {#each passthroughProviders as provider (provider.id)}
-          {@const server = serverOf(provider)}
+          {const server = $derived(serverOf(provider))}
           <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden" data-testid="passthrough-card">
             <div class="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
               <button onclick={() => togglePassthroughCard(provider.id)} class="flex items-center gap-3 text-left hover:opacity-80 transition-opacity">
@@ -2403,9 +2408,9 @@
               </thead>
               <tbody>
                 {#each filteredServers as server}
-                  {@const models = modelsByServer[server.id] || []}
-                  {@const srvPi = getProviderIcon(server.provider)}
-                  {@const st = syncStatus(server)}
+                  {const models = $derived(modelsByServer[server.id] || [])}
+                  {const srvPi = $derived(getProviderIcon(server.provider))}
+                  {const st = $derived(syncStatus(server))}
                   <tr class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors">
                     <td class="px-5 py-3.5">
                       <div class="flex items-center gap-2">
@@ -2514,9 +2519,9 @@
         {:else}
           <div class="space-y-4">
             {#each filteredServers as server}
-              {@const models = modelsByServer[server.id] || []}
-              {@const shownModels = filteredModelsByServer[server.id] ?? []}
-              {@const msPi = getProviderIcon(server.provider)}
+              {const models = $derived(modelsByServer[server.id] || [])}
+              {const shownModels = $derived(filteredModelsByServer[server.id] ?? [])}
+              {const msPi = $derived(getProviderIcon(server.provider))}
               {#if models.length > 0 || filteredServers.length <= 3}
                 <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
                   <!-- Server subheader -->
@@ -2540,8 +2545,8 @@
 
                   {#if expandedServers.has(server.id)}
                     {#if shownModels.length > 0}
-                      {@const pager = modelPagers.get(server.id)!}
-                      {@const modelPageRows = shownModels.slice(pager.offset, pager.offset + pager.limit)}
+                      {const pager = $derived(modelPagers.get(server.id)!)}
+                      {const modelPageRows = $derived(shownModels.slice(pager.offset, pager.offset + pager.limit))}
                       <!-- `setServers` gives every listed server its pager. -->
                       <table class="w-full">
                         <thead>
@@ -2673,7 +2678,7 @@
               </thead>
               <tbody>
                 {#each catalogPageRows as entry (entry.id)}
-                  {@const prPi = getProviderIcon(entry.provider)}
+                  {const prPi = $derived(getProviderIcon(entry.provider))}
                   <tr class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors group">
                     <td class="px-4 py-3">
                       <span class="inline-flex items-center gap-1.5 text-xs font-medium text-(--text-primary)">
@@ -2816,7 +2821,7 @@
           }}>
           <option value="">-- Select server --</option>
           {#each routeDestinationServers as s}
-            {@const sPi = getProviderIcon(s.provider)}
+            {const sPi = $derived(getProviderIcon(s.provider))}
             <option value={s.id}>{s.name} ({sPi.name})</option>
           {/each}
         </SelectInput>
@@ -3252,16 +3257,6 @@
     </div>
   </div>
 </Modal>
-
-<style>
-  @keyframes modal-in {
-    from { opacity: 0; transform: scale(0.95); }
-    to { opacity: 1; transform: scale(1); }
-  }
-  .animate-modal-in {
-    animation: modal-in 0.2s ease-out;
-  }
-</style>
 
 <ImpactModal
   open={impactModal.open}

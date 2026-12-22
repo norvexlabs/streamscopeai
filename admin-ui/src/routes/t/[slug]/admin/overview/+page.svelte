@@ -50,6 +50,8 @@
   let platformDisk = $state<ApplianceDisk | null>(null);
   let platformPressure = $state<ApplianceDiskPressure | null>(null);
   let loading = $state(true);
+  // Operator keys that still work while the administrator who made them left.
+  let leftMakerKeys = $state(0);
   // Per-call errors — a failed fetch must read as an error, never as a
   // misleading empty state on an operator's monitoring dashboard.
   let statsError = $state('');
@@ -198,7 +200,7 @@
     // traffic server-side (it's a per-tenant axis, not selectable here); the
     // per-tenant platform-events feed applies the header workspace lens, which
     // excludes the Agent workspace by default.
-    const [statsRes, edgeRes, tenantsRes, auditRes] = await Promise.all([
+    const [statsRes, edgeRes, tenantsRes, auditRes, attentionRes] = await Promise.all([
       adminApi.GET('/api/v1/admin/global/edge-stats', {
         params: { query: currentPeriodQuery() },
       }),
@@ -209,6 +211,7 @@
       adminApi.GET('/api/v1/admin/audit', {
         params: { query: { ...currentPeriodQuery(), ...currentWorkspaceQuery(), kind: 'all', limit: 10 } },
       }),
+      adminApi.GET('/api/v1/admin/analytics/cross/attention', { params: { query: { days: 1 } } }),
     ]);
     const read = settled();
     if (!read) return;
@@ -218,6 +221,7 @@
     // never the last one.
     edges = edgeRes.data?.items ?? [];
     edgesLoaded = !edgeRes.error;
+    if (attentionRes.data) leftMakerKeys = attentionRes.data.keys_of_left_makers;
     tenants = read.settle(tenantsRes.data?.tenants, tenants, []);
     tenantsError = readFailure([tenantsRes], read.kept);
     events = read.settle(auditRes.data?.items, events, []);
@@ -355,6 +359,16 @@
 >
   {#if statsError}
     <div class="mb-6"><Callout severity="error" title={statsError} /></div>
+  {/if}
+  {#if leftMakerKeys > 0}
+    <div class="mb-6">
+      <Callout severity="warning" title={`${leftMakerKeys} key${leftMakerKeys === 1 ? '' : 's'} of people who left still work${leftMakerKeys === 1 ? 's' : ''}`}>
+        <p>The person who made an Operator key saw its value. Rotate or revoke it.</p>
+        {#snippet action()}
+          <a href={thref(slug, '/users?status=maker_left')} class="text-sm hover:underline">Open the keys</a>
+        {/snippet}
+      </Callout>
+    </div>
   {/if}
 
   <!-- Infrastructure metric cards -->

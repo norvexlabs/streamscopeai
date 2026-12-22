@@ -283,6 +283,7 @@
                 onRevoke={onKeyRevoke}
                 onEditBudget={(k) => { budgetKey = k; }}
                 onRotate={ownerKind === 'service' ? onKeyRotate : undefined}
+                builtIn={ownerKind === 'agent'}
               />
             {/each}
           </div>

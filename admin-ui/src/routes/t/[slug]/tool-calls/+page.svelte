@@ -440,7 +440,7 @@
   {:else}
     <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
       {#each calls as row (rowKey(row))}
-        {@const key = rowKey(row)}
+        {const key = $derived(rowKey(row))}
         <ToolCallRowCard
           {row}
           expanded={expandedId === key}

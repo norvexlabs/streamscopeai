@@ -34,6 +34,14 @@ pub const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 /// Microsoft / Auth0 ship by default for first-party scopes.
 pub const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
 
+/// The longest life a row of `oauth_issued_tokens` has when it is an access
+/// token: the row does not say which half of a pair it is, and its two
+/// lifetimes do ([`revoke_mcp_access_tokens`]). Twice [`ACCESS_TOKEN_TTL_SECS`],
+/// since `issued_at` is the database's clock at the start of the transaction
+/// and `expires_at` this process's once the token is signed.
+const ACCESS_TOKEN_MAX_LIFE_SECS: i64 = 2 * ACCESS_TOKEN_TTL_SECS;
+const _: () = assert!(ACCESS_TOKEN_MAX_LIFE_SECS * 2 < REFRESH_TOKEN_TTL_SECS);
+
 /// Marker on a refresh-token JWT — reused by the /token handlers to refuse
 /// presenting an access token where a refresh token is expected (or vice
 /// versa). The rest of the JWT shape is identical so we can sign with the
@@ -673,6 +681,53 @@ pub async fn retire_chain_on_reuse(
     // proxy) is what makes that visible — so this reports the chain's fate, not
     // this statement's row count.
     Ok(true)
+}
+
+/// End the MCP access tokens of a person whose account is being disabled, and
+/// nothing else of their sign-ins. The gateway verifies an access token without
+/// asking whether its person is still active: only a revoked one is refused
+/// before it expires. A refresh token stays, refused while the account is
+/// disabled ([`require_active_subject`]), so the person's clients go on by
+/// themselves once it is enabled.
+///
+/// On the transaction that disables the account, after the row is written: a
+/// grant being issued or renewed holds that row shared (`cli_oauth::lock_subject`),
+/// so its token is either committed and ended here, or refused.
+pub(crate) async fn revoke_mcp_access_tokens(tx: &mut Scoped, user_id: Uuid) -> Result<u64, ApiError> {
+    let revoked = sqlx::query(
+        "UPDATE oauth_issued_tokens SET revoked_at = NOW() \
+          WHERE user_id = $1 AND surface = 'mcp' AND revoked_at IS NULL AND expires_at > NOW() \
+            AND expires_at <= issued_at + make_interval(secs => $2::double precision)",
+    )
+    .bind(user_id)
+    .bind(ACCESS_TOKEN_MAX_LIFE_SECS as f64)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        tracing::error!("revoke mcp access tokens: {e}");
+        ApiError::internal("failed to end the user's MCP access")
+    })?
+    .rows_affected();
+    Ok(revoked)
+}
+
+/// Refuse to mint for a person whose account is disabled or gone. Read under
+/// the caller's `cli_oauth::lock_subject`; the refusal rolls the transaction
+/// back, so it spends nothing.
+pub(crate) async fn require_active_subject(tx: &mut Scoped, user_id: Uuid) -> Result<(), ApiError> {
+    let active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!("oauth token: subject lookup: {e}");
+            ApiError::internal("failed to verify account")
+        })?;
+    if active == Some(true) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("account disabled").code(ApiErrorCode::PermissionDenied))
+    }
 }
 
 pub fn generate_authorization_code() -> String {

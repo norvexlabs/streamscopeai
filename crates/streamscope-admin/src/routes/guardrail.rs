@@ -2,7 +2,7 @@
 //!
 //! - **Backend (tenant-wide)** — `GET/PATCH /api/v1/admin/settings/guardrail`
 //!   manages [`GuardrailBackendSettings`] (the classifier deployment shared by
-//!   every guardrail profile: URL, protocol, label, timeout, windows, spotlight,
+//!   every guardrail profile: URL, protocol, timeout, windows, spotlight,
 //!   notify-on-detection). Stored in `system_settings.guardrail`.
 //!   `POST /api/v1/admin/settings/guardrail/actions/test` tests that classifier.
 //! - **Policy (per-profile)** — `GET/PATCH /api/v1/admin/profiles/{id}/guardrail`
@@ -49,6 +49,9 @@ pub struct GuardrailBackendResponse {
     /// a secret: shown so a new key can be entered with it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_project_id: Option<String>,
+    /// The stored settings cannot be read: the ones here are the defaults, and
+    /// every check fails until they are saved again.
+    pub settings_unreadable: bool,
 }
 
 impl GuardrailBackendResponse {
@@ -60,7 +63,8 @@ impl GuardrailBackendResponse {
             },
             Err(_) => None,
         };
-        Self { settings, credential_state: GuardrailCredentialState::of(credential), credential_project_id }
+        let settings_unreadable = settings.unreadable;
+        Self { settings, credential_state: GuardrailCredentialState::of(credential), credential_project_id, settings_unreadable }
     }
 }
 
@@ -98,7 +102,6 @@ pub struct UpdateGuardrailBackendRequest {
     #[serde(default, deserialize_with = "crate::routes::double_option::null_as_blank")]
     pub classifier_url: Option<String>,
     pub protocol: Option<ClassifierProtocol>,
-    pub positive_label: Option<String>,
     pub timeout_ms: Option<u64>,
     pub max_windows: Option<u32>,
     pub max_windows_content: Option<u32>,
@@ -234,11 +237,10 @@ pub struct GuardrailClassifierTestResponse {
 }
 
 /// Test the tenant's classifier the way the guardrail calls it: the same
-/// SSRF-guarded client, a fresh read of what the endpoint says it accepts, the
-/// same label check and window sizing, and one request scoring a benign and an
-/// injection sample with the default profile's threshold. It changes no
-/// setting; it refreshes the gateway's cached description of the endpoint, and
-/// as a POST it is audited like any other action.
+/// SSRF-guarded client and the same request, scoring a benign and an injection
+/// sample with the default profile's threshold, then timing 8 KB of text (not
+/// sent to a hosted classifier). It changes no setting, and as a POST it is
+/// audited like any other action.
 #[utoipa::path(
     post,
     path = "/api/v1/admin/settings/guardrail/actions/test",
@@ -303,12 +305,6 @@ fn backend_patch_json(body: &UpdateGuardrailBackendRequest) -> serde_json::Value
     }
     if let Some(v) = &body.protocol {
         p.insert("protocol".into(), serde_json::to_value(v).unwrap_or(serde_json::Value::Null));
-    }
-    if let Some(v) = &body.positive_label {
-        let t = v.trim();
-        if !t.is_empty() {
-            p.insert("positive_label".into(), serde_json::Value::String(t.to_string()));
-        }
     }
     if let Some(v) = body.timeout_ms {
         p.insert("timeout_ms".into(), serde_json::json!(v));
@@ -527,7 +523,8 @@ fn apply_pii_patch(current: &mut PiiSettings, body: PiiSettingsUpdate) {
 // ===========================================================================
 
 /// Load the tenant's typed guardrail **backend** settings from
-/// `system_settings.guardrail` (inert default when absent/malformed). The
+/// `system_settings.guardrail` (inert default when absent, `unreadable` when it
+/// does not parse). The
 /// connection must be tenant-scoped (RLS). Shared with the alert producer
 /// (`crate::alerts`) — both read the same tenant-wide `notify_on_detection`.
 pub(crate) async fn load_backend(
@@ -542,9 +539,7 @@ pub(crate) async fn load_backend(
                 tracing::error!("load guardrail backend: {e}");
                 ApiError::internal("failed to load settings")
             })?;
-    Ok(raw
-        .and_then(|v| serde_json::from_value::<GuardrailBackendSettings>(v).ok())
-        .unwrap_or_default())
+    Ok(GuardrailBackendSettings::from_stored(raw.as_ref()))
 }
 
 /// The tenant's **default** guardrail profile, resolved against the backend.
@@ -945,7 +940,6 @@ mod tests {
         let body = UpdateGuardrailBackendRequest {
             classifier_url: Some("  https://classify.example  ".into()),
             protocol: Some(ClassifierProtocol::OpenaiModerations),
-            positive_label: Some("  INJECTION  ".into()),
             timeout_ms: Some(4321),
             max_windows: Some(9),
             max_windows_content: Some(21),
@@ -962,7 +956,6 @@ mod tests {
 
         assert_eq!(got.classifier_url.as_deref(), Some("https://classify.example"));
         assert_eq!(got.protocol, ClassifierProtocol::OpenaiModerations);
-        assert_eq!(got.positive_label, "INJECTION");
         assert_eq!(got.timeout_ms, 4321);
         assert_eq!(got.max_windows, 9);
         assert_eq!(got.max_windows_content, 21);
@@ -1011,14 +1004,6 @@ mod tests {
         };
         let patch = backend_patch_json(&body);
         assert_eq!(patch.get("classifier_url"), Some(&serde_json::Value::Null));
-
-        // Empty positive_label → omitted entirely (keeps the existing value).
-        let body = UpdateGuardrailBackendRequest {
-            positive_label: Some("  ".into()),
-            ..Default::default()
-        };
-        let patch = backend_patch_json(&body);
-        assert!(patch.get("positive_label").is_none());
 
         // An empty body produces an empty patch (a no-op merge).
         let patch = backend_patch_json(&UpdateGuardrailBackendRequest::default());

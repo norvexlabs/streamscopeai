@@ -36,7 +36,7 @@
     {subtree.label}
   </div>
   {#each subtree.children as child (child.href)}
-    {@const childActive = isLeafActive(child.href)}
+    {const childActive = $derived(isLeafActive(child.href))}
     <a
       role="menuitem"
       data-flyout-item

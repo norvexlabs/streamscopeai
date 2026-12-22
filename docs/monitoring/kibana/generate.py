@@ -756,6 +756,7 @@ def proxy_sections(cat):
                       per_replica=True, w=16, key="proxy/requests/replica"),
         latency_chart(cat, P, "streamscope_proxy_overhead_seconds", "Gateway overhead", fmt=F_MS),
         latency_heatmap(cat, P, "streamscope_proxy_overhead_seconds", "Overhead p95 per replica", fmt=F_MS),
+        latency_chart(cat, P, "streamscope_proxy_guardrail_scan_seconds", "Guardrail check", fmt=F_MS),
         xy("proxy/duration/surface", "Request duration p95 by surface",
            [pct(dur, 95, su, kql=kql_eq("surface", su)) for su in surfaces],
            query=exists(field(dur, "histogram")), w=16, description=cat.fam(P, dur)["help"]),

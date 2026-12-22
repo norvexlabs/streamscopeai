@@ -151,7 +151,7 @@
           </thead>
           <tbody>
             {#each rows as session (session.id)}
-              {@const lc = lifecycle(session)}
+              {const lc = $derived(lifecycle(session))}
               <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
                 <td class="px-5 py-2.5 text-(--text-primary)">
                   {session.device_name ?? 'Unnamed device'}

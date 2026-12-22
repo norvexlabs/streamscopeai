@@ -12,8 +12,8 @@
 //! Principal-first, mirroring the admin Service Accounts surface: the automation
 //! account is the resource, keys are a sub-resource. The accounts created here are
 //! ordinary service accounts (`auth_source='service'`) — they appear on the admin
-//! Service Accounts page too — but a manager can only ever see/manage the ones
-//! that are managers of a workspace they manage.
+//! Service Accounts page too — but a manager sees and manages only the ones made
+//! here, for a workspace they manage (`AUTOMATION_ACCOUNTS`).
 
 use std::sync::Arc;
 
@@ -31,26 +31,30 @@ use super::portal_auth::PortalUser;
 use super::portal_manager::verify_workspace_manager;
 use super::service_accounts::ServiceAccountResponse;
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
-use crate::agent::AGENT_EMAIL;
 use crate::db::tenant::TenantConn;
 use crate::service_account::{create_service_account, ensure_workspace_membership_role, slugify};
 use crate::AdminState;
 
-/// Confirm `sa_id` is a service account that is a member of `workspace_id` — the
-/// manager may only act on automation accounts scoped to the workspace they
-/// manage. 404 otherwise.
+/// The automation accounts of workspace `$1`: the service accounts its managers
+/// made here (`users.made_in_workspace_id`), while they are members. The routes
+/// that list accounts, make a key or remove an account read them through it. An account an administrator made is not
+/// one, whatever its role in the workspace: a key on it would read that
+/// account's own conversations.
+const AUTOMATION_ACCOUNTS: &str = "users u \
+    JOIN workspace_members m ON m.user_id = u.id AND m.workspace_id = $1 \
+     AND u.auth_source = 'service' AND u.made_in_workspace_id = $1";
+
+/// Confirm `sa_id` is one of the workspace's automation accounts; 404 otherwise.
 async fn require_sa_in_workspace(
     db: &mut TenantConn,
     workspace_id: Uuid,
     sa_id: Uuid,
 ) -> Result<(), ApiError> {
-    let ok: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users u \
-         JOIN workspace_members m ON m.user_id = u.id \
-         WHERE u.id = $1 AND u.auth_source = 'service' AND m.workspace_id = $2)",
-    )
-    .bind(sa_id)
+    let ok: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS(SELECT 1 FROM {AUTOMATION_ACCOUNTS} WHERE u.id = $2)"
+    )))
     .bind(workspace_id)
+    .bind(sa_id)
     .fetch_one(db.conn())
     .await
     .map_err(|e| {
@@ -101,24 +105,21 @@ pub async fn list_automation_accounts(
 ) -> Result<Json<OffsetPage<WsAutomationAccount>>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
     let (limit, offset) = page.resolve();
-    let rows = sqlx::query_as::<_, WsAutomationAccount>(
+    let rows = sqlx::query_as::<_, WsAutomationAccount>(sqlx::AssertSqlSafe(format!(
         "SELECT u.id, u.email, u.display_name, u.is_active, u.created_at, \
                 COALESCE(COUNT(k.id) FILTER (WHERE k.revoked_at IS NULL \
                     AND (k.expires_at IS NULL OR k.expires_at > NOW())), 0)::bigint AS active_keys, \
                 MAX(k.last_used_at) AS last_used_at \
-         FROM users u \
-         JOIN workspace_members m ON m.user_id = u.id AND m.workspace_id = $1 AND m.role = 'manager' \
+         FROM {AUTOMATION_ACCOUNTS} \
          LEFT JOIN automation_keys k ON k.service_account_id = u.id \
              AND k.plane = 'portal' AND k.workspace_id = $1 \
-         WHERE u.auth_source = 'service' AND u.email <> $4 \
          GROUP BY u.tenant_id, u.id, u.email, u.display_name, u.is_active, u.created_at \
          ORDER BY u.created_at DESC \
-         LIMIT $2 OFFSET $3",
-    )
+         LIMIT $2 OFFSET $3"
+    )))
     .bind(workspace_id)
     .bind(limit + 1)
     .bind(offset)
-    .bind(AGENT_EMAIL)
     .fetch_all(db.conn())
     .await
     .map_err(|e| {
@@ -132,10 +133,6 @@ pub async fn list_automation_accounts(
 pub struct CreateWsAutomationAccountRequest {
     /// Human-facing display name (e.g. "CI bot").
     pub name: String,
-    /// Stable login-less identity. Auto-derived from the name + workspace when
-    /// omitted. Must be unique within the tenant.
-    #[serde(default)]
-    pub email: Option<String>,
 }
 
 #[utoipa::path(
@@ -149,7 +146,7 @@ pub struct CreateWsAutomationAccountRequest {
         (status = 201, description = "Automation account created (manager of this workspace)", body = ServiceAccountResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
         (status = 403, description = "Not a manager of this workspace", body = ApiErrorResponse),
-        (status = 409, description = "Email already taken", body = ApiErrorResponse),
+        (status = 409, description = "Another request took the derived address at the same moment", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -166,30 +163,23 @@ pub async fn create_automation_account(
         return Err(ApiError::bad_request("name is required").code(ApiErrorCode::ValidationFailed));
     }
 
-    // Auto-derive a workspace-namespaced email when none is given, so a manager's
-    // account can't collide with an unrelated tenant account of the same name.
-    let email = match req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        // Stored normalized, like every address (`routes::normalize_email`).
-        Some(e) => {
-            let email = super::normalize_email(e);
-            super::require_address(&email)?;
-            email
-        }
-        None => {
-            let slug: String = sqlx::query_scalar("SELECT slug FROM tenants WHERE id = $1")
-                .bind(db.tenant_uuid())
-                .fetch_optional(db.conn())
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "tenant".to_string());
-            let local = slugify(&name);
-            let local = if local.is_empty() { "account".to_string() } else { local };
-            let ws_short = workspace_id.simple().to_string();
-            format!("svc-{local}-{}@{slug}.service", &ws_short[..8])
-        }
-    };
-
+    // The address is always derived, never the manager's to choose: it shares
+    // the people's unique key, and one equal to a colleague's would refuse that
+    // person's first sign-in.
+    let slug: String = sqlx::query_scalar("SELECT slug FROM tenants WHERE id = $1")
+        .bind(db.tenant_uuid())
+        .fetch_optional(db.conn())
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "tenant".to_string());
+    let local = slugify(&name);
+    let local = if local.is_empty() { "account".to_string() } else { local };
+    let ws_short = workspace_id.simple().to_string();
+    let base = format!("svc-{local}-{}", &ws_short[..8]);
+    let email = format!("{base}@{slug}.service");
+    // A name whose address is taken gets another one: two names can share their
+    // ASCII form, and a removed account keeps its row and so its address.
     let taken: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1 AND tenant_id = $2)")
             .bind(&email)
@@ -200,9 +190,11 @@ pub async fn create_automation_account(
                 tracing::error!("create automation account email check: {e}");
                 ApiError::internal("failed to validate email")
             })?;
-    if taken {
-        return Err(ApiError::conflict("an account with that email already exists", ApiErrorCode::UserEmailTaken));
-    }
+    let email = if taken {
+        format!("{base}-{}@{slug}.service", &Uuid::new_v4().simple().to_string()[..8])
+    } else {
+        email
+    };
 
     // Create the principal and make it a MANAGER of this workspace, atomically.
     let tenant_uuid = db.tenant_uuid();
@@ -210,12 +202,12 @@ pub async fn create_automation_account(
         tracing::error!("create automation account begin tx: {e}");
         ApiError::internal("failed to create automation account")
     })?;
-    let user_id = create_service_account(&mut tx, tenant_uuid, &email, &name)
+    let user_id = create_service_account(&mut tx, tenant_uuid, &email, &name, Some(workspace_id))
         .await
         .map_err(|e| {
             // A concurrent create can pass the check above and lose here.
             if super::is_unique_violation(&e) {
-                return ApiError::conflict("an account with that email already exists", ApiErrorCode::UserEmailTaken);
+                return ApiError::conflict("an account with that address was just created: try again", ApiErrorCode::UserEmailTaken);
             }
             tracing::error!("create automation account: {e}");
             ApiError::internal("failed to create automation account")
@@ -250,6 +242,13 @@ pub struct WsAutomationKeyItem {
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The manager who made the key: their address at the time. `null` when not
+    /// recorded, and when an administrator made it: an administrator's address
+    /// belongs to the console, not the portal.
+    pub minted_by_email: Option<String>,
+    /// The key still works and the person who made it is no longer a manager of
+    /// this workspace, or an administrator: make a new one and revoke it.
+    pub maker_left: bool,
 }
 
 #[utoipa::path(
@@ -283,12 +282,15 @@ pub async fn list_automation_keys(
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
     require_sa_in_workspace(&mut db, workspace_id, sa_id).await?;
     let (limit, offset) = page.resolve();
-    let rows = sqlx::query_as::<_, WsAutomationKeyItem>(
-        "SELECT id, name, key_prefix, created_at, expires_at, revoked_at, last_used_at \
-         FROM automation_keys \
-         WHERE plane = 'portal' AND service_account_id = $1 AND workspace_id = $2 \
-         ORDER BY created_at DESC LIMIT $3 OFFSET $4",
-    )
+    let rows = sqlx::query_as::<_, WsAutomationKeyItem>(sqlx::AssertSqlSafe(format!(
+        "SELECT k.id, k.name, k.key_prefix, k.created_at, k.expires_at, k.revoked_at, k.last_used_at, \
+                CASE WHEN k.minted_by = 'manager' THEN k.minted_by_email END AS minted_by_email, \
+                {} AS maker_left \
+         FROM automation_keys k \
+         WHERE k.plane = 'portal' AND k.service_account_id = $1 AND k.workspace_id = $2 \
+         ORDER BY k.created_at DESC LIMIT $3 OFFSET $4",
+        crate::key_maker::automation_maker_left()
+    )))
     .bind(sa_id)
     .bind(workspace_id)
     .bind(limit + 1)
@@ -371,8 +373,9 @@ pub async fn mint_automation_key(
     // no config-dirty mark.
     sqlx::query(
         "INSERT INTO automation_keys \
-            (id, tenant_id, plane, workspace_id, service_account_id, key_hash, key_prefix, name, expires_at, created_at) \
-         VALUES ($1, $2, 'portal', $3, $4, $5, $6, $7, $8, $9)",
+            (id, tenant_id, plane, workspace_id, service_account_id, key_hash, key_prefix, name, expires_at, created_at, \
+             minted_by, minted_by_id, minted_by_email) \
+         VALUES ($1, $2, 'portal', $3, $4, $5, $6, $7, $8, $9, 'manager', $10, $11)",
     )
     .bind(key_id)
     .bind(db.tenant_uuid())
@@ -383,6 +386,8 @@ pub async fn mint_automation_key(
     .bind(&name)
     .bind(req.expires_at)
     .bind(now)
+    .bind(user.user_id)
+    .bind(&user.email)
     .execute(db.conn())
     .await
     .map_err(|e| {
@@ -434,7 +439,8 @@ pub async fn revoke_automation_key(
 ) -> Result<Json<ActionResponse>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
     // Scope the revoke to a key the account holds in THIS workspace — a manager
-    // cannot touch keys outside the workspace they manage.
+    // cannot touch keys outside the workspace they manage. Any account's: a key
+    // bound here acts here, and ending one reveals nothing.
     let result = sqlx::query(
         "UPDATE automation_keys SET revoked_at = NOW() \
          WHERE id = $1 AND plane = 'portal' AND service_account_id = $2 \
@@ -466,7 +472,6 @@ pub async fn revoke_automation_key(
     ),
     responses(
         (status = 200, description = "Account removed from this workspace; its portal keys here revoked", body = ActionResponse),
-        (status = 400, description = "Cannot revoke the built-in agent", body = ApiErrorResponse),
         (status = 403, description = "Not a manager of this workspace", body = ApiErrorResponse),
         (status = 404, description = "Account not found in this workspace", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
@@ -480,19 +485,6 @@ pub async fn revoke_automation_account(
 ) -> Result<Json<ActionResponse>, ApiError> {
     verify_workspace_manager(&mut db, &user, workspace_id).await?;
     require_sa_in_workspace(&mut db, workspace_id, sa_id).await?;
-
-    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-        .bind(sa_id)
-        .fetch_optional(db.conn())
-        .await
-        .map_err(|e| {
-            tracing::error!("revoke automation account lookup: {e}");
-            ApiError::internal("internal error")
-        })?;
-    if email.as_deref() == Some(AGENT_EMAIL) {
-        return Err(ApiError::bad_request("the built-in agent cannot be revoked")
-            .code(ApiErrorCode::ValidationFailed));
-    }
 
     // Workspace-scoped retire: revoke the account's portal keys HERE and drop its
     // manager membership of THIS workspace — never touch the principal globally

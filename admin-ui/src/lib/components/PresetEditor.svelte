@@ -242,7 +242,7 @@
           </thead>
           <tbody>
             {#each rows as row (row.knob)}
-              {@const result = outcomes.get(row.knob)?.outcome}
+              {const result = $derived(outcomes.get(row.knob)?.outcome)}
               <tr class="border-t border-(--border) align-top" data-testid="preset-row-{row.knob}">
                 <td class="px-3 py-2.5">
                   <span class="font-medium text-(--text-primary)">{KNOB_LABELS[row.knob]}</span>

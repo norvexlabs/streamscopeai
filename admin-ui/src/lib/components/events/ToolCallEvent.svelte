@@ -132,7 +132,7 @@
           <table class="w-full">
             <tbody>
               {#each Object.entries(argsObj) as [key, val]}
-                {@const mod = modsByField.get(key)}
+                {const mod = $derived(modsByField.get(key))}
                 <tr>
                   <td class="pr-3 py-0.5 text-[11px] font-mono text-(--text-secondary) whitespace-nowrap align-top">{key}</td>
                   <td class="py-0.5 text-[11px] font-mono text-(--text-primary) break-all">

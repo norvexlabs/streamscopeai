@@ -67,6 +67,13 @@ pub struct AdminSettings {
     /// what is doing the authenticating.
     /// Env: `HEADER_AUTH_TRUSTED_PROXY`. Default: empty.
     pub header_auth_trusted_proxy: String,
+    /// Addresses and CIDR prefixes organisations are administered from (see
+    /// `authz::source_address`). Held as written: startup refuses a value that
+    /// does not parse. Env: `ADMIN_ALLOW`. Default: every address.
+    pub admin_allow: String,
+    /// The same for the platform: the SYSTEM tenant and the cross-tenant
+    /// routes. Env: `SYSTEM_ALLOW`. Default: every address.
+    pub system_allow: String,
     /// Honour an inbound `X-Tenant-Slug` as the header-auth tenant selector.
     ///
     /// Only for a topology where the reverse proxy *sets* that header per
@@ -216,7 +223,7 @@ pub struct AdminSettings {
     pub agent_suggestion_min_seen: i32,
 
     // -- Misc --
-    /// Max Rhai script upload size (bytes). Env: `MAX_SCRIPT_SIZE`. Default: 100000.
+    /// Max script upload size (bytes). Env: `MAX_SCRIPT_SIZE`. Default: 100000.
     pub max_script_size: usize,
     /// Seed data directory. Env: `SEEDS_DIR`. Default: `seeds`.
     pub seeds_dir: String,
@@ -292,6 +299,8 @@ impl Default for AdminSettings {
             auth_mode: String::new(),
             header_auth_tenant_slug: String::new(),
             header_auth_trusted_proxy: String::new(),
+            admin_allow: crate::authz::source_address::ANY_ADDRESS.to_string(),
+            system_allow: crate::authz::source_address::ANY_ADDRESS.to_string(),
             header_auth_trust_tenant_header: false,
             allow_oidc_claim_exchange: false,
             api_docs_public: true,
@@ -370,6 +379,14 @@ impl AdminSettings {
         }
         if let Ok(v) = std::env::var("HEADER_AUTH_TRUSTED_PROXY") {
             cfg.header_auth_trusted_proxy = v.trim().to_string();
+        }
+        // Any value that is set is kept, an empty or an unreadable one included,
+        // for startup to refuse: falling back to the default would open access.
+        if let Some(v) = std::env::var_os("ADMIN_ALLOW") {
+            cfg.admin_allow = v.to_string_lossy().into_owned();
+        }
+        if let Some(v) = std::env::var_os("SYSTEM_ALLOW") {
+            cfg.system_allow = v.to_string_lossy().into_owned();
         }
         cfg.header_auth_trust_tenant_header = std::env::var("HEADER_AUTH_TRUST_TENANT_HEADER")
             .unwrap_or_default() == "true";
@@ -495,6 +512,8 @@ impl AdminSettings {
                 "HEADER_AUTH_TRUSTED_PROXY".to_string(),
                 self.header_auth_trusted_proxy.clone(),
             ),
+            ("ADMIN_ALLOW".to_string(), self.admin_allow.clone()),
+            ("SYSTEM_ALLOW".to_string(), self.system_allow.clone()),
             (
                 "HEADER_AUTH_TRUST_TENANT_HEADER".to_string(),
                 self.header_auth_trust_tenant_header.to_string(),
@@ -624,6 +643,8 @@ impl AdminSettings {
         check!(auth_mode, "AUTH_MODE");
         check!(header_auth_tenant_slug, "HEADER_AUTH_TENANT_SLUG");
         check!(header_auth_trusted_proxy, "HEADER_AUTH_TRUSTED_PROXY");
+        check!(admin_allow, "ADMIN_ALLOW");
+        check!(system_allow, "SYSTEM_ALLOW");
         check!(header_auth_trust_tenant_header, "HEADER_AUTH_TRUST_TENANT_HEADER");
         check!(allow_oidc_claim_exchange, "ALLOW_OIDC_CLAIM_EXCHANGE");
         check!(api_docs_public, "API_DOCS_PUBLIC");

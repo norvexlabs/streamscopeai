@@ -397,18 +397,18 @@
       </div>
     {:else}
       {#each filteredRules as rule (rule.id)}
-        {@const rulePos = toolRules.findIndex((r) => r.id === rule.id)}
-        {@const isEnabled = rule.enabled ?? true}
-        {@const isInherited = layered && baselineProfileId != null && rule.profile_id === baselineProfileId}
-        {@const isFork = !!rule.forked_from}
-        {@const readOnly = isInherited}
-        {@const matchSummary = (rule.match ?? [])
+        {const rulePos = $derived(toolRules.findIndex((r) => r.id === rule.id))}
+        {const isEnabled = $derived(rule.enabled ?? true)}
+        {const isInherited = $derived(layered && baselineProfileId != null && rule.profile_id === baselineProfileId)}
+        {const isFork = $derived(!!rule.forked_from)}
+        {const readOnly = $derived(isInherited)}
+        {const matchSummary = $derived((rule.match ?? [])
           .map((c) => {
             const v = c.value as unknown;
             const valStr = Array.isArray(v) ? v.join(',') : String(v ?? '');
             return `${c.target} ${c.op} ${valStr}`;
           })
-          .join(' AND ')}
+          .join(' AND '))}
         <div id="rule-{rule.id}"
           class="bg-(--bg-card) rounded-xl border border-(--border) p-3 scroll-mt-24 {isEnabled ? '' : 'opacity-60'}">
           <div class="flex items-center gap-3">

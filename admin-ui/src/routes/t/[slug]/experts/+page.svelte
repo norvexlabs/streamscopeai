@@ -343,21 +343,21 @@ For each proposed program you MUST explain:
         <p class="text-sm text-(--text-secondary)">No prompt snippets found</p>
       </div>
     {:else}
-      {@const inputSnippets = snippets.filter(s => EXPERT_INPUT_TYPES.includes(s.key))}
-      {@const outputSnippets = snippets.filter(s => EXPERT_OUTPUT_TYPES.includes(s.key))}
+      {const inputSnippets = $derived(snippets.filter(s => EXPERT_INPUT_TYPES.includes(s.key)))}
+      {const outputSnippets = $derived(snippets.filter(s => EXPERT_OUTPUT_TYPES.includes(s.key)))}
       <!-- Every snippet is listed: one no type names (the pooled-analysis
            panel preamble) goes under Other rather than out of sight. -->
-      {@const otherSnippets = snippets.filter(s => !EXPERT_INPUT_TYPES.includes(s.key) && !EXPERT_OUTPUT_TYPES.includes(s.key))}
-      {@const expertUsage = (key: string) => {
+      {const otherSnippets = $derived(snippets.filter(s => !EXPERT_INPUT_TYPES.includes(s.key) && !EXPERT_OUTPUT_TYPES.includes(s.key)))}
+      {const expertUsage = $derived((key: string) => {
         const count = (experts || []).filter((e: AgentExpert) => (e.input_types || []).includes(key) || (e.output_types || []).includes(key)).length;
         return count;
-      }}
+      })}
 
       {#snippet snippetRow(snippet: PromptSnippet)}
-        {@const isExpanded = expandedSnippets.has(snippet.key)}
-        {@const editedContent = snippetEdits.get(snippet.key) ?? snippet.content}
-        {@const previewLines = snippet.content.split('\n').slice(0, 2).join('\n')}
-        {@const usedBy = expertUsage(snippet.key)}
+        {const isExpanded = $derived(expandedSnippets.has(snippet.key))}
+        {const editedContent = $derived(snippetEdits.get(snippet.key) ?? snippet.content)}
+        {const previewLines = $derived(snippet.content.split('\n').slice(0, 2).join('\n'))}
+        {const usedBy = $derived(expertUsage(snippet.key))}
         <div class="px-6 py-4">
           <div class="flex items-center justify-between mb-1">
             <div class="flex items-center gap-2">
@@ -617,7 +617,7 @@ For each proposed program you MUST explain:
           <p><span class="text-(--text-primary) font-medium">Session Labels:</span> Instead of proposing transforms, the expert applies labels/tags to sessions for categorization and filtering.</p>
         {/if}
         {#if expertOutputType.includes('tool_rules')}
-          <p><span class="text-(--text-primary) font-medium">Tool Rules:</span> The expert proposes tool risk classification rules (patterns, risk levels, block actions) instead of Rhai transforms.</p>
+          <p><span class="text-(--text-primary) font-medium">Tool Rules:</span> The expert proposes tool risk classification rules (patterns, risk levels, block actions) instead of transform scripts.</p>
         {/if}
       </div>
     {/if}

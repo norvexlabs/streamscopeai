@@ -25,6 +25,9 @@ node_modules/
 **/.svelte-kit/
 **/.bundled-packages.json
 
+# The sandbox module an editor or a test run built: each image builds its own.
+crates/streamscope-sandbox/module/
+
 # Docs: the screenshots, the generated spec and the guides are megabytes no image
 # copies. `docs/monitoring/` stays in: the workspace tests hold the published
 # metric catalog and dashboards to the code.

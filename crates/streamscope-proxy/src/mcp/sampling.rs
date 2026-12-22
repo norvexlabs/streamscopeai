@@ -12,7 +12,7 @@
 //! HTTP-shaped (auth → routing → transforms → audit) and there is no clean
 //! Rust entry point that takes a pre-built `DomainRequest` and runs the
 //! full pipeline. Until that exists, the loopback gets us coverage of every
-//! surface (audit, budget, Rhai, tool policy) for free.
+//! surface (audit, budget, scripts, tool policy) for free.
 //!
 //! The loopback request carries `X-Mcp-Sampling-Depth: 1`. The LLM proxy
 //! reads it for the request's session only — its conversation is the MCP

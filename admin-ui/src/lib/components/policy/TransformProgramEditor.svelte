@@ -26,7 +26,7 @@
 
   let formName = $state('');
   let formDescription = $state('');
-  let formSource = $state('fn transform(ctx) {\n    ctx\n}');
+  let formSource = $state('def transform(ctx):\n    return ctx\n');
   let formPhase = $state('request');
   let formScope = $state('global');
   let formPriority = $state(100);
@@ -62,7 +62,7 @@
     } else {
       formName = '';
       formDescription = '';
-      formSource = 'fn transform(ctx) {\n    ctx\n}';
+      formSource = 'def transform(ctx):\n    return ctx\n';
       formPhase = defaultPhase;
       formScope = 'global';
       formPriority = 100;
@@ -228,10 +228,10 @@
       </label>
       <p class="mt-1 text-xs text-(--text-secondary)">
         {#if formMatchMode === 'span'}
-          Runs <code>fn transform(m)</code> once per match of the pattern below
-          (<code>m.matched</code>, <code>m.groups</code>, <code>m.before</code>, <code>m.after</code> → replacement).
+          Runs <code>def transform(m)</code> once per match of the pattern below
+          (<code>m['matched']</code>, <code>m['groups']</code>, <code>m['before']</code>, <code>m['after']</code> → replacement).
         {:else}
-          Runs <code>fn transform(ctx)</code> once over the whole scope.
+          Runs <code>def transform(ctx)</code> once over the whole scope.
         {/if}
       </p>
     </div>
@@ -255,7 +255,7 @@
 
     <div>
       <div class="flex items-center justify-between mb-1">
-        <label for="rhai-source" class="text-sm text-(--text-secondary)">Rhai Source</label>
+        <label for="script-source" class="text-sm text-(--text-secondary)">Python source</label>
         <div class="flex items-center gap-2">
           {#if validating}
             <span class="text-xs text-(--text-secondary)">Validating…</span>
@@ -269,7 +269,7 @@
         </div>
       </div>
       <textarea
-        id="rhai-source"
+        id="script-source"
         bind:value={formSource}
         oninput={onSourceChange}
         class="w-full h-64 px-3 py-2 rounded-lg bg-(--bg-primary) border border-(--border) text-(--text-primary) text-sm font-mono resize-y"

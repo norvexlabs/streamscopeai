@@ -189,7 +189,7 @@
         </thead>
         <tbody>
           {#each rows as s (s.id)}
-            {@const t = s.entry?.traffic}
+            {const t = $derived(s.entry?.traffic)}
             <tr class="border-b border-(--border) last:border-0 hover:bg-(--bg-elevated)" data-server-row={s.id}>
               <td class="px-5 py-3">
                 <a

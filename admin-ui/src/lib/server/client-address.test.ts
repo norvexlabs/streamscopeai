@@ -56,15 +56,21 @@ describe('forwardingHeaders', () => {
     }
   });
 
-  it('claims nothing without a usable peer address of its own', () => {
+  it('keeps its own entry in the chain when its peer has no usable address', () => {
     // Relaying the chain alone would shift admin-api's read one entry left,
     // onto an entry the client wrote.
-    expect(forwardingHeaders('198.51.100.66', null, 'p')).toEqual({});
-    expect(forwardingHeaders('198.51.100.66', ' ', 'p')).toEqual({});
-    expect(forwardingHeaders('198.51.100.66', 'not-an-ip', 'p')).toEqual({});
+    for (const peer of [null, ' ', 'not-an-ip']) {
+      expect(forwardingHeaders('198.51.100.66', peer, 'p')).toEqual({
+        'x-forwarded-for': '198.51.100.66, unknown',
+        [BROWSER_TIER_HEADER]: 'p',
+      });
+    }
   });
 
-  it('claims nothing without a proof', () => {
-    expect(forwardingHeaders('203.0.113.7', '172.18.0.2', null)).toEqual({});
+  it('names itself, and relays no chain, without a proof', () => {
+    // Bare, the call would pass for a direct one from this server's address.
+    expect(forwardingHeaders('203.0.113.7', '172.18.0.2', null)).toEqual({
+      [BROWSER_TIER_HEADER]: 'unproven',
+    });
   });
 });

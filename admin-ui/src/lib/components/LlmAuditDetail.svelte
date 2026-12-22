@@ -228,12 +228,12 @@
 
   <!-- ─── Media Details ──────────────────────────────────────────── -->
   {#if row.media_call}
-    {@const mcall = row.media_call}
-    {@const mcat = mediaCallCategory(mcall)}
-    {@const mparams = mcall.params ?? {}}
-    {@const minput = firstTextBlock(mcall.input)}
-    {@const req_blob = firstBlobRef(mcall.input)}
-    {@const resp_blob = firstBlobRef(mcall.output)}
+    {const mcall = $derived(row.media_call)}
+    {const mcat = $derived(mediaCallCategory(mcall))}
+    {const mparams = $derived(mcall.params ?? {})}
+    {const minput = $derived(firstTextBlock(mcall.input))}
+    {const req_blob = $derived(firstBlobRef(mcall.input))}
+    {const resp_blob = $derived(firstBlobRef(mcall.output))}
     <div class="space-y-2 pt-2 border-t border-(--border)">
       <h4 class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_media_details()}</h4>
       <div class="grid grid-cols-1 md:grid-cols-3 gap-x-6 gap-y-2 text-xs">
@@ -261,9 +261,9 @@
 
       <!-- Media Blob Viewer -->
       {#if resp_blob || req_blob}
-        {@const preview = resp_blob ?? req_blob}
-        {@const preview_mime = preview?.media_type ?? ''}
-        {@const preview_kind = resp_blob ? 'response_body' : 'request_upload'}
+        {const preview = $derived(resp_blob ?? req_blob)}
+        {const preview_mime = $derived(preview?.media_type ?? '')}
+        {const preview_kind = $derived(resp_blob ? 'response_body' : 'request_upload')}
         <div class="pt-3 border-t border-(--border)">
           <h5 class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary) mb-2">{m.audit_detail_media_preview()}</h5>
           {#if viewingBlob && preview}
@@ -450,12 +450,12 @@
 
 <!-- Bottom: typed audit badges (one chip per AuditBadge variant) -->
 {#if row.badges && row.badges.length > 0}
-  {@const td = row.transform_diff as { injection_blocks?: { transform: string }[]; messages_original_count?: number; messages_after_count?: number } | null | undefined}
-  {@const modifyingTransforms = Array.from(new Set((td?.injection_blocks ?? []).map(b => b.transform).filter(Boolean)))}
-  {@const messageCount = td && typeof td.messages_original_count === 'number' && typeof td.messages_after_count === 'number'
-    ? { before: td.messages_original_count, after: td.messages_after_count } : undefined}
-  {@const catchall = (row.catchall_path || row.catchall_method)
-    ? { method: row.catchall_method, path: row.catchall_path } : undefined}
+  {const td = $derived(row.transform_diff as { injection_blocks?: { transform: string }[]; messages_original_count?: number; messages_after_count?: number } | null | undefined)}
+  {const modifyingTransforms = $derived(Array.from(new Set((td?.injection_blocks ?? []).map(b => b.transform).filter(Boolean))))}
+  {const messageCount = $derived(td && typeof td.messages_original_count === 'number' && typeof td.messages_after_count === 'number'
+    ? { before: td.messages_original_count, after: td.messages_after_count } : undefined)}
+  {const catchall = $derived((row.catchall_path || row.catchall_method)
+    ? { method: row.catchall_method, path: row.catchall_path } : undefined)}
   <div class="mt-4 pt-3 border-t border-(--border)">
     <h4 class="text-xs uppercase tracking-wider text-(--text-secondary) font-medium mb-2.5">{m.audit_detail_badges()}</h4>
     <div class="flex flex-wrap gap-1.5">
@@ -477,11 +477,11 @@
     {:else if traceError}
       <p class="text-xs text-(--text-secondary) py-4 text-center">{m.audit_detail_no_content()}</p>
     {:else if trace}
-      {@const hasContent = (trace.events && trace.events.length > 0)
+      {const hasContent = $derived((trace.events && trace.events.length > 0)
         || trace.response_content
         || trace.media_meta
         || trace.params
-        || trace.system_prompt}
+        || trace.system_prompt)}
       <div class="space-y-2">
         <!-- Error envelope — surfaced for any audit row that carries an
              error_detail / error_category. Always rendered first when the
@@ -527,7 +527,7 @@
             <span class="text-xs text-(--text-secondary)">{m.audit_detail_turn({ n: (trace.turn_number || 0) + 1 })}</span>
           {/if}
           {#if trace.events}
-            {@const hasIB = (trace.transform_diff?.injection_blocks?.length ?? 0) > 0 || trace.transform_diff?.injected_system_prompt}
+            {const hasIB = $derived((trace.transform_diff?.injection_blocks?.length ?? 0) > 0 || trace.transform_diff?.injected_system_prompt)}
             {#if hasIB}
               <!-- The trace sits inside a clickable row: the toggle's clicks stop here. -->
               <div role="toolbar" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
@@ -566,12 +566,12 @@
             <RequestParamsPanel params={trace.params} />
           {/if}
           {#if trace.events && trace.events.length > 0}
-            {@const vMode = traceViewMode}
-            {@const sysBlocks = (trace.transform_diff?.injection_blocks ?? []).filter((b: InjectionBlock) => b.field === 'system_prompt')}
-            {@const injectedSP = trace.transform_diff?.injected_system_prompt}
+            {const vMode = $derived(traceViewMode)}
+            {const sysBlocks = $derived((trace.transform_diff?.injection_blocks ?? []).filter((b: InjectionBlock) => b.field === 'system_prompt'))}
+            {const injectedSP = $derived(trace.transform_diff?.injected_system_prompt)}
             {#each trace.events as ev}
               {#if ev.type === 'system_prompt'}
-                {@const isModified = vMode === 'effective' && (sysBlocks.length > 0 || !!injectedSP)}
+                {const isModified = $derived(vMode === 'effective' && (sysBlocks.length > 0 || !!injectedSP))}
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: {isModified ? 'var(--tag-teal-bg)' : 'var(--tag-violet-bg)'}; border-color: {tagMarkColor(isModified ? 'teal' : 'violet')}">
                   <div class="flex items-center gap-2">
                     <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: {isModified ? 'var(--tag-teal-text)' : 'var(--tag-violet-text)'}">system</span>
@@ -599,7 +599,7 @@
               {:else if ev.type === 'framework_reminder'}
                 <FrameworkReminderEvent event={ev} />
               {:else if ev.type === 'message'}
-                {@const gs = ev.guardrails ?? []}
+                {const gs = $derived(ev.guardrails ?? [])}
                 <div
                   class="rounded-lg border-l-2 {gs.length > 0 ? 'border overflow-hidden' : ''}"
                   style="background: {roleBg(ev.role || 'user')}; border-color: {gs.length > 0 ? `var(--${guardrailsTone(gs)})` : roleMark(ev.role || 'user')}"
@@ -654,7 +654,7 @@
                   <MediaEvent event={ev} compact />
                 </div>
               {:else if ev.type === 'tools_changed'}
-                {@const tcLabel = ev.kind === 'policy_modified' ? m.audit_detail_tools_changed_policy() : m.audit_detail_tools_changed_turns()}
+                {const tcLabel = $derived(ev.kind === 'policy_modified' ? m.audit_detail_tools_changed_policy() : m.audit_detail_tools_changed_turns())}
                 <div class="rounded-lg px-3 py-2 border-l-2 border-(--accent) bg-(--accent)/10">
                   <div class="flex items-center gap-2">
                     <span class="text-[10px] font-semibold uppercase tracking-wider text-(--accent)">tools changed</span>
@@ -669,12 +669,12 @@
                   {/if}
                 </div>
               {:else if ev.type === 'media_api_call'}
-                {@const mcall = ev.media_call}
-                {@const mcat = mediaCallCategory(mcall)}
-                {@const minput = firstTextBlock(mcall?.input)}
-                {@const moutput = firstTextBlock(mcall?.output)}
-                {@const req_blob = firstBlobRef(mcall?.input)}
-                {@const resp_blob = firstBlobRef(mcall?.output)}
+                {const mcall = $derived(ev.media_call)}
+                {const mcat = $derived(mediaCallCategory(mcall))}
+                {const minput = $derived(firstTextBlock(mcall?.input))}
+                {const moutput = $derived(firstTextBlock(mcall?.output))}
+                {const req_blob = $derived(firstBlobRef(mcall?.input))}
+                {const resp_blob = $derived(firstBlobRef(mcall?.output))}
                 <div class="space-y-2">
                   <div class="flex items-center gap-2">
                     {#if mcat === 'embedding'}
@@ -758,9 +758,9 @@
 
           <!-- Media metadata block (for media audit records) -->
           {#if trace.media_meta}
-            {@const mm = trace.media_meta}
-            {@const mm_call = mm.media_call}
-            {@const mm_req_blob = firstBlobRef(mm_call?.input)}
+            {const mm = $derived(trace.media_meta)}
+            {const mm_call = $derived(mm.media_call)}
+            {const mm_req_blob = $derived(firstBlobRef(mm_call?.input))}
             <div class="rounded-lg border border-(--border) bg-(--bg-secondary)/30 p-3 space-y-2">
               <div class="flex items-center gap-2 flex-wrap">
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_media_metadata()}</span>
@@ -791,20 +791,20 @@
 
         <!-- Transform summary (only if there's actual content). -->
         {#if trace.transform_diff}
-          {@const td = trace.transform_diff}
-          {@const allBlocks = td.injection_blocks ?? []}
-          {@const toolBlocks = allBlocks.filter((b: InjectionBlock) => b.scope === 'tools')}
-          {@const paramBlocks = allBlocks.filter((b: InjectionBlock) => b.scope === 'params')}
-          {@const reqPrograms = td.transform_programs ?? []}
-          {@const rspPrograms = td.response_transform_programs ?? []}
-          {@const hasContent = reqPrograms.length > 0 || toolBlocks.length > 0 || paramBlocks.length > 0 || rspPrograms.length > 0 || ((td.response_blocked_tools?.length ?? 0) > 0)}
+          {const td = $derived(trace.transform_diff)}
+          {const allBlocks = $derived(td.injection_blocks ?? [])}
+          {const toolBlocks = $derived(allBlocks.filter((b: InjectionBlock) => b.scope === 'tools'))}
+          {const paramBlocks = $derived(allBlocks.filter((b: InjectionBlock) => b.scope === 'params'))}
+          {const reqPrograms = $derived(td.transform_programs ?? [])}
+          {const rspPrograms = $derived(td.response_transform_programs ?? [])}
+          {const hasContent = $derived(reqPrograms.length > 0 || toolBlocks.length > 0 || paramBlocks.length > 0 || rspPrograms.length > 0 || ((td.response_blocked_tools?.length ?? 0) > 0))}
           {#if hasContent}
             <div class="rounded-lg px-3 py-2 bg-(--bg-primary) border border-(--border) space-y-2">
               <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_transforms_applied()}</span>
               {#if reqPrograms.length > 0}
                 <div class="space-y-1">
                   {#each reqPrograms as prog}
-                    {@const isError = prog.outcome === 'errored'}
+                    {const isError = $derived(prog.outcome === 'errored')}
                     <div class="flex items-center gap-2 text-xs">
                       <span class="{isError ? 'text-(--warning)' : 'text-(--success)'}">{isError ? 'E' : 'T'}</span>
                       <span class="text-(--text-primary)">{prog.name}</span>
@@ -834,7 +834,7 @@
                 <div class="pt-1 border-t border-(--border)">
                   <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.audit_detail_response()}</span>
                   {#each rspPrograms as prog}
-                    {@const isError = prog.outcome === 'errored'}
+                    {const isError = $derived(prog.outcome === 'errored')}
                     <div class="flex items-center gap-2 text-xs mt-1">
                       <span class="{isError ? 'text-(--warning)' : 'text-(--success)'}">{isError ? 'E' : 'T'}</span>
                       <span class="text-(--text-primary)">{prog.name}</span>

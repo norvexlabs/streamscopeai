@@ -319,7 +319,7 @@
 
           <!-- Expert alert chips, beside the figures. -->
           {#if conversation.alert_level}
-            {@const alerts = parseAlertLines(conversation.alert_note, conversation.alert_level)}
+            {const alerts = $derived(parseAlertLines(conversation.alert_note, conversation.alert_level))}
             {#each alerts as alert, i (i)}
               <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-semibold {alertTone(alert.level)}">
                 {alertMark(alert.level)} {alert.axis || alert.level}
@@ -339,7 +339,7 @@
   <SessionAlertBanner level={conversation?.alert_level} note={conversation?.alert_note} />
 
   {#if conversation?.link}
-    {@const link = conversation.link}
+    {const link = $derived(conversation.link)}
     <button
       onclick={() => navigateToSession(link.session_id, link.spawned_at?.turn_number)}
       class="mb-4 w-full rounded-xl border border-(--accent) bg-(--accent)/5 hover:bg-(--accent)/10 px-4 py-3 flex items-center gap-3 cursor-pointer transition-colors text-left"
@@ -359,7 +359,7 @@
   {/if}
 
   {#if conversation?.links?.continued_in}
-    {@const next = conversation.links.continued_in}
+    {const next = $derived(conversation.links.continued_in)}
     <button
       onclick={() => navigateToSession(next)}
       class="mb-4 w-full rounded-xl border border-(--accent) bg-(--accent)/5 hover:bg-(--accent)/10 px-4 py-3 flex items-center gap-3 cursor-pointer transition-colors text-left"
@@ -373,7 +373,7 @@
   {/if}
 
   {#if conversation?.client_session_id}
-    {@const calls = conversation.client_session_id}
+    {const calls = $derived(conversation.client_session_id)}
     <button
       onclick={() => navigateToSession(calls)}
       class="mb-4 w-full rounded-xl border border-(--border) bg-(--bg-card) hover:bg-(--bg-elevated) px-4 py-3 flex items-center gap-3 cursor-pointer transition-colors text-left"
@@ -521,7 +521,7 @@
     onclose={() => (exporting = false)}
   >
     {#if p.send}
-      {@const send = p.send}
+      {const send = $derived(p.send)}
       <ExportSendPanel {sessionId} offers={send.offers} send={(destination) => send.session(sessionId, destination)} />
     {/if}
   </SessionExportModal>

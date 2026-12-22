@@ -130,6 +130,8 @@ pub struct ProxyStats {
     outcomes: [AtomicU64; OUTCOME_SLOTS],
     /// Arrival to last byte, per `Surface`, in µs against `REQUEST_DURATION_BOUNDS_US`.
     request_duration: SeriesHistograms<{ Surface::ALL.len() }, REQUEST_BUCKET_COUNT>,
+    /// By `c::GUARDRAIL_SCAN_OUTCOMES`.
+    guardrail_scan: SeriesHistograms<{ c::GUARDRAIL_SCAN_OUTCOMES.len() }, REQUEST_BUCKET_COUNT>,
     /// MCP operations, per `(McpMethod, McpErrorType)`, in µs against
     /// `REQUEST_DURATION_BOUNDS_US`.
     mcp_operations: SeriesHistograms<MCP_SERIES, REQUEST_BUCKET_COUNT>,
@@ -200,6 +202,7 @@ impl ProxyStats {
             overhead_sum_us: AtomicU64::new(0),
             outcomes: std::array::from_fn(|_| AtomicU64::new(0)),
             request_duration: SeriesHistograms::new(),
+            guardrail_scan: SeriesHistograms::new(),
             mcp_operations: SeriesHistograms::new(),
             upstream_duration: SeriesHistograms::new(),
             content_bodies_shipped: AtomicU64::new(0),
@@ -386,6 +389,9 @@ impl ProxyStats {
             self.overhead_sum_us.load(Ordering::Relaxed),
             1e6,
         );
+        self.guardrail_scan.render(buf, &c::PROXY_GUARDRAIL_SCAN_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |o| {
+            vec![("outcome", c::GUARDRAIL_SCAN_OUTCOMES[o])]
+        });
         self.request_duration.render(buf, &c::PROXY_REQUEST_DURATION_SECONDS, &REQUEST_DURATION_BOUNDS_US, 1e6, |s| {
             vec![("surface", c::SURFACES[s])]
         });
@@ -781,6 +787,11 @@ impl ProxyStatsTrait for ProxyStats {
     fn inc_http11(&self) { self.http11_requests.fetch_add(1, Ordering::Relaxed); }
     #[inline]
     fn record_overhead_us(&self, us: u64) { self.record_overhead_us(us); }
+    #[inline]
+    fn record_guardrail_scan(&self, took: std::time::Duration, read: bool) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.guardrail_scan.record(usize::from(!read), &REQUEST_DURATION_BOUNDS_US, us);
+    }
     #[inline]
     fn record_completion(&self, completion: &Completion) {
         self.count_completion(completion);

@@ -25,6 +25,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
 use tower::ServiceExt;
 
+use crate::authz::source_address::{Admitted, AddressPolicy};
 use crate::db::Db;
 use streamscope_core::middleware::ip_rate_limit::RateLimiter;
 use crate::{build_app, AdminState,
@@ -42,7 +43,16 @@ fn test_state_with_caps(
     automation_key_cap: u32,
     automation_key_ip_cap: u32,
 ) -> Arc<AdminState> {
-    Arc::new(AdminState {
+    Arc::new(state_with(pre_auth_ip_cap, automation_key_cap, automation_key_ip_cap))
+}
+
+/// The administration lists as a deployment that set none has them.
+fn every_address() -> AddressPolicy {
+    AddressPolicy::from_settings(&Default::default()).expect("the default lists parse")
+}
+
+fn state_with(pre_auth_ip_cap: u32, automation_key_cap: u32, automation_key_ip_cap: u32) -> AdminState {
+    AdminState {
         db: Db::unreachable_for_test(),
         instance_id: uuid::Uuid::new_v4(),
         login_rate_limiter: RateLimiter::new(10, 300, 100),
@@ -67,8 +77,9 @@ fn test_state_with_caps(
         ),
         http_client: reqwest::Client::new(),
         cors_allowlist: arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new()),
+        address_policy: every_address(),
         metrics: crate::metrics::AdminMetrics::new(),
-    })
+    }
 }
 
 fn router(state: Arc<AdminState>) -> axum::Router {
@@ -1152,6 +1163,7 @@ async fn an_outage_never_reads_as_a_refused_session() {
     let tenant = uuid::Uuid::new_v4();
     let console = crate::routes::admin_auth::generate_jwt(
         &ring,
+        Admitted::for_test(tenant),
         &uuid::Uuid::new_v4(),
         "a@corp.test",
         "admin",
@@ -1166,6 +1178,7 @@ async fn an_outage_never_reads_as_a_refused_session() {
         .expect("ring");
     let forged = crate::routes::admin_auth::generate_jwt(
         &other,
+        Admitted::for_test(tenant),
         &uuid::Uuid::new_v4(),
         "a@corp.test",
         "admin",
@@ -1371,4 +1384,263 @@ async fn an_export_route_refuses_head() {
         let resp = app.clone().oneshot(request("GET", &path)).await.expect("router responds");
         assert_ne!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}: GET is served");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Where administration is accepted from (`ADMIN_ALLOW`, `SYSTEM_ALLOW`)
+// ---------------------------------------------------------------------------
+
+/// One address on each list, and one on neither.
+const OFFICE: &str = "192.0.2.10";
+const PLATFORM_TEAM: &str = "198.51.100.10";
+const ELSEWHERE: &str = "203.0.113.66";
+
+/// The whole router under a list for each scope.
+fn listed_router() -> axum::Router {
+    let mut state = state_with(0, 0, 0);
+    state.address_policy =
+        AddressPolicy::parse("192.0.2.0/24, 2001:db8::/32", "198.51.100.10").expect("the lists parse");
+    router(Arc::new(state))
+}
+
+/// `req` as the front proxy relays it from `address` (the test binary runs with
+/// the default of one trusted proxy).
+fn relayed_from(mut req: Request<Body>, address: &str) -> Request<Body> {
+    req.headers_mut().insert("x-forwarded-for", address.parse().expect("header value"));
+    req
+}
+
+fn with_bearer(mut req: Request<Body>, token: &str) -> Request<Body> {
+    req.headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse().expect("header value"));
+    req
+}
+
+/// A console session of `tenant` whose signature verifies.
+fn console_session(tenant: uuid::Uuid) -> String {
+    // SAFETY: every writer in this test binary stores this same value and all
+    // env access here goes through Rust std (no FFI readers).
+    unsafe {
+        std::env::set_var("AUTH_SECRET", "test-router-auth-secret-long-enough-for-hs256");
+    }
+    let ring = crate::routes::admin_auth::keyring().expect("keyring from AUTH_SECRET");
+    crate::routes::admin_auth::generate_jwt(
+        &ring,
+        Admitted::for_test(tenant),
+        &uuid::Uuid::new_v4(),
+        "a@corp.test",
+        "admin",
+        &tenant.to_string(),
+        tenant == crate::db::tenant::TenantId::SYSTEM.as_uuid(),
+        chrono::Utc::now(),
+    )
+    .expect("console jwt")
+}
+
+/// The status, and whether the answer is the address refusal (a 403 by its code).
+async fn answer(app: &axum::Router, req: Request<Body>) -> (StatusCode, bool) {
+    let resp = app.clone().oneshot(req).await.expect("router responds");
+    let status = resp.status();
+    let refused = status == StatusCode::FORBIDDEN && body_json(resp).await["error"]["code"] == "admin_address_refused";
+    (status, refused)
+}
+
+/// Every operation of every admin router refuses an open session from an
+/// address off its tenant's list, whichever router it is in. Walked over the
+/// published spec, so an admin route added anywhere is covered or fails here.
+///
+/// The dead pool is the positive control: from a listed address the same
+/// session goes on to be looked up, which answers 503. The refusal comes first,
+/// so it says nothing about the session.
+#[tokio::test]
+async fn every_admin_route_judges_the_callers_address() {
+    let app = listed_router();
+    let system = console_session(crate::db::tenant::TenantId::SYSTEM.as_uuid());
+    let organisation = console_session(uuid::Uuid::new_v4());
+    let mut walked = 0;
+    let mut controlled = std::collections::HashSet::new();
+    let mut violations = Vec::new();
+    for o in crate::api_conformance_tests::operations() {
+        if !o.path.starts_with("/api/v1/admin/") {
+            continue;
+        }
+        walked += 1;
+        let uri = crate::api_conformance_tests::concrete(&o.path);
+        let call = |token: &str, address: &str| {
+            relayed_from(with_bearer(request(&o.method.to_uppercase(), &uri), token), address)
+        };
+        for (who, token, off_list) in [("organisation", &organisation, PLATFORM_TEAM), ("platform", &system, OFFICE)] {
+            if !answer(&app, call(token, off_list)).await.1 {
+                violations.push(format!("{} {} as {who}", o.method.to_uppercase(), o.path));
+            }
+        }
+        // One control per first path segment: each costs a failed connection.
+        if controlled.insert(o.path.split('/').nth(4).map(str::to_string)) {
+            for (token, listed) in [(&organisation, OFFICE), (&system, PLATFORM_TEAM)] {
+                let (status, _) = answer(&app, call(token, listed)).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{} from {listed}", o.path);
+            }
+        }
+    }
+    assert!(walked > 200, "only {walked} admin operations were driven");
+    assert!(violations.is_empty(), "admin routes that do not judge the address:\n{}", violations.join("\n"));
+}
+
+/// Every router mounted under the admin prefix carries `admin_auth`, the layer
+/// that judges the address: a router the spec does not list is held here.
+#[test]
+fn every_router_under_the_admin_prefix_is_behind_admin_auth() {
+    let source = include_str!("main.rs");
+    let build = &source[source.find("fn build_app(").expect("build_app")..];
+    let mut mounted = 0;
+    for mount in build.split(".nest(\"/api/v1/admin").skip(1) {
+        let name = mount.split_once(", ").expect("a mount names its router").1;
+        let name = name.split(')').next().expect("a router");
+        let binding = build
+            .split_once(&format!("let {name} = "))
+            .unwrap_or_else(|| panic!("the router `{name}` is mounted under the admin prefix inline"))
+            .1;
+        let binding = &binding[..binding.find(";\n").expect("the binding ends")];
+        assert!(binding.contains("from_fn_with_state(state.clone(), admin_auth)"), "`{name}` is not behind admin_auth");
+        mounted += 1;
+    }
+    assert!(mounted >= 4, "only {mounted} admin mounts were found");
+}
+
+/// What must work from anywhere does, from an address on neither list: the
+/// portal and its API, the CLI, the OAuth surfaces, the public documents, the
+/// edge protocol and the probes. Signing out is open too.
+#[tokio::test]
+async fn nothing_outside_administration_judges_the_address() {
+    let app = listed_router();
+    let tenant = uuid::Uuid::new_v4();
+    let console = console_session(tenant);
+    let portal = crate::routes::portal_auth::generate_portal_jwt(&uuid::Uuid::new_v4(), "u@corp.test", tenant, chrono::Utc::now())
+        .expect("portal jwt");
+    let mut walked = 0;
+    for o in crate::api_conformance_tests::operations() {
+        if o.path.starts_with("/api/v1/admin/") || o.path == "/api/v1/auth/me" || o.path == "/api/v1/invites/{token}" {
+            continue;
+        }
+        walked += 1;
+        let req = request(&o.method.to_uppercase(), &crate::api_conformance_tests::concrete(&o.path));
+        let (_, refused) = answer(&app, relayed_from(with_bearer(req, &portal), ELSEWHERE)).await;
+        assert!(!refused, "{} {}", o.method, o.path);
+    }
+    assert!(walked > 60, "only {walked} operations were driven");
+
+    let sign_in = serde_json::json!({"email": "u@corp.test", "password": "pw", "tenant_slug": "acme"});
+    for req in [
+        post_json("/api/v1/portal/auth/login", sign_in, None),
+        post_json("/api/v1/auth/logout", serde_json::json!({}), Some(&console)),
+        with_bearer(request("GET", "/api/v1/portal/keys"), "ak-portal-key"),
+        request("GET", "/api/v1/tenants/acme/auth-info"),
+        request("GET", "/api/v1/auth/setup/status"),
+        request("GET", "/api/v1/mcp/oauth/acme/.well-known/oauth-authorization-server"),
+        request("GET", "/api/v1/mcp/oauth/acme/jwks.json"),
+        post_form("/api/v1/mcp/oauth/acme/token", "grant_type=refresh_token&client_id=c&refresh_token=r"),
+        request("GET", "/api/v1/cli/oauth/acme/.well-known/oauth-authorization-server"),
+        post_form("/api/v1/cli/oauth/acme/token", "grant_type=refresh_token&client_id=c&refresh_token=r"),
+        post_json("/api/v2/edge/sync", serde_json::json!({}), Some("edge-token")),
+        request("GET", "/health"),
+        request("GET", "/ready"),
+        request("GET", "/api/docs/openapi.json"),
+    ] {
+        let path = req.uri().path().to_string();
+        let (status, refused) = answer(&app, relayed_from(req, ELSEWHERE)).await;
+        assert!(!refused, "{path}");
+        assert_ne!(status, StatusCode::NOT_FOUND, "{path} is not mounted, so this proves nothing");
+    }
+}
+
+/// Every way into the console judges the address, by the list of the tenant it
+/// signs in to, before it asks the database anything: the dead pool answers the
+/// admitted call with an error, never the refusal.
+#[tokio::test]
+async fn every_console_sign_in_judges_the_callers_address() {
+    // The value `oidc_login_endpoints_require_the_service_secret` sets.
+    const SECRET: &str = "test-internal-service-secret";
+    // SAFETY: see that test; the value is the same.
+    unsafe {
+        std::env::set_var("INTERNAL_SERVICE_SECRET", SECRET);
+    }
+    let app = listed_router();
+    let login = |slug: &str| {
+        post_json(
+            "/api/v1/auth/login",
+            serde_json::json!({"email": "a@corp.test", "password": "pw", "tenant_slug": slug}),
+            None,
+        )
+    };
+    let begin = |slug: &str, plane: &str, return_to: Option<&str>| {
+        post_json(
+            "/api/v1/internal/oidc/begin",
+            serde_json::json!({
+                "tenant_slug": slug, "plane": plane, "return_to": return_to,
+                "redirect_uri": "https://ui.test/auth/oidc/callback",
+            }),
+            Some(SECRET),
+        )
+    };
+    let me = |tenant: uuid::Uuid| with_bearer(request("GET", "/api/v1/auth/me"), &console_session(tenant));
+    let system = crate::db::tenant::TenantId::SYSTEM.as_uuid();
+    let setup = || post_json("/api/v1/auth/setup", serde_json::json!({"email": "a@corp.test", "password": "long-enough"}), None);
+    // With no `tenant_slug`, a sign-in is the platform's.
+    let unnamed = || post_json("/api/v1/auth/login", serde_json::json!({"email": "a@corp.test", "password": "pw"}), None);
+
+    type Make<'a> = Box<dyn Fn() -> Request<Body> + 'a>;
+    let organisation: Vec<(&str, Make)> = vec![
+        ("password", Box::new(|| login("acme"))),
+        ("provider sign-in", Box::new(|| begin("acme", "admin", None))),
+        ("session check", Box::new(|| me(uuid::Uuid::new_v4()))),
+        ("invite", Box::new(|| request("GET", "/api/v1/invites/some-token"))),
+    ];
+    let platform: Vec<(&str, Make)> = vec![
+        ("password", Box::new(|| login("system"))),
+        ("password, no slug", Box::new(unnamed)),
+        ("provider sign-in", Box::new(|| begin("system", "admin", None))),
+        ("session check", Box::new(|| me(system))),
+        ("first-run setup", Box::new(setup)),
+    ];
+    for (cases, listed, off_list) in
+        [(&organisation, [OFFICE, "2001:db8::1"], PLATFORM_TEAM), (&platform, [PLATFORM_TEAM, "::ffff:198.51.100.10"], OFFICE)]
+    {
+        for (name, make) in cases {
+            for address in [off_list, ELSEWHERE, "unknown"] {
+                assert!(answer(&app, relayed_from(make(), address)).await.1, "{name} from {address}");
+            }
+            // The caller's own entry is left of the one the proxy wrote.
+            let forged = format!("{}, {ELSEWHERE}", listed[0]);
+            assert!(answer(&app, relayed_from(make(), &forged)).await.1, "{name} with a forged chain");
+            for address in listed {
+                assert!(!answer(&app, relayed_from(make(), address)).await.1, "{name} from {address}");
+            }
+            // Sent from inside the deployment: the provisioning step.
+            assert!(!answer(&app, make()).await.1, "{name} from inside");
+        }
+    }
+    // The portal plane of the same provider sign-in is open, `return_to` included.
+    for req in [begin("acme", "portal", None), begin("acme", "admin", Some("/portal/t/acme/home"))] {
+        assert!(!answer(&app, relayed_from(req, ELSEWHERE)).await.1);
+    }
+}
+
+/// The browser tier's header without its proof: a console that holds another
+/// secret. Its own address is not taken for its browser's.
+#[tokio::test]
+async fn an_unproven_browser_tier_administers_nothing_under_a_list() {
+    let app = listed_router();
+    let call = |tier: Option<&str>| {
+        let mut req = relayed_from(
+            with_bearer(request("GET", "/api/v1/admin/users"), &console_session(uuid::Uuid::new_v4())),
+            OFFICE,
+        );
+        if let Some(value) = tier {
+            req.headers_mut()
+                .insert(crate::middleware::ip_rate_limit::BROWSER_TIER_HEADER, value.parse().expect("header value"));
+        }
+        req
+    };
+    assert!(answer(&app, call(Some("unproven"))).await.1);
+    assert!(!answer(&app, call(None)).await.1, "control: the same address on a direct call");
 }

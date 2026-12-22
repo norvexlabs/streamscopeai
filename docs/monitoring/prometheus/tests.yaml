@@ -990,3 +990,31 @@ tests:
               description: "The slowest 5 % of the requests the dispatch gate sent upstream waited more than 30 seconds for a free slot, for 15 minutes: the capacity in front of the models is the bottleneck."
               runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedispatchwaithigh"
               summary: "Requests on gw-1:9464 wait 52.5s for capacity (p95)"
+  - name: "guardrail checks"
+    interval: 1m
+    input_series:
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-1:9464\",outcome=\"read\"}"
+        values: "0+8x40"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-1:9464\",outcome=\"unread\"}"
+        values: "0+2x40"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-2:9464\",outcome=\"read\"}"
+        values: "0+19x40"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-2:9464\",outcome=\"unread\"}"
+        values: "0+1x40"
+      - series: "streamscope_proxy_guardrail_scan_seconds_count{job=\"gw\",instance=\"gw-3:9464\",outcome=\"read\"}"
+        values: "0+10x40"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: StreamscopeGuardrailScansUnread
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: StreamscopeGuardrailScansUnread
+        exp_alerts:
+          - exp_labels:
+              instance: "gw-1:9464"
+              job: "gw"
+              severity: "warning"
+            exp_annotations:
+              description: "The prompt-injection classifier fails or does not answer in time: messages go to the model unchecked, or are withheld where a guardrail profile says so."
+              runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeguardrailscansunread"
+              summary: "20% of guardrail checks on gw-1:9464 not completed"

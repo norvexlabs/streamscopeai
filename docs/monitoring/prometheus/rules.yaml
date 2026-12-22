@@ -258,6 +258,19 @@ groups:
           summary: "Requests on {{ $labels.instance }} wait {{ $value | humanizeDuration }} for capacity (p95)"
           description: "The slowest 5 % of the requests the dispatch gate sent upstream waited more than 30 seconds for a free slot, for 15 minutes: the capacity in front of the models is the bottleneck."
           runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopedispatchwaithigh"
+      - alert: "StreamscopeGuardrailScansUnread"
+        expr: |-
+          sum by (job, instance) (rate(streamscope_proxy_guardrail_scan_seconds_count{outcome="unread"}[5m]))
+          /
+          sum by (job, instance) (rate(streamscope_proxy_guardrail_scan_seconds_count[5m]))
+          > 0.1
+        for: "10m"
+        labels:
+          severity: "warning"
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of guardrail checks on {{ $labels.instance }} not completed"
+          description: "The prompt-injection classifier fails or does not answer in time: messages go to the model unchecked, or are withheld where a guardrail profile says so."
+          runbook_url: "https://github.com/norvexlabs/streamscopeai/blob/main/docs/OPERATOR_GUIDE.md#streamscopeguardrailscansunread"
       - alert: "StreamscopeEngineQuiet"
         expr: "max by (job, instance) (streamscope_proxy_engine_quiet_endpoints) > 0"
         for: "10m"

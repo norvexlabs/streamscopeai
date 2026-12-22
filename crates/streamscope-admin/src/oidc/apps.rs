@@ -170,6 +170,8 @@ pub struct AppRow {
     pub service_account_user_id: Option<Uuid>,
     pub sa_email: Option<String>,
     pub sa_display_name: Option<String>,
+    /// The workspace whose manager made the service account in the portal.
+    pub sa_made_in_workspace_id: Option<Uuid>,
     /// Whether the service account can be one: active, a service account, and a
     /// member of the workspace.
     pub sa_usable: bool,
@@ -181,6 +183,7 @@ pub struct AppRow {
 pub const APP_SELECT: &str = "SELECT a.id, a.workspace_id, w.name AS workspace_name, w.role AS workspace_role, a.name, \
      a.client_id, a.audience_name, a.mode, a.required_role, a.add_people, a.enabled, a.service_account_user_id, \
      u.email AS sa_email, u.display_name AS sa_display_name, \
+     u.made_in_workspace_id AS sa_made_in_workspace_id, \
      COALESCE(u.is_active AND u.auth_source = 'service', false) AND EXISTS ( \
          SELECT 1 FROM workspace_members m WHERE m.tenant_id = a.tenant_id AND m.workspace_id = a.workspace_id \
            AND m.user_id = a.service_account_user_id) AS sa_usable, \

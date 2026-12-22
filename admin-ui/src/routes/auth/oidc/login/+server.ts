@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { beginLogin } from '#lib/server/oidc-client.js';
 import { cookiesAreSecure } from '#lib/server/cookie-security.js';
 import { ORIGIN } from '#lib/server/origin.js';
-import { oidcRedirectUri } from '#lib/oidc-urls.js';
+import { loginPath, oidcRedirectUri } from '#lib/oidc-urls.js';
 
 /**
  * GET /auth/oidc/login?tenant=<slug>[&plane=portal][&prompt=…][&return_to=/portal/…]
@@ -36,6 +36,10 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
       status: 503,
       headers: { 'Retry-After': '5' },
     });
+  }
+  if (begun === 'address_refused') {
+    // The portal's sign-in is open from anywhere, so this is the console's.
+    redirect(303, `${loginPath('admin', encodeURIComponent(tenantSlug))}?error=address_refused`);
   }
   if (!begun) {
     return new Response('OIDC not configured for this tenant', { status: 501 });

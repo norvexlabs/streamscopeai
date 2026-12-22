@@ -91,8 +91,8 @@
     <div class="space-y-3 text-sm" data-testid="mcp-inputs-form">
       <p class="text-xs text-(--text-secondary)">{m.portal_mcp_inputs_intro({ name: item.upstream_name })}</p>
       {#each item.inputs as input (input.id)}
-        {@const isCleared = cleared.has(input.id)}
-        {@const keepsBlank = input.filled && (input.is_secret || input.value == null)}
+        {const isCleared = $derived(cleared.has(input.id))}
+        {const keepsBlank = $derived(input.filled && (input.is_secret || input.value == null))}
         <div class="space-y-1" data-testid="mcp-input" data-input-id={input.id}>
           <div class="flex items-center gap-2">
             <span class="text-xs font-mono text-(--text-primary)">{input.id}</span>

@@ -72,6 +72,9 @@ pub struct SseDecoder {
     /// so a frame arriving in N chunks is scanned once rather than N times.
     /// Reset whenever a frame is consumed.
     scanned: usize,
+    /// Whether the stream's start was read: a byte order mark there is no part of
+    /// its first line.
+    started: bool,
 }
 
 impl SseDecoder {
@@ -80,7 +83,7 @@ impl SseDecoder {
     }
 
     pub fn with_max_frame_bytes(max_frame_bytes: usize) -> Self {
-        Self { max_frame_bytes, scanned: 0 }
+        Self { max_frame_bytes, scanned: 0, started: false }
     }
 }
 
@@ -108,14 +111,25 @@ impl Decoder for SseDecoder {
     type Error = SseCodecError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<SseEvent>, SseCodecError> {
-        // Look for double newline boundary (end of SSE event). The search
-        // resumes where the last one stopped — rewound far enough to catch a
-        // boundary straddling the join — so a frame delivered in N chunks costs
-        // one pass over its bytes, not N.
-        let boundary = find_event_boundary(src, self.scanned.saturating_sub(3));
-        let boundary = match boundary {
-            Some(pos) => pos,
-            None => {
+        const BOM: &[u8] = b"\xEF\xBB\xBF";
+        if !self.started {
+            if BOM.starts_with(src) {
+                // Too few bytes yet to tell.
+                return Ok(None);
+            }
+            if src.starts_with(BOM) {
+                src.advance(BOM.len());
+            }
+            self.started = true;
+        }
+        // A loop, never a call per frame: the sender chooses how many frames
+        // without an event (keep-alives) one chunk holds.
+        loop {
+            // Look for the blank line that ends an event. The search resumes where
+            // the last one stopped — rewound far enough to catch a boundary
+            // straddling the join — so a frame delivered in N chunks costs one pass
+            // over its bytes, not N.
+            let Some(boundary) = find_event_boundary(src, self.scanned.saturating_sub(3)) else {
                 if src.len() > self.max_frame_bytes {
                     return Err(SseCodecError::FrameTooLarge {
                         limit_bytes: self.max_frame_bytes,
@@ -123,47 +137,19 @@ impl Decoder for SseDecoder {
                 }
                 self.scanned = src.len();
                 return Ok(None); // need more data
+            };
+
+            self.scanned = 0;
+            let event_bytes = src.split_to(boundary);
+            // Consume the blank line.
+            while !src.is_empty() && (src[0] == b'\n' || src[0] == b'\r') {
+                src.advance(1);
             }
-        };
-
-        // Extract the event block.
-        self.scanned = 0;
-        let event_bytes = src.split_to(boundary);
-        // Consume the double newline.
-        while !src.is_empty() && (src[0] == b'\n' || src[0] == b'\r') {
-            src.advance(1);
-        }
-
-        let event_str =
-            std::str::from_utf8(&event_bytes).map_err(|_| SseCodecError::InvalidUtf8)?;
-
-        let mut event_type = None;
-        let mut data_lines = Vec::new();
-        let mut id = None;
-
-        for line in event_str.lines() {
-            if let Some(value) = line.strip_prefix("event:") {
-                event_type = Some(value.trim().to_string());
-            } else if let Some(value) = line.strip_prefix("data:") {
-                data_lines.push(value.trim_start_matches(' ').to_string());
-            } else if let Some(value) = line.strip_prefix("id:") {
-                id = Some(value.trim().to_string());
+            let event_str = std::str::from_utf8(&event_bytes).map_err(|_| SseCodecError::InvalidUtf8)?;
+            if let Some(event) = read_event(event_str) {
+                return Ok(Some(event));
             }
-            // Ignore comments (lines starting with ':') and unknown fields.
         }
-
-        if data_lines.is_empty() && event_type.is_none() {
-            // Empty event (e.g., keep-alive), skip and try next.
-            return self.decode(src);
-        }
-
-        let data = data_lines.join("\n");
-
-        Ok(Some(SseEvent {
-            event_type,
-            data,
-            id,
-        }))
     }
 
     fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<SseEvent>, SseCodecError> {
@@ -183,52 +169,50 @@ impl Decoder for SseDecoder {
         let event_str =
             std::str::from_utf8(&event_bytes).map_err(|_| SseCodecError::InvalidUtf8)?;
 
-        let trimmed = event_str.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-
-        let mut event_type = None;
-        let mut data_lines = Vec::new();
-        let mut id = None;
-
-        for line in trimmed.lines() {
-            if let Some(value) = line.strip_prefix("event:") {
-                event_type = Some(value.trim().to_string());
-            } else if let Some(value) = line.strip_prefix("data:") {
-                data_lines.push(value.trim_start_matches(' ').to_string());
-            } else if let Some(value) = line.strip_prefix("id:") {
-                id = Some(value.trim().to_string());
-            }
-        }
-
-        if data_lines.is_empty() && event_type.is_none() {
-            return Ok(None);
-        }
-
-        let data = data_lines.join("\n");
-
-        Ok(Some(SseEvent {
-            event_type,
-            data,
-            id,
-        }))
+        Ok(read_event(event_str.trim()))
     }
 }
 
-/// Find the position of a double newline boundary in the buffer.
+/// One frame's event; `None` for a frame that holds none (a keep-alive comment,
+/// unknown fields).
+fn read_event(frame: &str) -> Option<SseEvent> {
+    let mut event_type = None;
+    let mut data_lines = Vec::new();
+    let mut id = None;
+    for line in lines(frame) {
+        if let Some(value) = line.strip_prefix("event:") {
+            event_type = Some(value.trim().to_string());
+        } else if let Some(value) = line.strip_prefix("data:") {
+            data_lines.push(value.trim_start_matches(' '));
+        } else if let Some(value) = line.strip_prefix("id:") {
+            id = Some(value.trim().to_string());
+        }
+    }
+    if data_lines.is_empty() && event_type.is_none() {
+        return None;
+    }
+    Some(SseEvent { event_type, data: data_lines.join("\n"), id })
+}
+
+/// The lines of a frame, each ended as the SSE format ends one: `\r\n`, `\n` or a
+/// lone `\r`. A reader that misses the last takes a `data` line for the end of a
+/// comment, which the client reads.
+fn lines(frame: &str) -> impl Iterator<Item = &str> {
+    frame.split('\n').flat_map(|l| l.strip_suffix('\r').unwrap_or(l).split('\r'))
+}
+
+/// Where the blank line that ends an event begins: a line end (`\r\n`, `\n` or
+/// `\r`) followed by another.
 fn find_event_boundary(src: &BytesMut, from: usize) -> Option<usize> {
     let bytes = &src[..];
-    for i in from..bytes.len().saturating_sub(1) {
-        if bytes[i] == b'\n' && bytes[i + 1] == b'\n' {
-            return Some(i);
-        }
-        if bytes[i] == b'\r' && i + 3 <= bytes.len() && bytes[i + 1] == b'\n'
-            && bytes[i + 2] == b'\r' && i + 3 < bytes.len() && bytes[i + 3] == b'\n' {
-                return Some(i);
-            }
-    }
-    None
+    let ends_line = |i: usize| matches!(bytes.get(i), Some(b'\n' | b'\r'));
+    (from..bytes.len().saturating_sub(1)).find(|&i| match bytes[i] {
+        b'\n' => ends_line(i + 1),
+        // `\r\n` is one line end, not two.
+        b'\r' if bytes[i + 1] == b'\n' => ends_line(i + 2),
+        b'\r' => ends_line(i + 1),
+        _ => false,
+    })
 }
 
 /// Encodes `SseEvent` items back into SSE wire format.
@@ -2159,6 +2143,72 @@ mod tests {
     /// nothing until it finds `\n\n`, so an upstream that streams bytes without
     /// one grows the reassembly buffer without limit. Reached only through a
     /// streaming read, which is why the body-cap lint cannot flag it.
+    /// What the sender chooses: how many frames hold no event. The stack of a
+    /// worker thread is 2 MiB, and an overflow ends the process.
+    #[test]
+    fn a_long_run_of_empty_frames_is_skipped_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut buf = BytesMut::from(":\n\n".repeat(500_000).as_str());
+                buf.extend_from_slice(b"data: last\n\n");
+                let event = SseDecoder::new().decode(&mut buf).expect("decodes").expect("an event");
+                assert_eq!(event.data, "last");
+            })
+            .expect("spawn")
+            .join()
+            .expect("no overflow");
+    }
+
+    #[test]
+    fn a_byte_order_mark_at_the_start_is_no_part_of_the_first_line() {
+        for wire in ["\u{feff}data: a\n\n", "data: a\n\n"] {
+            let mut buf = BytesMut::new();
+            let mut decoder = SseDecoder::new();
+            let mut got = Vec::new();
+            for byte in wire.bytes() {
+                buf.extend_from_slice(&[byte]);
+                while let Some(e) = decoder.decode(&mut buf).expect("decodes") {
+                    got.push(e.data);
+                }
+            }
+            assert_eq!(got, ["a"], "{wire:?}");
+        }
+        let mut later = BytesMut::from("data: a\n\n\u{feff}data: b\n\n");
+        let mut decoder = SseDecoder::new();
+        assert_eq!(decoder.decode(&mut later).expect("decodes").expect("event").data, "a");
+        assert!(decoder.decode(&mut later).expect("decodes").is_none(), "only at the start");
+    }
+
+    /// Every line end of the format, in one chunk and byte by byte.
+    #[test]
+    fn a_line_ends_at_every_line_end_of_the_format() {
+        for (wire, want) in [
+            (": x\rdata: a\n\n", vec!["a"]),
+            ("data: a\r\rdata: b\r\r", vec!["a", "b"]),
+            ("data: a\r\n\r\ndata: b\n\n", vec!["a", "b"]),
+            ("data: a\n\r\ndata: b\r\n\n", vec!["a", "b"]),
+            ("data: a\r\ndata: b\r\n\r\n", vec!["a\nb"]),
+            ("event: e\rdata: a\n\n", vec!["a"]),
+        ] {
+            let mut whole = BytesMut::from(wire);
+            let mut decoder = SseDecoder::new();
+            let mut got = Vec::new();
+            while let Some(e) = decoder.decode(&mut whole).expect("decodes") {
+                got.push(e.data);
+            }
+            assert_eq!(got, want, "{wire:?}");
+            let (mut buf, mut decoder, mut got) = (BytesMut::new(), SseDecoder::new(), Vec::new());
+            for byte in wire.bytes() {
+                buf.extend_from_slice(&[byte]);
+                while let Some(e) = decoder.decode(&mut buf).expect("decodes") {
+                    got.push(e.data);
+                }
+            }
+            assert_eq!(got, want, "{wire:?} byte by byte");
+        }
+    }
+
     #[test]
     fn refuses_a_frame_that_never_ends() {
         let mut decoder = SseDecoder::with_max_frame_bytes(64);

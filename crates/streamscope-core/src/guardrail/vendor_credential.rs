@@ -169,7 +169,7 @@ fn open_inner(stored: Option<&Value>, key: Option<&[u8; 32]>, backend: &Guardrai
 /// credential.
 fn protocol_token(p: ClassifierProtocol) -> Option<&'static str> {
     match p {
-        ClassifierProtocol::HfTextClassification | ClassifierProtocol::OpenaiModerations => None,
+        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => None,
         ClassifierProtocol::LakeraGuard => Some("lakera_guard"),
         ClassifierProtocol::AzurePromptShields => Some("azure_prompt_shields"),
         ClassifierProtocol::GoogleModelArmor => Some("google_model_armor"),
@@ -201,7 +201,7 @@ pub fn parse_input(protocol: ClassifierProtocol, input: &Value) -> Result<Vendor
         }
     };
     match protocol {
-        ClassifierProtocol::HfTextClassification | ClassifierProtocol::OpenaiModerations => {
+        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => {
             Err("this classifier protocol takes no credential")
         }
         ClassifierProtocol::GoogleModelArmor => {
@@ -282,7 +282,7 @@ mod tests {
         let moved = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::LakeraGuard, "https://attacker.example/v2/guard"));
         assert_eq!(moved.get().unwrap_err(), CredentialMiss::OtherEndpoint);
         // Same host, another protocol (a PATCH of `protocol` alone).
-        let other = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::HfTextClassification, url));
+        let other = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::GuardrailCheck, url));
         assert_eq!(other.get().unwrap_err(), CredentialMiss::OtherEndpoint);
         let other_vendor = VendorCredential::open(Some(&row), Some(&K), &backend(ClassifierProtocol::AwsBedrockGuardrails, url));
         assert_eq!(other_vendor.get().unwrap_err(), CredentialMiss::OtherEndpoint);
@@ -321,7 +321,7 @@ mod tests {
             (ClassifierProtocol::LakeraGuard, json!({ "api_key": 12345 })),
             (ClassifierProtocol::LakeraGuard, json!(secret)),
             (ClassifierProtocol::GoogleModelArmor, json!({ "service_account_json": secret })),
-            (ClassifierProtocol::HfTextClassification, json!({ "api_key": secret })),
+            (ClassifierProtocol::GuardrailCheck, json!({ "api_key": secret })),
         ] {
             let e = parse_input(p, &input).unwrap_err();
             assert!(!e.contains("sk live") && !e.contains("12345"), "{e}");

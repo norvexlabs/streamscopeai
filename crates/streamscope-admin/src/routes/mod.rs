@@ -1056,6 +1056,10 @@ pub enum ApiErrorCode {
     A2aAgentChanged,
     /// No app with that id in this organisation. Append-only.
     OidcAppNotFound,
+    /// Administration is not accepted from the caller's network address (the
+    /// operator's `ADMIN_ALLOW` or `SYSTEM_ALLOW`). Says nothing about the
+    /// credential or the account, and ends no session. Append-only.
+    AdminAddressRefused,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.

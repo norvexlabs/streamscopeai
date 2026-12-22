@@ -198,7 +198,7 @@
       <span>Expires {formatDate(item.expires_at)}</span>
     {/snippet}
     {#snippet trailing(item)}
-      {@const countdown = expiryCountdown(item.expires_at)}
+      {const countdown = $derived(expiryCountdown(item.expires_at))}
       <span class="text-sm font-mono tabular-nums shrink-0" style="color: {countdown.color}">{countdown.text}</span>
     {/snippet}
   </KeyListPanel>

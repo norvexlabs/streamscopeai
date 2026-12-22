@@ -879,7 +879,7 @@
                 </tr></thead>
                 <tbody>
                   {#each members as m (m.user_id)}
-                    {@const exception = memberException(m.user_id)}
+                    {const exception = $derived(memberException(m.user_id))}
                     <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
                       <td class="px-6 py-3 text-(--text-primary)">
                         <!-- Expanding a member is how you find out why they
@@ -1108,7 +1108,7 @@
           <!-- The pool, member default and exceptions need the limits read; the
                sections below them do not, and stay usable if it failed. -->
           {#if limits}
-          {@const l = limits}
+          {const l = $derived(limits)}
           <!-- Workspace pool: shared by all members -->
           <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-4" data-testid="limits-pool">
             <div class="flex items-baseline justify-between">
@@ -1243,14 +1243,14 @@
                   </tr></thead>
                   <tbody>
                     {#each overrides as o (o.user_id)}
-                      {@const cells = [
+                      {const cells = $derived([
                         cell(o.requests_per_minute, l.member_defaults.requests_per_minute, count),
                         cell(o.requests_per_minute_mcp, l.member_defaults.requests_per_minute_mcp, count),
                         cell(o.requests_per_minute_a2a, l.member_defaults.requests_per_minute_a2a, count),
                         cell(o.tokens_per_minute, l.member_defaults.tokens_per_minute, formatTokens),
                         cell(o.daily_budget, l.member_defaults.daily_budget, money),
                         cell(o.monthly_budget, l.member_defaults.monthly_budget, money),
-                      ]}
+                      ])}
                       <tr class="border-b border-(--border) last:border-0">
                         <td class="px-3 py-2 text-(--text-primary)">
                           {memberEmail(o.user_id)}{#if o.budget_mode === 'alert_only'} <TagBadge color="amber">alert only</TagBadge>{/if}

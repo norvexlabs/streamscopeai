@@ -326,12 +326,11 @@
 
 <svelte:window onpointerdown={onWindowDown} onresize={() => open && place()} onscrollcapture={onScroll} />
 
-<div class="ss {fluid ? 'w-full' : 'inline-grid'} {cls}" class:bare={variant === 'bare'} class:off={disabled}>
+<div class={['ss', fluid ? 'w-full' : 'inline-grid', cls, { bare: variant === 'bare', off: disabled }]}>
   <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
   <div
     bind:this={control}
-    class="ss-control"
-    class:open
+    class={['ss-control', { open }]}
     aria-hidden="true"
     title={rest.title ?? undefined}
     onpointerdown={onControlDown}
@@ -368,10 +367,7 @@
       {:else}
         <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
         <div
-          class="ss-option"
-          class:selected={row.index === selectedIndex}
-          class:active={row.index === active}
-          class:disabled={row.disabled}
+          class={['ss-option', { selected: row.index === selectedIndex, active: row.index === active, disabled: row.disabled }]}
           data-index={row.index}
           title={row.title || undefined}
           onpointerenter={() => !row.disabled && (active = row.index)}

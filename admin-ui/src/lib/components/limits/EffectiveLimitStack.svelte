@@ -52,7 +52,7 @@
     <p class="text-sm text-(--text-secondary)">{m.limits_none()}</p>
   {:else}
     {#each stack.layers as layer (layer.bucket + (layer.key_id ?? ''))}
-      {@const binding = layer.binding}
+      {const binding = $derived(layer.binding)}
       <div class="rounded-lg border px-3 py-2.5 space-y-2 {binding ? 'border-(--warning-border) bg-(--warning-bg)' : 'border-(--border)'}">
         <div class="flex items-center gap-2 text-sm">
           <span class="font-medium text-(--text-primary)">{bucketLabel(layer)}</span>

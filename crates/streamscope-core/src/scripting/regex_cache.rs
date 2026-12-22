@@ -1,15 +1,13 @@
 //! Bounded compiled-regex cache shared by transform-engine consumers.
 //!
-//! Compiling a `regex::Regex` is expensive; both the `trigger_regex` fast-find
-//! gate (`execute_chain` / `execute_response_chain`) and the `redact_pattern`
-//! Rhai builtin would otherwise recompile the same pattern on every call. This
-//! caches compiled regexes keyed by their source string.
+//! Compiling a `regex::Regex` is expensive, and a program's `trigger_regex` is
+//! matched on every request and block it may run on. This caches compiled
+//! regexes keyed by their source string.
 //!
 //! Invariant: a pattern that fails to compile is cached as a **never-match**
 //! sentinel and a warning is logged once (at first sight). Callers therefore
 //! never see a compile error — an invalid trigger degrades to "no match" (the
-//! script is skipped) and an invalid `redact_pattern` degrades to "no
-//! replacement", never a panic and never an unbounded recompile loop.
+//! script is skipped), never a panic and never an unbounded recompile loop.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};

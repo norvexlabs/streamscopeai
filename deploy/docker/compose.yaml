@@ -122,6 +122,10 @@ services:
       HEADER_AUTH_TENANT_SLUG: "${HEADER_AUTH_TENANT_SLUG:-}"
       HEADER_AUTH_TRUST_TENANT_HEADER: "${HEADER_AUTH_TRUST_TENANT_HEADER:-false}"
       ALLOW_OIDC_CLAIM_EXCHANGE: "${ALLOW_OIDC_CLAIM_EXCHANGE:-false}"
+      # Where organisations and the platform may be administered from. Unset is
+      # every address; admin-api refuses to start on a list it cannot read.
+      ADMIN_ALLOW: "${ADMIN_ALLOW:-0.0.0.0/0, ::/0}"
+      SYSTEM_ALLOW: "${SYSTEM_ALLOW:-0.0.0.0/0, ::/0}"
       API_DOCS_PUBLIC: "${API_DOCS_PUBLIC:-true}"
       RUST_LOG: "${RUST_LOG:-streamscope_admin=info,streamscope=info}"
     volumes:

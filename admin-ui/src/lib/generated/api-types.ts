@@ -3834,11 +3834,10 @@ export interface paths {
         put?: never;
         /**
          * Test the tenant's classifier the way the guardrail calls it: the same
-         *     SSRF-guarded client, a fresh read of what the endpoint says it accepts, the
-         *     same label check and window sizing, and one request scoring a benign and an
-         *     injection sample with the default profile's threshold. It changes no
-         *     setting; it refreshes the gateway's cached description of the endpoint, and
-         *     as a POST it is audited like any other action.
+         *     SSRF-guarded client and the same request, scoring a benign and an injection
+         *     sample with the default profile's threshold, then timing 8 KB of text (not
+         *     sent to a hosted classifier). It changes no setting, and as a POST it is
+         *     audited like any other action.
          */
         post: operations["test_guardrail_classifier"];
         delete?: never;
@@ -4896,7 +4895,7 @@ export interface paths {
          *     after losing a device needs. Other tenants' sessions for the same person live
          *     in their own `admin_accounts` rows and are untouched.
          *
-         *     Requires a live session: `validate_session_token` refuses a token that a
+         *     Requires a live session: `check_session_against_db` refuses a token that a
          *     previous sign-out already revoked, so a repeat call answers 401 rather than
          *     re-stamping the watermark. That refusal is the point — a re-stamp moves the
          *     watermark forward and would take out any session established since, turning
@@ -7211,7 +7210,7 @@ export interface components {
          *     never on the message.
          * @enum {string}
          */
-        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found";
+        ApiErrorCode: "tenant_not_found" | "tenant_slug_taken" | "tenant_inactive" | "tenant_system_immutable" | "invalid_credentials" | "session_expired" | "missing_auth_header" | "auth_mode_mismatch" | "oidc_email_claim_missing" | "oidc_email_not_verified" | "oidc_exchange_failed" | "oidc_not_configured" | "permission_denied" | "super_admin_required" | "domain_not_allowed" | "read_only_account" | "system_tenant_forbidden" | "user_not_found" | "user_email_taken" | "user_inactive" | "key_not_found" | "key_already_revoked" | "key_name_taken" | "server_not_found" | "downstream_not_found" | "downstream_slug_taken" | "model_not_found" | "route_not_found" | "route_alias_taken" | "route_default_tag_conflict" | "upstream_unreachable" | "upstream_credential_rejected" | "upstream_timeout" | "capability_unsupported" | "upstream_url_missing" | "builtin_provider_protected" | "catalog_entry_not_found" | "catalog_entry_taken" | "route_policy_not_found" | "transform_not_found" | "transform_validation_failed" | "suggestion_not_found" | "snippet_not_found" | "expert_not_found" | "agent_unavailable" | "session_not_found" | "audit_record_not_found" | "media_blob_not_found" | "edge_node_not_found" | "appliance_unavailable" | "host_daemon_error" | "host_daemon_bad_response" | "appliance_network_invalid" | "appliance_network_change_pending" | "appliance_rollback_unservable" | "appliance_refused" | "appliance_request_invalid" | "appliance_backup_unreachable" | "host_daemon_unreachable" | "host_daemon_refused" | "account_not_found" | "access_grant_not_found" | "cannot_delete_self" | "last_admin_account" | "invite_not_found" | "invite_expired" | "invite_already_used" | "rate_limit_exceeded" | "budget_exceeded" | "validation_failed" | "duplicate_resource" | "payload_too_large" | "setting_invalid" | "maintenance_in_progress" | "migration_failed" | "not_implemented" | "internal_error" | "auth_mode_invalid" | "oidc_issuer_requires_https" | "oidc_issuer_url_required" | "oidc_issuer_url_invalid" | "oidc_issuer_ssrf_blocked" | "password_login_disabled" | "password_too_short" | "tenant_slug_invalid" | "api_format_invalid" | "transport_invalid" | "reasoning_effort_invalid" | "route_path_pattern_invalid" | "preset_not_found" | "preset_name_taken" | "preset_settings_invalid" | "preset_default_undeletable" | "transform_phase_invalid" | "transform_scope_invalid" | "transform_script_too_large" | "transform_script_compile_error" | "transform_test_context_invalid" | "transform_trigger_invalid" | "transform_span_mode_needs_trigger" | "suggestion_status_invalid" | "suggestion_rule_invalid" | "price_negative" | "media_blob_type_invalid" | "invite_email_mismatch" | "group_role_invalid" | "tool_risk_rule_not_found" | "tool_risk_rule_id_collision" | "tool_risk_rule_id_invalid" | "tool_risk_rule_regex_invalid" | "tool_risk_rule_risk_invalid" | "tool_risk_rule_action_invalid" | "tool_risk_rule_scope_invalid" | "tool_risk_rule_target_invalid" | "tool_risk_config_read_only" | "tool_field_profile_not_found" | "tool_field_profile_id_collision" | "tool_field_profile_id_invalid" | "tool_field_profile_invalid" | "tool_field_profile_app_mcp_exclusive" | "tool_field_profile_server_type_exclusive" | "tool_field_profile_normalizer_invalid" | "time_window_conflict" | "time_window_invalid" | "mcp_catalog_entry_not_found" | "mcp_catalog_credential_required" | "mcp_catalog_adopt_failed" | "mcp_catalog_entry_invalid" | "mcp_catalog_source_name_taken" | "mcp_upstream_server_not_found" | "mcp_upstream_server_name_taken" | "mcp_virtual_server_not_found" | "mcp_virtual_server_slug_invalid" | "mcp_virtual_server_slug_taken" | "mcp_virtual_route_not_found" | "mcp_route_prefix_invalid" | "mcp_route_prefix_taken" | "mcp_upstream_credential_required" | "mcp_upstream_credential_not_allowed" | "mcp_upstream_oauth_client_incomplete" | "mcp_upstream_oauth_client_not_allowed" | "mcp_upstream_oauth_discovery_failed" | "mcp_upstream_dcr_unsupported" | "mcp_upstream_dcr_failed" | "mcp_upstream_not_per_user_oauth" | "mcp_pending_authorization_invalid" | "mcp_user_credential_not_found" | "a2a_agent_not_found" | "a2a_agent_slug_invalid" | "a2a_agent_slug_taken" | "a2a_agent_card_invalid" | "a2a_agent_card_rejected" | "a2a_credential_required" | "a2a_credential_not_allowed" | "workspace_not_found" | "workspace_membership_required" | "workspace_manager_required" | "workspace_slug_taken" | "member_defaults_not_allowed" | "member_limit_self_edit_forbidden" | "member_limit_manager_edit_forbidden" | "workspace_default_protected" | "workspace_agent_protected" | "workspace_inline_ai_protected" | "profile_not_found" | "profile_slug_taken" | "profile_name_taken" | "profile_default_protected" | "profile_kind_invalid" | "mcp_key_multi_upstream" | "mcp_upstream_server_built_in_protected" | "mcp_upstream_server_in_use" | "mcp_upstream_auth_mode_locked" | "mcp_oauth_client_not_found" | "mcp_oauth_client_id_taken" | "mcp_oauth_redirect_uri_mismatch" | "mcp_oauth_invalid_challenge_method" | "mcp_oauth_invalid_grant" | "mcp_oauth_invalid_verifier" | "mcp_oauth_invalid_resource" | "mcp_oauth_token_not_found" | "cli_session_not_found" | "mcp_oauth_slug_collision" | "mcp_oauth_redirect_uri_invalid" | "mcp_oauth_dcr_invalid_request" | "mcp_oauth_dcr_cap_reached" | "mcp_oauth_cimd_fetch_failed" | "mcp_oauth_cimd_invalid_metadata" | "mcp_sampling_misconfigured" | "client_profile_not_found" | "client_profile_not_compatible" | "client_profile_template_invalid" | "client_profile_id_exists" | "client_profile_key_unreachable" | "proxy_public_url_unset" | "admin_public_url_unset" | "api_public_url_unset" | "public_url_invalid" | "setting_not_meaningful_for_system" | "web_backend_unconfigured" | "web_test_failed" | "provision_scope_forbidden" | "sign_in_too_old" | "run_key_parent_refused" | "run_key_sandbox_refused" | "oauth_client_not_found" | "oauth_invalid_challenge_method" | "oauth_redirect_uri_invalid" | "oauth_redirect_uri_mismatch" | "oauth_invalid_grant" | "oauth_invalid_verifier" | "cli_artifact_unavailable" | "oauth_authorization_pending" | "oauth_slow_down" | "oauth_access_denied" | "oauth_expired_token" | "cache_preset_not_found" | "cache_preset_name_taken" | "endpoint_not_found" | "endpoint_url_taken" | "endpoint_last_enabled" | "endpoints_unsupported" | "endpoint_invalid" | "qos_class_not_found" | "qos_class_name_taken" | "qos_class_in_use" | "qos_class_default_protected" | "qos_class_not_entitled" | "qos_class_star_taken" | "edge_token_invalid" | "edge_sync_not_ready" | "edge_node_name_taken" | "edge_blob_refused" | "edge_blob_uploads_busy" | "api_route_not_found" | "method_not_allowed" | "unsupported_media_type" | "request_refused" | "server_misconfigured" | "oidc_identity_conflict" | "account_email_taken" | "downstream_name_taken" | "server_name_taken" | "route_policy_taken" | "transform_name_taken" | "expert_axis_taken" | "tenant_seeding_incomplete" | "emergency_invite_active" | "invite_unusable" | "setup_already_completed" | "suggestion_changed" | "oidc_provider_unreachable" | "sort_unsupported_with_search" | "egress_refused" | "egress_entry_invalid" | "request_body_incomplete" | "client_disabled" | "destination_list_not_found" | "destination_list_name_taken" | "destination_entry_invalid" | "destination_list_in_use" | "appliance_operator_only" | "page_too_deep" | "search_term_too_short" | "judge_model_not_granted" | "mcp_remote_invalid" | "mcp_input_locked" | "mcp_input_unknown" | "mcp_input_required" | "mcp_client_header_collision" | "mcp_input_reserved" | "mcp_oauth_client_authorization" | "profile_choice_unsupported" | "profile_default_changed" | "mcp_local_server_not_found" | "mcp_local_server_slug_taken" | "mcp_local_server_invalid" | "mcp_server_slug_clash" | "mcp_local_server_workspace_ineligible" | "mcp_local_server_slug_immutable" | "portal_page_hidden" | "sandbox_default_image_invalid" | "top_level_unsupported_with_search" | "web_credential_required" | "invalid_loop_guard" | "loop_guard_not_allowed" | "sort_unsupported_for_kind" | "sort_needs_window" | "destination_list_handle_taken" | "destination_list_handle_invalid" | "destination_internet_not_for_web" | "network_preset_invalid" | "network_preset_name_taken" | "passthrough_server_off" | "session_export_too_large" | "portal_export_disabled" | "session_export_busy" | "export_destination_not_found" | "export_destination_name_taken" | "export_rule_invalid" | "export_not_offered" | "export_send_failed" | "export_request_has_no_session" | "export_delivery_not_found" | "cli_upgrade_required" | "media_range_not_satisfiable" | "sign_in_route_refused" | "idp_connection_not_found" | "idp_connection_taken" | "idp_provider_unsupported" | "idp_issuer_invalid" | "idp_issuer_own_origin" | "idp_issuer_multi_tenant" | "idp_client_ids_required" | "idp_audience_is_client_id" | "idp_issuer_not_sign_in" | "idp_service_account_required" | "idp_discovery_failed" | "idp_keys_fetch_failed" | "idp_audience_not_tenant_scoped" | "idp_connection_limit" | "idp_service_account_not_member" | "idp_workspace_refused" | "idp_account_claim_unvouched" | "idp_sandbox_required" | "idp_connection_changed" | "stored_secret_reentry_required" | "a2a_agent_changed" | "oidc_app_not_found" | "admin_address_refused";
         /** @description Structured error response body matching the proxy's `ErrorResponse` format. */
         ApiErrorResponse: {
             error: components["schemas"]["ApiErrorBody"];
@@ -7735,6 +7734,13 @@ export interface components {
             generated_at: string;
             guardrail: components["schemas"]["AttentionGuardrail"];
             /**
+             * Format: int64
+             * @description The organisation's keys that still work while the person who made them is
+             *     no longer a manager of their workspace, or an administrator. Whatever the
+             *     period and the workspace filter.
+             */
+            keys_of_left_makers: number;
+            /**
              * Format: date-time
              * @description The activity window the counts cover, as resolved from the request.
              */
@@ -8013,6 +8019,9 @@ export interface components {
             code: "unpriced";
         } | {
             /** @enum {string} */
+            code: "cost_estimated";
+        } | {
+            /** @enum {string} */
             code: "unattested";
         } | {
             adapted?: string[];
@@ -8052,7 +8061,7 @@ export interface components {
          *     (locked by `a_badge_code_spells_the_stored_tag_of_every_variant`).
          * @enum {string}
          */
-        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "over_limit_admitted" | "unpriced" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error";
+        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "over_limit_admitted" | "unpriced" | "cost_estimated" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error";
         /**
          * @description The audit list's response-cache filter (LLM rows).
          * @enum {string}
@@ -9819,17 +9828,20 @@ export interface components {
             series: components["schemas"]["ServerTraffic"][];
         };
         /**
-         * @description What a classifier test found: how the endpoint describes itself, the
-         *     windows the gateway sends it, the label it scores, and two sample scores.
+         * @description What a classifier test found: the model that answered, two sample scores,
+         *     and how long a long text takes.
          */
         ClassifierProbe: {
-            described?: components["schemas"]["DetectorInfo"] | null;
             /** @description Why scoring failed, sanitized — `None` when it succeeded. */
             error?: string | null;
-            /** @description The windows and requests the gateway sends it. */
-            plan: components["schemas"]["WindowPlan"];
-            /** @description The label whose score is the injection confidence. */
-            positive_label?: string | null;
+            /**
+             * Format: int64
+             * @description How long 8 KB of text took, in milliseconds. `None` for a hosted
+             *     classifier, or when it was not read within the timeout.
+             */
+            long_text_ms?: number | null;
+            /** @description The model the classifier says it answers with (`guardrail_check` only). */
+            model?: string | null;
             sample_scores?: components["schemas"]["SampleScores"] | null;
             /** @description Conditions that weaken screening without failing it. */
             warnings: string[];
@@ -9840,7 +9852,7 @@ export interface components {
          *     without per-vendor code.
          * @enum {string}
          */
-        ClassifierProtocol: "hf_text_classification" | "openai_moderations" | "lakera_guard" | "azure_prompt_shields" | "google_model_armor" | "aws_bedrock_guardrails";
+        ClassifierProtocol: "guardrail_check" | "openai_moderations" | "lakera_guard" | "azure_prompt_shields" | "google_model_armor" | "aws_bedrock_guardrails";
         /**
          * @description Payload returned by `POST /authorize/preview`.
          *
@@ -10351,7 +10363,7 @@ export interface components {
             is_new: boolean;
             metadata?: components["schemas"]["TurnMetadata"] | null;
             /**
-             * @description Per-argument rewrites applied by policy rules or Rhai transforms.
+             * @description Per-argument rewrites applied by policy rules or transform scripts.
              *     The proxy does not populate this today — the field exists so the
              *     UI can render transform-driven arg diffs once the pipeline captures
              *     them. Empty / absent means the arguments are unchanged.
@@ -11528,11 +11540,6 @@ export interface components {
             oidc_claim_pattern?: string | null;
         };
         CreateWsAutomationAccountRequest: {
-            /**
-             * @description Stable login-less identity. Auto-derived from the name + workspace when
-             *     omitted. Must be unique within the tenant.
-             */
-            email?: string | null;
             /** @description Human-facing display name (e.g. "CI bot"). */
             name: string;
         };
@@ -11620,10 +11627,8 @@ export interface components {
         DbStatsResponse: {
             content_dedup?: components["schemas"]["ContentDedupStats"] | null;
             media_dedup?: components["schemas"]["MediaDedupStats"] | null;
-            tables: components["schemas"]["TableStats"][];
+            platform?: components["schemas"]["PlatformStorage"] | null;
             tools_dedup?: components["schemas"]["ToolsDedupStats"] | null;
-            /** Format: int64 */
-            total_db_size_bytes: number;
         };
         /**
          * @description A profile's default for the container sandbox: the image a project
@@ -11734,26 +11739,6 @@ export interface components {
          * @enum {string}
          */
         DestinationMode: "allow" | "block";
-        /** @description A classifier's self-description, from TEI's `/info`. */
-        DetectorInfo: {
-            /**
-             * @description The server's own default for an over-long input is to cut it. The
-             *     gateway overrides it on every request, so this only informs.
-             */
-            auto_truncate: boolean;
-            /** @description The labels the model emits. */
-            labels: string[];
-            /** @description Inputs one forward pass holds. */
-            max_batch_requests: number;
-            /** @description Tokens one forward pass holds. */
-            max_batch_tokens: number;
-            /** @description Inputs one request may carry. */
-            max_client_batch: number;
-            /** @description The longest input the server accepts, in tokens. */
-            max_input_tokens: number;
-            /** @description The model the server names (its `--served-model-name`, else its model id). */
-            model?: string | null;
-        };
         DeviceAuthorizationRequest: {
             /** @description Must be [`CLI_CLIENT_ID`]. */
             client_id: string;
@@ -13787,6 +13772,11 @@ export interface components {
             credential_project_id?: string | null;
             /** @description The hosted classifier's credential, never its value. */
             credential_state: components["schemas"]["GuardrailCredentialState"];
+            /**
+             * @description The stored settings cannot be read: the ones here are the defaults, and
+             *     every check fails until they are saved again.
+             */
+            settings_unreadable: boolean;
         };
         /**
          * @description Tenant-wide guardrail **backend** config — the classifier deployment shared
@@ -13800,7 +13790,9 @@ export interface components {
             /**
              * Format: int32
              * @description Maximum bounded sliding windows a single long **prose** input (inbound
-             *     prompt / model response) is split into. `0`→`1`.
+             *     prompt / model response) is split into. `0`→`1`. Both window caps are
+             *     for the moderations and hosted protocols; a `guardrail_check` detector
+             *     is sent whole texts.
              */
             max_windows?: number;
             /**
@@ -13815,11 +13807,6 @@ export interface components {
              *     per-profile.
              */
             notify_on_detection?: boolean;
-            /**
-             * @description Label that signals a positive (injection) classification for
-             *     `hf_text_classification`. Ignored by `openai_moderations`.
-             */
-            positive_label?: string;
             /** @description Which wire shape `classifier_url` speaks. */
             protocol?: components["schemas"]["ClassifierProtocol"];
             /** @description Wrap each fetched tool-result in spotlight datamarking delimiters. */
@@ -14389,11 +14376,22 @@ export interface components {
             /** Format: date-time */
             last_used_at?: string | null;
             /**
+             * @description The key still works, and the person who made it (and saw its value) is no
+             *     longer a manager of its workspace, or an administrator. Rotate or revoke it.
+             */
+            maker_left: boolean;
+            /**
              * @description Who made the key: `owner` | `manager` | `admin`. A key made by a manager
              *     or an administrator never uses its user's connected accounts. `null` when
-             *     not recorded (made before this was) and for automation keys.
+             *     not recorded (made before this was). An automation key's is `manager` or
+             *     `admin`.
              */
             minted_by?: string | null;
+            /**
+             * @description The manager or administrator who made the key: their address at the time.
+             *     `null` when not recorded, or when an automation key made it.
+             */
+            minted_by_email?: string | null;
             /**
              * Format: double
              * @description Per-key monthly budget in the tenant's accounting currency (`null` = no
@@ -15986,7 +15984,7 @@ export interface components {
              *     `credential_expiring` | `guardrail_detection` | `upstream_unhealthy` |
              *     `upstream_recovered` | `appliance_upgrade_available` |
              *     `agent_analysis_failing` | `edge_sync_rows_dropped` |
-             *     `mcp_upstream_unusable`.
+             *     `mcp_upstream_unusable` | `key_maker_left`.
              */
             kind: string;
             /**
@@ -17489,7 +17487,7 @@ export interface components {
                  *     `credential_expiring` | `guardrail_detection` | `upstream_unhealthy` |
                  *     `upstream_recovered` | `appliance_upgrade_available` |
                  *     `agent_analysis_failing` | `edge_sync_rows_dropped` |
-                 *     `mcp_upstream_unusable`.
+                 *     `mcp_upstream_unusable` | `key_maker_left`.
                  */
                 kind: string;
                 /**
@@ -18200,7 +18198,7 @@ export interface components {
                 /** Format: uuid */
                 program_id?: string | null;
                 proposed_app_filter?: string | null;
-                /** @description `span` = per-match `fn transform(m)`; `None`/`full` = whole-scope `fn transform(ctx)`. */
+                /** @description `span` = per-match `def transform(m)`; `None`/`full` = whole-scope `def transform(ctx)`. */
                 proposed_match_mode?: string | null;
                 proposed_model_filter?: string | null;
                 proposed_phase: string;
@@ -18919,6 +18917,8 @@ export interface components {
                 active_keys: number;
                 display_name?: string | null;
                 email: string;
+                /** @description A service account: an administrator makes its gateway keys, not a manager. */
+                is_service_account: boolean;
                 role: string;
                 /** Format: uuid */
                 user_id: string;
@@ -19070,6 +19070,17 @@ export interface components {
                 key_prefix?: string | null;
                 /** Format: date-time */
                 last_used_at?: string | null;
+                /**
+                 * @description The key still works and the person who made it is no longer a manager of
+                 *     this workspace, or an administrator: make a new one and revoke it.
+                 */
+                maker_left: boolean;
+                /**
+                 * @description The manager who made the key: their address at the time. `null` when not
+                 *     recorded, and when an administrator made it: an administrator's address
+                 *     belongs to the console, not the portal.
+                 */
+                minted_by_email?: string | null;
                 name?: string | null;
                 /** Format: date-time */
                 revoked_at?: string | null;
@@ -19452,6 +19463,12 @@ export interface components {
             effective_retention_days: number;
             status: string;
             summary: components["schemas"]["PurgeSummary"];
+        };
+        /** @description The whole database's storage, every organisation's rows together. */
+        PlatformStorage: {
+            tables: components["schemas"]["TableStats"][];
+            /** Format: int64 */
+            total_db_size_bytes: number;
         };
         /**
          * @description The audit filter options a member may pick from: configuration only, never
@@ -22775,7 +22792,7 @@ export interface components {
             /** Format: uuid */
             program_id?: string | null;
             proposed_app_filter?: string | null;
-            /** @description `span` = per-match `fn transform(m)`; `None`/`full` = whole-scope `fn transform(ctx)`. */
+            /** @description `span` = per-match `def transform(m)`; `None`/`full` = whole-scope `def transform(ctx)`. */
             proposed_match_mode?: string | null;
             proposed_model_filter?: string | null;
             proposed_phase: string;
@@ -23091,13 +23108,13 @@ export interface components {
              * @default null
              */
             retention_days: number | null;
+            /** @default null */
+            sanitize_tool_names: boolean | null;
             /**
              * @description One of "open", "closed".
              * @default null
              */
-            rhai_fail_mode: string | null;
-            /** @default null */
-            sanitize_tool_names: boolean | null;
+            script_fail_mode: string | null;
             /**
              * Format: int64
              * @default null
@@ -24486,11 +24503,22 @@ export interface components {
                 /** Format: date-time */
                 last_used_at?: string | null;
                 /**
+                 * @description The key still works, and the person who made it (and saw its value) is no
+                 *     longer a manager of its workspace, or an administrator. Rotate or revoke it.
+                 */
+                maker_left: boolean;
+                /**
                  * @description Who made the key: `owner` | `manager` | `admin`. A key made by a manager
                  *     or an administrator never uses its user's connected accounts. `null` when
-                 *     not recorded (made before this was) and for automation keys.
+                 *     not recorded (made before this was). An automation key's is `manager` or
+                 *     `admin`.
                  */
                 minted_by?: string | null;
+                /**
+                 * @description The manager or administrator who made the key: their address at the time.
+                 *     `null` when not recorded, or when an automation key made it.
+                 */
+                minted_by_email?: string | null;
                 /**
                  * Format: double
                  * @description Per-key monthly budget in the tenant's accounting currency (`null` = no
@@ -25649,7 +25677,7 @@ export interface components {
             /**
              * @description Per-field rewrites of assistant tool_call arguments captured at the
              *     response/tool_calls boundary — driven by either a tool risk rule with
-             *     `action: replace` or a Rhai response-phase script that mutates
+             *     `action: replace` or a response-phase script that mutates
              *     `ctx.arguments`. The session-trace UI surfaces each entry inline on
              *     the matching tool call.
              */
@@ -26050,8 +26078,6 @@ export interface components {
             max_windows_content: number | null;
             /** @default null */
             notify_on_detection: boolean | null;
-            /** @default null */
-            positive_label: string | null;
             /** @default null */
             protocol: components["schemas"]["ClassifierProtocol"] | null;
             /** @default null */
@@ -27251,41 +27277,6 @@ export interface components {
             /** Format: uuid */
             request_id: string;
         };
-        /** @description How text is cut into windows and windows grouped into requests and rounds. */
-        WindowPlan: {
-            /** @description Most windows in one request. */
-            max_request_windows: number;
-            /**
-             * @description Bytes adjacent windows share, so an injection straddling a cut lands
-             *     whole in one of them.
-             */
-            overlap_bytes: number;
-            /**
-             * @description Most tokens in one request (at least one window always goes). `None`:
-             *     unbounded (an undescribed server; `max_request_windows` binds).
-             */
-            request_tokens?: number | null;
-            /**
-             * Format: int64
-             * @description The round's time budget, its requests' together; windows not sent by
-             *     then are unread. `None`: unbounded (each request still has `timeout_ms`).
-             */
-            round_ms?: number | null;
-            /**
-             * @description Most tokens one round sends; windows past it are unread. `None`:
-             *     unbounded (an undescribed server; the window ceilings bind).
-             */
-            round_tokens?: number | null;
-            /**
-             * @description For a described server: the most tokens one window may carry, the
-             *     special ones aside — the model's limit and the request's latency budget,
-             *     whichever is less. A window is sent only with the server's own count
-             *     within it. `None`: an undescribed server, whose windows are not counted.
-             */
-            token_limit?: number | null;
-            /** @description Longest first-cut window, in bytes. */
-            window_bytes: number;
-        };
         WipeResponse: {
             status: string;
         };
@@ -27533,6 +27524,8 @@ export interface components {
             active_keys: number;
             display_name?: string | null;
             email: string;
+            /** @description A service account: an administrator makes its gateway keys, not a manager. */
+            is_service_account: boolean;
             role: string;
             /** Format: uuid */
             user_id: string;
@@ -27677,6 +27670,17 @@ export interface components {
             key_prefix?: string | null;
             /** Format: date-time */
             last_used_at?: string | null;
+            /**
+             * @description The key still works and the person who made it is no longer a manager of
+             *     this workspace, or an administrator: make a new one and revoke it.
+             */
+            maker_left: boolean;
+            /**
+             * @description The manager who made the key: their address at the time. `null` when not
+             *     recorded, and when an administrator made it: an administrator's address
+             *     belongs to the console, not the portal.
+             */
+            minted_by_email?: string | null;
             name?: string | null;
             /** Format: date-time */
             revoked_at?: string | null;
@@ -28801,7 +28805,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface. */
+            /** @description Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the keys whose maker left, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -42508,7 +42512,10 @@ export interface operations {
     };
     session_destinations: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description One request of the session, to send alone. */
+                request_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Session ID */
@@ -42518,7 +42525,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Where the session can be sent by hand, as its workspace's export profile says */
+            /** @description Where the session can be sent by hand, as its workspace's export profile says; with `request_id`, where that request can, as the profile of the workspace it was sent through says */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -42527,7 +42534,7 @@ export interface operations {
                     "application/json": components["schemas"]["ExportOffers"];
                 };
             };
-            /** @description Session not found */
+            /** @description Session or request not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -42827,7 +42834,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Database statistics */
+            /** @description Database statistics: this organisation's deduplication, and for the platform (the SYSTEM organisation) the whole database's storage */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -44916,6 +44923,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ValidateProgramResponse"];
+                };
+            };
+            /** @description Script too large */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -47855,6 +47871,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Tenant suspended, or administration is not allowed from this network address */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Too many login attempts */
             429: {
                 headers: {
@@ -47940,7 +47965,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Forbidden (tenant suspended or not in admin group) */
+            /** @description Forbidden (tenant suspended, not in admin group, or administration is not allowed from this network address) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -47991,7 +48016,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Forbidden (tenant suspended, issuer mismatch, not in admin group, or the account is bound to another identity) */
+            /** @description Forbidden (tenant suspended, issuer mismatch, not in admin group, the account is bound to another identity, or administration is not allowed from this network address) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -48044,6 +48069,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Platform administration is not allowed from this network address */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48758,6 +48792,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Tenant suspended, or administration is not allowed from this network address */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description The identity provider exchange failed, or the gateway could not complete the login */
             500: {
                 headers: {
@@ -48818,7 +48861,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description The identity is not entitled to this plane */
+            /** @description The identity is not entitled to this plane, or administration is not allowed from this network address */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -48928,6 +48971,15 @@ export interface operations {
                     "application/json": components["schemas"]["InviteInfoResponse"];
                 };
             };
+            /** @description Administration is not allowed from this network address */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     accept_invite: {
@@ -48957,6 +49009,15 @@ export interface operations {
             };
             /** @description Bad request (email/password validation) */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Administration is not allowed from this network address */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -51525,7 +51586,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Email already taken */
+            /** @description Another request took the derived address at the same moment */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51557,15 +51618,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActionResponse"];
-                };
-            };
-            /** @description Cannot revoke the built-in agent */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -52008,7 +52060,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Not a manager of this workspace */
+            /** @description Not a manager of this workspace, or the member is a service account */
             403: {
                 headers: {
                     [name: string]: unknown;

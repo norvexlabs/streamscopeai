@@ -121,7 +121,24 @@ pub struct CliLogin {
 #[derive(Clone, Copy)]
 pub struct ProvisionToken;
 
+/// How long a gateway key made with an `ak-` portal key may live.
+const UNATTENDED_KEY_MAX_HOURS: i64 = 24;
+
 impl PortalUser {
+    /// Refuse an `ak-` key a gateway key that does not end within
+    /// [`UNATTENDED_KEY_MAX_HOURS`] (and a few minutes, for a caller whose clock
+    /// is ahead). Such a key would outlive the revocation of the one that made
+    /// it, as an `ak-` made by an `ak-` would. Every portal route that makes a
+    /// gateway key calls it; a person is never refused.
+    pub(crate) fn may_make_key_until(&self, expires_at: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ApiError> {
+        let latest = chrono::Utc::now() + chrono::Duration::hours(UNATTENDED_KEY_MAX_HOURS) + chrono::Duration::minutes(5);
+        if self.key_id.is_none() || expires_at.is_some_and(|at| at <= latest) {
+            return Ok(());
+        }
+        Err(ApiError::bad_request("a gateway key made with an automation key must expire within 24 hours: set expires_at")
+            .code(ApiErrorCode::ValidationFailed))
+    }
+
     /// Whether the caller is the CLI — a provisioning token, or an `ak-` key
     /// (what `ssai` runs with unattended) — rather than a member's browser
     /// session. Decides nothing about access: only which of a client's
@@ -1133,5 +1150,33 @@ mod claim_exchange_count_tests {
         assert!(!is_claim_exchange_attempt(false, false, true), "the exchange is off");
         assert!(!is_claim_exchange_attempt(true, true, true), "header auth's session check");
         assert!(!is_claim_exchange_attempt(true, false, false));
+    }
+}
+
+#[cfg(test)]
+mod key_life_tests {
+    use super::*;
+
+    /// An automation key's gateway key ends within the bound, on both sides of
+    /// it; a person's may live for ever.
+    #[test]
+    fn only_an_automation_key_is_held_to_a_short_life() {
+        let caller = |key_id: Option<Uuid>| PortalUser {
+            user_id: Uuid::nil(),
+            email: "u@example.com".into(),
+            tenant_id: Uuid::nil(),
+            key_id,
+            key_workspace_id: key_id,
+            session_iat: None,
+            cli_login: None,
+        };
+        let at = |minutes: i64| Some(chrono::Utc::now() + chrono::Duration::minutes(minutes));
+        let automation = caller(Some(Uuid::nil()));
+        assert!(automation.may_make_key_until(None).is_err());
+        assert!(automation.may_make_key_until(at(UNATTENDED_KEY_MAX_HOURS * 60 + 10)).is_err());
+        assert!(automation.may_make_key_until(at(UNATTENDED_KEY_MAX_HOURS * 60)).is_ok());
+        assert!(automation.may_make_key_until(at(120)).is_ok());
+        assert!(caller(None).may_make_key_until(None).is_ok());
+        assert!(caller(None).may_make_key_until(at(1_000_000)).is_ok());
     }
 }

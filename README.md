@@ -48,7 +48,7 @@ else changes.
 
 **Any client, any model.** The gateway speaks OpenAI Chat Completions, OpenAI Responses, Anthropic
 Messages and Google Gemini, and **translates between any pair**: streaming, tool calls, reasoning,
-images and documents included. Run Claude Code against a Gemini model, or an OpenAI SDK against a
+images, documents and video clips included. Run Claude Code against a Gemini model, or an OpenAI SDK against a
 local vLLM. Where a target has no channel for part of a request, the gateway says so on the audit
 record instead of dropping it silently. Embeddings, audio, images and video are gatewayed too.
 
@@ -67,10 +67,23 @@ errors, with optional full content capture and a retention you set. Agentic work
 they made, interleaved in the order they happened. A conversation resends its whole history on
 every turn; each message is stored once however often it is resent, so full capture stays
 affordable on long agent sessions. A session exports as one file — in full, redacted with stable
-pseudonyms, or as metadata only — and each export is on the record. Sessions can also go to the product
-your quality or security team works in, as OpenTelemetry: by hand, on an alert, on a guardrail finding, on
-a blocked tool call, or for a random share of all sessions. The gateway recognises which application made each call — from a
-header, its user agent or its system prompt — so you see what every tool drives.
+pseudonyms, or as metadata only — and each export is on the record. The gateway recognises which
+application made each call — from a header, its user agent or its system prompt — so you see what
+every tool drives.
+
+**Sent to the tools your SOC and your quality team already use.** The gateway sends the sessions that
+matter, as standard OpenTelemetry, to a product such as Phoenix or to an OpenTelemetry Collector. You
+choose the rules for each workspace:
+
+| Team | What it can receive | When |
+|---|---|---|
+| **Security (SOC)** | a small security event with no text of the conversation — what was found, how severe, in which session, with a link to it — and, if you want, the session itself. A Collector can pass the events on to your SIEM | an expert raises an alert, the guardrail finds a prompt injection or personal data, or the tool policy blocks a call |
+| **Quality** | whole sessions, one trace per question: the model calls, the tools with their results, and the final answer | an expert raises an alert, or the session is in a random share of all sessions, so you can measure a rate and not only see the bad ones |
+| **Anyone investigating** | one session or one request | an administrator sends it by hand |
+
+Nothing leaves until you add a rule. Each rule says how much is sent: redacted (people and credentials
+replaced, recognised personal data masked), metadata only, or full. A failed send is tried again for 24
+hours, and every send is in the audit.
 
 **Govern what agents do, not only what they say.** One tool-policy engine classifies, blocks or
 rewrites the tool calls agents make, on the model's output and on MCP traffic alike: a `rm -rf`, a
@@ -105,6 +118,8 @@ only what the admin's destination lists allow, and it can commit, from a linked 
 admin chooses which clients the portal and the CLI offer — one a new release adds arrives switched
 off until enabled — and can require the sandbox, so `ssai run` will not launch an agent unconfined. The gateway can check it too:
 each run gets its own short-lived key, and a request from outside the sandbox is marked, or refused.
+A tool rule can also block only what comes from outside. A web app the agent starts, or OpenCode's own
+web UI, opens in your browser while the agent stays confined.
 The console lists the runs: who ran which tool, in which sandbox, and what it cost.
 
 | Sandbox | How it confines the agent | Git hooks, git config and `.streamscopeai/` |
@@ -195,6 +210,8 @@ engine queue it: requests go by priority class (a person waiting before a CI job
 callers of the same class weighted by each workspace's share, and a request whose wait runs out is
 refused with a `Retry-After`. Each engine is capped at what it sustains, and the gateway reads its
 queue from the engine's own metrics; vLLM's priority scheduling can be driven from the same classes.
+A workspace over its rate limit can be served from capacity nobody else wants, always after everyone
+within their limit, instead of being refused.
 A model served by several replicas keeps each conversation on the replica that has it cached. The
 Servers dashboard shows each engine's load, waits and refusals by class.
 

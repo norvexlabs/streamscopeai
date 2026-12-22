@@ -1,11 +1,14 @@
 /**
- * Focus-trap Svelte action for modals and any other element that should
+ * Focus-trap action, attached with `fromAction`, for modals and any other element that should
  * own keyboard focus while open. Captures the opener element on mount,
  * autofocuses the first matching control, cycles Tab / Shift-Tab inside
  * the container, and restores opener focus on destroy.
  *
  * Usage:
- *   <div use:focusTrap={{ autoFocus: 'first-input' }}> ... </div>
+ *   <div {@attach fromAction(focusTrap, () => ({ autoFocus: 'first-input' }))}> ... </div>
+ *
+ * `fromAction` keeps one trap for the element's life: a changed option updates
+ * it, and never re-captures the opener or moves the focus again.
  *
  * `autoFocus` accepts:
  *   - 'first-input'  — first focusable form control (default)

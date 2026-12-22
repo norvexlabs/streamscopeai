@@ -882,6 +882,17 @@ impl SubstitutionForward {
     /// freshly-serialised request bytes). Returns the streaming
     /// `reqwest::Response` for the next round.
     pub async fn forward(&self, body: Bytes) -> Result<reqwest::Response, AppError> {
+        self.forward_tracked(body, None).await
+    }
+
+    /// [`Self::forward`], telling `in_flight` whether a provider is working on
+    /// the round ([`crate::proxy::client::InFlight`]): set as its bytes go
+    /// out, cleared while a retry waits or a refusal is read.
+    pub async fn forward_tracked(
+        &self,
+        body: Bytes,
+        in_flight: Option<&crate::proxy::client::InFlight>,
+    ) -> Result<reqwest::Response, AppError> {
         // Re-apply the invocation preset to each round's body — the agent loop
         // re-serialises `api_request` without it, so without this the preset
         // would silently stop applying after the first forward. A round the
@@ -937,7 +948,7 @@ impl SubstitutionForward {
             .map(|(name, value)| vec![(name, value.to_string())])
             .unwrap_or_default();
         self.http_client
-            .forward_with_retry(
+            .forward_with_retry_tracked(
                 crate::proxy::client::UpstreamEndpoint {
                     url: &self.url,
                     api_key: &self.api_key,
@@ -952,6 +963,7 @@ impl SubstitutionForward {
                 Some(self.upstream_model.as_str()),
                 self.is_streaming,
                 &gateway_headers,
+                in_flight,
             )
             .await
     }
@@ -960,7 +972,9 @@ impl SubstitutionForward {
 /// Unified response processing pipeline. Handles both streaming and
 /// non-streaming paths across all protocol translation combinations.
 pub struct ResponsePipeline {
-    pub meta: RequestMeta,
+    /// The request's meta, as the row it is audited from: a client that goes
+    /// before the row is written still leaves it (`PendingRow`).
+    pub meta: crate::proxy::pending_row::PendingRow,
     pub state: Arc<AppState>,
     /// Tenant-scoped configuration snapshot for this request.
     pub tenant_config: Arc<crate::config::TenantConfig>,
@@ -986,6 +1000,10 @@ pub struct ResponsePipeline {
     /// How the serving target was carried; decides which upstream response
     /// headers reach the client ([`relay_upstream_headers`]).
     pub upstream_transport: crate::config::upstream_transport::UpstreamTransport,
+    /// The request travelled on the client's own credential (a forward-auth
+    /// key to a target holding none): only then are the upstream's account
+    /// headers relayed ([`crate::proxy::client::is_account_response_header`]).
+    pub client_credential: bool,
     // Translation params
     pub context_window: Option<i32>,
     pub max_output_tokens: u32,
@@ -1079,6 +1097,7 @@ impl ResponsePipeline {
         // These are forwarded to the client for protocol fidelity (especially Anthropic passthrough).
         let upstream_headers = upstream_response.headers().clone();
         let upstream_transport = self.upstream_transport;
+        let client_credential = self.client_credential;
 
         // Build SSE framing from upstream byte stream. The byte stream is
         // boxed/pinned to erase the closure type so the substitution agent
@@ -1106,8 +1125,10 @@ impl ResponsePipeline {
         // out before the meta clone — that's the 290KB Anthropic payload
         // we don't want to copy.
         let task_content = self.meta.content.take();
-        let mut task_meta = self.meta.clone();
+        let mut task_meta = RequestMeta::clone(&self.meta);
         task_meta.content = task_content;
+        // The audit task writes the row from here, however the stream ends.
+        self.meta.hand_over();
         spawn_audit_task(
             shared_state.clone(),
             done_rx,
@@ -1245,7 +1266,7 @@ impl ResponsePipeline {
                 Some(self.state.script_engine.clone()),
                 Some(block_meta),
                 capture_diffs,
-                tc.rhai_fail_mode_enum(),
+                tc.script_fail_mode(),
                 self.meta.intercept_bindings.clone(),
                 heal_structured_text,
                 heal_tool_args,
@@ -2815,7 +2836,7 @@ impl ResponsePipeline {
 
         let mut headers = build_response_headers(&request_id, true)?;
         // Forward upstream protocol headers (especially important for Anthropic passthrough).
-        relay_upstream_headers(&upstream_headers, &mut headers, upstream_transport, true);
+        relay_upstream_headers(&upstream_headers, &mut headers, upstream_transport, true, client_credential);
         if let Some(status) = cache_status {
             headers.insert(CACHE_STATUS_HEADER, HeaderValue::from_static(status));
         }
@@ -2994,6 +3015,16 @@ impl ResponsePipeline {
                     serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
                 if response_json.is_null() || crate::error::envelope::error_in(&response_json).is_some() {
                     break 'rounds;
+                }
+                // The round is answered and counted: a client that leaves
+                // from here (a search, a guardrail pass, the next round's
+                // wait) is charged every round as the provider counted it,
+                // and no provider works on another until the next is sent.
+                {
+                    let mut round_state = TransformState::new_with_start(self.meta.api_version, self.meta.request_started_at);
+                    extract_upstream_response(&response_json, self.upstream_api_version, &mut round_state);
+                    self.meta.rounds_counted(sum_usage(&sub_cumulative_usage, &round_state.usage));
+                    self.meta.dispatch.in_flight.idle();
                 }
                 if self.upstream_api_version == ApiVersion::GoogleGemini
                     && self.client_api_version != ApiVersion::GoogleGemini
@@ -3633,11 +3664,13 @@ impl ResponsePipeline {
                 // Observe-mode overlap: classify this round's untrusted web text
                 // while the re-forward is in flight (≈0 added critical-path
                 // latency). Content is never mutated in observe mode.
+                // The forward says when a provider works on the round.
+                let in_flight = &self.meta.dispatch.in_flight;
                 let forward_arm = async {
                     tokio::select! {
                         biased;
                         () = cancel_token.cancelled() => None,
-                        r = fwd.forward(new_body) => Some(r),
+                        r = fwd.forward_tracked(new_body, Some(in_flight)) => Some(r),
                     }
                 };
                 // Observe mode only — when `guardrail_enforced` the verdict was
@@ -4041,6 +4074,11 @@ impl ResponsePipeline {
                 self.upstream_api_version,
                 &mut transform_state,
             );
+            // The answer is counted: a client that leaves during the response
+            // work that follows is charged what the provider counted, output
+            // included, never an estimate.
+            self.meta.rounds_counted(sum_usage(&sub_cumulative_usage, &transform_state.usage));
+            self.meta.dispatch.in_flight.idle();
 
             // Normalize finish_reason in passthrough responses
             if self.client_api_version == self.upstream_api_version {
@@ -4052,7 +4090,7 @@ impl ResponsePipeline {
             }
         }
 
-        // Response-side tool policy (argument-based blocking) + response-phase Rhai scripts.
+        // Response-side tool policy (argument-based blocking) + response-phase scripts.
         // Non-streaming counterpart of the streaming BlockAccumulator path.
         if !response_json.is_null() {
             let model = self.api_request.as_ref().map(|r| r.model().to_string());
@@ -4158,7 +4196,7 @@ impl ResponsePipeline {
                     .extend(rsp_blocked_infos);
             }
 
-            // Response-phase Rhai scripts (applies to non-streaming too — symmetric
+            // Response-phase scripts (applies to non-streaming too — symmetric
             // with BlockAccumulator.run_response_scripts on the streaming path).
             let effective_transforms = self
                 .tenant_config
@@ -4184,9 +4222,9 @@ impl ResponsePipeline {
                         &self.state.script_engine,
                         &request_meta,
                         capture_diffs,
-                        self.tenant_config.rhai_fail_mode_enum(),
+                        self.tenant_config.script_fail_mode(),
                     );
-                // In `rhai_fail_mode="closed"`, a failing response script returns
+                // In `script_fail_mode="closed"`, a failing response script returns
                 // an empty `scr_outcomes` (the chain returns Err before pushing an
                 // outcome) but still emits a `script_error` badge and a
                 // `fail_closed` injection_block. Gate the merge on any signal so
@@ -4352,7 +4390,7 @@ impl ResponsePipeline {
         };
 
         let mut headers = build_response_headers(&request_id, false)?;
-        relay_upstream_headers(&upstream_headers, &mut headers, self.upstream_transport, false);
+        relay_upstream_headers(&upstream_headers, &mut headers, self.upstream_transport, false, self.client_credential);
         if let Some(status) = self.cache_status {
             headers.insert(CACHE_STATUS_HEADER, HeaderValue::from_static(status));
         }
@@ -5414,6 +5452,8 @@ pub async fn finalize_audit(
     tenant_config: &crate::config::TenantConfig,
     is_streaming: bool,
 ) {
+    // This is the row: a guard dropped from here on writes no second one.
+    meta.recorded = true;
     // Response-side PII leakage scan (P3) over the model's assistant prose —
     // audit-side here (emits the `guardrail:pii` step + badge); the non-streaming
     // caller applies the actual wire redaction on the client JSON. A streaming
@@ -5453,12 +5493,30 @@ pub async fn finalize_audit(
         }
     }
 
+    // A client that left before the provider counted anything of the call
+    // under way is charged the input it sent, estimated ([`estimated_input`]):
+    // the provider received it, and a request that always hangs up first must
+    // not cost nothing.
+    let estimate = estimated_input(transform_state, meta, &transform_state.usage.billed_units());
+    transform_state.cost_estimated = estimate.is_some();
+    // The rounds the provider answered before it (`earlier_rounds`, a web
+    // substitution's) are charged as they were counted, beside the estimate.
+    let earlier = std::mem::take(&mut transform_state.earlier_rounds);
+    if earlier.reports_any() {
+        transform_state.usage = sum_usage(&earlier, &transform_state.usage);
+    }
     let billed = transform_state.usage.billed_units();
-    let cost = meta.pricing.bill(
-        &billed,
-        tenant_config.pricing.accounting_currency,
-        &tenant_config.pricing.fx,
-    );
+    let bill = |units: &crate::pricing::Units| {
+        meta.pricing.bill(units, tenant_config.pricing.accounting_currency, &tenant_config.pricing.fx)
+    };
+    let cost = match &estimate {
+        Some(estimate) => {
+            // The row's lines are what was counted; the estimate is in the cost alone.
+            transform_state.counted_lines = bill(&billed).accounted_lines();
+            bill(&billed.clone().with_call(estimate.clone()))
+        }
+        None => bill(&billed),
+    };
 
     // Something the request consumed carried no price, or its price could not be
     // stated in the tenant's accounting currency, so the total above is a floor
@@ -5471,12 +5529,18 @@ pub async fn finalize_audit(
     // charge it could not state makes this row's total a floor just as surely as
     // an unpriced completion does — and nothing else on the row would show it.
     // So does a client that hung up before the provider counted the answer it was
-    // reading: nothing is estimated, and the row says its total is a floor.
+    // reading, once the input was counted: the output is not estimated, and the
+    // row says its total is a floor. One that left before anything was counted
+    // is charged the estimate, and the row says so instead.
     let uncounted = left_before_the_count(transform_state)
         && transform_state.event_count > 0
-        && !meta.pricing.zero_rated;
-    if (!cost.is_known() && !billed.is_empty()) || !meta.embedding_priced || uncounted {
+        && !meta.pricing.zero_rated
+        && estimate.is_none();
+    if (!cost.is_known() && (!billed.is_empty() || estimate.is_some())) || !meta.embedding_priced || uncounted {
         transform_state.badges.add(crate::audit::AuditBadge::Unpriced);
+    }
+    if estimate.is_some() {
+        transform_state.badges.add(crate::audit::AuditBadge::CostEstimated);
     }
 
     let mut audit = assemble_audit_record(transform_state, meta, healing_applied, cost);
@@ -5575,7 +5639,7 @@ pub async fn finalize_audit(
     // body has ended (this runs in the stream's audit task) or before a
     // buffered answer is returned.
     let completion = crate::proxy::Completion {
-        forwarded: transform_state.pipeline_path != Some("analyze"),
+        forwarded: transform_state.pipeline_path != Some("analyze") && transform_state.refused.is_none(),
         ..crate::proxy::Completion::of(&audit)
     };
     state.proxy_stats.record_completion(&completion);
@@ -5595,12 +5659,16 @@ pub async fn finalize_audit(
     // stored its content or it is lost: records waiting for the writer stay
     // inside the request memory budget.
     audit.request_memory = meta.request_memory.clone();
-    send_audit(&state.audit_tx, audit, &meta.request_id.to_string()).await;
 
-    let total_tokens = transform_state.usage.total().total_tokens;
+    // The estimate counts toward the per-minute tokens as it does toward the
+    // budget: both limits move by the same figure.
+    let estimated_tokens = estimate.as_ref().map_or(0, |u| u32::try_from(u.get(crate::pricing::Unit::InputToken)).unwrap_or(u32::MAX));
+    let total_tokens = transform_state.usage.total().total_tokens.saturating_add(estimated_tokens);
     // Budget + TPM accrual are cheap in-memory increments on the fleet-counter
-    // store — done inline; the cumulative is reported up on the next usage-sync
-    // tick.
+    // store — done inline, BEFORE the record is sent: the send may wait for
+    // room, and a caller gone during that wait must not take the charge with
+    // it (the record itself is delivered regardless, `send_audit`). The
+    // cumulative is reported up on the next usage-sync tick.
     crate::middleware::rate_limit::update_budget_usage(
         meta.tenant_id,
         meta.tenant_budget_capped,
@@ -5625,6 +5693,30 @@ pub async fn finalize_audit(
             &state.usage,
         );
     }
+    send_audit(&state.audit_tx, audit, &meta.request_id.to_string()).await;
+}
+
+/// The input a client that left before the provider counted anything is
+/// charged: the request's text as the gateway measured it
+/// (`RequestMeta::chargeable_input_tokens`). `None` when the provider
+/// counted something (`billed`: that is charged, as reported), when the
+/// client left between two attempts (the last one sent had failed: no
+/// provider holds the request), or when the client funded the call.
+///
+/// Rule: a row's units are what the provider counted, never recomputed — so
+/// the estimate is charged (cost and budget) but recorded as no count and no
+/// billed line, and the row is badged `cost_estimated`.
+fn estimated_input(
+    state: &TransformState,
+    meta: &RequestMeta,
+    billed: &crate::pricing::Units,
+) -> Option<crate::pricing::Units> {
+    (left_before_the_count(state)
+        && billed.is_empty()
+        && !state.left_between_attempts
+        && !meta.pricing.zero_rated
+        && meta.chargeable_input_tokens > 0)
+        .then(|| crate::pricing::Units::new().with(crate::pricing::Unit::InputToken, u64::from(meta.chargeable_input_tokens)))
 }
 
 /// Read a whole (non-streamed) answer into `ts` as an analyzed exchange's row
@@ -5697,6 +5789,21 @@ fn record_refusal(ts: &mut TransformState, err: &AppError) {
     ts.upstream_status_code = Some(refused_with);
     ts.finish_reason = Some(FinishReason::Error);
     ts.error_message = Some(detail);
+}
+
+/// Write the row of a request the gateway's policy refused before forwarding
+/// it: its content, session and findings as any request's, no answer, no cost,
+/// and `err`'s status.
+pub(crate) async fn finalize_refused_request(
+    meta: &mut RequestMeta,
+    err: &AppError,
+    state: &AppState,
+    tenant_config: &crate::config::TenantConfig,
+) {
+    let mut ts = TransformState::new_with_start(meta.api_version, meta.request_started_at);
+    ts.refused = Some(err.audit_error_info().1);
+    record_refusal(&mut ts, err);
+    finalize_audit(&mut ts, meta, false, state, tenant_config, true).await;
 }
 
 /// An analyzed exchange's answer: the body the enforcement point observed and
@@ -6391,22 +6498,26 @@ pub fn build_response_headers(
 /// echoes on its next request), nothing else. Any other transport relays
 /// [`forward_upstream_headers`] on a stream and nothing on a whole answer.
 /// Invariant to preserve: both are allowlists — `set-cookie` and every
-/// header not listed stay with the gateway.
+/// header not listed stay with the gateway. An account header is relayed only
+/// on the client's own credential (`client_credential`).
 fn relay_upstream_headers(
     upstream: &reqwest::header::HeaderMap,
     dest: &mut HeaderMap,
     transport: crate::config::upstream_transport::UpstreamTransport,
     streaming: bool,
+    client_credential: bool,
 ) {
     match transport.sign_in() {
         Some(backend) => {
             for (name, value) in upstream {
-                if backend.relays_response_header(name.as_str()) {
+                if backend.relays_response_header(name.as_str())
+                    && (client_credential || !crate::proxy::client::is_account_response_header(name.as_str()))
+                {
                     dest.append(name.clone(), value.clone());
                 }
             }
         }
-        None if streaming => forward_upstream_headers(upstream, dest),
+        None if streaming => forward_upstream_headers(upstream, dest, client_credential),
         None => {}
     }
 }
@@ -6414,7 +6525,7 @@ fn relay_upstream_headers(
 /// Forward selected upstream response headers to the client.
 /// Critical for Anthropic passthrough — Claude Code expects `request-id`,
 /// rate limit headers, etc. from the upstream provider.
-fn forward_upstream_headers(upstream: &reqwest::header::HeaderMap, dest: &mut HeaderMap) {
+fn forward_upstream_headers(upstream: &reqwest::header::HeaderMap, dest: &mut HeaderMap, client_credential: bool) {
     // Headers to forward from upstream (prefix-based and exact matches).
     const FORWARD_PREFIXES: &[&str] = &[
         "anthropic-",  // anthropic-ratelimit-*, anthropic-organization, etc.
@@ -6433,8 +6544,9 @@ fn forward_upstream_headers(upstream: &reqwest::header::HeaderMap, dest: &mut He
         if key == "content-type" || key == "cache-control" || key == "transfer-encoding" || key == "content-length" {
             continue;
         }
-        let should_forward = FORWARD_EXACT.contains(&key)
-            || FORWARD_PREFIXES.iter().any(|p| key.starts_with(p));
+        let should_forward = (FORWARD_EXACT.contains(&key)
+            || FORWARD_PREFIXES.iter().any(|p| key.starts_with(p)))
+            && (client_credential || !crate::proxy::client::is_account_response_header(key));
         if should_forward {
             dest.insert(name.clone(), value.clone());
         }
@@ -9547,7 +9659,8 @@ pub fn assemble_audit_record(
         source_cost: charged.source.amount,
         source_currency: charged.source.currency,
         fx_rate: charged.fx_rate,
-        billed_units: charged.accounted_lines(),
+        // An estimate is charged, never recorded as a count.
+        billed_units: if state.cost_estimated { state.counted_lines.clone() } else { charged.accounted_lines() },
         embedding_cost: meta.embedding_cost,
         embedding_tokens: meta.embedding_tokens,
         queue_wait_ms: meta.queue_wait_ms,
@@ -9652,7 +9765,7 @@ pub fn assemble_audit_record(
                         );
                     }
                     // Per-field tool_call argument rewrites (response/tool_calls
-                    // `replace` rules + future Rhai mutations of ctx.arguments).
+                    // `replace` rules + script mutations of ctx.arguments).
                     if !state.tool_arg_modifications.is_empty() {
                         obj.insert(
                             "tool_arg_modifications".to_string(),
@@ -9764,7 +9877,9 @@ pub fn assemble_audit_record(
         // attributed to the client. The synthesized-close predicate is checked
         // BEFORE the `zero_completion → 502` fallback so truncated streams that
         // we recovered from report 200 + `upstream_truncated`, not 502.
-        status_code: if state.client_disconnected {
+        status_code: if state.handler_panicked {
+            Some(500)
+        } else if state.client_disconnected {
             Some(499)
         } else if state.stream_timed_out {
             Some(504)
@@ -9779,7 +9894,11 @@ pub fn assemble_audit_record(
         } else {
             Some(200)
         },
-        error_category: if state.client_disconnected {
+        error_category: if state.handler_panicked {
+            Some("internal".to_string())
+        } else if let Some(category) = state.refused {
+            Some(category.to_string())
+        } else if state.client_disconnected {
             Some("client_disconnect".to_string())
         } else if state.stream_timed_out {
             Some("timeout".to_string())
@@ -9794,7 +9913,9 @@ pub fn assemble_audit_record(
         } else {
             None
         },
-        error_detail: if state.client_disconnected {
+        error_detail: if state.handler_panicked {
+            Some("the gateway failed while the request was with the provider".to_string())
+        } else if state.client_disconnected {
             None
         } else if state.stream_timed_out {
             Some("stream idle timeout".to_string())
@@ -9844,6 +9965,74 @@ fn answer_size_bytes(content: Option<&str>, tool_calls: Option<&serde_json::Valu
 
 #[cfg(test)]
 mod tests {
+    /// A substitution round goes out through the request's in-flight flag: a
+    /// round refused with a `Retry-After` leaves no provider working on it
+    /// while the retry waits, so a client gone then adds no estimate. While
+    /// the upstream holds the round unanswered it is working (the control).
+    #[tokio::test]
+    async fn a_substitution_round_waiting_out_a_backoff_is_not_in_flight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::test_egress::install();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if held.is_empty() {
+                    let _ = said.send("held");
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy")
+                        .await;
+                    let _ = said.send("refused, retry later");
+                }
+                held.push(sock);
+            }
+        });
+        let fwd = std::sync::Arc::new(super::SubstitutionForward {
+            http_client: crate::proxy::client::UpstreamClient::new().unwrap(),
+            url,
+            api_key: "k".into(),
+            headers: axum::http::HeaderMap::new(),
+            api_version: crate::api::sse::ApiVersion::ChatCompletions,
+            chat_endpoint_path: None,
+            transport: crate::config::upstream_transport::UpstreamTransport::Default,
+            auth_override: None,
+            upstream_model: "m".into(),
+            max_retries: 1,
+            is_streaming: false,
+            preset: Default::default(),
+            accepts_reasoning: false,
+            client_knobs: Default::default(),
+            preset_blocks: Default::default(),
+            chat_dialect: Default::default(),
+            model_reasoning: crate::api::mistral::ModelReasoning { accepts: false, declared: false },
+            client_translated: false,
+            adapted: Default::default(),
+            scheduling_dialect: Default::default(),
+            qos_rank: None,
+        });
+        let flight = std::sync::Arc::new(crate::proxy::client::InFlight::default());
+        let (f, fl) = (fwd.clone(), flight.clone());
+        let round = tokio::spawn(async move { f.forward_tracked(bytes::Bytes::from_static(b"{}"), Some(&fl)).await.map(|_| ()) });
+        assert_eq!(heard.recv().await, Some("held"));
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(flight.get(), "the upstream holds the round");
+        assert_eq!(heard.recv().await, Some("refused, retry later"));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!flight.get(), "said to work while the round waits out its backoff");
+        round.abort();
+    }
+
     /// A stored answer that took several rounds is served with their summed
     /// counts — what its proxied row stated — never the first round's alone.
     #[test]
@@ -12652,13 +12841,14 @@ mod tests {
         ] {
             upstream.insert(name, value.parse().unwrap());
         }
-        let relayed = |transport, streaming| {
+        let relayed_on = |transport, streaming, client_credential| {
             let mut dest = axum::http::HeaderMap::new();
-            super::relay_upstream_headers(&upstream, &mut dest, transport, streaming);
+            super::relay_upstream_headers(&upstream, &mut dest, transport, streaming, client_credential);
             let mut names: Vec<String> = dest.keys().map(|k| k.to_string()).collect();
             names.sort();
             names
         };
+        let relayed = |transport, streaming| relayed_on(transport, streaming, true);
         for streaming in [true, false] {
             assert_eq!(
                 relayed(UpstreamTransport::ChatgptCodex, streaming),
@@ -12670,5 +12860,12 @@ mod tests {
         assert!(default_stream.contains(&"x-ratelimit-remaining-requests".to_string()), "{default_stream:?}");
         assert!(!default_stream.contains(&"set-cookie".to_string()) && !default_stream.contains(&"x-codex-turn-state".to_string()));
         assert!(relayed(UpstreamTransport::Default, false).is_empty());
+        // The account the request was billed to is the client's to see only
+        // when it was the client's own: on the gateway's key the stream keeps
+        // every other header it relays (the positive control) and not that one.
+        assert!(default_stream.contains(&"openai-organization".to_string()), "{default_stream:?}");
+        let stored = relayed_on(UpstreamTransport::Default, true, false);
+        assert!(!stored.contains(&"openai-organization".to_string()), "{stored:?}");
+        assert!(stored.contains(&"x-ratelimit-remaining-requests".to_string()) && stored.contains(&"openai-model".to_string()), "{stored:?}");
     }
 }

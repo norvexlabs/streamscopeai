@@ -268,12 +268,12 @@ pub struct TenantConfig {
     pub log_level: String,
     /// When true, sanitize invalid characters from tool/function names in requests.
     pub sanitize_tool_names: bool,
-    /// How the Rhai transform engine should react when a script errors.
+    /// How the transform engine should react when a script errors.
     /// Stored as a string for settings simplicity; use
     /// [`crate::scripting::ScriptFailMode::parse`] to get the typed value.
     /// Values: `"open"` (default — skip failed script, continue) or
     /// `"closed"` (abort request / suppress block on any script error).
-    pub rhai_fail_mode: String,
+    pub script_fail_mode: String,
     /// Parsed tool risk rules from `system_settings.tool_rules.rules`.
     /// Strongly typed — config sync deserializes JSONB to `Rule` once at
     /// snapshot load. Invalid entries are dropped with a warning so a single
@@ -313,7 +313,7 @@ pub struct TenantConfig {
     pub tool_observing_profiles: std::collections::HashSet<uuid::Uuid>,
     /// Client detection patterns from app registry (synced from admin-api).
     pub app_patterns: std::sync::Arc<[AppPattern]>,
-    /// Active transform programs (Rhai scripts) for this tenant — the **full**
+    /// Active transform programs (scripts) for this tenant — the **full**
     /// flat list (every profile's programs, the Default included). Kept whole for
     /// the script-engine warm-up (which pre-compiles the union of all reachable
     /// programs); per-request resolution borrows a profile's pre-bucketed slice
@@ -472,7 +472,7 @@ impl Default for TenantConfig {
             content_logging_enabled: true,
             log_level: "info".to_string(),
             sanitize_tool_names: true,
-            rhai_fail_mode: "open".to_string(),
+            script_fail_mode: "open".to_string(),
             tool_rules: default_tool_rules(),
             tool_field_profiles: std::sync::Arc::default(),
             workspace_profiles: HashMap::new(),
@@ -514,11 +514,11 @@ impl Default for TenantConfig {
 }
 
 impl TenantConfig {
-    /// Parsed Rhai fail mode (see [`crate::scripting::ScriptFailMode`]).
+    /// Parsed script fail mode (see [`crate::scripting::ScriptFailMode`]).
     /// Unknown / missing / misspelled values silently fall back to
     /// `ScriptFailMode::Open` — safer default, preserves request flow.
-    pub fn rhai_fail_mode_enum(&self) -> crate::scripting::ScriptFailMode {
-        crate::scripting::ScriptFailMode::parse(&self.rhai_fail_mode)
+    pub fn script_fail_mode(&self) -> crate::scripting::ScriptFailMode {
+        crate::scripting::ScriptFailMode::parse(&self.script_fail_mode)
     }
 
     /// What the workspace asks of where its people's requests come from.

@@ -4389,6 +4389,10 @@ pub struct AttentionResponse {
     pub blocked: AttentionBlocked,
     pub guardrail: AttentionGuardrail,
     pub expiring: AttentionExpiring,
+    /// The organisation's keys that still work while the person who made them is
+    /// no longer a manager of their workspace, or an administrator. Whatever the
+    /// period and the workspace filter.
+    pub keys_of_left_makers: i64,
     pub errors: AttentionErrors,
     pub budget: AttentionBudget,
     pub upstreams: AttentionUpstreams,
@@ -4405,7 +4409,7 @@ pub struct AttentionResponse {
     tag = "Analytics",
     params(CrossAttentionQuery),
     responses(
-        (status = 200, description = "Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface.", body = AttentionResponse),
+        (status = 200, description = "Attention queue: counts of items needing operator action over the requested window — flagged sessions, blocked tool calls, guardrail findings, errors, upstream refusals — plus the organisation's unrevoked keys (gateway and automation, whatever the workspace filter) expired or expiring within `expiry_window_days`, the keys whose maker left, the budget scopes of the current day/month and the upstreams' health now. Each tile on the Dashboard Overview reads from a field on this response and deep-links into the corresponding management surface.", body = AttentionResponse),
         (status = 400, description = "Invalid time window", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),

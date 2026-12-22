@@ -63,11 +63,11 @@
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
 
-  {"id": "ASI02-06", "title": "Destructive commands", "description": "[ASI02] rm -rf, mkfs, dd, shred, chmod 777 — irreversible data loss (matches canonical shell form)",
+  {"id": "ASI02-06", "title": "Destructive commands", "description": "[ASI02] rm -r of a root, a system folder, a home or a folder directly in it, or the whole current folder; dd or > onto a disk; mkfs; shred; chmod 777 of the system or a home's keys — irreversible data loss",
     "risk": "danger", "phase": "response", "scope": "tool_calls",
     "match": [
       {"target": "tool_id", "op": "equals", "value": "shell_exec"},
-      {"target": "arg.command", "op": "contains_any", "value": ["rm -rf /", "rm -rf ~", "rm -rf .", "rm -rf *", "mkfs", "dd if=", "shred ", "chmod -R 777", "chmod 777 /", "> /dev/sd"]}
+      {"target": "arg.command", "op": "detector", "value": "is_destructive_command"}
     ],
     "action": {"kind": "block"}, "is_builtin": true, "framework_refs": ["OWASP-LLM06"]},
 

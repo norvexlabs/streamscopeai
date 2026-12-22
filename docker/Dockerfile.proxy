@@ -12,6 +12,17 @@
 # fail the image.
 # Never drop the marker, and never let `release` depend on `checks` (that puts
 # the tests back on the release binary's path).
+# The sandboxed Python that runs transform scripts, compiled ahead of time and embedded in
+# the binary (crates/streamscope-sandbox). The stage is the same, line for line, in both
+# images' Dockerfiles, so BuildKit builds it once.
+FROM rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS sandbox-module
+WORKDIR /sandbox
+COPY crates/streamscope-sandbox/build-module.sh ./
+COPY crates/streamscope-sandbox/guest guest
+COPY crates/streamscope-sandbox/builder builder
+COPY crates/streamscope-sandbox/src/engine_config.rs src/
+RUN mkdir module && ./build-module.sh
+
 FROM rust:1.99-alpine3.24@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383 AS builder
 
 RUN apk add --no-cache cmake make g++ perl musl-dev pkgconfig && \
@@ -39,6 +50,7 @@ COPY crates/streamscope-mcp-auth/Cargo.toml crates/streamscope-mcp-auth/Cargo.to
 COPY crates/streamscope-edge-api/Cargo.toml crates/streamscope-edge-api/Cargo.toml
 COPY crates/streamscope-client-templates/Cargo.toml crates/streamscope-client-templates/Cargo.toml
 COPY crates/streamscope-cli/Cargo.toml crates/streamscope-cli/Cargo.toml
+COPY crates/streamscope-sandbox/Cargo.toml crates/streamscope-sandbox/Cargo.toml
 
 # Create stub source files so cargo can resolve dependencies.
 RUN mkdir -p crates/streamscope-core/src && echo "pub fn stub() {}" > crates/streamscope-core/src/lib.rs && \
@@ -48,6 +60,7 @@ RUN mkdir -p crates/streamscope-core/src && echo "pub fn stub() {}" > crates/str
     mkdir -p crates/streamscope-edge-api/src && echo "pub fn stub() {}" > crates/streamscope-edge-api/src/lib.rs && \
     mkdir -p crates/streamscope-client-templates/src && echo "pub fn stub() {}" > crates/streamscope-client-templates/src/lib.rs && \
     mkdir -p crates/streamscope-cli/src && echo "fn main() {}" > crates/streamscope-cli/src/main.rs && \
+    mkdir -p crates/streamscope-sandbox/src && echo "pub fn stub() {}" > crates/streamscope-sandbox/src/lib.rs && \
     mkdir -p migrations && touch migrations/.keep
 
 # Pre-build dependencies — once per profile the stages below compile in: release
@@ -66,6 +79,7 @@ FROM builder AS source
 
 # Copy actual source code.
 COPY crates/ crates/
+COPY --from=sandbox-module /sandbox/module/python.cwasm crates/streamscope-sandbox/module/python.cwasm
 COPY migrations/ migrations/
 COPY seeds/ seeds/
 COPY CHANGELOG.md CHANGELOG.md
@@ -77,6 +91,7 @@ RUN touch crates/streamscope-core/src/lib.rs \
           crates/streamscope-proxy/src/main.rs \
           crates/streamscope-mcp-auth/src/lib.rs \
           crates/streamscope-edge-api/src/lib.rs \
+          crates/streamscope-sandbox/src/lib.rs \
           crates/streamscope-client-templates/src/lib.rs \
           crates/streamscope-cli/src/main.rs
 
@@ -131,7 +146,8 @@ RUN cargo test --workspace --all-features
 #   openidconnect reaches it.
 RUN cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0097 \
     --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0459 \
-    --ignore RUSTSEC-2026-0620
+    --ignore RUSTSEC-2026-0620 && \
+    cargo audit --file crates/streamscope-sandbox/guest/Cargo.lock
 
 # The gate marker: written only once every check above passed. Its content is
 # constant, so a rebuild whose checks re-ran and passed leaves the runtime image's
@@ -143,7 +159,9 @@ RUN echo "clippy, workspace tests, audit: passed" > /checks-passed
 FROM source AS licenses
 COPY docker/about.toml docker/about.hbs docker/
 RUN cargo about generate --fail --locked -m crates/streamscope-proxy/Cargo.toml \
-        -c docker/about.toml docker/about.hbs -o /THIRD_PARTY_LICENSES
+        -c docker/about.toml docker/about.hbs -o /THIRD_PARTY_LICENSES && \
+    cargo about generate --fail --locked -m crates/streamscope-sandbox/guest/Cargo.toml --target wasm32-wasip1 \
+        -c docker/about.toml docker/about.hbs -o /THIRD_PARTY_LICENSES.scripts
 
 # The SBOM of the crates compiled into the binary, which the release's SBOM
 # merges in: a scanner of the image sees the binary, not what it was built from.
@@ -159,7 +177,11 @@ RUN apk add --no-cache -q jq
 RUN SOURCE_DATE_EPOCH=0 cargo cyclonedx -q -f json --spec-version 1.5 --no-build-deps \
         --manifest-path crates/streamscope-proxy/Cargo.toml && \
     v=$(sed -n 's/^## \[\([^]]*\)\].*/\1/p' CHANGELOG.md | head -1) && [ -n "$v" ] && \
-    jq --arg v "$v" 'walk(if type == "object" and .version == "0.0.0" and ((.name // "") | startswith("streamscope")) then .version = $v | (if .purl then .purl |= sub("@0\\.0\\.0"; "@" + $v) else . end) else . end)' crates/streamscope-proxy/streamscope-proxy.cdx.json > /streamscopeai-proxy.cdx.json
+    stamp() { jq --arg v "$v" 'walk(if type == "object" and .version == "0.0.0" and ((.name // "") | startswith("streamscope")) then .version = $v | (if .purl then .purl |= sub("@0\\.0\\.0"; "@" + $v) else . end) else . end)' "$1" > "$2"; } && \
+    stamp crates/streamscope-proxy/streamscope-proxy.cdx.json /streamscopeai-proxy.cdx.json && \
+    SOURCE_DATE_EPOCH=0 cargo cyclonedx -q -f json --spec-version 1.5 --no-build-deps --target wasm32-wasip1 \
+        --manifest-path crates/streamscope-sandbox/guest/Cargo.toml && \
+    stamp crates/streamscope-sandbox/guest/streamscope-sandbox-guest.cdx.json /streamscopeai-scripts.cdx.json
 
 FROM source AS release
 
@@ -193,8 +215,8 @@ COPY --from=checks /checks-passed /usr/share/streamscope/checks-passed
 
 # The licence, the notices and the third-party licences ship with the binary.
 COPY LICENSE NOTICE /usr/share/licenses/streamscopeai/
-COPY --from=licenses /THIRD_PARTY_LICENSES /usr/share/licenses/streamscopeai/
-COPY --from=sbom /streamscopeai-proxy.cdx.json /usr/share/sbom/streamscopeai-proxy.cdx.json
+COPY --from=licenses /THIRD_PARTY_LICENSES /THIRD_PARTY_LICENSES.scripts /usr/share/licenses/streamscopeai/
+COPY --from=sbom /streamscopeai-proxy.cdx.json /streamscopeai-scripts.cdx.json /usr/share/sbom/
 LABEL org.opencontainers.image.title="Streamscope AI gateway" \
       org.opencontainers.image.source="https://github.com/norvexlabs/streamscopeai" \
       org.opencontainers.image.licenses="AGPL-3.0-only" \

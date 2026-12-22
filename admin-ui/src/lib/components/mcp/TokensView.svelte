@@ -215,7 +215,7 @@
         </thead>
         <tbody>
           {#each response.items as token}
-            {@const sp = tokenStatusLabel(token)}
+            {const sp = $derived(tokenStatusLabel(token))}
             <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
               <td class="px-5 py-2.5 font-mono text-xs text-(--text-primary)">{token.jti.toString().slice(0, 8)}…</td>
               <td class="px-5 py-2.5 text-(--text-primary)">{token.client_name ?? token.client_id}</td>
@@ -225,10 +225,10 @@
               <td class="px-5 py-2.5 text-xs text-(--text-secondary)">{formatTimeAgo(token.issued_at)}</td>
               <td class="px-5 py-2.5">
                 <span
-                  class="inline-flex items-center gap-1.5 text-xs"
-                  class:text-success={sp.kind === 'active'}
-                  class:text-error={sp.kind === 'revoked'}
-                  class:text-muted={sp.kind === 'expired'}
+                  class={[
+                    'inline-flex items-center gap-1.5 text-xs',
+                    sp.kind === 'active' ? 'text-(--success)' : sp.kind === 'revoked' ? 'text-(--error)' : 'text-(--text-secondary)',
+                  ]}
                 >
                   <span class="w-1.5 h-1.5 rounded-full {sp.kind === 'active' ? 'bg-(--success)' : sp.kind === 'revoked' ? 'bg-(--error)' : 'bg-(--text-secondary)'}"></span>
                   {sp.label}
@@ -278,9 +278,3 @@
   onconfirm={confirmRevoke}
   oncancel={() => (pendingRevoke = null)}
 />
-
-<style>
-  .text-success { color: var(--success); }
-  .text-error { color: var(--error); }
-  .text-muted { color: var(--text-secondary); }
-</style>

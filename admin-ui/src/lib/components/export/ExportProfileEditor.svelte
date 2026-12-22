@@ -151,7 +151,7 @@
 
     <div class="space-y-4">
       {#each rules as rule, i (i)}
-        {@const t = rule.trigger}
+        {const t = $derived(rule.trigger)}
         <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border) space-y-4" data-testid="export-rule">
           <div class="flex items-start justify-between gap-4">
             <p class="text-sm text-(--text-secondary)">{@render line(rule)}</p>

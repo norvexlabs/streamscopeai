@@ -15,9 +15,11 @@
     onEditBudget?: (key: KeyListItem) => void;
     /** When provided, shows a "Rotate" action (service-account keys). */
     onRotate?: (key: KeyListItem) => void;
+    /** A key of a built-in account, which has a rotate action of its own. */
+    builtIn?: boolean;
   }
 
-  let { key_data, usage, onRevoke, onEditBudget, onRotate }: Props = $props();
+  let { key_data, usage, onRevoke, onEditBudget, onRotate, builtIn = false }: Props = $props();
 
   const isGateway = $derived(key_data.kind === 'sk' || key_data.kind === 'vk');
 
@@ -111,15 +113,26 @@
         {/if}
       </span>
     {/if}
-    {#if isGateway}
-      <span class="opacity-40">&middot;</span>
-      <span class="truncate" data-testid="key-origin">{keyOriginLabel(key_data.minted_by, key_data.cli_device_name)}</span>
-    {/if}
+    <span class="opacity-40">&middot;</span>
+    <span class="truncate" data-testid="key-origin">{keyOriginLabel(key_data.minted_by, key_data.cli_device_name, key_data.minted_by_email)}</span>
   </div>
 
-  <!-- Row 3: actions (hover) -->
+  {#if key_data.maker_left}
+    <p class="mt-1.5 text-xs text-(--warning)" data-testid="key-maker-left">
+      The person who made this key saw its value, and no longer has the role to make it.
+      {#if builtIn}
+        Rotate it from Auth → Service Accounts.
+      {:else if onRotate}
+        Rotate or revoke it.
+      {:else}
+        Revoke it. Its user can make a new one in the portal.
+      {/if}
+    </p>
+  {/if}
+
+  <!-- Row 3: actions (hover; always shown on a key that needs one) -->
   {#if !isRevoked}
-    <div class="flex justify-end gap-1 mt-1.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+    <div class="flex justify-end gap-1 mt-1.5 {key_data.maker_left ? '' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity'}">
       {#if onEditBudget && isGateway}
         <button
           onclick={() => onEditBudget?.(key_data)}

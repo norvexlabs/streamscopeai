@@ -7,7 +7,7 @@ describe('isVendor', () => {
   it('is true for the hosted classifiers only', () => {
     expect(isVendor('lakera_guard')).toBe(true);
     expect(isVendor('aws_bedrock_guardrails')).toBe(true);
-    expect(isVendor('hf_text_classification')).toBe(false);
+    expect(isVendor('guardrail_check')).toBe(false);
     expect(isVendor('openai_moderations')).toBe(false);
   });
 });
@@ -19,13 +19,13 @@ describe('credentialBody', () => {
   });
 
   it('never sends a credential for a self-hosted classifier', () => {
-    expect(credentialBody('hf_text_classification', { ...empty, apiKey: 'k' }, false)).toBeUndefined();
+    expect(credentialBody('guardrail_check', { ...empty, apiKey: 'k' }, false)).toBeUndefined();
     expect(credentialBody('openai_moderations', { ...empty, apiKey: 'k' }, false)).toBeUndefined();
   });
 
   it('clears on request, also once back on a self-hosted classifier', () => {
     expect(credentialBody('azure_prompt_shields', { ...empty, apiKey: 'k' }, true)).toBe('');
-    expect(credentialBody('hf_text_classification', empty, true)).toBe('');
+    expect(credentialBody('guardrail_check', empty, true)).toBe('');
   });
 
   it('sends the key, and the Lakera project only to Lakera', () => {

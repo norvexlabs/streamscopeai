@@ -59,6 +59,11 @@ pub fn emit_task_state(state: &A2aTaskState) -> String {
 
 // ── small access helpers ─────────────────────────────────────────────────────
 
+/// Whether a oneof holds this member: `null` is an absent one, as ProtoJSON reads it.
+fn present(v: &Value, member: &str) -> bool {
+    v.get(member).is_some_and(|x| !x.is_null())
+}
+
 fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
 }
@@ -83,14 +88,11 @@ fn str_vec(v: &Value, key: &str) -> Vec<String> {
 pub fn parse_part(v: &Value) -> A2aPart {
     let media_type = str_field(v, "mediaType");
     let filename = str_field(v, "filename");
-    let members = [
-        v.get("text").is_some(),
-        v.get("raw").is_some(),
-        v.get("url").is_some(),
-        v.get("data").is_some(),
-    ];
-    if members.iter().filter(|m| **m).count() != 1 {
-        return A2aPart::Unknown(v.clone());
+    match ["text", "raw", "url", "data"].iter().filter(|m| present(v, m)).count() {
+        1 => {}
+        // `data` is any JSON value, `null` included.
+        0 if v.get("data").is_some() => return A2aPart::Data { data: Value::Null, media_type },
+        _ => return A2aPart::Unknown(v.clone()),
     }
     if let Some(text) = v.get("text").and_then(Value::as_str) {
         A2aPart::Text {
@@ -109,7 +111,7 @@ pub fn parse_part(v: &Value) -> A2aPart {
             media_type,
             filename,
         }
-    } else if let Some(data) = v.get("data") {
+    } else if let Some(data) = v.get("data").filter(|d| !d.is_null()) {
         A2aPart::Data {
             data: data.clone(),
             media_type,
@@ -333,27 +335,27 @@ pub fn emit_task(t: &A2aTask) -> Value {
 /// members are the same oneof prefix). Unrecognizable ⇒ `Unknown` (lossless).
 pub fn parse_stream_response(v: &Value) -> A2aStreamEvent {
     let members = [
-        v.get("task").is_some(),
-        v.get("message").is_some(),
-        v.get("statusUpdate").is_some(),
-        v.get("artifactUpdate").is_some(),
+        present(v, "task"),
+        present(v, "message"),
+        present(v, "statusUpdate"),
+        present(v, "artifactUpdate"),
     ];
     if members.iter().filter(|m| **m).count() != 1 {
         return A2aStreamEvent::Unknown(v.clone());
     }
-    if let Some(t) = v.get("task") {
+    if let Some(t) = v.get("task").filter(|x| !x.is_null()) {
         return match parse_task(t) {
             Some(task) => A2aStreamEvent::Task(task),
             None => A2aStreamEvent::Unknown(v.clone()),
         };
     }
-    if let Some(m) = v.get("message") {
+    if let Some(m) = v.get("message").filter(|x| !x.is_null()) {
         return match parse_message(m) {
             Some(msg) => A2aStreamEvent::Message(msg),
             None => A2aStreamEvent::Unknown(v.clone()),
         };
     }
-    if let Some(su) = v.get("statusUpdate") {
+    if let Some(su) = v.get("statusUpdate").filter(|x| !x.is_null()) {
         if let (Some(task_id), Some(status)) = (
             str_field(su, "taskId"),
             su.get("status").and_then(parse_task_status),
@@ -366,7 +368,7 @@ pub fn parse_stream_response(v: &Value) -> A2aStreamEvent {
         }
         return A2aStreamEvent::Unknown(v.clone());
     }
-    if let Some(au) = v.get("artifactUpdate") {
+    if let Some(au) = v.get("artifactUpdate").filter(|x| !x.is_null()) {
         if let (Some(task_id), Some(artifact)) = (
             str_field(au, "taskId"),
             au.get("artifact").and_then(parse_artifact),
@@ -461,6 +463,11 @@ mod tests {
         assert_matches!(parse_part(&both), A2aPart::Unknown(v) if v == both);
         let none = json!({"mediaType": "text/plain"});
         assert_matches!(parse_part(&none), A2aPart::Unknown(_));
+        // A null member is absent: it must not hide the text beside it.
+        assert_matches!(parse_part(&json!({"text": "hi", "raw": null, "data": null})), A2aPart::Text { text, .. } if text == "hi");
+        assert_matches!(parse_part(&json!({"text": ["hi"], "data": null})), A2aPart::Unknown(_));
+        assert_matches!(parse_part(&json!({"data": null})), A2aPart::Data { data: Value::Null, .. });
+        assert_matches!(parse_stream_response(&json!({"task": null, "message": {"messageId": "m", "role": "ROLE_AGENT", "parts": []}})), A2aStreamEvent::Message(_));
         // Wrong JSON type in the sole member.
         assert_matches!(parse_part(&json!({"text": 42})), A2aPart::Unknown(_));
     }

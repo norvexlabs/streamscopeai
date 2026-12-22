@@ -1614,9 +1614,9 @@ pub async fn mcp_handler(
         }
     };
 
-    handle_authenticated_request(
+    super::left_row::scoped(handle_authenticated_request(
         state, slug, req, identity, request_id, started, user_agent, mcp_session_id, false, era,
-    )
+    ))
     .await
 }
 
@@ -1703,9 +1703,9 @@ pub async fn mcp_fwd_handler(
         }
     };
 
-    handle_authenticated_request(
+    super::left_row::scoped(handle_authenticated_request(
         state, slug, req, identity, request_id, started, user_agent, mcp_session_id, true, era,
-    )
+    ))
     .await
 }
 
@@ -2494,6 +2494,39 @@ async fn handle_authenticated_request(
         sign_ins_url: portal_sign_ins_url(&tenant_cfg),
     };
 
+    // The row this call leaves should its client go once it is sent
+    // (`left_row`): who made it and what it called, the answer unknown.
+    super::left_row::describe(|| super::left_row::Described {
+        record: McpAuditRecord {
+            tenant_id: identity.tenant_id,
+            workspace_id: identity.user.workspace_id,
+            user_id: identity.user_id,
+            key_id: identity.key_id,
+            provenance: identity.user.provenance.record(),
+            stream_account: identity.stream_account(),
+            app_id: identity.app_id.clone(),
+            session_id: identity.audit_session_id(mcp_session_id.as_deref()),
+            user_agent: user_agent.clone(),
+            detection_method: identity.detection_method.clone(),
+            virtual_server_id: virtual_server.id,
+            mcp_session_id: mcp_session_id.clone(),
+            tool_id: if scope == McpScope::ToolCall { resolved_tool_id(&request) } else { None },
+            prompt_id: if scope == McpScope::PromptGet { resolved_prompt_id(&request) } else { None },
+            resource_uri: if scope == McpScope::ResourceRead { resolved_resource_uri(&request) } else { None },
+            request_bytes: Some(request_bytes),
+            protocol_version: identity.declared_protocol_version.clone(),
+            // What the normal row records of the call: its parameters, the
+            // policy's decision on it, and the badges that decision raises.
+            params: cap_audit_payload(request.params.clone()),
+            badges: build_mcp_audit_badges(policy_classification.as_ref(), None),
+            transform_diff: policy_transform_diff(policy_classification.as_ref()),
+            ..super::left_row::abandoned(request_id, request.method.clone())
+        },
+        audit_tx: state.mcp.mcp_audit_tx.clone(),
+        tracker: state.app.audit_task_tracker.clone(),
+        started,
+    });
+
     // `tools/call` and `prompts/get` are the two scopes whose upstream may
     // emit `text/event-stream` to interleave server-initiated
     // `sampling`/`elicitation` requests with the eventual result. Route both
@@ -3032,6 +3065,7 @@ async fn handle_method_streaming(
             Err(e) => Err(e),
         }
     } else {
+        super::left_row::forwarded();
         upstream::call_with_auth_for_streaming(
             &upstream,
             &upstream_auth,
@@ -3876,6 +3910,8 @@ fn stream_method_response(
     // graceful shutdown waits on the tracker before draining the audit
     // writers so the row is never lost.
     let audit_tracker = state.app.audit_task_tracker.clone();
+    // The pump writes the request's row from here, however its client ends.
+    super::left_row::written();
     // The request ends when this pump has reported how: it holds the outcome
     // until its audit row is written.
     let request_end = OutcomeCell::current();
@@ -8366,6 +8402,7 @@ async fn call_modern_upstream(
                 return Ok((cached, None));
             }
 
+            super::left_row::forwarded();
             let (mut resp, _) = upstream::call_with_auth(
                 upstream,
                 &upstream_auth,
@@ -8564,6 +8601,7 @@ async fn call_cached(
             cached.id = request.id.clone().unwrap_or(RpcId::Null);
             return Ok((cached, None));
         }
+        super::left_row::forwarded();
         let (resp, sid) =
             upstream::call_with_auth(upstream, &upstream_auth, request, effective_sid, negotiated_version.as_deref())
                 .await?;
@@ -8575,6 +8613,7 @@ async fn call_cached(
         return Ok((resp, sid));
     }
 
+    super::left_row::forwarded();
     let (resp, sid) =
         upstream::call_with_auth(upstream, &upstream_auth, request, effective_sid, negotiated_version.as_deref())
             .await?;
@@ -8761,6 +8800,7 @@ async fn dispatch_legacy_sse(
         }
     };
 
+    super::left_row::forwarded();
     let resp = session.call_request(&client, request).await?;
     Ok((resp, Some(agent_session_id)))
 }
@@ -9691,6 +9731,18 @@ fn policy_classification_json(r: &streamscope_core::config::tool_rules::RiskResu
     classification
 }
 
+/// The row's `transform_diff` for a policy classification: the rule that
+/// fired, when one did. A bare allow result with no rule id is dropped —
+/// there's nothing operator-visible to surface.
+fn policy_transform_diff(policy: Option<&streamscope_core::config::tool_rules::RiskResult>) -> serde_json::Value {
+    match policy {
+        Some(r) if r.id.is_some() || r.action != "allow" => {
+            serde_json::json!({ "policy_classification": policy_classification_json(r) })
+        }
+        _ => serde_json::Value::Object(Default::default()),
+    }
+}
+
 /// Build the per-record badge vector from policy classification + JSON-RPC
 /// error code. Mirrors the LLM proxy's `BadgeBuilder` flow for the MCP
 /// signals operators care about today:
@@ -9828,12 +9880,7 @@ async fn emit_audit_with_policy(
     // Build transform_diff from the classification (if any). A bare allow
     // result with no rule id is dropped — there's nothing operator-visible
     // to surface.
-    let transform_diff = match policy_classification.as_ref() {
-        Some(r) if r.id.is_some() || r.action != "allow" => {
-            serde_json::json!({ "policy_classification": policy_classification_json(r) })
-        }
-        _ => serde_json::Value::Object(Default::default()),
-    };
+    let transform_diff = policy_transform_diff(policy_classification.as_ref());
 
     let badges = build_mcp_audit_badges(policy_classification.as_ref(), error_code);
 
@@ -9883,9 +9930,15 @@ async fn emit_audit_with_policy(
     };
 
     observe_answer(OutcomeCell::current().as_ref(), &record.method, answer_reason(error));
-    if let Err(e) = state.mcp.mcp_audit_tx.deliver(record).await {
-        tracing::error!("mcp audit channel send failed: {e}");
+    // This is the request's row; it is delivered even if the client goes
+    // while it waits for room.
+    super::left_row::written();
+    fn report(delivered: Result<streamscope_core::audit::Delivered, tokio::sync::mpsc::error::SendError<McpAuditRecord>>) {
+        if let Err(e) = delivered {
+            tracing::error!("mcp audit channel send failed: {e}");
+        }
     }
+    report(state.mcp.mcp_audit_tx.deliver_held(record, report).await);
 }
 
 // ───────────────────────────────────────────────────────────────────────────

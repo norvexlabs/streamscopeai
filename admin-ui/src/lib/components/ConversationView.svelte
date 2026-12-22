@@ -200,7 +200,7 @@
     expandedBlocks[key] = !expandedBlocks[key];
   }
 
-  // Hoisted out of the template: an object literal inside `{@const … { … }}`
+  // Hoisted out of the template: an object literal inside `{const … { … }}`
   // trips knip's lib-component parser (entry files are fine), degrading its
   // whole-graph dead-code analysis.
   function msgCount(td: TransformDiff | null | undefined): { before: number; after: number } | undefined {
@@ -314,11 +314,11 @@
 
         <!-- Turn Boundary (with time gap merged if preceding event is time_gap) -->
         {:else if event.type === 'turn_boundary'}
-          {@const prevEvent = idx > 0 ? events[idx - 1] : null}
-          {@const timeGap = prevEvent?.type === 'time_gap' ? prevEvent.gap_ms : null}
-          {@const meta = turnMetadata.get(event.turn ?? -1)}
-          {@const turnNum = event.turn ?? -1}
-          {@const hasRaw = turnRawMap.has(turnNum)}
+          {const prevEvent = $derived(idx > 0 ? events[idx - 1] : null)}
+          {const timeGap = $derived(prevEvent?.type === 'time_gap' ? prevEvent.gap_ms : null)}
+          {const meta = $derived(turnMetadata.get(event.turn ?? -1))}
+          {const turnNum = $derived(event.turn ?? -1)}
+          {const hasRaw = $derived(turnRawMap.has(turnNum))}
 
           <div id="turn-{turnNum}" class="py-1 scroll-mt-16">
             <!-- Main line: Turn N · model_requested → [icon] server / model_used · finish_reason -->
@@ -391,16 +391,16 @@
                   {/if}
                 </span>
                 {#if meta.badges && meta.badges.length > 0}
-                  {@const td = meta.transform_diff}
-                  {@const modifyingTransforms = Array.from(new Set((td?.injection_blocks ?? []).map(b => b.transform).filter(Boolean)))}
-                  {@const messageCount = msgCount(td)}
+                  {const td = $derived(meta.transform_diff)}
+                  {const modifyingTransforms = $derived(Array.from(new Set((td?.injection_blocks ?? []).map(b => b.transform).filter(Boolean))))}
+                  {const messageCount = $derived(msgCount(td))}
                   {#each dedupeBadgesByCode(turnScopedBadges(meta.badges)) as badge (badge.code)}
                     <Badge {badge} context={{ modifyingTransforms, messageCount }} />
                   {/each}
                 {/if}
                 <!-- Transform summary badge -->
                 {#if meta.transform_diff || (meta.badges && meta.badges.length > 0)}
-                {@const txSummary = summarizeTransforms(meta.transform_diff)}
+                {const txSummary = $derived(summarizeTransforms(meta.transform_diff))}
                 {#if txSummary.hasData}
                   <button
                     onclick={() => toggleBlock(`diff-${turnNum}`)}
@@ -421,7 +421,7 @@
                 {/if}
                 <!-- Telemetry-dropped chip: client in-band telemetry scrubbed during protocol conversion. -->
                 {#if meta.transform_diff?.telemetry_dropped}
-                {@const dropped = meta.transform_diff.telemetry_dropped}
+                {const dropped = $derived(meta.transform_diff.telemetry_dropped)}
                 {#if dropped.length > 0}
                   <span
                     data-testid="telemetry-dropped-chip"
@@ -438,9 +438,9 @@
                      /audit/{request_id}/web endpoint. Mirrors
                      the transform-summary toggle pattern next to it. -->
                 {#if meta.request_id && onLoadWeb && meta.badges?.some((b) => b.code.startsWith('web_substitut'))}
-                {@const wsKey = `websearches-${turnNum}`}
-                {@const expanded = expandedBlocks[wsKey] ?? false}
-                {@const ws = webSearches[meta.request_id]}
+                {const wsKey = $derived(`websearches-${turnNum}`)}
+                {const expanded = $derived(expandedBlocks[wsKey] ?? false)}
+                {const ws = $derived(webSearches[meta.request_id])}
                   <button
                     onclick={() => {
                       toggleBlock(wsKey);
@@ -490,7 +490,7 @@
                toggle. Each entry renders the canonical
                <WebCallEvent> component the audit detail uses. -->
           {#if onLoadWeb && expandedBlocks[`websearches-${turnNum}`] && meta?.request_id}
-            {@const ws = webSearches[meta.request_id]}
+            {const ws = $derived(webSearches[meta.request_id])}
             <div class="rounded-lg bg-(--bg-primary) border border-(--border) p-3 space-y-2">
               {#if ws === undefined || ws === null}
                 <div class="text-xs text-(--text-secondary)">{m.conv_loading_web_searches()}</div>
@@ -509,14 +509,14 @@
 
           <!-- Inline transform summary + diffs viewer -->
           {#if expandedBlocks[`diff-${turnNum}`] && meta?.transform_diff}
-            {@const td = meta.transform_diff}
+            {const td = $derived(meta.transform_diff)}
             <div class="rounded-lg bg-(--bg-primary) border border-(--border) p-3 space-y-2">
               <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.conv_transforms_applied()}</span>
               <!-- Request-side transform programs (typed outcome) -->
               {#if td.transform_programs?.length}
                 <div class="space-y-1">
                   {#each td.transform_programs as prog}
-                    {@const isError = prog.outcome === 'errored'}
+                    {const isError = $derived(prog.outcome === 'errored')}
                     <div class="flex items-center gap-2 text-xs">
                       <span class="{isError ? 'text-(--warning)' : 'text-(--success)'}">{isError ? 'E' : 'T'}</span>
                       <span class="text-(--text-primary)">{prog.name}</span>
@@ -562,7 +562,7 @@
                 <div class="pt-1 border-t border-(--border)">
                   <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">{m.conv_response_transforms()}</span>
                   {#each td.response_transform_programs as prog}
-                    {@const isError = prog.outcome === 'errored'}
+                    {const isError = $derived(prog.outcome === 'errored')}
                     <div class="flex items-center gap-2 text-xs mt-1">
                       <span class="{isError ? 'text-(--warning)' : 'text-(--success)'}">{isError ? 'E' : 'T'}</span>
                       <span class="text-(--text-primary)">{prog.name}</span>
@@ -623,17 +623,17 @@
 
           <!-- Canonical request parameters + tools available (from domain normalization) -->
           {#if paramsByTurn.has(turnNum)}
-            {@const turnParam = paramsByTurn.get(turnNum)!}
+            {const turnParam = $derived(paramsByTurn.get(turnNum)!)}
             <RequestParamsPanel params={turnParam.params} toolsHash={turnParam.tools_hash} protocol={turnParam.protocol} />
           {/if}
 
         <!-- System Prompt -->
         {:else if event.type === 'system_prompt'}
-          {@const turnMeta = event.turn != null ? turnMetadata.get(event.turn) : undefined}
-          {@const injectedPrompt = turnMeta?.transform_diff?.injected_system_prompt}
-          {@const sysBlocks = (turnMeta?.transform_diff?.injection_blocks ?? []).filter((b: InjectionBlock) => b.field === 'system_prompt')}
-          {@const isModified = viewMode === 'effective' && (!!injectedPrompt || sysBlocks.length > 0)}
-          {@const displayContent = isModified && injectedPrompt ? injectedPrompt : (event.content ?? '')}
+          {const turnMeta = $derived(event.turn != null ? turnMetadata.get(event.turn) : undefined)}
+          {const injectedPrompt = $derived(turnMeta?.transform_diff?.injected_system_prompt)}
+          {const sysBlocks = $derived((turnMeta?.transform_diff?.injection_blocks ?? []).filter((b: InjectionBlock) => b.field === 'system_prompt'))}
+          {const isModified = $derived(viewMode === 'effective' && (!!injectedPrompt || sysBlocks.length > 0))}
+          {const displayContent = $derived(isModified && injectedPrompt ? injectedPrompt : (event.content ?? ''))}
           <div class="rounded-xl border border-dashed {isModified ? 'bg-(--success-bg) border-(--success-border)' : 'bg-(--tag-violet-bg) border-(--tag-violet-mark)/30'} overflow-hidden">
             <button
               onclick={() => toggleBlock(`sys-${idx}`)}
@@ -700,7 +700,7 @@
                  guardrail flagged this message, wrap it in a shield border +
                  banner — the request-phase sibling of the web ToolResult card. -->
             {#if event.role === 'user'}
-              {@const gs = event.guardrails ?? []}
+              {const gs = $derived(event.guardrails ?? [])}
               <div class="flex justify-start {!event.is_new ? 'opacity-40' : ''}">
                 <div
                   class="max-w-[85%] rounded-2xl rounded-bl-md bg-(--tag-blue-bg) {gs.length > 0 ? 'border overflow-hidden' : ''}"
@@ -817,7 +817,7 @@
         <!-- Tool Call / Tool Result — shared components keep the session view
              and the /tool-calls invocation feed rendering identical. -->
         {:else if event.type === 'tool_call'}
-          {@const spawned = spawnAnchoredChildren.byKey.get(spawnKey(event.turn, event.id)) ?? []}
+          {const spawned = $derived(spawnAnchoredChildren.byKey.get(spawnKey(event.turn, event.id)) ?? [])}
           <ToolCallEvent {event} {showPrior} />
           <!-- Child sessions spawned by THIS exact call — anchored precisely,
                not just at the turn boundary. -->
@@ -852,7 +852,7 @@
              dispatches AND substitution-loop children inline in the
              event stream. Click → focused view in /audit?kind=web. -->
         {:else if event.type === 'web_call'}
-          {@const gs = event.guardrails ?? []}
+          {const gs = $derived(event.guardrails ?? [])}
           <div
             class="rounded-lg border-l-2 {gs.length > 0 ? 'border border-l-2' : ''} overflow-hidden"
             style={gs.length > 0 ? `border-color: var(--${guardrailsTone(gs)})` : 'border-color: var(--chart-4)'}
@@ -936,13 +936,13 @@
              Left bubble: request input (prompt / uploaded file).
              Right bubble: response output (generated media / transcription / job). -->
         {:else if event.type === 'media_api_call'}
-          {@const mcall = event.media_call}
-          {@const mcat = mediaCallCategory(mcall)}
-          {@const mtitle = mediaCallTitle(mcall)}
-          {@const minput = firstTextBlock(mcall?.input)}
-          {@const moutput = firstTextBlock(mcall?.output)}
-          {@const req_blob = firstBlobRef(mcall?.input)}
-          {@const resp_blob = firstBlobRef(mcall?.output)}
+          {const mcall = $derived(event.media_call)}
+          {const mcat = $derived(mediaCallCategory(mcall))}
+          {const mtitle = $derived(mediaCallTitle(mcall))}
+          {const minput = $derived(firstTextBlock(mcall?.input))}
+          {const moutput = $derived(firstTextBlock(mcall?.output))}
+          {const req_blob = $derived(firstBlobRef(mcall?.input))}
+          {const resp_blob = $derived(firstBlobRef(mcall?.output))}
           <div class="flex justify-start">
             <div class="max-w-[85%] rounded-2xl rounded-bl-md px-4 py-3 bg-(--tag-blue-bg)">
               <div class="flex items-center gap-2 mb-1">

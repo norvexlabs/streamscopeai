@@ -159,6 +159,8 @@ pub struct WorkspaceMemberInfo {
     pub role: String,
     /// The member's non-revoked, non-expired keys **in this workspace**.
     pub active_keys: i64,
+    /// A service account: an administrator makes its gateway keys, not a manager.
+    pub is_service_account: bool,
 }
 
 #[utoipa::path(
@@ -187,12 +189,13 @@ pub async fn list_members(
                   COALESCE(COUNT(k.id) FILTER (
                       WHERE k.revoked_at IS NULL
                         AND (k.expires_at IS NULL OR k.expires_at > NOW())
-                  ), 0)::bigint AS active_keys
+                  ), 0)::bigint AS active_keys,
+                  u.auth_source IS NOT DISTINCT FROM 'service' AS is_service_account
            FROM workspace_members m
            JOIN users u ON u.id = m.user_id
            LEFT JOIN api_keys k ON k.user_id = m.user_id AND k.workspace_id = m.workspace_id
            WHERE m.workspace_id = $1 AND u.email <> $4
-           GROUP BY u.tenant_id, u.id, u.email, u.display_name, m.role
+           GROUP BY u.tenant_id, u.id, u.email, u.display_name, u.auth_source, m.role
            ORDER BY u.email
            LIMIT $2 OFFSET $3"#,
     )
@@ -353,6 +356,28 @@ pub async fn member_stats(
 // POST /workspaces/{id}/members/{uid}/keys — mint a key for a member
 // ---------------------------------------------------------------------------
 
+/// A manager makes keys for people. A service account is asked for no sandbox,
+/// and one an administrator made takes no member limit: a lasting key of it would
+/// take the manager out of both. (An automation account makes its own keys with
+/// its `ak-`, for a day at most: `PortalUser::may_make_key_until`.)
+async fn refuse_service_account(db: &mut TenantConn, member_id: Uuid) -> Result<(), ApiError> {
+    let service: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND auth_source = 'service')",
+    )
+    .bind(member_id)
+    .fetch_one(db.conn())
+    .await
+    .map_err(|e| {
+        tracing::error!("manager mint member key: read the member: {e}");
+        ApiError::internal("internal error")
+    })?;
+    if service {
+        return Err(ApiError::forbidden("this member is a service account: an administrator makes its gateway keys")
+            .code(ApiErrorCode::PermissionDenied));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, ToSchema)]
 pub struct MintForMemberRequest {
     pub name: String,
@@ -388,7 +413,7 @@ pub struct MintForMemberRequest {
     responses(
         (status = 201, description = "Key minted for the member (plaintext once)", body = CreatePortalKeyResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
-        (status = 403, description = "Not a manager of this workspace", body = ApiErrorResponse),
+        (status = 403, description = "Not a manager of this workspace, or the member is a service account", body = ApiErrorResponse),
         (status = 404, description = "User is not a member of this workspace", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
@@ -408,6 +433,8 @@ pub async fn mint_member_key(
     require_member(&mut db, workspace_id, member_id).await?;
     // Audit this as a manager-on-member action regardless of outcome below.
     audit_target.set(member_id);
+    refuse_service_account(&mut db, member_id).await?;
+    user.may_make_key_until(body.expires_at)?;
 
     if body.name.trim().is_empty() {
         return Err(ApiError::bad_request("key name is required"));
@@ -486,9 +513,10 @@ pub async fn mint_member_key(
     sqlx::query(
         r#"INSERT INTO api_keys
                (id, tenant_id, workspace_id, user_id, minted_by, minted_by_user_id,
+                minted_by_id, minted_by_email,
                 key_hash, key_prefix, name, forward_auth, downstream_provider_id, expires_at, created_at,
                 daily_budget, monthly_budget, budget_mode, qos_class_id)
-           VALUES ($1, $2, $3, $4, CASE WHEN $4 = $5 THEN 'owner' ELSE 'manager' END, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"#,
+           VALUES ($1, $2, $3, $4, CASE WHEN $4 = $5 THEN 'owner' ELSE 'manager' END, $5, $17, $18, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"#,
     )
     .bind(id)
     .bind(db.tenant_uuid())
@@ -506,6 +534,9 @@ pub async fn mint_member_key(
     .bind(monthly_budget)
     .bind(budget_mode)
     .bind(qos_class_id)
+    // The person who sees the value; an automation key is none.
+    .bind(user.key_id.is_none().then_some(user.user_id))
+    .bind(user.key_id.is_none().then_some(&user.email))
     .execute(db.conn())
     .await
     .map_err(|e| {

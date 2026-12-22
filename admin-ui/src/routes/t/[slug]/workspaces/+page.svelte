@@ -122,7 +122,7 @@
         </thead>
         <tbody>
           {#each workspaces as ws (ws.id)}
-            {@const toolsProfile = ws.assigned_profiles?.find((p) => p.kind === 'tools')}
+            {const toolsProfile = $derived(ws.assigned_profiles?.find((p) => p.kind === 'tools'))}
             <tr
               class="border-b border-(--border) last:border-0 hover:bg-(--bg-elevated) cursor-pointer"
               onclick={() => goto(thref(slug, `/workspaces/${ws.id}`))}

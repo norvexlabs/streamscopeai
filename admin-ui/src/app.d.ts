@@ -3,6 +3,10 @@ import type { Me, PortalMe } from '#lib/api-types.js';
 declare global {
   const __APP_VERSION__: string;
   namespace App {
+    interface Error {
+      /** The API's error code, on an answer `hooks.server.ts` words itself. */
+      code?: string;
+    }
     interface Locals {
       /** The console identity `/auth/me` answered while validating the session,
        *  built by `consoleUser`, which leaves out the token: this object reaches

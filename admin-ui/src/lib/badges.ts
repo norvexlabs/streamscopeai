@@ -136,6 +136,8 @@ const ATTENTION_BADGE_CODES: ReadonlySet<AuditBadge['code']> = new Set([
   // indistinguishable from a request that was genuinely free — the one place
   // the difference has to be visible without opening the row.
   'unpriced',
+  // A cost the gateway estimated: the provider counted nothing it could bill.
+  'cost_estimated',
   // The workspace asks for the sandbox and this request came from outside it.
   'unattested',
   // An agent stuck repeating the same tool calls burns turns until something
@@ -1024,6 +1026,15 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
     iconName: 'alert',
   },
+  cost_estimated: {
+    label: 'Estimated cost',
+    help: () => m.badge_help_cost_estimated(),
+    family: 'capacity',
+    surfaces: ['llm'],
+    tooltip: () => m.badge_help_cost_estimated(),
+    classes: 'bg-(--tag-amber-bg) text-(--tag-amber-text) border border-(--warning)/30',
+    iconName: 'alert',
+  },
   unattested: {
     label: 'Outside the sandbox',
     help: () => m.badge_help_unattested(),
@@ -1077,21 +1088,20 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     tooltip: (b) => {
       if (b.code !== 'guardrail_error') return '';
       // An incomplete scan is not a detector failure: it reads the same every
-      // time (window cap, empty extraction, text too dense for the classifier
-      // to read, truncated stream capture), so the rest was never screened
+      // time (window cap, empty extraction, text too long for the classifier,
+      // truncated stream capture), so the rest was never screened
       // either way. A transient cause carries its own reason.
       if (b.reason === 'incomplete_scan') {
-        return 'Injection guardrail could not screen the content in full — it exceeded the scan window cap, was too dense for the classifier to read, yielded no readable text, or was captured only in part. The unscreened remainder was never classified: in observe mode it was delivered and only recorded; in enforce mode the per-profile fail-mode decided whether it passed.';
+        return 'Injection guardrail could not screen the content in full — it exceeded the scan window cap, was too long for the classifier, yielded no readable text, or was captured only in part. The unscreened remainder was never classified: in observe mode it was delivered and only recorded; in enforce mode the per-profile fail-mode decided whether it passed.';
       }
-      // A window the classifier refused even sent alone: its description of
-      // the model went stale, or it truncates nothing it is not told to.
+      // A part the classifier could not read: over its token limit, or an error on it.
       if (b.reason === 'refused') {
-        return 'Injection guardrail screened this content only in part — the classifier refused part of it as over its token limit (its model may have just changed). The unscreened remainder is screened again on the next request; meanwhile the per-profile fail-mode decided whether it passed.';
+        return 'Injection guardrail screened this content only in part — the classifier could not read part of it: it was over its token limit, or the classifier had an error on it. The unscreened remainder is screened again on the next request; meanwhile the per-profile fail-mode decided whether it passed.';
       }
       // The round's budget ran out before this content: what fits depends on
       // what else was screened with it, so it is screened again next time.
       if (b.reason === 'round_budget') {
-        return 'Injection guardrail screened this content only in part — the round\'s budget (what the classifier reads in one screening, shared by everything screened with it) ran out first. The unscreened remainder is screened again on the next request; meanwhile the per-profile fail-mode decided whether it passed.';
+        return 'Injection guardrail screened this content only in part — the round\'s budget (what the classifier reads in one screening, or its time: the detector timeout) ran out first. The unscreened remainder is screened again on the next request; meanwhile the per-profile fail-mode decided whether it passed.';
       }
       // A hosted classifier's credential: none usable here, or refused by it.
       if (b.reason === 'credential') {
@@ -1099,6 +1109,10 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       }
       if (b.reason === 'credential_refused') {
         return 'Injection guardrail was refused by the hosted classifier (HTTP 401/403) — its credential was rejected (revoked, rotated or lacking a role) or its quota is spent. Check it under Settings → Guardrail. The per-profile fail-mode decided the outcome; content went unscored.';
+      }
+      // The stored classifier settings do not parse: no classifier was asked.
+      if (b.reason === 'settings') {
+        return 'Injection guardrail could not run — the stored classifier settings cannot be read. Save them again under Settings → Guardrail. The per-profile fail-mode decided the outcome; content went unscored.';
       }
       return `Injection guardrail detector errored (${b.reason}) — fail-mode decided the outcome; content went unscored`;
     },

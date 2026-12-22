@@ -262,6 +262,7 @@ pub async fn build_tenant_body(
     let api_key_rows: Vec<KeyRow> = sqlx::query_as(
         r#"SELECT k.key_hash,
                   u.id as user_id, u.tenant_id, u.email, u.display_name, u.auth_source,
+                  u.made_in_workspace_id,
                   k.expires_at, k.id as key_id, k.workspace_id, k.forward_auth,
                   k.daily_budget, k.monthly_budget, k.budget_mode,
                   k.downstream_provider_id AS bound_downstream_id,
@@ -942,6 +943,7 @@ struct Credential {
     email: Option<String>,
     display_name: Option<String>,
     auth_source: Option<String>,
+    made_in_workspace_id: Option<uuid::Uuid>,
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
     key_id: uuid::Uuid,
     workspace_id: uuid::Uuid,
@@ -967,6 +969,7 @@ impl CredentialBake<'_> {
             email,
             display_name,
             auth_source,
+            made_in_workspace_id,
             expires_at,
             key_id,
             workspace_id,
@@ -1074,12 +1077,12 @@ impl CredentialBake<'_> {
                 .unwrap_or_else(streamscope_core::auth::RateLimitConfig::unlimited);
             // Member bucket: the workspace's default member limit,
             // replaced per metric by this member's exception; absent when
-            // nothing limits the member. A service account takes no
-            // default. Enforced keyed by the membership.
+            // nothing limits the member. A service account an administrator
+            // made takes no default. Enforced keyed by the membership.
             let user_rate_override = streamscope_core::auth::member_limits::resolve_member_limit(
                 self.member_limit_defaults.get(&workspace_id),
                 self.member_limit_exceptions.get(&(workspace_id, user_id)),
-                crate::service_account::member_kind(auth_source.as_deref()),
+                crate::service_account::member_kind(auth_source.as_deref(), made_in_workspace_id, workspace_id),
             );
             // Per-key budget bucket: baked only when this key carries an
             // explicit daily/monthly cap; enforced keyed by key_id (budget
@@ -1310,17 +1313,18 @@ fn bake_apps(
         }
         // The principal of the credential: the service account in `app` mode; in
         // `each_user` mode none yet — the person is put in per request.
-        let (user_id, email, display_name, auth_source) = match (mode, app.service_account_user_id) {
+        let (user_id, email, display_name, auth_source, made_in_workspace_id) = match (mode, app.service_account_user_id) {
             (AppMode::App, Some(id)) => (
                 id,
                 app.sa_email.clone(),
                 app.sa_display_name.clone(),
                 Some(crate::service_account::SERVICE_AUTH_SOURCE.to_string()),
+                app.sa_made_in_workspace_id,
             ),
             (AppMode::App, None) => continue,
             (AppMode::EachUser, _) => {
                 peoples_workspaces.insert(app.workspace_id);
-                (uuid::Uuid::nil(), None, None, None)
+                (uuid::Uuid::nil(), None, None, None, None)
             }
         };
         let context = bake.context(Credential {
@@ -1329,6 +1333,7 @@ fn bake_apps(
             email,
             display_name,
             auth_source,
+            made_in_workspace_id,
             expires_at: None,
             key_id: app.id,
             workspace_id: app.workspace_id,
@@ -1361,7 +1366,7 @@ fn bake_apps(
             user_rate_override: streamscope_core::auth::member_limits::resolve_member_limit(
                 bake.member_limit_defaults.get(&m.workspace_id),
                 bake.member_limit_exceptions.get(&(m.workspace_id, m.user_id)),
-                crate::service_account::member_kind(m.auth_source.as_deref()),
+                crate::service_account::member_kind(m.auth_source.as_deref(), None, m.workspace_id),
             ),
             email: Some(m.email),
         });
@@ -1528,6 +1533,7 @@ mod tests {
                 service_account_user_id: own.then(|| id(200)),
                 sa_email: own.then(|| "svc@example.com".into()),
                 sa_display_name: None,
+                sa_made_in_workspace_id: None,
                 sa_usable: own,
                 created_at: chrono::DateTime::UNIX_EPOCH,
                 updated_at: chrono::DateTime::UNIX_EPOCH,

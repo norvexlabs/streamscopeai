@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { parseCommandLine } from './parseCommandLine';
 
 const ok = (env: { name: string; value: string }[], command: string, args: string[]) => ({

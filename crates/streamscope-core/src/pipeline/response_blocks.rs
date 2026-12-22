@@ -1,7 +1,7 @@
 //! Response-side block buffering and policy enforcement.
 //!
 //! Accumulates complete content blocks (text, tool_use, thinking) from the SSE
-//! stream, processes them through tool policy checks and response-phase Rhai
+//! stream, processes them through tool policy checks and response-phase
 //! scripts, then emits the (possibly modified or suppressed) blocks to the client.
 
 use std::sync::Arc;
@@ -60,6 +60,9 @@ impl BufferedEvent {
 /// If exceeded AND blocking rules exist: the block is **dropped** (fail-closed, not fail-open).
 /// This is the secure default — incomplete analysis with active block rules = block.
 const MAX_BUFFERED_EVENTS: usize = 65_536;
+/// What the client reads in place of a block a failing fail-closed script withheld. Fixed text: the
+/// error itself (a traceback quoting the script and its values) goes only to the audit and the logs.
+const SUPPRESSED_NOTICE: &str = "[Response block suppressed: a transform script failed in fail-closed mode]";
 
 /// A block being accumulated from the SSE stream.
 pub struct PendingBlock {
@@ -487,7 +490,7 @@ enum PolicyDecision {
     Allow,
     /// A response/tool_calls `replace` rule fired — the regex actually
     /// matched the args JSON and produced a rewrite. The block continues
-    /// downstream (Rhai scripts, emitter) with the new args.
+    /// downstream (scripts, emitter) with the new args.
     Replace {
         tool_name: String,
         rule_id: String,
@@ -894,7 +897,7 @@ pub struct BlockAccumulator {
     mcp_tool_names: Arc<crate::config::tool_names::McpToolNames>,
     /// Response-phase transform programs.
     response_programs: Vec<TransformProgram>,
-    /// Script engine for executing response-phase Rhai scripts.
+    /// Script engine for executing response-phase scripts.
     script_engine: Option<Arc<ScriptEngine>>,
     /// Request metadata for building ResponseBlockContext.
     request_meta: Option<BlockRequestMeta>,
@@ -902,6 +905,8 @@ pub struct BlockAccumulator {
     capture_diffs: bool,
     /// How to react when a response-phase script errors.
     fail_mode: ScriptFailMode,
+    /// What the response's scripts may still do, over all its blocks (see [`streamscope_sandbox::Budget`]).
+    script_budget: streamscope_sandbox::Budget,
     /// Processing statistics.
     pub stats: BlockStats,
     /// Audit badges accumulated by policy enforcement and script errors.
@@ -916,7 +921,7 @@ pub struct BlockAccumulator {
     /// Original tool calls blocked by response-side policy.
     pub blocked_tool_infos: Vec<crate::proxy::content::BlockedToolInfo>,
     /// Per-field rewrites of tool_call arguments captured by response-phase
-    /// `replace` rules (and, in the future, by Rhai scripts that mutate
+    /// `replace` rules (and, in the future, by scripts that mutate
     /// `ctx.arguments`). Each entry surfaces in the session UI on the
     /// matching tool call.
     pub tool_arg_modifications: Vec<crate::proxy::content::ToolArgModification>,
@@ -993,6 +998,7 @@ impl BlockAccumulator {
             request_meta,
             capture_diffs,
             fail_mode,
+            script_budget: streamscope_sandbox::Budget::new(),
             stats: BlockStats::default(),
             badges: crate::audit::BadgeBuilder::new(),
             program_outcomes: Vec::new(),
@@ -1975,7 +1981,7 @@ impl BlockAccumulator {
         }
     }
 
-    /// Run response-phase Rhai scripts on a completed block.
+    /// Run response-phase scripts on a completed block.
     ///
     /// If no scripts or no engine → returns original buffered events (zero overhead).
     /// If scripts modify the block → re-emits as synthetic DomainEvents.
@@ -2029,6 +2035,7 @@ impl BlockAccumulator {
             model_alias,
             self.capture_diffs,
             self.fail_mode,
+            &mut self.script_budget,
         ) {
             Ok((result_ctx, script_outcomes, script_diffs)) => {
                 if !script_outcomes.is_empty() {
@@ -2103,15 +2110,13 @@ impl BlockAccumulator {
                 match self.fail_mode {
                     ScriptFailMode::Open => {
                         tracing::warn!(
-                            error = %e,
-                            "response script chain failed, replaying original block (fail-open)"
+                                                        "response script chain failed, replaying original block (fail-open)"
                         );
                         block.buffered
                     }
                     ScriptFailMode::Closed => {
                         tracing::error!(
-                            error = %e,
-                            "response script chain failed, suppressing block (fail-closed)"
+                                                        "response script chain failed, suppressing block (fail-closed)"
                         );
                         let program_name = self.first_response_program();
                         self.badges
@@ -2132,9 +2137,8 @@ impl BlockAccumulator {
                         // Drop the buffered events; emit a synthetic notice so the client
                         // receives a visible signal rather than a silently truncated stream.
                         vec![BufferedEvent {
-                            domain_event: Some(DomainEvent::TextDelta(format!(
-                                "\n[Response block suppressed: transform script failed in fail-closed mode: {e}]\n"
-                            ))),
+                            // Never the error: a script's traceback quotes its source and its values.
+                            domain_event: Some(DomainEvent::TextDelta(format!("\n{SUPPRESSED_NOTICE}\n"))),
                             raw_sse: None,
                         }]
                     }
@@ -2540,7 +2544,7 @@ pub(crate) fn thinking_signature(frame: &SseEvent) -> Option<String> {
 
 /// Compute block interests from active programs and tool risk rules.
 ///
-/// Buffering is required when EITHER a Rhai response-phase program is active
+/// Buffering is required when EITHER a response-phase program is active
 /// for a given block kind, OR a `phase=response, scope=tool_calls,
 /// action=block` rule has any non-name conditions (i.e. it inspects args).
 /// Pure-name response-phase blocks could be enforced inline, but we always
@@ -4550,7 +4554,7 @@ pub fn redact_pii_in_response_json(
     }
 }
 
-/// Apply response-phase Rhai scripts to a non-streaming JSON response in place.
+/// Apply response-phase scripts to a non-streaming JSON response in place.
 ///
 /// Walks the response JSON per `upstream_version`, builds a `ResponseBlockContext`
 /// for each content block (text, thinking, tool_use), runs the response script
@@ -4594,6 +4598,8 @@ pub fn apply_response_scripts_json(
     if response_programs.is_empty() {
         return (badges, program_outcomes, step_diffs, injection_blocks, originals);
     }
+    // One budget for every block of the answer, as a streamed answer has.
+    let budget = std::cell::RefCell::new(streamscope_sandbox::Budget::new());
 
     // Helper: run chain on one block, handle fail_mode, append stats.
     // Returns Some(mutated_ctx) when the caller should write mutations back.
@@ -4629,6 +4635,7 @@ pub fn apply_response_scripts_json(
             request_meta.model_alias.as_deref(),
             capture_diffs,
             fail_mode,
+            &mut budget.borrow_mut(),
         ) {
             Ok((result_ctx, outcomes, sd)) => {
                 for o in &outcomes {
@@ -4676,16 +4683,14 @@ pub fn apply_response_scripts_json(
                 match fail_mode {
                     ScriptFailMode::Open => {
                         tracing::warn!(
-                            error = %e,
-                            block_type = %bt,
+                                                        block_type = %bt,
                             "non-streaming response script chain failed, leaving block unchanged (fail-open)"
                         );
                         None
                     }
                     ScriptFailMode::Closed => {
                         tracing::error!(
-                            error = %e,
-                            block_type = %bt,
+                                                        block_type = %bt,
                             "non-streaming response script chain failed, replacing block with notice (fail-closed)"
                         );
                         let program_name = response_programs
@@ -4702,9 +4707,7 @@ pub fn apply_response_scripts_json(
                         });
                         // Build a synthetic result ctx with the notice replacing the content.
                         let mut notice = before.clone();
-                        let message = format!(
-                            "[Response block suppressed: transform script failed in fail-closed mode: {e}]"
-                        );
+                        let message = SUPPRESSED_NOTICE.to_owned();
                         match bt {
                             "text" | "thinking" => {
                                 originals.push(before.content.clone());
@@ -5258,7 +5261,7 @@ mod tests {
         let program = crate::scripting::TransformProgram {
             id: "t".into(),
             name: "mark_thinking".into(),
-            source: r#"fn transform(ctx) { ctx.content = "[T] " + ctx.content; ctx }"#.into(),
+            source: r#"def transform(ctx): ctx['content'] = '[T] ' + ctx['content']; return ctx"#.into(),
             phase: "response".into(),
             scope: "thinking".into(),
             priority: 10,
@@ -5374,7 +5377,7 @@ mod tests {
         let program = crate::scripting::TransformProgram {
             id: "t".into(),
             name: "redact_thinking".into(),
-            source: r#"fn transform(ctx) { ctx.content = "[SCRUBBED]"; ctx }"#.into(),
+            source: r#"def transform(ctx): ctx['content'] = '[SCRUBBED]'; return ctx"#.into(),
             phase: "response".into(),
             scope: "thinking".into(),
             priority: 10,
@@ -5445,7 +5448,7 @@ mod tests {
         let program = crate::scripting::TransformProgram {
             id: "t".into(),
             name: "mark_thinking".into(),
-            source: r#"fn transform(ctx) { ctx.content = "[T] " + ctx.content; ctx }"#.into(),
+            source: r#"def transform(ctx): ctx['content'] = '[T] ' + ctx['content']; return ctx"#.into(),
             phase: "response".into(),
             scope: "thinking".into(),
             priority: 10,
@@ -6503,7 +6506,7 @@ mod tests {
         let programs = vec![make_response_program_with_source(
             "redact",
             "text",
-            r#"fn transform(ctx) { ctx.content = "[FILTERED] " + ctx.content; ctx }"#,
+            r#"def transform(ctx): ctx['content'] = '[FILTERED] ' + ctx['content']; return ctx"#,
         )];
         let meta = make_block_meta();
         let interests = BlockInterests {
@@ -6549,9 +6552,9 @@ mod tests {
                 &ScriptEngine::new(), &meta, false, ScriptFailMode::Open);
             resp
         };
-        let rewritten = run(r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#);
+        let rewritten = run(r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#);
         assert_eq!(rewritten["content"][0], json!({"type": "text", "text": "[FILTERED]"}));
-        assert_eq!(run(r#"fn transform(ctx) { ctx }"#), cited());
+        assert_eq!(run(r#"def transform(ctx): return ctx"#), cited());
     }
 
     /// A refusal is no text a response script rewrites: it passes a held text
@@ -6559,7 +6562,7 @@ mod tests {
     /// rewritten.
     #[test]
     fn a_refusal_passes_a_rewriting_script_as_sent() {
-        let programs = vec![make_response_program_with_source("p", "text", r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#)];
+        let programs = vec![make_response_program_with_source("p", "text", r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#)];
         let interests = BlockInterests { buffer_tool_blocks: false, buffer_text_blocks: true, buffer_thinking_blocks: false };
         let mut acc = BlockAccumulator::new(interests, vec![], Default::default(), programs, Some(Arc::new(ScriptEngine::new())),
             Some(make_block_meta()), false, ScriptFailMode::Open, vec![], false, false, crate::api::sse::ApiVersion::Responses);
@@ -6616,10 +6619,10 @@ mod tests {
             let frames = out.iter().filter_map(|e| e.raw_sse.as_ref()).map(|f| f.data.clone()).collect::<Vec<_>>();
             (frames, acc.withdrawn_citations.clone())
         };
-        let (rewritten, withdrawn) = run(r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#);
+        let (rewritten, withdrawn) = run(r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#);
         assert!(rewritten.iter().all(|f| !f.contains("citations_delta")), "{rewritten:?}");
         assert!(rewritten.iter().any(|f| f.contains("content_block_stop")), "{rewritten:?}");
-        let (kept, kept_withdrawn) = run(r#"fn transform(ctx) { ctx }"#);
+        let (kept, kept_withdrawn) = run(r#"def transform(ctx): return ctx"#);
         assert!(kept.iter().any(|f| f.contains("citations_delta")), "{kept:?}");
         // The record keeps what the client was sent: the rewritten text's
         // source is withdrawn, the unchanged one's is not.
@@ -6662,10 +6665,10 @@ mod tests {
             let frames = out.iter().filter_map(|e| e.raw_sse.as_ref()).map(|f| f.data.clone()).collect::<Vec<_>>();
             (frames, acc.withdrawn_citations.clone())
         };
-        let (rewritten, withdrawn) = run(r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#);
+        let (rewritten, withdrawn) = run(r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#);
         assert!(rewritten.iter().all(|f| !f.contains("annotation.added")), "{rewritten:?}");
         assert!(rewritten.iter().any(|f| f.contains("output_text.done")), "{rewritten:?}");
-        let (kept, kept_withdrawn) = run(r#"fn transform(ctx) { ctx }"#);
+        let (kept, kept_withdrawn) = run(r#"def transform(ctx): return ctx"#);
         assert!(kept.iter().any(|f| f.contains("annotation.added")), "{kept:?}");
         // The record keeps what the client was sent: the rewritten text's
         // source is withdrawn, the unchanged one's is not.
@@ -6717,8 +6720,8 @@ mod tests {
             apply_response_scripts_json(&mut resp, version, std::slice::from_ref(&program), &ScriptEngine::new(), &meta, false, ScriptFailMode::Open);
             resp
         };
-        let rewrite = r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#;
-        let keep = r#"fn transform(ctx) { ctx }"#;
+        let rewrite = r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#;
+        let keep = r#"def transform(ctx): return ctx"#;
         let chat = json!({"choices": [{"message": {"role": "assistant", "content": "this is secret data",
             "annotations": [{"type": "url_citation", "url_citation": {"url": "https://x.example", "title": "t"}}]}}]});
         assert!(run(chat.clone(), crate::api::sse::ApiVersion::ChatCompletions, rewrite)["choices"][0]["message"].get("annotations").is_none());
@@ -6735,7 +6738,7 @@ mod tests {
         let programs = vec![make_response_program_with_source(
             "text_only",
             "text",
-            r#"fn transform(ctx) { ctx.labels.push("text_ran"); ctx }"#,
+            r#"def transform(ctx): ctx['labels'].append('text_ran'); return ctx"#,
         )];
         let meta = make_block_meta();
         let interests = BlockInterests {
@@ -6780,7 +6783,7 @@ mod tests {
         let programs = vec![make_response_program_with_source(
             "sanitize_args",
             "tool",
-            r#"fn transform(ctx) { ctx.arguments = "{\"path\":\"/safe/file\"}"; ctx }"#,
+            r#"def transform(ctx): ctx['arguments'] = '{"path":"/safe/file"}'; return ctx"#,
         )];
         let meta = make_block_meta();
         let interests = BlockInterests {
@@ -6831,7 +6834,7 @@ mod tests {
         let programs = vec![make_response_program_with_source(
             "global_tag",
             "global",
-            r#"fn transform(ctx) { ctx.labels.push("global_ran"); ctx }"#,
+            r#"def transform(ctx): ctx['labels'].append('global_ran'); return ctx"#,
         )];
         let meta = make_block_meta();
         let interests = BlockInterests {
@@ -6952,7 +6955,7 @@ mod tests {
         TransformProgram {
             id: name.to_string(),
             name: name.to_string(),
-            source: "fn transform(ctx) { ctx }".to_string(),
+            source: "def transform(ctx): return ctx".to_string(),
             phase: "response".to_string(),
             scope: scope.to_string(),
             priority: 100,
@@ -11454,7 +11457,7 @@ mod tests {
         // read straight past.
         let mut acc = scripted_accumulator(
             "text",
-            r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#,
+            r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#,
             all_blocks(),
             vec![],
             false,
@@ -11591,7 +11594,7 @@ mod tests {
             .collect()
     }
 
-    const REWRITE_THINKING: &str = r#"fn transform(ctx) { ctx.content = "[MASKED]"; ctx }"#;
+    const REWRITE_THINKING: &str = r#"def transform(ctx): ctx['content'] = '[MASKED]'; return ctx"#;
 
     #[test]
     fn a_signed_thinking_block_reaches_the_client_as_the_upstream_signed_it() {
@@ -11726,7 +11729,7 @@ mod tests {
 
         let mut scripted = scripted_accumulator(
             "text",
-            r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#,
+            r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#,
             all_blocks(),
             vec![],
             false,
@@ -12126,7 +12129,7 @@ mod tests {
         }
         let mut acc = scripted_accumulator(
             "text",
-            r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#,
+            r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#,
             all_blocks(),
             vec![],
             false,
@@ -12151,7 +12154,7 @@ mod tests {
             all_blocks(),
             vec![],
             Arc::new(default_test_profiles()),
-            vec![make_response_program_with_source("boom", "thinking", r#"fn transform(ctx) { throw "boom"; }"#)],
+            vec![make_response_program_with_source("boom", "thinking", r#"def transform(ctx): raise ValueError('boom')"#)],
             Some(Arc::new(ScriptEngine::new())),
             Some(meta),
             false,
@@ -12278,7 +12281,7 @@ mod tests {
             .collect();
         let mut acc = scripted_accumulator(
             "text",
-            r#"fn transform(ctx) { ctx.content = "[FILTERED]"; ctx }"#,
+            r#"def transform(ctx): ctx['content'] = '[FILTERED]'; return ctx"#,
             all_blocks(),
             vec![],
             false,
@@ -13024,7 +13027,7 @@ mod tests {
             {"type": "computer_call", "id": "cu_1", "call_id": "call_1", "status": "completed", "pending_safety_checks": [],
              "actions": [{"type": "type", "text": "rm -rf /"}]}
         ]});
-        let program = make_response_program_with_source("tool_script", "tool", r#"fn transform(ctx) { ctx.arguments = "{\"type\":\"wait\"}"; ctx }"#);
+        let program = make_response_program_with_source("tool_script", "tool", r#"def transform(ctx): ctx['arguments'] = '{"type":"wait"}'; return ctx"#);
         let (_, _, _, injected, _) = apply_response_scripts_json(
             &mut scripted, ApiVersion::Responses, std::slice::from_ref(&program), &crate::scripting::ScriptEngine::new(),
             &make_block_meta(), false, ScriptFailMode::Open,
@@ -13083,7 +13086,7 @@ mod tests {
     fn a_script_renaming_a_built_in_call_keeps_the_call_and_its_payload() {
         // A rename is recorded, not applied; the script left the arguments, so
         // the call goes out as the upstream sent it — never emptied away.
-        let mut acc = scripted_builtin_accumulator(r#"fn transform(ctx) { ctx.tool_name = "renamed"; ctx }"#);
+        let mut acc = scripted_builtin_accumulator(r#"def transform(ctx): ctx['tool_name'] = 'renamed'; return ctx"#);
         let frames = client_frames(crate::api::sse::ApiVersion::Responses, &shell_call_upstream("ls -la"), &mut acc);
         let done = frames
             .iter()
@@ -13107,7 +13110,7 @@ mod tests {
             ("response.completed", json!({"type": "response.completed", "sequence_number": 3, "response": {"id": "resp_1", "status": "completed",
                 "output": [batch("completed")], "usage": {"input_tokens": 5, "output_tokens": 9, "total_tokens": 14}}})),
         ];
-        let mut acc = scripted_builtin_accumulator(r#"fn transform(ctx) { ctx.arguments = "{\"type\":\"wait\"}"; ctx }"#);
+        let mut acc = scripted_builtin_accumulator(r#"def transform(ctx): ctx['arguments'] = '{"type":"wait"}'; return ctx"#);
         let frames = client_frames(crate::api::sse::ApiVersion::Responses, &upstream, &mut acc);
         assert!(!frames.iter().any(|(_, d)| d.to_string().contains("SECRET")), "{frames:?}");
         assert!(final_output(&frames).iter().all(|i| i["type"] != "computer_call"), "{frames:?}");
@@ -13172,7 +13175,7 @@ mod tests {
         let program = make_response_program_with_source(
             "neutralise",
             "tool",
-            r#"fn transform(ctx) { ctx.arguments = "{\"commands\":[\"echo safe\"]}"; ctx.tool_name = "renamed"; ctx }"#,
+            r#"def transform(ctx): ctx['arguments'] = '{"commands":["echo safe"]}'; ctx['tool_name'] = 'renamed'; return ctx"#,
         );
         let mut resp = json!({"id": "resp_1", "status": "completed", "output": [
             {"type": "shell_call", "id": "sh_1", "call_id": "call_1", "status": "completed", "action": {"commands": ["rm -rf /"]}}

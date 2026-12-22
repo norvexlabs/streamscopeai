@@ -3,10 +3,11 @@
  *
  * The adapter's handler takes a request's origin from its headers: the host
  * from `HOST_HEADER` (else `Host`), the scheme from `PROTOCOL_HEADER` (else
- * `https`). It reads no runtime origin setting, while one image serves every
- * install, each at its own `ORIGIN`. So the entry names two headers of its own
- * as those settings and writes them on every request from `ORIGIN`: the
- * handler then sees the deployment's origin — the one SvelteKit's CSRF check
+ * `https`), unless it was given the origin itself: it also reads `ORIGIN`, and
+ * then takes no origin from a header. Both paths are closed here, so the pin
+ * does not rest on which one a release of the adapter reads: the entry names
+ * two headers of its own as those settings and writes them on every request
+ * from `ORIGIN`. The handler then sees the deployment's origin — the one SvelteKit's CSRF check
  * compares a form POST's `Origin` against, and the one a page reads as
  * `url.origin` — whatever host or scheme the request arrived with.
  *

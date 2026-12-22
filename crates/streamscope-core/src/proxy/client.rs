@@ -31,6 +31,38 @@ pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// workspace.
 const CLIENT_ACCOUNT_HEADERS: &[&str] = &["anthropic-user-profile-id", "anthropic-workspace-id"];
 
+/// The OpenAI headers that select which organisation and project a request is
+/// billed to. Like [`CLIENT_ACCOUNT_HEADERS`], sent only beside the client's
+/// own credential: with the gateway's stored key, a caller would choose which
+/// of the operator's organisations pays. Gemini's equivalent
+/// (`x-goog-user-project`) is in no forward list at all.
+pub const OPENAI_ACCOUNT_HEADERS: &[&str] = &["openai-organization", "openai-project"];
+
+/// Whether an upstream RESPONSE header names the account a request was billed
+/// to (`openai-organization`, `openai-project`, `anthropic-organization-id`).
+/// Relayed to the client only when the request travelled on its own
+/// credential: the gateway's account is the operator's to know.
+pub fn is_account_response_header(name: &str) -> bool {
+    OPENAI_ACCOUNT_HEADERS.contains(&name) || name == "anthropic-organization-id"
+}
+
+/// Copy the client's [`OPENAI_ACCOUNT_HEADERS`], when the forward carries the
+/// client's own credential.
+fn openai_account_headers(
+    mut req: reqwest::RequestBuilder,
+    original_headers: &HeaderMap,
+    forwards_client_credential: bool,
+) -> reqwest::RequestBuilder {
+    if forwards_client_credential {
+        for name in OPENAI_ACCOUNT_HEADERS {
+            if let Some(value) = original_headers.get(*name) {
+                req = req.header(*name, value);
+            }
+        }
+    }
+    req
+}
+
 /// The betas a client's `anthropic-beta` asks for, one entry each (the header
 /// is a comma-separated list, and may be repeated).
 pub fn requested_betas(original_headers: &HeaderMap) -> Vec<String> {
@@ -95,12 +127,33 @@ fn anthropic_headers(
     req
 }
 
+/// Whether a provider is working on a request at this moment: set by the
+/// forward right before a request's bytes go out, cleared when the attempt
+/// failed — before a refused answer's body is read, before a retry's backoff,
+/// on a send that got no answer. A request whose client leaves is charged an
+/// estimate only while it is set (`pending_row`, `media::MediaRow`).
+#[derive(Debug, Default)]
+pub struct InFlight(std::sync::atomic::AtomicBool);
+
+impl InFlight {
+    pub fn sending(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn idle(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Client request headers every forward copies upstream. An ALLOWlist, so
 /// gateway-internal identity (x-app-id, x-session-id, the inline-path
 /// x-client-ip / x-authenticated-*) and engine control headers a client could
 /// use to jump the queue (vLLM's `X-Vllm-Priority`, `X-data-parallel-rank`)
-/// never reach a provider.
-const FORWARDED_CLIENT_HEADERS: &[&str] = &["x-request-id", "openai-organization"];
+/// never reach a provider. The account headers travel by their own rule
+/// ([`OPENAI_ACCOUNT_HEADERS`]).
+const FORWARDED_CLIENT_HEADERS: &[&str] = &["x-request-id"];
 
 /// Where an upstream request goes, and how it is carried there.
 ///
@@ -541,6 +594,26 @@ impl UpstreamClient {
         is_streaming: bool,
         gateway_headers: &[(&'static str, String)],
     ) -> Result<reqwest::Response, AppError> {
+        self.forward_sent(endpoint, body, original_headers, api_version, endpoint_path, auth_override, upstream_model, is_streaming, gateway_headers, None)
+            .await
+    }
+
+    /// [`Self::forward`], telling `in_flight` when the request's bytes go out
+    /// (after its credential is ready) and when the send got no answer.
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_sent(
+        &self,
+        endpoint: UpstreamEndpoint<'_>,
+        body: Bytes,
+        original_headers: &HeaderMap,
+        api_version: ApiVersion,
+        endpoint_path: Option<&str>,
+        auth_override: Option<&super::ForwardAuthContext>,
+        upstream_model: Option<&str>,
+        is_streaming: bool,
+        gateway_headers: &[(&'static str, String)],
+        in_flight: Option<&InFlight>,
+    ) -> Result<reqwest::Response, AppError> {
         endpoint.admit_sign_in(Self::model_path(api_version, endpoint_path), true, auth_override)?;
         let url = match api_version {
             ApiVersion::GoogleGemini => {
@@ -633,6 +706,7 @@ impl UpstreamClient {
                 req = req.header(*key, value);
             }
         }
+        req = openai_account_headers(req, original_headers, auth_override.is_some());
         // Headers the GATEWAY states about this request — today the engine's
         // scheduling priority, on a protocol whose body has no field for it.
         // A separate channel from the client's headers above on purpose: the
@@ -654,7 +728,15 @@ impl UpstreamClient {
             }
         }
 
-        let resp = req.send().await.map_err(|e| AppError::upstream_send_error(&e))?;
+        if let Some(f) = in_flight {
+            f.sending();
+        }
+        let resp = req.send().await.map_err(|e| {
+            if let Some(f) = in_flight {
+                f.idle();
+            }
+            AppError::upstream_send_error(&e)
+        })?;
 
         Ok(resp)
     }
@@ -673,6 +755,21 @@ impl UpstreamClient {
         path: &str,
         content_type: &str,
         auth_override: Option<&super::ForwardAuthContext>,
+    ) -> Result<reqwest::Response, AppError> {
+        self.forward_media_sent(endpoint, body, original_headers, path, content_type, auth_override, None).await
+    }
+
+    /// [`Self::forward_media`], telling `in_flight` as [`Self::forward_sent`] does.
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_media_sent(
+        &self,
+        endpoint: UpstreamEndpoint<'_>,
+        body: Bytes,
+        original_headers: &HeaderMap,
+        path: &str,
+        content_type: &str,
+        auth_override: Option<&super::ForwardAuthContext>,
+        in_flight: Option<&InFlight>,
     ) -> Result<reqwest::Response, AppError> {
         endpoint.admit_sign_in(path, false, auth_override)?;
         let url = endpoint.url_for(path);
@@ -712,6 +809,7 @@ impl UpstreamClient {
                 req = req.header(*key, value);
             }
         }
+        req = openai_account_headers(req, original_headers, auth_override.is_some());
         // Forward test-fixture control headers (`x-mock-*`). See `forward` for rationale.
         for (name, value) in original_headers.iter() {
             if name.as_str().starts_with("x-mock-") {
@@ -719,7 +817,15 @@ impl UpstreamClient {
             }
         }
 
-        let resp = req.send().await.map_err(|e| AppError::upstream_send_error(&e))?;
+        if let Some(f) = in_flight {
+            f.sending();
+        }
+        let resp = req.send().await.map_err(|e| {
+            if let Some(f) = in_flight {
+                f.idle();
+            }
+            AppError::upstream_send_error(&e)
+        })?;
 
         Ok(resp)
     }
@@ -756,6 +862,25 @@ impl UpstreamClient {
         max_retries: u32,
         auth_override: Option<&super::ForwardAuthContext>,
     ) -> Result<reqwest::Response, AppError> {
+        self.forward_media_with_retry_tracked(endpoint, body, original_headers, path, content_type, max_retries, auth_override, None)
+            .await
+    }
+
+    /// [`Self::forward_media_with_retry`], telling `in_flight` whether a
+    /// provider is working on the request ([`InFlight`]): never while the
+    /// retry waits or a refusal's body is read.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_media_with_retry_tracked(
+        &self,
+        endpoint: UpstreamEndpoint<'_>,
+        body: Bytes,
+        original_headers: &HeaderMap,
+        path: &str,
+        content_type: &str,
+        max_retries: u32,
+        auth_override: Option<&super::ForwardAuthContext>,
+        in_flight: Option<&InFlight>,
+    ) -> Result<reqwest::Response, AppError> {
         // A refusal is the same on every attempt: never retried.
         endpoint.admit_sign_in(path, false, auth_override)?;
         let mut last_err = None;
@@ -766,12 +891,16 @@ impl UpstreamClient {
                 tokio::time::sleep(delay).await;
             }
             match self
-                .forward_media(endpoint, body.clone(), original_headers, path, content_type, auth_override)
+                .forward_media_sent(endpoint, body.clone(), original_headers, path, content_type, auth_override, in_flight)
                 .await
             {
                 Ok(resp) => {
                     if resp.status().is_success() {
                         return Ok(resp);
+                    }
+                    // Refused: no provider works on it while its body is read.
+                    if let Some(f) = in_flight {
+                        f.idle();
                     }
                     if !is_retryable_status(resp.status()) {
                         let status = resp.status().as_u16();
@@ -850,6 +979,7 @@ impl UpstreamClient {
                 req = req.header(*key, value);
             }
         }
+        req = openai_account_headers(req, original_headers, auth_override.is_some());
 
         let sent = req.send().await;
         // A download often answers with the address of the bytes in storage,
@@ -942,6 +1072,31 @@ impl UpstreamClient {
         is_streaming: bool,
         gateway_headers: &[(&'static str, String)],
     ) -> Result<reqwest::Response, AppError> {
+        self.forward_with_retry_tracked(
+            endpoint, body, original_headers, api_version, endpoint_path, max_retries, auth_override, upstream_model,
+            is_streaming, gateway_headers, None,
+        )
+        .await
+    }
+
+    /// [`Self::forward_with_retry`], telling `in_flight` whether a provider is
+    /// working on the request ([`InFlight`]): never while the retry waits out
+    /// a backoff or a refusal's body is read.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_with_retry_tracked(
+        &self,
+        endpoint: UpstreamEndpoint<'_>,
+        body: Bytes,
+        original_headers: &HeaderMap,
+        api_version: ApiVersion,
+        endpoint_path: Option<&str>,
+        max_retries: u32,
+        auth_override: Option<&super::ForwardAuthContext>,
+        upstream_model: Option<&str>,
+        is_streaming: bool,
+        gateway_headers: &[(&'static str, String)],
+        in_flight: Option<&InFlight>,
+    ) -> Result<reqwest::Response, AppError> {
         // A refusal is the same on every attempt: never retried.
         endpoint.admit_sign_in(Self::model_path(api_version, endpoint_path), true, auth_override)?;
         let mut last_err = None;
@@ -956,12 +1111,17 @@ impl UpstreamClient {
                 tokio::time::sleep(delay).await;
             }
             match self
-                .forward(endpoint, body.clone(), original_headers, api_version, endpoint_path, auth_override, upstream_model, is_streaming, gateway_headers)
+                .forward_sent(endpoint, body.clone(), original_headers, api_version, endpoint_path, auth_override, upstream_model, is_streaming, gateway_headers, in_flight)
                 .await
             {
                 Ok(resp) => {
                     if resp.status().is_success() {
                         return Ok(resp);
+                    }
+                    // Refused: no provider works on it while its body is read
+                    // or the retry waits.
+                    if let Some(f) = in_flight {
+                        f.idle();
                     }
                     // A sign-in backend's 429 is the member's own plan limit: the
                     // gateway does not resend their sign-in into it.
@@ -1084,6 +1244,66 @@ mod tests {
         (url, rx)
     }
 
+    /// No provider is said to work on a request while its retry waits out a
+    /// `Retry-After`, nor while a refusal's body is read: a client leaving
+    /// then is charged nothing. While the provider holds the request unanswered
+    /// it is (the positive control).
+    #[tokio::test]
+    async fn no_provider_is_said_to_work_while_a_retry_waits_or_a_refusal_is_read() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::test_egress::install();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        tokio::spawn(async move {
+            let mut n = 0;
+            let mut held = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if n == 0 {
+                    let _ = said.send("held");
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy")
+                        .await;
+                    let _ = said.send("refused, retry later");
+                } else {
+                    // A refusal whose body never finishes arriving.
+                    let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 100\r\n\r\npart").await;
+                    let _ = said.send("refusal being read");
+                    held.push(sock);
+                }
+                n += 1;
+            }
+        });
+        let client = std::sync::Arc::new(UpstreamClient::new().unwrap());
+        let flight = std::sync::Arc::new(InFlight::default());
+        let (c, f) = (client.clone(), flight.clone());
+        let call = tokio::spawn(async move {
+            let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+            c.forward_with_retry_tracked(endpoint, Bytes::from_static(b"{}"), &HeaderMap::new(), ApiVersion::ChatCompletions, None, 1, None, None, false, &[], Some(&f))
+                .await
+                .map(|_| ())
+        });
+        assert_eq!(heard.recv().await, Some("held"));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(flight.get(), "the provider holds the request");
+        assert_eq!(heard.recv().await, Some("refused, retry later"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!flight.get(), "said to work while the retry waits");
+        assert_eq!(heard.recv().await, Some("refusal being read"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!flight.get(), "said to work while a refusal is read");
+        call.abort();
+    }
+
     /// The gateway's own engine-control header travels; the client's does not.
     #[tokio::test]
     async fn the_gateways_own_header_reaches_the_upstream_and_the_clients_does_not() {
@@ -1172,6 +1392,46 @@ mod tests {
         );
         assert!(betas_not_carried(&headers, ApiVersion::AnthropicMessages).is_none());
         assert!(betas_not_carried(&HeaderMap::new(), ApiVersion::GoogleGemini).is_none());
+    }
+
+    /// The OpenAI organisation and project a client names travel only beside
+    /// its own credential, on every forward path: with the gateway's stored
+    /// key the caller would choose which of the operator's organisations pays.
+    #[tokio::test]
+    async fn an_openai_account_header_travels_only_with_the_clients_own_credential() {
+        let (url, mut heads) = capture_heads().await;
+        let client = UpstreamClient::new().unwrap();
+        let endpoint = UpstreamEndpoint { url: &url, api_key: "k", transport: UpstreamTransport::Default };
+        let mut headers = HeaderMap::new();
+        headers.insert("openai-organization", "org-caller".parse().unwrap());
+        headers.insert("openai-project", "proj_caller".parse().unwrap());
+        headers.insert("x-request-id", "req-7".parse().unwrap());
+        let own = crate::proxy::ForwardAuthContext { header_name: "authorization".into(), header_value: "Bearer client-key".into() };
+        let path = crate::config::ForwardPath::parse("/v1/pooling").unwrap();
+        for byok in [None, Some(&own)] {
+            client
+                .forward(endpoint, Bytes::from_static(b"{}"), &headers, ApiVersion::ChatCompletions, None, byok, None, false, &[])
+                .await
+                .unwrap();
+            client
+                .forward_media(endpoint, Bytes::from_static(b"{}"), &headers, "/v1/embeddings", "application/json", byok)
+                .await
+                .unwrap();
+            client
+                .forward_catchall(endpoint, reqwest::Method::POST, Bytes::from_static(b"{}"), &headers, &path, "application/json", byok)
+                .await
+                .unwrap();
+            for name in ["forward", "forward_media", "forward_catchall"] {
+                let head = heads.recv().await.unwrap();
+                assert!(head.contains("x-request-id: req-7"), "{name}: the allowlisted header is missing:\n{head}");
+                let carried = head.contains("openai-organization: org-caller") && head.contains("openai-project: proj_caller");
+                let absent = !head.contains("openai-organization") && !head.contains("openai-project");
+                match byok {
+                    None => assert!(absent, "{name}: the stored key carried the caller's account:\n{head}"),
+                    Some(_) => assert!(carried, "{name}: the client's own account did not travel:\n{head}"),
+                }
+            }
+        }
     }
 
     /// No forward path carries an engine control header a client set, while

@@ -6,7 +6,7 @@
 
   type FailMode = 'open' | 'closed';
 
-  let rhaiFailMode = $state<FailMode>('open');
+  let failMode = $state<FailMode>('open');
   let settingsLoading = $state(true);
   let savingFailMode = $state(false);
 
@@ -17,19 +17,19 @@
       toast.error('Failed to load settings', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
     } else if (data) {
       const s = extractSettings(data);
-      rhaiFailMode = s.rhai_fail_mode === 'closed' ? 'closed' : 'open';
+      failMode = s.script_fail_mode === 'closed' ? 'closed' : 'open';
     }
     settingsLoading = false;
   }
 
   async function setFailMode(next: FailMode) {
-    if (next === rhaiFailMode || savingFailMode) return;
+    if (next === failMode || savingFailMode) return;
     savingFailMode = true;
-    const previous = rhaiFailMode;
-    rhaiFailMode = next;
-    const { error: err } = await updateSettings({ rhai_fail_mode: next });
+    const previous = failMode;
+    failMode = next;
+    const { error: err } = await updateSettings({ script_fail_mode: next });
     if (err) {
-      rhaiFailMode = previous;
+      failMode = previous;
       toast.error('Failed to save fail mode', { body: extractError(err), code: extractErrorCode(err) ?? undefined });
     } else {
       toast.success(`Script fail mode: ${next}`);
@@ -45,31 +45,31 @@
     <div class="mb-3">
       <h3 class="text-sm font-medium text-(--text-primary)">Script Fail Mode</h3>
       <p class="text-xs text-(--text-secondary) mt-0.5">
-        What happens when a Rhai transform script errors mid-pipeline. Applied uniformly to request-phase, streaming response-phase, and non-streaming response-phase scripts.
+        What happens when a transform script fails. Applied uniformly to request-phase, streaming response-phase, and non-streaming response-phase scripts.
       </p>
     </div>
 
     {#if settingsLoading}
       <span class="text-xs text-(--text-secondary)">Loading…</span>
     {:else}
-      <div class="space-y-2" role="radiogroup" aria-label="Rhai fail mode">
+      <div class="space-y-2" role="radiogroup" aria-label="Script fail mode">
         <button
           type="button"
           role="radio"
-          aria-checked={rhaiFailMode === 'open'}
+          aria-checked={failMode === 'open'}
           disabled={savingFailMode}
           onclick={() => setFailMode('open')}
-          class="w-full text-left p-3 rounded-lg border transition-colors {rhaiFailMode === 'open'
+          class="w-full text-left p-3 rounded-lg border transition-colors {failMode === 'open'
             ? 'border-(--accent) bg-(--bg-elevated)'
             : 'border-(--border) hover:bg-(--bg-elevated)'} {savingFailMode ? 'opacity-60' : ''}"
         >
           <div class="flex items-start gap-3">
             <span
-              class="mt-0.5 w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center {rhaiFailMode === 'open'
+              class="mt-0.5 w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center {failMode === 'open'
                 ? 'border-(--accent)'
                 : 'border-(--text-tertiary)'}"
             >
-              {#if rhaiFailMode === 'open'}
+              {#if failMode === 'open'}
                 <span class="w-2 h-2 rounded-full bg-(--accent)"></span>
               {/if}
             </span>
@@ -85,20 +85,20 @@
         <button
           type="button"
           role="radio"
-          aria-checked={rhaiFailMode === 'closed'}
+          aria-checked={failMode === 'closed'}
           disabled={savingFailMode}
           onclick={() => setFailMode('closed')}
-          class="w-full text-left p-3 rounded-lg border transition-colors {rhaiFailMode === 'closed'
+          class="w-full text-left p-3 rounded-lg border transition-colors {failMode === 'closed'
             ? 'border-(--accent) bg-(--bg-elevated)'
             : 'border-(--border) hover:bg-(--bg-elevated)'} {savingFailMode ? 'opacity-60' : ''}"
         >
           <div class="flex items-start gap-3">
             <span
-              class="mt-0.5 w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center {rhaiFailMode === 'closed'
+              class="mt-0.5 w-4 h-4 rounded-full border-2 shrink-0 flex items-center justify-center {failMode === 'closed'
                 ? 'border-(--accent)'
                 : 'border-(--text-tertiary)'}"
             >
-              {#if rhaiFailMode === 'closed'}
+              {#if failMode === 'closed'}
                 <span class="w-2 h-2 rounded-full bg-(--accent)"></span>
               {/if}
             </span>

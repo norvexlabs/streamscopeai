@@ -308,7 +308,7 @@
           </a>
           <div class="flex items-center gap-4 shrink-0">
             {#if profileCount(info, p)}
-              {@const count = profileCount(info, p)}
+              {const count = $derived(profileCount(info, p))}
               <span class="text-xs font-mono text-(--text-secondary)" title={count?.title}>{count?.text}</span>
             {/if}
             <a href={manageLink(p.id)} class="text-xs text-(--accent) hover:underline">Edit →</a>

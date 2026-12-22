@@ -75,17 +75,10 @@ impl A2aMethod {
         matches!(self, Self::SendStreamingMessage | Self::SubscribeToTask)
     }
 
-    /// Operations that carry a caller-authored message — what the **request**
-    /// hops screen. Every other operation addresses a task by id and sends no
-    /// content of its own.
-    pub fn is_message(&self) -> bool {
-        matches!(self, Self::SendMessage | Self::SendStreamingMessage)
-    }
-
     /// Operations whose reply can carry agent-authored content — what the
     /// **response** hops screen.
     ///
-    /// This is deliberately wider than [`is_message`]: a long-running agent
+    /// Not only the answer to a message: a long-running agent
     /// answers `SendMessage` with an empty `TASK_STATE_SUBMITTED` task and
     /// delivers its actual work later, through `GetTask` / `SubscribeToTask` /
     /// `ListTasks` — and `CancelTask` returns the canceled task with whatever it

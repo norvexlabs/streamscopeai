@@ -20,6 +20,7 @@ pub mod cache;
 pub mod event_bus;
 pub mod handler;
 pub mod jsonrpc;
+pub mod left_row;
 pub mod legacy_sse;
 pub mod modern;
 pub mod multiplex;

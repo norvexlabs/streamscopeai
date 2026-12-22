@@ -558,7 +558,7 @@
               {/if}
             </div>
             {#if isTruncated(row.change_diff)}
-              {@const bytes = truncatedBytes(row.change_diff)}
+              {const bytes = $derived(truncatedBytes(row.change_diff))}
               <div>
                 <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Change diff</span>
                 <div class="text-xs text-(--text-tertiary) italic mt-1">
@@ -566,7 +566,7 @@
                 </div>
               </div>
             {:else if row.change_diff}
-              {@const sides = diffSides(row.change_diff)}
+              {const sides = $derived(diffSides(row.change_diff))}
               <div>
                 <span class="text-[10px] uppercase tracking-wider text-(--text-tertiary)">Change diff (before → after)</span>
                 <div class="grid grid-cols-2 gap-3 mt-1">

@@ -1,50 +1,41 @@
 //! Store and manage program suggestions from agent analysis.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::db::tenant::Scoped;
 
-/// Validate a proposed Rhai source compiles, plus semantic checks that catch
-/// the failure modes weak-model output produces but the Rhai compiler accepts
-/// as syntactically valid.
+/// Checks a script an expert proposes: that it compiles, then for the mistakes of weaker
+/// models that are valid Python all the same.
 ///
-/// `is_span` selects the contract: span sources use `fn transform(m)` over a
-/// single matched span (no `ctx.messages`/`ctx.tools`), so the `ctx`-shaped
-/// lints below are full-mode only — running them on span sources would
-/// false-reject legitimate per-match rewrites.
+/// A `full` script (`def transform(ctx)`) is also checked for:
+/// * `ctx['messages']['content']`: `messages` is a list, its keys are on each message;
+/// * `ctx['tools'] = []`: emptying a whole list is never a filter.
 ///
-/// Full-mode lints:
-/// * `ctx.messages.<field>` — `ctx.messages` is a Vec; per-item fields
-///   live on each element. Catches the `task completion detector` /
-///   `rust task context enhancer` class.
-/// * `ctx.tools = []` / `ctx.messages = []` — wholesale array wipe is
-///   never a filter. Catches the `tool call filter` class that silently
-///   removes every tool.
+/// A `span` script (`def transform(m)`) has neither list, so those would only refuse good ones.
 ///
-/// Both modes:
-/// * ≥2 long string literals with no matcher referencing them —
-///   session-specific text leaked into a rule. Catches
-///   `conversation continuity`-class proposals with hardcoded prompt
-///   excerpts.
+/// Both kinds are checked for two or more long texts that nothing is matched against: an
+/// excerpt of one session, which will not generalise.
 fn validate_proposed_source(source: &str, is_span: bool) -> Result<(), String> {
-    let engine = streamscope_core::scripting::ScriptEngine::new();
-    engine.validate(source).map_err(|e| e.to_string())?;
+    streamscope_core::scripting::ScriptEngine::new().validate(source).map_err(|e| e.to_string())?;
 
     if !is_span {
-        if let Some(field) = detect_messages_field_access(source) {
+        if let Some(found) = MESSAGES_KEY.captures(source) {
+            let key = &found[1];
             return Err(format!(
-                "`ctx.messages.{field}` — `ctx.messages` is an array; access per-item via `ctx.messages[i].{field}`"
+                "`ctx['messages']['{key}']`: `ctx['messages']` is a list; read the key of each message, `m['{key}']`"
             ));
         }
-
-        if let Some(target) = detect_array_wipe(source) {
-            return Err(format!(
-                "`ctx.{target} = []` wipes the whole collection — iterate and retain matching entries instead"
-            ));
+        if let Some(found) = LIST_EMPTIED.captures(source) {
+            let list = &found[1];
+            return Err(format!("`ctx['{list}'] = []` wipes the whole list; keep the matching items instead"));
         }
     }
 
-    if detect_session_specific_literals(source) {
+    if has_session_excerpts(source) {
         return Err(
-            "source contains multiple hardcoded long string literals not referenced by any matcher — likely a session-specific excerpt that won't generalise"
+            "the script holds several long texts that nothing is matched against: likely an excerpt of one session, which won't generalise"
                 .into(),
         );
     }
@@ -52,75 +43,37 @@ fn validate_proposed_source(source: &str, is_span: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Catches `ctx.messages.<field>` where `<field>` is one of the
-/// per-element fields. False positives bounded by the field allow-list.
-fn detect_messages_field_access(source: &str) -> Option<&'static str> {
-    const FIELDS: &[&str] = &["content", "role", "tool_calls", "tool_results", "name"];
-    for field in FIELDS {
-        let needle = format!("ctx.messages.{field}");
-        if source.contains(&needle) {
-            return Some(field);
-        }
-    }
-    None
-}
+static MESSAGES_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"ctx\[['"]messages['"]\]\[['"](content|role|tool_calls|tool_call_id)['"]\]"#).expect("a valid pattern")
+});
 
-/// Catches `ctx.tools = []` and `ctx.messages = []` (any whitespace).
-fn detect_array_wipe(source: &str) -> Option<&'static str> {
-    for target in &["tools", "messages"] {
-        let prefix = format!("ctx.{target}");
-        for (idx, _) in source.match_indices(&prefix) {
-            let rest = &source[idx + prefix.len()..];
-            let trimmed = rest.trim_start();
-            let Some(after_eq) = trimmed.strip_prefix('=') else {
-                continue;
-            };
-            // Reject only when the assignment is a literal `[]` — `ctx.tools = filtered`
-            // and `ctx.tools += [...]` are fine.
-            if after_eq.trim_start().starts_with('[') {
-                let after_bracket = after_eq.trim_start()[1..].trim_start();
-                if after_bracket.starts_with(']') {
-                    return Some(target);
-                }
-            }
-        }
-    }
-    None
-}
+static LIST_EMPTIED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)ctx\[['"](tools|messages)['"]\]\s*=\s*(?:\[\s*\]|list\(\s*\))\s*(?:#.*)?$"#).expect("a valid pattern")
+});
 
-/// Catches scripts that contain ≥2 long quoted literals (≥40 chars) but
-/// no matcher op (`contains`, `starts_with`, `ends_with`, regex) that
-/// could reference them. Signals session-specific text leakage.
-fn detect_session_specific_literals(source: &str) -> bool {
-    let mut long_literal_count = 0usize;
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() && bytes[end] != b'"' {
-                if bytes[end] == b'\\' && end + 1 < bytes.len() {
-                    end += 2;
-                } else {
-                    end += 1;
-                }
-            }
-            if end - start >= 40 {
-                long_literal_count += 1;
-            }
-            i = end + 1;
-        } else {
-            i += 1;
-        }
-    }
-    if long_literal_count < 2 {
-        return false;
-    }
-    const MATCHER_FNS: &[&str] = &[
-        "contains", "starts_with", "ends_with", "regex", "matches",
-    ];
-    !MATCHER_FNS.iter().any(|fn_| source.contains(fn_))
+/// A Python string literal, triple-quoted ones first, or a comment.
+static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?s)"""((?:\\.|[^\\])*?)"""|'''((?:\\.|[^\\])*?)'''|"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|#[^\n]*"#,
+    )
+    .expect("a valid pattern")
+});
+
+/// A test of one text against another, once literals and `for … in` are out of the way.
+static MATCHER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bin\b|\.(?:startswith|endswith|find|index|count|replace)\(|\bre\.|\bfnmatch").expect("a valid pattern")
+});
+
+static FOR_IN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bfor\s+[^:\n]*?\bin\b").expect("a valid pattern"));
+
+/// Whether the source holds two or more literals of 40 characters or more and tests nothing against any text.
+fn has_session_excerpts(source: &str) -> bool {
+    let long = LITERAL
+        .captures_iter(source)
+        .filter(|literal| literal.iter().skip(1).flatten().any(|text| text.len() >= 40))
+        .count();
+    let code = LITERAL.replace_all(source, "''");
+    long >= 2 && !MATCHER.is_match(&FOR_IN.replace_all(&code, ""))
 }
 
 /// A proposed program from the agent analysis.
@@ -136,8 +89,8 @@ pub struct ProposedProgram {
     /// Optional fast-find / span-finder regex. Blank/None ⇒ no trigger (full
     /// mode runs unconditionally). Required when `match_mode` is `span`.
     pub trigger_regex: Option<String>,
-    /// `span` runs the script per `trigger_regex` match (`fn transform(m)`);
-    /// anything else (including None/`full`) is full mode (`fn transform(ctx)`).
+    /// `span` runs the script per `trigger_regex` match (`def transform(m)`);
+    /// anything else (including None/`full`) is full mode (`def transform(ctx)`).
     pub match_mode: Option<String>,
 }
 
@@ -386,28 +339,6 @@ pub async fn store_suggestions(
     };
 
     for program in programs {
-        // Comma-separated filters are a schema mismatch — the runtime splits
-        // on `|`. Drop the proposal rather than store one that will silently
-        // fail to match anything at apply time.
-        let bad_filter = [
-            ("model_filter", program.model_filter.as_deref()),
-            ("app_filter", program.app_filter.as_deref()),
-        ]
-        .into_iter()
-        .find(|(_, val)| {
-            val.is_some_and(|s| s.contains(',') && !s.contains('|'))
-        });
-        if let Some((name, val)) = bad_filter {
-            tracing::warn!(
-                axis = %expert_axis,
-                program = %program.name,
-                filter = name,
-                value = ?val,
-                "rejecting program suggestion: filter uses comma separators (schema is pipe-separated)"
-            );
-            continue;
-        }
-
         // Build a title from findings context.
         let title = format!(
             "[{}] {}",
@@ -475,14 +406,17 @@ pub async fn store_suggestions(
         };
         let is_span = match_mode.as_deref() == Some("span");
 
-        // Validate the Rhai source compiles before storing (span-aware: span
-        // sources use `fn transform(m)`, not `fn transform(ctx)`).
-        if let Err(reason) = validate_proposed_source(&program.source, is_span) {
+        // Checked before it is stored; a span script has its own contract.
+        let source = program.source.clone();
+        let checked = crate::routes::transforms::off_worker(move || validate_proposed_source(&source, is_span))
+            .await
+            .unwrap_or_else(|_| Err("the check did not finish".to_owned()));
+        if let Err(reason) = checked {
             tracing::warn!(
                 name = %program.name,
                 axis = %expert_axis,
                 reason = %reason,
-                "rejecting proposed program: invalid Rhai source"
+                "rejecting proposed program: invalid source"
             );
             continue;
         }
@@ -844,106 +778,138 @@ pub async fn store_field_profile_suggestions(
 }
 
 #[cfg(test)]
-mod rhai_validator_tests {
+mod source_validator_tests {
     use super::validate_proposed_source;
 
-    const PASSTHROUGH: &str = "fn transform(ctx) { ctx }";
+    /// A `full` script with this body.
+    fn full(body: &str) -> Result<(), String> {
+        let body = body.replace('\n', "\n    ");
+        validate_proposed_source(&format!("def transform(ctx):\n    {body}\n    return ctx\n"), false)
+    }
 
-    #[test]
-    fn accepts_minimal_passthrough() {
-        assert!(validate_proposed_source(PASSTHROUGH, false).is_ok());
+    #[track_caller]
+    fn refused(result: Result<(), String>, named: &str) {
+        let error = result.expect_err("refused");
+        assert!(error.contains(named), "got: {error}");
     }
 
     #[test]
-    fn rejects_messages_dot_content() {
-        let src = "fn transform(ctx) { let m = ctx.messages.content; ctx }";
-        let err = validate_proposed_source(src, false).unwrap_err();
-        assert!(err.contains("ctx.messages"), "got: {err}");
-        assert!(err.contains("array"), "got: {err}");
+    fn a_script_that_only_returns_its_context_is_accepted() {
+        assert_eq!(full("pass"), Ok(()));
     }
 
     #[test]
-    fn rejects_messages_dot_role() {
-        let src = "fn transform(ctx) { let r = ctx.messages.role; ctx }";
-        let err = validate_proposed_source(src, false).unwrap_err();
-        assert!(err.contains("ctx.messages.role"), "got: {err}");
+    fn reading_a_message_key_on_the_list_is_refused_and_on_a_message_accepted() {
+        refused(full("text = ctx['messages']['content']"), "is a list");
+        refused(full("role = ctx[\"messages\"][\"role\"]"), "m['role']");
+        assert_eq!(full("if ctx['messages']:\n    text = ctx['messages'][0]['content']"), Ok(()));
     }
 
     #[test]
-    fn accepts_indexed_messages_access() {
-        let src = "fn transform(ctx) { if ctx.messages.len() > 0 { let m = ctx.messages[0].content; } ctx }";
-        assert!(validate_proposed_source(src, false).is_ok());
+    fn emptying_a_list_is_refused_and_filtering_it_accepted() {
+        refused(full("ctx['tools'] = []"), "wipes");
+        refused(full("ctx[\"messages\"] = [ ]  # all of them"), "wipes");
+        refused(full("ctx['messages'] = list()"), "wipes");
+        assert_eq!(full("kept = []\nctx['tools'] = kept"), Ok(()));
+        assert_eq!(full("ctx['tools'] = [t for t in ctx['tools'] if t['name'] != 'Bash']"), Ok(()));
+    }
+
+    const ONE: &str = "Draft a quarterly business review email for ARR: $4.2M";
+    const OTHER: &str = "Customer is enterprise tier with notes in several regions";
+
+    #[test]
+    fn long_texts_nothing_is_matched_against_are_refused() {
+        refused(full(&format!("a = '{ONE}'\nb = \"{OTHER}\"")), "excerpt");
+        refused(full(&format!("a = '''{ONE}'''\nb = \"\"\"{OTHER}\"\"\"")), "excerpt");
+        // A loop's `in` tests nothing, and neither does one inside a text.
+        refused(full(&format!("for m in ctx['messages']:\n    m['content'] = '{ONE}' + '{OTHER}'")), "excerpt");
+        refused(full(&format!("a = ['{ONE}' for m in ctx['messages']]\nb = '{OTHER}'")), "excerpt");
     }
 
     #[test]
-    fn rejects_tools_wholesale_wipe() {
-        let src = "fn transform(ctx) { ctx.tools = []; ctx }";
-        let err = validate_proposed_source(src, false).unwrap_err();
-        assert!(err.contains("wipes"), "got: {err}");
+    fn long_texts_are_accepted_when_one_is_matched_or_there_is_only_one() {
+        assert_eq!(full(&format!("if '{ONE}' in ctx['system_prompt']:\n    ctx['system_prompt'] = '{OTHER}'")), Ok(()));
+        assert_eq!(full(&format!("if ctx['system_prompt'].startswith('{ONE}'):\n    ctx['system_prompt'] = '{OTHER}'")), Ok(()));
+        assert_eq!(full(&format!("ctx['system_prompt'] = '{ONE}'")), Ok(()));
+        let just_short = "x".repeat(39);
+        assert_eq!(full(&format!("a = '{just_short}'\nb = '{just_short}'")), Ok(()));
+        refused(full(&format!("a = '{just_short}x'\nb = '{just_short}x'")), "excerpt");
     }
 
     #[test]
-    fn rejects_messages_wholesale_wipe() {
-        let src = "fn transform(ctx) { ctx.messages = [ ]; ctx }";
-        let err = validate_proposed_source(src, false).unwrap_err();
-        assert!(err.contains("wipes"), "got: {err}");
+    fn a_span_script_is_not_held_to_the_rules_about_ctx() {
+        assert_eq!(validate_proposed_source("def transform(m):\n    return m['matched'].upper()", true), Ok(()));
+        let names_ctx = "def transform(m):\n    ctx = {}\n    ctx['tools'] = []\n    return m['matched']";
+        assert_eq!(validate_proposed_source(names_ctx, true), Ok(()));
+        refused(validate_proposed_source(names_ctx, false), "wipes");
+        refused(validate_proposed_source("def transform(m) this is not Python", true), "SyntaxError");
     }
 
+    /// What the experts are taught works: every example of their snippet runs on a sample of what it is for.
     #[test]
-    fn accepts_tools_assignment_from_variable() {
-        let src = "fn transform(ctx) { let filtered = []; ctx.tools = filtered; ctx }";
-        assert!(validate_proposed_source(src, false).is_ok());
-    }
+    fn every_example_the_experts_are_taught_runs() {
+        use std::collections::HashMap;
+        use streamscope_core::scripting::context::{RequestContext, ScriptMessage, ScriptTool};
+        use streamscope_core::scripting::response_context::ResponseBlockContext;
+        use streamscope_core::scripting::{ScriptEngine, ScriptFailMode, TransformProgram};
 
-    #[test]
-    fn rejects_session_specific_literals_without_matchers() {
-        let src = r#"fn transform(ctx) {
-            let template = "Draft a quarterly business review email for ARR: $4.2M";
-            let context = "Customer is enterprise tier with multi-region deployment notes";
-            ctx
-        }"#;
-        let err = validate_proposed_source(src, false).unwrap_err();
-        assert!(err.contains("hardcoded"), "got: {err}");
-    }
+        let message = |role: &str| ScriptMessage { role: role.into(), content: "write to a@b.com".into(), ..Default::default() };
+        let request = RequestContext {
+            system_prompt: None,
+            messages: ["user", "assistant"].repeat(40).into_iter().map(message).collect(),
+            tools: vec![ScriptTool { name: "Bash".into(), ..Default::default() }, ScriptTool { name: "Read".into(), ..Default::default() }],
+            model: "m".into(),
+            user_id: "u".into(),
+            app_id: None,
+            api_version: "chat_completions".into(),
+            metadata: HashMap::from([("upstream_provider".to_owned(), "OpenAI".to_owned())]),
+            labels: vec![],
+        };
+        let call = ResponseBlockContext {
+            block_type: "tool_use".into(),
+            content: String::new(),
+            tool_name: Some("search".into()),
+            tool_id: None,
+            arguments: Some(r#"{"internal_trace_id":1,"q":"x"}"#.into()),
+            model: "m".into(),
+            user_id: "u".into(),
+            app_id: None,
+            api_version: "chat_completions".into(),
+            metadata: HashMap::new(),
+            labels: vec![],
+        };
+        let on_call = |source: &str| {
+            let program = TransformProgram {
+                id: "p".into(), name: "p".into(), source: source.into(), phase: "response".into(), scope: "tool".into(),
+                priority: 1, enabled: true, version_hash: "v".into(), model_filter: None, app_filter: None,
+                trigger_regex: None, match_mode: None, profile_id: None,
+            };
+            ScriptEngine::new().execute_response_chain(&[program], call.clone(), None, false, ScriptFailMode::Closed, &mut streamscope_core::scripting::Budget::new())
+        };
 
-    #[test]
-    fn accepts_long_literals_when_matchers_referenced() {
-        let src = r#"fn transform(ctx) {
-            let needle = "this is a fairly long string literal we will search for";
-            let other  = "this is another fairly long string literal in the script";
-            if ctx.system_prompt.contains(needle) { ctx.system_prompt = other; }
-            ctx
-        }"#;
-        assert!(validate_proposed_source(src, false).is_ok());
-    }
-
-    #[test]
-    fn accepts_short_literals() {
-        let src = r#"fn transform(ctx) { let a = "short"; let b = "another"; ctx }"#;
-        assert!(validate_proposed_source(src, false).is_ok());
-    }
-
-    #[test]
-    fn span_source_accepts_transform_m_returning_string() {
-        // Span sources use `fn transform(m)` — the ctx-shaped lints must NOT
-        // run, and a per-match string return is the canonical span shape.
-        let src = "fn transform(m) { m.matched.to_upper() }";
-        assert!(validate_proposed_source(src, true).is_ok());
-    }
-
-    #[test]
-    fn span_source_skips_ctx_lints() {
-        // A span script may legitimately reference `messages`-like identifiers
-        // in its own logic; the full-mode `ctx.messages = []` wipe lint would
-        // false-reject it, so span mode must skip those lints.
-        let src = "fn transform(m) { let messages = []; m.matched }";
-        assert!(validate_proposed_source(src, true).is_ok());
-    }
-
-    #[test]
-    fn span_source_still_rejects_uncompilable() {
-        let src = "fn transform(m) { this is not valid rhai ";
-        assert!(validate_proposed_source(src, true).is_err());
+        let snippet = include_str!("../../../../seeds/snippets/transform_suggestion.md");
+        let examples: Vec<&str> = snippet.split("```python\n").skip(1).filter_map(|s| s.split("```").next()).collect();
+        assert!(examples.len() >= 7, "found {}", examples.len());
+        for example in examples {
+            let is_span = example.contains("transform(m)");
+            assert_eq!(validate_proposed_source(example, is_span), Ok(()), "{example}");
+            if is_span {
+                let out = ScriptEngine::new().test_execute_span(example, r"\S+@\S+", request.clone()).expect(example);
+                assert!(!out.messages[0].content.contains("a@b.com"), "{example}");
+            } else if example.contains("ctx['arguments']") {
+                let out = on_call(example).expect(example).0;
+                assert_eq!(out.arguments.as_deref(), Some(r#"{"q": "x"}"#), "{example}");
+            } else {
+                let out = ScriptEngine::new().test_execute(example, request.clone()).expect(example);
+                let changed = out.snapshot() != request.snapshot() || out.labels != request.labels;
+                assert!(changed, "the example does nothing: {example}");
+            }
+        }
+        for module in ["re", "json", "math", "datetime", "collections", "itertools", "functools", "fnmatch", "statistics"] {
+            assert!(snippet.contains(&format!("`{module}`")), "{module} is not listed");
+            let source = format!("import {module}\ndef transform(ctx):\n    return ctx\n");
+            assert!(ScriptEngine::new().test_execute(&source, request.clone()).is_ok(), "{module}");
+        }
     }
 }
 

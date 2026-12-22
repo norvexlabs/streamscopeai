@@ -17,7 +17,7 @@
   {#if apps.length > 0}
     <ul class="divide-y divide-(--border) bg-(--bg-card) rounded-xl border border-(--border) text-sm">
       {#each apps as a (a.id)}
-        {@const state = appState(a)}
+        {const state = $derived(appState(a))}
         <li class="flex items-center justify-between gap-3 px-4 py-2.5">
           <span class="text-(--text-primary)">{a.name}</span>
           <StatusChip status={state} label={APP_STATE[state].label} icon={APP_STATE[state].icon} tone={APP_STATE[state].tone} />

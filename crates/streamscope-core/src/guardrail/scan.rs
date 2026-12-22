@@ -3,8 +3,8 @@
 //! the request-side inbound-prompt hop (the user's own message, P2; untrusted
 //! content the client folded into a message as a tool-result, P1).
 //!
-//! It owns the parts that are identical across surfaces: one batched
-//! [`classify_texts`](crate::guardrail::classify_texts) round-trip, the verdict
+//! It owns the parts that are identical across surfaces: one scan
+//! ([`classify_with_shared_client`]), the verdict
 //! → audit-badge / trace-step fold (observe **and** enforce), the fail-mode
 //! precedence, and the per-surface model-facing placeholder wording. What stays
 //! at each call site is the *timing* (observe overlaps the upstream forward;
@@ -69,14 +69,15 @@ pub enum GuardrailSurface {
 }
 
 impl GuardrailSurface {
-    /// Per-input window cap for this surface. Third-party content the *gateway*
+    /// Per-input window cap for this surface, for the detectors the gateway
+    /// cuts text for. Third-party content the *gateway*
     /// fetched (a web page, a peer agent's reply) is both the P0 injection
     /// surface and the largest input, so it draws on the higher
     /// `max_windows_content` budget; the caller's own prose (inbound turn, model
     /// response) uses `max_windows`. Whatever either cap trims is reported as
     /// `fully_scanned == false` and surfaces on the audit row in both modes —
     /// raising a cap buys coverage, it never *reveals* a hidden gap.
-    fn window_cap(self, cfg: &ClassifierConfig) -> u32 {
+    pub(super) fn window_cap(self, cfg: &ClassifierConfig) -> u32 {
         match self {
             GuardrailSurface::WebFetch | GuardrailSurface::A2aAgent => cfg.max_windows_content,
             GuardrailSurface::Inbound | GuardrailSurface::Response => cfg.max_windows,
@@ -115,8 +116,8 @@ impl GuardrailSurface {
 unavailable) and this workspace withholds unscreened web content"
                     }
                     GuardrailStripReason::Incomplete => {
-                        "it could not be fully screened for prompt-injection (the page was too \
-large or yielded no readable text) and this workspace withholds unscreened web content"
+                        "it could not be fully screened for prompt-injection (the classifier did \
+not read all of it: too large, not read in time, or no readable text) and this workspace withholds unscreened web content"
                     }
                 };
                 format!("[Content from {shown} was withheld by the security guardrail: {why}. The page was not shown to the model.]")
@@ -135,8 +136,8 @@ large or yielded no readable text) and this workspace withholds unscreened web c
 unavailable) and this workspace withholds unscreened content"
                     }
                     GuardrailStripReason::Incomplete => {
-                        "it could not be fully screened for prompt-injection (the content was too \
-large) and this workspace withholds unscreened content"
+                        "it could not be fully screened for prompt-injection (the classifier did \
+not read all of it: too large, or not read in time) and this workspace withholds unscreened content"
                     }
                 };
                 format!("[Content in your request was withheld by the security guardrail: {why}. It was not sent to the model.]")
@@ -154,8 +155,8 @@ large) and this workspace withholds unscreened content"
 unavailable) and this workspace withholds unscreened agent replies"
                     }
                     GuardrailStripReason::Incomplete => {
-                        "it could not be fully screened for prompt-injection (the reply was too \
-large) and this workspace withholds unscreened agent replies"
+                        "it could not be fully screened for prompt-injection (the classifier did \
+not read all of it: too large, or not read in time) and this workspace withholds unscreened agent replies"
                     }
                 };
                 format!("[The reply from agent {shown} was withheld by the security guardrail: {why}. It was not returned to the caller.]")
@@ -243,6 +244,40 @@ impl GuardrailStripReason {
             GuardrailStripReason::Injection => "injection",
             GuardrailStripReason::Unavailable => "classifier_unavailable",
             GuardrailStripReason::Incomplete => INCOMPLETE_SCAN_REASON,
+        }
+    }
+}
+
+/// Whether a `GuardrailError` badge's or a step's `reason` is the detector
+/// failing or not answering in time, not a text it could not be sent whole.
+fn is_outage(reason: &str) -> bool {
+    reason != INCOMPLETE_SCAN_REASON
+        && ![GuardrailError::RoundBudget, GuardrailError::Refused].iter().any(|soft| soft.reason_token() == reason)
+}
+
+/// Why an enforce check withheld a message, as the caller is told it: the
+/// reason the message's step carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withheld {
+    Injection,
+    Unavailable,
+    Incomplete,
+}
+
+impl Withheld {
+    pub fn of_step(step: &GuardrailStepDiff) -> Self {
+        match step.error.as_deref() {
+            _ if step.category.is_some() => Self::Injection,
+            Some(reason) if !is_outage(reason) => Self::Incomplete,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Injection => GuardrailStripReason::Injection.token(),
+            Self::Unavailable => GuardrailStripReason::Unavailable.token(),
+            Self::Incomplete => GuardrailStripReason::Incomplete.token(),
         }
     }
 }
@@ -428,7 +463,7 @@ fn fold_enforce_with(
     debug_assert_eq!(
         inputs.len(),
         results.len(),
-        "classify_texts must return one ScanResult per input"
+        "a scan must return one ScanResult per input"
     );
     let closed = matches!(fail_mode, GuardrailFailMode::Closed);
     let mut strips = HashMap::new();
@@ -544,7 +579,7 @@ fn fold_enforce_error(
 ///
 /// Returns `None` when the guardrail is inert (disabled / no classifier URL) or
 /// there is nothing to scan — the caller then skips the overlap entirely. The
-/// single batched [`classify_texts`] round-trip is meant to be `tokio::join!`-
+/// one scan is meant to be `tokio::join!`-
 /// overlapped with the upstream forward so it adds ≈0 critical-path latency. A
 /// classifier error fails open (the content still passed) with a `GuardrailError`
 /// badge; this observe path never strips content.
@@ -553,13 +588,23 @@ pub async fn run_observe(
     inputs: &[GuardrailInput],
     surface: GuardrailSurface,
 ) -> Option<GuardrailObserveOutcome> {
-    let cfg = ClassifierConfig::from_settings(settings)?;
+    run_observe_by(settings, inputs, surface, super::classifier::scan_deadline(settings.timeout_ms)).await
+}
+
+/// [`run_observe`] as one batch of a scan that ends at `deadline`.
+pub async fn run_observe_by(
+    settings: &GuardrailSettings,
+    inputs: &[GuardrailInput],
+    surface: GuardrailSurface,
+    deadline: tokio::time::Instant,
+) -> Option<GuardrailObserveOutcome> {
+    let mut cfg = ClassifierConfig::from_settings(settings)?;
+    cfg.deadline = deadline;
     if inputs.is_empty() {
         return None;
     }
-    let max_windows = surface.window_cap(&cfg);
     let texts: Vec<&str> = inputs.iter().map(|i| i.classifiable.as_str()).collect();
-    match classify_with_shared_client(cfg, &texts, max_windows).await {
+    match classify_with_shared_client(cfg, &texts, surface).await {
         Ok(round) => {
             if let Some(e) = &round.failure {
                 tracing::warn!(error = %e, "inline guardrail classifier error mid-round (observe — what it did not read passed)");
@@ -589,13 +634,23 @@ pub async fn run_enforce(
     inputs: &[GuardrailInput],
     surface: GuardrailSurface,
 ) -> Option<GuardrailEnforceOutcome> {
-    let cfg = ClassifierConfig::from_settings(settings)?;
+    run_enforce_by(settings, inputs, surface, super::classifier::scan_deadline(settings.timeout_ms)).await
+}
+
+/// [`run_enforce`] as one batch of a scan that ends at `deadline`.
+pub async fn run_enforce_by(
+    settings: &GuardrailSettings,
+    inputs: &[GuardrailInput],
+    surface: GuardrailSurface,
+    deadline: tokio::time::Instant,
+) -> Option<GuardrailEnforceOutcome> {
+    let mut cfg = ClassifierConfig::from_settings(settings)?;
+    cfg.deadline = deadline;
     if inputs.is_empty() {
         return None;
     }
-    let max_windows = surface.window_cap(&cfg);
     let texts: Vec<&str> = inputs.iter().map(|i| i.classifiable.as_str()).collect();
-    match classify_with_shared_client(cfg, &texts, max_windows).await {
+    match classify_with_shared_client(cfg, &texts, surface).await {
         Ok(round) => {
             if let Some(e) = &round.failure {
                 tracing::warn!(error = %e, fail_mode = ?settings.fail_mode, "inline guardrail classifier error mid-round (enforce)");
@@ -780,17 +835,41 @@ mod tests {
         }
     }
 
+    /// A text the round's budget or the detector's own limit cut short is not
+    /// the detector being away: the caller is not told to wait for it.
+    #[test]
+    fn only_a_failing_detector_is_an_outage() {
+        use crate::guardrail::{scan::is_outage, GuardrailError, GuardrailFailMode, Withheld};
+        for (cause, why) in [
+            (Some(GuardrailError::Timeout(1)), Withheld::Unavailable),
+            (Some(GuardrailError::CredentialRefused(401)), Withheld::Unavailable),
+            (Some(GuardrailError::RoundBudget), Withheld::Incomplete),
+            (Some(GuardrailError::Refused), Withheld::Incomplete),
+            (None, Withheld::Incomplete),
+        ] {
+            let mut unread = scan(false, 0.0);
+            unread.fully_scanned = false;
+            let out = fold_enforce_with(&[ginput("0", "")], &[unread], GuardrailFailMode::Closed, GuardrailSurface::Inbound, &[cause]);
+            assert_eq!(out.strips.len(), 1);
+            assert_eq!(Withheld::of_step(&out.steps[0]), why, "{:?}", out.steps[0].error);
+            assert_eq!(is_outage(out.steps[0].error.as_deref().unwrap()), why == Withheld::Unavailable);
+        }
+        let out = fold_enforce_with(&[ginput("0", "")], &[scan(true, 0.99)], GuardrailFailMode::Closed, GuardrailSurface::Inbound, &[None]);
+        assert_eq!(Withheld::of_step(&out.steps[0]), Withheld::Injection);
+    }
+
     #[test]
     fn window_cap_follows_surface() {
         let cfg = crate::guardrail::ClassifierConfig {
             url: "http://c:8000".to_string(),
-            protocol: crate::guardrail::ClassifierProtocol::HfTextClassification,
-            positive_label: "INJECTION".to_string(),
+            protocol: crate::guardrail::ClassifierProtocol::OpenaiModerations,
             threshold: 0.9,
             timeout_ms: 500,
+            deadline: crate::guardrail::scan_deadline(500),
             max_windows: 4,
             max_windows_content: 16,
             credential: Default::default(),
+            unreadable: false,
         };
         // Content the gateway fetched draws on the wider budget …
         assert_eq!(GuardrailSurface::WebFetch.window_cap(&cfg), 16);
@@ -881,7 +960,7 @@ mod tests {
             &[Some(crate::guardrail::GuardrailError::RoundBudget)],
         );
         assert_eq!(out.steps[0].error.as_deref(), Some("round_budget"), "not incomplete_scan: never recorded as final");
-        assert!(out.strips["tu_a"].contains("too large"), "withheld as too large to screen, not as an outage");
+        assert!(out.strips["tu_a"].contains("not read in time"), "withheld as not read whole, not as an outage");
     }
 
     #[test]

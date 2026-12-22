@@ -1272,6 +1272,7 @@ pub(crate) async fn build_render_context(
 
         // Mint only when not reusing and not caller-supplied.
         if !key.external && key.reuse_key_id.is_none() {
+            user.may_make_key_until(key.expires_at)?;
             let id = Uuid::new_v4();
             let plaintext = if forward_auth {
                 generate_forward_key()

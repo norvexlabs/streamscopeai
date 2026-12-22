@@ -176,7 +176,7 @@
       <StatusPill tone="error">{row.error_category}</StatusPill>
     {/if}
     {#if row.error_message || row.error_detail}
-      {@const detail = row.error_message || row.error_detail || ''}
+      {const detail = $derived(row.error_message || row.error_detail || '')}
       <StatusPill tone="error" bordered={false} title={detail}>
         <span class="max-w-md truncate">{detail}</span>
       </StatusPill>

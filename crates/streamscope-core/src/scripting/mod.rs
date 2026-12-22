@@ -1,23 +1,23 @@
-//! Rhai scripting engine for transform programs.
+//! Transform programs: scripts that edit requests and responses.
 //!
-//! Transform programs are Rhai scripts that operate on a `RequestContext` — a normalized,
-//! text-only projection of `ApiRequest`. Scripts run in a sandboxed Rhai engine with
-//! execution limits and helper functions.
+//! They operate on a `RequestContext` — a normalized,
+//! text-only projection of `ApiRequest`. Scripts run as Python in a sandbox
+//! with time and memory limits.
 //!
 //! Scripts are grouped by scope and run in fixed order:
 //! **global → system_prompt → messages → tools**
 //! Within each scope, scripts run by priority (lower number = first).
 
-pub mod cache;
 pub mod context;
-pub mod engine;
 pub mod regex_cache;
+mod returned;
 pub mod response_context;
 
-use std::sync::Arc;
+pub use streamscope_sandbox::Budget;
+use streamscope_sandbox::{Input, Mode, Value};
 
-use self::cache::AstCache;
 use self::context::RequestContext;
+use self::returned::Returned;
 use self::response_context::{ResponseBlockContext, scope_matches_block_type};
 use crate::audit::Phase;
 use crate::error::AppError;
@@ -33,7 +33,7 @@ const RESPONSE_SCOPE_ORDER: &[&str] = &["global", "text", "tool", "thinking"];
 /// `before`/`after`. Bounded so a large field isn't copied wholesale per match.
 const SPAN_CONTEXT_WINDOW: usize = 200;
 
-/// How the transform engine should react when a Rhai script errors.
+/// How the transform engine should react when a script errors.
 ///
 /// **Open** (default): the failed script is logged and skipped; the remaining
 /// scripts still run and the request/response proceeds with the unmodified
@@ -121,7 +121,7 @@ fn tool_arguments_decode_to_object(arguments: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A transform program — a compiled Rhai script with metadata.
+/// A transform program — a compiled script with metadata.
 #[derive(Debug, Clone)]
 pub struct TransformProgram {
     pub id: String,
@@ -136,7 +136,7 @@ pub struct TransformProgram {
     pub app_filter: Option<String>,
     /// Optional fast-find trigger. When `Some` and non-blank, the program runs
     /// only if the in-scope content matches this regex — a cheap native pre-find
-    /// gating the Rhai script. `None`/blank ⇒ always run for matching context.
+    /// gating the script. `None`/blank ⇒ always run for matching context.
     pub trigger_regex: Option<String>,
     /// Execution mode. `None`/`"full"` runs the script once over the whole
     /// in-scope content (the default). `"span"` runs the script once per match of
@@ -262,66 +262,72 @@ impl TransformProgram {
     }
 }
 
-/// The script execution engine — holds a Rhai engine and AST cache.
-pub struct ScriptEngine {
-    engine: rhai::Engine,
-    ast_cache: AstCache,
+/// Why a source was not found valid.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotValid {
+    /// It does not compile: Python's own message.
+    #[error("{0}")]
+    Refused(String),
+    /// The sandbox could not check it now; the source may be fine.
+    #[error("{0}")]
+    Unchecked(String),
 }
 
-impl Default for ScriptEngine {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Loads the script sandbox. A service calls it as it starts, so a machine that cannot run
+/// scripts says so then and not on a request.
+pub fn init() -> Result<(), String> {
+    streamscope_sandbox::init().map_err(|e| e.to_string())
+}
+
+/// Runs transform programs in the process's one script sandbox.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScriptEngine;
+
+/// What tells one version of a script from another.
+pub fn source_hash(source: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(source.as_bytes()))
+}
+
+/// One `trigger_regex` match a span script is asked about.
+struct Span {
+    start: usize,
+    end: usize,
+    matched: String,
+    groups: Vec<Option<String>>,
+    before: String,
+    after: String,
 }
 
 impl ScriptEngine {
     pub fn new() -> Self {
-        Self {
-            engine: engine::create_engine(),
-            ast_cache: AstCache::new(),
-        }
+        Self
     }
 
-    /// Compile a script source to AST without executing. Returns error description on failure.
-    pub fn validate(&self, source: &str) -> Result<(), String> {
-        self.engine
-            .compile(source)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+    /// Checks that a source compiles.
+    pub fn validate(&self, source: &str) -> Result<(), NotValid> {
+        use streamscope_sandbox::Error;
+        streamscope_sandbox::check(source).map_err(|e| match e {
+            Error::Unavailable(_) => NotValid::Unchecked(e.to_string()),
+            refused => NotValid::Refused(refused.to_string()),
+        })
     }
 
-    /// Compile and execute a script on a sample context. Returns the modified context.
-    pub fn test_execute(
-        &self,
-        source: &str,
-        ctx: RequestContext,
-    ) -> Result<RequestContext, String> {
-        let ast = self.engine.compile(source).map_err(|e| e.to_string())?;
-        let ctx_dynamic = ctx.to_dynamic();
-
-        let mut scope = rhai::Scope::new();
-        let result: rhai::Dynamic = self
-            .engine
-            .call_fn(&mut scope, &ast, "transform", (ctx_dynamic,))
-            .map_err(|e| e.to_string())?;
-
-        RequestContext::from_dynamic(&result)
-            .ok_or_else(|| "failed to parse script output as RequestContext".to_string())
+    /// Runs a script once over a whole sample context.
+    pub fn test_execute(&self, source: &str, mut ctx: RequestContext) -> Result<RequestContext, String> {
+        let returned = run(source, Mode::Once, &ctx.project_for_scope("global"), &mut Budget::new())?;
+        ctx.merge_from_scope("global", returned)?;
+        Ok(ctx)
     }
 
-    /// Span-mode preview for the admin test panel: compile `source`, then run the
-    /// per-match splice over every writable text field of the sample context
-    /// (`global` scope), exactly as the runtime would. `trigger_regex` is the span
-    /// finder. Returns the rewritten context.
+    /// Runs a span script over every text of a sample context, as the gateway would.
     pub fn test_execute_span(
         &self,
         source: &str,
         trigger_regex: &str,
         mut ctx: RequestContext,
     ) -> Result<RequestContext, String> {
-        let ast = self.engine.compile(source).map_err(|e| e.to_string())?;
-        let re = regex_cache::get(trigger_regex);
-        ctx.apply_text_transform("global", |t| self.splice_spans(&ast, &re, t))?;
+        run_spans(source, trigger_regex, &mut Budget::new(), |f| ctx.apply_text_transform("global", f))?;
         Ok(ctx)
     }
 
@@ -350,6 +356,8 @@ impl ScriptEngine {
         let mut program_outcomes: Vec<TransformProgramRef> = Vec::new();
         let mut step_diffs = Vec::new();
         let mut injection_blocks = Vec::new();
+        // One budget for the whole chain: its scripts together are bounded, whatever the request carries.
+        let mut budget = Budget::new();
 
         for &scope_name in SCOPE_ORDER {
             // Collect request-phase programs for this scope, sorted by priority
@@ -378,12 +386,12 @@ impl ScriptEngine {
                 // scope in place (once per `trigger_regex` match); full mode runs
                 // the script once over the projected scope and merges back.
                 let exec: Result<(), String> = if program.is_span() {
-                    ctx.apply_text_transform(scope_name, |t| self.execute_span_text(program, t))
-                        .map(|_| ())
+                    run_spans(&program.source, program.trigger_regex.as_deref().unwrap_or_default(), &mut budget, |f| {
+                        ctx.apply_text_transform(scope_name, f)
+                    })
                 } else {
-                    let projected = ctx.project_for_scope(scope_name);
-                    self.execute_single_dynamic(program, projected)
-                        .map(|result| ctx.merge_from_scope(scope_name, &result))
+                    run(&program.source, Mode::Once, &ctx.project_for_scope(scope_name), &mut budget)
+                        .and_then(|returned| ctx.merge_from_scope(scope_name, returned))
                 };
 
                 match exec {
@@ -489,13 +497,13 @@ impl ScriptEngine {
                             }
                         }
                     }
-                    Err(e) => {
+                    // The error's text is left out: it can quote the content the script ran on.
+                    Err(_) => {
                         match fail_mode {
                             ScriptFailMode::Open => {
                                 tracing::warn!(
                                     program_id = %program.id,
                                     program_name = %program.name,
-                                    error = %e,
                                     "transform script failed, skipping (fail-open)"
                                 );
                                 program_outcomes.push(TransformProgramRef {
@@ -508,11 +516,12 @@ impl ScriptEngine {
                                 tracing::error!(
                                     program_id = %program.id,
                                     program_name = %program.name,
-                                    error = %e,
                                     "transform script failed, aborting request (fail-closed)"
                                 );
+                                // No script text here: it is logged, and a traceback quotes the
+                                // content the script ran on.
                                 return Err(AppError::Internal(format!(
-                                    "rhai request script `{}` failed in fail-closed mode: {e}",
+                                    "request script `{}` failed in fail-closed mode",
                                     program.name
                                 )));
                             }
@@ -542,6 +551,7 @@ impl ScriptEngine {
         model_alias: Option<&str>,
         capture_diffs: bool,
         fail_mode: ScriptFailMode,
+        budget: &mut Budget,
     ) -> Result<(ResponseBlockContext, Vec<TransformProgramRef>, Vec<TransformStepDiff>), AppError>
     {
         let mut program_outcomes: Vec<TransformProgramRef> = Vec::new();
@@ -588,12 +598,12 @@ impl ScriptEngine {
                 // (once per `trigger_regex` match); full mode runs the script once
                 // over the projected scope and merges writable fields back.
                 let exec: Result<(), String> = if program.is_span() {
-                    ctx.apply_text_transform(scope_name, |t| self.execute_span_text(program, t))
-                        .map(|_| ())
+                    run_spans(&program.source, program.trigger_regex.as_deref().unwrap_or_default(), budget, |f| {
+                        ctx.apply_text_transform(scope_name, f)
+                    })
                 } else {
-                    let projected = ctx.project_for_scope(scope_name);
-                    self.execute_single_dynamic(program, projected)
-                        .map(|result| ctx.merge_from_scope(scope_name, &result))
+                    run(&program.source, Mode::Once, &ctx.project_for_scope(scope_name), budget)
+                        .and_then(|returned| ctx.merge_from_scope(scope_name, returned))
                 };
 
                 match exec {
@@ -609,7 +619,7 @@ impl ScriptEngine {
                         // value would otherwise be silently dropped (Anthropic
                         // / Gemini object fields) or spliced onto the wire
                         // unchecked (Chat Completions / Responses string
-                        // fields). On reject, `rhai_fail_mode` decides: open
+                        // fields). On reject, `script_fail_mode` decides: open
                         // reverts to the pre-script value and marks the
                         // program errored; closed aborts the block.
                         let arguments_rejected = is_tool_block
@@ -638,7 +648,7 @@ impl ScriptEngine {
                                          tool arguments, aborting block (fail-closed)"
                                     );
                                     return Err(AppError::Internal(format!(
-                                        "rhai response script `{}` produced invalid \
+                                        "response script `{}` produced invalid \
                                          JSON tool arguments",
                                         program.name
                                     )));
@@ -675,7 +685,6 @@ impl ScriptEngine {
                                 tracing::warn!(
                                     program_id = %program.id,
                                     program_name = %program.name,
-                                    error = %e,
                                     "response transform script failed, skipping (fail-open)"
                                 );
                                 program_outcomes.push(TransformProgramRef {
@@ -688,11 +697,10 @@ impl ScriptEngine {
                                 tracing::error!(
                                     program_id = %program.id,
                                     program_name = %program.name,
-                                    error = %e,
                                     "response transform script failed, aborting block (fail-closed)"
                                 );
                                 return Err(AppError::Internal(format!(
-                                    "rhai response script `{}` failed in fail-closed mode: {e}",
+                                    "response script `{}` failed in fail-closed mode: {e}",
                                     program.name
                                 )));
                             }
@@ -704,161 +712,237 @@ impl ScriptEngine {
 
         Ok((ctx, program_outcomes, step_diffs))
     }
+}
 
-    /// Clear the AST cache (e.g. on config sync).
-    pub fn clear_cache(&self) {
-        self.ast_cache.clear();
+fn run(source: &str, mode: Mode, input: &Input<'_>, budget: &mut Budget) -> Result<Value, String> {
+    if source.contains("redact_pii") {
+        // Built on first use, which takes longer than a script may run.
+        crate::guardrail::pii_recognizers::engine();
     }
+    streamscope_sandbox::run(source, mode, input, redact_pii, budget).map_err(|e| e.to_string())
+}
 
-    /// Execute a single transform program on a projected Dynamic context.
-    /// Fetch the program's compiled AST from the cache, compiling + caching on a
-    /// miss. Keyed by `id:version_hash` so an edited program recompiles.
-    fn get_ast(&self, program: &TransformProgram) -> Result<Arc<rhai::AST>, String> {
-        let cache_key = format!("{}:{}", program.id, program.version_hash);
-        if let Some(cached) = self.ast_cache.get(&cache_key) {
-            return Ok(cached);
+/// `redact_pii(text)` in a script: every personal-information type the guardrail knows, masked in place.
+fn redact_pii(text: &str) -> String {
+    let settings = crate::guardrail::PiiSettings { enabled: true, ..Default::default() };
+    let findings = crate::guardrail::detect_pii(text, &settings);
+    crate::guardrail::redact(text, &findings, &settings.redaction_placeholder)
+}
+
+/// Runs a span script over each text `each_text` visits: `transform(m)` is asked about every match of
+/// `trigger` in all of them, in runs of a bounded share of them ([`span_chunks`]), and its answers
+/// are put back.
+///
+/// `each_text` is called twice, to find the matches and then to write, and must visit the same texts.
+fn run_spans<F>(source: &str, trigger: &str, budget: &mut Budget, mut each_text: F) -> Result<(), String>
+where
+    F: FnMut(&mut dyn FnMut(&str) -> Result<Option<String>, String>) -> Result<bool, String>,
+{
+    let regex = regex_cache::get(trigger);
+    let mut texts: Vec<Vec<Span>> = Vec::new();
+    let mut found = 0;
+    each_text(&mut |text| {
+        // Never more than a chain can answer: the matches are found one text at a time and the
+        // count is checked before each, so text made of matches cannot make it hold them all.
+        let room = MAX_SPANS.saturating_sub(found);
+        let in_text = spans(&regex, text, room + 1);
+        found += in_text.len();
+        if found > MAX_SPANS {
+            return Err(format!("the trigger matched more than {MAX_SPANS} times: more than one request's scripts can answer"));
         }
-        let compiled = self
-            .engine
-            .compile(&program.source)
-            .map_err(|e| format!("compile error: {e}"))?;
-        let arc = Arc::new(compiled);
-        self.ast_cache.insert(cache_key, arc.clone());
-        Ok(arc)
-    }
-
-    fn execute_single_dynamic(
-        &self,
-        program: &TransformProgram,
-        ctx_dynamic: rhai::Dynamic,
-    ) -> Result<rhai::Dynamic, String> {
-        let ast = self.get_ast(program)?;
-        let mut scope = rhai::Scope::new();
-        self.engine
-            .call_fn(&mut scope, &ast, "transform", (ctx_dynamic,))
-            .map_err(|e| format!("runtime error: {e}"))
-    }
-
-    /// Run a span-mode program over a single text field: for each match of the
-    /// program's `trigger_regex`, call `transform(m)` with a per-match map
-    /// `#{ match, groups, start, end, before, after }` and splice the returned
-    /// replacement back. Matches are non-overlapping and spliced right-to-left so
-    /// the regex byte offsets stay valid. Returns `Some(new_text)` when any span
-    /// changed, `None` otherwise. A string return ⇒ replacement; a map
-    /// `#{ replace, drop }` ⇒ replace / remove; `()` or an unchanged string ⇒
-    /// leave the span untouched. Errors propagate so the caller applies fail-mode.
-    fn execute_span_text(
-        &self,
-        program: &TransformProgram,
-        text: &str,
-    ) -> Result<Option<String>, String> {
-        // span mode without a trigger is a no-op; the admin layer enforces the
-        // invariant, so this is purely defensive.
-        let pattern = match program.trigger_regex.as_deref() {
-            Some(p) if !p.trim().is_empty() => p,
-            _ => return Ok(None),
+        texts.push(in_text);
+        Ok(None)
+    })?;
+    let all: Vec<&Span> = texts.iter().flatten().collect();
+    // All read before any is written: a refused answer, or a run that fails, changes nothing.
+    let mut answers = Vec::with_capacity(all.len());
+    for chunk in span_chunks(&all) {
+        let mut input = Input::default();
+        input.list(chunk.len());
+        for span in chunk {
+            input.object(4);
+            input.key("matched").text(&span.matched);
+            input.key("groups").list(span.groups.len());
+            for group in &span.groups {
+                input.optional_text(group.as_deref());
+            }
+            input.key("before").text(&span.before);
+            input.key("after").text(&span.after);
+        }
+        let Value::List(answered) = run(source, Mode::Each, &input, budget)? else {
+            return Err("the script sandbox answered a span script without a list".to_owned());
         };
-        let re = regex_cache::get(pattern);
-        let ast = self.get_ast(program)?;
-        self.splice_spans(&ast, &re, text)
+        if answered.len() != chunk.len() {
+            return Err("the script sandbox answered a span script with too few or too many answers".to_owned());
+        }
+        for answer in answered {
+            answers.push(replacement(answer)?);
+        }
     }
-
-    /// Core of span mode: for each non-overlapping match of `re` in `text`, call
-    /// the AST's `transform(m)` with `#{ match, groups, start, end, before, after }`
-    /// and splice the replacement back right-to-left. Shared by the runtime
-    /// (`execute_span_text`) and the admin test preview (`test_execute_span`).
-    fn splice_spans(
-        &self,
-        ast: &rhai::AST,
-        re: &regex::Regex,
-        text: &str,
-    ) -> Result<Option<String>, String> {
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
-        for caps in re.captures_iter(text) {
-            let whole = caps.get(0).expect("capture group 0 is always present");
-            let (start, end) = (whole.start(), whole.end());
-            // Zero-width-match guard: never rewrite an empty span (a pattern like
-            // `a*` would otherwise fire at every position and never converge).
-            if start == end {
-                continue;
-            }
-            let matched = &text[start..end];
-
-            // Bounded context windows (char-boundary-safe) so a large field
-            // doesn't copy wholesale into Rhai per match.
-            let before_start = text.floor_char_boundary(start.saturating_sub(SPAN_CONTEXT_WINDOW));
-            let after_end = text.floor_char_boundary((end + SPAN_CONTEXT_WINDOW).min(text.len()));
-
-            let groups: rhai::Array = caps
-                .iter()
-                .skip(1)
-                .map(|g| g.map_or(rhai::Dynamic::UNIT, |m| m.as_str().into()))
-                .collect();
-
-            // Key is `matched` (not `match`) — `match` is a reserved word in Rhai,
-            // so `m.match` would fail to parse; `m.matched` is the script-facing name.
-            let mut m = rhai::Map::new();
-            m.insert("matched".into(), matched.into());
-            m.insert("groups".into(), groups.into());
-            m.insert("start".into(), (start as i64).into());
-            m.insert("end".into(), (end as i64).into());
-            m.insert("before".into(), text[before_start..start].into());
-            m.insert("after".into(), text[end..after_end].into());
-
-            let mut scope = rhai::Scope::new();
-            let ret: rhai::Dynamic = self
-                .engine
-                .call_fn(&mut scope, ast, "transform", (rhai::Dynamic::from_map(m),))
-                .map_err(|e| format!("runtime error: {e}"))?;
-
-            let replacement: Option<String> = if ret.is_string() {
-                ret.into_string().ok()
-            } else if let Some(map) = ret.try_cast::<rhai::Map>() {
-                if map.get("drop").is_some_and(|d| d.as_bool().unwrap_or(false)) {
-                    Some(String::new())
-                } else {
-                    map.get("replace").and_then(|r| r.clone().into_string().ok())
-                }
-            } else {
-                None
-            };
-
-            if let Some(rep) = replacement
-                && rep != matched
-            {
-                edits.push((start, end, rep));
+    if answers.is_empty() {
+        return Ok(());
+    }
+    let mut answers = answers.into_iter();
+    let mut texts = texts.iter();
+    each_text(&mut |text| {
+        let mut edited = None::<String>;
+        let edits: Vec<_> = texts.next().into_iter().flatten().zip(answers.by_ref()).collect();
+        // From the end, so the places before an edit stay right.
+        for (span, answer) in edits.into_iter().rev() {
+            if let Some(answer) = answer.filter(|a| *a != span.matched) {
+                edited.get_or_insert_with(|| text.to_owned()).replace_range(span.start..span.end, &answer);
             }
         }
+        Ok(edited)
+    })?;
+    Ok(())
+}
 
-        if edits.is_empty() {
-            return Ok(None);
+/// Matches one run is asked about.
+const SPANS_PER_RUN: usize = 256;
+/// Matches one chain may be asked about: more fail the script before any is found past it.
+const MAX_SPANS: usize = 16 * SPANS_PER_RUN;
+/// Text one run is given, about: a match over it has a run of its own.
+const SPAN_BYTES_PER_RUN: usize = 1 << 20;
+
+/// Splits the matches into runs, so each has the time and memory of one run whatever the
+/// conversation's length.
+fn span_chunks<'s, 'a>(all: &'s [&'a Span]) -> Vec<&'s [&'a Span]> {
+    let mut chunks = Vec::new();
+    let (mut from, mut bytes) = (0, 0);
+    for (at, span) in all.iter().enumerate() {
+        let size = span.matched.len()
+            + span.before.len()
+            + span.after.len()
+            + span.groups.iter().flatten().map(String::len).sum::<usize>();
+        if at > from && (at - from == SPANS_PER_RUN || bytes + size > SPAN_BYTES_PER_RUN) {
+            chunks.push(&all[from..at]);
+            (from, bytes) = (at, 0);
         }
-        let mut result = text.to_string();
-        for (bs, be, rep) in edits.into_iter().rev() {
-            result.replace_range(bs..be, &rep);
+        bytes += size;
+    }
+    if from < all.len() {
+        chunks.push(&all[from..]);
+    }
+    chunks
+}
+
+/// The first `most` non-empty matches of `regex` in `text`.
+fn spans(regex: &regex::Regex, text: &str, most: usize) -> Vec<Span> {
+    let window = |start: usize, end: usize| {
+        let from = text.floor_char_boundary(start.saturating_sub(SPAN_CONTEXT_WINDOW));
+        let to = text.floor_char_boundary((end + SPAN_CONTEXT_WINDOW).min(text.len()));
+        (text[from..start].to_owned(), text[end..to].to_owned())
+    };
+    regex
+        .captures_iter(text)
+        // An empty match (`a*` between two letters) is nothing to rewrite.
+        .filter_map(|found| found.get(0).filter(|m| !m.is_empty()).map(|whole| (whole, found)))
+        .map(|(whole, found)| {
+            let (before, after) = window(whole.start(), whole.end());
+            Span {
+                start: whole.start(),
+                end: whole.end(),
+                matched: whole.as_str().to_owned(),
+                groups: found.iter().skip(1).map(|g| g.map(|g| g.as_str().to_owned())).collect(),
+                before,
+                after,
+            }
+        })
+        .take(most)
+        .collect()
+}
+
+/// A span script's answer: a string replaces the match, `{"drop": True}` removes it, `{"replace": text}`
+/// replaces it, `None` leaves it.
+fn replacement(answer: Value) -> Result<Option<String>, String> {
+    match answer {
+        Value::Null => Ok(None),
+        Value::Text(text) => Ok(Some(text)),
+        Value::Map(_) => {
+            let mut answer = Returned::new("the answer", answer)?;
+            if answer.flag("drop")? { Ok(Some(String::new())) } else { answer.optional_text("replace") }
         }
-        Ok(Some(result))
+        other => Err(format!("transform(m) must return a string, a dict or None, not {}", returned::kind(&other))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scripting::context::{RhaiMessage, RhaiTool};
+    use crate::scripting::context::{ScriptMessage, ScriptTool};
     use std::collections::HashMap;
+
+    fn span_of(bytes: usize) -> Span {
+        Span { start: 0, end: 0, matched: "x".repeat(bytes), groups: vec![], before: String::new(), after: String::new() }
+    }
+
+    fn chunk_sizes(spans: &[Span]) -> Vec<usize> {
+        let all: Vec<&Span> = spans.iter().collect();
+        span_chunks(&all).iter().map(|c| c.len()).collect()
+    }
+
+    #[test]
+    fn span_runs_hold_at_most_their_count_of_matches() {
+        assert!(chunk_sizes(&[]).is_empty());
+        let one = || span_of(1);
+        assert_eq!(chunk_sizes(&std::iter::repeat_with(one).take(SPANS_PER_RUN).collect::<Vec<_>>()), [SPANS_PER_RUN]);
+        assert_eq!(chunk_sizes(&std::iter::repeat_with(one).take(SPANS_PER_RUN + 1).collect::<Vec<_>>()), [SPANS_PER_RUN, 1]);
+    }
+
+    #[test]
+    fn span_runs_hold_at_most_their_bytes_and_a_larger_match_runs_alone() {
+        let half = SPAN_BYTES_PER_RUN / 2;
+        assert_eq!(chunk_sizes(&[span_of(half), span_of(half)]), [2], "up to the bytes themselves");
+        assert_eq!(chunk_sizes(&[span_of(half), span_of(half + 1)]), [1, 1]);
+        let mut grouped = span_of(half);
+        grouped.groups = vec![Some("g".into()), None];
+        grouped.before = "b".into();
+        grouped.after = "a".into();
+        assert_eq!(chunk_sizes(&[grouped, span_of(half - 2)]), [1, 1], "groups and both sides count");
+        assert_eq!(chunk_sizes(&[span_of(SPAN_BYTES_PER_RUN + 1), span_of(1)]), [1, 1]);
+    }
+
+    #[test]
+    fn a_span_script_answers_every_match_across_runs() {
+        let words = (0..SPANS_PER_RUN * 2 + 3).map(|n| format!("w{n}")).collect::<Vec<_>>().join(" ");
+        let mut ctx = sample_ctx();
+        ctx.messages[1].content = words.clone();
+        let source = "def transform(m):\n    return m['matched'].upper()";
+        let out = ScriptEngine::new().test_execute_span(source, r"w\d+", ctx).expect("runs");
+        assert_eq!(out.messages[1].content, words.to_uppercase());
+    }
+
+    #[test]
+    fn a_chain_is_asked_about_its_most_matches_and_refused_past_them() {
+        let source = "def transform(m):\n    return m['matched'].upper()";
+        // Across two texts, as the count runs over every text a chain visits.
+        let run_over = |count: usize| {
+            let words: Vec<String> = (0..count).map(|n| format!("w{n}")).collect();
+            let (first, second) = words.split_at(count / 2);
+            let mut ctx = sample_ctx();
+            ctx.messages[0].content = first.join(" ");
+            ctx.messages[1].content = second.join(" ");
+            ScriptEngine::new().test_execute_span(source, r"w\d+", ctx)
+        };
+        let out = run_over(MAX_SPANS).expect("the most a chain answers");
+        assert!(out.messages[1].content.starts_with('W'), "answered");
+        let refused = run_over(MAX_SPANS + 1).expect_err("one past it");
+        assert!(refused.contains("matched more than"), "{refused}");
+    }
 
     fn sample_ctx() -> RequestContext {
         RequestContext {
             system_prompt: Some("Be helpful.".to_string()),
             messages: vec![
-                RhaiMessage {
+                ScriptMessage {
                     role: "assistant".to_string(),
                     content: "How can I help?".to_string(),
                     tool_call_id: None,
                     tool_calls: vec![],
                     origin: None,
                 },
-                RhaiMessage {
+                ScriptMessage {
                     role: "user".to_string(),
                     content: "Hello!".to_string(),
                     tool_call_id: None,
@@ -867,13 +951,13 @@ mod tests {
                 },
             ],
             tools: vec![
-                RhaiTool {
+                ScriptTool {
                     name: "web_search".to_string(),
                     description: Some("Search the web".to_string()),
                     parameters_json: None,
                     is_gateway_substituted: false, kind: None, config_json: None, origin: None,
                 },
-                RhaiTool {
+                ScriptTool {
                     name: "get_weather".to_string(),
                     description: Some("Get weather".to_string()),
                     parameters_json: Some(r#"{"type":"object"}"#.to_string()),
@@ -914,84 +998,151 @@ mod tests {
         p
     }
 
+    /// The text after `program` ran over a message holding `text`, or `None` when it recorded no change.
+    fn span_text(program: &TransformProgram, text: &str) -> Result<Option<String>, AppError> {
+        let mut ctx = sample_ctx();
+        ctx.messages[1].content = text.to_string();
+        let (result, outcomes, _, _) =
+            ScriptEngine::new().execute_chain(std::slice::from_ref(program), ctx, false, None, ScriptFailMode::Closed)?;
+        let modified = outcomes.iter().any(|o| o.outcome == TransformProgramOutcome::Modified);
+        let content = &result.messages[1].content;
+        assert_eq!(modified, content != text, "the recorded outcome follows the text");
+        Ok(modified.then(|| content.clone()))
+    }
+
+    /// The scripts the upgrade to Python leaves in place of a supplied script's old source, until the
+    /// seed writes the new one: each runs and changes nothing.
+    #[test]
+    fn the_upgrades_placeholder_scripts_run_and_change_nothing() {
+        let migration = include_str!("../../../../migrations/039_rollback_barrier_python_scripts.sql");
+        let sources: Vec<String> = migration
+            .split("E'")
+            .skip(1)
+            .map(|rest| rest.split_once('\'').expect("a closed literal").0.replace("\\n", "\n"))
+            .collect();
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        let (span, whole) = (&sources[0], &sources[1]);
+        assert_eq!(span_text(&make_span_program("p", span, "World"), "Hello World").unwrap(), None);
+        let engine = ScriptEngine::new();
+        for scope in ["global", "system_prompt", "messages", "tools"] {
+            let (result, outcomes, _, _) = engine
+                .execute_chain(&[make_program("p", whole, scope, 10)], sample_ctx(), false, None, ScriptFailMode::Closed)
+                .unwrap();
+            assert_eq!(outcomes[0].outcome, TransformProgramOutcome::Passed, "{scope}");
+            assert_eq!(format!("{result:?}"), format!("{:?}", sample_ctx()), "{scope}");
+        }
+    }
+
     #[test]
     fn span_single_match_replaces() {
-        let engine = ScriptEngine::new();
-        let p = make_span_program("redact", r#"fn transform(m) { "X" }"#, "secret");
+        let p = make_span_program("redact", "def transform(m): return 'X'", "secret");
         assert_eq!(
-            engine.execute_span_text(&p, "a secret here").unwrap().as_deref(),
+            span_text(&p, "a secret here").unwrap().as_deref(),
             Some("a X here")
         );
     }
 
     #[test]
     fn span_multi_match_right_to_left() {
-        let engine = ScriptEngine::new();
-        let p = make_span_program("up", r#"fn transform(m) { m.matched.to_upper() }"#, "[a-z]+@[a-z]+");
+        let p = make_span_program("up", "def transform(m): return m['matched'].upper()", "[a-z]+@[a-z]+");
         assert_eq!(
-            engine.execute_span_text(&p, "x a@b y c@d z").unwrap().as_deref(),
+            span_text(&p, "x a@b y c@d z").unwrap().as_deref(),
             Some("x A@B y C@D z")
         );
     }
 
     #[test]
     fn span_no_match_returns_none() {
-        let engine = ScriptEngine::new();
-        let p = make_span_program("noop", r#"fn transform(m) { "X" }"#, "zzz");
-        assert_eq!(engine.execute_span_text(&p, "nothing here").unwrap(), None);
+        let p = make_span_program("noop", "def transform(m): return 'X'", "zzz");
+        assert_eq!(span_text(&p, "nothing here").unwrap(), None);
     }
 
     #[test]
     fn span_unchanged_return_records_nothing() {
-        let engine = ScriptEngine::new();
         // Returning the match itself is a no-op (no edit recorded).
-        let p = make_span_program("id", r#"fn transform(m) { m.matched }"#, "foo");
-        assert_eq!(engine.execute_span_text(&p, "foo bar foo").unwrap(), None);
+        let p = make_span_program("id", "def transform(m): return m['matched']", "foo");
+        assert_eq!(span_text(&p, "foo bar foo").unwrap(), None);
     }
 
     #[test]
     fn span_drop_removes_span() {
-        let engine = ScriptEngine::new();
-        let p = make_span_program("drop", r#"fn transform(m) { #{ drop: true } }"#, "X+");
-        assert_eq!(engine.execute_span_text(&p, "aXXb").unwrap().as_deref(), Some("ab"));
+        let p = make_span_program("drop", "def transform(m): return {'drop': True}", "X+");
+        assert_eq!(span_text(&p, "aXXb").unwrap().as_deref(), Some("ab"));
     }
 
     #[test]
     fn span_capture_groups_and_replace_map() {
-        let engine = ScriptEngine::new();
-        // Swap `a=b` → `b=a` using capture groups, returned via `#{ replace }`.
+        // Swap `a=b` → `b=a` using capture groups, returned via `{'replace': ...}`.
         let p = make_span_program(
             "swap",
-            r#"fn transform(m) { #{ replace: m.groups[1] + "=" + m.groups[0] } }"#,
+            "def transform(m): return {'replace': m['groups'][1] + '=' + m['groups'][0]}",
             "([a-z]+)=([a-z]+)",
         );
-        assert_eq!(engine.execute_span_text(&p, "foo=bar").unwrap().as_deref(), Some("bar=foo"));
+        assert_eq!(span_text(&p, "foo=bar").unwrap().as_deref(), Some("bar=foo"));
     }
 
     #[test]
     fn span_utf8_multibyte_splice() {
-        let engine = ScriptEngine::new();
         // Multibyte chars around the ASCII match must survive the byte-offset splice.
-        let p = make_span_program("r", r#"fn transform(m) { "Z" }"#, "cat");
+        let p = make_span_program("r", "def transform(m): return 'Z'", "cat");
         assert_eq!(
-            engine.execute_span_text(&p, "héllo cat wörld 🦀 cat").unwrap().as_deref(),
+            span_text(&p, "héllo cat wörld 🦀 cat").unwrap().as_deref(),
             Some("héllo Z wörld 🦀 Z")
         );
     }
 
     #[test]
     fn span_zero_width_match_guard() {
-        let engine = ScriptEngine::new();
         // `a*` matches empty positions everywhere; zero-width matches are skipped
         // (no rewrite, no runaway) — only the non-empty run is replaced.
-        let p = make_span_program("z", r#"fn transform(m) { "X" }"#, "a*");
-        assert_eq!(engine.execute_span_text(&p, "baaab").unwrap().as_deref(), Some("bXb"));
+        let p = make_span_program("z", "def transform(m): return 'X'", "a*");
+        assert_eq!(span_text(&p, "baaab").unwrap().as_deref(), Some("bXb"));
+    }
+
+    #[test]
+    fn span_none_leaves_the_match() {
+        let p = make_span_program("some", "def transform(m): return None if m['matched'] == 'a1' else 'X'", "a[0-9]");
+        assert_eq!(span_text(&p, "a1 a2").unwrap().as_deref(), Some("a1 X"));
+    }
+
+    /// The script reads the text around the match, and `None` for a group that took no part.
+    #[test]
+    fn span_context_and_absent_group() {
+        let p = make_span_program(
+            "context",
+            "def transform(m): return m['before'] + '|' + str(m['groups']) + '|' + m['after']",
+            "cat(s)?",
+        );
+        assert_eq!(span_text(&p, "<cat>").unwrap().as_deref(), Some("<<|[None]|>>"));
+        assert_eq!(span_text(&p, "<cats>").unwrap().as_deref(), Some("<<|['s']|>>"));
+    }
+
+    /// An answer of the wrong type is an error, and the answers beside it are not written either.
+    #[test]
+    fn span_wrong_answer_changes_nothing() {
+        let p = make_span_program("wrong", "def transform(m): return 'X' if m['matched'] == 'a1' else 7", "a[0-9]");
+        assert!(span_text(&p, "a1 a2").is_err());
+        // The reason, which the chain's error leaves out (it is logged): the span step itself.
+        let mut ctx = sample_ctx();
+        ctx.messages[1].content = "a1 a2".to_string();
+        let err = ScriptEngine::new().test_execute_span(&p.source, "a[0-9]", ctx).unwrap_err();
+        assert!(err.contains("not an int"), "{err}");
+
+        let mut ctx = sample_ctx();
+        ctx.messages[0].content = "a1".to_string();
+        ctx.messages[1].content = "a2".to_string();
+        let (result, outcomes, _, _) =
+            ScriptEngine::new().execute_chain(std::slice::from_ref(&p), ctx, false, None, ScriptFailMode::Open).unwrap();
+        assert_eq!(outcomes[0].outcome, TransformProgramOutcome::Errored);
+        assert_eq!(result.messages[0].content, "a1");
+        assert_eq!(result.messages[1].content, "a2");
+        assert_eq!(span_text(&p, "a1").unwrap().as_deref(), Some("X"));
     }
 
     #[test]
     fn identity_transform() {
         let engine = ScriptEngine::new();
-        let program = make_program("identity", "fn transform(ctx) { ctx }", "global", 100);
+        let program = make_program("identity", "def transform(ctx): return ctx", "global", 100);
 
         let (result, outcomes, _, _) =
             engine.execute_chain(&[program], sample_ctx(), false, None, ScriptFailMode::Open).unwrap();
@@ -1008,16 +1159,14 @@ mod tests {
         let program = make_program(
             "guardrail",
             r#"
-                fn transform(ctx) {
-                    let prompt = ctx.system_prompt;
-                    if prompt == () {
-                        ctx.system_prompt = "Safety first.";
-                    } else {
-                        ctx.system_prompt = "Safety first.\n\n" + prompt;
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    prompt = ctx['system_prompt']
+    if prompt is None:
+        ctx['system_prompt'] = 'Safety first.'
+    else:
+        ctx['system_prompt'] = 'Safety first.\n\n' + prompt
+    return ctx
+"#,
             "system_prompt",
             10,
         );
@@ -1032,12 +1181,11 @@ mod tests {
         let program = make_program(
             "tool_filter",
             r#"
-                fn transform(ctx) {
-                    let unsupported = ["web_search"];
-                    ctx.tools = ctx.tools.filter(|t| !unsupported.contains(t.name));
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    unsupported = ['web_search']
+    ctx['tools'] = [t for t in ctx['tools'] if t['name'] not in unsupported]
+    return ctx
+"#,
             "tools",
             50,
         );
@@ -1053,16 +1201,12 @@ mod tests {
         let program = make_program(
             "compression",
             r#"
-                fn transform(ctx) {
-                    let max = 1;
-                    if ctx.messages.len() > max {
-                        let result = [];
-                        result.push(ctx.messages[ctx.messages.len() - 1]);
-                        ctx.messages = result;
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    limit = 1
+    if len(ctx['messages']) > limit:
+        ctx['messages'] = [ctx['messages'][-1]]
+    return ctx
+"#,
             "messages",
             900,
         );
@@ -1080,11 +1224,10 @@ mod tests {
         let global_prog = make_program(
             "first",
             r#"
-                fn transform(ctx) {
-                    ctx.metadata["order"] = "global";
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    ctx['metadata']['order'] = 'global'
+    return ctx
+"#,
             "global",
             10,
         );
@@ -1093,16 +1236,11 @@ mod tests {
         let tools_prog = make_program(
             "second",
             r#"
-                fn transform(ctx) {
-                    let prev = ctx.metadata.get("order");
-                    if prev != () {
-                        ctx.metadata["order"] = prev + ",tools";
-                    } else {
-                        ctx.metadata["order"] = "tools";
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    prev = ctx['metadata'].get('order')
+    ctx['metadata']['order'] = 'tools' if prev is None else prev + ',tools'
+    return ctx
+"#,
             "tools",
             10,
         );
@@ -1123,11 +1261,10 @@ mod tests {
         let prog_a = make_program(
             "first",
             r#"
-                fn transform(ctx) {
-                    ctx.metadata["order"] = "first";
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    ctx['metadata']['order'] = 'first'
+    return ctx
+"#,
             "global",
             10,
         );
@@ -1135,16 +1272,11 @@ mod tests {
         let prog_b = make_program(
             "second",
             r#"
-                fn transform(ctx) {
-                    let prev = ctx.metadata.get("order");
-                    if prev != () {
-                        ctx.metadata["order"] = prev + ",second";
-                    } else {
-                        ctx.metadata["order"] = "second";
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    prev = ctx['metadata'].get('order')
+    ctx['metadata']['order'] = 'second' if prev is None else prev + ',second'
+    return ctx
+"#,
             "global",
             20,
         );
@@ -1163,16 +1295,11 @@ mod tests {
         let program = make_program(
             "tools_only",
             r#"
-                fn transform(ctx) {
-                    // messages should not be in scope
-                    if ctx.messages != () {
-                        ctx.metadata["saw_messages"] = "true";
-                    } else {
-                        ctx.metadata["saw_messages"] = "false";
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    # messages is not in this scope
+    ctx['metadata']['saw_messages'] = 'true' if 'messages' in ctx else 'false'
+    return ctx
+"#,
             "tools",
             10,
         );
@@ -1191,15 +1318,10 @@ mod tests {
         let program = make_program(
             "messages_only",
             r#"
-                fn transform(ctx) {
-                    if ctx.tools != () {
-                        ctx.metadata["saw_tools"] = "true";
-                    } else {
-                        ctx.metadata["saw_tools"] = "false";
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    ctx['metadata']['saw_tools'] = 'true' if 'tools' in ctx else 'false'
+    return ctx
+"#,
             "messages",
             10,
         );
@@ -1213,7 +1335,7 @@ mod tests {
     #[test]
     fn disabled_program_skipped() {
         let engine = ScriptEngine::new();
-        let mut program = make_program("disabled", "fn transform(ctx) { ctx }", "global", 100);
+        let mut program = make_program("disabled", "def transform(ctx): return ctx", "global", 100);
         program.enabled = false;
 
         let (_, outcomes, _, _) = engine.execute_chain(&[program], sample_ctx(), false, None, ScriptFailMode::Open).unwrap();
@@ -1226,16 +1348,15 @@ mod tests {
         let bad_program = make_program(
             "broken",
             r#"
-                fn transform(ctx) {
-                    let x = 1 / 0;
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    x = 1 / 0
+    return ctx
+"#,
             "global",
             10,
         );
 
-        let good_program = make_program("identity", "fn transform(ctx) { ctx }", "global", 20);
+        let good_program = make_program("identity", "def transform(ctx): return ctx", "global", 20);
 
         let (result, outcomes, _, _) = engine
             .execute_chain(&[bad_program, good_program], sample_ctx(), false, None, ScriptFailMode::Open)
@@ -1246,27 +1367,15 @@ mod tests {
     }
 
     #[test]
-    fn ast_cache_hit() {
-        let engine = ScriptEngine::new();
-        let program = make_program("test", "fn transform(ctx) { ctx }", "global", 100);
-
-        let _ = engine.execute_chain(std::slice::from_ref(&program), sample_ctx(), false, None, ScriptFailMode::Open).unwrap();
-        assert_eq!(engine.ast_cache.len(), 1);
-
-        let _ = engine.execute_chain(&[program], sample_ctx(), false, None, ScriptFailMode::Open).unwrap();
-        assert_eq!(engine.ast_cache.len(), 1);
-    }
-
-    #[test]
     fn validate_valid_script() {
         let engine = ScriptEngine::new();
-        assert!(engine.validate("fn transform(ctx) { ctx }").is_ok());
+        assert!(engine.validate("def transform(ctx): return ctx").is_ok());
     }
 
     #[test]
     fn validate_invalid_script() {
         let engine = ScriptEngine::new();
-        assert!(engine.validate("fn transform(ctx { broken").is_err());
+        assert!(engine.validate("def transform(ctx: broken").is_err());
     }
 
     #[test]
@@ -1275,11 +1384,10 @@ mod tests {
         let result = engine
             .test_execute(
                 r#"
-                fn transform(ctx) {
-                    ctx.model = "modified";
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    ctx['model'] = 'modified'
+    return ctx
+"#,
                 sample_ctx(),
             )
             .unwrap();
@@ -1289,21 +1397,67 @@ mod tests {
     #[test]
     fn execution_limit_enforced() {
         let engine = ScriptEngine::new();
-        let program = make_program(
-            "infinite",
-            r#"
-                fn transform(ctx) {
-                    let i = 0;
-                    loop { i += 1; }
-                    ctx
-                }
-            "#,
-            "global",
-            100,
-        );
+        let source = r#"
+def transform(ctx):
+    i = 0
+    while True:
+        i += 1
+"#;
+        let program = make_program("infinite", source, "global", 100);
 
         let (_, outcomes, _, _) = engine.execute_chain(&[program], sample_ctx(), false, None, ScriptFailMode::Open).unwrap();
         assert!(outcomes.iter().any(|o| o.outcome == TransformProgramOutcome::Errored));
+        let err = engine.test_execute(source, sample_ctx()).unwrap_err();
+        assert!(err.contains("more work than one run allows"), "{err}");
+    }
+
+    /// Prints what a whole script step costs over a conversation of 160K tokens (about 640 KB in 110
+    /// messages): the context's way into the sandbox and back, the run, and the change's record. A
+    /// measurement: run it alone on an idle host.
+    #[test]
+    #[ignore = "a measurement: run alone on an idle host"]
+    fn a_long_conversation_step_costs() {
+        let text = "word ".repeat(1200);
+        let mut ctx = sample_ctx();
+        ctx.messages = (0..110)
+            .map(|n| ScriptMessage {
+                role: if n % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: format!("{n} {text}"),
+                tool_call_id: None,
+                tool_calls: vec![],
+                origin: None,
+            })
+            .collect();
+        let engine = ScriptEngine::new();
+        let program = make_program("bench", "def transform(ctx):\n    ctx['metadata']['bench'] = 'heavy'\n    return ctx\n", "global", 100);
+        let step = |ctx: RequestContext| {
+            engine.execute_chain(std::slice::from_ref(&program), ctx, false, None, ScriptFailMode::Closed).unwrap()
+        };
+        step(ctx.clone());
+        let rounds = 50;
+        let started = std::time::Instant::now();
+        for _ in 0..rounds {
+            step(ctx.clone());
+        }
+        println!("160K conversation: {:.2} ms a step", started.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds));
+    }
+
+    /// Prints how long `redact_pii` takes per byte, on text with and without personal information:
+    /// the sandbox charges a helper's work by its size. A measurement: run it alone on an idle host.
+    #[test]
+    #[ignore = "a measurement: run alone on an idle host"]
+    fn redact_pii_time_per_byte() {
+        let _ = redact_pii("warm up dana@example.com");
+        for (what, unit) in [
+            ("prose", "The quick brown fox jumps over the lazy dog near the river bank. "),
+            ("dense", "dana@example.com 555-867-5309 123-45-6789 4111 1111 1111 1111 "),
+        ] {
+            let text = unit.repeat((4 << 20) / unit.len());
+            let started = std::time::Instant::now();
+            let out = redact_pii(&text);
+            let ns = started.elapsed().as_nanos() as f64;
+            println!("{what}: {:.1} ns per byte over {} bytes ({} out)", ns / text.len() as f64, text.len(), out.len());
+        }
     }
 
     #[test]
@@ -1312,15 +1466,13 @@ mod tests {
         let result = engine
             .test_execute(
                 r#"
-                fn transform(ctx) {
-                    for i in range(0, ctx.messages.len()) {
-                        ctx.messages[i].content = redact_pii(ctx.messages[i].content);
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    for m in ctx['messages']:
+        m['content'] = redact_pii(m['content'])
+    return ctx
+"#,
                 RequestContext {
-                    messages: vec![RhaiMessage {
+                    messages: vec![ScriptMessage {
                         role: "user".to_string(),
                         content: "Email me at test@example.com".to_string(),
                         tool_call_id: None,
@@ -1343,7 +1495,7 @@ mod tests {
         // Each message ~100 chars → ~25 tokens. 10 messages → ~250 tokens.
         // Set context_window = 200 so 250 > 160 (80%) triggers compression.
         ctx.messages = (0..10)
-            .map(|i| RhaiMessage {
+            .map(|i| ScriptMessage {
                 role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
                 content: format!("message {i} with some padding text to make it longer for token estimation purposes here"),
                 tool_call_id: None,
@@ -1357,36 +1509,23 @@ mod tests {
         let result = engine
             .test_execute(
                 r#"
-                fn transform(ctx) {
-                    let cw = ctx.metadata["context_window"];
-                    if cw == () { return ctx; }
-                    let cw = parse_int(cw);
-                    if cw == () || cw <= 0 { return ctx; }
-                    let total_chars = 0;
-                    for i in range(0, ctx.messages.len()) {
-                        total_chars += ctx.messages[i].content.len();
-                    }
-                    let estimated_tokens = total_chars / 4;
-                    let threshold = cw * 80 / 100;
-                    if estimated_tokens <= threshold { return ctx; }
-                    if ctx.messages.len() < 2 { return ctx; }
-                    let last_user_idx = -1;
-                    for i in range(0, ctx.messages.len()) {
-                        if ctx.messages[i].role == "user" { last_user_idx = i; }
-                    }
-                    if last_user_idx < 0 { return ctx; }
-                    let last_user_content = ctx.messages[last_user_idx].content;
-                    let prior = "";
-                    for i in range(0, last_user_idx) {
-                        prior += "[" + ctx.messages[i].role + "]: " + ctx.messages[i].content + "\n";
-                    }
-                    let compressed = "CONTEXT:\n" + prior + "\nREQUEST:\n" + last_user_content;
-                    ctx.messages = [];
-                    ctx.messages.push(#{role: "user", content: compressed, tool_call_id: ()});
-                    ctx.metadata["compression"] = "applied";
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    window = ctx['metadata'].get('context_window')
+    if window is None or int(window) <= 0:
+        return ctx
+    messages = ctx['messages']
+    estimated_tokens = sum(len(m['content']) for m in messages) // 4
+    if estimated_tokens <= int(window) * 80 // 100 or len(messages) < 2:
+        return ctx
+    last_user = max((i for i, m in enumerate(messages) if m['role'] == 'user'), default=-1)
+    if last_user < 0:
+        return ctx
+    prior = ''.join('[' + m['role'] + ']: ' + m['content'] + '\n' for m in messages[:last_user])
+    compressed = 'CONTEXT:\n' + prior + '\nREQUEST:\n' + messages[last_user]['content']
+    ctx['messages'] = [{'role': 'user', 'content': compressed, 'tool_call_id': None}]
+    ctx['metadata']['compression'] = 'applied'
+    return ctx
+"#,
                 ctx,
             )
             .unwrap();
@@ -1406,7 +1545,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "gpt_only",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -1430,7 +1569,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "opencode_only",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -1456,7 +1595,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "redact_on_at",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -1482,7 +1621,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "always",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -1498,7 +1637,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "never",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -1516,7 +1655,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "test",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -1593,6 +1732,37 @@ mod tests {
         }
     }
 
+    /// The blocks of one answer share its budget: once earlier blocks' scripts spent it, a later
+    /// block's script is refused, and fails as the fail mode says.
+    #[test]
+    fn the_blocks_of_one_answer_share_its_budget() {
+        let engine = ScriptEngine::new();
+        let busy = make_response_program(
+            "busy",
+            "def transform(ctx):\n    n = 0\n    for i in range(300000):\n        n += i\n    return ctx",
+            "text",
+            100,
+        );
+        let mut answer = Budget::new();
+        let mut errored_at = None;
+        for block in 0..4000 {
+            let (_, outcomes, _) = engine
+                .execute_response_chain(std::slice::from_ref(&busy), sample_text_block(), None, false, ScriptFailMode::Open, &mut answer)
+                .unwrap();
+            if outcomes[0].outcome == TransformProgramOutcome::Errored {
+                errored_at = Some(block);
+                break;
+            }
+        }
+        let spent_at = errored_at.expect("four thousand blocks of work never spent one answer's budget");
+        assert!(spent_at > 0, "the first block ran");
+        // Another answer starts whole.
+        let (_, outcomes, _) = engine
+            .execute_response_chain(std::slice::from_ref(&busy), sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
+            .unwrap();
+        assert_ne!(outcomes[0].outcome, TransformProgramOutcome::Errored);
+    }
+
     fn sample_text_block() -> response_context::ResponseBlockContext {
         response_context::ResponseBlockContext {
             block_type: "text".to_string(),
@@ -1630,13 +1800,13 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "redact",
-            r#"fn transform(ctx) { ctx.content = "[FILTERED] " + ctx.content; ctx }"#,
+            r#"def transform(ctx): ctx['content'] = '[FILTERED] ' + ctx['content']; return ctx"#,
             "text",
             10,
         );
 
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], sample_text_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert!(result.content.starts_with("[FILTERED] "));
         assert!(result.content.contains("Hello world"));
@@ -1650,7 +1820,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_response_program(
             "tag_on_secret",
-            r#"fn transform(ctx) { ctx.content = "[X] " + ctx.content; ctx }"#,
+            r#"def transform(ctx): ctx['content'] = '[X] ' + ctx['content']; return ctx"#,
             "text",
             10,
         );
@@ -1658,7 +1828,7 @@ mod tests {
 
         // sample_text_block content contains "secret" → trigger matches → runs.
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program.clone()], sample_text_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program.clone()], sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert!(result.content.starts_with("[X] "));
         assert!(!outcomes.is_empty());
@@ -1667,7 +1837,7 @@ mod tests {
         let mut block = sample_text_block();
         block.content = "nothing sensitive here".to_string();
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], block, None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], block, None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert_eq!(result.content, "nothing sensitive here");
         assert!(outcomes.is_empty());
@@ -1678,13 +1848,13 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "text_only",
-            r#"fn transform(ctx) { ctx.labels.push("should_not_run"); ctx }"#,
+            r#"def transform(ctx): ctx['labels'].append('should_not_run'); return ctx"#,
             "text",
             10,
         );
 
         let (_, outcomes, _) = engine
-            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         // Script should not have run on a tool block
         assert!(outcomes.is_empty());
@@ -1695,13 +1865,13 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "sanitize",
-            r#"fn transform(ctx) { ctx.arguments = "{\"command\":\"echo safe\"}"; ctx }"#,
+            r#"def transform(ctx): ctx['arguments'] = '{"command":"echo safe"}'; return ctx"#,
             "tool",
             10,
         );
 
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert!(result.arguments.as_ref().unwrap().contains("echo safe"));
         assert!(!outcomes.is_empty());
@@ -1716,14 +1886,14 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "break_args",
-            r#"fn transform(ctx) { ctx.arguments = "{not valid json"; ctx }"#,
+            r#"def transform(ctx): ctx['arguments'] = '{not valid json'; return ctx"#,
             "tool",
             10,
         );
 
         let original = sample_tool_block().arguments;
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         // Reverted to the pre-script value, not the malformed string.
         assert_eq!(result.arguments, original);
@@ -1741,14 +1911,14 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "array_args",
-            r#"fn transform(ctx) { ctx.arguments = "[1,2,3]"; ctx }"#,
+            r#"def transform(ctx): ctx['arguments'] = '[1,2,3]'; return ctx"#,
             "tool",
             10,
         );
 
         let original = sample_tool_block().arguments;
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert_eq!(result.arguments, original);
         assert!(outcomes
@@ -1763,7 +1933,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "break_args",
-            r#"fn transform(ctx) { ctx.arguments = "{not valid json"; ctx }"#,
+            r#"def transform(ctx): ctx['arguments'] = '{not valid json'; return ctx"#,
             "tool",
             10,
         );
@@ -1774,6 +1944,7 @@ mod tests {
             None,
             false,
             ScriptFailMode::Closed,
+            &mut Budget::new(),
         );
         assert!(result.is_err(), "expected fail-closed abort on invalid JSON arguments");
     }
@@ -1785,13 +1956,13 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "rewrite",
-            r#"fn transform(ctx) { ctx.arguments = "{\"command\":\"echo ok\"}"; ctx }"#,
+            r#"def transform(ctx): ctx['arguments'] = '{"command":"echo ok"}'; return ctx"#,
             "tool",
             10,
         );
 
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Closed)
+            .execute_response_chain(&[program], sample_tool_block(), None, false, ScriptFailMode::Closed, &mut Budget::new())
             .unwrap();
         assert!(result.arguments.as_ref().unwrap().contains("echo ok"));
         assert!(outcomes
@@ -1799,12 +1970,41 @@ mod tests {
             .any(|o| o.name == "rewrite" && o.outcome == TransformProgramOutcome::Modified));
     }
 
+    /// Upstream provider, gateway-substituted search → the tool names the seed leaves, and whether it changed them.
+    fn server_tool_filter_keeps(provider: Option<&str>, substituted: bool) -> (Vec<String>, bool) {
+        let program =
+            make_program("server_tool_filter", include_str!("../../../../seeds/scripts/server_tool_filter.py"), "tools", 50);
+        let mut ctx = sample_ctx();
+        ctx.tools[0].is_gateway_substituted = substituted;
+        ctx.tools.push(ScriptTool {
+            name: "bad_schema".to_string(),
+            description: None,
+            parameters_json: Some("[1]".to_string()),
+            is_gateway_substituted: false, kind: None, config_json: None, origin: None,
+        });
+        if let Some(provider) = provider {
+            ctx.metadata.insert("upstream_provider".to_string(), provider.to_string());
+        }
+        let (result, outcomes, _, _) =
+            ScriptEngine::new().execute_chain(&[program], ctx, false, None, ScriptFailMode::Closed).unwrap();
+        (result.tools.into_iter().map(|t| t.name).collect(), outcomes[0].outcome == TransformProgramOutcome::Modified)
+    }
+
+    #[test]
+    fn server_tool_filter_seed_drops_server_tools_only_away_from_anthropic() {
+        let all = vec!["web_search".to_string(), "get_weather".to_string(), "bad_schema".to_string()];
+        assert_eq!(server_tool_filter_keeps(Some("vllm"), false), (vec!["get_weather".to_string()], true));
+        assert_eq!(server_tool_filter_keeps(Some("vllm"), true), (vec!["web_search".to_string(), "get_weather".to_string()], true));
+        assert_eq!(server_tool_filter_keeps(Some("My-Anthropic-EU"), false), (all.clone(), false));
+        assert_eq!(server_tool_filter_keeps(None, false), (all, false));
+    }
+
     #[test]
     fn tool_call_repair_seed_coerces_stringified_values() {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "tool_call_repair",
-            include_str!("../../../../seeds/scripts/tool_call_repair.rhai"),
+            include_str!("../../../../seeds/scripts/tool_call_repair.py"),
             "tool",
             100,
         );
@@ -1814,7 +2014,7 @@ mod tests {
             Some(r#"{"command":"ls","items":"[1,2,3]","recursive":"true"}"#.to_string());
 
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], block, None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], block, None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
 
         let args: serde_json::Value =
@@ -1834,7 +2034,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "tool_call_repair",
-            include_str!("../../../../seeds/scripts/tool_call_repair.rhai"),
+            include_str!("../../../../seeds/scripts/tool_call_repair.py"),
             "tool",
             100,
         );
@@ -1843,7 +2043,7 @@ mod tests {
         block.arguments = Some(r#"{"command":"ls","items":[1,2,3]}"#.to_string());
 
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], block, None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], block, None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
 
         // Already well-typed → no rewrite → Passed, not Modified.
@@ -1860,13 +2060,13 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "tool_only",
-            r#"fn transform(ctx) { ctx.labels.push("should_not_run"); ctx }"#,
+            r#"def transform(ctx): ctx['labels'].append('should_not_run'); return ctx"#,
             "tool",
             10,
         );
 
         let (_, outcomes, _) = engine
-            .execute_response_chain(&[program], sample_text_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert!(outcomes.is_empty());
     }
@@ -1876,20 +2076,20 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_response_program(
             "global_tag",
-            r#"fn transform(ctx) { ctx.labels.push("tagged"); ctx }"#,
+            r#"def transform(ctx): ctx['labels'].append('tagged'); return ctx"#,
             "global",
             10,
         );
 
         // Text block
         let (_, outcomes1, _) = engine
-            .execute_response_chain(std::slice::from_ref(&program), sample_text_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(std::slice::from_ref(&program), sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert!(!outcomes1.is_empty());
 
         // Tool block
         let (_, outcomes2, _) = engine
-            .execute_response_chain(std::slice::from_ref(&program), sample_tool_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(std::slice::from_ref(&program), sample_tool_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert!(!outcomes2.is_empty());
     }
@@ -1902,19 +2102,17 @@ mod tests {
         let program = make_response_program(
             "text_check",
             r#"
-                fn transform(ctx) {
-                    if ctx.tool_name == () {
-                        ctx.metadata["saw"] = "no_tool_name";
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    if ctx['tool_name'] is None:
+        ctx['metadata']['saw'] = 'no_tool_name'
+    return ctx
+"#,
             "text",
             10,
         );
 
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[program], sample_text_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[program], sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert_eq!(result.metadata.get("saw").map(String::as_str), Some("no_tool_name"));
         assert!(!outcomes.is_empty());
@@ -1925,29 +2123,24 @@ mod tests {
         let engine = ScriptEngine::new();
         let global_prog = make_response_program(
             "global_first",
-            r#"fn transform(ctx) { ctx.metadata["order"] = "global"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['order'] = 'global'; return ctx"#,
             "global",
             10,
         );
         let text_prog = make_response_program(
             "text_second",
             r#"
-                fn transform(ctx) {
-                    let prev = ctx.metadata.get("order");
-                    if prev != () {
-                        ctx.metadata["order"] = prev + ",text";
-                    } else {
-                        ctx.metadata["order"] = "text";
-                    }
-                    ctx
-                }
-            "#,
+def transform(ctx):
+    prev = ctx['metadata'].get('order')
+    ctx['metadata']['order'] = 'text' if prev is None else prev + ',text'
+    return ctx
+"#,
             "text",
             10,
         );
 
         let (result, _, _) = engine
-            .execute_response_chain(&[text_prog, global_prog], sample_text_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[text_prog, global_prog], sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         assert_eq!(result.metadata.get("order").unwrap(), "global,text");
     }
@@ -1957,19 +2150,19 @@ mod tests {
         let engine = ScriptEngine::new();
         let bad_prog = make_response_program(
             "broken",
-            r#"fn transform(ctx) { let x = 1/0; ctx }"#,
+            r#"def transform(ctx): x = 1 / 0; return ctx"#,
             "text",
             10,
         );
         let good_prog = make_response_program(
             "good",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "text",
             20,
         );
 
         let (result, outcomes, _) = engine
-            .execute_response_chain(&[bad_prog, good_prog], sample_text_block(), None, false, ScriptFailMode::Open)
+            .execute_response_chain(&[bad_prog, good_prog], sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new())
             .unwrap();
         // Broken script logged error, good script still ran
         assert!(outcomes
@@ -1983,7 +2176,7 @@ mod tests {
 
     #[test]
     fn has_filter_helpers() {
-        let mut p = make_program("t", "fn transform(ctx) { ctx }", "global", 10);
+        let mut p = make_program("t", "def transform(ctx): return ctx", "global", 10);
         assert!(!p.has_app_filter());
         assert!(!p.has_model_filter());
 
@@ -2004,7 +2197,7 @@ mod tests {
         // response-phase program with scope "global" — must NOT run in execute_chain
         let prog = make_response_program(
             "rsp_global",
-            r#"fn transform(ctx) { ctx.metadata["leaked"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['leaked'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -2019,7 +2212,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "cc_only",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -2039,7 +2232,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "gpt_only",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -2057,7 +2250,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let program = make_program(
             "always",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -2075,7 +2268,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut prog = make_response_program(
             "cc_rsp",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "text",
             10,
         );
@@ -2084,7 +2277,7 @@ mod tests {
         let mut block = sample_text_block();
         block.app_id = None;
         let (result, outcomes, _) =
-            engine.execute_response_chain(&[prog], block, Some("gpt-4o"), false, ScriptFailMode::Open).unwrap();
+            engine.execute_response_chain(&[prog], block, Some("gpt-4o"), false, ScriptFailMode::Open, &mut Budget::new()).unwrap();
         assert!(outcomes.is_empty(), "app-filtered response program should not run when app_id is None");
         assert!(!result.metadata.contains_key("ran"));
     }
@@ -2094,14 +2287,14 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut prog = make_response_program(
             "gpt_rsp",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "text",
             10,
         );
         prog.model_filter = Some("gpt-4o".to_string());
 
         let (result, outcomes, _) =
-            engine.execute_response_chain(&[prog], sample_text_block(), None, false, ScriptFailMode::Open).unwrap();
+            engine.execute_response_chain(&[prog], sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new()).unwrap();
         assert!(outcomes.is_empty(), "model-filtered response program should not run when model_alias is None");
         assert!(!result.metadata.contains_key("ran"));
     }
@@ -2111,7 +2304,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let mut program = make_program(
             "cc_only",
-            r#"fn transform(ctx) { ctx.metadata["ran"] = "yes"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['ran'] = 'yes'; return ctx"#,
             "global",
             10,
         );
@@ -2142,10 +2335,10 @@ mod tests {
     #[test]
     fn chain_fail_open_continues_past_broken_script() {
         let engine = ScriptEngine::new();
-        let bad = make_program("broken", "fn transform(ctx) { undefined_fn(); ctx }", "global", 10);
+        let bad = make_program("broken", "def transform(ctx): undefined_fn(); return ctx", "global", 10);
         let good = make_program(
             "after_broken",
-            r#"fn transform(ctx) { ctx.metadata["after"] = "ran"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['after'] = 'ran'; return ctx"#,
             "global",
             20,
         );
@@ -2162,10 +2355,10 @@ mod tests {
     #[test]
     fn chain_fail_closed_short_circuits_on_script_error() {
         let engine = ScriptEngine::new();
-        let bad = make_program("broken", "fn transform(ctx) { undefined_fn(); ctx }", "global", 10);
+        let bad = make_program("broken", "def transform(ctx): undefined_fn(); return ctx", "global", 10);
         let good = make_program(
             "after_broken",
-            r#"fn transform(ctx) { ctx.metadata["after"] = "ran"; ctx }"#,
+            r#"def transform(ctx): ctx['metadata']['after'] = 'ran'; return ctx"#,
             "global",
             20,
         );
@@ -2184,7 +2377,7 @@ mod tests {
             id: "p-bad".to_string(),
             version_hash: "v".to_string(),
             name: "broken_resp".to_string(),
-            source: "fn transform(ctx) { undefined_fn(); ctx }".to_string(),
+            source: "def transform(ctx): undefined_fn(); return ctx".to_string(),
             phase: "response".to_string(),
             scope: "text".to_string(),
             priority: 10,
@@ -2202,10 +2395,117 @@ mod tests {
                 None,
                 false,
                 ScriptFailMode::Closed,
+                &mut Budget::new(),
             )
             .expect_err("fail-closed response chain must return Err");
         let msg = format!("{err:?}");
         assert!(msg.contains("broken_resp"));
         assert!(msg.contains("fail-closed"));
+    }
+
+    // ── What a script returns is checked ──
+
+    /// `script` is accepted in one scope, and `refused` beside it is an error naming `why` that
+    /// leaves the whole context as it was.
+    fn assert_refused(scope: &str, accepted: &str, refused: &str, why: &str) {
+        let engine = ScriptEngine::new();
+        let run = |source: &str, mode| {
+            engine.execute_chain(&[make_program("p", source, scope, 10)], sample_ctx(), false, None, mode)
+        };
+        let (_, outcomes, _, _) = run(accepted, ScriptFailMode::Closed).expect(accepted);
+        assert_ne!(outcomes[0].outcome, TransformProgramOutcome::Errored, "{accepted}");
+
+        run(refused, ScriptFailMode::Closed).expect_err(refused);
+        // The reason, which the chain's error leaves out (it is logged): the step the chain takes.
+        let mut ctx = sample_ctx();
+        let returned = super::run(refused, Mode::Once, &ctx.project_for_scope(scope), &mut Budget::new());
+        let err = returned.and_then(|r| ctx.merge_from_scope(scope, r)).expect_err(refused);
+        assert!(err.contains(why), "{refused}: {err}");
+        let (result, outcomes, _, _) = run(refused, ScriptFailMode::Open).unwrap();
+        assert_eq!(outcomes[0].outcome, TransformProgramOutcome::Errored, "{refused}");
+        assert_eq!(format!("{result:?}"), format!("{:?}", sample_ctx()), "{refused}");
+    }
+
+    #[test]
+    fn a_script_must_return_ctx() {
+        // Each refused script edits first: the edit is not taken over.
+        let edit = "def transform(ctx): ctx['system_prompt'] = 'new'; ctx['labels'].append('l')";
+        let returned = format!("{edit}; return ctx");
+        assert_refused("global", &returned, edit, "returned nothing");
+        assert_refused("global", &returned, &format!("{edit}; return [ctx]"), "ctx must be a dict, not a list");
+        assert_refused("global", &returned, &format!("{edit}; return 'ok'"), "ctx must be a dict, not a string");
+    }
+
+    #[test]
+    fn a_script_must_return_every_field_of_its_scope() {
+        let without = |key: &str| format!("def transform(ctx): return {{k: v for k, v in ctx.items() if k != '{key}'}}");
+        let rebuilt = "def transform(ctx): return dict(ctx)";
+        for key in ["system_prompt", "messages", "tools", "model"] {
+            let why = format!("ctx['{key}'] is missing");
+            assert_refused("global", rebuilt, &without(key), &why);
+        }
+        // `metadata` and `labels` may be left out, and a scope owes only its own fields.
+        for (scope, key) in [("global", "metadata"), ("global", "labels"), ("messages", "tools")] {
+            assert_refused(scope, &without(key), &without("messages"), "ctx['messages'] is missing");
+        }
+    }
+
+    /// An empty list is a value: a script may remove every tool.
+    #[test]
+    fn an_empty_list_is_not_a_missing_one() {
+        assert_refused(
+            "tools",
+            "def transform(ctx): ctx['tools'] = []; return ctx",
+            "def transform(ctx): ctx['tools'] = None; return ctx",
+            "ctx['tools'] must be a list, not None",
+        );
+    }
+
+    #[test]
+    fn a_returned_message_must_have_its_fields() {
+        let with = |message: &str| format!("def transform(ctx): ctx['messages'].append({message}); return ctx");
+        let built = with("{'role': 'user', 'content': 'hi'}");
+        for (message, why) in [
+            ("{'content': 'hi'}", "a message['role'] is missing"),
+            ("{'role': 'user'}", "a message['content'] is missing"),
+            ("{'role': 'user', 'content': None}", "a message['content'] must be a string, not None"),
+            ("'hi'", "a message must be a dict, not a string"),
+        ] {
+            assert_refused("messages", &built, &with(message), why);
+        }
+    }
+
+    #[test]
+    fn returned_metadata_and_labels_hold_strings() {
+        assert_refused(
+            "messages",
+            "def transform(ctx): ctx['metadata']['n'] = '1'; return ctx",
+            "def transform(ctx): ctx['metadata']['n'] = 1; return ctx",
+            "ctx['metadata']['n'] must be a string, not an int",
+        );
+        assert_refused(
+            "messages",
+            "def transform(ctx): ctx['labels'].append('a'); return ctx",
+            "def transform(ctx): ctx['labels'].append(1); return ctx",
+            "ctx['labels'] must hold strings, not an int",
+        );
+    }
+
+    #[test]
+    fn a_refused_response_script_changes_nothing() {
+        let engine = ScriptEngine::new();
+        let edit = "def transform(ctx): ctx['metadata']['k'] = 'v'; ctx['content'] = 'new'";
+        let run = |source: &str| {
+            let program = make_response_program("p", source, "text", 10);
+            engine.execute_response_chain(&[program], sample_text_block(), None, false, ScriptFailMode::Open, &mut Budget::new()).unwrap()
+        };
+        let (result, outcomes, _) = run(&format!("{edit}; return ctx"));
+        assert_eq!(outcomes[0].outcome, TransformProgramOutcome::Modified);
+        assert_eq!(result.content, "new");
+        for end in ["", "; return [ctx]", "; ctx.pop('content'); return ctx", "; ctx['content'] = None; return ctx"] {
+            let (result, outcomes, _) = run(&format!("{edit}{end}"));
+            assert_eq!(outcomes[0].outcome, TransformProgramOutcome::Errored, "{end}");
+            assert_eq!(format!("{result:?}"), format!("{:?}", sample_text_block()), "{end}");
+        }
     }
 }

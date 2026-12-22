@@ -1,15 +1,14 @@
 //! PII recognizer table — the static, in-process detector data baked into the
 //! proxy.
 //!
-//! Each recognizer is a **two-stage `regexp : script`** unit:
+//! Each recognizer is a **two-stage `regexp : processor`** unit:
 //! - **Stage 1** — one or more native `Regex` patterns (the fast candidate
 //!   gate). All active patterns across all recognizers are also folded into one
 //!   combined [`RegexSet`] so the no-PII case is a single near-free scan.
 //! - **Stage 2** — an attached [`Processor`] that runs **only on a candidate
 //!   hit**: a native checksum validator (`luhn` / `iban_mod97` /
-//!   `us_ssn_structural`) for the high-volume built-ins, or an AST-cached Rhai
-//!   script (compiled once here) for the tail whose accept logic a score boost
-//!   can't express.
+//!   `us_ssn_structural`) for the high-volume built-ins, or a required context word for an
+//!   entity a score boost can't decide (it only raises a score, never rejects).
 //!
 //! The recognizer data is `seeds/pii/recognizers.json`, adapted from Microsoft
 //! Presidio (MIT — see the repo `NOTICE`). It is `include_str!`'d at compile
@@ -20,15 +19,13 @@
 //! never-match sentinel with a one-time warning — a bad seed pattern never
 //! panics and never disables the whole table.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet};
-use rhai::AST;
 use serde::Deserialize;
 
 /// The recognizer data, baked at compile time. The Dockerfiles copy `seeds/`
-/// into the build context before `cargo build`, same as the Rhai seed scripts
-/// `include_str!`'d in `scripting`.
+/// into the build context before `cargo build`.
 const RECOGNIZERS_JSON: &str = include_str!("../../../../seeds/pii/recognizers.json");
 
 /// Stage-2 processor attached to a recognizer — runs only on a Stage-1 candidate.
@@ -39,9 +36,10 @@ pub enum Processor {
     /// A native checksum validator gates acceptance (`luhn`, …). The candidate
     /// is dropped unless the validator returns `true`.
     Native(fn(&str) -> bool),
-    /// An AST-cached Rhai script gates acceptance and may override the score.
-    /// `process(candidate, context) -> #{ is_pii: bool, score?: f64 }`.
-    Script(Arc<AST>),
+    /// The candidate is accepted, with this score, only where one of these
+    /// lowercase words stands near it. The recognizer's `context` boost only
+    /// raises a score; this one decides acceptance.
+    ContextRequired { any: Vec<String>, score: f32 },
 }
 
 /// One compiled Stage-1 pattern with its base score.
@@ -56,7 +54,7 @@ pub struct Recognizer {
     pub entity_type: String,
     pub patterns: Vec<CompiledPattern>,
     /// Case-insensitive context words; a match nearby boosts the candidate score
-    /// (pattern-only / native processors) or is read by the script processor.
+    /// (pattern-only / native processors).
     pub context: Vec<String>,
     pub processor: Processor,
 }
@@ -101,7 +99,7 @@ struct RawPattern {
 enum RawProcessor {
     None,
     Native { validator: String },
-    Script { source: String },
+    ContextRequired { any: Vec<String>, score: f32 },
 }
 
 /// A regex that matches nothing — the fail-safe for a seed pattern that fails to
@@ -141,17 +139,6 @@ fn native_validator(entity: &str, name: &str) -> Processor {
         "uk_vat" => Processor::Native(uk_vat),
         other => {
             tracing::error!(entity, validator = other, "unknown PII native validator; treating as pattern-only");
-            Processor::None
-        }
-    }
-}
-
-fn compile_script(entity: &str, source: &str) -> Processor {
-    let engine = crate::scripting::engine::create_engine();
-    match engine.compile(source) {
-        Ok(ast) => Processor::Script(Arc::new(ast)),
-        Err(e) => {
-            tracing::error!(entity, error = %e, "invalid PII recognizer script; treating as pattern-only");
             Processor::None
         }
     }
@@ -199,7 +186,10 @@ fn build_engine() -> PiiEngine {
             RawProcessor::Native { validator } => {
                 native_validator(&raw_rec.entity_type, &validator)
             }
-            RawProcessor::Script { source } => compile_script(&raw_rec.entity_type, &source),
+            RawProcessor::ContextRequired { any, score } => Processor::ContextRequired {
+                any: any.iter().map(|w| w.to_lowercase()).collect(),
+                score,
+            },
         };
         recognizers.push(Recognizer {
             entity_type: raw_rec.entity_type,
@@ -772,7 +762,7 @@ mod tests {
         assert!(e
             .recognizers
             .iter()
-            .any(|r| matches!(r.processor, Processor::Script(_))));
+            .any(|r| matches!(r.processor, Processor::ContextRequired { .. })));
     }
 
     #[test]

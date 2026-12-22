@@ -32,8 +32,8 @@
     {#if open}
       <ol class="px-3 pb-2 space-y-2 list-decimal list-inside">
         {#each citations as c, i (i)}
-          {@const link = citationLink(c)}
-          {@const where = citationLocation(c)}
+          {const link = $derived(citationLink(c))}
+          {const where = $derived(citationLocation(c))}
           <li class="text-xs text-(--text-primary)">
             {#if link}
               <a href={link} target="_blank" rel="noopener noreferrer" class="text-(--tag-blue-text) hover:underline break-all">{c.title || link}</a>

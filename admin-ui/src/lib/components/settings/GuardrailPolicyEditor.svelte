@@ -248,16 +248,17 @@
 
         {#if mode === 'enforce'}
           <p class="text-xs mt-3 px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">
-            Enforce strips flagged content to a visible placeholder before the model sees it. The
-            user's request still completes — only the malicious payload is withheld. Bake in observe
-            first to validate the false-positive rate.
+            Enforce strips flagged content to a visible placeholder before the model sees it, and the
+            request still completes; a request whose own latest message is withheld is refused. Calls
+            made directly to the built-in web tools are observed only. Bake in observe first to
+            validate the false-positive rate.
           </p>
         {/if}
 
         <div class="mt-4">
           <ToggleSetting
             label="Scan inbound prompts"
-            description="Also screen the user's own message and any tool-result content the client folds into the request (RAG / tool output) for prompt-injection — in addition to the always-on web-content surface. Off by default; uses the mode and fail-mode above. Enforce replaces a flagged prompt with a placeholder."
+            description="Also screen the user's own message and any tool-result content the client folds into the request (RAG / tool output) for prompt-injection — in addition to the always-on web-content surface. Off by default; uses the mode and fail-mode above. Enforce refuses the request when the user's latest message is withheld, and replaces anything else with a placeholder."
             bind:value={scanInbound}
           />
         </div>
@@ -338,7 +339,7 @@
           <span class="block text-xs text-(--text-secondary) mt-0.5">Which entities to detect, grouped by jurisdiction. None selected behaves as all-off.</span>
           <div class="space-y-3 mt-2">
             {#each groupedEntities as group (group.label)}
-              {@const allOn = group.entities.every((e) => piiEntities.includes(e))}
+              {const allOn = $derived(group.entities.every((e) => piiEntities.includes(e)))}
               <div>
                 <div class="flex items-center gap-2 mb-1.5">
                   <span class="text-[11px] font-semibold text-(--text-primary)">{group.label}</span>

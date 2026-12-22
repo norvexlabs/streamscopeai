@@ -23,6 +23,8 @@ use std::sync::{Arc, LazyLock};
 
 use arc_swap::ArcSwap;
 
+use crate::ip_prefix::IpPrefix;
+
 /// An outbound surface with its own allowlist. The string form is the stored
 /// and wire key, and is append-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,55 +87,11 @@ impl Surface {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Prefix {
-    addr: IpAddr,
-    len: u8,
-}
-
-impl Prefix {
-    fn contains(self, ip: IpAddr) -> bool {
-        match (self.addr, canonical(ip)) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.len)).unwrap_or(0);
-                u32::from(net) & mask == u32::from(ip) & mask
-            }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                let mask = u128::MAX.checked_shl(128 - u32::from(self.len)).unwrap_or(0);
-                u128::from(net) & mask == u128::from(ip) & mask
-            }
-            _ => false,
-        }
-    }
-}
-
-/// An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is that IPv4 address: a
-/// listed IPv4 prefix covers it, and an IPv6 prefix does not.
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
-    }
-}
-
-/// A prefix as matched: an IPv4-mapped IPv6 prefix of at least 96 bits is the
-/// IPv4 prefix it maps (the address an IPv4-mapped peer is compared as); a
-/// shorter one stays IPv6.
-fn prefix(addr: IpAddr, len: u8) -> Prefix {
-    match addr {
-        IpAddr::V6(v6) if len >= 96 => match v6.to_ipv4_mapped() {
-            Some(v4) => Prefix { addr: IpAddr::V4(v4), len: len - 96 },
-            None => Prefix { addr, len },
-        },
-        _ => Prefix { addr, len },
-    }
-}
-
 /// One surface's allowlist, parsed. The default is empty: no private address.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Allowlist {
     any: bool,
-    prefixes: Vec<Prefix>,
+    prefixes: Vec<IpPrefix>,
     hosts: Vec<String>,
 }
 
@@ -155,15 +113,8 @@ impl Allowlist {
             let refuse = || EntryError { entry: entry.to_string() };
             if entry == "*" {
                 list.any = true;
-            } else if let Some((addr, len)) = entry.split_once('/') {
-                let addr: IpAddr =
-                    addr.trim_start_matches('[').trim_end_matches(']').parse().map_err(|_| refuse())?;
-                let max = if addr.is_ipv4() { 32 } else { 128 };
-                let len: u8 = len.parse().ok().filter(|l| *l <= max).ok_or_else(refuse)?;
-                list.prefixes.push(prefix(addr, len));
-            } else if let Ok(addr) = entry.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-                let len = if addr.is_ipv4() { 32 } else { 128 };
-                list.prefixes.push(prefix(addr, len));
+            } else if let Some(prefix) = IpPrefix::parse(entry) {
+                list.prefixes.push(prefix);
             } else {
                 let host = entry.trim_end_matches('.').to_ascii_lowercase();
                 if !is_host_name(&host) {

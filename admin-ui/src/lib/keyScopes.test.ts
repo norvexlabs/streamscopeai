@@ -8,5 +8,7 @@ describe('keyOriginLabel', () => {
     expect(keyOriginLabel('manager', null)).toBe('Made by a manager');
     expect(keyOriginLabel('admin', null)).toBe('Made by an administrator');
     expect(keyOriginLabel(null, null)).toBe('Maker not recorded');
+    expect(keyOriginLabel('manager', null, 'dana@example.com')).toBe('Made by dana@example.com (manager)');
+    expect(keyOriginLabel('admin', null, 'dana@example.com')).toBe('Made by dana@example.com (administrator)');
   });
 });

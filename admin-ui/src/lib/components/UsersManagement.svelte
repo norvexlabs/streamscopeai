@@ -112,6 +112,8 @@
     const status = filters.get('status');
     if (status === 'expiring') {
       if (!isExpiring(key, Date.now())) return false;
+    } else if (status === 'maker_left') {
+      if (!key.maker_left) return false;
     } else if (status && ['active', 'expired', 'revoked'].includes(status) && getKeyStatus(key) !== status) {
       return false;
     }
@@ -217,6 +219,7 @@
       <option value="">All</option>
       <option value="active">Active keys</option>
       <option value="expiring">Expired or expiring keys (&lt;{KEY_EXPIRY_WINDOW_DAYS}d)</option>
+      <option value="maker_left">Maker has left</option>
       <option value="expired">Expired keys</option>
       <option value="revoked">Revoked keys</option>
       <option value="disabled_owner">Disabled owners</option>

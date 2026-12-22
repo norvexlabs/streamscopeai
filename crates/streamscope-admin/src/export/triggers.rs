@@ -117,8 +117,14 @@ async fn on_landing(conn: &mut Scoped, tenant_id: Uuid, rules: &TenantRules, ses
         }
         // A call is shown in the conversation under way when it was made, not
         // in the client session that only holds calls.
-        let shown_in = if found.call { exports::conversation_at(&mut *conn, session.session_id, found.timestamp).await? } else { None };
+        let shown_in = if found.call { exports::conversation_at(&mut *conn, session.session_id, found.timestamp, found.workspace_id).await? } else { None };
+        // A session is sent with its own workspace's requests alone, so a call is sent
+        // with the conversation only where both are of one workspace. A request in a
+        // session of another workspace is sent as its event, above, alone.
         let target = shown_in.as_ref().unwrap_or(session);
+        if target.workspace_id != found.workspace_id {
+            continue;
+        }
         let of_target = rules.of(target.workspace_id);
         let asking = hits.iter().map(|(r, _)| *r).filter(|r| of_target.iter().any(|t| t.id == r.id));
         if target.session_id == session.session_id {

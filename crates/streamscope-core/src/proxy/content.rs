@@ -443,7 +443,7 @@ pub struct TransformDiff {
     pub response_blocked_tools: Option<Vec<BlockedToolInfo>>,
     /// Per-field rewrites of assistant tool_call arguments captured at the
     /// response/tool_calls boundary — driven by either a tool risk rule with
-    /// `action: replace` or a Rhai response-phase script that mutates
+    /// `action: replace` or a response-phase script that mutates
     /// `ctx.arguments`. The session-trace UI surfaces each entry inline on
     /// the matching tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]

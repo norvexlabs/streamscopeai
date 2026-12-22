@@ -1224,7 +1224,11 @@ for each workspace:
 - **Its limits** — see below.
 - **Whether members see each other's activity** — off by default: you see only your own sessions and
   requests. A workspace that shares shows a **Me / Team** switch on the activity pages. Every member
-  then sees the full text of the others' requests and answers there.
+  then sees the full text of the others' requests and answers there. They see what was sent through
+  that workspace only: if you continue a conversation with a key of another workspace, those requests are
+  left out for them. But most tools send the whole conversation again with each request. So if you then go back to the
+  shared workspace, it receives the earlier text too. For private work, start a new conversation. You always see all of
+  your own.
 - **What your tools may do** — its tool rules, the tools the portal and the CLI offer, and what the
   sandbox may reach ([Network sandboxing](#network-sandboxing)).
 
@@ -1316,8 +1320,13 @@ On **Members & limits**, under **Automation**, a manager creates an automation a
   (manage members' keys, see the workspace's usage) and nothing else. It cannot make another `ak-…`
   key: only a person can. Used for another workspace, it
   is refused.
+- A gateway key (`sk-…`) made with an `ak-…` key must end within **24 hours**. The account has the same
+  limit as each member of the workspace.
 - The key is shown once. Keys can have an expiry and can be revoked. Removing an automation account
   revokes its keys in that workspace.
+- The keys keep working when the manager who made them leaves. The list then says so: make a new key, give it to the
+  job, and revoke the old one.
+- The gateway chooses the account's address. You choose its name.
 - Each action is recorded in the portal audit log, with the automation account and the key.
   Administrators can manage these accounts too, on the Service Accounts page.
 
@@ -1339,7 +1348,7 @@ In this mode:
 - nothing is stored on the runner except the tool configurations written;
 - the workspace is the automation key's, and no question is asked;
 - each run makes a **short-lived** gateway key (2 hours by default; change it with `--key-ttl 30m` or
-  `--key-ttl 8h`). The key stops working when it expires, and is removed with the audit data at the
+  `--key-ttl 8h`, 24 hours at most). The key stops working when it expires, and is removed with the audit data at the
   end of the retention period;
 - `STREAMSCOPE_GATEWAY_KEY=sk-…` makes no key: the key you give is written into the configurations
   as it is (for a pipeline that manages one long-lived key itself).

@@ -101,7 +101,7 @@
     {/if}
 
     {#each ['request', 'response'] as phase (phase)}
-      {@const ownPhase = byPhase(own, phase)}
+      {const ownPhase = $derived(byPhase(own, phase))}
       <section class="mb-8">
         <div class="flex items-center justify-between mb-3">
           <h2 class="text-sm font-semibold text-(--text-primary) capitalize">{phase} programs</h2>
@@ -138,7 +138,7 @@
         {/if}
 
         {#if isLayered}
-          {@const inh = byPhase(inherited, phase)}
+          {const inh = $derived(byPhase(inherited, phase))}
           {#if inh.length > 0}
             <p class="text-xs text-(--text-secondary) mt-4 mb-2">Inherited from the Default profile (also runs here — edit them on the Default profile):</p>
             <div class="bg-(--bg-card)/50 rounded-xl border border-dashed border-(--border) divide-y divide-(--border)">

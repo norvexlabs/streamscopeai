@@ -276,8 +276,8 @@
   {:else}
     <div class="grid grid-cols-1 gap-3 p-6 sm:grid-cols-2 lg:grid-cols-3">
       {#each filtered as entry (entry.id)}
-        {@const ab = authBadge(entry)}
-        {@const v = view(entry)}
+        {const ab = $derived(authBadge(entry))}
+        {const v = $derived(view(entry))}
         <button
           type="button"
           data-testid="catalog-card"
@@ -345,8 +345,8 @@
   maxWidth="max-w-2xl"
 >
   {#if selected}
-    {@const ab = authBadge(selected)}
-    {@const v = view(selected)}
+    {const ab = $derived(authBadge(selected))}
+    {const v = $derived(view(selected))}
     <div class="space-y-4 text-sm" data-testid="catalog-detail">
       <div class="flex flex-wrap items-center gap-1.5">
         {#if v.category}<TagBadge color="cyan">{v.category}</TagBadge>{/if}
@@ -376,7 +376,7 @@
       {/if}
 
       {#each v.remotes as r, ri (ri)}
-        {@const inputs = declaredInputs(r)}
+        {const inputs = $derived(declaredInputs(r))}
         <div class="space-y-1">
           <div class="text-xs uppercase tracking-wide text-(--text-secondary)">
             Endpoint{v.remotes.length > 1 ? ` ${ri + 1}` : ''} · {r.type === 'sse' ? 'HTTP+SSE' : 'Streamable HTTP'}
@@ -398,7 +398,7 @@
       {/each}
 
       {#each selected.packages as pkg (pkg.index)}
-        {@const entry = selected}
+        {const entry = $derived(selected)}
         <div class="space-y-1" data-testid="catalog-package">
           <div class="text-xs uppercase tracking-wide text-(--text-secondary)">
             Package{selected.packages.length > 1 ? ` ${pkg.index + 1}` : ''} · {pkg.registry_type} · {pkg.transport}

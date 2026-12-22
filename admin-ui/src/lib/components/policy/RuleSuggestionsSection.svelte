@@ -208,15 +208,15 @@
   </div>
   <div class="space-y-3">
     {#each filteredSuggestions as suggestion}
-      {@const condList = (Array.isArray(suggestion.match_conditions) ? suggestion.match_conditions : []) as Array<{target?: string, op?: string, value?: unknown}>}
-      {@const condSummary = condList
+      {const condList = $derived((Array.isArray(suggestion.match_conditions) ? suggestion.match_conditions : []) as Array<{target?: string, op?: string, value?: unknown}>)}
+      {const condSummary = $derived(condList
         .map((c) => {
           const v = c.value;
           const valStr = Array.isArray(v) ? v.join(',') : String(v ?? '');
           return `${c.target ?? '?'} ${c.op ?? '?'} ${valStr}`;
         })
-        .join(' AND ')}
-      {@const actionKind = (suggestion.action as { kind?: string } | null | undefined)?.kind ?? 'classify'}
+        .join(' AND '))}
+      {const actionKind = $derived((suggestion.action as { kind?: string } | null | undefined)?.kind ?? 'classify')}
       <div class="border border-(--border) rounded-lg p-4">
         <div class="flex items-center gap-2 mb-2">
           <span class="text-xs px-2 py-0.5 rounded-sm bg-(--tag-rose-bg) text-(--tag-rose-text)">Rule</span>
@@ -257,8 +257,8 @@
           <SuggestionRevisedNotice onshow={() => showNewer(suggestion.id)} />
         {/if}
         {#if suggestion.status === 'pending'}
-          {@const inFlight = reviewingId === suggestion.id}
-          {@const otherInFlight = !!reviewingId && !inFlight}
+          {const inFlight = $derived(reviewingId === suggestion.id)}
+          {const otherInFlight = $derived(!!reviewingId && !inFlight)}
           <div class="flex items-center gap-2">
             {#if profileOptions.length > 1}
               <SelectInput value={approveProfile[suggestion.id] ?? ''}

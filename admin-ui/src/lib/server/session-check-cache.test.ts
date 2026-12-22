@@ -92,21 +92,30 @@ describe('shared', () => {
       calls++;
       return new Promise<string>((r) => (release = r));
     };
-    const all = Promise.all([cache.shared('tok', check), cache.shared('tok', check), cache.shared('tok', check)]);
+    const all = Promise.all([cache.shared('tok', 'a', check), cache.shared('tok', 'a', check), cache.shared('tok', 'a', check)]);
     // Another token is its own check.
-    const other = cache.shared('tok-2', () => Promise.resolve('other'));
+    const other = cache.shared('tok-2', 'a', () => Promise.resolve('other'));
     release('answer');
     expect(await all).toEqual(['answer', 'answer', 'answer']);
     expect(await other).toBe('other');
     expect(calls).toBe(1);
   });
 
+  it('never answers one address with the check of another', async () => {
+    const cache = new SessionCheckCache<{ tenant_slug?: string }>(5_000, 10);
+    const [office, elsewhere] = await Promise.all([
+      cache.shared('tok', '203.0.113.7', async () => 'accepted'),
+      cache.shared('tok', '198.51.100.9', async () => 'refused'),
+    ]);
+    expect([office, elsewhere]).toEqual(['accepted', 'refused']);
+  });
+
   it('lets the next caller check again once a check settles, failed or not', async () => {
     const cache = new SessionCheckCache<{ tenant_slug?: string }>(5_000, 10);
-    await expect(cache.shared('tok', () => Promise.reject(new Error('down')))).rejects.toThrow('down');
+    await expect(cache.shared('tok', 'a', () => Promise.reject(new Error('down')))).rejects.toThrow('down');
     let calls = 0;
-    await cache.shared('tok', async () => calls++);
-    await cache.shared('tok', async () => calls++);
+    await cache.shared('tok', 'a', async () => calls++);
+    await cache.shared('tok', 'a', async () => calls++);
     expect(calls).toBe(2);
   });
 });

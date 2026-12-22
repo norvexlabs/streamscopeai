@@ -1,8 +1,6 @@
 <script lang="ts">
   import { adminApi } from '#lib/api-client.js';
   import { extractSettings, extractError, updateSettings } from '#lib/api-helpers.js';
-  import { formatBytes, formatCount } from '#lib/formatters.js';
-  import DataTable from '#lib/components/dashboard/DataTable.svelte';
   import SavingsMeter from '#lib/components/dashboard/SavingsMeter.svelte';
   import type { DbStatsResponse } from '#lib/api-types.js';
   import { onMount } from 'svelte';
@@ -23,24 +21,6 @@
 
   let mediaStorageEnabled = $state(false);
   let mediaBlobMaxSizeMb = $state(10);
-
-  // Every table the statistics name, in words.
-  const TABLE_LABELS: Record<string, string> = {
-    gateway_audit: 'Requests',
-    llm_audit: 'Model requests',
-    mcp_audit: 'MCP calls',
-    a2a_audit: 'Agent calls',
-    web_audit: 'Web calls',
-    conversation_turns: 'Conversation turns',
-    conversation_messages: 'Messages',
-    turn_history_chunks: 'Conversation histories',
-    system_prompts: 'System prompts',
-    conversation_session_messages: 'Session message index',
-    tool_definitions: 'Tool definitions',
-    sessions: 'Sessions',
-    audit_media_blobs: 'Images, audio and files',
-  };
-  const tablesBySize = $derived([...(dbStats?.tables ?? [])].sort((a, b) => b.size_bytes - a.size_bytes));
 
   async function loadConfig() {
     const { data, error: err } = await adminApi.GET('/api/v1/admin/settings');
@@ -275,7 +255,7 @@
       <div class="flex items-center justify-between mb-4">
         <div>
           <p class="font-medium text-(--text-primary)">Database Statistics</p>
-          <p class="text-xs text-(--text-secondary) mt-0.5">What deduplication saves this organisation, and the size of the whole database</p>
+          <p class="text-xs text-(--text-secondary) mt-0.5">What deduplication saves this organisation</p>
         </div>
         <button
           onclick={loadDbStats}
@@ -287,17 +267,17 @@
         <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider mb-2">This organisation: stored once, used many times</h4>
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
           {#if dbStats.content_dedup}
-            {@const d = dbStats.content_dedup}
+            {const d = $derived(dbStats.content_dedup)}
             <SavingsMeter title="Messages" noun="messages" unique={d.unique_messages} references={d.total_message_refs}
               storedBytes={d.stored_bytes} projectedBytes={d.projected_bytes} savingsPct={d.savings_pct} />
           {/if}
           {#if dbStats.tools_dedup}
-            {@const d = dbStats.tools_dedup}
+            {const d = $derived(dbStats.tools_dedup)}
             <SavingsMeter title="Tool definitions" noun="tool sets" unique={d.unique_tool_sets} references={d.total_tool_set_refs}
               storedBytes={d.stored_bytes} projectedBytes={d.projected_bytes} savingsPct={d.savings_pct} />
           {/if}
           {#if dbStats.media_dedup}
-            {@const d = dbStats.media_dedup}
+            {const d = $derived(dbStats.media_dedup)}
             <SavingsMeter title="Images, audio and files" noun="files" unique={d.total_blobs} references={d.total_refs}
               storedBytes={d.stored_bytes} projectedBytes={d.projected_bytes} savingsPct={d.savings_pct} />
           {/if}
@@ -306,27 +286,6 @@
           <p class="text-sm text-(--text-secondary)">No conversation content is stored yet.</p>
         {/if}
 
-        <h4 class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider mt-6 mb-1">
-          Whole database, every organisation: {formatBytes(dbStats.total_db_size_bytes)}
-        </h4>
-        <p class="text-xs text-(--text-secondary) mb-2">Largest first. Row counts are the database's own estimates.</p>
-        <div class="rounded-lg border border-(--border) overflow-hidden">
-          <DataTable
-            columns={[
-              { key: 'name', label: 'Data' },
-              { key: 'size', label: 'Size', numeric: true },
-              { key: 'rows', label: 'Rows (estimate)', numeric: true },
-            ]}
-            items={tablesBySize}
-            getKey={(t) => t.name}
-          >
-            {#snippet cell(t, column)}
-              {#if column === 'name'}<span title={t.name}>{TABLE_LABELS[t.name] ?? t.name}</span>
-              {:else if column === 'size'}{formatBytes(t.size_bytes)}
-              {:else}{t.rows > 0 ? `~${formatCount(t.rows)}` : '--'}{/if}
-            {/snippet}
-          </DataTable>
-        </div>
       {:else if dbStatsLoading}
         <p class="text-sm text-(--text-secondary)">Loading stats…</p>
       {:else}

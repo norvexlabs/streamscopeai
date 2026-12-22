@@ -27,8 +27,10 @@ pub mod qos_dialect;
 pub mod qos_metrics;
 pub mod request_memory;
 pub mod media;
+pub mod media_measure;
 pub mod minted_token;
 pub mod outcome;
+pub mod pending_row;
 pub mod response_cache;
 pub mod routing;
 pub mod session_detector;
@@ -99,16 +101,29 @@ impl std::fmt::Debug for ForwardAuthContext {
 /// ([`crate::audit::AuditSender::deliver`]): `closed` waits for room (the
 /// request was admitted only once there was some), `open` drops a record its
 /// full channel refuses and counts it.
+///
+/// Cancel-safe ([`crate::audit::AuditSender::deliver_held`]): a caller whose
+/// client goes while it waits for room hands the record to a task that
+/// delivers it — a request's row is never lost with its caller.
 pub async fn send_audit(
     audit_tx: &crate::audit::AuditSender<AuditRecord>,
     record: AuditRecord,
     request_id: &str,
 ) {
-    use std::sync::atomic::Ordering;
     if !crate::audit::admit_record(record.user_id) {
         return;
     }
-    match audit_tx.deliver(record).await {
+    let delivered = audit_tx.deliver_held(record, |detached| count_delivered(detached, "detached")).await;
+    count_delivered(delivered, request_id);
+}
+
+/// What one delivery did, counted and logged.
+fn count_delivered(
+    delivered: Result<crate::audit::Delivered, tokio::sync::mpsc::error::SendError<AuditRecord>>,
+    request_id: &str,
+) {
+    use std::sync::atomic::Ordering;
+    match delivered {
         Err(_) => {
             crate::audit::EMISSION_STATS
                 .channel_lost
@@ -134,6 +149,9 @@ pub trait ProxyStatsTrait: Send + Sync + 'static {
     fn inc_http11(&self);
     /// Record proxy processing overhead in microseconds (auth + transforms + routing).
     fn record_overhead_us(&self, _us: u64) {}
+    /// Record how long the guardrail's classifier held a request, and whether
+    /// it read all it was sent.
+    fn record_guardrail_scan(&self, _took: std::time::Duration, _read: bool) {}
     /// Record a finalized model or media request's latency from when the
     /// gateway started forwarding, any hold for capacity included (see
     /// `RequestMeta.request_started_at`), by the provider it went to. Called
@@ -425,6 +443,15 @@ pub struct RequestMeta {
     pub request_started_at: std::time::Instant,
     /// Estimated input tokens from request body size (~4 chars/token).
     pub estimated_input_tokens: u32,
+    /// The input a provider is taken to have received, charged only when the
+    /// client left before the provider counted anything (`finalize_audit`):
+    /// the request's text at ~4 characters a token — encoded media left out,
+    /// which nothing here measures — and never above the model's window.
+    pub chargeable_input_tokens: u32,
+    /// The row of this request is written, or handed to the task that writes
+    /// it: set by `finalize_audit` and [`pending_row::PendingRow`], which
+    /// writes an abandoned request's row only while it is unset.
+    pub recorded: bool,
     /// Upstream server UUID (for audit tracking).
     pub upstream_server_id: Option<String>,
     /// The replica endpoint that answered, and its URL (for audit tracking).
@@ -744,10 +771,6 @@ impl AttemptLog {
 
     pub(crate) fn moved_on_from(&self) -> &[crate::audit::EarlierAttempt] {
         &self.moved_on_from
-    }
-
-    pub(crate) fn into_moved_on_from(self) -> Vec<crate::audit::EarlierAttempt> {
-        self.moved_on_from
     }
 }
 
@@ -1148,6 +1171,45 @@ async fn proxy_handler_inner(
     pre_authenticated: Option<TenantRequestCtx>,
     query_credential: Option<String>,
 ) -> Result<Response, AppError> {
+    let withheld = std::sync::OnceLock::new();
+    let mut response = proxy_request(
+        state, headers, path, body, http_version, fwd_auth, pre_authenticated, query_credential, &withheld,
+    )
+    .await?;
+    if let Some(value) = withheld.into_inner() {
+        response.headers_mut().insert(GUARDRAIL_HEADER, value);
+    }
+    Ok(response)
+}
+
+/// Set on an answer to a request the guardrail withheld content from:
+/// `withheld=<items>; reasons=<why, comma-separated>`.
+pub const GUARDRAIL_HEADER: &str = "x-streamscope-guardrail";
+
+fn withheld_header(withheld: &[crate::guardrail::Withheld]) -> Option<axum::http::HeaderValue> {
+    let mut reasons: Vec<&str> = Vec::new();
+    for why in withheld {
+        if !reasons.contains(&why.token()) {
+            reasons.push(why.token());
+        }
+    }
+    (!reasons.is_empty())
+        .then(|| format!("withheld={}; reasons={}", withheld.len(), reasons.join(",")).parse().ok())
+        .flatten()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_request(
+    state: Arc<AppState>,
+    headers: axum::http::HeaderMap,
+    path: String,
+    body: Body,
+    http_version: axum::http::Version,
+    fwd_auth: Option<ForwardAuthContext>,
+    pre_authenticated: Option<TenantRequestCtx>,
+    query_credential: Option<String>,
+    withheld: &std::sync::OnceLock<axum::http::HeaderValue>,
+) -> Result<Response, AppError> {
     // Generate request ID early so all error paths can use it.
     let request_id = crate::ids::mint_request_id();
 
@@ -1278,7 +1340,7 @@ async fn proxy_handler_inner(
             .map(|(b, hold, beside)| (b, hold, Some(beside)))
             .map_err(|e| if matches!(e, AppError::RequestMemoryBusy { .. }) { limit.refusal() } else { e }),
     };
-    let (body_bytes, mut body_hold, mut over_limit_hold) = match read {
+    let (body_bytes, body_hold, over_limit_hold) = match read {
         Ok(b) => b,
         Err(err) => {
             send_error_audit(&state, &err_ctx, &err).await;
@@ -1582,7 +1644,7 @@ async fn proxy_handler_inner(
         Some(&ctx.config.tool_field_profiles),
         Some(&ctx.config.mcp),
         ctx.config.sanitize_tool_names,
-        ctx.config.rhai_fail_mode_enum(),
+        ctx.config.script_fail_mode(),
         Some(&pre_content),
         Some(session_info.session_id),
         &ctx.config.loop_guard_for(Some(ctx.user.workspace_id)),
@@ -1597,8 +1659,18 @@ async fn proxy_handler_inner(
         }
     };
     let mut badges = phase.merged_badges();
+    if let Some((took, read)) = phase.guardrail.scan {
+        state.proxy_stats.record_guardrail_scan(took, read);
+    }
+    let scan_elapsed = phase.guardrail.scan.map(|(took, _)| took).unwrap_or_default();
+    // Refused once the request's row is built, below: what was withheld is on
+    // it as on any other.
+    let refused = phase.guardrail.refuse.map(|reason| AppError::GuardrailRefused { reason });
+    if let Some(value) = withheld_header(&phase.guardrail.withheld) {
+        let _ = withheld.set(value);
+    }
     let transform_result = phase.transform;
-    let mut program_outcomes = transform_result.program_outcomes;
+    let program_outcomes = transform_result.program_outcomes;
     let flags = transform_result.flags;
     let mut injection_blocks = transform_result.injection_blocks;
     let intercept_bindings = transform_result.intercept_bindings;
@@ -1671,7 +1743,7 @@ async fn proxy_handler_inner(
     // recorded turn). `telemetry_dropped` is populated AFTER the forward loop so
     // it reflects the actual target used (failover may land on a different
     // protocol than the primary). Seed with an empty vec here.
-    let mut content_meta = if ctx.config.content_logging_enabled {
+    let content_meta = if ctx.config.content_logging_enabled {
         let ib = if injection_blocks.is_empty() { None } else { Some(injection_blocks) };
         let bt = if transform_result.blocked_tools.is_empty() { None } else { Some(transform_result.blocked_tools) };
         let rtr = if transform_result.redacted_tool_results.is_empty() { None } else { Some(transform_result.redacted_tool_results) };
@@ -1719,20 +1791,25 @@ async fn proxy_handler_inner(
     // request), after session detection and content capture (so a hit is audited
     // and linked exactly like a proxied turn), and before the upstream call.
     // Costs nothing on an alias with no cache preset — no key is built.
-    let mut cache_ctx = response_cache::request_context(
-        &state.response_cache,
-        &ctx.config,
-        &upstream_target,
-        &api_request,
-        ctx.user.tenant_id,
-        ctx.user.workspace_id,
-        ctx.user.user_id,
-        &headers,
-        // The response-shaping policy is part of the answer's identity: a stored
-        // body already had these programs applied, and a hit does not re-run
-        // them.
-        &ctx.config.effective_transforms(ctx.user.workspace_id),
-    );
+    // A request the guardrail refuses is neither looked up nor embedded.
+    let mut cache_ctx = if refused.is_some() {
+        None
+    } else {
+        response_cache::request_context(
+            &state.response_cache,
+            &ctx.config,
+            &upstream_target,
+            &api_request,
+            ctx.user.tenant_id,
+            ctx.user.workspace_id,
+            ctx.user.user_id,
+            &headers,
+            // The response-shaping policy is part of the answer's identity: a stored
+            // body already had these programs applied, and a hit does not re-run
+            // them.
+            &ctx.config.effective_transforms(ctx.user.workspace_id),
+        )
+    };
     // Second stage, for a semantic alias only: embed this prompt and look for a
     // near-match behind the same exact prefix guard. Deliberately after the
     // exact lookup above — a repeated identical request is answered without ever
@@ -1810,6 +1887,7 @@ async fn proxy_handler_inner(
     // window; that wait is a third party's latency, not the gateway's, so it is
     // taken back out. Leaving it in would show a slow embedding provider as a
     // proxy overhead regression — the exact signal operators are told to watch.
+    // The guardrail classifier's time is its own histogram, for the same reason.
     let embed_elapsed = cache_ctx
         .as_ref()
         .map(|c| c.embed_elapsed)
@@ -1818,6 +1896,7 @@ async fn proxy_handler_inner(
         proxy_start
             .elapsed()
             .saturating_sub(embed_elapsed)
+            .saturating_sub(scan_elapsed)
             .as_micros() as u64,
     );
 
@@ -1825,6 +1904,14 @@ async fn proxy_handler_inner(
     // and what the audit row reports as its input estimate.
     let estimated_input_tokens =
         crate::middleware::tokens::estimate_input_tokens_from_bytes(body_bytes.len(), None);
+    // What a client that leaves before the provider counts anything is charged
+    // (`RequestMeta::chargeable_input_tokens`). The encoded media of a request
+    // carrying any is taken out first — only then is the body scanned for it.
+    let chargeable_input_tokens = {
+        let media = if pre_content.media_scan_needed { crate::middleware::tokens::encoded_media_bytes(&body_bytes) } else { 0 };
+        let text = crate::middleware::tokens::estimate_input_tokens_from_bytes(body_bytes.len().saturating_sub(media), None);
+        upstream_target.context_window.and_then(|w| u32::try_from(w).ok()).map_or(text, |w| text.min(w))
+    };
 
     // 11. Forward to upstream with multi-target failover.
     //     Try the primary target first (with same-target retries), then rotate
@@ -1837,17 +1924,15 @@ async fn proxy_handler_inner(
     // did.
     let mut queue_wait = std::time::Duration::ZERO;
     // The part of it spent at the pool of the attempt under way. Each attempt
-    // the request moves on from keeps its own on `err_ctx.attempts`.
-    let mut pool_wait = std::time::Duration::ZERO;
+    // the request moves on from keeps its own on `err_ctx.attempts`. Set by
+    // the gate's answer before each attempt reads it.
+    let mut pool_wait: std::time::Duration;
     // The route slots whose session replica the gate has already sent this
     // request away from: it has had its wait for that replica, and a later
     // attempt on the slot (after the replica it went to failed) does not wait
     // for it again. Per slot: a failover target on another server has a
     // session replica of its own, never waited for.
     let mut affinity_spent: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    // Held for the life of the attempt: dropping it hands the endpoint slot to
-    // whoever the gate decides should have it next.
-    let mut gate_permit: Option<dispatch_gate::GatePermit> = None;
     // ONE budget for the request, not one per route target: the gate is asked
     // once per target, and three saturated targets would otherwise hold the
     // caller for three times the wait their class asked for. It counts time
@@ -1871,10 +1956,6 @@ async fn proxy_handler_inner(
     // must NOT be filed under it — that would serve model B's answer to a later
     // request routed to model A.
     let mut failed_over = false;
-    // Invocation-preset blocks for the target ACTUALLY forwarded. Reset per
-    // attempt (failover-aware) and patched into the audit post-forward, mirroring
-    // the `telemetry_dropped` precedent — see the patch block after the loop.
-    let mut preset_blocks: Vec<content::InjectionBlock> = Vec::new();
     // The parameters the client's own request sets, read once from its bytes
     // the first time a target's preset needs them (a translated body's fields
     // are not all the client's).
@@ -1891,18 +1972,108 @@ async fn proxy_handler_inner(
     // line rather than be passed over for good.
     let mut pending: std::collections::VecDeque<usize> =
         (0..all_targets.len()).collect();
-    // What the current attempt's translation had no channel for; at loop exit it
-    // is the answering attempt's — on a cache hit, the primary's.
-    let mut attempt_not_carried: Vec<String> = Vec::new();
-    // What conforming the current attempt's body to its upstream's Chat
-    // dialect changed; at loop exit, the answering attempt's.
-    let mut attempt_adapted: Option<crate::api::mistral::Conformed> = None;
+    // The request's row, from here written whatever happens to its caller
+    // (`pending_row`). It holds the meta the answer is audited from; each
+    // attempt names its target on it as it is sent, and `row.dispatch` holds
+    // what the attempt under way did (its translation's drops, its dialect's
+    // changes, its preset's blocks) — at loop exit, the answering attempt's.
+    let mut row = pending_row::PendingRow::new(
+        RequestMeta {
+            request_id,
+            user_id: ctx.user.user_id,
+            tenant_id: ctx.user.tenant_id,
+            workspace_id: ctx.user.workspace_id,
+            // What a request over its limit uses is not counted against the
+            // limit (`rate_limit::admit_llm`); its cost still is, against every
+            // budget. Restated as each attempt is sent.
+            tpm_capped: false,
+            rate_override: ctx.user.user_rate_override.is_some(),
+            key_budget_capped: ctx.user.key_budget.is_some(),
+            tenant_budget_capped: ctx.user.tenant_budget.is_some(),
+            key_id: ctx.user.key_id,
+            provenance: ctx.user.provenance,
+            // Copied: the error context reads the request's own until the
+            // attempts are over.
+            app_id: attr.app_id.clone(),
+            // Hash the raw `X-Session-Id` into the gateway session UUID — the
+            // same form the MCP and A2A handlers store — so
+            // `gateway_audit.session_id` correlates across protocols. The raw
+            // header stays available for the consumers that hash it
+            // themselves (the session detector).
+            session_id: attr
+                .session_id
+                .as_deref()
+                .map(|sid| content::session_id_from_client(sid, ctx.user.tenant_id, ctx.user.user_id)),
+            user_agent: attr.user_agent.clone(),
+            detection_method: attr.detection_method.clone(),
+            client_ip: attr.client_ip.take(),
+            end_user: attr.end_user.take(),
+            end_user_groups: std::mem::take(&mut attr.end_user_groups),
+            model_requested: model_requested.clone(),
+            // The target's own, from the attempt that is sent (or the primary,
+            // on a cache hit).
+            model_used: String::new(),
+            provider: String::new(),
+            api_version: client_api_version,
+            is_streaming,
+            badges,
+            program_outcomes,
+            flags,
+            content: content_meta,
+            // Joined from the body's holds once the attempts are over.
+            request_memory: None,
+            request_started_at,
+            estimated_input_tokens,
+            chargeable_input_tokens,
+            recorded: false,
+            upstream_server_id: None,
+            endpoint_id: None,
+            endpoint_url: None,
+            upstream_model_id: None,
+            pricing: crate::pricing::Rates::unknown(),
+            embedding_cost: cache_ctx.as_ref().map_or(0.0, |c| c.embedding_cost),
+            embedding_priced: cache_ctx.as_ref().is_none_or(|c| c.embedding_priced),
+            embedding_tokens: cache_ctx.as_ref().map_or(0, |c| c.embedding_tokens),
+            cache_audit: cache_ctx.as_ref().map(|c| c.audit()),
+            queue_wait_ms: 0,
+            pool_wait_ms: 0,
+            moved_on_from: Vec::new(),
+            qos_class_id: qos_class.as_ref().map(|c| c.id),
+            // Held for the life of the attempt: dropping it hands the endpoint
+            // slot to whoever the gate decides should have it next.
+            gate_permit: None,
+            // Shared between the meta (whose last copy ends the request) and,
+            // on a stream, the body, which releases it the moment the client
+            // has the whole answer.
+            serving: Some(Arc::new(serving)),
+            outcome: outcome::OutcomeCell::current(),
+            intercept_bindings,
+            withheld_tools,
+        },
+        state.clone(),
+        ctx.config.clone(),
+        (body_hold, over_limit_hold),
+        body_bytes.len(),
+    );
+    if let Some(e) = refused {
+        // Nothing was forwarded, so the row is this path's to write. Settled
+        // first: the body's share of the request memory goes with its record.
+        row.settle(false);
+        let mut meta = row.into_meta();
+        meta.model_used.clone_from(&upstream_target.model);
+        meta.provider.clone_from(&upstream_target.provider);
+        meta.pricing = crate::pricing::Rates::free();
+        crate::pipeline::response_pipeline::finalize_refused_request(&mut meta, &e, &state, &ctx.config).await;
+        state.proxy_stats.inc_errors();
+        return Err(e);
+    }
     while let Some(mut i) = pending.pop_front() {
         if cache_hit.is_some() {
             // Answer already in hand; no upstream round-trip. The row names
             // what the primary's translation drops, as the miss did. Nothing
             // was forwarded, so nothing was conformed to an upstream's dialect.
-            attempt_not_carried.clone_from(&primary_not_carried);
+            row.dispatch.upstream_api_version = Some(upstream_target.upstream_api_version);
+            row.dispatch.not_carried.clone_from(&primary_not_carried);
             break;
         }
         let target = &all_targets[i];
@@ -1920,13 +2091,13 @@ async fn proxy_handler_inner(
         // Whatever the last attempt held, it is not being used now. Released
         // BEFORE asking for the next slot, or a request failing over would keep
         // the replica it just left out of service for the whole of its wait.
-        gate_permit = None;
+        row.gate_permit = None;
         // Another endpoint of the primary's route serves the same model: the
         // prepared body goes as it is, and the answer is still the primary's
         // (a spill between replicas is not a failover). For a secondary route
         // target, re-serialize with the new model name.
         let (body, fwd_version): (Bytes, ApiVersion) = if i == 0 {
-            attempt_not_carried.clone_from(&primary_not_carried);
+            row.dispatch.not_carried.clone_from(&primary_not_carried);
             (upstream_body.clone(), upstream_forward_version)
         } else if target.same_route_as(&all_targets[0]) {
             // The flag describes the attempt that answers: back on the
@@ -1934,7 +2105,7 @@ async fn proxy_handler_inner(
             // primary's again.
             actual_target = target.clone();
             failed_over = false;
-            attempt_not_carried.clone_from(&primary_not_carried);
+            row.dispatch.not_carried.clone_from(&primary_not_carried);
             (upstream_body.clone(), upstream_forward_version)
         } else {
             actual_target = target.clone();
@@ -1944,8 +2115,8 @@ async fn proxy_handler_inner(
             let target_api_version = target.upstream_api_version;
             if client_api_version != target_api_version {
                 let (domain, not_carried) = target.prepare_translation(&retry_request);
-                attempt_not_carried = not_carried;
-                attempt_not_carried.extend(client::betas_not_carried(&headers, target_api_version));
+                row.dispatch.not_carried = not_carried;
+                row.dispatch.not_carried.extend(client::betas_not_carried(&headers, target_api_version));
                 match domain.translate_to(target_api_version, &target.model, target.chat_cap_field()) {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -1954,7 +2125,7 @@ async fn proxy_handler_inner(
                     }
                 }
             } else {
-                attempt_not_carried.clear();
+                row.dispatch.not_carried.clear();
                 match retry_request.serialize() {
                     Ok(b) => (b, target_api_version),
                     Err(e) => {
@@ -1972,18 +2143,18 @@ async fn proxy_handler_inner(
         // the target has no preset). A preset that cannot be applied refuses the
         // target: it is never sent without it.
         let body = if target.preset.is_passthrough() {
-            preset_blocks.clear();
+            row.dispatch.preset_blocks.clear();
             body
         } else {
             let sent = client_knobs.get_or_insert_with(|| preset::knobs_sent(&body_bytes, client_api_version));
             match preset::apply_to_bytes(&target.preset, &body, fwd_version, target.accepts_reasoning, sent) {
                 Ok((b, blocks)) => {
-                    preset_blocks = blocks;
+                    row.dispatch.preset_blocks = blocks;
                     b
                 }
                 Err(preset::ApplyError) => {
                     tracing::warn!(target = i, "the target's preset could not be applied to the request; target refused");
-                    preset_blocks.clear();
+                    row.dispatch.preset_blocks.clear();
                     last_err = Some(AppError::Internal("the route's preset could not be applied".into()));
                     continue;
                 }
@@ -2146,8 +2317,10 @@ async fn proxy_handler_inner(
         {
             // Not sent: its row names no server, not even one an earlier
             // attempt failed on, which the attempts moved on from already do.
+            // This row is the request's one.
             err_ctx.over_limit_admitted = None;
             err_ctx.attempted = AttemptedUpstream::default();
+            row.hand_over();
             send_error_audit(&state, &err_ctx, &e).await;
             state.proxy_stats.inc_errors();
             return Err(e);
@@ -2187,7 +2360,7 @@ async fn proxy_handler_inner(
         // replica that was actually used — including when the queue brings the
         // loop back to a replica the gate had spilled past.
         actual_target = target.clone();
-        gate_permit = Some(permit);
+        row.gate_permit = Some(Arc::new(permit));
 
         // Express the class on this target's own wire, if its server speaks a
         // scheduling dialect. Per ACTUAL target, so a vLLM replica is told the
@@ -2239,7 +2412,7 @@ async fn proxy_handler_inner(
         // The LAST edit to the body, after the preset and the class: neither
         // can put back a field the upstream's dialect refuses.
         let (body, adapted) = target.conform_body(body, fwd_version, client_api_version != fwd_version);
-        attempt_adapted = adapted;
+        row.dispatch.adapted = adapted;
         // The gateway's own header for this attempt. It travels on its own
         // channel, never in the client's header map: the forward path copies
         // only an allowlist from the client precisely so a caller cannot steer
@@ -2248,10 +2421,33 @@ async fn proxy_handler_inner(
             .map(|(name, value)| vec![(name, value.to_string())])
             .unwrap_or_default();
 
-        match state.http_client.forward_with_retry(
+        // The attempt is sent: its row names it, should the client leave from
+        // here on — the target and replica, what it waited, the attempts the
+        // request moved on from before it.
+        row.sending();
+        row.dispatch.upstream_api_version = Some(target.upstream_api_version);
+        row.dispatch.spilled = err_ctx.spilled;
+        row.dispatch.over_limit = err_ctx.over_limit_admitted;
+        row.tpm_capped = err_ctx.over_limit_admitted.is_none() && {
+            let ws = &ctx.user.rate_limit;
+            (!ws.exempt && ws.tokens_per_minute > 0)
+                || ctx.user.user_rate_override.as_ref().is_some_and(|o| !o.exempt && o.tokens_per_minute > 0)
+        };
+        row.model_used.clone_from(&target.model);
+        row.provider.clone_from(&target.provider);
+        row.upstream_server_id.clone_from(&target.upstream_server_id);
+        row.endpoint_id = target.endpoint_id;
+        row.endpoint_url = target.endpoint_id.map(|_| target.url.clone());
+        row.upstream_model_id.clone_from(&target.upstream_model_id);
+        row.pricing = target.pricing.clone();
+        row.queue_wait_ms = queue_wait.as_millis() as u64;
+        row.pool_wait_ms = pool_wait.as_millis() as u64;
+        row.moved_on_from = err_ctx.attempts.moved_on_from().to_vec();
+        match state.http_client.forward_with_retry_tracked(
             target.endpoint(), body, &headers, fwd_version,
             target.chat_endpoint_path.as_deref(), max_retries, auth_override,
             Some(target.model.as_str()), is_streaming, &gateway_headers,
+            Some(&row.dispatch.in_flight),
         ).await {
             Ok(resp) => {
                 // Server is reachable — closes the breaker if it was open.
@@ -2260,6 +2456,7 @@ async fn proxy_handler_inner(
                 break;
             }
             Err(e) => {
+                row.failed();
                 if !record_failed_attempt(
                     &state,
                     ctx.user.tenant_id,
@@ -2294,6 +2491,8 @@ async fn proxy_handler_inner(
                 let e = last_err
                     .unwrap_or_else(|| AppError::Internal("no upstream targets available".into()))
                     .for_model(err_ctx.model_requested);
+                // This row is the request's one.
+                row.hand_over();
                 send_error_audit(&state, &err_ctx, &e).await;
                 state.proxy_stats.inc_errors();
                 return Err(e);
@@ -2306,25 +2505,17 @@ async fn proxy_handler_inner(
     let upstream_api_version = actual_target.upstream_api_version;
     let needs_translation = client_api_version != upstream_api_version;
 
-    // Tag the translation of the attempt that ANSWERED, with what its walk had
-    // no channel for — the row renders the inbound request, so a part the
-    // upstream never received would otherwise look delivered.
-    if needs_translation {
-        badges.add_protocol_translated(client_api_version, upstream_api_version);
-        badges.add_not_carried(attempt_not_carried);
-    }
     // A prefix the gateway set for a translated client: the answer repeats
     // it, the client's prefill expects only what follows.
-    let continues_a_prefix = attempt_adapted.as_ref().is_some_and(|c| c.prefix_echo.is_some());
-    let answer_prefix_echo = attempt_adapted
+    let continues_a_prefix = row.dispatch.adapted.as_ref().is_some_and(|c| c.prefix_echo.is_some());
+    let answer_prefix_echo = row
+        .dispatch
+        .adapted
         .as_ref()
         .and_then(|c| c.prefix_echo.clone())
         .filter(|_| needs_translation);
-    if let Some(conformed) = attempt_adapted.take()
-        && !conformed.is_empty()
-    {
-        badges.add_upstream_adapted(conformed.dialect, conformed.adapted, conformed.not_carried);
-    }
+    // Read before the attempt is settled onto the row, which takes them.
+    let preset_blocks = row.dispatch.preset_blocks.clone();
 
     // Patch `telemetry_dropped` on the transform_diff against the ACTUAL
     // outbound target — drops are target-dependent, and the pre-forward
@@ -2334,7 +2525,7 @@ async fn proxy_handler_inner(
     // what would have happened on the primary. Recomputing from the
     // post-transform `api_request` is cheap (string scans on the system
     // prompt only).
-    if let Some(cm) = content_meta.as_mut()
+    if let Some(cm) = row.content.as_mut()
         && let Some(td) = cm.transform_diff.as_mut()
         && let Some(td_obj) = td.as_object_mut()
     {
@@ -2360,134 +2551,17 @@ async fn proxy_handler_inner(
         }
     }
 
-    // Append the invocation-preset injection blocks for the ACTUAL forwarded
-    // target onto the transform_diff (built pre-forward at ~line 1008). Like
-    // `telemetry_dropped`, the merge runs post-translation per real target, so the
-    // audit is patched here rather than at diff-build time. Nothing silently
-    // changed: each replaced/created param key is a visible block.
-    if !preset_blocks.is_empty() {
-        if let Some(cm) = content_meta.as_mut()
-            && let Some(td) = cm.transform_diff.as_mut()
-            && let Some(td_obj) = td.as_object_mut()
-        {
-            let mut existing: Vec<serde_json::Value> = td_obj
-                .get("injection_blocks")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            for b in &preset_blocks {
-                if let Ok(v) = serde_json::to_value(b) {
-                    existing.push(v);
-                }
-            }
-            td_obj.insert("injection_blocks".to_string(), serde_json::Value::Array(existing));
-        }
-        badges.add_modified();
-    }
-
-    // A request that ran somewhere other than where it was sent says so: the
-    // serving replica is on the row either way, so the move itself is the part
-    // nothing else records.
-    if err_ctx.spilled {
-        badges.add(crate::audit::AuditBadge::Spilled);
-    }
-    // Nor may a limit that did not stop the request go unsaid. A cached answer
-    // took no capacity at all, so it is not one the gate admitted.
-    if let Some(bucket) = err_ctx.over_limit_admitted {
-        badges.add(crate::audit::AuditBadge::OverLimitAdmitted { bucket });
-    }
-    // Taken here, before `err_ctx`'s borrowed fields move into `meta` below.
-    let moved_on_from = std::mem::take(&mut err_ctx.attempts).into_moved_on_from();
-    // A request that waited says so on its own row: it is the only thing that
-    // explains a slow answer the upstream itself produced quickly.
-    if !queue_wait.is_zero() {
-        badges.add(crate::audit::AuditBadge::Queued { wait_ms: queue_wait.as_millis() as u64 });
-    }
-
-    // Shared between the meta (whose last copy ends the request) and, on a
-    // stream, the body, which releases it the moment the client has the
-    // whole answer.
-    let serving = Some(Arc::new(serving));
-    // The attempts are over. Unless the substitution agent loop will send the
-    // request again (its intercept bindings), nothing re-encodes the body
-    // from here: its share shrinks to what the answer keeps.
-    if intercept_bindings.is_empty() {
-        let messages = content_meta.as_ref().map_or(0, |c| c.link_hashes.len());
-        request_memory::forwarded(&mut body_hold, body_bytes.len(), messages);
-        if let Some(hold) = &mut over_limit_hold {
-            request_memory::forwarded(hold, body_bytes.len(), messages);
-        }
-    }
+    // The attempts are over: the answering attempt's translation, dialect
+    // changes, preset blocks, spill, limit and wait go on the row
+    // (`pending_row::settle_dispatch`, the abandoned row's too), and the body's
+    // share joins the meta. Unless the substitution agent loop will send the
+    // request again (its intercept bindings), nothing re-encodes the body from
+    // here: its share shrinks to what the answer keeps.
+    let resent = !row.intercept_bindings.is_empty();
+    row.settle(resent);
     // The client's bytes are not read again: the parsed request and the
     // captured content are what the answer keeps.
     drop(body_bytes);
-    let mut meta = RequestMeta {
-        request_id,
-        user_id: ctx.user.user_id,
-        tenant_id: ctx.user.tenant_id,
-        workspace_id: ctx.user.workspace_id,
-        // What a request over its limit uses is not counted against the limit
-        // (`rate_limit::admit_llm`); its cost still is, against every budget.
-        tpm_capped: err_ctx.over_limit_admitted.is_none() && {
-            let ws = &ctx.user.rate_limit;
-            (!ws.exempt && ws.tokens_per_minute > 0)
-                || ctx
-                    .user
-                    .user_rate_override
-                    .as_ref()
-                    .is_some_and(|o| !o.exempt && o.tokens_per_minute > 0)
-        },
-        rate_override: ctx.user.user_rate_override.is_some(),
-        key_budget_capped: ctx.user.key_budget.is_some(),
-        tenant_budget_capped: ctx.user.tenant_budget.is_some(),
-        key_id: ctx.user.key_id,
-        provenance: ctx.user.provenance,
-        app_id: attr.app_id,
-        // Hash the raw `X-Session-Id` into the gateway session UUID — the same
-        // form the MCP and A2A handlers store — so `gateway_audit.session_id`
-        // correlates across protocols. The raw header stays available above for
-        // the consumers that hash it themselves (the session detector).
-        session_id: attr
-            .session_id
-            .as_deref()
-            .map(|sid| content::session_id_from_client(sid, ctx.user.tenant_id, ctx.user.user_id)),
-        user_agent: attr.user_agent,
-        detection_method: attr.detection_method,
-        client_ip: attr.client_ip,
-        end_user: attr.end_user,
-        end_user_groups: attr.end_user_groups,
-        model_requested,
-        model_used: actual_target.model.clone(),
-        provider: actual_target.provider.clone(),
-        api_version: client_api_version,
-        is_streaming,
-        badges,
-        program_outcomes: std::mem::take(&mut program_outcomes),
-        flags,
-        content: content_meta,
-        request_memory: Some(request_memory::shared(body_hold, over_limit_hold)),
-        request_started_at,
-        estimated_input_tokens,
-        upstream_server_id: actual_target.upstream_server_id.clone(),
-        // A cache hit made no upstream call, so no endpoint answered it.
-        endpoint_id: actual_target.endpoint_id.filter(|_| cache_hit.is_none()),
-        endpoint_url: actual_target.endpoint_id.filter(|_| cache_hit.is_none()).map(|_| actual_target.url.clone()),
-        upstream_model_id: actual_target.upstream_model_id.clone(),
-        pricing: actual_target.pricing.clone(),
-        embedding_cost: cache_ctx.as_ref().map_or(0.0, |c| c.embedding_cost),
-        embedding_priced: cache_ctx.as_ref().is_none_or(|c| c.embedding_priced),
-        embedding_tokens: cache_ctx.as_ref().map_or(0, |c| c.embedding_tokens),
-        cache_audit: cache_ctx.as_ref().map(|c| c.audit()),
-        queue_wait_ms: queue_wait.as_millis() as u64,
-        pool_wait_ms: pool_wait.as_millis() as u64,
-        moved_on_from,
-        qos_class_id: qos_class.as_ref().map(|c| c.id),
-        gate_permit: gate_permit.take().map(Arc::new),
-        serving: serving.clone(),
-        outcome: outcome::OutcomeCell::current(),
-        intercept_bindings,
-        withheld_tools,
-    };
 
     tracing::info!(
         request_id = %request_id,
@@ -2520,6 +2594,12 @@ async fn proxy_handler_inner(
     // `cache_hit` badge instead. RPM already counted at admission: a request
     // was served either way.
     if let Some(entry) = cache_hit {
+        // Nothing was forwarded, so the row is this path's to write.
+        let mut meta = row.into_meta();
+        meta.model_used.clone_from(&actual_target.model);
+        meta.provider.clone_from(&actual_target.provider);
+        meta.upstream_server_id.clone_from(&actual_target.upstream_server_id);
+        meta.upstream_model_id.clone_from(&actual_target.upstream_model_id);
         meta.pricing = crate::pricing::Rates::free();
         meta.tpm_capped = false;
         let served = crate::pipeline::response_pipeline::serve_cached_response(
@@ -2547,8 +2627,10 @@ async fn proxy_handler_inner(
 
     // Every miss either returned above or carries a response.
     let Some(upstream_response) = upstream_response else {
+        row.hand_over();
         return Err(AppError::Internal("no upstream response to forward".into()));
     };
+    let serving = row.serving.clone();
 
     // Clone stats ref before state is moved into pipeline.
     let stats = state.proxy_stats.clone();
@@ -2558,7 +2640,7 @@ async fn proxy_handler_inner(
     // the actual target (post-failover) so subsequent rounds re-issue against
     // the same upstream the first round landed on. Both streaming and
     // non-streaming paths engage the agent loop when bindings are present.
-    let forward = if !meta.intercept_bindings.is_empty() {
+    let forward = if resent {
         Some(crate::pipeline::response_pipeline::SubstitutionForward {
             http_client: state.http_client.clone(),
             url: actual_target.url.clone(),
@@ -2616,7 +2698,7 @@ async fn proxy_handler_inner(
     };
 
     let pipeline = crate::pipeline::response_pipeline::ResponsePipeline {
-        meta,
+        meta: row,
         state,
         tenant_config: ctx.config.clone(),
         upstream_api_version,
@@ -2627,6 +2709,7 @@ async fn proxy_handler_inner(
         upstream_chat_cap_field: actual_target.chat_cap_field(),
         upstream_facts: actual_target.translation_facts(),
         upstream_transport: actual_target.transport,
+        client_credential: fwd_auth.is_some() && !actual_target.has_stored_credential,
         context_window: actual_target.context_window,
         max_output_tokens: max_out,
         client_context_window: actual_target.client_context_window,
@@ -3670,7 +3753,7 @@ mod attempted_upstream_tests {
         log.begin();
         log.refused(&replica_1, "shed", ms(5));
         log.begin();
-        assert_eq!(recorded(&log.into_moved_on_from()), [(Some(a), None, "refused", "shed", None, 5)]);
+        assert_eq!(recorded(log.moved_on_from()), [(Some(a), None, "refused", "shed", None, 5)]);
 
         // Served first time: nothing moved on from.
         let mut log = super::AttemptLog::default();
@@ -3722,6 +3805,17 @@ mod replica_signal_tests {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn the_guardrail_header_counts_what_was_withheld_and_names_each_reason_once() {
+        use crate::guardrail::Withheld::{Injection, Unavailable};
+        assert_eq!(withheld_header(&[]), None);
+        assert_eq!(withheld_header(&[Injection]).unwrap(), "withheld=1; reasons=injection");
+        assert_eq!(
+            withheld_header(&[Injection, Unavailable, Injection]).unwrap(),
+            "withheld=3; reasons=injection,classifier_unavailable"
+        );
+    }
+
     /// The active-streams gauge counts a stream for as long as its body is
     /// being sent — not only until the handler returns at the headers.
     #[tokio::test]
@@ -3845,6 +3939,8 @@ pub(crate) mod tests {
             serving: None,
             outcome: None,
             estimated_input_tokens: 0,
+            chargeable_input_tokens: 0,
+            recorded: false,
             upstream_server_id: None,
             endpoint_id: None,
             endpoint_url: None,

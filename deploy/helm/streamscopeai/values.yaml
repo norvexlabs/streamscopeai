@@ -227,6 +227,14 @@ adminApi:
   # overwriting whatever the caller sent — nothing in-cluster can tell an
   # overwritten header from a forged one. headerAuthTenantSlug still wins.
   headerAuthTrustTenantHeader: false
+  # Addresses organisations may be administered from (console sign-in and
+  # sessions, the admin API): IPv4 and IPv6 addresses and CIDR prefixes,
+  # separated by commas. The portal, the gateway and the CLI are never limited.
+  # The default is every address. The Ingress controller must pass the client's
+  # address on (with a cloud load balancer, often externalTrafficPolicy: Local).
+  adminAllow: "0.0.0.0/0, ::/0"
+  # The same for the platform administration (the system tenant).
+  systemAllow: "0.0.0.0/0, ::/0"
   rustLog: "streamscope_admin=info"
   extraEnv: []
   # Tokio worker threads. No CPU limit is set below (CPU limits cause CFS

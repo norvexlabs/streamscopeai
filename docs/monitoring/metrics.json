@@ -203,7 +203,8 @@
             "upstream_error",
             "upstream_timeout",
             "upstream_unreachable",
-            "tool_error"
+            "tool_error",
+            "guardrail_unavailable"
           ]
         }
       ],
@@ -329,11 +330,32 @@
       "canonical": "OTel GenAI: gen_ai.server.request.duration minus the upstream call",
       "category": "request_lifecycle",
       "dashboard_omitted": null,
-      "help": "Gateway processing overhead (auth + transforms + routing), excluding the upstream call.",
+      "help": "Gateway processing overhead (auth + transforms + routing), excluding the upstream call and the guardrail classifier's.",
       "labels": [],
       "name": "streamscope_proxy_overhead_seconds",
       "presence": "always",
       "samples": "every",
+      "service": "proxy",
+      "type": "histogram",
+      "unit": "seconds"
+    },
+    {
+      "canonical": "gateway-specific",
+      "category": "request_lifecycle",
+      "dashboard_omitted": null,
+      "help": "Time a model request was held while the prompt-injection classifier read its new messages, before it was forwarded, by whether the classifier read all it was sent. Not part of proxy_overhead_seconds.",
+      "labels": [
+        {
+          "name": "outcome",
+          "values": [
+            "read",
+            "unread"
+          ]
+        }
+      ],
+      "name": "streamscope_proxy_guardrail_scan_seconds",
+      "presence": "always",
+      "samples": "on_use",
       "service": "proxy",
       "type": "histogram",
       "unit": "seconds"

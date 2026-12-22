@@ -360,12 +360,12 @@
   <!-- Only a row that offers the toggle shows its sub-agents: below the depth
        cap a session open elsewhere (a link cycle) renders nothing more. -->
   {#if canExpand(nested, depth, session.links?.sub_agents) && session.session_id in expanded}
-    {@const children = expanded[session.session_id]}
+    {const children = $derived(expanded[session.session_id])}
     <div class="ml-6 border-l-2 border-l-(--accent)/40 bg-(--bg-secondary) divide-y divide-(--border) border-t border-t-(--border)">
       {#if children === null}
         <p class="px-6 py-2 text-xs text-(--text-secondary)">{m.browse_subagents_loading()}</p>
       {:else}
-        {@const more = unlisted(session.links?.sub_agents, children.length)}
+        {const more = $derived(unlisted(session.links?.sub_agents, children.length))}
         {#each children as child (child.session_id)}
           {@render branch(child, depth + 1)}
         {/each}

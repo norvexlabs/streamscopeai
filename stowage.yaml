@@ -178,6 +178,8 @@ inputs:
   - { key: HEADER_AUTH_TENANT_SLUG,         prompt: "Header auth: tenant slug", advanced: true, shapes: [docker, kairos] }
   - { key: HEADER_AUTH_TRUST_TENANT_HEADER, prompt: "Header auth: trust X-Tenant-Slug", advanced: true, shapes: [docker, kairos] }
   - { key: ALLOW_OIDC_CLAIM_EXCHANGE,       prompt: "Allow OIDC claim exchange", advanced: true, shapes: [docker, kairos] }
+  - { key: ADMIN_ALLOW,           prompt: "Addresses allowed to administer organisations (IPs and CIDRs; default: any)", advanced: true, shapes: [docker, kairos] }
+  - { key: SYSTEM_ALLOW,          prompt: "Addresses allowed to administer the platform (IPs and CIDRs; default: any)", advanced: true, shapes: [docker, kairos] }
   - { key: API_DOCS_PUBLIC,                 prompt: "Serve the API docs publicly", advanced: true, shapes: [docker, kairos] }
   - { key: PROXY_CORS_ORIGIN,     prompt: "Gateway CORS origins (empty: any)", advanced: true, shapes: [docker, kairos] }
   - { key: RUST_LOG,              prompt: "Log filter", advanced: true, shapes: [docker, kairos] }

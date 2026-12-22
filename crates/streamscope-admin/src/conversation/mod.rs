@@ -266,7 +266,7 @@ pub enum ConversationEvent {
         /// as `blocked` — a cold-path payload kept out-of-line.
         #[serde(skip_serializing_if = "Option::is_none")]
         intercepted: Option<Box<InterceptionInfo>>,
-        /// Per-argument rewrites applied by policy rules or Rhai transforms.
+        /// Per-argument rewrites applied by policy rules or transform scripts.
         /// The proxy does not populate this today — the field exists so the
         /// UI can render transform-driven arg diffs once the pipeline captures
         /// them. Empty / absent means the arguments are unchanged.

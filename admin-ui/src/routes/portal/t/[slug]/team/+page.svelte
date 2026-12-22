@@ -515,7 +515,7 @@
         </thead>
         <tbody>
           {#each filteredMembers as m (m.user_id)}
-            {@const usage = usageByUser[m.user_id]}
+            {const usage = $derived(usageByUser[m.user_id])}
             <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
               <td class="px-6 py-3 text-(--text-primary)">
                 {m.display_name || m.email}
@@ -540,10 +540,14 @@
                 <td colspan="7" class="px-6 py-4">
                   <div class="flex items-center justify-between mb-3">
                     <span class="text-xs font-semibold text-(--text-secondary) uppercase tracking-wider">{msg.portal_team_keys_in({ ws: activeMembership.name })}</span>
-                    <button
-                      onclick={() => showMint = true}
-                      class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors"
-                    >{msg.portal_team_mint_for_button({ email: m.email })}</button>
+                    {#if m.is_service_account}
+                      <span class="text-xs text-(--text-secondary)">{msg.portal_team_service_account_keys()}</span>
+                    {:else}
+                      <button
+                        onclick={() => showMint = true}
+                        class="px-3 py-1.5 bg-(--accent) hover:bg-(--accent-hover) rounded-lg text-(--accent-fg) text-xs font-medium transition-colors"
+                      >{msg.portal_team_mint_for_button({ email: m.email })}</button>
+                    {/if}
                   </div>
                   {#if keysLoading}
                     <div class="py-4 text-center text-xs text-(--text-secondary)">{msg.portal_team_loading()}</div>
@@ -588,7 +592,7 @@
   </div>
 
   {#if limits}
-    {@const l = limits}
+    {const l = $derived(limits)}
     <div class="mt-6 bg-(--bg-card) rounded-xl border border-(--border)" data-testid="team-limits">
       <div class="px-6 py-4 border-b border-(--border) space-y-1">
         <h2 class="text-sm font-semibold text-(--text-primary)">{msg.portal_team_limits()}</h2>
@@ -621,7 +625,7 @@
         {:else}
           <div class="space-y-1.5">
             {#each exceptions as ex (ex.user_id)}
-              {@const dir = exceptionDirections(ex, l.member_defaults)}
+              {const dir = $derived(exceptionDirections(ex, l.member_defaults))}
               <div class="flex items-center justify-between gap-3 px-3 py-2 rounded-lg border border-(--border)">
                 <span class="flex items-center gap-2 min-w-0">
                   <span class="text-sm text-(--text-primary) truncate">{memberEmail(ex.user_id)}</span>

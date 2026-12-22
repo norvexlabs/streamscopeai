@@ -348,6 +348,22 @@ pub(crate) fn multipart_field(body: &[u8], content_type: &str, field: &str) -> O
         .filter(|v| !v.is_empty())
 }
 
+/// The contents of every part that any reading an upstream applies could take
+/// for `field` (every reading settles on it, or the readings disagree), in
+/// body order — for a measurement that errs toward the budget by taking the
+/// largest. `None` when the body is not a readable multipart form or no part
+/// could be `field`.
+pub(crate) fn multipart_candidates<'a>(body: &'a [u8], content_type: &str, field: &str) -> Option<Vec<&'a [u8]>> {
+    let boundary = multipart_boundary(content_type).ok()?;
+    let (_, parts, _) = split_multipart(body, &boundary)?;
+    let candidates: Vec<&[u8]> = parts
+        .into_iter()
+        .filter(|p| p.settles_on(field) != Some(false))
+        .map(|p| &p.raw[p.content_start..])
+        .collect();
+    (!candidates.is_empty()).then_some(candidates)
+}
+
 /// RFC 2046 `boundary`: 1 to 70 of its characters, not ending in a space. A
 /// boundary outside it (a lossy-decoded `boundary*`, a stray quote) could be
 /// split differently by an upstream, so it is refused rather than read.

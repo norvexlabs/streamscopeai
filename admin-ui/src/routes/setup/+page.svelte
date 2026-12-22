@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { enhance } from '$app/forms';
   import '../../app.css';
   import BrandHeader from '#lib/components/BrandHeader.svelte';
@@ -26,13 +27,13 @@
 
       <form
         method="POST"
-        use:enhance={() => {
+        {@attach fromAction(enhance, () => () => {
           loading = true;
           return async ({ update }) => {
             loading = false;
             await update();
           };
-        }}
+        })}
       >
         <div class="space-y-4">
           <div>

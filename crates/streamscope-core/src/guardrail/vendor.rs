@@ -22,8 +22,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
-use super::classifier::{BatchRead, ClassifierConfig, GuardrailCategory, GuardrailDetector, GuardrailError, Verdict};
-use super::discovery::WindowPlan;
+use super::classifier::{BatchRead, ClassifierConfig, GuardrailCategory, GuardrailDetector, GuardrailError, Verdict, WindowPlan};
 use super::settings::ClassifierProtocol;
 use super::vendor_credential::{Opened, VendorSecret};
 
@@ -45,7 +44,7 @@ const ROUND_MS: u64 = 25_000;
 /// publish none that a few KB approach), one per call.
 pub(crate) fn plan(protocol: ClassifierProtocol) -> WindowPlan {
     let (window_bytes, per_call) = match protocol {
-        ClassifierProtocol::HfTextClassification | ClassifierProtocol::OpenaiModerations => return WindowPlan::LEGACY,
+        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => return WindowPlan::MODERATIONS,
         ClassifierProtocol::LakeraGuard | ClassifierProtocol::AwsBedrockGuardrails => (8 * 1024, 1),
         // Each window goes as both the prompt and a document (at most 10,000
         // characters each, however they are counted).
@@ -56,10 +55,7 @@ pub(crate) fn plan(protocol: ClassifierProtocol) -> WindowPlan {
         window_bytes,
         overlap_bytes: window_bytes / 10,
         max_request_windows: per_call,
-        request_tokens: None,
-        round_tokens: None,
         round_ms: Some(ROUND_MS),
-        token_limit: None,
     }
 }
 
@@ -83,7 +79,7 @@ pub fn check_url(protocol: ClassifierProtocol, url: &str) -> Result<(), &'static
     }
     let path = u.path();
     let ok = match protocol {
-        ClassifierProtocol::HfTextClassification | ClassifierProtocol::OpenaiModerations => true,
+        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => true,
         ClassifierProtocol::LakeraGuard => path.ends_with("/v2/guard"),
         ClassifierProtocol::AzurePromptShields => path == "/" || path.is_empty(),
         ClassifierProtocol::GoogleModelArmor => {
@@ -257,18 +253,18 @@ impl VendorClassifier {
 
     async fn call(&self, windows: &[&str], round: tokio::time::Instant) -> Result<Vec<Verdict>, CallFailure> {
         let timeout_ms = self.cfg.timeout_ms.max(1);
-        let own = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let own = self.cfg.deadline;
         let (deadline, round_binds) = if round < own { (round, true) } else { (own, false) };
-        // A Google access token is minted under the round's deadline, not the
-        // call's: a mint cut short by a short timeout would be dropped before
-        // it is cached, and every later call would start it again.
+        let expired = || {
+            if round_binds { CallFailure::RoundOver } else { CallFailure::Other(GuardrailError::Timeout(timeout_ms)) }
+        };
         let token = match &self.opened.secret {
             VendorSecret::ServiceAccount { document, .. } => {
-                match tokio::time::timeout_at(round, crate::proxy::google_sa::access_token(document)).await {
-                    Err(_) => return Err(CallFailure::RoundOver),
+                match tokio::time::timeout_at(deadline, google_token(document)).await {
+                    Err(_) => return Err(expired()),
                     Ok(Ok(token)) => Some(token),
-                    Ok(Err(f)) if f.is_declined() => return Err(GuardrailError::CredentialRefused(401).into()),
-                    Ok(Err(_)) => {
+                    Ok(Err(NoToken::Declined)) => return Err(GuardrailError::CredentialRefused(401).into()),
+                    Ok(Err(NoToken::Failed)) => {
                         return Err(GuardrailError::Transport("no Google access token could be obtained".to_string()).into());
                     }
                 }
@@ -313,10 +309,52 @@ impl VendorClassifier {
         };
         match tokio::time::timeout_at(deadline, attempt).await {
             Ok(r) => r,
-            Err(_) if round_binds => Err(CallFailure::RoundOver),
-            Err(_) => Err(CallFailure::Other(GuardrailError::Timeout(timeout_ms))),
+            Err(_) => Err(expired()),
         }
     }
+}
+
+/// Why [`google_token`] gave none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoToken {
+    Declined,
+    Failed,
+}
+
+type Mint = futures::future::Shared<futures::future::BoxFuture<'static, Result<String, NoToken>>>;
+
+/// The token requests under way, by credential.
+static ASKED: std::sync::LazyLock<Mutex<std::collections::HashMap<[u8; 32], Mint>>> = std::sync::LazyLock::new(Mutex::default);
+
+/// The access token of a service-account `document`. It is asked for in a task
+/// of its own that every scan of the credential waits on together: a scan
+/// stops waiting at its deadline, the task goes on and its token is cached.
+/// Invariant: at most one task per credential, removed when it ends.
+async fn google_token(document: &str) -> Result<String, NoToken> {
+    use futures::FutureExt;
+    struct Ended([u8; 32]);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            ASKED.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+        }
+    }
+    let key: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(document.as_bytes()).into();
+    let mint = ASKED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(key)
+        .or_insert_with(|| {
+            let document = document.to_string();
+            let task = tokio::spawn(async move {
+                let _ended = Ended(key);
+                crate::proxy::google_sa::access_token(&document)
+                    .await
+                    .map_err(|f| if f.is_declined() { NoToken::Declined } else { NoToken::Failed })
+            });
+            async move { task.await.unwrap_or(Err(NoToken::Failed)) }.boxed().shared()
+        })
+        .clone();
+    mint.await
 }
 
 /// A non-2xx answer: a credential refused, a text refused as too long, or a
@@ -345,7 +383,7 @@ fn parse(protocol: ClassifierProtocol, v: &Value, n: usize) -> Result<Vec<Verdic
         ClassifierProtocol::AzurePromptShields => parse_azure(v, n).map(|x| vec![x]),
         ClassifierProtocol::GoogleModelArmor => parse_model_armor(v).map(|x| vec![x]),
         ClassifierProtocol::AwsBedrockGuardrails => parse_bedrock(v).map(|x| vec![x]),
-        ClassifierProtocol::HfTextClassification | ClassifierProtocol::OpenaiModerations => {
+        ClassifierProtocol::GuardrailCheck | ClassifierProtocol::OpenaiModerations => {
             Err(GuardrailError::Parse("not a hosted classifier protocol".to_string()))
         }
     }
@@ -488,7 +526,6 @@ impl GuardrailDetector for VendorClassifier {
     fn classify_batch<'a>(
         &'a self,
         inputs: &'a [&'a str],
-        _tokens: &'a [usize],
     ) -> Pin<Box<dyn std::future::Future<Output = BatchRead> + Send + 'a>> {
         Box::pin(async move {
             let round = tokio::time::Instant::now() + Duration::from_millis(self.plan.round_ms.unwrap_or(ROUND_MS));
@@ -520,10 +557,6 @@ impl GuardrailDetector for VendorClassifier {
 
     fn window_plan(&self) -> WindowPlan {
         self.plan
-    }
-
-    fn timeout_ms(&self) -> u64 {
-        self.cfg.timeout_ms
     }
 }
 
@@ -558,7 +591,7 @@ mod tests {
             assert!(check_url(p, bad).is_err(), "{bad}");
         }
         // The self-hosted protocols are not constrained here.
-        assert_eq!(check_url(HfTextClassification, "http://10.0.0.1:8000"), Ok(()));
+        assert_eq!(check_url(GuardrailCheck, "http://10.0.0.1:8000"), Ok(()));
     }
 
     #[test]
@@ -657,16 +690,28 @@ mod tests {
         assert!(matches!(refusal(GoogleModelArmor, 503, b""), CallFailure::Other(GuardrailError::Transport(_))));
     }
 
+    /// Every scan waiting for one credential's token shares one task, which
+    /// leaves nothing behind when it ends, in failure too.
+    #[tokio::test]
+    async fn one_credential_has_one_token_request_at_a_time() {
+        let calls = (0..50).map(|_| google_token("not a service account"));
+        let answers = futures::future::join_all(calls).await;
+        assert!(answers.iter().all(|a| *a == Err(NoToken::Failed)));
+        let key: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(b"not a service account").into();
+        assert!(!ASKED.lock().unwrap().contains_key(&key), "a failure is asked again, not remembered");
+    }
+
     fn classifier(protocol: ClassifierProtocol, url: &str, secret: VendorSecret) -> VendorClassifier {
         let cfg = ClassifierConfig {
             url: url.to_string(),
             protocol,
-            positive_label: String::new(),
             threshold: 0.9,
             timeout_ms: 500,
+            deadline: crate::guardrail::scan_deadline(500),
             max_windows: 4,
             max_windows_content: 16,
             credential: Default::default(),
+            unreadable: false,
         };
         VendorClassifier::new(reqwest::Client::new(), cfg, Opened { secret, fingerprint: [0; 32] })
     }
@@ -706,7 +751,6 @@ mod tests {
     fn each_vendor_window_fits_its_documented_limit() {
         let p = plan(ClassifierProtocol::AzurePromptShields);
         assert!(p.window_bytes <= 10_000, "the prompt and the documents each take 10,000 characters");
-        assert_eq!(p.token_limit, None, "a vendor is never asked to count tokens");
         for v in [ClassifierProtocol::LakeraGuard, ClassifierProtocol::AzurePromptShields, ClassifierProtocol::GoogleModelArmor, ClassifierProtocol::AwsBedrockGuardrails] {
             assert_eq!(plan(v).max_request_windows, 1, "{v:?} answers one verdict a call");
         }

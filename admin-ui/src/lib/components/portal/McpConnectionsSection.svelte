@@ -155,8 +155,8 @@
   {:else}
     <div class="space-y-2" data-testid="connections-list">
       {#each items as it (it.upstream_server_id)}
-        {@const plan = connectionPlan(it)}
-        {@const badge = STATE_BADGE[plan.state]}
+        {const plan = $derived(connectionPlan(it))}
+        {const badge = $derived(STATE_BADGE[plan.state])}
         <div
           data-testid="connection-row"
           data-upstream-id={it.upstream_server_id}
@@ -215,7 +215,7 @@
               >{plan.primary === 'values' ? m.portal_mcp_action_enter_values() : m.portal_mcp_inputs_edit()}</button>
             {/if}
             {#if hasOauth(it)}
-              {@const isPrimary = plan.primary === 'sign_in' || plan.primary === 'reconnect'}
+              {const isPrimary = $derived(plan.primary === 'sign_in' || plan.primary === 'reconnect')}
               {#if it.signed_in || it.status === 'expired'}
                 <button
                   data-testid="reconnect-button"

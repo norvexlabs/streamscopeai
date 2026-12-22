@@ -58,7 +58,7 @@ moka = { workspace = true }
 dashmap = { workspace = true }
 
 # Scripting
-rhai = { workspace = true }
+streamscope-sandbox = { path = "../streamscope-sandbox" }
 regex = { workspace = true }
 
 # Shell tokeniser for tool-risk-rule shell normaliser

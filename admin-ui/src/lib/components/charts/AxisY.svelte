@@ -23,7 +23,7 @@
 
 <g class="axis y-axis">
   {#each tickValues as tick (tick)}
-    {@const y = k.yScale(tick)}
+    {const y = $derived(k.yScale(tick))}
     <g transform="translate(0, {y})">
       <!-- Grid line -->
       <line

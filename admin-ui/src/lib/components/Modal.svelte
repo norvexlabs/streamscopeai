@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { fromAction } from 'svelte/attachments';
   import { focusTrap } from '#lib/actions/focusTrap.js';
   import Icon from '#lib/components/Icon.svelte';
 
@@ -63,12 +64,12 @@
     onkeydown={handleKeydown}
   >
     <div
-      class="bg-(--bg-secondary) border border-(--border) rounded-xl w-full {maxWidth} max-h-[90vh] flex flex-col shadow-(--shadow-pop)"
+      class="bg-(--bg-secondary) border border-(--border) rounded-xl w-full {maxWidth} max-h-[90vh] animate-dialog-in flex flex-col shadow-(--shadow-pop)"
       role="dialog"
       aria-modal="true"
       aria-label={title}
       tabindex="-1"
-      use:focusTrap={{ autoFocus }}
+      {@attach fromAction(focusTrap, () => ({ autoFocus }))}
     >
       <div class="flex items-center justify-between p-6 pb-4 shrink-0">
         <h3 class="text-lg font-semibold text-(--text-primary)">{title}</h3>
@@ -79,7 +80,7 @@
       <!-- The bottom padding is not conditional on the footer: without it the
            last control sits flush on the footer's divider, and in a scrolling
            body there is nothing below the final row at all. -->
-      <div class="overflow-y-auto px-6 pb-6">
+      <div class="overflow-y-auto overscroll-contain px-6 pb-6">
         {@render children()}
       </div>
       {#if footer}

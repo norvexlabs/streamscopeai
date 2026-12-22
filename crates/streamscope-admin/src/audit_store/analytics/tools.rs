@@ -599,7 +599,7 @@ impl ToolCallTurns {
         let gateway_window = window_sql(&["g.timestamp"], lo, hi);
         let next_window = window_sql(&["nxt_a.timestamp"], lo, hi);
         let turn_window = window_sql(&["ct.timestamp"], lo, hi);
-        let answer = crate::audit_store::trace::answer_laterals(Some((lo, hi)));
+        let answer = crate::audit_store::trace::answer_laterals(Some((lo, hi)), None);
         let resolved_window = window_sql(&["r.timestamp"], lo, hi);
         // The typed App filter, as the MCP and web arms match it.
         if let Some(app) = app_id {
@@ -1103,6 +1103,20 @@ pub(crate) async fn cross_attention(
                 ApiError::internal("database query failed")
             })?;
 
+    // The keys whose maker left: the set the Keys page's "Maker has left" status
+    // lists. Like an expiry, no traffic of a workspace.
+    let keys_of_left_makers: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*)::bigint FROM ({}) left_keys",
+        crate::key_maker::keys_of_left_makers()
+    )))
+    .bind(tenant_id)
+    .fetch_one(db.conn())
+    .await
+    .map_err(|e| {
+        tracing::error!("cross attention left key makers: {e}");
+        ApiError::internal("database query failed")
+    })?;
+
     // 4. Errors — any gateway_audit row with a populated error_category in
     //    the window, regardless of HTTP status. Covers upstream errors, auth
     //    failures (MCP-side only — LLM 401s bypass audit pre-tenant-context),
@@ -1277,6 +1291,7 @@ pub(crate) async fn cross_attention(
             lt_24h: expiring.2.unwrap_or(0),
             lt_7d: expiring.3.unwrap_or(0),
         },
+        keys_of_left_makers,
         errors: AttentionErrors {
             total: errors_total,
             top_error_category: errors.1,

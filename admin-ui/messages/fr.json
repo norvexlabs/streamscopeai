@@ -330,6 +330,7 @@
   "login_email_placeholder": "you@company.com",
   "login_error_no_console_access": "Ce compte n'a pas accès à la console d'administration. Essayez un autre compte ou connectez-vous plutôt au portail.",
   "login_error_no_portal_access": "Ce compte n'a pas accès au portail. Essayez un autre compte.",
+  "login_error_address_refused": "La console d'administration n'est pas accessible depuis votre adresse réseau. Connectez-vous depuis un réseau autorisé ou contactez votre administrateur.",
   "login_error_email_missing": "Votre fournisseur d'identité n'a pas transmis d'adresse e-mail utilisable pour ce compte. Demandez à votre administrateur de vérifier le mappage des revendications de connexion.",
   "login_error_email_unverified": "Votre fournisseur d'identité n'a pas confirmé l'adresse e-mail de ce compte ; elle ne peut donc pas servir à la connexion. Contactez votre administrateur.",
   "login_error_idp_refused": "Votre fournisseur d'identité a refusé la connexion. Réessayez, ou demandez à votre administrateur de vérifier la configuration du fournisseur.",
@@ -742,6 +743,7 @@
   "portal_team_member_default": "Chaque membre — par défaut",
   "portal_team_members": "Membres",
   "portal_team_mint_for": "Générer une clé pour {email}",
+  "portal_team_service_account_keys": "Un administrateur crée les clés de passerelle d'un compte de service.",
   "portal_team_mint_for_button": "+ Générer une clé pour {email}",
   "portal_team_my_workspaces": "Mes espaces de travail",
   "portal_team_no_exceptions": "Aucune exception — chaque membre est sur la valeur par défaut.",
@@ -1201,6 +1203,7 @@
   "badge_help_over_limit_admitted": "L'appelant avait dépassé une limite de débit. Le modèle avait une capacité libre que personne sous sa limite ne demandait : la requête a quand même été servie.",
   "badge_help_spilled": "La requête a été servie par une autre réplique du même serveur que celle prévue, occupée ou indisponible.",
   "badge_help_unpriced": "Aucun prix n'est connu pour ce que cette requête a consommé, ou sa devise n'a pas de taux de conversion : son coût s'affiche à zéro — pas gratuit, et aucun budget ne s'y applique. Fixez le prix du modèle chez son fournisseur (ou liez-le au catalogue), et un taux pour sa devise.",
+  "badge_help_cost_estimated": "Le fournisseur n'a indiqué aucun décompte de ce que cette requête a consommé : le client est parti avant ce décompte, ou la réponse ne portait aucune mesure sur laquelle le modèle est tarifé. Le coût affiché est une estimation de la passerelle, imputée aux budgets pour qu'ils avancent quand même. Les nombres de jetons et d'unités restent ceux que le fournisseur a comptés.",
   "badge_help_tool_loop": "L'agent a répété les mêmes appels d'outil plusieurs fois de suite. La ligne indique si la passerelle l'a seulement noté, a relancé l'agent ou l'a arrêté.",
   "badge_help_upstream_adapted": "La requête a été adaptée au dialecte de l'API du fournisseur ; ce qui a été réécrit, et ce qui n'a pas pu être porté, est indiqué sur la ligne.",
   "badge_help_web_blocked": "Une recherche ou une lecture web a été bloquée par la politique d'outils.",
@@ -1309,5 +1312,11 @@
   "browse_runs_col_last": "dernière requête",
   "browse_runs_show_sessions": "Afficher les sessions de l’exécution",
   "browse_runs_hide_sessions": "Masquer les sessions de l’exécution",
-  "browse_runs_outside_hint": "Les requêtes envoyées sans ssai run, ou avec --sandbox off, n’appartiennent à aucune exécution. Les ouvrir dans la liste des requêtes."
+  "browse_runs_outside_hint": "Les requêtes envoyées sans ssai run, ou avec --sandbox off, n’appartiennent à aucune exécution. Les ouvrir dans la liste des requêtes.",
+  "error_page_not_found_title": "Page introuvable",
+  "error_page_not_found_body": "Cette page n'existe pas ou a été déplacée. Vérifiez l'adresse, ou repartez de la page d'accueil.",
+  "error_page_failed_title": "Cette page n'a pas pu s'afficher",
+  "error_page_failed_body": "Un problème est survenu à l'ouverture de la page. Réessayez dans un instant. Si le problème persiste, prévenez votre administrateur.",
+  "error_page_retry": "Réessayer",
+  "error_page_home": "Aller à la page d'accueil"
 }

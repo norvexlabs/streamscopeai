@@ -66,7 +66,7 @@ async fn provision_inline_ai_for_conn(tenant_id: uuid::Uuid, conn: &mut Scoped) 
     // Ensure the managed key exists in the Inline AI workspace. No-ops when a
     // key with a stored plaintext is already present; a missing Inline AI
     // workspace (pre-seed) is logged and retried on the next provisioning pass.
-    if let Err(e) = provision_inline_ai_key(conn).await {
+    if let Err(e) = provision_inline_ai_key(conn, &Default::default()).await {
         tracing::warn!(%tenant_id, "provision inline-ai key: {e}");
         return false;
     }
@@ -83,7 +83,7 @@ async fn provision_inline_ai_for_conn(tenant_id: uuid::Uuid, conn: &mut Scoped) 
 ///   `system_settings` (`inline_ai_api_key`).
 /// - If a key exists with its plaintext present: no-op.
 /// - If a key exists but the plaintext is missing: revokes it and recreates.
-pub async fn provision_inline_ai_key(conn: &mut Scoped) -> Result<(), String> {
+pub(crate) async fn provision_inline_ai_key(conn: &mut Scoped, maker: &crate::key_maker::Maker) -> Result<(), String> {
     // Find the inline-AI service account.
     let Some((user_id,)): Option<(uuid::Uuid,)> =
         sqlx::query_as("SELECT id FROM users WHERE email = $1")
@@ -168,8 +168,8 @@ pub async fn provision_inline_ai_key(conn: &mut Scoped) -> Result<(), String> {
     let key_prefix = &virtual_key[..std::cmp::min(12, virtual_key.len())];
 
     sqlx::query(
-        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, name, key_hash, key_prefix, forward_auth, minted_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, true, 'admin')",
+        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, name, key_hash, key_prefix, forward_auth, minted_by, minted_by_id, minted_by_email) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $10)",
     )
     .bind(uuid::Uuid::new_v4())
     .bind(tenant_id)
@@ -178,6 +178,9 @@ pub async fn provision_inline_ai_key(conn: &mut Scoped) -> Result<(), String> {
     .bind("inline-ai-key")
     .bind(&key_hash)
     .bind(key_prefix)
+    .bind(&maker.kind)
+    .bind(maker.id)
+    .bind(&maker.email)
     .execute(&mut *conn)
     .await
     .map_err(|e| format!("create inline-ai key: {e}"))?;

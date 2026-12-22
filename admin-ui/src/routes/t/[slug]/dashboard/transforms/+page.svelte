@@ -41,7 +41,7 @@
   async function loadFailMode() {
     const { data } = await adminApi.GET('/api/v1/admin/settings');
     if (data) {
-      failMode = extractSettings(data).rhai_fail_mode === 'closed' ? 'closed' : 'open';
+      failMode = extractSettings(data).script_fail_mode === 'closed' ? 'closed' : 'open';
     }
   }
 

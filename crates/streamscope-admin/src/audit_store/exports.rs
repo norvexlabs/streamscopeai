@@ -45,15 +45,16 @@ pub(crate) async fn sessions(conn: &mut Scoped, ids: &[Uuid]) -> sqlx::Result<Ve
 /// The conversation a call made at `at` under the client session `client` is
 /// shown in: the one under way then, half an hour around it, as a session's
 /// replay reads its calls. The latest when several were.
-pub(crate) async fn conversation_at(conn: &mut Scoped, client: Uuid, at: DateTime<Utc>) -> sqlx::Result<Option<ExportSession>> {
+pub(crate) async fn conversation_at(conn: &mut Scoped, client: Uuid, at: DateTime<Utc>, workspace: Uuid) -> sqlx::Result<Option<ExportSession>> {
     sqlx::query_as(concat!(
         export_session!(),
-        "WHERE s.correlation_id = $1 AND s.turn_count > 0 \
+        "WHERE s.correlation_id = $1 AND s.turn_count > 0 AND s.workspace_id = $3 \
            AND s.created_at <= $2 + INTERVAL '30 minutes' AND s.updated_at >= $2 - INTERVAL '30 minutes' \
          ORDER BY s.updated_at DESC LIMIT 1"
     ))
     .bind(client)
     .bind(at)
+    .bind(workspace)
     .fetch_optional(&mut *conn)
     .await
 }
@@ -201,23 +202,38 @@ pub(crate) async fn detections(conn: &mut Scoped, sessions: &[Uuid], since: Date
     Ok(found)
 }
 
+/// The session a request is of.
+pub(crate) struct RequestSession {
+    pub session: Uuid,
+    pub at: DateTime<Utc>,
+    /// A model call; else a call to a tool or an agent.
+    pub is_turn: bool,
+    /// The workspace the request was sent through, which need not be the one its
+    /// session is listed in.
+    pub workspace: Option<Uuid>,
+}
+
 /// The session a request is shown in: its turn's, else the one its call was
 /// made under, with when it was made.
-pub(crate) async fn session_of_request(conn: &mut Scoped, request: Uuid) -> sqlx::Result<Option<(Uuid, DateTime<Utc>, bool)>> {
-    let turn: Option<(Option<Uuid>, DateTime<Utc>)> =
-        sqlx::query_as("SELECT session_id, timestamp FROM conversation_turns WHERE request_id = $1 LIMIT 1")
-            .bind(request)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some((Some(session), at)) = turn {
-        return Ok(Some((session, at, true)));
+pub(crate) async fn session_of_request(conn: &mut Scoped, request: Uuid) -> sqlx::Result<Option<RequestSession>> {
+    let turn: Option<(Option<Uuid>, DateTime<Utc>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT ct.session_id, ct.timestamp, \
+                (SELECT g.workspace_id FROM gateway_audit g \
+                  WHERE g.tenant_id = ct.tenant_id AND g.request_id = ct.request_id AND g.timestamp = ct.timestamp) \
+           FROM conversation_turns ct WHERE ct.request_id = $1 LIMIT 1",
+    )
+    .bind(request)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((Some(session), at, workspace)) = turn {
+        return Ok(Some(RequestSession { session, at, is_turn: true, workspace }));
     }
-    let call: Option<(Option<Uuid>, DateTime<Utc>)> =
-        sqlx::query_as("SELECT session_id, timestamp FROM gateway_audit WHERE request_id = $1 LIMIT 1")
+    let call: Option<(Option<Uuid>, DateTime<Utc>, Option<Uuid>)> =
+        sqlx::query_as("SELECT session_id, timestamp, workspace_id FROM gateway_audit WHERE request_id = $1 LIMIT 1")
             .bind(request)
             .fetch_optional(&mut *conn)
             .await?;
-    Ok(call.and_then(|(session, at)| Some((session?, at, false))))
+    Ok(call.and_then(|(session, at, workspace)| Some(RequestSession { session: session?, at, is_turn: false, workspace })))
 }
 
 #[cfg(test)]

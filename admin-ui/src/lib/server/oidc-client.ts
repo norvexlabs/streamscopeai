@@ -41,8 +41,8 @@ function serviceAuth(): Record<string, string> | null {
 
 /**
  * Start a login. Returns where to send the browser and the sealed flow state,
- * `'unavailable'` when the gateway could not ask its database (retry later), or
- * `null` when the tenant has no login to start.
+ * `'unavailable'` when the gateway could not ask its database (retry later),
+ * `'address_refused'` when the console is not administered from here, or `null` when the tenant has no login to start.
  */
 export async function beginLogin(body: {
   tenant_slug: string;
@@ -50,7 +50,7 @@ export async function beginLogin(body: {
   prompt?: string | null;
   return_to?: string | null;
   redirect_uri: string;
-}): Promise<BeginResult | 'unavailable' | null> {
+}): Promise<BeginResult | 'unavailable' | 'address_refused' | null> {
   const headers = serviceAuth();
   if (!headers) return null;
   try {
@@ -61,9 +61,8 @@ export async function beginLogin(body: {
     // The gateway logs the detail and deliberately does not return it; the
     // code and status are what separate an outage from "not configured".
     if (error) {
-      return classifyBeginRefusal(extractErrorCode(error), response.status) === 'unavailable'
-        ? 'unavailable'
-        : null;
+      const refusal = classifyBeginRefusal(extractErrorCode(error), response.status);
+      return refusal === 'not_configured' ? null : refusal;
     }
     return data ?? null;
   } catch (e) {

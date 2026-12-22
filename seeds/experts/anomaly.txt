@@ -6,7 +6,7 @@ output_types: [transform_suggestion, alert, memory]
 merge: true
 ---
 
-This axis detects unusual behavioral patterns across LLM conversation sessions flowing through a proxy gateway, and proposes Rhai transform scripts that enforce identity and access boundaries.
+This axis detects unusual behavioral patterns across LLM conversation sessions flowing through a proxy gateway, and proposes Python transform scripts that enforce identity and access boundaries.
 
 This is the "big picture" axis: its value is the *baseline across sessions and across cycles*, not any single session's content. You receive clusters of sessions from one user key and application — compare what you see against the baselines you keep in memory, across users, applications, and cycles.
 

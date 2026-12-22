@@ -29,6 +29,7 @@ use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, PageQuery,
 use crate::AdminState;
 use crate::db::tenant::{TenantConn, TenantId};
 use crate::db::Global;
+use crate::authz::source_address::{Administration, Caller};
 use crate::routes::admin_auth::{admin_account_columns, hash_password, validate_slug, AdminAccountResponse};
 
 // ---------------------------------------------------------------------------
@@ -744,12 +745,14 @@ pub(crate) async fn list_tenant_admins(
     params(("token" = String, Path, description = "Invite token")),
     responses(
         (status = 200, description = "Invite info (valid or invalid)", body = InviteInfoResponse),
+        (status = 403, description = "Administration is not allowed from this network address", body = ApiErrorResponse),
     ),
 )]
 pub(crate) async fn get_invite_info(
     State(state): State<Arc<AdminState>>,
+    caller: Caller,
     Path(token): Path<String>,
-) -> Json<InviteInfoResponse> {
+) -> Result<Json<InviteInfoResponse>, ApiError> {
     let token_hash = hash_token(&token);
 
     // Two-step lookup to work around RLS on tenant_invites:
@@ -772,6 +775,7 @@ pub(crate) async fn get_invite_info(
         .fetch_all(state.db.global(Global::PreAuth))
         .await
         .unwrap_or_default();
+    state.address_policy.admit(invite_administration(&tenants), caller)?;
 
     let mut row: Option<InviteInfoRow> = None;
     for (tid,) in &tenants {
@@ -790,24 +794,29 @@ pub(crate) async fn get_invite_info(
         }
     }
 
-    match row {
-        Some(r) if r.used_by.is_none() && r.expires_at > Utc::now() => {
-            Json(InviteInfoResponse {
-                valid: true,
-                tenant_name: Some(r.tenant_name),
-                tenant_slug: Some(r.tenant_slug),
-                role: Some(r.role),
-                email: r.email,
-            })
-        }
-        _ => Json(InviteInfoResponse {
+    Ok(Json(match row {
+        Some(r) if r.used_by.is_none() && r.expires_at > Utc::now() => InviteInfoResponse {
+            valid: true,
+            tenant_name: Some(r.tenant_name),
+            tenant_slug: Some(r.tenant_slug),
+            role: Some(r.role),
+            email: r.email,
+        },
+        _ => InviteInfoResponse {
             valid: false,
             tenant_name: None,
             tenant_slug: None,
             role: None,
             email: None,
-        }),
-    }
+        },
+    }))
+}
+
+/// What an invite administers, from the tenant its token resolved to. A token
+/// that resolves to none is judged as an organisation's, so a refused address
+/// is not told which tokens exist.
+fn invite_administration(tenants: &[(Uuid,)]) -> Administration {
+    tenants.first().map_or(Administration::Organisation, |(id,)| Administration::of_tenant(*id))
 }
 
 /// Accept an invite: create admin account atomically.
@@ -820,6 +829,7 @@ pub(crate) async fn get_invite_info(
     responses(
         (status = 201, description = "Invite accepted, admin account created", body = AcceptInviteResponse),
         (status = 400, description = "Bad request (email/password validation)", body = ApiErrorResponse),
+        (status = 403, description = "Administration is not allowed from this network address", body = ApiErrorResponse),
         (status = 409, description = "Invite invalid, expired, or already used", body = ApiErrorResponse),
         (status = 429, description = "Too many attempts", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -827,6 +837,7 @@ pub(crate) async fn get_invite_info(
 )]
 pub(crate) async fn accept_invite(
     State(state): State<Arc<AdminState>>,
+    caller: Caller,
     Path(token): Path<String>,
     Json(mut req): Json<AcceptInviteRequest>,
 ) -> Result<(StatusCode, Json<AcceptInviteResponse>), ApiError> {
@@ -859,6 +870,7 @@ pub(crate) async fn accept_invite(
             tracing::error!("accept invite tenant list: {e}");
             ApiError::internal("internal error")
         })?;
+    let admitted = state.address_policy.admit(invite_administration(&tenants), caller)?;
 
     let mut invite_row: Option<(Uuid, Uuid, String, Option<String>)> = None;
     for (tid,) in &tenants {
@@ -984,6 +996,7 @@ pub(crate) async fn accept_invite(
         .ok_or_else(crate::routes::no_signing_key)?;
     let token = super::admin_auth::generate_jwt(
         &ring,
+        admitted,
         &account.id,
         &account.email,
         &account.role,

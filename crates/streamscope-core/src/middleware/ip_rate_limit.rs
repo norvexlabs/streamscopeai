@@ -146,17 +146,10 @@ pub fn extract_client_ip(
         return peer;
     }
 
-    if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        let hops: Vec<&str> = value
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !hops.is_empty() {
-            let idx = hops.len().saturating_sub(trusted_proxy_hops as usize);
-            if let Ok(ip) = hops[idx].parse() {
-                return Some(ip);
-            }
+    if let Some(chain) = forwarded_chain(headers) {
+        let idx = chain.len().saturating_sub(trusted_proxy_hops as usize);
+        if let Some(ip) = chain.get(idx).and_then(|entry| entry.parse().ok()) {
+            return Some(ip);
         }
     }
     // No usable X-Forwarded-For: fall straight to the real TCP peer. We do NOT
@@ -165,6 +158,60 @@ pub fn extract_client_ip(
     // front proxy (Caddy, ingress-nginx) populates X-Forwarded-For, so this path
     // is the trusted proxy's own address, not an attacker-forgeable header.
     peer
+}
+
+/// The `X-Forwarded-For` entries, leftmost (furthest out) first. Several header
+/// lines are one list in the order they arrived: a proxy may append its entry as
+/// a line of its own, and reading the first line alone would read the client's.
+/// `None` when the header is absent, or one line is not text.
+fn forwarded_chain(headers: &HeaderMap) -> Option<Vec<&str>> {
+    let mut chain = Vec::new();
+    let mut present = false;
+    for line in headers.get_all("x-forwarded-for") {
+        present = true;
+        chain.extend(line.to_str().ok()?.split(',').map(str::trim).filter(|s| !s.is_empty()));
+    }
+    present.then_some(chain)
+}
+
+/// Where a request came from, as far as the deployment's own proxies vouch for
+/// it. For a decision that admits an address: unlike [`extract_client_ip`],
+/// which always names some address to charge, it never falls back to one that is
+/// not the client's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttestedSource {
+    /// The address the outermost trusted proxy was reached from, or the TCP
+    /// peer of a directly exposed process.
+    Address(IpAddr),
+    /// The request crossed none of the proxies every outside request crosses:
+    /// it carries no `X-Forwarded-For` at all, so it was sent from inside the
+    /// deployment's own network.
+    Inside,
+    /// The proxies in front did not say: the chain is shorter than the trusted
+    /// hops, or the entry at the client's position is not an address.
+    Unattested,
+}
+
+/// [`AttestedSource`] under the trust model of [`extract_client_ip`]. Whatever
+/// a caller adds on the left of the chain is never read.
+pub fn attested_source(
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    trusted_proxy_hops: u32,
+) -> AttestedSource {
+    if trusted_proxy_hops == 0 {
+        return extract_client_ip(headers, extensions, 0)
+            .map_or(AttestedSource::Unattested, AttestedSource::Address);
+    }
+    if !headers.contains_key("x-forwarded-for") {
+        return AttestedSource::Inside;
+    }
+    forwarded_chain(headers)
+        .and_then(|chain| {
+            let idx = chain.len().checked_sub(trusted_proxy_hops as usize)?;
+            chain.get(idx)?.parse().ok()
+        })
+        .map_or(AttestedSource::Unattested, AttestedSource::Address)
 }
 
 /// The bucket a source IP is charged to: an IPv4 address alone (an IPv4 client
@@ -330,5 +377,69 @@ mod tests {
         assert_eq!(RateLimiter::per_instance(600, 300, 100, 2).max_attempts(), 300);
         // An explicit 0 stays off.
         assert_eq!(RateLimiter::per_instance(0, 300, 100, 4).max_attempts(), 0);
+    }
+
+    fn with_chain(lines: &[&str]) -> (HeaderMap, axum::http::Extensions) {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append("x-forwarded-for", line.parse().expect("header value"));
+        }
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(ConnectInfo(SocketAddr::from(([172, 18, 0, 2], 40000))));
+        (headers, ext)
+    }
+
+    /// The attested source is the entry the outermost trusted proxy wrote, or
+    /// nothing: never the proxy's own address, never an entry further left.
+    #[test]
+    fn an_attested_source_is_the_clients_address_or_none() {
+        use AttestedSource::{Address, Inside, Unattested};
+        let client = Address("203.0.113.7".parse().expect("ip"));
+        let peer = Address("172.18.0.2".parse().expect("ip"));
+        for (lines, hops, expected) in [
+            (&["203.0.113.7"][..], 1, client),
+            (&["10.0.0.1, 203.0.113.7"], 1, client),
+            (&["10.0.0.1, 203.0.113.7, 192.0.2.1"], 2, client),
+            // One proxy short of what the deployment states.
+            (&["203.0.113.7"], 2, Unattested),
+            (&["10.0.0.1, unknown"], 1, Unattested),
+            (&[""], 1, Unattested),
+            (&[], 1, Inside),
+            // Directly exposed: the header is the caller's own words.
+            (&["10.0.0.1"], 0, peer),
+            (&[], 0, peer),
+        ] {
+            let (h, e) = with_chain(lines);
+            assert_eq!(attested_source(&h, &e, hops), expected, "{lines:?} at {hops}");
+        }
+        assert_eq!(attested_source(&HeaderMap::new(), &axum::http::Extensions::new(), 0), Unattested);
+    }
+
+    /// A proxy that appends its entry as a second header line is read like one
+    /// that extends the first: the first line is the caller's.
+    #[test]
+    fn several_forwarded_lines_are_one_chain() {
+        let (h, e) = with_chain(&["10.0.0.1", "203.0.113.7"]);
+        let client = "203.0.113.7".parse().expect("ip");
+        assert_eq!(extract_client_ip(&h, &e, 1), Some(client));
+        assert_eq!(attested_source(&h, &e, 1), AttestedSource::Address(client));
+    }
+
+    proptest::proptest! {
+        /// PROPERTY: what a caller writes into the chain, commas and addresses
+        /// included, never changes the attested source. Deliberately not claimed:
+        /// anything about entries the trusted proxies themselves write wrongly.
+        #[test]
+        fn whatever_a_caller_prepends_never_changes_the_attested_source(
+            written in "[0-9a-f:., x]{0,60}",
+            own_line in proptest::bool::ANY,
+        ) {
+            let client = AttestedSource::Address("203.0.113.7".parse().expect("ip"));
+            for (proxied, hops) in [("203.0.113.7", 1), ("203.0.113.7, 192.0.2.1", 2)] {
+                let joined = format!("{written}, {proxied}");
+                let (h, e) = if own_line { with_chain(&[written.as_str(), proxied]) } else { with_chain(&[joined.as_str()]) };
+                proptest::prop_assert_eq!(attested_source(&h, &e, hops), client);
+            }
+        }
     }
 }

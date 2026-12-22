@@ -1,0 +1,24 @@
+[package]
+name = "streamscope-sandbox-guest"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+description = "The Python interpreter the sandbox runs, built for wasm32-wasip1"
+
+[lib]
+crate-type = ["cdylib"]
+
+# Its own workspace: it builds for another target, with its own lockfile.
+[workspace]
+
+[dependencies]
+monty = "=1.8.0-beta.4"
+monty-types = "=1.8.0-beta.4"
+minicbor-serde = { version = "0.7", features = ["alloc"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

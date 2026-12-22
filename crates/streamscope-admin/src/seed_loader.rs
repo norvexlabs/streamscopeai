@@ -6,7 +6,7 @@
 //! ├── apps/        *.json  — one file per app
 //! ├── destination_lists/ *.json — one file per destination list
 //! ├── experts/     *.txt   — YAML frontmatter + prompt
-//! ├── scripts/     *.rhai  — // key = "value" header metadata
+//! ├── scripts/     *.py    — # key = "value" header metadata
 //! ├── models/      models.json   (model catalog seed data)
 //! ├── snippets/    *.md    — YAML frontmatter + content
 //! └── tool-policy/ rules.json
@@ -39,7 +39,7 @@ pub struct DestinationListSeed {
     pub sandbox_default: Option<crate::routes::destination_lists::DestinationMode>,
 }
 
-/// A script definition loaded from a `.rhai` file.
+/// A script definition loaded from a `.py` file.
 #[derive(Debug, Clone)]
 pub struct ScriptDef {
     pub name: String,
@@ -353,11 +353,11 @@ impl SeedLoader {
         experts
     }
 
-    /// Load all Rhai scripts from `seeds/scripts/*.rhai`.
+    /// Load all scripts from `seeds/scripts/*.py`.
     pub fn load_scripts(&self) -> Vec<ScriptDef> {
         let dir = self.base_dir.join("scripts");
         let mut scripts = Vec::new();
-        for path in read_dir_sorted(&dir, "rhai") {
+        for path in read_dir_sorted(&dir, "py") {
             match std::fs::read_to_string(&path) {
                 Ok(content) => match parse_script(&content) {
                     Some(script) => scripts.push(script),
@@ -849,7 +849,7 @@ pub fn load_oauth_provider_recipes() -> &'static [OauthProviderRecipe] {
 // Parsers
 // ---------------------------------------------------------------------------
 
-/// Parse `// key = "value"` metadata from a Rhai script header.
+/// Parse `# key = "value"` metadata from a script header.
 fn parse_script(raw: &str) -> Option<ScriptDef> {
     let mut name = String::new();
     let mut description = String::new();
@@ -865,9 +865,9 @@ fn parse_script(raw: &str) -> Option<ScriptDef> {
 
     for (i, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with("// ") {
+        if trimmed.starts_with("# ") {
             if let Some((key, val)) = trimmed
-                .trim_start_matches("// ")
+                .trim_start_matches("# ")
                 .split_once(" = ")
             {
                 let val = val.trim_matches('"');
@@ -886,9 +886,9 @@ fn parse_script(raw: &str) -> Option<ScriptDef> {
                 }
             }
             source_start = i + 1;
-        } else if trimmed.is_empty() && source_start == i {
-            source_start = i + 1;
         } else {
+            // The first line that is no header ends it: a comment below belongs to the script.
+            source_start += usize::from(trimmed.is_empty());
             break;
         }
     }
@@ -1148,12 +1148,12 @@ Content here.";
 
     #[test]
     fn parse_script_valid() {
-        let raw = r#"// name = "test_script"
-// description = "A test"
-// phase = "request"
-// scope = "global"
-// priority = 50
-// enabled = true
+        let raw = r#"# name = "test_script"
+# description = "A test"
+# phase = "request"
+# scope = "global"
+# priority = 50
+# enabled = true
 
 let x = 1;
 "#;
@@ -1169,14 +1169,14 @@ let x = 1;
 
     #[test]
     fn parse_script_with_filters() {
-        let raw = r#"// name = "filtered"
-// description = "test"
-// phase = "request"
-// scope = "tools"
-// model_filter = "claude-3"
-// app_filter = "claude-code"
-// trigger_regex = "@"
-// match_mode = "span"
+        let raw = r#"# name = "filtered"
+# description = "test"
+# phase = "request"
+# scope = "tools"
+# model_filter = "claude-3"
+# app_filter = "claude-code"
+# trigger_regex = "@"
+# match_mode = "span"
 
 let y = 2;
 "#;
@@ -1189,8 +1189,37 @@ let y = 2;
 
     #[test]
     fn parse_script_missing_name() {
-        let raw = "// description = \"no name\"\nlet x = 1;";
+        let raw = "# description = \"no name\"\nlet x = 1;";
         assert!(parse_script(raw).is_none());
+    }
+
+    /// Every shipped script compiles, and keeps its own comments.
+    #[test]
+    fn the_shipped_scripts_load_and_compile() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../seeds/scripts");
+        let mut names = Vec::new();
+        for path in read_dir_sorted(std::path::Path::new(dir), "py") {
+            let script = parse_script(&std::fs::read_to_string(&path).unwrap()).expect("a name");
+            streamscope_core::scripting::ScriptEngine::new()
+                .validate(&script.source)
+                .unwrap_or_else(|e| panic!("{}: {e}", script.name));
+            assert!(!script.source.contains("# name ="), "{}", script.name);
+            names.push(script.name);
+        }
+        assert_eq!(names.len(), 9, "{names:?}");
+    }
+
+    /// The header holds the pattern as it is: a doubled backslash would match no address.
+    #[test]
+    fn the_email_scripts_find_an_email() {
+        for name in ["email_anonymizer_request", "email_anonymizer_response"] {
+            let path = format!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../seeds/scripts/{}.py"), name);
+            let script = parse_script(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let trigger = regex::Regex::new(script.trigger_regex.as_deref().unwrap()).unwrap();
+            assert!(trigger.is_match("write to john@company.com today"), "{name}");
+            assert!(!trigger.is_match("john at company"), "{name}");
+            assert!(script.source.starts_with("# A span script"), "{name}: its comments are kept");
+        }
     }
 
     // ─── Seed-consistency: merged panel prompts compose cleanly ───

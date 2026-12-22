@@ -75,11 +75,24 @@ impl EmissionStats {
 pub struct AuditSender<T> {
     tx: tokio::sync::mpsc::Sender<T>,
     pending: std::sync::Arc<AtomicU64>,
+    /// Where a record handed over by a cancelled caller is delivered
+    /// ([`AuditSender::deliver_held`]): the tracker graceful shutdown waits on
+    /// before draining the writers, so such a record is never lost to it.
+    tracker: Option<tokio_util::task::TaskTracker>,
 }
 
 impl<T> Clone for AuditSender<T> {
     fn clone(&self) -> Self {
-        Self { tx: self.tx.clone(), pending: self.pending.clone() }
+        Self { tx: self.tx.clone(), pending: self.pending.clone(), tracker: self.tracker.clone() }
+    }
+}
+
+impl<T> AuditSender<T> {
+    /// Deliver handed-over records on `tracker` (see the field).
+    #[must_use]
+    pub fn tracked(mut self, tracker: tokio_util::task::TaskTracker) -> Self {
+        self.tracker = Some(tracker);
+        self
     }
 }
 
@@ -164,6 +177,74 @@ impl<T> AuditSender<T> {
     }
 }
 
+impl<T: Send + 'static> AuditSender<T> {
+    /// [`Self::deliver`], cancel-safe: the record is held until the channel
+    /// takes it, and a caller dropped while it waits for room (its client
+    /// went away) hands the record to a task that delivers it — a request's
+    /// row is never lost with its caller. That task's outcome goes to
+    /// `detached`, which counts it as the caller would have.
+    pub async fn deliver_held(
+        &self,
+        record: T,
+        detached: fn(Result<Delivered, tokio::sync::mpsc::error::SendError<T>>),
+    ) -> Result<Delivered, tokio::sync::mpsc::error::SendError<T>> {
+        let record = match self.try_send(record) {
+            Ok(()) => return Ok(Delivered::Sent),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(record)) => {
+                return Err(tokio::sync::mpsc::error::SendError(record));
+            }
+            // `open`: a full channel drops the record, counted there.
+            Err(tokio::sync::mpsc::error::TrySendError::Full(record))
+                if core_settings().audit_fail_mode == crate::settings::AuditFailMode::Open =>
+            {
+                return self.deliver(record).await;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(record)) => record,
+        };
+        // `closed`: wait for a slot holding the record, and keep the slot the
+        // channel gives — a slot released and asked for again would circulate
+        // among the waiters, and none would send. `reserve` is cancel-safe: a
+        // caller dropped while it waits gives up its place, and `Held` hands
+        // the record to a task.
+        let mut held = Held { tx: self, record: Some(record), detached };
+        let permit = self.tx.reserve().await;
+        let Some(record) = held.record.take() else { return Ok(Delivered::Sent) };
+        match permit {
+            Ok(permit) => {
+                self.pending.fetch_add(1, Ordering::Release);
+                permit.send(record);
+                Ok(Delivered::Sent)
+            }
+            Err(_) => Err(tokio::sync::mpsc::error::SendError(record)),
+        }
+    }
+}
+
+/// A record [`AuditSender::deliver_held`] holds while it waits for room.
+/// Dropped holding one, it delivers it on a task of its own.
+struct Held<'a, T: Send + 'static> {
+    tx: &'a AuditSender<T>,
+    record: Option<T>,
+    detached: fn(Result<Delivered, tokio::sync::mpsc::error::SendError<T>>),
+}
+
+impl<T: Send + 'static> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        let Some(record) = self.record.take() else { return };
+        let detached = self.detached;
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            detached(Err(tokio::sync::mpsc::error::SendError(record)));
+            return;
+        };
+        let tx = self.tx.clone();
+        let delivery = async move { detached(tx.deliver(record).await) };
+        match &self.tx.tracker {
+            Some(tracker) => drop(tracker.spawn_on(delivery, &runtime)),
+            None => drop(runtime.spawn(delivery)),
+        }
+    }
+}
+
 /// An audit channel's pending count, held apart from its sender
 /// ([`AuditSender::pending_count`]).
 #[derive(Clone)]
@@ -204,7 +285,7 @@ impl<T> AuditReceiver<T> {
 pub fn counted_channel<T>(capacity: usize) -> (AuditSender<T>, AuditReceiver<T>) {
     let (tx, rx) = tokio::sync::mpsc::channel(capacity);
     let pending = std::sync::Arc::new(AtomicU64::new(0));
-    (AuditSender { tx, pending: pending.clone() }, AuditReceiver { rx, pending })
+    (AuditSender { tx, pending: pending.clone(), tracker: None }, AuditReceiver { rx, pending })
 }
 
 /// What [`AuditSender::deliver`] did with a record.
@@ -1104,6 +1185,55 @@ impl Citation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record handed over by a caller dropped while it waited for room is
+    /// delivered on the sender's tracker: `wait()` returns only once it is in
+    /// the channel. The wait not ending before the room is made is the
+    /// positive control that the delivery is the tracker's.
+    #[tokio::test]
+    async fn a_handed_over_record_is_awaited_by_the_tracker() {
+        let tracker = tokio_util::task::TaskTracker::new();
+        let (tx, mut rx) = counted_channel::<u32>(1);
+        let tx = tx.tracked(tracker.clone());
+        tx.try_send(0).expect("room for one");
+        let waiting = Box::pin(tx.deliver_held(1, |_| {}));
+        let mut waiting = waiting;
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(waiting);
+        tracker.close();
+        assert!(tokio::time::timeout(Duration::from_millis(100), tracker.wait()).await.is_err(), "nothing to wait for");
+        assert_eq!(rx.recv().await, Some(0));
+        tokio::time::timeout(Duration::from_secs(5), tracker.wait()).await.expect("the delivery ends");
+        assert_eq!(rx.try_recv().ok(), Some(1));
+    }
+
+    /// Under backpressure, more records wait than the channel has slots:
+    /// each waiter keeps the slot it is given, so every record arrives.
+    #[tokio::test]
+    async fn every_waiting_record_arrives_when_waiters_outnumber_the_slots() {
+        let (tx, mut rx) = counted_channel::<u32>(1);
+        tx.try_send(0).expect("room for one");
+        let waiters: Vec<_> = (1..=6u32)
+            .map(|n| {
+                let tx = tx.clone();
+                tokio::spawn(async move { tx.deliver_held(n, |_| {}).await.map(|_| ()) })
+            })
+            .collect();
+        // Let every waiter queue for the one slot.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let mut got = Vec::new();
+        for _ in 0..7 {
+            let next = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("a record arrives");
+            got.push(next.expect("open"));
+        }
+        got.sort_unstable();
+        assert_eq!(got, (0..=6).collect::<Vec<_>>());
+        for w in waiters {
+            assert!(w.await.expect("joined").is_ok());
+        }
+    }
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

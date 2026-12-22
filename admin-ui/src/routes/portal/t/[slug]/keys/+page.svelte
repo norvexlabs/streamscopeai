@@ -234,7 +234,7 @@
         </thead>
         <tbody>
           {#each visibleKeys as key (key.id)}
-            {@const status = keyStatus(key)}
+            {const status = $derived(keyStatus(key))}
             <tr class="border-b border-(--border) hover:bg-(--bg-elevated)">
               <td class="px-6 py-3 text-(--text-primary)">
                 {key.name || '--'}

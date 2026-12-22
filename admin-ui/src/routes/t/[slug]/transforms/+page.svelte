@@ -113,7 +113,7 @@
   }
 
   // Pipeline visualization constants
-  const BUILTIN_SCRIPT_NAMES = new Set(['compression', 'server_tool_filter']);
+  const BUILTIN_SCRIPT_NAMES = new Set(['compression']);
   const REQUEST_SCOPE_ORDER = ['global', 'system_prompt', 'messages', 'tools'] as const;
   const RESPONSE_SCOPE_ORDER = ['global', 'text', 'tool', 'thinking'] as const;
 
@@ -159,13 +159,13 @@
         <div class="flex items-center gap-3">
           <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--accent)/20 text-sm font-mono text-(--accent)">{currentPhase === 'response' ? '2' : '4'}</span>
           <span class="font-semibold text-(--text-primary)">Script Chain</span>
-          <span class="text-xs text-(--text-secondary)">Rhai scripts by scope then priority — all profiles</span>
+          <span class="text-xs text-(--text-secondary)">Scripts by scope then priority — all profiles</span>
         </div>
         <a href={thref(slug, '/transforms')} onclick={(e) => { e.preventDefault(); activeTab = 'profiles'; }} class="text-xs text-(--accent) hover:underline">Edit in Profiles →</a>
       </div>
       <div class="space-y-3">
         {#each SCOPE_ORDER as scope}
-          {@const scopePrograms = scriptsByScope[scope] || []}
+          {const scopePrograms = $derived(scriptsByScope[scope] || [])}
           <div class="rounded-lg border border-(--border) overflow-hidden">
             <div class="flex items-center gap-2 px-4 py-2 bg-(--bg-primary)/50">
               <TagBadge color={scopeColor(scope)} class="text-xs">{scopeLabel(scope)}</TagBadge>

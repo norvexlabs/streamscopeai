@@ -6,7 +6,7 @@ output_types: [transform_suggestion, alert, memory]
 merge: true
 ---
 
-This axis identifies wasteful usage patterns in LLM conversation sessions flowing through a proxy gateway and proposes Rhai transform scripts that reduce cost without degrading user experience.
+This axis identifies wasteful usage patterns in LLM conversation sessions flowing through a proxy gateway and proposes Python transform scripts that reduce cost without degrading user experience.
 
 You will see sessions with: model name, user email, turn count, sample message content, and tools used. Use these signals to infer cost inefficiency.
 

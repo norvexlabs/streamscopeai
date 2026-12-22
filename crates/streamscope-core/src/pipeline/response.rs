@@ -254,7 +254,7 @@ pub struct TransformState {
     /// Blocked response-side tool calls (argument-based policy).
     pub response_blocked_tools: Vec<crate::proxy::content::BlockedToolInfo>,
     /// Per-field rewrites of tool_call arguments captured by response-phase
-    /// `replace` rules (and, in the future, by Rhai scripts that mutate
+    /// `replace` rules (and, in the future, by scripts that mutate
     /// `ctx.arguments`). Surfaced in `transform_diff.tool_arg_modifications`.
     pub tool_arg_modifications: Vec<crate::proxy::content::ToolArgModification>,
     /// Structured injection blocks from response-side transforms.
@@ -285,6 +285,26 @@ pub struct TransformState {
     /// closes on `response.completed`, before the upstream's trailing framing
     /// arrives — received the whole answer, so the exchange is not abandoned.
     pub answer_ended: bool,
+    /// The client left while the request waited for its next attempt: the
+    /// one sent before had failed, so no provider holds it, and nothing is
+    /// estimated for it.
+    pub left_between_attempts: bool,
+    /// The cost is an estimate (`finalize_audit`): the row records no billed
+    /// line for it, only `counted_lines`.
+    pub cost_estimated: bool,
+    /// The billed lines of what the provider counted, when an estimate was
+    /// charged beside it.
+    pub counted_lines: crate::pricing::BilledUnits,
+    /// What the provider counted for rounds answered before the request was
+    /// left (`pending_row`): charged as counted, beside an estimate of the
+    /// round nothing counted.
+    pub earlier_rounds: Usage,
+    /// The handler panicked while the request was with a provider: its row
+    /// is the gateway's internal error, and nothing is estimated.
+    pub handler_panicked: bool,
+    /// The gateway refused the request before forwarding it: the refusal's
+    /// `error_category`.
+    pub refused: Option<&'static str>,
     /// True when the stream timed out due to idle timeout.
     pub stream_timed_out: bool,
     /// HTTP status code from upstream (for non-streaming error paths).
@@ -325,6 +345,12 @@ impl TransformState {
             image_generation_results: Vec::new(),
             client_disconnected: false,
             answer_ended: false,
+            left_between_attempts: false,
+            cost_estimated: false,
+            counted_lines: Default::default(),
+            earlier_rounds: Usage::default(),
+            handler_panicked: false,
+            refused: None,
             stream_timed_out: false,
             upstream_status_code: None,
         }

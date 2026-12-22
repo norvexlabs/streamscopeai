@@ -152,8 +152,8 @@
           <SuggestionRevisedNotice onshow={() => showNewer(suggestion.id)} />
         {/if}
         {#if suggestion.status === 'pending'}
-          {@const inFlight = reviewingId === suggestion.id}
-          {@const otherInFlight = !!reviewingId && !inFlight}
+          {const inFlight = $derived(reviewingId === suggestion.id)}
+          {const otherInFlight = $derived(!!reviewingId && !inFlight)}
           <div class="flex items-center gap-2">
             <button class="text-xs px-3 py-1 bg-(--success) text-(--success-fg) rounded-sm hover:bg-(--success)/85 disabled:opacity-50 disabled:cursor-not-allowed"
               disabled={inFlight || otherInFlight}

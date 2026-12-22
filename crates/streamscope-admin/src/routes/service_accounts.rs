@@ -125,7 +125,7 @@ pub async fn create_service_account_handler(
     }
 
     let tenant_uuid = db.tenant_uuid();
-    let user_id = create_service_account(db.conn(), tenant_uuid, &email, &name)
+    let user_id = create_service_account(db.conn(), tenant_uuid, &email, &name, None)
         .await
         .map_err(|e| {
             // A concurrent create can pass the check above and lose here.
@@ -608,6 +608,14 @@ async fn admin_key_api_base_url(
     .await
 }
 
+/// The administrator who makes a key in this request ([`crate::key_maker`]).
+async fn administrator(db: &mut TenantConn, ctx: &AdminTenantCtx) -> Result<crate::key_maker::Maker, ApiError> {
+    crate::key_maker::Maker::administrator(db.conn(), ctx).await.map_err(|e| {
+        tracing::error!("read the key's maker: {e}");
+        ApiError::internal("internal error")
+    })
+}
+
 /// An automation key gets no second one: a key it made would outlive the
 /// revocation of the one that leaked. It may replace itself (`rotates`), which
 /// leaves one key as before, and it makes gateway keys, which reach no
@@ -668,6 +676,7 @@ pub async fn mint_service_account_key(
 
     let now = Utc::now();
     let key_id = Uuid::new_v4();
+    let maker = administrator(&mut db, &ctx).await?;
 
     // The SYSTEM tenant runs no workloads (auth + platform audit only): it mints
     // only Operator (`super_admin`) automation keys — no gateway keys, no
@@ -715,8 +724,8 @@ pub async fn mint_service_account_key(
             let key_hash = hash_key(&plaintext);
             let key_prefix = &plaintext[..plaintext.len().min(12)];
             sqlx::query(
-                "INSERT INTO automation_keys (id, tenant_id, plane, service_account_id, key_hash, key_prefix, name, admin_scope, expires_at, created_at) \
-                 VALUES ($1, $2, 'admin', $3, $4, $5, $6, $7, $8, $9)",
+                "INSERT INTO automation_keys (id, tenant_id, plane, service_account_id, key_hash, key_prefix, name, admin_scope, expires_at, created_at, minted_by, minted_by_id, minted_by_email) \
+                 VALUES ($1, $2, 'admin', $3, $4, $5, $6, $7, $8, $9, 'admin', $10, $11)",
             )
             .bind(key_id)
             .bind(db.tenant_uuid())
@@ -727,6 +736,8 @@ pub async fn mint_service_account_key(
             .bind(scope)
             .bind(req.expires_at)
             .bind(now)
+            .bind(maker.id)
+            .bind(&maker.email)
             .execute(db.conn())
             .await
             .map_err(|e| {
@@ -803,8 +814,8 @@ pub async fn mint_service_account_key(
             )
             .await?;
             sqlx::query(
-                "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, qos_class_id, minted_by) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'admin')",
+                "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, qos_class_id, minted_by, minted_by_id, minted_by_email) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'admin', $15, $16)",
             )
             .bind(key_id)
             .bind(tenant_uuid)
@@ -820,6 +831,8 @@ pub async fn mint_service_account_key(
             .bind(monthly)
             .bind(&mode)
             .bind(qos_class_id)
+            .bind(maker.id)
+            .bind(&maker.email)
             .execute(&mut *tx)
             .await
             .map_err(|e| {
@@ -988,6 +1001,10 @@ pub async fn rotate_service_account_key(
     let tenant_uuid = db.tenant_uuid();
     let now = Utc::now();
     let new_id = Uuid::new_v4();
+    let maker = crate::key_maker::Maker::rotating(db.conn(), &ctx, key_id).await.map_err(|e| {
+        tracing::error!("rotate key: read its maker: {e}");
+        ApiError::internal("failed to rotate key")
+    })?;
 
     // Locate the LIVE key in either family. Rotation restarts the key's
     // LIFETIME: the replacement expires `created→expiry` from NOW, not at the
@@ -1038,8 +1055,9 @@ pub async fn rotate_service_account_key(
             return Err(ApiError::not_found("live key not found", ApiErrorCode::KeyNotFound));
         }
         sqlx::query(
-            "INSERT INTO automation_keys (id, tenant_id, plane, service_account_id, key_hash, key_prefix, name, admin_scope, workspace_id, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+            "INSERT INTO automation_keys (id, tenant_id, plane, service_account_id, key_hash, key_prefix, name, admin_scope, workspace_id, expires_at, created_at, \
+                                          minted_by, minted_by_id, minted_by_email) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(new_id)
         .bind(tenant_uuid)
@@ -1052,6 +1070,9 @@ pub async fn rotate_service_account_key(
         .bind(workspace_id)
         .bind(new_expiry)
         .bind(now)
+        .bind(&maker.kind)
+        .bind(maker.id)
+        .bind(&maker.email)
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -1083,10 +1104,10 @@ pub async fn rotate_service_account_key(
 
     // Gateway family.
     #[allow(clippy::type_complexity)]
-    let gw_row: Option<(Uuid, Option<String>, bool, Option<f64>, Option<f64>, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>, bool)> =
+    let gw_row: Option<(Uuid, Option<String>, bool, Option<f64>, Option<f64>, String, DateTime<Utc>, Option<DateTime<Utc>>, Option<Uuid>, bool, Option<Uuid>)> =
         sqlx::query_as(
             "SELECT workspace_id, name, forward_auth, daily_budget, monthly_budget, budget_mode, created_at, expires_at, \
-                    qos_class_id, qos_class_elevated \
+                    qos_class_id, qos_class_elevated, downstream_provider_id \
              FROM api_keys WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
         )
         .bind(key_id)
@@ -1109,6 +1130,7 @@ pub async fn rotate_service_account_key(
         expires_at,
         qos_class_id,
         qos_class_elevated,
+        downstream_provider_id,
     )) = gw_row
     else {
         return Err(ApiError::not_found("live key not found", ApiErrorCode::KeyNotFound));
@@ -1137,10 +1159,11 @@ pub async fn rotate_service_account_key(
         return Err(ApiError::not_found("live key not found", ApiErrorCode::KeyNotFound));
     }
     // A rotation replaces a credential, it does not re-decide what the key is:
-    // an admin may have set its class deliberately, so it travels with it.
+    // an admin may have set its class deliberately, so it travels with it, and
+    // a `vk-` key stays bound to its provider (unbound, it reaches every one).
     sqlx::query(
-        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, qos_class_id, qos_class_elevated, minted_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'admin')",
+        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, qos_class_id, qos_class_elevated, downstream_provider_id, minted_by, minted_by_id, minted_by_email) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
     )
     .bind(new_id)
     .bind(tenant_uuid)
@@ -1157,6 +1180,10 @@ pub async fn rotate_service_account_key(
     .bind(&mode)
     .bind(qos_class_id)
     .bind(qos_class_elevated)
+    .bind(downstream_provider_id)
+    .bind(&maker.kind)
+    .bind(maker.id)
+    .bind(&maker.email)
     .execute(&mut *tx)
     .await
     .map_err(|e| {
@@ -1291,6 +1318,7 @@ pub struct RotateInlineAiKeyResponse {
     security(("bearer_auth" = []))
 )]
 pub async fn rotate_inline_ai_key(
+    Extension(ctx): Extension<AdminTenantCtx>,
     mut db: TenantConn,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RotateInlineAiKeyResponse>, ApiError> {
@@ -1323,6 +1351,30 @@ pub async fn rotate_inline_ai_key(
         tracing::error!("rotate inline-ai key begin tx: {e}");
         ApiError::internal("failed to rotate inline-ai key")
     })?;
+    let failed = |what: &'static str| {
+        move |e: sqlx::Error| {
+            tracing::error!("rotate inline-ai key ({what}): {e}");
+            ApiError::internal("failed to rotate inline-ai key")
+        }
+    };
+    // One rotation at a time: a second one waits here, then replaces the first
+    // one's key, and is never handed it.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed("lock"))?;
+    let replaced: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM api_keys WHERE user_id = $1 AND name = 'inline-ai-key' AND revoked_at IS NULL \
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed("live key"))?;
+    let maker = crate::key_maker::Maker::rotating(&mut tx, &ctx, replaced.unwrap_or_default())
+        .await
+        .map_err(failed("maker"))?;
     sqlx::query(
         "UPDATE api_keys SET revoked_at = NOW() \
          WHERE user_id = $1 AND name = 'inline-ai-key' AND revoked_at IS NULL",
@@ -1330,11 +1382,8 @@ pub async fn rotate_inline_ai_key(
     .bind(id)
     .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        tracing::error!("rotate inline-ai key revoke: {e}");
-        ApiError::internal("failed to rotate inline-ai key")
-    })?;
-    crate::inline_ai::provision_inline_ai_key(&mut tx)
+    .map_err(failed("revoke"))?;
+    crate::inline_ai::provision_inline_ai_key(&mut tx, &maker)
         .await
         .map_err(|e| {
             tracing::error!("rotate inline-ai key re-provision: {e}");

@@ -40,7 +40,7 @@
   aria-atomic="false"
 >
   {#each toast.toasts as t (t.id)}
-    {@const c = colorsFor(t.kind)}
+    {const c = $derived(colorsFor(t.kind))}
     <div
       class="pointer-events-auto rounded-lg border shadow-(--shadow-pop) backdrop-blur-xs flex items-start gap-3 p-3 pr-2 min-w-[20rem]"
       style="background:{c.bg};border-color:{c.border};color:{c.text}"

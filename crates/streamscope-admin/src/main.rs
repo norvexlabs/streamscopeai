@@ -132,6 +132,7 @@ mod export;
 mod edge_nodes;
 mod edge_v2;
 mod inline_ai;
+mod key_maker;
 pub mod leader;
 mod limits;
 mod qos;
@@ -171,6 +172,8 @@ pub(crate) fn handle_panic(_err: Box<dyn std::any::Any + Send + 'static>) -> Res
 }
 
 use streamscope_core::middleware::ip_rate_limit::RateLimiter;
+
+use authz::source_address::{Administration, Caller};
 
 /// Map-cleanup threshold for the per-source-IP pre-auth limiter. Keyed by IP, it
 /// can hold far more live keys than the identity-keyed limiters (a distributed
@@ -214,6 +217,9 @@ pub struct AdminState {
     /// which fail-closed: requests with `Origin` mismatching nothing in
     /// the set are 403'd by the CORS layer.
     pub cors_allowlist: arc_swap::ArcSwap<std::collections::HashSet<String>>,
+    /// Where organisations and the platform may be administered from
+    /// (`ADMIN_ALLOW`, `SYSTEM_ALLOW`), read once at startup.
+    pub address_policy: authz::source_address::AddressPolicy,
     /// The process's `/metrics` figures that requests feed (the main router's
     /// responses, the edge ingest).
     pub metrics: metrics::AdminMetrics,
@@ -1451,6 +1457,7 @@ async fn advance_cors_origins(
         // Settings types — TenantSettings is the typed GET/PUT wire shape
         routes::settings::DbStatsResponse,
         routes::settings::TableStats,
+        routes::settings::PlatformStorage,
         routes::settings::ContentDedupStats,
         routes::settings::PurgeResponse,
         routes::settings::WipeResponse,
@@ -1693,8 +1700,6 @@ async fn advance_cors_origins(
         routes::guardrail::GuardrailClassifierTestResponse,
         streamscope_core::guardrail::ClassifierProbe,
         streamscope_core::guardrail::SampleScores,
-        streamscope_core::guardrail::DetectorInfo,
-        streamscope_core::guardrail::WindowPlan,
         routes::guardrail::GuardrailPolicyResponse,
         routes::guardrail::UpdateGuardrailPolicyRequest,
         routes::expert_profiles::ExpertMembershipResponse,
@@ -1882,6 +1887,7 @@ async fn run() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::from_default_env().add_directive("streamscope_admin=info".parse()?))
         .json()
         .init();
+    streamscope_core::scripting::init().map_err(anyhow::Error::msg)?;
     streamscope_core::observability::install_panic_logger();
     tracing::info!(version = streamscope_core::VERSION, "starting streamscopeai-admin");
     streamscope_core::runtime::log_sizing(streamscope_core::runtime::Role::ControlPlane);
@@ -1968,6 +1974,12 @@ async fn bring_up() -> anyhow::Result<()> {
         jwt_generations = %ring_signature,
         "JWT signing key generation"
     );
+
+    // The administration address lists, before anything is migrated: a value that
+    // cannot be read whole stops the start, so a typo is found by the update that
+    // brings it, never as an open or a locked console.
+    let address_policy = authz::source_address::AddressPolicy::from_settings(crate::settings::admin_settings())
+        .map_err(|e| anyhow::anyhow!("FATAL: {e}. Write IPv4 and IPv6 addresses and CIDR prefixes separated by commas, or remove the setting to allow every address"))?;
 
     db::migrations::migrate().await?;
 
@@ -2104,6 +2116,7 @@ async fn bring_up() -> anyhow::Result<()> {
         .build()
         .expect("build admin http client"),
         cors_allowlist: arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new()),
+        address_policy,
         metrics: crate::metrics::AdminMetrics::new(),
     });
 
@@ -3161,6 +3174,10 @@ fn readiness(postgres_up: bool, edge_cache_built: bool) -> (StatusCode, axum::Js
 ///
 /// Accepts `Authorization: Bearer <JWT>` — signed session token from admin login.
 ///
+/// Every credential is accepted only from an address its tenant may be
+/// administered from (`authz::source_address`); being behind this layer is what
+/// puts a router under the operator's lists.
+///
 /// On success, attaches `AdminTenantCtx` to request extensions so that
 /// `TenantConn` can extract the tenant_id for RLS scoping.
 async fn admin_auth(
@@ -3171,10 +3188,9 @@ async fn admin_auth(
     // JWT session token (per-tenant key derivation + active check). A session
     // the database could not be asked about is a 503, never a 401: the console
     // ends its session on a 401, and an outage proves nothing about it.
-    let session = match routes::admin_auth::validate_session_token(req.headers(), &state.db).await {
-        Ok(s) => s,
-        Err(e) => return Ok(axum::response::IntoResponse::into_response(routes::ApiError::from(e))),
-    };
+    // Nor is a refused address (403): it may administer again from another one.
+    let caller = Caller::of(req.headers(), req.extensions());
+    let session = routes::admin_auth::validate_session_token(req.headers(), &state, caller).await?;
     if let Some(claims) = session {
         let Some(tenant_id) = claims.aud.parse::<uuid::Uuid>().ok().map(db::tenant::TenantId::from_credential) else {
             return Err(routes::rejected_credential());
@@ -3227,12 +3243,18 @@ async fn admin_auth(
             return Ok(middleware::AutomationKeyUnverified::response(e));
         }
     };
-    count(if key_ctx.is_some() { middleware::AuthResult::Ok } else { middleware::AuthResult::Refused });
+    // A key names its tenant only once found, so its address is judged here.
+    let admitted = key_ctx.as_ref().map(|ctx| {
+        state.address_policy.admit(Administration::of_tenant(ctx.tenant_id.as_uuid()), caller)
+    });
+    count(if matches!(admitted, Some(Ok(_))) { middleware::AuthResult::Ok } else { middleware::AuthResult::Refused });
     if let Some(ctx) = key_ctx {
+        // Charged also from a refused address: each use costs the key scan.
         routes::admin_auth::record_automation_key_use(
             &state.automation_key_rate_limiter,
             req.headers(),
         );
+        admitted.transpose()?;
         req.extensions_mut().insert(ctx);
         return Ok(next.run(req).await);
     }

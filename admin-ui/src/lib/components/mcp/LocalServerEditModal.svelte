@@ -465,9 +465,9 @@
               data-testid="local-server-add-env">+ Add variable</button>
           </div>
           {#each launch.env as row, i (i)}
-            {@const locked = row.locked}
-            {@const secret = row.secret}
-            {@const nameless = namelessShown && row.name.trim() === ''}
+            {const locked = $derived(row.locked)}
+            {const secret = $derived(row.secret)}
+            {const nameless = $derived(namelessShown && row.name.trim() === '')}
             <div class="space-y-1 rounded-lg border border-(--border) p-2" data-testid="local-server-env">
               <div class="flex items-center gap-2">
                 <div class="w-2/5 shrink-0">

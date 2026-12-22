@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::authz::source_address::{Administration, Admitted, Caller};
 use crate::db::tenant::{TenantConn, TenantId};
 use crate::oidc::flow::{self, FlowState, Plane};
 use crate::oidc::http::GuardedOidcHttpClient;
@@ -157,6 +158,7 @@ pub struct EndSessionResponse {
         (status = 200, description = "Authorization URL and sealed flow state", body = BeginResponse),
         (status = 400, description = "Tenant has no identity provider configured", body = ApiErrorResponse),
         (status = 401, description = "Missing or invalid service secret", body = ApiErrorResponse),
+        (status = 403, description = "Tenant suspended, or administration is not allowed from this network address", body = ApiErrorResponse),
         (status = 500, description = "The identity provider exchange failed, or the gateway could not complete the login", body = ApiErrorResponse),
         (status = 503, description = "The database did not answer, or the identity provider did not answer", body = ApiErrorResponse),
     ),
@@ -164,16 +166,9 @@ pub struct EndSessionResponse {
 )]
 pub async fn begin(
     State(state): State<Arc<AdminState>>,
+    caller: Caller,
     Json(req): Json<BeginRequest>,
 ) -> Result<Json<BeginResponse>, ApiError> {
-    let cfg = load_tenant_oidc(&state, &req.tenant_slug).await?;
-    // Fresh trusted-CA read before any hop to the IdP. The cache is
-    // process-local and only the replica that handled an import refreshes
-    // it on its own, and an IdP behind a private CA is the common
-    // self-hosted shape — without this a login succeeds or fails by which
-    // replica the load balancer picked.
-    crate::custom_ca::refresh_from_db(&state.db).await;
-
     // A `return_to` is portal-only by construction, so its presence pins the
     // portal plane whatever the caller asked for. This is what carries the MCP
     // consent delegate, which starts a login with a `/portal/...` return_to and
@@ -185,6 +180,19 @@ pub async fn begin(
     } else {
         Plane::Admin
     };
+    // Refused here rather than only at the callback: nobody is sent to sign in
+    // at their provider for a console that will not have them.
+    if plane == Plane::Admin {
+        state.address_policy.admit(Administration::of_slug(&req.tenant_slug), caller)?;
+    }
+
+    let cfg = load_tenant_oidc(&state, &req.tenant_slug).await?;
+    // Fresh trusted-CA read before any hop to the IdP. The cache is
+    // process-local and only the replica that handled an import refreshes
+    // it on its own, and an IdP behind a private CA is the common
+    // self-hosted shape — without this a login succeeds or fails by which
+    // replica the load balancer picked.
+    crate::custom_ca::refresh_from_db(&state.db).await;
 
     let redirect_uri = RedirectUrl::new(req.redirect_uri.clone())
         .map_err(|e| ApiError::bad_request(format!("redirect_uri is not a valid URL: {e}")))?;
@@ -259,7 +267,7 @@ pub async fn begin(
         (status = 200, description = "Session established", body = CallbackResponse),
         (status = 400, description = "Login state was refused, or the provider returned no usable identity", body = ApiErrorResponse),
         (status = 401, description = "Missing service secret, or the ID token failed verification", body = ApiErrorResponse),
-        (status = 403, description = "The identity is not entitled to this plane", body = ApiErrorResponse),
+        (status = 403, description = "The identity is not entitled to this plane, or administration is not allowed from this network address", body = ApiErrorResponse),
         (status = 500, description = "The identity provider exchange failed, or the gateway could not complete the login", body = ApiErrorResponse),
         (status = 503, description = "The database did not answer, or the identity provider did not answer", body = ApiErrorResponse),
     ),
@@ -267,9 +275,18 @@ pub async fn begin(
 )]
 pub async fn callback(
     State(state): State<Arc<AdminState>>,
+    caller: Caller,
     Json(req): Json<CallbackRequest>,
 ) -> Result<Json<CallbackResponse>, ApiError> {
     let flow = flow::open(&req.flow_token, chrono::Utc::now().timestamp())?;
+    // Judged again: the browser may have moved since the login began. Before the
+    // provider's one-time code is redeemed.
+    let plane = match flow.plane {
+        Plane::Portal => AdmittedPlane::Portal,
+        Plane::Admin => AdmittedPlane::Admin(
+            state.address_policy.admit(Administration::of_tenant(flow.tenant_id), caller)?,
+        ),
+    };
     // A replica that cannot sign the session must refuse before the IdP's
     // one-time code is redeemed and before provisioning writes anything.
     crate::routes::admin_auth::keyring().ok_or_else(crate::routes::no_signing_key)?;
@@ -365,6 +382,7 @@ pub async fn callback(
             return finish(
                 &state,
                 &flow,
+                plane,
                 &cfg,
                 id_token
                     .claims(&verifier, &nonce)
@@ -376,13 +394,20 @@ pub async fn callback(
         Err(e) => return Err(OidcError::Verification(e.to_string()).into()),
     };
 
-    finish(&state, &flow, &cfg, claims, id_token.to_string()).await
+    finish(&state, &flow, plane, &cfg, claims, id_token.to_string()).await
+}
+
+/// The plane a login was started for, with the console's address check behind it.
+enum AdmittedPlane {
+    Portal,
+    Admin(Admitted),
 }
 
 /// Provision the verified identity on the plane the login was started for.
 async fn finish(
     state: &Arc<AdminState>,
     flow: &FlowState,
+    plane: AdmittedPlane,
     cfg: &TenantOidc,
     claims: &crate::oidc::types::SsIdTokenClaims,
     id_token: String,
@@ -412,8 +437,8 @@ async fn finish(
     // Before the account is read: a sign-out or an unlink from here on is later
     // than the session, and so ends it.
     let signed_in_at = chrono::Utc::now();
-    match flow.plane {
-        Plane::Portal => {
+    match plane {
+        AdmittedPlane::Portal => {
             let display_name = claims
                 .name()
                 .and_then(|n| n.get(None))
@@ -454,7 +479,7 @@ async fn finish(
                 email: user.email,
             }))
         }
-        Plane::Admin => {
+        AdmittedPlane::Admin(admitted) => {
             let identity = VerifiedOidcIdentity {
                 email: email.clone(),
                 assurance,
@@ -470,7 +495,7 @@ async fn finish(
                 &identity.console(),
             )
             .await?;
-            let token = crate::routes::admin_auth::generate_session_jwt(&account, flow.tenant_id, signed_in_at)?;
+            let token = crate::routes::admin_auth::generate_session_jwt(admitted, &account, flow.tenant_id, signed_in_at)?;
             tracing::info!(email = %account.email, tenant = %flow.tenant_slug, "oidc login: console");
             Ok(Json(CallbackResponse {
                 plane: "admin".to_string(),

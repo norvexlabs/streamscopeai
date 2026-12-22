@@ -25,6 +25,7 @@ use super::{
 };
 use crate::AdminState;
 use crate::audit_store::AuditScope;
+use crate::audit_store::scope::TurnsView;
 use crate::sql_pattern::search_text;
 use crate::audit_store::logs::{
     list_audit_logs_web, list_audit_rows,
@@ -1224,12 +1225,12 @@ pub async fn get_trace(
 ) -> Result<Json<TraceResponse>, ApiError> {
     let format = query.format.unwrap_or(ResponseFormat::Raw);
     let tenant_id = db.tenant_uuid();
-    get_trace_impl(db.conn(), tenant_id, request_id, format).await
+    get_trace_impl(db.conn(), tenant_id, request_id, format, &AuditScope::tenant(None, None)).await
 }
 
 /// The turn answering the call turn (`trace::next_turn`) and the hashes of
 /// the messages it added (`trace::answer_hashes`) — `None` when the session
-/// has no turn after it.
+/// has no turn after it, or none `view` admits.
 async fn answering_turn(
     conn: &mut Scoped,
     request_id: Uuid,
@@ -1237,8 +1238,9 @@ async fn answering_turn(
     session_id: Uuid,
     turn_number: i32,
     call_hashes: &[String],
+    view: &TurnsView,
 ) -> Result<Option<(trace::NextTurn, Vec<String>)>, ApiError> {
-    let next = trace::next_turn(conn, request_id, timestamp, session_id, turn_number)
+    let next = trace::next_turn(conn, request_id, timestamp, session_id, turn_number, view)
         .await
         .map_err(|e| {
             tracing::error!("get_trace next turn query: {e}");
@@ -1255,13 +1257,18 @@ async fn answering_turn(
 /// or those reads find nothing; per-user ownership is the caller's
 /// responsibility — the admin handler is
 /// tenant-RLS-scoped, the portal handler pre-gates with `assert_request_owned`.
+/// `scope` decides whether the turn that answered this one may be read for its
+/// calls' results ([`AuditScope::turns_view`]): the session's next turn may be
+/// another workspace's.
 pub async fn get_trace_impl(
     conn: &mut Scoped,
     tenant_id: Uuid,
     request_id: Uuid,
     format: ResponseFormat,
+    scope: &AuditScope,
 ) -> Result<Json<TraceResponse>, ApiError> {
     let include_raw = format == ResponseFormat::ParsedRaw;
+    let view = scope.turns_view();
 
     // Media-turn details live on `llm_audit.media_call`; `conversation_turns`
     // only carries the event_type discriminator + shared chat/media envelope.
@@ -1359,7 +1366,7 @@ pub async fn get_trace_impl(
         && let Some(session_id) = t_session_id
     {
         answer =
-            answering_turn(&mut *conn, t_request_id, t_timestamp, session_id, t_turn_number, &t_message_hashes)
+            answering_turn(&mut *conn, t_request_id, t_timestamp, session_id, t_turn_number, &t_message_hashes, &view)
                 .await
                 .ok();
     }
@@ -1528,7 +1535,7 @@ pub async fn get_trace_impl(
                 let next = match answer.take() {
                     Some(read) => read,
                     None => {
-                        answering_turn(&mut *conn, t_request_id, t_timestamp, session_id, t_turn_number, &t_message_hashes)
+                        answering_turn(&mut *conn, t_request_id, t_timestamp, session_id, t_turn_number, &t_message_hashes, &view)
                             .await?
                     }
                 };
@@ -2688,16 +2695,18 @@ fn unrendered_turn_marker(
 }
 
 /// Core conversation logic — callable from both HTTP handler and agent code.
-/// `linked` decides which linked parent the conversation may name
-/// ([`AuditScope::linked_view`]): the caller's own scope on the portal, the
-/// whole tenant otherwise. Every content read binds `tenant_id`, which must be
+/// `scope` decides which turns and calls of the session it holds
+/// ([`AuditScope::turns_view`], [`AuditScope::calls_view`]) and which linked
+/// parent it may name ([`AuditScope::linked_view`]): the caller's own scope on
+/// the portal, the whole tenant otherwise. Everything it states — its figures,
+/// its identity, its span — is of the turns it holds. Every content read binds `tenant_id`, which must be
 /// the connection's own tenant, or those reads find nothing.
 pub async fn get_session_conversation_impl(
     conn: &mut Scoped,
     tenant_id: Uuid,
     session_id: Uuid,
     format: ResponseFormat,
-    linked: &AuditScope,
+    scope: &AuditScope,
 ) -> anyhow::Result<ConversationResponse> {
     let include_raw = format == ResponseFormat::ParsedRaw;
 
@@ -2708,8 +2717,8 @@ pub async fn get_session_conversation_impl(
     //    The raw format returns every turn's system prompt; the parsed ones
     //    read it only where the turn opens the view (`timeline::turns`), the
     //    only place it may render.
-    let rows = timeline::turns(&mut *conn, session_id, format == ResponseFormat::Raw)
-    .await?;
+    let rows =
+        timeline::turns(&mut *conn, session_id, format == ResponseFormat::Raw, &scope.turns_view()).await?;
     // The client session ids the session's turns came under, and its own id
     // (an MCP-only session's, or one named by its client session id): what its
     // MCP, web and A2A calls are correlated by.
@@ -2730,14 +2739,14 @@ pub async fn get_session_conversation_impl(
             (Some(started), Some(ended)) => (started - MARGIN, ended + MARGIN),
             _ => (chrono::DateTime::UNIX_EPOCH, chrono::Utc::now() + chrono::Duration::days(1)),
         };
-        let (user, workspaces) = linked.calls_view();
+        let (user, workspaces) = scope.calls_view();
         timeline::CallScope { since, until, user, workspaces }
     };
 
     // Fetch session-level alert + linkage info + app_id (the latter feeds
     // post-process re-classification so rules with `app_filter` evaluate
     // identically to the proxy-time path).
-    let session_row = sessions::conversation_session(&mut *conn, session_id, linked)
+    let session_row = sessions::conversation_session(&mut *conn, session_id, scope)
     // Propagated, not swallowed: absence of this row is one of the two signals
     // that decides 404 below, so a failed read must surface as the failure it is
     // rather than as a session that does not exist.
@@ -3870,10 +3879,10 @@ fn a2a_call_event(row: A2aCallRowForSession, turn: i32) -> ConversationEvent {
         .unwrap_or_default();
 
     let (response_blocks, artifacts) = match (&row.result, &row.stream_events) {
-        (Some(result), _) => (
-            blocks_from_slots(&reply_content_slots(&result.0)),
-            artifact_views(&result.0),
-        ),
+        (Some(kept), _) => {
+            let result = domain::stored_result(&kept.0);
+            (blocks_from_slots(&reply_content_slots(result)), artifact_views(result))
+        }
         (None, Some(events)) => {
             let slots: Vec<domain::PartsSlot> = events
                 .0

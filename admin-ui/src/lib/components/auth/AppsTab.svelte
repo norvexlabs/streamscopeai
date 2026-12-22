@@ -202,7 +202,7 @@
 
     {#if loadError}<FormError message={loadError} />{/if}
     {#each missing as m (m.problem)}
-      {@const fix = fixLink(m.problem)}
+      {const fix = $derived(fixLink(m.problem))}
       <div data-testid="app-missing">
         <Callout severity="warning" title={m.problem === 'account_claim_unvouched' ? 'Apps for people need one more thing' : 'Apps need one more thing'}>
           {sentence(m.message)}
@@ -240,8 +240,8 @@
           </tr></thead>
           <tbody>
             {#each apps as a (a.id)}
-              {@const state = appState(a)}
-              {@const busy = busyId === a.id}
+              {const state = $derived(appState(a))}
+              {const busy = $derived(busyId === a.id)}
               <tr class="border-b border-(--border) last:border-0 align-top" data-testid="app-row">
                 <td class="px-4 py-3">
                   <div class="text-(--text-primary)">{a.name}</div>

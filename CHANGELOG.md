@@ -5,6 +5,222 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.60]
+
+### Changed
+
+- **BREAKING: the guardrail needs the classifier extension 2026.12.9 or later. Upgrade the extension first, then
+  Streamscope.** The new extension also works with the earlier Streamscope release, so checks continue. In the
+  other order, checks fail until the extension is upgraded: text is sent unchecked, or withheld if the guardrail
+  profile says so.
+- **BREAKING: your own text-classification server (Hugging Face Text Embeddings Inference, or another `/predict`
+  endpoint) no longer works as a classifier.** Install the classifier extension in its place. The protocol
+  `hf_text_classification` is replaced by `guardrail_check`, and the upgrade changes your saved setting. The settings
+  field `positive_label` is gone. OpenAI-moderations services and the hosted detectors work as before.
+- **BREAKING:** this release cannot be rolled back to an earlier one: earlier releases do not know the new protocol
+  and would check nothing. `ssai-stow rollback` refuses it and says so. To go back, restore the backup taken before
+  the upgrade.
+- **BREAKING: in enforce, a request is refused when the classifier does not answer and the profile says withhold**, and
+  when the user's latest message is flagged or could not be checked in full. Nothing is sent to the model. Before, the
+  model received a placeholder and answered it. The client gets HTTP 503 (`guardrail_unavailable`), which it may retry,
+  when the classifier did not answer, and HTTP 400 (`guardrail_blocked`) for the message. A tool result, attached
+  document or older message that is flagged or not checked in full still becomes a placeholder, and the request
+  completes.
+- **BREAKING: Test Classifier** shows the model that answered, the scores of two samples and the time for 8 KB of
+  text, and says when the extension is too old. The chunk sizes and labels are gone from the page and from the
+  administration API's answer.
+- **The guardrail's detector timeout is now the most one check may take**, 2 seconds by default, however much text
+  there is. Before, it applied to each call to the classifier, so a slow or failing classifier could hold a request for
+  10 seconds or more. The newest messages are read first. What is not read in time follows the profile's **on detector
+  error** choice, as before. If your users work in very long conversations and you chose **withhold**, set a longer
+  timeout under **Settings → Guardrail**.
+- All new messages of a request are checked in one call to the classifier extension, and long texts are sent whole.
+  **Max Windows** no longer applies to the extension.
+- The guide advises a GPU for a classifier in production. A classifier on a CPU is for tests.
+- Built with Stowage 0.75.0 (was 0.74.0).
+
+### Added
+
+- A response to a request that had content withheld carries the header `x-streamscope-guardrail`, with how many items
+  were withheld and why.
+- The metric `streamscope_proxy_guardrail_scan_seconds`, on the Gateway dashboards, and the alert
+  **StreamscopeGuardrailScansUnread**, for a classifier that fails or does not answer in time. The gateway overhead
+  metric no longer includes the classifier's time.
+
+### Fixed
+
+- If the gateway cannot read the saved classifier settings, it now reports an error, and a profile that says withhold
+  withholds. Before, it checked nothing and said nothing.
+- When the model behind the classifier's address changes, messages already checked are checked again with the new model.
+  Before, the previous model's results were kept for a time.
+
+## [2026.12.59]
+
+### Added
+
+- **A clear page when something goes wrong.** An unknown address or a page that fails to open now says what happened,
+  with a way to try again or go to the home page. It shows the error code to give to your administrator.
+- **A progress bar at the top of the page** while a slow page opens, in the console and the portal.
+
+### Changed
+
+- **Help texts are never cut off.** They open above everything else, also inside a dialog or a table that scrolls.
+- **Text areas grow with what you type**, up to a limit.
+- **Dialogs are easier to use with the keyboard.** The confirmation dialogs of the LLM gateway page keep the focus
+  inside and close with Escape, and the page behind a dialog no longer scrolls.
+- Animations are reduced when your system asks for less motion.
+- The console's web framework and libraries are updated to their current releases.
+
+### Fixed
+
+- **Enter on Cancel cancels.** In a confirmation dialog, Enter confirmed the action even when the **Cancel** button had
+  the focus.
+
+## [2026.12.58]
+
+### Added
+
+- **A "Destructive command" detector for your own tool rules.** It reads each command and judges what it deletes by
+  where it is and how deep, so `rm -rf /tmp/build` is cleanup and `rm -rf ~` is not.
+
+### Fixed
+
+- **The built-in "Destructive commands" rule no longer blocks ordinary cleanup.** It refused an `rm -rf` of any folder
+  inside `/`, your home or the current folder, such as `rm -rf /tmp/build`, `rm -rf ~/.cache/x` or `rm -rf .git`, a `dd`
+  that writes a file, and a `chmod 777` of any path. It now uses the detector: it blocks a recursive delete of `/`, a
+  top-level folder, a system folder or one of its folders (`/usr/lib`, `/var/lib/docker`), a home (`~`, `/root`,
+  `/home/dana`, `/c/Users/dana`) or a folder directly in it, or the whole current or parent folder (`.`, `..`, `*`,
+  `.*`), however the flags are spelled, also through `ssh` or `docker exec`; a `dd` or `>` onto a disk; `mkfs` and
+  `wipefs` of a disk, and `shred`; and a `chmod` that lets everyone write (`777`, `666`, `o+w`) to `/`, a system folder,
+  a home, its key folders, the Docker socket or a credential file. Emptying `/tmp`, `/var/cache` or a home's caches
+  (`~/.cache`, `~/.gradle`) is cleanup. If you edited this rule, your copy is kept: compare it with the built-in one.
+- **The commands of a Responses built-in shell call are read one by one.** A rule read them as one line, so a word of
+  one command could read as part of the one before it.
+
+## [2026.12.57]
+
+### Changed
+
+- **BREAKING: transform scripts are written in Python.** Scripts in the previous language no longer run, and they are
+  not converted. **The upgrade deletes the scripts your organisation wrote**, and the experts' pending script
+  suggestions: copy what you need from **Governance → Transforms** first. Redaction scripts are included, so nothing
+  they removed is removed until you write them again. A supplied script that you edited goes back to our version; it
+  stays on or off as you left it, and one you deleted stays deleted. One you renamed is deleted, and comes back under
+  its own name, on or off as we supply it. A transform profile of its own (**Standalone**)
+  loses its copies of the supplied scripts: after the upgrade, open the profile and choose **Reset to seed**. The
+  supplied scripts come back in Python, each on or off as we supply it: switch on again those you used. If you
+  edited the **Transform Suggestions** text of the experts, it goes back to ours too. The Admin Guide explains how to
+  write a script.
+- **BREAKING:** this release cannot be rolled back to an earlier one: earlier releases cannot run Python scripts.
+  `ssai-stow rollback` refuses it and says so. To go back, restore the backup taken before the upgrade.
+- **Scripts run in a sandbox**: each run may do about 100 milliseconds of work and use 32 MB, and has no access to
+  files, the network or another organisation's data. The work is counted, not timed, so a busy server does not stop a
+  script early. A script that fails or runs too long ends only its own run.
+- **A script that returns nothing or the wrong type now fails with a message** that says what is wrong. Before, it was
+  ignored, or it emptied the conversation.
+- **BREAKING:** the setting `rhai_fail_mode` of the administration API is named `script_fail_mode`. Its value is kept.
+
+### Fixed
+
+- The two supplied scripts that anonymize email addresses never matched an address.
+- An expert's suggested script for several models or apps was dropped instead of shown.
+- In fail-closed mode, the notice that replaces a withheld response block no longer shows the script's error, which
+  could quote the script and the content it withheld. The error stays in the audit.
+
+## [2026.12.56]
+
+### Changed
+
+- No change of its own: this release publishes the changes of 2026.12.54 and 2026.12.55, which were not released on their own.
+
+## [2026.12.55]
+
+### Security
+
+- **A request whose client leaves is recorded and charged.** Before, a model, media or MCP request whose client hung up
+  before the answer began left no audit row and moved no budget, though the provider had received it. It is now recorded
+  as **Client disconnect** (499), and a priced request is charged an estimate of its input, marked **Estimated cost**.
+  A client that read a stream and left before its usage count is charged the same estimate.
+- **A video, image or embeddings request can no longer cost nothing.** A video request naming no length, an image answer
+  that counts no image and an embeddings answer with no token count are charged an estimate from the request. A
+  transcription answered as plain text (`text`, `srt` or `vtt`) carries no duration and is still marked **Unpriced**.
+  "Budgets" in the Admin Guide lists each case.
+- **A caller can no longer choose which of your provider organisations is billed.** The `OpenAI-Organization` and
+  `OpenAI-Project` headers travel only with the caller's own provider key, and the provider's organisation id is no longer
+  shown to a caller using the gateway's key.
+- **Secrets in the details of an audit record are always masked.** One setting's change showed the agent's key.
+
+### Changed
+
+- **The size of the platform's database is shown only to platform administrators**, on the new **Settings → Database**
+  tab. An organisation's **Audit Retention** tab shows its own savings only.
+
+## [2026.12.54]
+
+### Added
+
+- **Limit where administrators connect from.** Two new optional settings take addresses and networks, IPv4 and IPv6:
+  `ADMIN_ALLOW` for the console and API of an organisation, and `SYSTEM_ALLOW` for the platform. They cover sign-in, setup,
+  invites, open sessions and automation keys. The portal, the gateway, `ssai` and MCP sign-in stay open. Without them,
+  access is open as before. See "Limit where administrators connect from" in the Operator Guide, also for how to get back in.
+
+### Security
+
+- **A shared workspace shows only what was sent through it.** When one person used the same client session with keys of two
+  workspaces, members of a workspace that shares its conversations could also read, and download, what that person
+  had sent through the other one. A rule that sends sessions to another product sent it too.
+- **Disabling a user ends the access of their MCP clients at once.** Before, a client could go on for up to an hour. When you enable
+  the user again, their clients continue by themselves.
+- **An A2A agent can no longer put text where the screening does not look.** The caller receives only what the gateway could read.
+  A reply in a wrong shape is refused with the error `-32006`, and what is not in the A2A protocol is left out. The audit trail keeps
+  the whole reply. A request that names a member twice, carries a member JSON-RPC does not define, or has an id that is
+  not a string, a whole number or null is refused with `-32600`: the agent could read it otherwise than the gateway did.
+- **A model server, MCP server or agent can no longer stop the gateway** by sending a very long run of empty frames in a stream.
+
+### Changed
+
+- The Admin Guide now says that everyone with access to the same A2A agent shares its tasks, also across workspaces.
+- The Operator Guide now says that the database snapshots of old upgrades are not encrypted and are yours to delete.
+
+## [2026.12.53]
+
+### Security
+
+- **A key whose maker has left is shown until you handle it.** A key of a service account, and a key made for another
+  person, keeps working when the administrator or manager who made it leaves. That person saw the value of the key,
+  and nothing said so. Now every key remembers who made it. When that person loses the role, by hand or by your identity
+  provider's groups, the dashboard, the notifications and **Governance → Keys** (status **Maker has left**)
+  name the key until you rotate or revoke it.
+- **A manager can use only the automation accounts that managers made for the workspace.** Before, a manager could make a
+  key on any service account of the workspace, and read that account's conversations with it.
+- **A manager's automation account has a limit.** Each such account now has the workspace's member limit, where it had
+  none, and a manager cannot make a lasting gateway key for a service account. Several accounts each have their own limit:
+  the workspace's pool bounds them together. As before, an automation account is
+  not asked for a sandbox: its keys now end within 24 hours.
+
+### Fixed
+
+- Rotating a service account's `vk-` key that is bound to one provider keeps that binding. Before, the new key reached every
+  pass-through provider of the workspace.
+
+### Changed
+
+- **BREAKING:** a gateway key made with a manager's automation key (`ak-`) must expire within 24 hours. `ssai` already does
+  this (2 hours by default). A script that calls the portal API must send `expires_at`, and `--key-ttl` takes 24 hours
+  at most with an automation key.
+- **BREAKING:** the portal API no longer takes an `email` for a new automation account. The gateway always chooses the
+  address. Before, a manager could take the address of a future colleague and so block their first sign-in.
+- **Before you update:** automation accounts that managers made now count against the workspace's member limit. If a job
+  needs more, set an exception for its account under **Workspace → Rate Limits**.
+- **After you update**, on **Governance → Keys**:
+  - Rotate the keys that people who left may know. Keys made before this version do not name an administrator: they show
+    **Maker not recorded**, or **Made by an administrator** (or **a manager**) without an address.
+  - Look at the **Portal automation** keys. A manager could make one on a service account of yours: revoke those you do not
+    want.
+  - Look at gateway keys of automation accounts that never expire. Revoke those that nobody needs.
+  - An automation account created through the API with an address of its own is no longer shown to managers. Its keys
+    keep working, and you manage it under **Service Accounts**.
+
 ## [2026.12.52]
 
 ### Added

@@ -661,7 +661,7 @@
     <EmptyState title="Server not available" body={loadError || 'This server does not exist.'} />
   </div>
 {:else}
-  {@const srv = server}
+  {const srv = $derived(server)}
   <TabbedPage
     title={srv.name}
     subtitle={`${srv.provider} · ${endpoints.length} endpoint${endpoints.length === 1 ? '' : 's'} · ${srv.model_count} model${srv.model_count === 1 ? '' : 's'}`}
@@ -921,7 +921,7 @@
               </thead>
               <tbody>
                 {#each endpoints as e, i (e.id)}
-                  {@const status = endpointStatus(e)}
+                  {const status = $derived(endpointStatus(e))}
                   <tr class="border-b border-(--border)" data-endpoint-row={e.url}>
                     <td class="px-4 py-2 whitespace-nowrap">
                       <button onclick={() => move(e, -1)} disabled={i === 0 || busyId !== null} aria-label="Move up" class="disabled:opacity-30"><Icon name="chevronUp" size="sm" tone="neutral" /></button>
@@ -1216,7 +1216,7 @@
               <table class="w-full text-sm" data-qos-endpoint-overrides>
                 <tbody>
                   {#each endpoints as e (e.id)}
-                    {@const own = probe?.endpoints.find((p) => p.endpoint_id === e.id)?.suggested_max_in_flight}
+                    {const own = $derived(probe?.endpoints.find((p) => p.endpoint_id === e.id)?.suggested_max_in_flight)}
                     <tr class="border-b border-(--border) last:border-0">
                       <td class="py-2 pr-3"><span class="font-mono text-xs">{e.url}</span></td>
                       <td class="py-2 px-3 text-xs text-(--text-secondary)">

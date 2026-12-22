@@ -489,6 +489,9 @@ fn passthrough_meta_base(
         request_memory: None,
         request_started_at: Instant::now(),
         estimated_input_tokens: 0,
+        // Another gateway forwarded it and reports what was used.
+        chargeable_input_tokens: 0,
+        recorded: false,
         upstream_server_id: None,
         // Inline AI observes a call it did not forward: no endpoint answered it.
         endpoint_id: None,
@@ -634,7 +637,7 @@ async fn analyze_request(
         Some(&ctx.config.tool_field_profiles),
         Some(&ctx.config.mcp),
         ctx.config.sanitize_tool_names,
-        ctx.config.rhai_fail_mode_enum(),
+        ctx.config.script_fail_mode(),
         Some(&pre_content),
         Some(session_info.session_id),
         &ctx.config.loop_guard_for(Some(ctx.user.workspace_id)),
@@ -671,6 +674,10 @@ async fn analyze_request(
         (&mut api_request, stream_options_snapshot)
     {
         c.stream_options = snapshot;
+    }
+
+    if let Some((took, read)) = phase.guardrail.scan {
+        state.proxy_stats.record_guardrail_scan(took, read);
     }
 
     // Assemble the request-phase audit pieces exactly as the proxied handler

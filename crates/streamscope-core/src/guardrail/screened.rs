@@ -68,6 +68,11 @@ pub struct Screened {
     /// it was found in, so the record holds it for that conversation alone,
     /// even when nothing about it is done again (an observe finding).
     pub found: bool,
+    /// Why an enforce check withheld one of its messages, when one did: what
+    /// the user wrote before a document or a tool's result.
+    pub withheld: Option<super::Withheld>,
+    /// Whether what was withheld is what the user wrote.
+    pub own: bool,
 }
 
 static SCREENED: LazyLock<moka::future::Cache<String, Arc<Screened>>> = LazyLock::new(|| {
@@ -86,6 +91,8 @@ static SCREENED: LazyLock<moka::future::Cache<String, Arc<Screened>>> = LazyLock
 /// them changed screens everything again. Settings that decide nothing about
 /// an inbound verdict (a detection notice, response scanning, the detector's
 /// timeout, the web surface's spotlighting and window cap) are not part of it.
+/// The model the endpoint last answered with is: another model behind the same
+/// URL reads everything again.
 pub fn fingerprint(settings: &GuardrailSettings) -> String {
     let mut inbound = settings.clone();
     inbound.notify_on_detection = false;
@@ -94,8 +101,18 @@ pub fn fingerprint(settings: &GuardrailSettings) -> String {
     // The web surface's own knobs.
     inbound.spotlight = false;
     inbound.max_windows_content = 0;
-    let json = serde_json::to_vec(&inbound).unwrap_or_default();
+    let model = model(settings);
+    let json = serde_json::to_vec(&(&inbound, &model)).unwrap_or_default();
     hex::encode(&Sha256::digest(&json)[..16])
+}
+
+fn model(settings: &GuardrailSettings) -> Option<String> {
+    settings.classifier_url.as_deref().and_then(super::check::model_of)
+}
+
+/// Whether the settings' classifier has named its model in this process.
+pub fn model_known(settings: &GuardrailSettings) -> bool {
+    model(settings).is_some()
 }
 
 /// One entry's key: the conversation's for a verdict held for it alone, none
@@ -158,6 +175,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn another_model_behind_the_same_url_is_another_check() {
+        let url = "http://fingerprint-model.test:8000";
+        let settings = GuardrailSettings { classifier_url: Some(format!("{url}/")), ..Default::default() };
+        let serve = |model: &str| {
+            crate::guardrail::check::answered_with(url, model.to_string());
+            fingerprint(&settings)
+        };
+        let small = serve("small@1");
+        assert_eq!(small, serve("small@1"), "the same model keeps what was read");
+        assert_ne!(small, serve("small@2"), "a new revision reads again");
+        assert_ne!(small, serve("base@1"));
+    }
+
+    #[test]
     fn an_entry_weighs_what_it_occupies_not_only_its_text() {
         let key = held_entry(uuid::Uuid::nil(), "f", "anthropic", "k", Some(uuid::Uuid::nil()));
         assert_eq!(key.capacity(), key.len(), "a held key keeps no spare capacity");
@@ -166,7 +197,7 @@ mod tests {
         // Every byte an edit keeps counts, at its allocation.
         let mut text = String::with_capacity(1000);
         text.push_str("[REDACTED]");
-        let edited = Screened { texts: vec![(0, text)], badges: Vec::new(), found: true };
+        let edited = Screened { texts: vec![(0, text)], badges: Vec::new(), found: true, ..Default::default() };
         assert_eq!(weight(&key, &edited) as usize, plain + edited.texts.capacity() * std::mem::size_of::<(usize, String)>() + 1000);
     }
 }

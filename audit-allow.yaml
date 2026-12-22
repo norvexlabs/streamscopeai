@@ -78,6 +78,11 @@
   path: /usr/libexec/docker/cli-plugins/docker-compose
   reason: "quadratic time parsing hostile HTML, in golang.org/x/net/html. Compose 5.8.1, Docker's latest for Ubuntu 26.04, does not compile golang.org/x/net/html (go list -deps of its command at v5.8.1), so the vulnerable code is not in it: the scanner matches the module version (checked 2026-12-15). A Compose release on x/net 0.62.0 or later drops the match"
   expires: 2027-02-01
+- id: CVE-2026-155441
+  artifact: postgres
+  package: krb5-libs
+  reason: "an authenticated attacker against kadmin, MIT krb5's administration server. The postgres image carries krb5-libs only for the GSSAPI client libraries postgres links (libgssapi_krb5, libkrb5, libkrb5support): it has no kadmind, no krb5kdc and no krb5-server package, and no binary in it links libkadm5srv or libkadm5clnt (ldd over every binary and library, checked 2026-12-21), so the vulnerable server code never runs. The shipped database also signs in with passwords only, never GSSAPI. 1.22.5-r0 drops the match and is in Alpine 3.24 and 3.25, but every official postgres 18 Alpine image still carries 1.22.4-r0 (18.7-alpine3.24 35e90594 and 18-alpine 8b91ad9f, checked 2026-12-21). Repin to the first official digest carrying 1.22.5"
+  expires: 2027-01-25
 - id: CVE-2026-140044
   artifact: postgres
   package: busybox

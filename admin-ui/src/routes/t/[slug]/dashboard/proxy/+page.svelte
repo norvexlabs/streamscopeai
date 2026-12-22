@@ -101,7 +101,7 @@
   </MetricGrid>
 
   {#if data}
-    {@const translation = data.translation_stats}
+    {const translation = $derived(data.translation_stats)}
     <div class="mb-6">
       <BreakdownPanel
         title="Protocol Translation"

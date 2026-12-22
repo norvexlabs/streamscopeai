@@ -29,13 +29,13 @@ use streamscope_core::middleware::ip_rate_limit::RateLimiter;
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 const OUT_OF_SCOPE: [&str; 3] = ["/api/v1/mcp/oauth/", "/api/v1/cli/oauth/", "/api/v2/edge/"];
 
-struct Operation {
-    method: &'static str,
-    path: String,
+pub(crate) struct Operation {
+    pub(crate) method: &'static str,
+    pub(crate) path: String,
     op: Value,
 }
 
-fn operations() -> Vec<Operation> {
+pub(crate) fn operations() -> Vec<Operation> {
     let spec = serde_json::to_value(published_api_doc()).expect("the spec serialises");
     let mut ops = Vec::new();
     for (path, item) in spec["paths"].as_object().expect("spec has paths") {
@@ -405,12 +405,14 @@ fn dead_pool_state() -> Arc<AdminState> {
         ),
         http_client: reqwest::Client::new(),
         cors_allowlist: arc_swap::ArcSwap::from_pointee(std::collections::HashSet::new()),
+        address_policy: crate::authz::source_address::AddressPolicy::from_settings(&Default::default())
+            .expect("the default lists parse"),
         metrics: crate::metrics::AdminMetrics::new(),
     })
 }
 
 /// The spec path with every `{param}` filled by a value any parameter type parses.
-fn concrete(path: &str) -> String {
+pub(crate) fn concrete(path: &str) -> String {
     let mut out = String::new();
     let mut rest = path;
     while let Some(open) = rest.find('{') {

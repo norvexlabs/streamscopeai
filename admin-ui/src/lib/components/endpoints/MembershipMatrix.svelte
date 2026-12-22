@@ -68,7 +68,7 @@
           <td class="px-3 py-2 text-right font-mono text-xs text-(--text-secondary)">{m.context_window ? formatTokens(m.context_window) : '—'}</td>
           <td class="px-3 py-2 text-right font-mono text-xs text-(--text-secondary)">{servedBy(m.cells)}/{m.cells.length}</td>
           {#each m.cells as c (c.endpoint_id)}
-            {@const g = GLYPH[cellGlyph(c)]}
+            {const g = $derived(GLYPH[cellGlyph(c)])}
             <td class="px-3 py-2 text-center {g.classes}" title={cellTitle(c)} data-cell={cellGlyph(c)}>
               <span aria-hidden="true">{g.mark}</span><span class="sr-only">{g.label}</span>
             </td>

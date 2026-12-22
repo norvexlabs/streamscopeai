@@ -58,6 +58,10 @@ pub enum NotificationKind {
     /// upstream and administrator-value version, so a fix that fails again
     /// re-notifies.
     McpUpstreamUnusable,
+    /// Keys keep working whose maker is no longer a manager or an administrator
+    /// ([`crate::key_maker`]). One per maker; the Dashboard's tile and the Keys
+    /// page list them until each is rotated or revoked.
+    KeyMakerLeft,
 }
 
 impl NotificationKind {
@@ -74,6 +78,7 @@ impl NotificationKind {
             NotificationKind::AgentAnalysisFailing => "agent_analysis_failing",
             NotificationKind::EdgeSyncRowsDropped => "edge_sync_rows_dropped",
             NotificationKind::McpUpstreamUnusable => "mcp_upstream_unusable",
+            NotificationKind::KeyMakerLeft => "key_maker_left",
         }
     }
 
@@ -88,7 +93,8 @@ impl NotificationKind {
             | NotificationKind::ApplianceUpgradeAvailable
             | NotificationKind::AgentAnalysisFailing
             | NotificationKind::EdgeSyncRowsDropped
-            | NotificationKind::McpUpstreamUnusable => 1,
+            | NotificationKind::McpUpstreamUnusable
+            | NotificationKind::KeyMakerLeft => 1,
             NotificationKind::UpstreamRecovered => 0,
         }
     }

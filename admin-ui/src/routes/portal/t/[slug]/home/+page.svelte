@@ -184,7 +184,7 @@
         {/if}
 
         {#if home.team}
-          {@const team = home.team}
+          {const team = $derived(home.team)}
           <Panel
             title={m.portal_home_team_title({ workspace: team.name })}
             subtitle={m.portal_home_team_members({ count: team.members })}

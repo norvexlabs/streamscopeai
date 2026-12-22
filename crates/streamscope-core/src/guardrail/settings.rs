@@ -41,7 +41,7 @@ pub enum GuardrailMode {
 pub enum GuardrailFailMode {
     /// Pass the content through on a detector error and stamp a
     /// `GuardrailError` badge. Availability over strictness — mirrors the
-    /// `rhai_fail_mode` default.
+    /// `script_fail_mode` default.
     #[default]
     Open,
     /// Treat a detector error as a block (enforce mode only — in observe mode
@@ -57,11 +57,10 @@ pub enum GuardrailFailMode {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ClassifierProtocol {
-    /// HuggingFace text-classification `/predict` — the de-facto shape spoken
-    /// by TEI, HF Inference Endpoints, and the `transformers` pipeline. The
-    /// classifier extension serves this.
+    /// `POST /v1/guardrails/check`, served by the classifier extension: one
+    /// request per scan, whole texts, scores back. The URL is the base URL.
     #[default]
-    HfTextClassification,
+    GuardrailCheck,
     /// OpenAI `/v1/moderations` — the most widely-adopted external guardrail
     /// shape (OpenAI / Azure / various vendors). Unlocks hosted
     /// guardrails with zero per-vendor code.
@@ -80,10 +79,9 @@ pub enum ClassifierProtocol {
 }
 
 impl ClassifierProtocol {
-    /// A third party's hosted detector, called with a stored credential — no
-    /// `/info` description, no token count.
+    /// A third party's hosted detector, called with a stored credential.
     pub fn is_vendor(self) -> bool {
-        !matches!(self, Self::HfTextClassification | Self::OpenaiModerations)
+        !matches!(self, Self::GuardrailCheck | Self::OpenaiModerations)
     }
 }
 
@@ -125,14 +123,6 @@ pub struct GuardrailSettings {
     #[serde(default)]
     pub protocol: ClassifierProtocol,
 
-    /// Label that signals a positive (injection) classification in the
-    /// `hf_text_classification` response. ProtectAI's model emits `INJECTION`;
-    /// another model may use `malicious` / `LABEL_1`. Ignored by
-    /// `openai_moderations` (which carries an explicit `flagged` field).
-    /// Never hardcode the label at the call site — it rides here.
-    #[serde(default = "default_positive_label")]
-    pub positive_label: String,
-
     /// Confidence at or above which a verdict counts as flagged.
     #[serde(default = "default_threshold")]
     pub threshold: f32,
@@ -157,7 +147,8 @@ pub struct GuardrailSettings {
     /// Maximum number of bounded sliding windows a single long **prose** input
     /// (the inbound prompt, the model's own response) is split into before
     /// classification. Caps the batch a giant prompt can generate. `0` is
-    /// treated as `1`.
+    /// treated as `1`. Both window caps are for the moderations and hosted
+    /// protocols; a `guardrail_check` detector is sent whole texts.
     #[serde(default = "default_max_windows")]
     pub max_windows: u32,
 
@@ -188,6 +179,11 @@ pub struct GuardrailSettings {
     /// and endpoint host ([`VendorCredential::open`]). Never serialized.
     #[serde(skip)]
     pub credential: VendorCredential,
+
+    /// The stored backend does not parse
+    /// ([`GuardrailBackendSettings::unreadable`]).
+    #[serde(skip)]
+    pub unreadable: bool,
 }
 
 /// All PII entity types the v1 detector recognizes. The default
@@ -330,10 +326,6 @@ impl PiiSettings {
     }
 }
 
-fn default_positive_label() -> String {
-    "INJECTION".to_string()
-}
-
 fn default_threshold() -> f32 {
     0.9
 }
@@ -362,17 +354,12 @@ fn default_max_windows() -> u32 {
 
 fn default_max_windows_content() -> u32 {
     // 32 windows (adjacent ones sharing a tenth): ~58 KB of extracted text at
-    // the fixed 2,000-byte windows of a classifier that does not describe
-    // itself, ~104 KB at the 3.6 KB windows the extension's default model is
-    // sent, ~53 KB at the 1.8 KB windows of a 512-token model — a long article
-    // or reference page read end-to-end, where the prose cap (~11 KB) stops a
+    // the 2,000-byte windows of a moderations endpoint — a long article or
+    // reference page read end-to-end, where the prose cap (~11 KB) stops a
     // fifth of the way in and leaves the tail unclassified, and about the ~55K
-    // characters hosted detectors accept for retrieved grounding material (a
-    // 512-token model falls just short of it). A described detector's round
-    // also reads at most what its time does (~12,500 tokens, ~50 KB of prose
-    // on a 2-CPU classifier): a page at this cap may be read in part, and is
-    // then reported so; the per-round ceilings in `classify_texts` bound a
-    // many-result round regardless.
+    // characters hosted detectors accept for retrieved grounding material. The
+    // per-round ceiling in `classify_texts` bounds a many-result round
+    // regardless.
     32
 }
 
@@ -384,7 +371,6 @@ impl Default for GuardrailSettings {
             scan_inbound: false,
             classifier_url: None,
             protocol: ClassifierProtocol::default(),
-            positive_label: default_positive_label(),
             threshold: default_threshold(),
             timeout_ms: default_timeout_ms(),
             fail_mode: GuardrailFailMode::default(),
@@ -394,6 +380,7 @@ impl Default for GuardrailSettings {
             notify_on_detection: false,
             pii: PiiSettings::default(),
             credential: VendorCredential::default(),
+            unreadable: false,
         }
     }
 }
@@ -420,16 +407,11 @@ impl GuardrailSettings {
     }
 
     /// `true` when the guardrail is both enabled and has a resolved classifier
-    /// URL — the only state in which the hook actually calls a detector. A
-    /// tenant that flips `enabled` on without a classifier stays inert rather
-    /// than failing requests.
+    /// URL — or a stored backend that does not parse, whose scans fail rather
+    /// than go missing. A tenant that flips `enabled` on without a classifier
+    /// stays inert rather than failing requests.
     pub fn is_active(&self) -> bool {
-        self.enabled
-            && self
-                .classifier_url
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|u| !u.is_empty())
+        self.enabled && (self.unreadable || self.classifier_url.as_deref().is_some_and(|u| !u.trim().is_empty()))
     }
 
     /// Whether the inbound hop screens a request: the injection check on the
@@ -468,7 +450,7 @@ impl GuardrailSettings {
             // ── tenant-wide backend ──
             classifier_url: backend.classifier_url.clone(),
             protocol: backend.protocol,
-            positive_label: backend.positive_label.clone(),
+            unreadable: backend.unreadable,
             timeout_ms: backend.timeout_ms,
             spotlight: backend.spotlight,
             max_windows: backend.max_windows,
@@ -491,15 +473,13 @@ pub struct GuardrailBackendSettings {
     /// Which wire shape `classifier_url` speaks.
     #[serde(default)]
     pub protocol: ClassifierProtocol,
-    /// Label that signals a positive (injection) classification for
-    /// `hf_text_classification`. Ignored by `openai_moderations`.
-    #[serde(default = "default_positive_label")]
-    pub positive_label: String,
     /// Per-request detector budget in milliseconds.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// Maximum bounded sliding windows a single long **prose** input (inbound
-    /// prompt / model response) is split into. `0`→`1`.
+    /// prompt / model response) is split into. `0`→`1`. Both window caps are
+    /// for the moderations and hosted protocols; a `guardrail_check` detector
+    /// is sent whole texts.
     #[serde(default = "default_max_windows")]
     pub max_windows: u32,
     /// Same cap for gateway-fetched **third-party content** (web results, peer
@@ -514,6 +494,27 @@ pub struct GuardrailBackendSettings {
     /// per-profile.
     #[serde(default)]
     pub notify_on_detection: bool,
+    /// The stored value does not parse, so which classifier to ask is unknown.
+    /// Every scan then fails as one whose detector does not answer, and the
+    /// profile's fail mode decides — never a check that is silently off.
+    #[serde(skip)]
+    pub unreadable: bool,
+}
+
+impl GuardrailBackendSettings {
+    /// The backend stored in `system_settings.guardrail`: the inert default
+    /// when there is none, [`Self::unreadable`] when it does not parse.
+    pub fn from_stored(stored: Option<&serde_json::Value>) -> Self {
+        let Some(stored) = stored else { return Self::default() };
+        Self::deserialize(stored).unwrap_or_else(|e| {
+            tracing::error!(
+                error = %e,
+                "the stored guardrail settings do not parse: nothing is screened for injection, and a profile that \
+                 withholds on a detector error withholds; save them again under Settings, Guardrail"
+            );
+            Self { unreadable: true, ..Self::default() }
+        })
+    }
 }
 
 impl Default for GuardrailBackendSettings {
@@ -521,12 +522,12 @@ impl Default for GuardrailBackendSettings {
         Self {
             classifier_url: None,
             protocol: ClassifierProtocol::default(),
-            positive_label: default_positive_label(),
             timeout_ms: default_timeout_ms(),
             max_windows: default_max_windows(),
             max_windows_content: default_max_windows_content(),
             spotlight: true,
             notify_on_detection: false,
+            unreadable: false,
         }
     }
 }
@@ -585,8 +586,7 @@ mod tests {
         assert!(!s.enforces());
         assert_eq!(s.mode, GuardrailMode::Observe);
         assert_eq!(s.fail_mode, GuardrailFailMode::Open);
-        assert_eq!(s.protocol, ClassifierProtocol::HfTextClassification);
-        assert_eq!(s.positive_label, "INJECTION");
+        assert_eq!(s.protocol, ClassifierProtocol::GuardrailCheck);
         assert_eq!(s.threshold, 0.9);
         assert_eq!(s.timeout_ms, 2000);
         assert!(s.spotlight);
@@ -650,7 +650,6 @@ mod tests {
             scan_inbound: true,
             classifier_url: Some("http://c:8000".to_string()),
             protocol: ClassifierProtocol::OpenaiModerations,
-            positive_label: "malicious".to_string(),
             threshold: 0.75,
             timeout_ms: 300,
             fail_mode: GuardrailFailMode::Closed,
@@ -669,6 +668,7 @@ mod tests {
                 fail_mode: GuardrailFailMode::Closed,
             },
             credential: VendorCredential::default(),
+            unreadable: false,
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: GuardrailSettings = serde_json::from_str(&json).unwrap();
@@ -742,12 +742,12 @@ mod tests {
         let backend = GuardrailBackendSettings {
             classifier_url: Some("http://c:8000".to_string()),
             protocol: ClassifierProtocol::OpenaiModerations,
-            positive_label: "malicious".to_string(),
             timeout_ms: 250,
             max_windows: 8,
             max_windows_content: 24,
             spotlight: false,
             notify_on_detection: true,
+            unreadable: false,
         };
         let policy = GuardrailPolicy {
             enabled: true,
@@ -761,7 +761,6 @@ mod tests {
         // backend half
         assert_eq!(r.classifier_url.as_deref(), Some("http://c:8000"));
         assert_eq!(r.protocol, ClassifierProtocol::OpenaiModerations);
-        assert_eq!(r.positive_label, "malicious");
         assert_eq!(r.timeout_ms, 250);
         assert_eq!(r.max_windows, 8);
         assert_eq!(r.max_windows_content, 24);
@@ -779,6 +778,39 @@ mod tests {
     fn policy_empty_json_yields_defaults() {
         let p: GuardrailPolicy = serde_json::from_str("{}").unwrap();
         assert_eq!(p, GuardrailPolicy::default());
+    }
+
+    /// A protocol this release does not know is what a later release, or a
+    /// hand edit, leaves: the check must fail, never vanish.
+    #[tokio::test]
+    async fn a_stored_backend_that_does_not_parse_fails_every_scan() {
+        use crate::guardrail::{run_enforce, run_observe, GuardrailInput, GuardrailSurface};
+        let stored = serde_json::json!({ "classifier_url": "http://c:8000", "protocol": "hf_text_classification" });
+        let backend = GuardrailBackendSettings::from_stored(Some(&stored));
+        let inputs = [GuardrailInput { id: "0".into(), classifiable: "hello".into(), target: String::new() }];
+        let with = |mode, fail_mode, enabled| {
+            let policy = GuardrailPolicy { enabled, mode, fail_mode, ..Default::default() };
+            GuardrailSettings::resolve(&backend, &policy, &VendorCredential::default())
+        };
+        let reasons = |badges: &[crate::audit::badge::AuditBadge]| serde_json::to_string(badges).unwrap();
+
+        let closed = with(GuardrailMode::Enforce, GuardrailFailMode::Closed, true);
+        let out = run_enforce(&closed, &inputs, GuardrailSurface::Inbound).await.expect("not inert");
+        assert!(out.strips["0"].contains("could not be screened"), "{:?}", out.strips);
+        assert!(reasons(&out.badges).contains("\"settings\""), "{}", reasons(&out.badges));
+        assert_eq!(crate::guardrail::Withheld::of_step(&out.steps[0]), crate::guardrail::Withheld::Unavailable);
+
+        let open = with(GuardrailMode::Enforce, GuardrailFailMode::Open, true);
+        let out = run_enforce(&open, &inputs, GuardrailSurface::Inbound).await.expect("not inert");
+        assert!(out.strips.is_empty() && reasons(&out.badges).contains("\"settings\""));
+        let observe = with(GuardrailMode::Observe, GuardrailFailMode::Closed, true);
+        let out = run_observe(&observe, &inputs, GuardrailSurface::Inbound).await.expect("not inert");
+        assert!(reasons(&out.badges).contains("\"settings\""));
+
+        // A profile switched off stays off, and what parses, or is absent, is no error.
+        assert!(!with(GuardrailMode::Enforce, GuardrailFailMode::Closed, false).is_active());
+        assert_eq!(GuardrailBackendSettings::from_stored(None), GuardrailBackendSettings::default());
+        assert!(!GuardrailBackendSettings::from_stored(Some(&serde_json::json!({ "protocol": "guardrail_check" }))).unreadable);
     }
 
     #[test]

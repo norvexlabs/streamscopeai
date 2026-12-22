@@ -6,7 +6,7 @@ output_types: [transform_suggestion, alert, memory]
 merge: true
 ---
 
-This axis monitors LLM conversation sessions flowing through a proxy gateway for organizational usage-policy violations, and proposes Rhai transform scripts that enforce guardrails proactively.
+This axis monitors LLM conversation sessions flowing through a proxy gateway for organizational usage-policy violations, and proposes Python transform scripts that enforce guardrails proactively.
 
 The question this axis answers is *what users are asking the LLM to do* and whether it aligns with acceptable use policy — not whether the content carries security threats (PII, credentials, and prompt injection are outside this axis).
 

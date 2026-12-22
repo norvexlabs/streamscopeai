@@ -3,7 +3,7 @@
 //!
 //! Each cycle: fetches recent sessions via direct DB queries, runs each session
 //! through relevant experts (security, compliance, cost, quality, anomaly, tool
-//! policy), and produces three outputs: transform program suggestions (Rhai scripts),
+//! policy), and produces three outputs: transform program suggestions (scripts),
 //! per-session alerts (severity + note), and updated expert memory. Experts are
 //! loaded from seed files and execute via LLM tool calling (`submit_analysis`).
 

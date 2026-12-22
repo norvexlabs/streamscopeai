@@ -360,6 +360,28 @@ pub async fn a2a_handler(
             .await;
     }
     let rpc_id = parsed.get("id").cloned().unwrap_or(Value::Null);
+    // What is read here is what the agent reads: the envelope's own members, each
+    // once, and an id as JSON-RPC 2.0 has one. The caller's bytes then travel as
+    // they came, numbers included.
+    let whole = |n: &serde_json::Number| n.is_i64() || n.is_u64();
+    let refusal = if !matches!(&rpc_id, Value::String(_) | Value::Null) && !rpc_id.as_number().is_some_and(whole) {
+        // A fraction, or a number too large to keep exact, would come back to the
+        // caller changed.
+        Some("the request's id is not a string, a whole number or null")
+    } else if parsed.as_object().is_some_and(|m| m.keys().any(|k| !["jsonrpc", "id", "method", "params"].contains(&k.as_str()))) {
+        Some("the request has a member JSON-RPC 2.0 does not define")
+    } else if !streamscope_core::a2a::domain::members_distinct(&body) {
+        Some("the request names a member twice")
+    } else {
+        None
+    };
+    if let Some(why) = refusal {
+        let id = if matches!(rpc_id, Value::String(_)) || rpc_id.as_number().is_some_and(whole) { rpc_id } else { Value::Null };
+        let envelope = jsonrpc_error(&id, A2aErrorCode::InvalidRequest, why);
+        return audit
+            .reply(Reason::BadRequest, None, StatusCode::BAD_REQUEST, envelope, None, 0)
+            .await;
+    }
     let Some(method_str) = parsed.get("method").and_then(Value::as_str) else {
         let envelope = jsonrpc_error(
             &rpc_id,
@@ -398,14 +420,20 @@ pub async fn a2a_handler(
             .await;
     }
 
-    // ── Request-phase screening (message-bearing calls only) ──
+    // ── Request-phase screening (every call: a text can be in any of its parameters) ──
     //
     // A refusal ends the call here — the agent is never contacted. An enforced
     // rewrite re-serializes the envelope so the agent sees the screened message;
     // the audit row keeps the original (`request.params`) plus the diff of what
     // fired, so the operator sees what was really sent AND what was withheld.
     let mut body = body;
-    if request.method.is_message() {
+    if streamscope_core::a2a::domain::costly_to_read(&parsed) {
+        let envelope = jsonrpc_error(&rpc_id, A2aErrorCode::InvalidParams, "the names of the request's members are too long");
+        return audit
+            .reply(Reason::BadRequest, None, StatusCode::OK, envelope, None, 0)
+            .await;
+    }
+    {
         let mut params = request.params.clone();
         match screen_request(&identity, &mut params, &mut audit.screening).await {
             RequestScreen::Blocked { message } => {
@@ -466,7 +494,7 @@ pub async fn a2a_handler(
     };
 
     let upstream_ms = reply.latency_ms;
-    let mut response_json: Value = match serde_json::from_slice(&reply.body) {
+    let response_json: Value = match serde_json::from_slice(&reply.body) {
         Ok(v) => v,
         Err(_) => {
             // Upstream broke the JSON-RPC contract — sanitized internal
@@ -482,6 +510,11 @@ pub async fn a2a_handler(
         }
     };
 
+    // The answer is served as it was read into the protocol's shape: what the
+    // screen below does not know of is not in it.
+    let (status, mut response_json, mut original_envelope) =
+        read_answer(&request.method, &rpc_id, reply.status, response_json);
+
     // GetExtendedAgentCard returns a card whose interfaces/auth point at the
     // upstream — rewrite it exactly like the public card so clients never
     // learn (or try to use) the upstream endpoint. Fail CLOSED: without the
@@ -494,8 +527,8 @@ pub async fn a2a_handler(
     // exactly the fields an investigator goes looking for after suspecting a peer
     // was compromised (did it start advertising a new endpoint? did its signature
     // stop verifying?), and the rewritten copy would show them all as ours.
-    let mut original_envelope: Option<Value> = None;
-    if request.method == A2aMethod::GetExtendedAgentCard
+    if original_envelope.is_none()
+        && request.method == A2aMethod::GetExtendedAgentCard
         && response_json.get("result").is_some()
     {
         original_envelope = Some(response_json.clone());
@@ -551,8 +584,6 @@ pub async fn a2a_handler(
         }
     }
 
-    let status =
-        StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     audit
         .reply(
             agent_reply_reason(status, &response_json),
@@ -563,6 +594,37 @@ pub async fn a2a_handler(
             upstream_ms,
         )
         .await
+}
+
+/// What the agent answered as it may be served
+/// ([`streamscope_core::a2a::answer::answer`]), with its status, and the answer
+/// as it came where the two differ, for the audit row. An answer in no known
+/// shape becomes the gateway's own error, which says what is wrong with it and
+/// quotes nothing; the agent's refusal status stays.
+fn read_answer(
+    method: &A2aMethod,
+    rpc_id: &Value,
+    status: u16,
+    received: Value,
+) -> (StatusCode, Value, Option<Value>) {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    match streamscope_core::a2a::answer::answer(method, rpc_id, &received) {
+        Ok(served) => {
+            let original = (served != received).then_some(received);
+            (status, served, original)
+        }
+        Err(why) => {
+            let envelope = jsonrpc_error(
+                rpc_id,
+                A2aErrorCode::InvalidAgentResponse,
+                &format!("the agent's answer could not be read: {why}"),
+            );
+            let status = if status.is_success() { StatusCode::BAD_GATEWAY } else { status };
+            // The whole of it, as the row's result.
+            let kept = streamscope_core::a2a::domain::keep_whole(&received);
+            (status, envelope, Some(serde_json::json!({ "result": kept })))
+        }
+    }
 }
 
 // ─── Policy + guardrail hops ─────────────────────────────────────────────────
@@ -914,7 +976,7 @@ async fn screen_reply(
         let (slots, texts) = if *method == A2aMethod::GetExtendedAgentCard {
             (Vec::new(), domain::card_text_slots(result))
         } else {
-            (domain::reply_slots(result), domain::reply_text_slots(result))
+            (domain::stream_event_slots(result), domain::stream_event_text_slots(result))
         };
         if let Some(rewritten) = screen(slots, texts, screening).await {
             for slot in &rewritten.slots {
@@ -973,6 +1035,9 @@ fn service_headers(headers: &HeaderMap) -> Vec<(&'static str, String)> {
 /// upstream bucket — that would blame the agent for a well-behaved client.
 const UPSTREAM_ERROR: &str = "upstream";
 const CANCELLED: &str = "cancelled";
+
+/// How the error of a stream that could not be decoded begins.
+const MALFORMED_SSE: &str = "malformed upstream SSE";
 
 /// The category of an answered call, `None` for one that succeeded: a JSON-RPC
 /// error (`rpc_error`, with a code or without), else an HTTP refusal the agent
@@ -1077,7 +1142,7 @@ async fn stream_response(
             // verbatim; inventing a gateway error here would hide the real
             // reason from the client.
             Ok(upstream::StreamOpen::Json(reply)) => {
-                let mut envelope: Value =
+                let envelope: Value =
                     serde_json::from_slice(&reply.body).unwrap_or_else(|_| {
                         jsonrpc_error(
                             &request.rpc_id,
@@ -1085,15 +1150,16 @@ async fn stream_response(
                             "upstream agent returned a non-JSON response",
                         )
                     });
+                let (status, mut envelope, mut original_envelope) =
+                    read_answer(&request.method, &request.rpc_id, reply.status, envelope);
                 // This reply is fully buffered, so it is screened and enforced like
                 // any other — the streaming *method* does not make it a stream. An
                 // agent that answers `SendStreamingMessage` with plain JSON (a
                 // short answer, or a task that is already done) would otherwise
                 // reach the caller through the one branch the response hop skipped.
-                let mut original_envelope = None;
                 let identity = audit.identity;
                 if request.method.reply_carries_content() {
-                    let before = envelope.clone();
+                    let before = original_envelope.clone().unwrap_or_else(|| envelope.clone());
                     if screen_reply(
                         identity,
                         &request.method,
@@ -1105,8 +1171,6 @@ async fn stream_response(
                         original_envelope = Some(before);
                     }
                 }
-                let status = StatusCode::from_u16(reply.status)
-                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 return audit
                     .reply(
                         agent_reply_reason(status, &envelope),
@@ -1231,7 +1295,7 @@ async fn stream_response(
                         // The decoder has already consumed the malformed
                         // block, so it cannot be retained. Surface it on both
                         // sides rather than dropping it silently.
-                        let msg = format!("malformed upstream SSE: {e}");
+                        let msg = format!("{MALFORMED_SSE}: {e}");
                         let _ = tx.send(Err(std::io::Error::other(msg.clone()))).await;
                         failure = Some((UPSTREAM_ERROR, msg));
                         break 'pump;
@@ -1253,7 +1317,7 @@ async fn stream_response(
                     // A tail truncated mid-character. Same contract as a
                     // malformed event mid-stream: never let it read as a clean
                     // close, which is exactly what a completed task looks like.
-                    let msg = format!("malformed upstream SSE at EOF: {e}");
+                    let msg = format!("{MALFORMED_SSE} at EOF: {e}");
                     let _ = tx.send(Err(std::io::Error::other(msg.clone()))).await;
                     failure = Some((UPSTREAM_ERROR, msg));
                 }
@@ -1271,8 +1335,13 @@ async fn stream_response(
         // finding lands on the audit row and nowhere else. Skipping this would
         // leave the streamed path — the one an agent framework actually uses —
         // entirely unscreened.
+        // A stream the decoder gave up on was forwarded past that point too.
+        // So is a stream that broke with forwarded bytes left unread.
+        let undecoded = failure.as_ref().is_some_and(|(_, why)| {
+            why.starts_with(MALFORMED_SSE) || !buf.iter().all(u8::is_ascii_whitespace)
+        });
         if let Some((rules, guardrail, agent_slug, app_id)) = reply_screen
-            && !capture.events.is_empty()
+            && (undecoded || !capture.events.is_empty())
         {
             let slots = guardrail::slots_from_stream_events(&capture.events);
             let texts = guardrail::text_slots_from_stream_events(&capture.events);
@@ -1282,7 +1351,7 @@ async fn stream_response(
             // shape we know). Both were forwarded to the client; neither may be
             // scanned around and then reported clean.
             let incomplete =
-                capture.truncated || guardrail::capture_has_unreadable_event(&capture.events);
+                undecoded || capture.truncated || guardrail::capture_has_unreadable_event(&capture.events);
             screen_reply_slots(
                 &rules,
                 &guardrail,
@@ -1452,7 +1521,9 @@ impl AuditDraft<'_> {
         // task ids), fall back to the request params.
         let (mut context_id, mut task_id, mut task_state) =
             (ids.context_id.clone(), ids.task_id.clone(), None);
-        let error = rpc_error(audited);
+        // The agent's own error, else the gateway's refusal of its answer.
+        let agent_error = rpc_error(audited);
+        let error = agent_error.or_else(|| rpc_error(&envelope));
         if error.is_none()
             && let Some(result) = audited.get("result")
         {
@@ -1490,16 +1561,19 @@ impl AuditDraft<'_> {
         record.a2a_task_id = task_id;
         record.task_state = task_state;
         record.params = params;
-        record.result = error
-            .is_none()
-            .then(|| audited.get("result").cloned().unwrap_or(Value::Null));
+        // Only an answer of the agent's: the gateway's own error is in the fields.
+        record.result = if original_envelope.as_ref().is_some_and(holds_more_than_its_fields) {
+            Some(streamscope_core::a2a::domain::keep_whole(audited))
+        } else {
+            agent_error.is_none().then(|| audited.get("result").cloned().unwrap_or(Value::Null))
+        };
         record.error_code = error_code;
         record.error_message = error_message.clone();
         // `rpc_error` is the shared category for a JSON-RPC-level failure —
         // same value the MCP path stamps, so the dashboard's error breakdown
         // buckets both protocols together instead of growing a per-protocol
         // bucket the UI has no arm for.
-        record.error_category = failure_category(status.as_u16(), error.is_some()).map(str::to_string);
+        record.error_category = failure_category(status.as_u16(), agent_error.is_some()).map(str::to_string);
         record.error_detail = error_message;
         record.upstream_latency_ms = upstream_ms;
         record.response_bytes = Some(body.len() as i32);
@@ -1517,6 +1591,17 @@ impl AuditDraft<'_> {
 
 /// The JSON-RPC error of an envelope. A member present as `null` is an absent
 /// one: some JSON-RPC libraries write both members of a success.
+/// Whether an answer holds something the audit row has no field for: a member
+/// beside the envelope's own, or an error with more than a code and a message.
+/// The row then keeps the whole answer as its result.
+fn holds_more_than_its_fields(envelope: &Value) -> bool {
+    let beyond = |v: &Value, known: &[&str]| {
+        v.as_object().is_some_and(|m| m.iter().any(|(k, v)| !v.is_null() && !known.contains(&k.as_str())))
+    };
+    beyond(envelope, &["jsonrpc", "id", "result", "error"])
+        || rpc_error(envelope).is_some_and(|e| beyond(e, &["code", "message"]))
+}
+
 fn rpc_error(envelope: &Value) -> Option<&Value> {
     envelope.get("error").filter(|e| !e.is_null())
 }

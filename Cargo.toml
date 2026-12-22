@@ -8,7 +8,10 @@ members = [
     "crates/streamscope-client-templates",
     "crates/streamscope-cli",
     "crates/streamscope-edge-api",
+    "crates/streamscope-sandbox",
 ]
+# Built apart, for another target or with a compiler the services do not carry.
+exclude = ["crates/streamscope-sandbox/guest", "crates/streamscope-sandbox/builder"]
 
 # A lock guard alive in an `if let` / `match` scrutinee lives through the whole
 # body: a call there that takes the same lock waits on itself for good. Every
@@ -130,7 +133,6 @@ openidconnect = { version = "4", default-features = false }
 oauth2 = { version = "5", default-features = false }
 
 # Scripting
-rhai = { version = "1.26", features = ["sync", "serde"] }
 regex = "1"
 
 # OpenAPI documentation

@@ -24,7 +24,7 @@ const MEMORY_BUDGET: usize = 4_000;
 const PROGRAMS_BUDGET: usize = 4_000;
 /// Max chars for rejected suggestions in context.
 const REJECTED_BUDGET: usize = 4_000;
-/// Fixed overhead for system prompt + Rhai reference + memory reference + framing text.
+/// Fixed overhead for system prompt + script reference + memory reference + framing text.
 const FIXED_OVERHEAD: usize = 10_000;
 /// Max chars for memory stored in DB.
 const MEMORY_CAP: usize = 4_000;
@@ -4583,7 +4583,7 @@ fn axis_payload_schema(
                 "properties": {
                     "name": { "type": "string", "description": "snake_case descriptive name" },
                     "description": { "type": "string", "description": "What the script does and why" },
-                    "source": { "type": "string", "description": "Valid Rhai script (see the transform snippet for the full/span contracts)" },
+                    "source": { "type": "string", "description": "Valid script (see the transform snippet for the full/span contracts)" },
                     "phase": { "type": "string", "enum": ["request", "response"] },
                     "scope": { "type": "string", "description": "request: global|system_prompt|messages|tools; response: global|text|tool|thinking" },
                     "match_mode": { "type": ["string", "null"], "enum": ["full", "span", null], "description": "null/full = whole scope; span = per trigger_regex match" },

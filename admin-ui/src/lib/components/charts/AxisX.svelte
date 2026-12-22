@@ -17,7 +17,7 @@
 
 <g class="axis x-axis">
   {#each k.xScale.ticks(fit) as tick}
-    {@const x = k.xScale(tick)}
+    {const x = $derived(k.xScale(tick))}
     <g transform="translate({x}, {k.height})">
       <line y1="0" y2="6" stroke="var(--border)" stroke-width="1" />
       <text

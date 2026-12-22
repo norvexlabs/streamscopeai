@@ -140,7 +140,7 @@
       </div>
 
       {#each result.routes as r (r.upstream_id)}
-        {@const badge = statusBadge(r.status)}
+        {const badge = $derived(statusBadge(r.status))}
         <div class="bg-(--bg-card) border border-(--border) rounded-lg p-4">
           <div class="flex items-center justify-between mb-2 gap-2 flex-wrap">
             <div class="flex items-center gap-2">

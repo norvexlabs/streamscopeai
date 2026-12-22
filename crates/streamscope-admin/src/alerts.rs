@@ -118,14 +118,14 @@ pub async fn alert_dispatcher(state: Arc<AdminState>, token: tokio_util::sync::C
 /// One dispatch cycle per tenant: optionally produce budget crossings (periodic
 /// tick only), then deliver pending rows. Errors in one tenant are logged and
 /// never abort the others. The SYSTEM tenant carries no workloads/budgets, so
-/// it is skipped (matching the agent / config-sync convention).
+/// its one producer is the Operator keys whose maker left.
 async fn run_cycle(pool: &crate::db::Db, produce: bool) {
     let res = crate::db::tenant::for_each_tenant(pool, |mut db| async move {
         let tenant_id = db.tenant_uuid();
-        if tenant_id == crate::db::tenant::TenantId::SYSTEM.as_uuid() {
-            return Ok(());
-        }
         if produce {
+            produce_left_key_makers(&mut db, tenant_id).await;
+        }
+        if produce && tenant_id != crate::db::tenant::TenantId::SYSTEM.as_uuid() {
             produce_budget_crossings(&mut db, tenant_id).await;
             produce_expiring_credentials(&mut db, tenant_id).await;
             produce_guardrail_detections(&mut db, tenant_id).await;
@@ -346,6 +346,64 @@ async fn produce_expiring_credentials(db: &mut TenantConn, tenant_id: Uuid) {
             };
             let _ = crate::notifications::notify(db.conn(), tenant_id, n).await;
         }
+    }
+}
+
+/// The dedup key of an open [`NotificationKind::KeyMakerLeft`], before the maker.
+const LEFT_MAKER: &str = "key_maker_left:";
+
+/// Notify once per person who made keys that still work and who is no longer a
+/// manager or an administrator ([`crate::key_maker`]), however they lost it: a
+/// group sync has nobody at the screen. The count follows a growing list. Once a
+/// person has no such key any more, their notification is closed (its dedup key
+/// retired), so losing a role again later tells again.
+async fn produce_left_key_makers(db: &mut TenantConn, tenant_id: Uuid) {
+    let rows: Vec<(Uuid, Option<String>, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT maker_id, MAX(maker_email), COUNT(*)::bigint FROM ({}) left_keys GROUP BY maker_id",
+        crate::key_maker::keys_of_left_makers()
+    )))
+    .bind(tenant_id)
+    .fetch_all(db.conn())
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(tenant_id = %tenant_id, "alert: left key makers query failed: {e}");
+            return;
+        }
+    };
+    let key_of = |maker: Uuid| format!("{LEFT_MAKER}{maker}");
+    let open: Vec<String> = rows.iter().map(|(maker, ..)| key_of(*maker)).collect();
+    // A range of the unique (tenant_id, dedup_key) index: `;` follows `:`.
+    if let Err(e) = sqlx::query(
+        "UPDATE notifications SET dedup_key = 'closed:' || dedup_key || ':' || id \
+          WHERE tenant_id = $1 AND dedup_key >= 'key_maker_left:' AND dedup_key < 'key_maker_left;' \
+            AND NOT dedup_key = ANY($2)",
+    )
+    .bind(tenant_id)
+    .bind(&open)
+    .execute(db.conn())
+    .await
+    {
+        tracing::warn!(tenant_id = %tenant_id, "alert: closing left key makers failed: {e}");
+    }
+    for (maker_id, email, count) in rows {
+        let who = email.unwrap_or_else(|| "a former manager or administrator".to_string());
+        let (noun, verb) = if count == 1 { ("key", "works") } else { ("keys", "work") };
+        let n = NewNotification {
+            workspace_id: None,
+            kind: NotificationKind::KeyMakerLeft,
+            dedup_key: key_of(maker_id),
+            title: format!("Keys made by {who} still work"),
+            summary: format!(
+                "{count} {noun} made by {who} still {verb}, and that person no longer has the role to make them. \
+                 They saw the value of each: rotate or revoke them on the Keys page."
+            ),
+            target_kind: Some("api_key"),
+            target_id: None,
+            payload: serde_json::json!({ "count": count }),
+        };
+        let _ = crate::notifications::notify_rollup(db.conn(), tenant_id, n).await;
     }
 }
 

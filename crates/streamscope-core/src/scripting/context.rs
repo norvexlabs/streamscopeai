@@ -1,4 +1,4 @@
-//! RequestContext — the Rhai-visible data model.
+//! RequestContext — the script-visible data model.
 //!
 //! Text + tool-call projection of `ApiRequest`. Images, thinking blocks, cache_control,
 //! and other structured content are opaque to scripts and pass through unchanged.
@@ -8,9 +8,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use rhai::Dynamic;
-
 use serde_json::Value;
+use streamscope_sandbox::{Input, Value as ScriptValue};
+
+use super::returned::Returned;
 
 use crate::api::domain::{FunctionDef, Message, MessageContent, Tool};
 use crate::api::domain_request::{
@@ -23,55 +24,42 @@ use crate::api::gemini::{GeminiContent, GeminiPart};
 use crate::api::ApiRequest;
 use crate::auth::UserContext;
 
-/// Rhai-visible tool call on an assistant message.
+/// script-visible tool call on an assistant message.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RhaiToolCall {
+pub struct ScriptToolCall {
     pub id: String,
     pub name: String,
     /// Arguments as a JSON string. Scripts read/write the raw JSON.
     pub arguments_json: String,
 }
 
-impl RhaiToolCall {
-    pub fn to_dynamic(&self) -> Dynamic {
-        let mut map = rhai::Map::new();
-        map.insert("id".into(), self.id.clone().into());
-        map.insert("name".into(), self.name.clone().into());
-        map.insert(
-            "arguments_json".into(),
-            self.arguments_json.clone().into(),
-        );
-        Dynamic::from_map(map)
+impl ScriptToolCall {
+    fn write<'a>(&'a self, input: &mut Input<'a>) {
+        input.object(3);
+        input.key("id").text(&self.id);
+        input.key("name").text(&self.name);
+        input.key("arguments_json").text(&self.arguments_json);
     }
 
-    pub fn from_dynamic(val: &Dynamic) -> Option<Self> {
-        let map = val.read_lock::<rhai::Map>()?;
-        Some(Self {
-            id: map
-                .get("id")
-                .and_then(|v| v.clone().into_string().ok())
-                .unwrap_or_default(),
-            name: map
-                .get("name")
-                .and_then(|v| v.clone().into_string().ok())
-                .unwrap_or_default(),
-            arguments_json: map
-                .get("arguments_json")
-                .and_then(|v| v.clone().into_string().ok())
-                .unwrap_or_default(),
+    fn read(value: ScriptValue) -> Result<Self, String> {
+        let mut call = Returned::new("a tool call", value)?;
+        Ok(Self {
+            id: call.optional_text("id")?.unwrap_or_default(),
+            name: call.text("name")?,
+            arguments_json: call.text("arguments_json")?,
         })
     }
 }
 
-/// Rhai-visible message. Text + tool-call projection.
+/// script-visible message. Text + tool-call projection.
 #[derive(Debug, Clone, Default)]
-pub struct RhaiMessage {
+pub struct ScriptMessage {
     pub role: String,
     pub content: String,
     pub tool_call_id: Option<String>,
     /// Assistant tool calls (ToolUse / FunctionCall). Empty on non-assistant messages.
     /// Mutations are reconciled back to the native protocol on apply.
-    pub tool_calls: Vec<RhaiToolCall>,
+    pub tool_calls: Vec<ScriptToolCall>,
     /// Which message of the request this one was read as (its index in the
     /// messages the script was given): it travels with the message wherever
     /// the script keeps or moves it, and is what the write-back writes it
@@ -79,67 +67,45 @@ pub struct RhaiMessage {
     pub origin: Option<usize>,
 }
 
-impl RhaiMessage {
-    pub fn to_dynamic(&self) -> Dynamic {
-        let mut map = rhai::Map::new();
-        map.insert("role".into(), self.role.clone().into());
-        map.insert("content".into(), self.content.clone().into());
-        map.insert(
-            "tool_call_id".into(),
-            self.tool_call_id
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        let tc_array: rhai::Array = self.tool_calls.iter().map(|t| t.to_dynamic()).collect();
-        map.insert("tool_calls".into(), Dynamic::from_array(tc_array));
-        if let Some(origin) = self.origin.and_then(|o| rhai::INT::try_from(o).ok()) {
-            map.insert("origin".into(), origin.into());
+impl ScriptMessage {
+    fn write<'a>(&'a self, input: &mut Input<'a>) {
+        input.object(5);
+        input.key("role").text(&self.role);
+        input.key("content").text(&self.content);
+        input.key("tool_call_id").optional_text(self.tool_call_id.as_deref());
+        input.key("tool_calls").list(self.tool_calls.len());
+        for call in &self.tool_calls {
+            call.write(input);
         }
-        Dynamic::from_map(map)
+        write_origin(input, self.origin);
     }
 
-    pub fn from_dynamic(val: &Dynamic) -> Option<Self> {
-        let map = val.read_lock::<rhai::Map>()?;
-        let tool_calls = map
-            .get("tool_calls")
-            .and_then(|v| v.read_lock::<rhai::Array>().map(|a| a.clone()))
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(RhaiToolCall::from_dynamic)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        Some(Self {
-            role: map
-                .get("role")
-                .and_then(|v| v.clone().into_string().ok())
-                .unwrap_or_default(),
-            content: map
-                .get("content")
-                .and_then(|v| v.clone().into_string().ok())
-                .unwrap_or_default(),
-            tool_call_id: map
-                .get("tool_call_id")
-                .and_then(|v| {
-                    if v.is_unit() {
-                        None
-                    } else {
-                        v.clone().into_string().ok()
-                    }
-                }),
-            tool_calls,
-            origin: map.get("origin").and_then(|v| v.as_int().ok()).and_then(|o| usize::try_from(o).ok()),
+    fn read(value: ScriptValue) -> Result<Self, String> {
+        let mut message = Returned::new("a message", value)?;
+        let calls = message.list("tool_calls")?.unwrap_or_default();
+        Ok(Self {
+            role: message.text("role")?,
+            content: message.text("content")?,
+            tool_call_id: message.optional_text("tool_call_id")?,
+            tool_calls: calls.into_iter().map(ScriptToolCall::read).collect::<Result<_, _>>()?,
+            origin: message.place("origin"),
         })
     }
 }
 
-/// Rhai-visible tool definition — text-only projection.
+fn write_origin(input: &mut Input<'_>, origin: Option<usize>) {
+    input.key("origin");
+    match origin.and_then(|o| i64::try_from(o).ok()) {
+        Some(origin) => input.int(origin),
+        None => input.null(),
+    }
+}
+
+/// script-visible tool definition — text-only projection.
 ///
 /// `is_gateway_substituted` is set to `true` when the tool-policy
 /// `Substitute` action rewrote a native server-tool definition into a
-/// function-tool with the gateway's replacement schema. Operator scripts
-/// (e.g. `server_tool_filter`) gate on this typed flag instead of the
-/// brittle `parameters_json == ()` heuristic.
+/// function-tool with the gateway's replacement schema.
 ///
 /// A provider-hosted tool (a Responses `web_search`, `file_search`, `mcp`, …)
 /// names no function, so every one reads to a script with the empty name;
@@ -147,7 +113,7 @@ impl RhaiMessage {
 /// IS, and a tool the script keeps is matched back to it by them — never by
 /// the name it shares with every other hosted tool.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct RhaiTool {
+pub struct ScriptTool {
     pub name: String,
     pub description: Option<String>,
     pub parameters_json: Option<String>,
@@ -163,77 +129,38 @@ pub struct RhaiTool {
     pub origin: Option<usize>,
 }
 
-impl RhaiTool {
-    pub fn to_dynamic(&self) -> Dynamic {
-        let mut map = rhai::Map::new();
-        map.insert("name".into(), self.name.clone().into());
-        map.insert(
-            "description".into(),
-            self.description
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert(
-            "parameters_json".into(),
-            self.parameters_json
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert(
-            "is_gateway_substituted".into(),
-            self.is_gateway_substituted.into(),
-        );
-        for (key, value) in [("kind", &self.kind), ("config_json", &self.config_json)] {
-            map.insert(key.into(), value.as_ref().map_or(Dynamic::UNIT, |s| s.clone().into()));
-        }
-        if let Some(origin) = self.origin.and_then(|o| rhai::INT::try_from(o).ok()) {
-            map.insert("origin".into(), origin.into());
-        }
-        Dynamic::from_map(map)
+impl ScriptTool {
+    fn write<'a>(&'a self, input: &mut Input<'a>) {
+        input.object(7);
+        input.key("name").text(&self.name);
+        input.key("description").optional_text(self.description.as_deref());
+        input.key("parameters_json").optional_text(self.parameters_json.as_deref());
+        input.key("is_gateway_substituted").bool(self.is_gateway_substituted);
+        input.key("kind").optional_text(self.kind.as_deref());
+        input.key("config_json").optional_text(self.config_json.as_deref());
+        write_origin(input, self.origin);
     }
 
-    pub fn from_dynamic(val: &Dynamic) -> Option<Self> {
-        let map = val.read_lock::<rhai::Map>()?;
-        Some(Self {
-            name: map
-                .get("name")
-                .and_then(|v| v.clone().into_string().ok())
-                .unwrap_or_default(),
-            description: map
-                .get("description")
-                .and_then(|v| {
-                    if v.is_unit() {
-                        None
-                    } else {
-                        v.clone().into_string().ok()
-                    }
-                }),
-            parameters_json: map
-                .get("parameters_json")
-                .and_then(|v| {
-                    if v.is_unit() {
-                        None
-                    } else {
-                        v.clone().into_string().ok()
-                    }
-                }),
-            is_gateway_substituted: map
-                .get("is_gateway_substituted")
-                .and_then(|v| v.as_bool().ok())
-                .unwrap_or(false),
-            kind: map.get("kind").filter(|v| !v.is_unit()).and_then(|v| v.clone().into_string().ok()),
-            config_json: map.get("config_json").filter(|v| !v.is_unit()).and_then(|v| v.clone().into_string().ok()),
-            origin: map.get("origin").and_then(|v| v.as_int().ok()).and_then(|o| usize::try_from(o).ok()),
+    fn read(value: ScriptValue) -> Result<Self, String> {
+        let mut tool = Returned::new("a tool", value)?;
+        Ok(Self {
+            name: tool.text("name")?,
+            description: tool.optional_text("description")?,
+            parameters_json: tool.optional_text("parameters_json")?,
+            is_gateway_substituted: tool.flag("is_gateway_substituted")?,
+            kind: tool.optional_text("kind")?,
+            config_json: tool.optional_text("config_json")?,
+            origin: tool.place("origin"),
         })
     }
 }
 
-/// The Rhai-visible request context.
+/// The script-visible request context.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     pub system_prompt: Option<String>,
-    pub messages: Vec<RhaiMessage>,
-    pub tools: Vec<RhaiTool>,
+    pub messages: Vec<ScriptMessage>,
+    pub tools: Vec<ScriptTool>,
     pub model: String,
     pub user_id: String,
     pub app_id: Option<String>,
@@ -472,281 +399,93 @@ impl ContextSnapshot {
     }
 }
 
+/// Which parts of the request a scope gives a script, to read and to write.
+struct Parts {
+    system_prompt: bool,
+    messages: bool,
+    tools: bool,
+    model: bool,
+}
+
+impl Parts {
+    fn of(scope: &str) -> Self {
+        let global = scope == "global";
+        Self {
+            system_prompt: global || scope == "system_prompt",
+            messages: global || scope == "messages",
+            tools: global || scope == "tools",
+            model: global,
+        }
+    }
+}
+
 impl RequestContext {
-    /// Convert to a Rhai `Dynamic` map.
-    pub fn to_dynamic(&self) -> Dynamic {
-        let mut map = rhai::Map::new();
-
-        map.insert(
-            "system_prompt".into(),
-            self.system_prompt
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-
-        let msgs: rhai::Array = self.messages.iter().map(|m| m.to_dynamic()).collect();
-        map.insert("messages".into(), Dynamic::from_array(msgs));
-
-        let tools: rhai::Array = self.tools.iter().map(|t| t.to_dynamic()).collect();
-        map.insert("tools".into(), Dynamic::from_array(tools));
-
-        map.insert("model".into(), self.model.clone().into());
-        map.insert("user_id".into(), self.user_id.clone().into());
-        map.insert(
-            "app_id".into(),
-            self.app_id
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert("api_version".into(), self.api_version.clone().into());
-
-        let meta: rhai::Map = self
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone().into(), Dynamic::from(v.clone())))
-            .collect();
-        map.insert("metadata".into(), Dynamic::from_map(meta));
-
-        let labels: rhai::Array = self.labels.iter().map(|l| Dynamic::from(l.clone())).collect();
-        map.insert("labels".into(), Dynamic::from_array(labels));
-
-        Dynamic::from_map(map)
+    /// The `ctx` a script of this scope is given: the scope's parts, `metadata` and `labels`, all
+    /// writable, and who is asking (`user_id`, `app_id`, `api_version`), which is read only.
+    pub fn project_for_scope(&self, scope: &str) -> Input<'_> {
+        let parts = Parts::of(scope);
+        let mut input = Input::default();
+        input.object(5 + [parts.system_prompt, parts.messages, parts.tools, parts.model].iter().filter(|p| **p).count());
+        input.key("user_id").text(&self.user_id);
+        input.key("app_id").optional_text(self.app_id.as_deref());
+        input.key("api_version").text(&self.api_version);
+        write_notes(&mut input, &self.metadata, &self.labels);
+        if parts.system_prompt {
+            input.key("system_prompt").optional_text(self.system_prompt.as_deref());
+        }
+        if parts.messages {
+            input.key("messages").list(self.messages.len());
+            for message in &self.messages {
+                message.write(&mut input);
+            }
+        }
+        if parts.tools {
+            input.key("tools").list(self.tools.len());
+            for tool in &self.tools {
+                tool.write(&mut input);
+            }
+        }
+        if parts.model {
+            input.key("model").text(&self.model);
+        }
+        input
     }
 
-    /// Build a projected Dynamic map for a specific scope.
-    ///
-    /// Only writable fields for the scope are included, plus read-only context.
-    /// - `global`: all fields
-    /// - `system_prompt`: system_prompt, metadata, labels + read-only
-    /// - `messages`: messages, metadata, labels + read-only
-    /// - `tools`: tools, metadata, labels + read-only
-    pub fn project_for_scope(&self, scope: &str) -> Dynamic {
-        let mut map = rhai::Map::new();
+    /// Takes over what a script of this scope returned: all of it, or nothing when any of it is refused.
+    pub fn merge_from_scope(&mut self, scope: &str, returned: ScriptValue) -> Result<(), String> {
+        let parts = Parts::of(scope);
+        let mut ctx = Returned::new("ctx", returned)?;
+        let metadata = ctx.text_map("metadata")?;
+        let labels = ctx.texts("labels")?;
+        let system_prompt = parts.system_prompt.then(|| ctx.nullable_text("system_prompt")).transpose()?;
+        let messages = parts.messages.then(|| ctx.each("messages", ScriptMessage::read)).transpose()?;
+        let tools = parts.tools.then(|| ctx.each("tools", ScriptTool::read)).transpose()?;
+        let model = parts.model.then(|| ctx.text("model")).transpose()?;
 
-        // Read-only context (always included)
-        map.insert("user_id".into(), self.user_id.clone().into());
-        map.insert(
-            "app_id".into(),
-            self.app_id
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert("api_version".into(), self.api_version.clone().into());
-
-        // Metadata and labels (always writable)
-        let meta: rhai::Map = self
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone().into(), Dynamic::from(v.clone())))
-            .collect();
-        map.insert("metadata".into(), Dynamic::from_map(meta));
-
-        let labels: rhai::Array = self.labels.iter().map(|l| Dynamic::from(l.clone())).collect();
-        map.insert("labels".into(), Dynamic::from_array(labels));
-
-        match scope {
-            "global" => {
-                // Full context — same as to_dynamic()
-                map.insert(
-                    "system_prompt".into(),
-                    self.system_prompt
-                        .as_ref()
-                        .map_or(Dynamic::UNIT, |s| s.clone().into()),
-                );
-                let msgs: rhai::Array = self.messages.iter().map(|m| m.to_dynamic()).collect();
-                map.insert("messages".into(), Dynamic::from_array(msgs));
-                let tools: rhai::Array = self.tools.iter().map(|t| t.to_dynamic()).collect();
-                map.insert("tools".into(), Dynamic::from_array(tools));
-                map.insert("model".into(), self.model.clone().into());
-            }
-            "system_prompt" => {
-                map.insert(
-                    "system_prompt".into(),
-                    self.system_prompt
-                        .as_ref()
-                        .map_or(Dynamic::UNIT, |s| s.clone().into()),
-                );
-            }
-            "messages" => {
-                let msgs: rhai::Array = self.messages.iter().map(|m| m.to_dynamic()).collect();
-                map.insert("messages".into(), Dynamic::from_array(msgs));
-            }
-            "tools" => {
-                let tools: rhai::Array = self.tools.iter().map(|t| t.to_dynamic()).collect();
-                map.insert("tools".into(), Dynamic::from_array(tools));
-            }
-            _ => {
-                // Unknown scope — treat as global
-                return self.to_dynamic();
-            }
+        self.metadata = metadata.unwrap_or_else(|| std::mem::take(&mut self.metadata));
+        self.labels = labels.unwrap_or_else(|| std::mem::take(&mut self.labels));
+        if let Some(system_prompt) = system_prompt {
+            self.system_prompt = system_prompt;
         }
-
-        Dynamic::from_map(map)
+        if let Some(messages) = messages {
+            self.messages = messages;
+        }
+        if let Some(tools) = tools {
+            self.tools = tools;
+        }
+        if let Some(model) = model {
+            self.model = model;
+        }
+        Ok(())
     }
+}
 
-    /// Merge writable fields from a scoped execution result back into this context.
-    ///
-    /// Only fields writable for the given scope are read back.
-    pub fn merge_from_scope(&mut self, scope: &str, result: &Dynamic) {
-        let Some(map) = result.read_lock::<rhai::Map>() else {
-            return;
-        };
-
-        // Always merge metadata and labels
-        if let Some(meta) = map.get("metadata").and_then(|v| v.read_lock::<rhai::Map>()) {
-            self.metadata = meta
-                .iter()
-                .filter_map(|(k, v)| v.clone().into_string().ok().map(|s| (k.to_string(), s)))
-                .collect();
-        }
-        if let Some(arr) = map.get("labels").and_then(|v| v.read_lock::<rhai::Array>()) {
-            self.labels = arr
-                .iter()
-                .filter_map(|v| v.clone().into_string().ok())
-                .collect();
-        }
-
-        match scope {
-            "global" => {
-                // Merge everything
-                self.system_prompt = map.get("system_prompt").and_then(|v| {
-                    if v.is_unit() { None } else { v.clone().into_string().ok() }
-                });
-                self.messages = map
-                    .get("messages")
-                    .and_then(|v| v.read_lock::<rhai::Array>())
-                    .map(|arr| arr.iter().filter_map(RhaiMessage::from_dynamic).collect())
-                    .unwrap_or_default();
-                self.tools = map
-                    .get("tools")
-                    .and_then(|v| v.read_lock::<rhai::Array>())
-                    .map(|arr| arr.iter().filter_map(RhaiTool::from_dynamic).collect())
-                    .unwrap_or_default();
-                if let Some(model) = map.get("model").and_then(|v| v.clone().into_string().ok()) {
-                    self.model = model;
-                }
-            }
-            "system_prompt" => {
-                self.system_prompt = map.get("system_prompt").and_then(|v| {
-                    if v.is_unit() { None } else { v.clone().into_string().ok() }
-                });
-            }
-            "messages" => {
-                self.messages = map
-                    .get("messages")
-                    .and_then(|v| v.read_lock::<rhai::Array>())
-                    .map(|arr| arr.iter().filter_map(RhaiMessage::from_dynamic).collect())
-                    .unwrap_or_default();
-            }
-            "tools" => {
-                self.tools = map
-                    .get("tools")
-                    .and_then(|v| v.read_lock::<rhai::Array>())
-                    .map(|arr| arr.iter().filter_map(RhaiTool::from_dynamic).collect())
-                    .unwrap_or_default();
-            }
-            _ => {
-                // Unknown scope — merge all (defensive)
-                if let Some(full) = RequestContext::from_dynamic(result) {
-                    *self = full;
-                }
-            }
-        }
-    }
-
-    /// Convert from a Rhai `Dynamic` map back to RequestContext.
-    pub fn from_dynamic(val: &Dynamic) -> Option<Self> {
-        let map = val.read_lock::<rhai::Map>()?;
-
-        let system_prompt = map
-            .get("system_prompt")
-            .and_then(|v| {
-                if v.is_unit() {
-                    None
-                } else {
-                    v.clone().into_string().ok()
-                }
-            });
-
-        let messages = map
-            .get("messages")
-            .and_then(|v| v.read_lock::<rhai::Array>())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(RhaiMessage::from_dynamic)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let tools = map
-            .get("tools")
-            .and_then(|v| v.read_lock::<rhai::Array>())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(RhaiTool::from_dynamic)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let model = map
-            .get("model")
-            .and_then(|v| v.clone().into_string().ok())
-            .unwrap_or_default();
-
-        let user_id = map
-            .get("user_id")
-            .and_then(|v| v.clone().into_string().ok())
-            .unwrap_or_default();
-
-        let app_id = map
-            .get("app_id")
-            .and_then(|v| {
-                if v.is_unit() {
-                    None
-                } else {
-                    v.clone().into_string().ok()
-                }
-            });
-
-        let api_version = map
-            .get("api_version")
-            .and_then(|v| v.clone().into_string().ok())
-            .unwrap_or_default();
-
-        let metadata = map
-            .get("metadata")
-            .and_then(|v| v.read_lock::<rhai::Map>())
-            .map(|meta_map| {
-                meta_map
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        v.clone().into_string().ok().map(|s| (k.to_string(), s))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let labels = map
-            .get("labels")
-            .and_then(|v| v.read_lock::<rhai::Array>())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.clone().into_string().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Some(Self {
-            system_prompt,
-            messages,
-            tools,
-            model,
-            user_id,
-            app_id,
-            api_version,
-            metadata,
-            labels,
-        })
+/// The two fields every script may write: `metadata`, kept for the next script, and `labels`.
+pub(super) fn write_notes<'a>(input: &mut Input<'a>, metadata: &'a HashMap<String, String>, labels: &'a [String]) {
+    input.key("metadata").map(metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    input.key("labels").list(labels.len());
+    for label in labels {
+        input.text(label);
     }
 }
 
@@ -758,7 +497,7 @@ impl RequestContext {
 ///
 /// `substituted_tool_names` carries the wire `name`s of tool defs the
 /// request-phase tool-policy rewrote via `Substitute` — used to mark each
-/// projected `RhaiTool` so operator scripts can gate on the typed
+/// projected `ScriptTool` so operator scripts can gate on the typed
 /// `is_gateway_substituted` flag.
 pub fn from_api_request(
     req: &ApiRequest,
@@ -841,7 +580,7 @@ fn project(
     // Extract system prompt text.
     //
     // Render blocks for the **inbound** target so any `client_metadata`
-    // lifted by `from_api_request` is re-inlined in the flat string Rhai
+    // lifted by `from_api_request` is re-inlined in the flat string a script
     // scripts see. Without this, the view the script gets ("You are a
     // helper.") would differ from `apply_to_api_request`'s own reading of
     // the raw request (`"x-anthropic-billing-header: …\nYou are a
@@ -850,11 +589,11 @@ fn project(
     // downstream `compute_telemetry_drops` audit.
     let system_prompt = system_prompt_text(req, &domain);
 
-    let messages: Vec<RhaiMessage> = domain
+    let messages: Vec<ScriptMessage> = domain
         .messages
         .iter()
         .enumerate()
-        .map(|(i, m)| RhaiMessage { origin: Some(i), ..domain_msg_to_rhai(m) })
+        .map(|(i, m)| ScriptMessage { origin: Some(i), ..domain_msg_to_script(m) })
         .collect();
 
     // Build tools from domain tools. Mark tools whose wire `name` was
@@ -870,14 +609,14 @@ fn project(
         .enumerate()
         .map(|(i, t)| {
             // A Responses hosted tool: its wire type and configuration are its
-            // identity (see `RhaiTool`), read the way `openai_tool_to_rhai`
+            // identity (see `ScriptTool`), read the way `openai_tool_to_script`
             // reads them off the wire.
             let hosted = t
                 .original_type
                 .as_ref()
                 .filter(|k| !matches!(k.as_str(), "function" | "custom"))
                 .zip(t.original_extra.as_ref());
-            RhaiTool {
+            ScriptTool {
                 name: t.name.clone(),
                 description: t.description.clone(),
                 parameters_json: t.parameters.as_ref().map(|p| p.to_string()),
@@ -925,12 +664,34 @@ pub struct ScanMessage {
     pub item: usize,
     pub part: usize,
     pub reverse: usize,
-    pub message: RhaiMessage,
+    pub message: ScriptMessage,
     /// A tool output the conversation holds inside an assistant turn (a
     /// Responses built-in tool's output, [`crate::api::BuiltinOutput`]): the
     /// call it answers — empty when it names none — which names the result a
     /// finding is about among that turn's.
     pub held_call: Option<String>,
+    /// Whether it is a user message's own text, not a document attached to it
+    /// or a tool's result.
+    pub prose: bool,
+}
+
+/// Whether item `item` is a Chat Completions `function` message, the legacy form
+/// of a tool's answer, which the domain model carries as a user's.
+fn is_function_result(req: &ApiRequest, item: usize) -> bool {
+    matches!(req, ApiRequest::ChatCompletions(r) if r.messages.get(item).is_some_and(|m| m.role == "function"))
+}
+
+/// Whether conversation item `item` is a user's message: it says something in
+/// the user's role and answers no tool. Told by its place and role alone — a
+/// client may put context of its own in it, which is not guessed at.
+pub fn is_user_message(req: &ApiRequest, item: usize) -> bool {
+    if is_function_result(req, item) {
+        return false;
+    }
+    let messages = DomainRequest::item_conversation(req, item);
+    let says = |b: &DomainContentBlock| !matches!(b, DomainContentBlock::Text { text, .. } if text.trim().is_empty());
+    !messages.iter().any(|m| matches!(m.role, DomainRole::Tool { .. }))
+        && messages.iter().any(|m| matches!(m.role, DomainRole::User) && m.content.iter().any(says))
 }
 
 /// What the inbound guardrail reads of a document in a user or tool message:
@@ -988,11 +749,11 @@ fn is_scanned(m: &DomainMessage) -> bool {
 /// `every_text_the_model_reads_is_read_and_written_in_place`.
 pub fn scan_messages(req: &ApiRequest, start: usize) -> Option<Vec<ScanMessage>> {
     let tail = DomainRequest::conversation_from(req, start);
-    let read: Vec<(usize, RhaiMessage)> = tail
+    let read: Vec<(usize, ScriptMessage)> = tail
         .iter()
         .enumerate()
         .filter(|(_, m)| is_scanned(m))
-        .map(|(k, m)| (tail.len() - 1 - k, domain_msg_to_rhai(m)))
+        .map(|(k, m)| (tail.len() - 1 - k, domain_msg_to_script(m)))
         .collect();
     let names = matches!(req, ApiRequest::AnthropicMessages(_));
     let mut paired = Vec::with_capacity(read.len());
@@ -1011,7 +772,7 @@ pub fn scan_messages(req: &ApiRequest, start: usize) -> Option<Vec<ScanMessage>>
                     }
                     piece += 1;
                 }
-                paired.push((item, part, domain_msg_to_rhai(m)));
+                paired.push((item, part, domain_msg_to_script(m)));
             }
         }
         match req {
@@ -1030,8 +791,9 @@ pub fn scan_messages(req: &ApiRequest, start: usize) -> Option<Vec<ScanMessage>>
             item,
             part,
             reverse: reverses[at],
-            message: RhaiMessage { content, tool_calls: Vec::new(), ..paired[at].2.clone() },
+            message: ScriptMessage { content, tool_calls: Vec::new(), ..paired[at].2.clone() },
             held_call: None,
+            prose: false,
         })
         .collect();
     let mut messages: Vec<ScanMessage> = paired
@@ -1039,7 +801,7 @@ pub fn scan_messages(req: &ApiRequest, start: usize) -> Option<Vec<ScanMessage>>
         .zip(read)
         .map(|((item, part, own), (reverse, message))| {
             (own.role == message.role && own.content == message.content)
-                .then_some(ScanMessage { item, part, reverse, message, held_call: None })
+                .then(|| ScanMessage { item, part, reverse, prose: message.role == "user" && !is_function_result(req, item), message, held_call: None })
         })
         .collect::<Option<_>>()?;
     messages.extend(held_outputs(req, start, &tail));
@@ -1088,11 +850,12 @@ fn server_run_piece(
             item,
             part: *piece,
             reverse,
-            message: RhaiMessage { role: "tool".to_string(), content, tool_call_id: Some(call.clone()), tool_calls: Vec::new(), origin: None },
+            message: ScriptMessage { role: "tool".to_string(), content, tool_call_id: Some(call.clone()), tool_calls: Vec::new(), origin: None },
             // Named even when it names no call (a Gemini result's `id` is
             // optional): a finding on it then gets a stub of its own rather
             // than landing on the prose of the message it sits in.
             held_call: Some(call),
+            prose: false,
         });
     }
     *piece += 1;
@@ -1182,7 +945,7 @@ fn anthropic_pieces(message: &AnthropicMessage, item: usize, mut piece: usize, t
         item,
         part,
         reverse,
-        message: RhaiMessage {
+        message: ScriptMessage {
             role: if result.is_some() { "tool" } else { "user" }.to_string(),
             content,
             tool_call_id: result,
@@ -1190,6 +953,7 @@ fn anthropic_pieces(message: &AnthropicMessage, item: usize, mut piece: usize, t
             origin: None,
         },
         held_call: None,
+        prose: false,
     }));
     out
 }
@@ -1256,7 +1020,7 @@ fn held_outputs(req: &ApiRequest, start: usize, tail: &[DomainMessage]) -> Vec<S
             // Past the item's own messages: the output is none of them.
             part: DomainRequest::item_conversation(req, item).len(),
             reverse,
-            message: RhaiMessage {
+            message: ScriptMessage {
                 role: role.to_string(),
                 content,
                 tool_call_id: Some(call_id.clone()),
@@ -1264,6 +1028,7 @@ fn held_outputs(req: &ApiRequest, start: usize, tail: &[DomainMessage]) -> Vec<S
                 origin: None,
             },
             held_call: Some(call_id),
+            prose: false,
         });
     }
     out
@@ -1718,8 +1483,8 @@ fn set_responses_item_text(item: &mut Value, text: &str) {
     }
 }
 
-/// Convert a `DomainMessage` to a text-only `RhaiMessage`.
-fn domain_msg_to_rhai(dm: &DomainMessage) -> RhaiMessage {
+/// Convert a `DomainMessage` to a text-only `ScriptMessage`.
+fn domain_msg_to_script(dm: &DomainMessage) -> ScriptMessage {
     let role = match &dm.role {
         DomainRole::User => "user",
         DomainRole::Assistant => "assistant",
@@ -1742,13 +1507,13 @@ fn domain_msg_to_rhai(dm: &DomainMessage) -> RhaiMessage {
         DomainRole::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
         _ => None,
     };
-    let tool_calls: Vec<RhaiToolCall> = dm
+    let tool_calls: Vec<ScriptToolCall> = dm
         .content
         .iter()
         .filter_map(|b| match b {
             DomainContentBlock::ToolUse {
                 id, name, input, ..
-            } => Some(RhaiToolCall {
+            } => Some(ScriptToolCall {
                 id: id.clone(),
                 name: name.clone(),
                 arguments_json: serde_json::to_string(input).unwrap_or_default(),
@@ -1756,7 +1521,7 @@ fn domain_msg_to_rhai(dm: &DomainMessage) -> RhaiMessage {
             _ => None,
         })
         .collect();
-    RhaiMessage {
+    ScriptMessage {
         role: role.to_string(),
         content,
         tool_call_id,
@@ -1789,48 +1554,48 @@ fn set_tool_result_text(content: &mut Option<crate::api::messages::ToolResultCon
     }
 }
 
-/// A group of Rhai messages that maps to one native Anthropic message.
+/// A group of script messages that maps to one native Anthropic message.
 #[derive(Debug)]
-enum RhaiGroup<'a> {
+enum ScriptGroup<'a> {
     /// Consecutive tool messages + optional trailing user text.
     /// Maps to: `user([tool_result_blocks..., optional_text])`
     ToolGroup {
-        tool_msgs: Vec<&'a RhaiMessage>,
-        text_msg: Option<&'a RhaiMessage>,
+        tool_msgs: Vec<&'a ScriptMessage>,
+        text_msg: Option<&'a ScriptMessage>,
     },
     /// Standalone user/assistant message.
-    Single(&'a RhaiMessage),
+    Single(&'a ScriptMessage),
 }
 
-/// Group Rhai messages into native Anthropic message equivalents.
+/// Group script messages into native Anthropic message equivalents.
 ///
 /// Consecutive `{role:"tool"}` messages + an optional trailing `{role:"user"}`
 /// are grouped into a single native `user([tool_result_blocks, text])` message.
-fn group_rhai_for_anthropic(rhai_msgs: &[RhaiMessage]) -> Vec<RhaiGroup<'_>> {
+fn group_script_for_anthropic(script_msgs: &[ScriptMessage]) -> Vec<ScriptGroup<'_>> {
     let mut groups = Vec::new();
     let mut i = 0;
 
-    while i < rhai_msgs.len() {
-        if rhai_msgs[i].role == "tool" {
-            let mut tool_msgs = vec![&rhai_msgs[i]];
+    while i < script_msgs.len() {
+        if script_msgs[i].role == "tool" {
+            let mut tool_msgs = vec![&script_msgs[i]];
             i += 1;
-            while i < rhai_msgs.len() && rhai_msgs[i].role == "tool" {
-                tool_msgs.push(&rhai_msgs[i]);
+            while i < script_msgs.len() && script_msgs[i].role == "tool" {
+                tool_msgs.push(&script_msgs[i]);
                 i += 1;
             }
-            let text_msg = if i < rhai_msgs.len() && rhai_msgs[i].role == "user" {
-                let msg = &rhai_msgs[i];
+            let text_msg = if i < script_msgs.len() && script_msgs[i].role == "user" {
+                let msg = &script_msgs[i];
                 i += 1;
                 Some(msg)
             } else {
                 None
             };
-            groups.push(RhaiGroup::ToolGroup {
+            groups.push(ScriptGroup::ToolGroup {
                 tool_msgs,
                 text_msg,
             });
         } else {
-            groups.push(RhaiGroup::Single(&rhai_msgs[i]));
+            groups.push(ScriptGroup::Single(&script_msgs[i]));
             i += 1;
         }
     }
@@ -1840,9 +1605,9 @@ fn group_rhai_for_anthropic(rhai_msgs: &[RhaiMessage]) -> Vec<RhaiGroup<'_>> {
 
 /// Build a native Anthropic message from a group of messages the script wrote
 /// (no original item holds them as they are), an assistant's calls included.
-fn build_anthropic_from_group(group: &RhaiGroup<'_>) -> AnthropicMessage {
+fn build_anthropic_from_group(group: &ScriptGroup<'_>) -> AnthropicMessage {
     match group {
-        RhaiGroup::ToolGroup {
+        ScriptGroup::ToolGroup {
             tool_msgs,
             text_msg,
         } => {
@@ -1870,17 +1635,17 @@ fn build_anthropic_from_group(group: &RhaiGroup<'_>) -> AnthropicMessage {
             }
             AnthropicMessage::new("user", AnthropicContent::Blocks(blocks))
         }
-        RhaiGroup::Single(rm) if rm.tool_calls.is_empty() => AnthropicMessage { extra: Default::default(),
+        ScriptGroup::Single(rm) if rm.tool_calls.is_empty() => AnthropicMessage { extra: Default::default(),
             role: rm.role.clone(),
             content: AnthropicContent::Text(rm.content.clone()),
         },
-        RhaiGroup::Single(rm) => {
+        ScriptGroup::Single(rm) => {
             let text = (!rm.content.is_empty())
                 .then(|| ContentBlock::Text { text: rm.content.clone(), cache_control: None, extra: BTreeMap::new() });
             AnthropicMessage { extra: Default::default(),
                 role: rm.role.clone(),
                 content: AnthropicContent::Blocks(
-                    text.into_iter().chain(rhai_tool_calls_to_anthropic_blocks(&rm.tool_calls)).collect(),
+                    text.into_iter().chain(script_tool_calls_to_anthropic_blocks(&rm.tool_calls)).collect(),
                 ),
             }
         }
@@ -1897,7 +1662,7 @@ fn declared_tool_kinds(tools: Option<&Vec<Tool>>) -> HashMap<String, bool> {
         .collect()
 }
 
-/// Convert Rhai tool_calls to native ChatCompletions `ToolCall`s.
+/// Convert script tool_calls to native ChatCompletions `ToolCall`s.
 /// Entries with empty names are dropped. Entries missing an `id` get a
 /// synthesized `call_{idx}` so upstream never sees an empty id (OpenAI rejects
 /// subsequent tool-result turns that reference an empty-id call). A call is
@@ -1906,15 +1671,15 @@ fn declared_tool_kinds(tools: Option<&Vec<Tool>>) -> HashMap<String, bool> {
 /// arguments — and, for a tool the request no longer declares, the kind of
 /// the call in `originals` with its id. Locked by
 /// `a_script_call_without_an_id_keeps_its_tools_kind`.
-fn rhai_tool_calls_to_cc(
-    rhai_tcs: &[RhaiToolCall],
+fn script_tool_calls_to_cc(
+    script_tcs: &[ScriptToolCall],
     originals: &[crate::api::domain::ToolCall],
     declared: &HashMap<String, bool>,
 ) -> Option<Vec<crate::api::domain::ToolCall>> {
-    if rhai_tcs.is_empty() {
+    if script_tcs.is_empty() {
         return None;
     }
-    let tcs: Vec<_> = rhai_tcs
+    let tcs: Vec<_> = script_tcs
         .iter()
         .filter(|t| !t.name.is_empty())
         .enumerate()
@@ -1939,11 +1704,11 @@ fn rhai_tool_calls_to_cc(
     if tcs.is_empty() { None } else { Some(tcs) }
 }
 
-/// Convert Rhai tool_calls to Anthropic `ToolUse` content blocks.
+/// Convert script tool_calls to Anthropic `ToolUse` content blocks.
 /// `arguments_json` that fails to parse is logged as a warning and substituted
 /// with an empty object so the request is still well-formed.
-fn rhai_tool_calls_to_anthropic_blocks(rhai_tcs: &[RhaiToolCall]) -> Vec<ContentBlock> {
-    rhai_tcs
+fn script_tool_calls_to_anthropic_blocks(script_tcs: &[ScriptToolCall]) -> Vec<ContentBlock> {
+    script_tcs
         .iter()
         .filter(|t| !t.name.is_empty())
         .enumerate()
@@ -1951,7 +1716,7 @@ fn rhai_tool_calls_to_anthropic_blocks(rhai_tcs: &[RhaiToolCall]) -> Vec<Content
             // A call with no id is named by its place: Anthropic refuses an empty one.
             id: if t.id.is_empty() { format!("call_{i}") } else { t.id.clone() },
             name: t.name.clone(),
-            input: parse_rhai_args(&t.name, &t.arguments_json),
+            input: parse_script_args(&t.name, &t.arguments_json),
             cache_control: None,
             extra: BTreeMap::new(),
         })
@@ -1960,14 +1725,14 @@ fn rhai_tool_calls_to_anthropic_blocks(rhai_tcs: &[RhaiToolCall]) -> Vec<Content
 
 /// Parse a script-provided `arguments_json` string, logging a warning on
 /// parse failure rather than silently substituting an empty object.
-fn parse_rhai_args(name: &str, raw: &str) -> Value {
+fn parse_script_args(name: &str, raw: &str) -> Value {
     match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(
                 tool = name,
                 error = %e,
-                "rhai tool_call arguments_json failed to parse; substituting empty object"
+                "a script's tool_call arguments_json failed to parse; substituting empty object"
             );
             Value::Object(Default::default())
         }
@@ -1990,8 +1755,8 @@ fn parse_rhai_args(name: &str, raw: &str) -> Value {
 /// conversation joins them (a Responses call or reasoning item joins the
 /// assistant message before it).
 struct Place {
-    read: RhaiMessage,
-    pieces: Vec<(usize, usize, RhaiMessage)>,
+    read: ScriptMessage,
+    pieces: Vec<(usize, usize, ScriptMessage)>,
 }
 
 /// Each message the script read, with the pieces it is read from, as the
@@ -1999,10 +1764,10 @@ struct Place {
 /// add up to the whole conversation's, so no message can be placed.
 fn conversation_places(req: &ApiRequest) -> Option<Vec<Place>> {
     let whole = DomainRequest::from_api_request(req).messages;
-    let own = |item: usize| -> Vec<RhaiMessage> {
-        DomainRequest::item_conversation(req, item).iter().map(domain_msg_to_rhai).collect()
+    let own = |item: usize| -> Vec<ScriptMessage> {
+        DomainRequest::item_conversation(req, item).iter().map(domain_msg_to_script).collect()
     };
-    let mut pieces: Vec<Vec<(usize, usize, RhaiMessage)>> = vec![Vec::new(); whole.len()];
+    let mut pieces: Vec<Vec<(usize, usize, ScriptMessage)>> = vec![Vec::new(); whole.len()];
     if let ApiRequest::Responses(r) = req
         && let crate::api::domain::ResponseInput::Raw(items) = &r.input
     {
@@ -2028,7 +1793,7 @@ fn conversation_places(req: &ApiRequest) -> Option<Vec<Place>> {
         return None;
     }
     let places: Vec<Place> =
-        whole.iter().zip(pieces).map(|(m, pieces)| Place { read: domain_msg_to_rhai(m), pieces }).collect();
+        whole.iter().zip(pieces).map(|(m, pieces)| Place { read: domain_msg_to_script(m), pieces }).collect();
     // Each message reads as the role its first piece does, or the pairing
     // went wrong somewhere and no message is placed.
     places.iter().all(|p| p.read.role == p.pieces[0].2.role).then_some(places)
@@ -2049,10 +1814,10 @@ fn conversation_start(req: &ApiRequest) -> usize {
 /// among the calls named. `natives` and `read` are one item's calls in order;
 /// when their counts differ, every call is built.
 fn keep_or_build_calls<T: Clone>(
-    script: &[RhaiToolCall],
-    read: &[RhaiToolCall],
+    script: &[ScriptToolCall],
+    read: &[ScriptToolCall],
     natives: &[T],
-    build: impl Fn(usize, &RhaiToolCall) -> T,
+    build: impl Fn(usize, &ScriptToolCall) -> T,
 ) -> Vec<T> {
     let mut taken = vec![false; read.len()];
     script
@@ -2078,12 +1843,12 @@ fn keep_or_build_calls<T: Clone>(
 /// call as the model produced it). An id the gateway made up for a call the
 /// client sent without one (`made_up`) is not one the client knows, so it is
 /// not written.
-fn gemini_call_part(t: &RhaiToolCall, made_up: &HashMap<String, String>) -> GeminiPart {
+fn gemini_call_part(t: &ScriptToolCall, made_up: &HashMap<String, String>) -> GeminiPart {
     GeminiPart::FunctionCall {
         function_call: crate::api::gemini::GeminiFunctionCallData {
             id: (!t.id.is_empty() && !made_up.contains_key(&t.id)).then(|| t.id.clone()),
             name: t.name.clone(),
-            args: parse_rhai_args(&t.name, &t.arguments_json),
+            args: parse_script_args(&t.name, &t.arguments_json),
         },
         thought_signature: None,
     }
@@ -2128,8 +1893,8 @@ fn replace_calls_in_place<T>(parts: &mut Vec<T>, calls: Vec<T>, is_call: impl Fn
 fn set_item_tool_calls(
     req: &mut ApiRequest,
     item: usize,
-    read: &[RhaiToolCall],
-    script: &[RhaiToolCall],
+    read: &[ScriptToolCall],
+    script: &[ScriptToolCall],
     made_up: &HashMap<String, String>,
 ) -> bool {
     match req {
@@ -2144,7 +1909,7 @@ fn set_item_tool_calls(
             }
             // Every call named, as a new one: an id the script left empty is
             // its place among them, as a rebuilt message's.
-            let fresh = rhai_tool_calls_to_cc(script, &natives, &declared).unwrap_or_default();
+            let fresh = script_tool_calls_to_cc(script, &natives, &declared).unwrap_or_default();
             let built = keep_or_build_calls(script, read, &natives, |i, t| {
                 fresh.get(i).cloned().unwrap_or_else(|| {
                     crate::api::domain::ToolCall::function(t.id.clone(), t.name.clone(), t.arguments_json.clone())
@@ -2183,7 +1948,7 @@ fn set_item_tool_calls(
                 ContentBlock::ToolUse {
                     id: if t.id.is_empty() { format!("call_{i}") } else { t.id.clone() },
                     name: t.name.clone(),
-                    input: parse_rhai_args(&t.name, &t.arguments_json),
+                    input: parse_script_args(&t.name, &t.arguments_json),
                     cache_control,
                     extra,
                 }
@@ -2251,7 +2016,7 @@ fn item_takes_text(req: &ApiRequest, item: usize) -> bool {
 fn write_message_in_place(
     req: &mut ApiRequest,
     place: &Place,
-    script: &RhaiMessage,
+    script: &ScriptMessage,
     i: usize,
     made_up: &HashMap<String, String>,
     changes: &mut Vec<String>,
@@ -2305,10 +2070,10 @@ fn write_message_in_place(
 /// read. A map left as read claims an origin before an edited copy does, so
 /// the copy is the new one. A map without an `origin` is a message the
 /// script made.
-fn claim_places(places: &[Place], script: &[RhaiMessage]) -> Vec<Option<usize>> {
+fn claim_places(places: &[Place], script: &[ScriptMessage]) -> Vec<Option<usize>> {
     let mut claimed = vec![false; places.len()];
     let mut sources: Vec<Option<usize>> = vec![None; script.len()];
-    let identity = |o: usize, m: &RhaiMessage| {
+    let identity = |o: usize, m: &ScriptMessage| {
         places.get(o).is_some_and(|p| p.read.role == m.role && p.read.tool_call_id == m.tool_call_id)
     };
     for unchanged in [true, false] {
@@ -2401,12 +2166,12 @@ fn turn_holds_unseen(req: &ApiRequest, items: &[usize]) -> bool {
 }
 
 /// A Chat Completions message the script wrote, built new.
-fn chat_fresh_message(m: &RhaiMessage, declared: &HashMap<String, bool>) -> Message {
+fn chat_fresh_message(m: &ScriptMessage, declared: &HashMap<String, bool>) -> Message {
     Message {
         role: m.role.clone(),
         content: Some(MessageContent::Text(m.content.clone())),
         name: None,
-        tool_calls: rhai_tool_calls_to_cc(&m.tool_calls, &[], declared),
+        tool_calls: script_tool_calls_to_cc(&m.tool_calls, &[], declared),
         tool_call_id: m.tool_call_id.clone(),
         extra: BTreeMap::new(),
     }
@@ -2427,7 +2192,7 @@ fn chat_fresh_message(m: &RhaiMessage, declared: &HashMap<String, bool>) -> Mess
 /// item joins the assistant message before it, a reasoning item the item
 /// after it); an item the script could not see (no message read from it)
 /// goes before the turn after it, and one after every turn follows the last.
-fn write_messages(req: &mut ApiRequest, script: &[RhaiMessage], changes: &mut Vec<String>) {
+fn write_messages(req: &mut ApiRequest, script: &[ScriptMessage], changes: &mut Vec<String>) {
     let Some(places) = conversation_places(req) else {
         tracing::warn!("a script's messages were not written back: the conversation's items could not be paired with them");
         changes.push("messages_not_applied".to_string());
@@ -2585,7 +2350,7 @@ fn write_messages(req: &mut ApiRequest, script: &[RhaiMessage], changes: &mut Ve
             // that message's own members (`output_config`, `clear_at`) while
             // it stays a system message; rebuilt as another role, the members
             // have nowhere to go and the message is named.
-            let source_members = |m: &RhaiMessage| -> BTreeMap<String, serde_json::Value> {
+            let source_members = |m: &ScriptMessage| -> BTreeMap<String, serde_json::Value> {
                 script
                     .iter()
                     .position(|s| std::ptr::eq(s, m))
@@ -2616,9 +2381,9 @@ fn write_messages(req: &mut ApiRequest, script: &[RhaiMessage], changes: &mut Ve
                                 changes.push(format!("message_{i}_not_applied"));
                             }
                         }
-                        msg.messages.extend(group_rhai_for_anthropic(&script[run]).iter().map(|group| {
+                        msg.messages.extend(group_script_for_anthropic(&script[run]).iter().map(|group| {
                             let mut built = build_anthropic_from_group(group);
-                            if let RhaiGroup::Single(m) = group
+                            if let ScriptGroup::Single(m) = group
                                 && m.role == "system"
                             {
                                 built.extra = source_members(m);
@@ -2657,7 +2422,7 @@ fn write_messages(req: &mut ApiRequest, script: &[RhaiMessage], changes: &mut Ve
         ApiRequest::Responses(resp) => {
             use crate::api::domain::{ResponseInput, ResponseInputMessage};
             let declared = declared_tool_kinds(resp.tools.as_ref());
-            let plain = |m: &RhaiMessage| m.role != "tool" && m.tool_calls.is_empty();
+            let plain = |m: &ScriptMessage| m.role != "tool" && m.tool_calls.is_empty();
             let original = std::mem::replace(&mut resp.input, ResponseInput::Raw(Vec::new()));
             let items: Vec<Value> = match original {
                 ResponseInput::Raw(items) => items,
@@ -2719,7 +2484,7 @@ fn write_messages(req: &mut ApiRequest, script: &[RhaiMessage], changes: &mut Ve
 /// after it (no message when it carries only calls). A call to a custom
 /// (freeform) tool — by the request's tools (`declared`) — is a custom call
 /// with its free text, and the output answering it a custom call's output.
-fn responses_fresh_items(at: usize, m: &RhaiMessage, script: &[RhaiMessage], declared: &HashMap<String, bool>) -> Vec<Value> {
+fn responses_fresh_items(at: usize, m: &ScriptMessage, script: &[ScriptMessage], declared: &HashMap<String, bool>) -> Vec<Value> {
     // A call with no id is named by its place: its message's, then its own.
     let call_id = |i: usize, id: &str| if id.is_empty() { format!("call_{at}_{i}") } else { id.to_string() };
     let custom = |name: &str| declared.get(name).copied().unwrap_or(false);
@@ -2755,8 +2520,8 @@ fn responses_fresh_items(at: usize, m: &RhaiMessage, script: &[RhaiMessage], dec
 /// (`names`, by the id the script read), else by its call; an id the
 /// gateway made up (`made_up`) is not written.
 fn gemini_fresh_contents(
-    run: &[RhaiMessage],
-    script: &[RhaiMessage],
+    run: &[ScriptMessage],
+    script: &[ScriptMessage],
     made_up: &HashMap<String, String>,
     names: &HashMap<String, String>,
 ) -> Vec<GeminiContent> {
@@ -2806,37 +2571,37 @@ fn gemini_fresh_contents(
 /// Whether a script left the tool list as it found it. `is_gateway_substituted`
 /// annotates a tool for the script and is not part of the tool, so a
 /// substituted tool does not read as an edit.
-fn same_tools(script: &[RhaiTool], original: &[RhaiTool]) -> bool {
-    let view = |t: &RhaiTool| (t.name.clone(), t.description.clone(), t.parameters_json.clone());
+fn same_tools(script: &[ScriptTool], original: &[ScriptTool]) -> bool {
+    let view = |t: &ScriptTool| (t.name.clone(), t.description.clone(), t.parameters_json.clone());
     script.iter().map(view).eq(original.iter().map(view))
 }
 
-/// Apply Rhai tool changes to any protocol's tool vector.
+/// Apply a script's tool changes to any protocol's tool vector.
 fn apply_tool_changes<T>(
-    rhai_tools: &[RhaiTool],
+    script_tools: &[ScriptTool],
     original_tools: &mut Option<Vec<T>>,
-    from_rhai: impl Fn(&RhaiTool) -> T,
-    to_rhai: impl Fn(&T) -> RhaiTool,
+    from_script: impl Fn(&ScriptTool) -> T,
+    to_script: impl Fn(&T) -> ScriptTool,
     changes: &mut Vec<String>,
 ) {
-    // Round-trip the original tools through RhaiTool so we can detect any
+    // Round-trip the original tools through ScriptTool so we can detect any
     // per-field change (description, parameters_json, name) the script made
     // — not just a count mismatch. Without this comparison a script that
     // appends to `ctx.tools[i].description` would silently leave the
     // outgoing tool list unchanged.
-    let original_as_rhai: Vec<RhaiTool> = original_tools
+    let original_as_script: Vec<ScriptTool> = original_tools
         .as_ref()
-        .map(|tools| tools.iter().map(&to_rhai).collect())
+        .map(|tools| tools.iter().map(&to_script).collect())
         .unwrap_or_default();
 
-    if same_tools(rhai_tools, &original_as_rhai) {
+    if same_tools(script_tools, &original_as_script) {
         return;
     }
 
-    if rhai_tools.is_empty() {
+    if script_tools.is_empty() {
         *original_tools = None;
     } else {
-        *original_tools = Some(rhai_tools.iter().map(&from_rhai).collect());
+        *original_tools = Some(script_tools.iter().map(&from_script).collect());
     }
     changes.push("tools".to_string());
 }
@@ -2853,12 +2618,12 @@ enum FunctionSpelling {
 /// script (name, description, parameters), read from whichever spelling the
 /// tool uses: nested under `function` or `custom` (Chat), or flat (Responses).
 /// A hosted tool names no function, so the script sees it with an empty name.
-fn openai_tool_to_rhai(t: &Tool) -> RhaiTool {
+fn openai_tool_to_script(t: &Tool) -> ScriptTool {
     let nested = t.extra.get(t.r#type.as_str()).filter(|d| d.is_object());
     let field = |key: &str| nested.and_then(|d| d.get(key)).or_else(|| t.extra.get(key));
     let function = t.function.as_ref();
     let hosted = function.is_none() && !matches!(t.r#type.as_str(), "function" | "custom");
-    RhaiTool {
+    ScriptTool {
         kind: hosted.then(|| t.r#type.clone()),
         config_json: if hosted { serde_json::to_string(&t.extra).ok() } else { None },
         name: t.function_name().unwrap_or_default().to_string(),
@@ -2891,30 +2656,30 @@ fn openai_tool_to_rhai(t: &Tool) -> RhaiTool {
 /// `a_script_removing_a_hosted_tool_keeps_the_others` and
 /// `a_script_sees_and_keeps_a_chat_custom_tool`.
 fn apply_openai_tool_changes(
-    rhai_tools: &[RhaiTool],
+    script_tools: &[ScriptTool],
     tools: &mut Option<Vec<Tool>>,
     spelling: FunctionSpelling,
     changes: &mut Vec<String>,
 ) {
-    let original: Vec<RhaiTool> = tools.iter().flatten().map(openai_tool_to_rhai).collect();
-    if same_tools(rhai_tools, &original) {
+    let original: Vec<ScriptTool> = tools.iter().flatten().map(openai_tool_to_script).collect();
+    if same_tools(script_tools, &original) {
         return;
     }
     changes.push("tools".to_string());
     let prior = tools.take().unwrap_or_default();
-    if rhai_tools.is_empty() {
+    if script_tools.is_empty() {
         return;
     }
-    let names_kept: std::collections::HashSet<&str> = rhai_tools.iter().map(|t| t.name.as_str()).collect();
+    let names_kept: std::collections::HashSet<&str> = script_tools.iter().map(|t| t.name.as_str()).collect();
     let mut taken = vec![false; prior.len()];
     // The original each script tool came from: the first unused one of its
     // name, else — a rename — the one in its position if that was renamed away.
-    let prior_view: Vec<RhaiTool> = prior.iter().map(openai_tool_to_rhai).collect();
-    let mut origin: Vec<Option<usize>> = rhai_tools
+    let prior_view: Vec<ScriptTool> = prior.iter().map(openai_tool_to_script).collect();
+    let mut origin: Vec<Option<usize>> = script_tools
         .iter()
         .map(|t| {
             // A named tool by its name; a nameless (hosted) one by what it is.
-            let same = |o: &RhaiTool| match t.name.as_str() {
+            let same = |o: &ScriptTool| match t.name.as_str() {
                 "" => t.kind.is_some() && o.name.is_empty() && o.kind == t.kind && o.config_json == t.config_json,
                 name => o.name == name,
             };
@@ -2923,7 +2688,7 @@ fn apply_openai_tool_changes(
             Some(i)
         })
         .collect();
-    for (pos, t) in rhai_tools.iter().enumerate() {
+    for (pos, t) in script_tools.iter().enumerate() {
         if origin[pos].is_some() || t.name.is_empty() {
             continue;
         }
@@ -2936,15 +2701,15 @@ fn apply_openai_tool_changes(
         }
     }
     *tools = Some(
-        rhai_tools
+        script_tools
             .iter()
             .zip(origin)
             .map(|(t, origin)| {
                 let orig = origin.map(|i| prior[i].clone());
                 match orig {
-                    Some(orig) if orig.r#type == "custom" => custom_tool_from_rhai(orig, t),
+                    Some(orig) if orig.r#type == "custom" => custom_tool_from_script(orig, t),
                     Some(orig) if orig.r#type != "function" && orig.function.is_none() => orig,
-                    orig => function_tool_from_rhai(orig, t, spelling),
+                    orig => function_tool_from_script(orig, t, spelling),
                 }
             })
             .collect(),
@@ -2953,7 +2718,7 @@ fn apply_openai_tool_changes(
 
 /// A custom tool with the script's name and description, its kind and
 /// `format` kept.
-fn custom_tool_from_rhai(mut tool: Tool, t: &RhaiTool) -> Tool {
+fn custom_tool_from_script(mut tool: Tool, t: &ScriptTool) -> Tool {
     tool.set_function_name(t.name.clone());
     let description = t.description.clone().map(Value::from);
     match tool.extra.get_mut("custom") {
@@ -2975,7 +2740,7 @@ fn custom_tool_from_rhai(mut tool: Tool, t: &RhaiTool) -> Tool {
 
 /// A function tool from the script's view, in `spelling`, keeping the fields
 /// of the function it replaces that the view does not carry.
-fn function_tool_from_rhai(orig: Option<Tool>, t: &RhaiTool, spelling: FunctionSpelling) -> Tool {
+fn function_tool_from_script(orig: Option<Tool>, t: &ScriptTool, spelling: FunctionSpelling) -> Tool {
     let parameters = t.parameters_json.as_ref().and_then(|p| serde_json::from_str::<Value>(p).ok());
     let strict = orig.as_ref().and_then(|o| o.function.as_ref()).and_then(|f| f.strict);
     let mut extra = orig.map(|o| o.extra).unwrap_or_default();
@@ -2998,28 +2763,28 @@ fn function_tool_from_rhai(orig: Option<Tool>, t: &RhaiTool, spelling: FunctionS
     }
 }
 
-/// Apply Rhai tool changes to Gemini's tool structure.
+/// Apply a script's tool changes to Gemini's tool structure.
 ///
 /// Gemini wraps N function declarations in a single `GeminiTool`, so the
-/// generic `apply_tool_changes` (which assumes 1:1 rhai↔native mapping) does
+/// generic `apply_tool_changes` (which assumes 1:1 script↔native mapping) does
 /// not fit. The script's functions are compared against the flattened
 /// declarations and, when they differ, rebuilt into one entry beside the
 /// client's built-in tools.
 fn apply_gemini_tool_changes(
-    rhai_tools: &[RhaiTool],
+    script_tools: &[ScriptTool],
     original_tools: &mut Option<Vec<crate::api::gemini::GeminiTool>>,
     changes: &mut Vec<String>,
 ) {
-    // Project the flattened original function declarations into the RhaiTool
+    // Project the flattened original function declarations into the ScriptTool
     // shape so per-field changes (description, parameters) surface alongside
     // count mismatches — count-only checks miss description-only mutations.
-    let original_as_rhai: Vec<RhaiTool> = original_tools
+    let original_as_script: Vec<ScriptTool> = original_tools
         .as_ref()
         .map(|tools| {
             tools
                 .iter()
                 .flat_map(|t| t.function_declarations.as_ref().map(|d| d.iter()).into_iter().flatten())
-                .map(|d| RhaiTool {
+                .map(|d| ScriptTool {
                     name: d.name.clone(),
                     description: d.description.clone(),
                     parameters_json: d
@@ -3032,14 +2797,14 @@ fn apply_gemini_tool_changes(
         })
         .unwrap_or_default();
 
-    if same_tools(rhai_tools, &original_as_rhai) {
+    if same_tools(script_tools, &original_as_script) {
         return;
     }
 
     // The built-ins (`googleSearch`, `codeExecution`, …) a script does not
     // see stay where the client put them; the declarations are rebuilt into
     // the first entry that held any.
-    let decls: Vec<crate::api::gemini::GeminiFunctionDecl> = rhai_tools
+    let decls: Vec<crate::api::gemini::GeminiFunctionDecl> = script_tools
         .iter()
         .map(|t| crate::api::gemini::GeminiFunctionDecl {
             name: t.name.clone(),
@@ -3081,7 +2846,7 @@ pub struct ChangedFields {
 ///
 /// `changed` names the fields a writer actually modified; a field it did not
 /// is never synced, so the native request keeps it untouched. A projection
-/// differs from its wire field in ways a sync would destroy — the domain→Rhai
+/// differs from its wire field in ways a sync would destroy — the domain→script
 /// message list can differ in count (ToolResult splitting) and drops non-text
 /// content, and a projection that read no history carries none — so an
 /// unmodified field is never compared, let alone rewritten. The model is
@@ -3158,7 +2923,7 @@ pub fn apply_to_api_request(
             if changed.tools {
                 // A tool edit forces a full rebuild of the list. Each tool the
                 // script read carries the index of the request's own entry it
-                // came from (`RhaiTool::origin`), and is rebuilt from that
+                // came from (`ScriptTool::origin`), and is rebuilt from that
                 // entry: the members the round trip cannot carry — the
                 // `cache_control` breakpoint, `extra` (a server tool's `type`, a
                 // toolset's configuration) and a toolset's empty name — come
@@ -3180,7 +2945,7 @@ pub fn apply_to_api_request(
                         }
                     }
                 }
-                let owns = |t: &RhaiTool| {
+                let owns = |t: &ScriptTool| {
                     t.origin
                         .and_then(|o| owner.get(&o).map(|&i| (o, i)))
                         .filter(|&(_, i)| std::ptr::eq(t, &ctx.tools[i]))
@@ -3206,7 +2971,7 @@ pub fn apply_to_api_request(
                             extra: prior.map(|o| o.extra.clone()).unwrap_or_default(),
                         }
                     },
-                    |t| RhaiTool {
+                    |t| ScriptTool {
                         name: t.label().to_string(),
                         description: t.description.clone(),
                         parameters_json: t
@@ -3355,7 +3120,7 @@ mod tests {
     }
 
     /// The messages a script reads of a request.
-    fn script_view(req: &ApiRequest) -> Vec<RhaiMessage> {
+    fn script_view(req: &ApiRequest) -> Vec<ScriptMessage> {
         from_api_request(req, &test_user(), None, None, None, false, &no_subs()).messages
     }
 
@@ -3370,18 +3135,18 @@ mod tests {
     }
 
     /// The messages a script reads of an Anthropic conversation.
-    fn anthropic_view(native: &[AnthropicMessage]) -> Vec<RhaiMessage> {
+    fn anthropic_view(native: &[AnthropicMessage]) -> Vec<ScriptMessage> {
         script_view(&anthropic_request(native))
     }
 
     /// The messages a script reads of a Gemini conversation.
-    fn gemini_view(contents: &[GeminiContent]) -> Vec<RhaiMessage> {
+    fn gemini_view(contents: &[GeminiContent]) -> Vec<ScriptMessage> {
         script_view(&gemini_request(contents))
     }
 
     /// Write a script's messages back onto an Anthropic conversation, as a
     /// script's result is written.
-    fn anthropic_write(native: &mut Vec<AnthropicMessage>, script: &[RhaiMessage], changes: &mut Vec<String>) {
+    fn anthropic_write(native: &mut Vec<AnthropicMessage>, script: &[ScriptMessage], changes: &mut Vec<String>) {
         let mut req = anthropic_request(native);
         write_messages(&mut req, script, changes);
         let ApiRequest::AnthropicMessages(r) = req else { unreachable!() };
@@ -3389,7 +3154,7 @@ mod tests {
     }
 
     /// Write a script's messages back onto a Gemini conversation.
-    fn gemini_write(contents: &mut Vec<GeminiContent>, script: &[RhaiMessage], changes: &mut Vec<String>) {
+    fn gemini_write(contents: &mut Vec<GeminiContent>, script: &[ScriptMessage], changes: &mut Vec<String>) {
         let mut req = gemini_request(contents);
         write_messages(&mut req, script, changes);
         let ApiRequest::GoogleGemini(r) = req else { unreachable!() };
@@ -3474,7 +3239,7 @@ mod tests {
     fn messages_edit(
         version: crate::api::sse::ApiVersion,
         body: Value,
-        edit: impl FnOnce(&mut Vec<RhaiMessage>),
+        edit: impl FnOnce(&mut Vec<ScriptMessage>),
     ) -> (Value, Vec<String>) {
         let mut req = ApiRequest::parse(version, &Bytes::from(body.to_string())).unwrap();
         let mut ctx = from_api_request(&req, &test_user(), None, None, None, false, &no_subs());
@@ -3523,7 +3288,7 @@ mod tests {
 
         // A message added: every message the script kept is the client's own.
         let (out, changes) = messages_edit(ApiVersion::ChatCompletions, body.clone(), |m| {
-            m.push(RhaiMessage { role: "user".to_string(), content: "added".to_string(), ..Default::default() });
+            m.push(ScriptMessage { role: "user".to_string(), content: "added".to_string(), ..Default::default() });
         });
         assert!(changes.contains(&"messages".to_string()), "{changes:?}");
         let mut want = body["messages"].as_array().unwrap().clone();
@@ -3562,7 +3327,7 @@ mod tests {
         let (out, changes) = messages_edit(ApiVersion::Responses, body.clone(), |m| {
             m.remove(0);
             for text in ["added", "more"] {
-                m.push(RhaiMessage { role: "user".to_string(), content: text.to_string(), ..Default::default() });
+                m.push(ScriptMessage { role: "user".to_string(), content: text.to_string(), ..Default::default() });
             }
         });
         assert!(changes.contains(&"messages".to_string()), "{changes:?}");
@@ -3596,7 +3361,7 @@ mod tests {
             ]},
             {"role": "user", "parts": [{"text": "and?"}]},
         ]});
-        let edit_cat = |m: &mut Vec<RhaiMessage>| {
+        let edit_cat = |m: &mut Vec<ScriptMessage>| {
             let calls = &mut m.iter_mut().find(|m| !m.tool_calls.is_empty()).unwrap().tool_calls;
             assert!(calls.iter().all(|c| !c.id.is_empty()), "the script sees an id on every call");
             calls[1].arguments_json = r#"{"f":"b"}"#.to_string();
@@ -3664,7 +3429,7 @@ mod tests {
         ]});
         let (out, _) = messages_edit(ApiVersion::AnthropicMessages, body.clone(), |m| {
             m.remove(0);
-            m.push(RhaiMessage { role: "user".to_string(), content: "next".to_string(), ..Default::default() });
+            m.push(ScriptMessage { role: "user".to_string(), content: "next".to_string(), ..Default::default() });
         });
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(
@@ -3707,7 +3472,7 @@ mod tests {
             {"role": "assistant", "content": "ok"},
         ]});
         let (out, _) = messages_edit(ApiVersion::ChatCompletions, body, |m| {
-            let call = |name: &str| RhaiToolCall { id: String::new(), name: name.to_string(), arguments_json: "{}".to_string() };
+            let call = |name: &str| ScriptToolCall { id: String::new(), name: name.to_string(), arguments_json: "{}".to_string() };
             m[1].tool_calls = vec![call("ls"), call("cat")];
         });
         let ids: Vec<&Value> = out["messages"][1]["tool_calls"].as_array().unwrap().iter().map(|c| &c["id"]).collect();
@@ -3760,12 +3525,12 @@ mod tests {
             ]});
         let (out, _) = messages_edit(ApiVersion::Responses, body, |m| {
             m.remove(0);
-            m.push(RhaiMessage {
+            m.push(ScriptMessage {
                 role: "assistant".to_string(),
-                tool_calls: vec![RhaiToolCall { id: "p1".to_string(), name: "apply_patch".to_string(), arguments_json: r#"{"input":"*** Begin"}"#.to_string() }],
+                tool_calls: vec![ScriptToolCall { id: "p1".to_string(), name: "apply_patch".to_string(), arguments_json: r#"{"input":"*** Begin"}"#.to_string() }],
                 ..Default::default()
             });
-            m.push(RhaiMessage { role: "tool".to_string(), content: "done".to_string(), tool_call_id: Some("p1".to_string()), ..Default::default() });
+            m.push(ScriptMessage { role: "tool".to_string(), content: "done".to_string(), tool_call_id: Some("p1".to_string()), ..Default::default() });
         });
         let input = out["input"].as_array().unwrap();
         assert_eq!(input[1]["type"], Value::from("custom_tool_call"), "{input:?}");
@@ -3791,7 +3556,7 @@ mod tests {
         let (out, _) = messages_edit(ApiVersion::ChatCompletions, body.clone(), |m| {
             m.drain(0..2);
             for (role, text) in [("user", "e"), ("assistant", "f")] {
-                m.push(RhaiMessage { role: role.to_string(), content: text.to_string(), ..Default::default() });
+                m.push(ScriptMessage { role: role.to_string(), content: text.to_string(), ..Default::default() });
             }
         });
         assert_eq!(out["messages"], serde_json::json!([
@@ -3907,7 +3672,7 @@ mod tests {
             {"role": "assistant", "content": "", "audio": {"id": "au_1"}},
         ]});
         let (out, _) = messages_edit(ApiVersion::ChatCompletions, body.clone(), |m| {
-            m.push(RhaiMessage { role: "user".to_string(), content: "b".to_string(), ..Default::default() });
+            m.push(ScriptMessage { role: "user".to_string(), content: "b".to_string(), ..Default::default() });
         });
         assert_eq!(out["messages"], serde_json::json!([body["messages"][0], body["messages"][1], {"role": "user", "content": "b"}]));
     }
@@ -3925,7 +3690,7 @@ mod tests {
         ]});
         let (out, _) = messages_edit(ApiVersion::ChatCompletions, body.clone(), |m| {
             m[0].content = String::new();
-            m.push(RhaiMessage { role: "user".to_string(), content: "note".to_string(), ..Default::default() });
+            m.push(ScriptMessage { role: "user".to_string(), content: "note".to_string(), ..Default::default() });
         });
         assert_eq!(out["messages"], serde_json::json!([
             body["messages"][0],
@@ -4005,7 +3770,7 @@ mod tests {
         ]});
         let (out, _) = messages_edit(ApiVersion::ChatCompletions, body.clone(), |m| {
             m.remove(0);
-            m.insert(0, RhaiMessage { role: "user".to_string(), content: "[image removed]".to_string(), ..Default::default() });
+            m.insert(0, ScriptMessage { role: "user".to_string(), content: "[image removed]".to_string(), ..Default::default() });
         });
         assert_eq!(out["messages"], serde_json::json!([{"role": "user", "content": "[image removed]"}, body["messages"][1]]));
     }
@@ -4114,7 +3879,7 @@ mod tests {
         let (out, changes) = messages_edit(ApiVersion::ChatCompletions, body.clone(), |m| {
             *m = m
                 .iter()
-                .map(|m| RhaiMessage { role: m.role.clone(), content: m.content.replace("a@b.com", "[email]"), ..Default::default() })
+                .map(|m| ScriptMessage { role: m.role.clone(), content: m.content.replace("a@b.com", "[email]"), ..Default::default() })
                 .collect();
         });
         assert!(changes.iter().all(|c| !c.ends_with("_not_applied")), "{changes:?}");
@@ -4191,7 +3956,7 @@ mod tests {
         let program = TransformProgram {
             id: "compression".to_string(),
             name: "compression".to_string(),
-            source: include_str!("../../../../seeds/scripts/compression.rhai").to_string(),
+            source: include_str!("../../../../seeds/scripts/compression.py").to_string(),
             phase: "request".to_string(),
             scope: "global".to_string(),
             priority: 900,
@@ -4245,9 +4010,9 @@ mod tests {
         use crate::api::sse::ApiVersion;
         let body = serde_json::json!({"model": "m", "input": [{"type": "message", "role": "user", "content": "q"}]});
         let (out, _) = messages_edit(ApiVersion::Responses, body, |m| {
-            m.push(RhaiMessage {
+            m.push(ScriptMessage {
                 role: "assistant".to_string(),
-                tool_calls: vec![RhaiToolCall { id: String::new(), name: "ls".to_string(), arguments_json: "{}".to_string() }],
+                tool_calls: vec![ScriptToolCall { id: String::new(), name: "ls".to_string(), arguments_json: "{}".to_string() }],
                 ..Default::default()
             });
         });
@@ -4336,7 +4101,7 @@ mod tests {
         use crate::api::sse::ApiVersion;
         let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "go"}]});
         let (out, changes) = messages_edit(ApiVersion::ChatCompletions, body.clone(), |m| {
-            m[0].tool_calls = vec![RhaiToolCall { id: "c1".to_string(), name: "ls".to_string(), arguments_json: "{}".to_string() }];
+            m[0].tool_calls = vec![ScriptToolCall { id: "c1".to_string(), name: "ls".to_string(), arguments_json: "{}".to_string() }];
         });
         assert_eq!(changes, ["message_0_tool_calls_not_applied"]);
         assert_eq!(out["messages"], body["messages"]);
@@ -4352,7 +4117,7 @@ mod tests {
             {"role": "assistant", "content": "ok"},
         ]});
         let (out, _) = messages_edit(ApiVersion::AnthropicMessages, body, |m| {
-            m[1].tool_calls = vec![RhaiToolCall { id: String::new(), name: "ls".to_string(), arguments_json: "{}".to_string() }];
+            m[1].tool_calls = vec![ScriptToolCall { id: String::new(), name: "ls".to_string(), arguments_json: "{}".to_string() }];
         });
         let call = out["messages"][1]["content"].as_array().unwrap().iter().find(|b| b["type"] == "tool_use").cloned();
         assert_eq!(call.map(|c| c["id"].clone()), Some(Value::from("call_0")), "{out}");
@@ -4543,29 +4308,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rhai_tool_is_gateway_substituted_round_trips_through_dynamic() {
-        let tool = RhaiTool {
-            name: "web_search".to_string(),
-            description: Some("Search".to_string()),
-            parameters_json: Some(r#"{"type":"object"}"#.to_string()),
-            is_gateway_substituted: true, kind: None, config_json: None, origin: None,
-        };
-        let dyn_val = tool.to_dynamic();
-        let parsed = RhaiTool::from_dynamic(&dyn_val).expect("from_dynamic round-trip");
-        assert!(parsed.is_gateway_substituted);
-        assert_eq!(parsed.name, "web_search");
+    /// A script of `scope` run over `ctx`, and what it returned taken over.
+    fn run_script(ctx: &mut RequestContext, scope: &str, source: &str) {
+        use crate::scripting::{Mode, run};
+        let returned = run(source, Mode::Once, &ctx.project_for_scope(scope), &mut streamscope_sandbox::Budget::new()).unwrap();
+        ctx.merge_from_scope(scope, returned).unwrap();
+    }
 
-        // Unset round-trip
-        let plain = RhaiTool {
-            name: "weather".to_string(),
-            description: None,
-            parameters_json: None,
-            is_gateway_substituted: false, kind: None, config_json: None, origin: None,
-        };
-        let parsed_plain =
-            RhaiTool::from_dynamic(&plain.to_dynamic()).expect("from_dynamic round-trip");
-        assert!(!parsed_plain.is_gateway_substituted);
+    /// A script reads which tools the gateway substituted, and one it keeps stays marked.
+    #[test]
+    fn script_tool_is_gateway_substituted_round_trips_through_a_script() {
+        let mut ctx = sample_script_ctx();
+        ctx.tools = vec![
+            ScriptTool {
+                name: "web_search".to_string(),
+                description: Some("Search".to_string()),
+                parameters_json: Some(r#"{"type":"object"}"#.to_string()),
+                is_gateway_substituted: true, kind: None, config_json: None, origin: Some(0),
+            },
+            ScriptTool { name: "weather".to_string(), ..Default::default() },
+            ScriptTool {
+                kind: Some("file_search".to_string()),
+                config_json: Some(r#"{"max":1}"#.to_string()),
+                origin: Some(2),
+                ..Default::default()
+            },
+        ];
+        let sent = ctx.tools.clone();
+        run_script(&mut ctx, "tools", r#"
+def transform(ctx):
+    ctx['metadata']['substituted'] = ','.join(t['name'] for t in ctx['tools'] if t['is_gateway_substituted'])
+    return ctx
+"#);
+        assert_eq!(ctx.metadata["substituted"], "web_search");
+        assert_eq!(ctx.tools, sent);
     }
 
     #[test]
@@ -4588,7 +4364,7 @@ mod tests {
         subs.insert("web_search".to_string());
         let ctx =
             from_api_request(&req, &test_user(), None, None, Some("openai"), false, &subs);
-        let by_name: std::collections::HashMap<&str, &RhaiTool> =
+        let by_name: std::collections::HashMap<&str, &ScriptTool> =
             ctx.tools.iter().map(|t| (t.name.as_str(), t)).collect();
         assert!(by_name["web_search"].is_gateway_substituted);
         assert!(!by_name["weather"].is_gateway_substituted);
@@ -4642,45 +4418,70 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dynamic_roundtrip() {
-        let ctx = RequestContext {
-            system_prompt: Some("test".to_string()),
-            messages: vec![RhaiMessage {
-                role: "user".to_string(),
-                content: "hello".to_string(),
-                tool_call_id: None,
-                tool_calls: vec![],
-                origin: None,
-            }],
-            tools: vec![RhaiTool {
+    fn sample_script_ctx() -> RequestContext {
+        RequestContext {
+        system_prompt: Some("test".to_string()),
+        messages: vec![ScriptMessage {
+            role: "user".to_string(),
+            content: "hello".to_string(),
+            tool_call_id: None,
+            tool_calls: vec![ScriptToolCall {
+                id: "c1".to_string(),
                 name: "search".to_string(),
-                description: Some("Search tool".to_string()),
-                parameters_json: None,
-                is_gateway_substituted: false, kind: None, config_json: None, origin: None,
+                arguments_json: "{}".to_string(),
             }],
-            model: "gpt-4o".to_string(),
-            user_id: "user-123".to_string(),
-            app_id: Some("app-1".to_string()),
-            api_version: "chat_completions".to_string(),
-            metadata: [("key".to_string(), "val".to_string())]
-                .into_iter()
-                .collect(),
-            labels: vec!["tag1".to_string(), "tag2".to_string()],
-        };
+            origin: Some(4),
+        }],
+        tools: vec![ScriptTool {
+            name: "search".to_string(),
+            description: Some("Search tool".to_string()),
+            parameters_json: None,
+            is_gateway_substituted: false, kind: None, config_json: None, origin: None,
+        }],
+        model: "gpt-4o".to_string(),
+        user_id: "user-123".to_string(),
+        app_id: Some("app-1".to_string()),
+        api_version: "chat_completions".to_string(),
+        metadata: [("key".to_string(), "val".to_string())]
+            .into_iter()
+            .collect(),
+        labels: vec!["tag1".to_string(), "tag2".to_string()],
+        }
+    }
 
-        let dyn_val = ctx.to_dynamic();
-        let restored = RequestContext::from_dynamic(&dyn_val).unwrap();
+    /// Every field reaches a script, and one that returns `ctx` as it was changes none.
+    #[test]
+    fn a_context_round_trips_through_a_script() {
+        let ctx = sample_script_ctx();
+        let mut restored = ctx.clone();
+        run_script(&mut restored, "global", "def transform(ctx): return ctx");
+        assert_eq!(format!("{restored:?}"), format!("{ctx:?}"));
 
-        assert_eq!(restored.system_prompt, ctx.system_prompt);
-        assert_eq!(restored.messages.len(), 1);
-        assert_eq!(restored.messages[0].content, "hello");
-        assert_eq!(restored.tools.len(), 1);
-        assert_eq!(restored.tools[0].name, "search");
-        assert_eq!(restored.model, "gpt-4o");
-        assert_eq!(restored.app_id, Some("app-1".to_string()));
-        assert_eq!(restored.metadata.get("key").unwrap(), "val");
-        assert_eq!(restored.labels, vec!["tag1", "tag2"]);
+        run_script(&mut restored, "global", r#"
+import json
+
+def transform(ctx):
+    ctx['metadata']['saw'] = json.dumps(ctx)
+    return ctx
+"#);
+        let saw: Value = serde_json::from_str(&restored.metadata["saw"]).unwrap();
+        assert_eq!(saw, serde_json::json!({
+            "system_prompt": "test",
+            "messages": [{
+                "role": "user", "content": "hello", "tool_call_id": null, "origin": 4,
+                "tool_calls": [{"id": "c1", "name": "search", "arguments_json": "{}"}],
+            }],
+            "tools": [{
+                "name": "search", "description": "Search tool", "parameters_json": null,
+                "is_gateway_substituted": false, "kind": null, "config_json": null, "origin": null,
+            }],
+            "model": "gpt-4o",
+            "user_id": "user-123",
+            "app_id": "app-1",
+            "api_version": "chat_completions",
+            "metadata": {"key": "val"},
+            "labels": ["tag1", "tag2"],
+        }));
     }
 
     // ── Round-trip preservation tests ──
@@ -4711,7 +4512,7 @@ mod tests {
             ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &body).unwrap();
 
         let ctx = from_api_request(&req, &test_user(), None, None, Some("anthropic"), false, &no_subs());
-        // Domain expansion: assistant(1) + tool(1) + user(1) = 3 Rhai messages from 2 native
+        // Domain expansion: assistant(1) + tool(1) + user(1) = 3 script messages from 2 native
         assert!(ctx.messages.len() > 2, "domain should expand ToolResult into separate message");
 
         // Apply with the messages not marked changed — must NOT corrupt native messages
@@ -4856,7 +4657,7 @@ mod tests {
         assert_eq!(wire["tools"][4], tools[4]);
 
         // The script removes the first of the two: the one left keeps its own.
-        let edit = |change: &dyn Fn(&mut Vec<RhaiTool>)| {
+        let edit = |change: &dyn Fn(&mut Vec<ScriptTool>)| {
             let mut req = ApiRequest::parse(crate::api::sse::ApiVersion::AnthropicMessages, &body).unwrap();
             let mut ctx = from_api_request(&req, &test_user(), None, None, None, false, &no_subs());
             change(&mut ctx.tools);
@@ -4874,7 +4675,7 @@ mod tests {
         assert_eq!(reordered, Value::Array(expected));
         // A tool the script made takes nothing from any entry.
         let added = edit(&|tools| {
-            tools.push(RhaiTool { name: "mcp_toolset".into(), parameters_json: Some(r#"{"type":"object"}"#.into()), ..Default::default() })
+            tools.push(ScriptTool { name: "mcp_toolset".into(), parameters_json: Some(r#"{"type":"object"}"#.into()), ..Default::default() })
         });
         assert_eq!(added[5], serde_json::json!({"name": "mcp_toolset", "input_schema": {"type": "object"}}), "{added}");
     }
@@ -5050,26 +4851,26 @@ mod tests {
     // ── Anthropic sync-back tests ──
 
     #[test]
-    fn group_rhai_for_anthropic_groups_correctly() {
+    fn group_script_for_anthropic_groups_correctly() {
         let msgs = vec![
-            RhaiMessage { role: "user".to_string(), content: "hello".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
-            RhaiMessage { role: "assistant".to_string(), content: "I'll search".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
-            RhaiMessage { role: "tool".to_string(), content: "r1".to_string(), tool_call_id: Some("c1".to_string()), tool_calls: vec![], origin: None },
-            RhaiMessage { role: "tool".to_string(), content: "r2".to_string(), tool_call_id: Some("c2".to_string()), tool_calls: vec![], origin: None },
-            RhaiMessage { role: "user".to_string(), content: "what next?".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
-            RhaiMessage { role: "assistant".to_string(), content: "done".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
+            ScriptMessage { role: "user".to_string(), content: "hello".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
+            ScriptMessage { role: "assistant".to_string(), content: "I'll search".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
+            ScriptMessage { role: "tool".to_string(), content: "r1".to_string(), tool_call_id: Some("c1".to_string()), tool_calls: vec![], origin: None },
+            ScriptMessage { role: "tool".to_string(), content: "r2".to_string(), tool_call_id: Some("c2".to_string()), tool_calls: vec![], origin: None },
+            ScriptMessage { role: "user".to_string(), content: "what next?".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
+            ScriptMessage { role: "assistant".to_string(), content: "done".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
         ];
 
-        let groups = group_rhai_for_anthropic(&msgs);
+        let groups = group_script_for_anthropic(&msgs);
         assert_eq!(groups.len(), 4, "user + assistant + tool_group(c1,c2,text) + assistant");
 
         // Group 0: single user
-        assert_matches!(&groups[0], RhaiGroup::Single(m) if m.role == "user");
+        assert_matches!(&groups[0], ScriptGroup::Single(m) if m.role == "user");
         // Group 1: single assistant
-        assert_matches!(&groups[1], RhaiGroup::Single(m) if m.role == "assistant");
+        assert_matches!(&groups[1], ScriptGroup::Single(m) if m.role == "assistant");
         // Group 2: tool group with 2 tools + trailing user text
         match &groups[2] {
-            RhaiGroup::ToolGroup { tool_msgs, text_msg } => {
+            ScriptGroup::ToolGroup { tool_msgs, text_msg } => {
                 assert_eq!(tool_msgs.len(), 2);
                 assert!(text_msg.is_some());
                 assert_eq!(text_msg.unwrap().content, "what next?");
@@ -5077,16 +4878,16 @@ mod tests {
             other => panic!("expected ToolGroup, got {other:?}"),
         }
         // Group 3: single assistant
-        assert_matches!(&groups[3], RhaiGroup::Single(m) if m.role == "assistant");
+        assert_matches!(&groups[3], ScriptGroup::Single(m) if m.role == "assistant");
 
         // Edge case: tool messages at end (no trailing user)
         let msgs2 = vec![
-            RhaiMessage { role: "tool".to_string(), content: "r1".to_string(), tool_call_id: Some("c1".to_string()), tool_calls: vec![], origin: None },
+            ScriptMessage { role: "tool".to_string(), content: "r1".to_string(), tool_call_id: Some("c1".to_string()), tool_calls: vec![], origin: None },
         ];
-        let groups2 = group_rhai_for_anthropic(&msgs2);
+        let groups2 = group_script_for_anthropic(&msgs2);
         assert_eq!(groups2.len(), 1);
         match &groups2[0] {
-            RhaiGroup::ToolGroup { tool_msgs, text_msg } => {
+            ScriptGroup::ToolGroup { tool_msgs, text_msg } => {
                 assert_eq!(tool_msgs.len(), 1);
                 assert!(text_msg.is_none(), "no trailing user → text_msg is None");
             }
@@ -5110,7 +4911,7 @@ mod tests {
         let req: crate::api::messages::MessagesRequest =
             serde_json::from_value(serde_json::json!({"model": "m", "max_tokens": 1, "messages": [msg.clone()]})).unwrap();
         let domain = DomainRequest::from_anthropic(&req).messages;
-        let from_domain: Vec<String> = domain.iter().map(|m| domain_msg_to_rhai(m).content).collect();
+        let from_domain: Vec<String> = domain.iter().map(|m| domain_msg_to_script(m).content).collect();
         assert_eq!(from_domain, ["ab", "next"]);
 
         let mut contents = vec![msg];
@@ -5195,13 +4996,13 @@ mod tests {
         ];
 
         // Simulate email anonymizer: modify text content
-        let mut modified_rhai = anthropic_view(&native);
-        assert_eq!(modified_rhai.len(), 3);
-        modified_rhai[1].content = "[REDACTED] found".to_string();
-        modified_rhai[2].content = "Tell me about [REDACTED]".to_string();
+        let mut modified_script = anthropic_view(&native);
+        assert_eq!(modified_script.len(), 3);
+        modified_script[1].content = "[REDACTED] found".to_string();
+        modified_script[2].content = "Tell me about [REDACTED]".to_string();
 
         let mut changes = Vec::new();
-        anthropic_write(&mut native, &modified_rhai, &mut changes);
+        anthropic_write(&mut native, &modified_script, &mut changes);
 
         assert!(!changes.is_empty(), "should report changes");
         assert_eq!(native.len(), 2, "native count unchanged");
@@ -5298,15 +5099,15 @@ mod tests {
         ];
 
         // Compression removed middle 3 messages
-        let modified_rhai = vec![
-            RhaiMessage {
+        let modified_script = vec![
+            ScriptMessage {
                 role: "user".to_string(),
                 content: "start".to_string(),
                 tool_call_id: None,
                 tool_calls: vec![],
                 origin: None,
             },
-            RhaiMessage {
+            ScriptMessage {
                 role: "user".to_string(),
                 content: "thanks".to_string(),
                 tool_call_id: None,
@@ -5316,7 +5117,7 @@ mod tests {
         ];
 
         let mut changes = Vec::new();
-        anthropic_write(&mut native, &modified_rhai, &mut changes);
+        anthropic_write(&mut native, &modified_script, &mut changes);
 
         assert_eq!(native.len(), 2, "should have 2 messages after compression");
         assert!(
@@ -5483,8 +5284,8 @@ mod tests {
         ];
 
         let modified = vec![
-            RhaiMessage { role: "user".to_string(), content: "Modified hello".to_string(), tool_call_id: None, tool_calls: vec![], origin: Some(0) },
-            RhaiMessage { role: "assistant".to_string(), content: "World".to_string(), tool_call_id: None, tool_calls: vec![], origin: Some(1) },
+            ScriptMessage { role: "user".to_string(), content: "Modified hello".to_string(), tool_call_id: None, tool_calls: vec![], origin: Some(0) },
+            ScriptMessage { role: "assistant".to_string(), content: "World".to_string(), tool_call_id: None, tool_calls: vec![], origin: Some(1) },
         ];
 
         let mut changes = Vec::new();
@@ -5562,7 +5363,7 @@ mod tests {
         ]))
         .unwrap();
         // The script prunes the first call and its response.
-        let mut modified: Vec<RhaiMessage> = gemini_view(&contents);
+        let mut modified: Vec<ScriptMessage> = gemini_view(&contents);
         modified.drain(0..2);
 
         let mut changes = Vec::new();
@@ -5591,7 +5392,7 @@ mod tests {
             {"role": "user", "parts": [{"functionResponse": {"id": "c1", "name": "f", "response": {"email": "a@b"}}}]},
         ]))
         .unwrap();
-        let mut modified: Vec<RhaiMessage> = gemini_view(&contents);
+        let mut modified: Vec<ScriptMessage> = gemini_view(&contents);
         modified[1].content = "[REDACTED]".to_string();
         let mut changes = Vec::new();
         gemini_write(&mut contents, &modified, &mut changes);
@@ -5612,7 +5413,7 @@ mod tests {
         ]}))
         .unwrap());
         let own = DomainRequest::item_conversation(&req, 1);
-        assert_eq!(domain_msg_to_rhai(&own[0]).content, "{\"email\":\"a@b.com\"}");
+        assert_eq!(domain_msg_to_script(&own[0]).content, "{\"email\":\"a@b.com\"}");
         set_item_text(&mut req, 1, 0, "[REDACTED]");
         let ApiRequest::Responses(r) = &req else { unreachable!() };
         let crate::api::domain::ResponseInput::Raw(items) = &r.input else { unreachable!() };
@@ -5632,7 +5433,7 @@ mod tests {
             {"role": "model", "parts": [{"text": "done"}]},
         ]))
         .unwrap();
-        let mut modified: Vec<RhaiMessage> = gemini_view(&contents);
+        let mut modified: Vec<ScriptMessage> = gemini_view(&contents);
         modified.pop();
         let mut changes = Vec::new();
         gemini_write(&mut contents, &modified, &mut changes);
@@ -5686,7 +5487,7 @@ mod tests {
             {"role": "model", "parts": [{"text": "done"}]},
         ]))
         .unwrap();
-        let mut modified: Vec<RhaiMessage> = gemini_view(&contents);
+        let mut modified: Vec<ScriptMessage> = gemini_view(&contents);
         modified.pop();
 
         let mut changes = Vec::new();
@@ -5712,9 +5513,9 @@ mod tests {
 
         // Add a new message
         let modified = vec![
-            RhaiMessage { role: "user".to_string(), content: "Hello".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
-            RhaiMessage { role: "assistant".to_string(), content: "World".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
-            RhaiMessage { role: "user".to_string(), content: "New message".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
+            ScriptMessage { role: "user".to_string(), content: "Hello".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
+            ScriptMessage { role: "assistant".to_string(), content: "World".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
+            ScriptMessage { role: "user".to_string(), content: "New message".to_string(), tool_call_id: None, tool_calls: vec![], origin: None },
         ];
 
         let mut changes = Vec::new();
@@ -5747,16 +5548,16 @@ mod tests {
             role: Some("model".to_string()),
             parts: vec![call("c1", "a", Some("Sig1")), call("c2", "b", None), call("c3", "c", Some("Sig3"))],
         }];
-        let rhai = |id: &str, q: &str| RhaiToolCall {
+        let script_call = |id: &str, q: &str| ScriptToolCall {
             id: id.to_string(),
             name: "search".to_string(),
             arguments_json: serde_json::json!({"q": q}).to_string(),
         };
-        let msgs = vec![RhaiMessage {
+        let msgs = vec![ScriptMessage {
             role: "assistant".to_string(),
             content: String::new(),
             tool_call_id: None,
-            tool_calls: vec![rhai("c1", "a"), rhai("c3", "edited")],
+            tool_calls: vec![script_call("c1", "a"), script_call("c3", "edited")],
             origin: Some(0),
         }];
         let mut changes = Vec::new();
@@ -5780,14 +5581,14 @@ mod tests {
     #[test]
     fn gemini_tool_add() {
         let mut tools: Option<Vec<crate::api::gemini::GeminiTool>> = None;
-        let rhai_tools = vec![RhaiTool {
+        let script_tools = vec![ScriptTool {
             name: "get_weather".to_string(),
             description: Some("Get weather".to_string()),
             parameters_json: Some(r#"{"type":"object","properties":{"city":{"type":"string"}}}"#.to_string()),
             is_gateway_substituted: false, kind: None, config_json: None, origin: None,
         }];
         let mut changes = Vec::new();
-        apply_gemini_tool_changes(&rhai_tools, &mut tools, &mut changes);
+        apply_gemini_tool_changes(&script_tools, &mut tools, &mut changes);
         assert_eq!(changes, vec!["tools"]);
         let decls = &tools.unwrap()[0].function_declarations.clone().unwrap();
         assert_eq!(decls.len(), 1);
@@ -5825,12 +5626,12 @@ mod tests {
                 },
             ]),
         }]);
-        let rhai_tools = vec![
-            RhaiTool { name: "f1".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None },
-            RhaiTool { name: "f2".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None },
+        let script_tools = vec![
+            ScriptTool { name: "f1".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None },
+            ScriptTool { name: "f2".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None },
         ];
         let mut changes = Vec::new();
-        apply_gemini_tool_changes(&rhai_tools, &mut tools, &mut changes);
+        apply_gemini_tool_changes(&script_tools, &mut tools, &mut changes);
         assert_eq!(changes, vec!["tools"]);
         let t = tools.unwrap();
         assert_eq!(t.len(), 1, "rebuild should produce single GeminiTool wrapper");
@@ -5840,10 +5641,10 @@ mod tests {
         assert_eq!(decls[1].name, "f2");
     }
 
-    // ─── Rhai tool_calls (read + mutate) tests ───
+    // ─── Script tool_calls (read + mutate) tests ───
 
     #[test]
-    fn domain_msg_to_rhai_populates_tool_calls() {
+    fn domain_msg_to_script_populates_tool_calls() {
         use crate::api::domain_request::{DomainContentBlock, DomainMessage, DomainRole};
         let dm = DomainMessage {
             role: DomainRole::Assistant,
@@ -5868,7 +5669,7 @@ mod tests {
                 },
             ],
         };
-        let rm = super::domain_msg_to_rhai(&dm);
+        let rm = super::domain_msg_to_script(&dm);
         assert_eq!(rm.role, "assistant");
         assert_eq!(rm.content, "Looking it up");
         assert_eq!(rm.tool_calls.len(), 1);
@@ -5902,12 +5703,12 @@ mod tests {
             ]),
         }];
 
-        // Rhai projection mimics what scripts see.
-        let rhai_msgs = vec![RhaiMessage {
+        // script projection mimics what scripts see.
+        let script_msgs = vec![ScriptMessage {
             role: "assistant".to_string(),
             content: "Let me search.".to_string(),
             tool_call_id: None,
-            tool_calls: vec![RhaiToolCall {
+            tool_calls: vec![ScriptToolCall {
                 id: "tu_1".to_string(),
                 name: "search".to_string(),
                 arguments_json: r#"{"q":"[redacted]"}"#.to_string(),
@@ -5916,7 +5717,7 @@ mod tests {
         }];
 
         let mut changes = Vec::new();
-        anthropic_write(&mut msgs, &rhai_msgs, &mut changes);
+        anthropic_write(&mut msgs, &script_msgs, &mut changes);
 
         assert_eq!(changes, vec!["message_0_tool_calls"]);
         let blocks = match &msgs[0].content {
@@ -5953,8 +5754,8 @@ mod tests {
             extra: BTreeMap::new(),
         }];
 
-        // Rhai dropped the tool call.
-        let rhai_msgs = vec![RhaiMessage {
+        // The script dropped the tool call.
+        let script_msgs = vec![ScriptMessage {
             role: "assistant".to_string(),
             content: "ok".to_string(),
             tool_call_id: None,
@@ -5966,7 +5767,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"model": "m", "messages": chat_msgs})).unwrap(),
         );
         let mut changes = Vec::new();
-        write_messages(&mut req, &rhai_msgs, &mut changes);
+        write_messages(&mut req, &script_msgs, &mut changes);
 
         assert_eq!(changes, vec!["message_0_tool_calls"]);
         let ApiRequest::ChatCompletions(chat) = req else { unreachable!() };
@@ -5985,17 +5786,17 @@ mod tests {
                 },
             ]),
         }]);
-        let rhai_tools = vec![RhaiTool { name: "f1".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None }];
+        let script_tools = vec![ScriptTool { name: "f1".to_string(), description: None, parameters_json: None, is_gateway_substituted: false, kind: None, config_json: None, origin: None }];
         let mut changes = Vec::new();
-        apply_gemini_tool_changes(&rhai_tools, &mut tools, &mut changes);
-        // No change recorded when the round-tripped Rhai projection matches
+        apply_gemini_tool_changes(&script_tools, &mut tools, &mut changes);
+        // No change recorded when the round-tripped script projection matches
         // the originals field-for-field (consistent with apply_tool_changes).
         assert!(changes.is_empty());
     }
 
     #[test]
     fn gemini_tool_description_change_is_detected() {
-        // Regression: a Rhai script that mutates only `tools[i].description`
+        // Regression: a script that mutates only `tools[i].description`
         // (without touching the tool count) must still trigger a rebuild +
         // change marker. Count-only comparison hid this for every protocol.
         let mut tools: Option<Vec<crate::api::gemini::GeminiTool>> = Some(vec![crate::api::gemini::GeminiTool {
@@ -6008,14 +5809,14 @@ mod tests {
                 },
             ]),
         }]);
-        let rhai_tools = vec![RhaiTool {
+        let script_tools = vec![ScriptTool {
             name: "f1".to_string(),
             description: Some("orig [xp-tool]".to_string()),
             parameters_json: None,
             is_gateway_substituted: false, kind: None, config_json: None, origin: None,
         }];
         let mut changes = Vec::new();
-        apply_gemini_tool_changes(&rhai_tools, &mut tools, &mut changes);
+        apply_gemini_tool_changes(&script_tools, &mut tools, &mut changes);
         assert_eq!(changes, vec!["tools"]);
         let decls = tools.as_ref().unwrap()[0].function_declarations.as_ref().unwrap();
         assert_eq!(decls[0].description.as_deref(), Some("orig [xp-tool]"));
@@ -6033,7 +5834,7 @@ mod tests {
             }),
             extra: BTreeMap::new(),
         }]);
-        let rhai_tools = vec![RhaiTool {
+        let script_tools = vec![ScriptTool {
             name: "f1".to_string(),
             description: Some("orig [xp-tool]".to_string()),
             parameters_json: None,
@@ -6041,7 +5842,7 @@ mod tests {
         }];
         let mut changes = Vec::new();
         apply_tool_changes(
-            &rhai_tools,
+            &script_tools,
             &mut chat_tools,
             |t| Tool {
                 r#type: "function".to_string(),
@@ -6058,7 +5859,7 @@ mod tests {
             },
             |t| {
                 let func = t.function.as_ref();
-                RhaiTool {
+                ScriptTool {
                     name: func.map(|f| f.name.clone()).unwrap_or_default(),
                     description: func.and_then(|f| f.description.clone()),
                     parameters_json: func
@@ -6298,7 +6099,7 @@ mod scan_messages_tests {
         DomainRequest::from_api_request(req)
             .messages
             .iter()
-            .map(domain_msg_to_rhai)
+            .map(domain_msg_to_script)
             .map(|m| (m.role, m.content))
             .collect()
     }

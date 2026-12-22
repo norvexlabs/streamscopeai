@@ -883,6 +883,37 @@ async fn rules(conn: &mut Scoped) -> Result<TenantRules, ApiError> {
     TenantRules::load(conn).await.map_err(failed("failed to load the export rules"))
 }
 
+/// The session one request is sent from, under the workspace the request was sent
+/// through, which need not be the one the session is listed in; `None` when it is
+/// of no session. A tool or agent call is sent from the conversation it was made
+/// in, where that is of the same workspace: from another's, the call would not be
+/// in view.
+async fn session_to_send(conn: &mut Scoped, request: Uuid) -> Result<Option<ExportSession>, ApiError> {
+    let what = "failed to load the request";
+    let Some(of) = exports::session_of_request(&mut *conn, request).await.map_err(failed(what))? else {
+        return Ok(None);
+    };
+    let Some(mut session) = exports::session(&mut *conn, of.session).await.map_err(failed(what))? else {
+        return Ok(None);
+    };
+    let workspace = of.workspace.unwrap_or(session.workspace_id);
+    if !of.is_turn
+        && let Some(conversation) = exports::conversation_at(&mut *conn, of.session, of.at, workspace).await.map_err(failed(what))?
+    {
+        session = conversation;
+    }
+    session.workspace_id = workspace;
+    Ok(Some(session))
+}
+
+/// Which sends by hand are asked for.
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ExportOffersQuery {
+    /// One request of the session, to send alone.
+    pub request_id: Option<Uuid>,
+}
+
 /// The level `session` may be sent to `destination` at by hand.
 fn by_hand(rules: &TenantRules, session: &ExportSession, destination: Uuid) -> Result<(ExportLevel, Vec<String>), ApiError> {
     (!session.by_agent).then(|| rules.level(session.workspace_id, destination, &[], true)).flatten().ok_or_else(|| {
@@ -895,17 +926,24 @@ fn by_hand(rules: &TenantRules, session: &ExportSession, destination: Uuid) -> R
     get,
     path = "/api/v1/admin/sessions/{session_id}/export-destinations",
     tag = "Sessions",
-    params(("session_id" = Uuid, Path, description = "Session ID")),
+    params(("session_id" = Uuid, Path, description = "Session ID"), ExportOffersQuery),
     responses(
-        (status = 200, description = "Where the session can be sent by hand, as its workspace's export profile says", body = ExportOffers),
-        (status = 404, description = "Session not found", body = ApiErrorResponse),
+        (status = 200, description = "Where the session can be sent by hand, as its workspace's export profile says; with `request_id`, where that request can, as the profile of the workspace it was sent through says", body = ExportOffers),
+        (status = 404, description = "Session or request not found", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-pub async fn session_destinations(mut db: TenantConn, Path(session_id): Path<Uuid>) -> Result<Json<ExportOffers>, ApiError> {
+pub async fn session_destinations(
+    mut db: TenantConn,
+    Path(session_id): Path<Uuid>,
+    Query(query): Query<ExportOffersQuery>,
+) -> Result<Json<ExportOffers>, ApiError> {
     let what = "failed to load the destinations";
-    let session = session_of(db.conn(), session_id).await?;
+    let session = match query.request_id {
+        None => session_of(db.conn(), session_id).await?,
+        Some(request) => session_to_send(db.conn(), request).await?.ok_or_else(no_session)?,
+    };
     let rules = rules(db.conn()).await?;
     type Row = (Uuid, String, Option<String>, Option<DateTime<Utc>>);
     let rows: Vec<Row> = sqlx::query_as(
@@ -984,12 +1022,7 @@ pub async fn send_request(
     let no_session_here = || ApiError::bad_request("the request is of no session, so there is nothing to send").code(ApiErrorCode::ExportRequestHasNoSession);
     let tenant = db.tenant_id();
     let tenant_id = db.tenant_uuid();
-    let found = exports::session_of_request(db.conn(), request_id).await.map_err(failed(what))?;
-    let (session_id, at, is_turn) = found.ok_or_else(no_session_here)?;
-    let mut session = session_of(db.conn(), session_id).await.map_err(|e| if e.status == StatusCode::NOT_FOUND { no_session_here() } else { e })?;
-    if !is_turn && let Some(conversation) = exports::conversation_at(db.conn(), session_id, at).await.map_err(failed(what))? {
-        session = conversation;
-    }
+    let session = session_to_send(db.conn(), request_id).await?.ok_or_else(no_session_here)?;
     let rules = rules(db.conn()).await?;
     let (target, _, enabled) = target_of(db.conn(), req.destination_id).await?;
     if !enabled {

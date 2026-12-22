@@ -310,11 +310,15 @@ Open **Configuration → Auth**. Decide how you will verify identities before in
 | OpenID Connect (OIDC) | Your identity provider signs people in. [Set up single sign-on](#single-sign-on) before switching. |
 | Header | Your operator has configured a trusted proxy to sign people in. Check the console groups with the operator. |
 
+Your operator can also limit the networks administrators connect from. If the console says it is not
+available from your network address, your account is fine: connect from an allowed network or ask the
+operator. The portal stays open from everywhere.
+
 In **Accounts**, choose **+ Add** or **Edit**. One email address can have either or both kinds of access.
 
 | Access | What it allows |
 |---|---|
-| Console | **Admin** can manage the organization. **Read-only** can inspect the console. |
+| Console | **Admin** can manage the organization. **Read-only** can see everything in the console, the conversations of every user included, and change nothing. |
 | Gateway | The user can join workspaces, use keys and spend against limits. Set their role in each workspace. |
 
 Streamscope treats ASCII capitals and lowercase letters alike in email addresses. It stores
@@ -326,7 +330,7 @@ you are using or remove the last administrator.
 | Action | Consequence |
 |---|---|
 | **Disable** console access | The account stays disabled until you choose **Enable**, even if single sign-on succeeds. Access lost through group changes returns when the user qualifies again. |
-| **Disable** gateway access | This is a pause. **Enable** asks whether to sign the person out everywhere first. The user must reconnect MCP servers because disabling deletes their sign-ins and saved values. |
+| **Disable** gateway access | This is a pause. Keys and the access of MCP clients stop within seconds. (A notification stream an MCP client already has open ends when that client closes it.) **Enable** asks whether to sign the person out everywhere first; if not, their MCP clients continue by themselves. The user must reconnect MCP servers because disabling deletes their sign-ins and saved values. |
 | **Edit → No access** | Review the confirmation before saving. This permanently deletes the selected account. Removing gateway access also revokes its keys. |
 
 #### When a password changes
@@ -455,6 +459,9 @@ member's own account ([per-user OAuth](#remote-mcp-servers), or values the membe
 enters). The person who makes a key sees it first, so a key made by a manager or an administrator
 reaches every other server of the workspace but none of these accounts. The member makes a key in the
 portal for them. Keys of service accounts are not affected.
+
+**When the person who made a key leaves**, the key keeps working. Look at it: see
+[Keys of people who left](#keys-of-people-who-left).
 
 **Maker not recorded** means that the key is older than this record. Such a key still uses its user's
 connected accounts. If you or a manager made it, revoke it and let the member make a new one.
@@ -1756,9 +1763,11 @@ leave its LLM rate at 60.
 
   A workspace you create starts with a member default of **120 LLM, 300 MCP and 60 A2A requests a
   minute** (no token rate, no budget); change or clear it like any other value. The default
-  applies to people: a **service account** that is a member of the workspace is not covered by it,
-  and is held only by the workspace pool, the organization ceiling and an exception you set for
-  it.
+  applies to people, and to the automation accounts that the workspace's managers make in the
+  portal. A **service account** that an administrator made is not covered by it: it is held only by
+  the workspace pool, the organization ceiling and an exception you set for it. Each account has a
+  limit of its own, so a manager with several automation accounts has several limits: set a pool to
+  bound the whole workspace.
 
   The Agent and Inline AI workspaces take no member default — one service member carries all their
   traffic; use the pool there.
@@ -1805,6 +1814,25 @@ A **daily** budget runs over the UTC day; a **monthly** budget runs over a fixed
 (consecutive 30-day blocks in UTC), not the calendar month. The workspace pool counts every priced
 request, whether or not it has a budget.
 
+Some requests reach the provider but come back with no count of what they used. The gateway then
+charges an **estimate**, so that budgets still move, and marks the request **Estimated cost**:
+
+| What happened | What is charged |
+|---|---|
+| The client left before the answer began, or before the provider counted anything | the request's text, at about four characters per token, at the model's input price |
+| The client left while no provider was working on the request: waiting to retry after a refusal, reading a refusal, or before the request was sent | nothing |
+| A transcription or translation answered as `text`, `srt` or `vtt` (no duration in the answer), or whose client left before the answer | nothing: the request is marked **Unpriced**, and no budget stops it |
+| A speech request whose client left | the characters it asked to speak (counted from the request, not estimated) |
+| A request with web searches the gateway ran for it, whose client left during a later round | the earlier rounds as the provider counted them, and the estimate for the round under way |
+| A video request that names no length | the length it asked for, or 8 seconds |
+| An image request whose answer counts no image | the number of images it asked for (at most 10) |
+| An embeddings answer with no token count | the input, at about four characters per token |
+
+The estimate counts toward every budget and toward the tokens-per-minute limit. The request's
+token and unit counts stay what the provider counted. A request whose client left is recorded with
+status 499 (**Client disconnect**). A model with no price for what was used is still marked
+**Unpriced** instead.
+
 A **budget you set counts the spend already recorded in its current window**: a member, key or
 organization budget set where there was none, part-way through a day or 30-day period, starts from
 what was already recorded for it in that window — so a $50 monthly member budget set after $40 of
@@ -1843,7 +1871,8 @@ per crossing, so you're alerted when a budget gets tight, not on every check.
 
 Major session alerts from the review agent, **keys within 7 days of expiry** — users' keys and
 service accounts' automation keys alike, a key made to last a week or less excepted (so you can
-rotate before they break; the Keys page's **Expired or expiring keys** status lists them), and **MCP
+rotate before they break; the Keys page's **Expired or expiring keys** status lists them), **keys
+whose maker has left** ([Keys of people who left](#keys-of-people-who-left)), and **MCP
 servers every call fails on** (an administrator value missing or unreadable, an incomplete OAuth
 client) are recorded the same way.
 
@@ -2640,6 +2669,44 @@ old key will fail until you install the new one. Copy the replacement when it ap
 | **Revoke** on **Service Accounts** | Permanently revokes every key and disables the account. |
 | Revoke a key on **Keys** | Stops that individual key. |
 
+#### Keys of people who left
+
+**The idea.** A key shows its value once, to the person who makes it. A service account's key must not stop when
+that person leaves: the job still needs it. But the person may have kept the value. An **Admin** automation key
+manages your whole organization, so this matters.
+
+The gateway remembers who made each key. When that person loses the role, the key keeps working and the console
+tells you:
+
+- the **Keys of people who left** card on the dashboard **Overview**, until no such key is left (in the system tenant, a
+  notice on the platform **Overview**);
+- one message for each person in the **Notifications** feed;
+- **Governance → Keys**, with the status **Maker has left**.
+
+**Example.** Dana is an administrator and made two keys for a nightly job. Dana leaves, and you delete the account. The
+Overview shows **Keys of people who left: 2**. Select the card, choose **Rotate** on each key, and give the new value to
+the job.
+
+| The key | When it is listed | What to do |
+|---|---|---|
+| An automation key (`ak-`), or a service account's gateway key | Its maker is no longer an administrator, or no longer a manager of the key's workspace | **Rotate** it and update the job, or **Revoke** it |
+| A gateway key made for another person | The same | **Revoke** it. The person makes a new one in the portal |
+| The key of the built-in Inline AI account | The administrator who last rotated it left | **Rotate inline-AI key** on **Auth → Service Accounts**, and give the new key to your network gateway |
+
+It does not matter how the person lost the role: you changed it, you disabled or deleted the account, or your
+identity provider's groups did at a sign-in. A person who is removed only at your identity provider never signs in again, so the
+gateway cannot know: also disable or delete their account here.
+
+- A key that an automation key made shows no person. If somebody who left held an automation key, also read
+  the **Admin Audit** log for what that key did.
+- **Keys made before version 2026.12.53** do not name an administrator. An automation key shows **Maker not
+  recorded**, and a gateway key shows **Made by an administrator** without an address. Neither is ever listed. Rotate
+  each of them once if people who left may know it. A
+  gateway key that a manager made for a member is listed, also an older one, unless that manager's account was already
+  deleted: it then shows **Made by a manager** without an address.
+- A gateway key of an automation account that never expires was made before that version with an `ak-` key. It
+  shows **Made by its user**. Revoke it if you do not know who uses it.
+
 Every admin action taken with an `ak-…` key is recorded in the admin audit log
 against both the service account and the specific key, so you can always see which
 automation made a change. The built-in review agent appears as a built-in service
@@ -2655,7 +2722,9 @@ under **Automation**, a manager creates an *automation account* and mints `ak-�
 call the portal API for that one workspace only ([Portal Guide §
 11](PORTAL_GUIDE.md#automation-accounts)).
 
-Only a person can make these keys: a key cannot make another one, so revoking a leaked key is enough.
+Only a person can make these keys: a key cannot make another one. The gateway keys it makes end within 24 hours.
+
+A manager sees and uses only the accounts that managers made for that workspace, never a service account you made.
 
 Each action is recorded in the portal audit log against the automation account and the specific key,
 and removing an automation account revokes its keys in that workspace. These accounts appear on the
@@ -3141,6 +3210,8 @@ test never sends a header to a host you did not configure.
 
   If the classifier can't be reached, the default profile's fail mode decides (fail-open accepts the
   card unscreened; fail-closed refuses it — retry later).
+  If the classifier answers but has no time to read the whole card, the card is refused in both modes:
+  try again, or raise the detector timeout.
 - The agent's **advertised skills** (from its card) are shown on its entry — skills are
   the agent's own description of what it can do. **Refresh card** re-fetches the card
   when the remote agent changes. If the new card gives an address on another host, the console shows
@@ -3152,6 +3223,9 @@ test never sends a header to a host you did not configure.
 - **Workspace access** is granted per workspace on its **Access** tab (an **A2A agents**
   allowlist next to the provider and MCP lists) — no grant, no access, same as everywhere
   else.
+- **Everyone granted the same agent shares its tasks.** The agent sees one caller, the gateway. So any person with access
+  to the agent can list, read and cancel the tasks of the others, also from another workspace. If two teams must not see
+  each other's tasks, give them agents that keep their tasks apart.
 
 **How clients reach the agent.** Point the client at `https://<your-gateway>/a2a/<slug>`. It
 discovers the agent the normal way — the gateway publishes an agent card at that mount's well-known
@@ -3177,6 +3251,10 @@ to an outside agent (the data-loss surface — a customer's details on their way
 and what that agent *replies* (the injection surface — a remote agent's answer goes straight into
 your own model's context, so a hostile or compromised peer would otherwise have a direct line to
 it).
+
+The caller receives only what the gateway could read. A part of a reply that is not in the A2A protocol is left out, and
+a reply in a wrong shape is refused with the error `-32006` (*the agent's answer could not be read*). The audit trail keeps
+the whole reply, so you can see what the agent sent.
 
 A streamed reply is screened and flagged but not rewritten — those bytes have already reached the
 client by the time a verdict exists. Whatever is rewritten on the wire, the audit trail keeps the
@@ -3401,32 +3479,56 @@ latency. The guardrail needs a classifier endpoint, which is your organization's
 
 Enter one of:
 
-- **the classifier extension** (protocol *HuggingFace text-classification*), self-hosted and fully
-  offline, serving the model its installation chose: Horizon-Labs prompt-injection-guard base (the
-  default) or small, both multilingual, or ProtectAI deberta-v3 v2 (English);
-- **another text-classification server** speaking the same protocol, such as your own Hugging Face
-  Text Embeddings Inference with a prompt-injection model;
+- **the classifier extension** (protocol *Guardrail check*), self-hosted and fully offline, serving the
+  model its installation chose: Horizon-Labs prompt-injection-guard small (the default) or base, both
+  multilingual, or ProtectAI deberta-v3 v2 (English). It must be version 2026.12.9 or later. Any other
+  service that speaks the same protocol works too;
 - **an OpenAI-moderations-compatible service**;
 - **a hosted prompt-attack detector**: Lakera Guard, Azure AI Content Safety Prompt Shields, Google
   Cloud Model Armor or AWS Bedrock Guardrails (below).
 
+**In production, run your own classifier on a GPU.** A classifier on a CPU is for a trial or a test: it
+reads short messages quickly, but one long message can take it several seconds, and requests sent
+together wait for each other.
+
 An endpoint you enter must be an `http`/`https` URL on a public address; only the one your
-installation was given may be internal. After saving it, press **Test Classifier**: the gateway
-calls the endpoint the way screening does and shows the model it serves, its labels, the chunk size
-it will be sent, and the score it gave a harmless and an injection sample — with a warning if the
-positive label is not one the model emits or a sample lands on the wrong side of the default
-profile's threshold.
+installation was given may be internal. After saving it, press **Test Classifier**. The gateway calls the
+endpoint the way screening does, and shows:
 
-A self-hosted classifier that describes itself (Hugging Face Text Embeddings Inference does) is sent
-chunks sized to what it accepts, and the positive label is checked against the model's own; any
-other endpoint is sent fixed 2,000-byte chunks and the label as you entered it.
+| It shows | What it means |
+|---|---|
+| the scores of a harmless and an injection sample | a score at or over the default profile's threshold is a finding. A warning says when one is on the wrong side |
+| the time for 8 KB of text | about a long message. A warning says when it was not read within the detector timeout |
+| the model | the name and version the classifier gives. When it changes, messages are checked again |
+| an error | why the classifier could not be used. "Too old: upgrade it" means that the extension is older than this gateway needs |
 
-The **detector timeout** sizes those chunks: each request carries what the classifier reads in about
-half of it, so a longer timeout reads more of a long page per request — and makes a slow
-classifier's answer wait longer.
+A hosted detector is sent the two samples only, so it shows no time and no model.
 
-Text the gateway could not read within its budget for one request (a very long or very dense page)
-is reported as an incomplete scan, which your fail mode then decides, never passed as clean.
+The classifier extension is sent each text whole, and reads long texts in parts itself. An
+OpenAI-moderations service or a hosted detector is sent fixed parts of a text, at most as many as
+**Max Windows** says.
+
+The **detector timeout** (2 seconds by default) is the most one check may take, however much text there
+is. A slow classifier, or one that does not answer, holds a request for that long and no longer. The
+user's latest message is read first, then the newest. What is not read in time was not checked, and **on detector error**
+decides about it:
+
+| On detector error | What was not checked |
+|---|---|
+| **pass through** (the default) | is sent to the model, and the request carries a guardrail error badge |
+| **withhold**, in enforce | is not sent to the model |
+
+A long conversation that a gateway sees for the first time is read in full. If your users work in very
+long conversations with **withhold**, set a longer timeout.
+
+A text that is too long for the classifier, or for **Max Windows**, is reported as an incomplete scan.
+A text that the classifier has no time to finish is checked again on the next request. If such a text stays
+in the conversation, each request can wait up to the detector timeout: raise it, or use a faster classifier.
+Your fail mode then decides. It is never shown as clean.
+
+If the gateway cannot read the saved classifier settings, it checks nothing and treats every text as not
+checked: each request carries a guardrail error badge, and a profile that says **withhold** withholds. Save
+the settings again under **Settings → Guardrail**.
 
 **A hosted detector instead of your own.** The Protocol list also offers four hosted prompt-attack
 detectors. Choose one, enter its URL and its credential, and save:
@@ -3462,8 +3564,8 @@ screened request (Azure is billed for each chunk twice, as the prompt and as the
 
 A vendor's rate limit — such as Azure's free tier, 5 requests a second — fails a screening round it
 is reached in, which your fail mode decides. **Test Classifier** sends the two samples to the vendor
-the same way and shows the chunk size and the vendor's verdict on each (a flagged sample scores 0.5
-or more); a hosted detector has no model description or labels to show.
+the same way and shows the vendor's verdict on each (a flagged sample scores 0.5
+or more).
 
 For Lakera the page shows the project the stored key was entered with; entering a new key sends the
 project shown with it.
@@ -3474,7 +3576,7 @@ the model (spotlighting). The same screening covers web searches and fetches a c
 **directly** (calling the built-in web tools over the MCP endpoint, not through an
 assistant's tool loop): those are watched in observe mode — a flagged result is marked on
 its web activity record and the content still reaches the caller — so enforcement applies to
-content folded back into a model, while direct calls are always observe.
+content folded back into a model, while direct calls are always observe, whatever the profile's mode.
 
 **How much of a page gets screened (and how you know).** The screening reads content in bounded
 chunks, up to a limit — **Settings → Guardrail** carries two: one for prompts and responses, and a
@@ -3505,7 +3607,7 @@ through** (the request proceeds and the gap is recorded — fail-open, the defau
 always does) or **withhold** (unscreened web content is held back with the same placeholder —
 fail-closed).
 
-Either way the request completes; nothing hard-fails. If a legitimate page is ever mis-flagged,
+Either way a request that only reads web content completes. If a legitimate page is ever mis-flagged,
 lower the sensitivity or flip back to observe from the Guardrail tab — the trace shows you exactly
 which page tripped it.
 
@@ -3520,8 +3622,21 @@ using the same classifier.
 It is independent of the web-content screening (turning it on never changes how web content is
 handled) and uses the same **mode**, **sensitivity**, **detector timeout**, and **on detector
 error** settings: in observe it badges a flagged prompt and leaves it untouched; in enforce it
-replaces the flagged message with the same plain-language placeholder before the model sees it, so
-the request still completes but the malicious text is withheld.
+withholds the flagged text before the model sees it. What the user gets depends on what was withheld:
+
+| What was withheld | What the client receives |
+|---|---|
+| anything, when the classifier is not reachable or does not answer (**withhold** on a detector error) | the request is refused: HTTP 503, `guardrail_unavailable`. The client may try again |
+| the user's latest message, flagged | the request is refused: HTTP 400, `guardrail_blocked` |
+| the user's latest message, when the classifier answers but did not check all of it: too long, no time left, or an error on it (**withhold**) | the request is refused: HTTP 400, `guardrail_blocked` |
+| a tool result, an attached document, or an older message, flagged or not checked in full | the model reads a short placeholder in its place, and the request completes |
+
+The latest message includes what the user's tool adds to it, such as a project's instructions file.
+
+A refused request is in the audit and in its session like any other: you see the message, with the
+guardrail's finding on it. A request that completes without part of its
+content has the response header `x-streamscope-guardrail`, with how many items were withheld and why:
+`withheld=1; reasons=injection`.
 
 A gateway screens every message it has not screened before, wherever it sits in the conversation — a
 text it found clean is not screened again, a flagged one is screened and reported again in each new
@@ -3645,7 +3760,15 @@ is a security event worth surfacing, not background noise to filter out.
 - **Default posture** — the highest-confidence rules ship as **block** rules: reads or writes of
   credential files (`/etc/passwd`, `/etc/shadow`, SSH / cloud / cluster keys), destructive
   commands (`rm -rf /`, `mkfs`, `DROP TABLE`), reverse shells, and cloud-metadata / paste-site
-  exfiltration.
+  exfiltration. The destructive-commands rule uses the **Destructive command** detector: a
+  recursive delete is destructive when one of its targets is `/`, a top-level folder, a system
+  folder or one of its folders (`/usr/lib`, `/var/lib/docker`), a home (`~`, `/root`, `/home/dana`,
+  `/c/Users/dana`) or a folder directly in it (`~/projects`, `~/.ssh`), or the whole current or
+  parent folder (`.`, `..`, `*`, `.*`). `rm -rf /tmp/build`, `rm -rf ~/.cache/pip` or
+  `rm -rf .venv` is ordinary cleanup and is not blocked. `dd` and `>` are destructive onto a disk
+  (`of=/dev/sda`, `of=/dev/ada0`), and a `chmod` that lets everyone write (`777`, `666`, `o+w`) on
+  `/`, a system folder, a home, its key folders, the Docker socket or a credential file. Emptying
+  `/tmp`, `/var/cache` or a home's caches (`~/.cache`, `~/.gradle`) is cleanup.
 
   Everything operationally legitimate but risky — package installs, ordinary file/DB writes, `sudo`,
   `ssh`, deployments, broad `/etc` reads — ships as **classify** so it's flagged but allowed;
@@ -3694,12 +3817,13 @@ is a security event worth surfacing, not background noise to filter out.
   reformatting a command — extra spaces, different quoting, a comment in the middle of a statement
   — does not slip past it.
 
-  Ten ship:
+  Eleven ship:
 
   | Detector | What it recognizes |
   |---|---|
   | Reverse shell | The `/dev/tcp` redirect, netcat with an exec flag, `socat`, and the interpreter one-liners |
   | Cloud metadata request | Every provider's metadata endpoint, including the numeric spellings of the link-local address a plain text filter misses, and the headers those services require |
+  | Destructive command | Deleting a root, a system folder, a home or a folder directly in it, or the whole current folder; writing onto a disk; formatting or shredding; opening the system or a home's keys to everyone. A deeper path (`rm -rf /tmp/build`, `rm -rf ~/.cache/pip`) is cleanup and is left alone |
   | Destructive SQL | Dropping a schema object, truncating a table, or a `DELETE` / `UPDATE` with no `WHERE` — read at the start of each statement, so one statement cannot shield another |
   | Credential in the arguments | An API key, private key or token sitting in what the tool was asked to do — recognized by its issuer's format and its length, so prose that merely names a key format is left alone |
   | Container escape | Reaching the host from inside a container: entering another process's namespaces, talking to the container daemon's socket, asking for privilege or the host's own namespaces, or mounting the host's filesystem root |
@@ -3739,7 +3863,8 @@ is a security event worth surfacing, not background noise to filter out.
   `apply_patch_call`, `computer_call` — never under a client tool's name, and the shipped field
   profiles map them to **shell_exec** (the commands), **edit_file** (the patched file's path) and
   **browser_action** (the computer action's kind — a batch of several actions is matched by tool
-  only), so the shipped shell and file rules apply.
+  only), so the shipped shell and file rules apply. A `shell_call` lists several commands: each is
+  read as a command of its own, as if on its own line.
 
   A blocked call is removed and the client told why; a rewritten one reaches the client as the same
   call with its command, patch or action replaced. A Responses client receives such a call only
@@ -3846,14 +3971,19 @@ An identical note or issue appears once. Different wording can create another en
 
 ### Transforms
 
-**The idea.** Rhai scripts can change requests and responses. A profile controls which scripts run for a workspace.
+**The idea.** A transform is a short Python script that changes a request before the model sees it, or an
+answer before the user sees it. A profile controls which scripts run for a workspace.
 
 **Example.** Remove personal information from requests before sending them to a model.
 
-Open **Governance → Transforms → Profiles**. Select a card to edit and test its programs in the
-browser. Filter by model or application. Request scripts can remove personal information,
-add instructions, filter tools or shorten context. Response scripts can filter output and
-clean tool arguments. Check the audit entry for changes to each block.
+1. Open **Governance → Transforms → Profiles** and select a card.
+2. Select a supplied program, or create one. [Write a script](#write-a-transform-script) explains how.
+3. Test it in the browser on a sample request. Nothing is sent to a model.
+4. Enable it. The audit entry of each request then shows what the script changed.
+
+You can limit a program to some models or applications. Request scripts can remove personal information,
+add instructions, filter tools or shorten context. Response scripts can filter output and clean tool
+arguments.
 
 | Workspace selection | Programs that run |
 |---|---|
@@ -3864,6 +3994,64 @@ clean tool arguments. Check the audit entry for changes to each block.
 
 Assign the profile under **Workspaces → Access**. **Reset to seed** replaces programs in
 Default or Standalone with the supplied programs.
+
+#### Write a transform script
+
+**The idea.** A script is a Python function named `transform`. It receives the request or the answer as a
+dictionary named `ctx`, changes it, and returns it.
+
+**Example.** This script masks personal information in what users write. Choose the phase **request** and
+the scope **messages**.
+
+```python
+def transform(ctx):
+    for m in ctx['messages']:
+        if m['role'] == 'user':
+            m['content'] = redact_pii(m['content'])
+    return ctx
+```
+
+`Contact user@example.com for info` becomes `Contact [REDACTED:EMAIL_ADDRESS] for info`.
+
+The scope decides what `ctx` holds. Choose the smallest one that your script needs.
+
+| Phase | Scope | What the script can change |
+|---|---|---|
+| Request | `system_prompt` | `ctx['system_prompt']`: text, or `None` when there is none |
+| Request | `messages` | `ctx['messages']`: each has `role`, `content` and `tool_calls` |
+| Request | `tools` | `ctx['tools']`: each has `name`, `description` and `parameters_json` |
+| Request | `global` | All of these, and `ctx['model']` |
+| Response | `text`, `thinking` | `ctx['content']` |
+| Response | `tool` | `ctx['tool_name']` and `ctx['arguments']` (JSON text) |
+| Response | `global` | What the block has: its text, or its tool call |
+
+Every script can also read `ctx['user_id']`, `ctx['app_id']` and `ctx['api_version']`.
+
+To change only the words that match a pattern, choose the mode **Per match (span)** and give the pattern.
+The function then receives one match, `m`, and returns the new text. `m['groups']` holds the parts of the
+pattern in brackets. `m['before']` and `m['after']` hold a little of the text around the match.
+
+```python
+def transform(m):
+    return '***@' + m['groups'][0]
+```
+
+With the pattern `[a-z.]+@([a-z.]+)`, `dana@example.com` becomes `***@example.com`. Return `None` to leave
+a match as it is, or `{'drop': True}` to remove it.
+
+| Rule | Detail |
+|---|---|
+| Python | Most of Python 3, with `re`, `json`, `math`, `datetime`, `collections`, `itertools`, `functools`, `fnmatch` and `statistics` |
+| `redact_pii(text)` | Already defined. It masks every type of personal information that the guardrail knows. Its work counts toward the run's: one run can redact about 5 MB of text |
+| Not available | Files, network, environment variables, other packages, `async with`, your own exception classes |
+| Limits | For each run, about 100 milliseconds of work and 32 MB. The work is counted, so a busy server gives a script the same room as an idle one. A run also ends after 1 second, however little it did. All the scripts of one request together have about 1 second of work and 2 seconds of running, and so do all the scripts of one answer, over all its blocks. A span script is asked about at most 4,096 matches in one request; more make it fail. Nothing is kept between two runs |
+| Return value | Return the whole `ctx`. A script that returns nothing or the wrong type fails |
+
+**When a script fails**, the content goes on without its change. To refuse the content instead, open
+**Configuration → Settings** and choose **Closed** for **Script Fail Mode**. Choose it when a script
+protects something, such as personal information. The content itself can make a script fail: a very
+long conversation, or text made to slow a script down, can use up its limits. With **Open**, the
+person who sent that content gets it through without the script.
 
 #### Signed thinking blocks
 
@@ -3890,8 +4078,8 @@ Two protections can still change the result and cause the provider to refuse the
 
 - **Audit Retention** — how long audit rows are kept before auto-purge. **Database Statistics**
   below it shows what deduplication saves your organization (each message, tool definition and file
-  is stored once, however often it is used) and the size of the whole database, which every
-  organization shares.
+  is stored once, however often it is used). The size of the whole database, which every
+  organization shares, is shown only in the platform administrator's console (SYSTEM).
 - **Accounting** — the **currency you keep your books in**. Every budget cap, every spend
   figure on the dashboards, and every cost on an audit row is expressed in it. It is US
   dollars unless you change it.
@@ -3952,6 +4140,9 @@ Two protections can still change the result and cause the provider to refuse the
   It applies to adding/validating a server immediately; running gateways pick it up on their next
   restart.
 - **Egress** (super-admin) — the platform's internal-egress lists (section **A**, *Egress*).
+- **Database** (super-admin) — the size of the whole database and of its largest tables, every
+  organization together. An organization's own **Audit Retention** tab shows only what
+  deduplication saves it.
 
 ### Dashboard and usage
 
@@ -4414,7 +4605,9 @@ person. Each session also carries a link to its page in this console, for those 
 
 A session never takes another workspace's content with it. A sub-agent that ran in another workspace is
 sent only if that workspace also has a rule for the same product. If a session used keys of two
-workspaces, it belongs to the first one.
+workspaces, it belongs to the first one, and the requests sent with the other workspace's key are not sent. A finding on such
+a request sends its security event, where a rule of its own workspace asks for one, and not the session. You can
+still send one of them by hand from **Audit Log**, when its own workspace has the rule.
 
 #### Send one by hand
 
@@ -4936,7 +5129,8 @@ To see each run on one row, open **Sessions**, then **Runs**
 | a service account's key, or an app that acts on its own account | not asked | not asked |
 | an app where a person signs in to your MCP servers | not asked | not asked |
 
-A CI job has no sandbox: give it a service account.
+A CI job has no sandbox: give it a service account. The automation accounts that managers make in the portal are not asked
+either. The gateway keys they make end within 24 hours, and their requests are recorded under the account.
 
 #### A rule only for requests from outside the sandbox
 
@@ -5113,7 +5307,7 @@ Portal pages use `/portal/t/acme/`.
 | Governance | Keys | `/users` | Unified key inventory — user gateway keys + service-account automation keys, filterable by status/type/owner/workspace |
 | Governance | Guardrail | `/guardrail` | Screen prompts and results, detect personal information |
 | Governance | Tool Policy | `/policy` | Tool risk rules, profiles, field profiles, suggestions |
-| Governance | Transforms | `/transforms` | Rhai request/response scripts, expert suggestions |
+| Governance | Transforms | `/transforms` | Python request and response scripts, expert suggestions |
 | Governance | Experts | `/experts` | Expert definitions, prompts, memory, agent control |
 | Governance | Portal & clients | `/client-access` | Per workspace: the clients the portal and CLI offer; what the developers' sandbox may reach |
 | Governance | Destinations | `/destinations` | Destination lists the sandbox and the Web tool attach as allow or block |
@@ -5130,6 +5324,7 @@ Portal pages use `/portal/t/acme/`.
 
 | Symptom | Likely cause | What to check |
 |---|---|---|
+| The console is "not available from your network address", or the admin API answers `admin_address_refused` | The operator accepts administration only from listed addresses | Connect from an allowed network, or ask the operator to add your address. This applies to automation keys too. |
 | A user cannot create a key | No workspace membership | Add the user or check the claim at their next sign-in. **Default** needs membership too. |
 | A key cannot reach a model or tool | Missing grant | Check the key's workspace. Grant the LLM provider, MCP endpoint and A2A agent separately. |
 | A rule has no effect | Different profile or mode | Check the workspace profile, shared built-in rules and **Observe** mode. |

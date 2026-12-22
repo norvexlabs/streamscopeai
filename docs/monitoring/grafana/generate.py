@@ -346,6 +346,7 @@ def proxy_sections(cat):
         counter(cat, P, "streamscope_proxy_requests_total", "Requests received per replica", per_replica=True),
         latency(cat, P, ovh, "Gateway overhead"),
         latency_by(cat, P, ovh, "Overhead p95 per replica", "instance"),
+        latency_by(cat, P, "streamscope_proxy_guardrail_scan_seconds", "Guardrail check p95 by outcome", "outcome"),
         latency_by(cat, P, dur, "Request duration p95 by surface", "surface"),
         latency(cat, P, dur, "Request duration (arrival to last byte)"),
         latency_by(cat, P, dur, "Request duration p95 per replica", "instance"),

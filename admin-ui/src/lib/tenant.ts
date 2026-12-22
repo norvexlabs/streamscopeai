@@ -67,6 +67,15 @@ export function scopeHref(
 }
 
 /**
+ * The landing page of the tenant plane a path is in, for a page outside every
+ * tenant layout (an unknown address): `/t/acme/x` -> `/t/acme/`,
+ * `/portal/t/acme/x` -> `/portal/t/acme/`, anything else -> `/`.
+ */
+export function homeOf(pathname: string): string {
+  return pathname.match(/^(?:\/portal)?\/t\/[^/]+(?=\/|$)/)?.[0].concat('/') ?? '/';
+}
+
+/**
  * Strip a `/t/<slug>` or `/portal/t/<slug>` prefix back to the tenant-relative
  * path used by `nav.ts` and breadcrumb matching:
  *   /t/acme/audit         -> /audit

@@ -869,7 +869,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "What the gateway adds to a request (p99, left axis) beside what a user waits for the first token (p95, right axis). Gateway processing overhead (auth + transforms + routing), excluding the upstream call.",
+      "description": "What the gateway adds to a request (p99, left axis) beside what a user waits for the first token (p95, right axis). Gateway processing overhead (auth + transforms + routing), excluding the upstream call and the guardrail classifier's.",
       "fieldConfig": {
         "defaults": {
           "custom": {

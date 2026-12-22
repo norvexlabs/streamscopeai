@@ -54,7 +54,7 @@
     </thead>
     <tbody>
       {#each items as item (getKey(item))}
-        {@const href = hrefOf(item)}
+        {const href = $derived(hrefOf(item))}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <tr
           class="border-b border-(--border) last:border-0 transition-colors {href ? 'cursor-pointer hover:bg-(--bg-elevated)' : ''}"

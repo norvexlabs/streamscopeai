@@ -72,9 +72,9 @@
   {/snippet}
   <ul class="space-y-3 -mx-1.5">
     {#each items as item (getKeyId(item))}
-      {@const href = scopeHref(page.params.slug ?? '', page.url.pathname, getHref(item) ?? undefined)}
-      {@const email = getEmail(item)}
-      {@const provider = getProvider(item)}
+      {const href = $derived(scopeHref(page.params.slug ?? '', page.url.pathname, getHref(item) ?? undefined))}
+      {const email = $derived(getEmail(item))}
+      {const provider = $derived(getProvider(item))}
       <li>
         <svelte:element
           this={href ? 'a' : 'div'}

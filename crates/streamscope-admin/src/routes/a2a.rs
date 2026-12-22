@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use streamscope_core::a2a::domain::{TextSlot, card_text_slots};
 use streamscope_core::guardrail::{
-    ClassifierConfig, GuardrailError, GuardrailFailMode, Round, ScanResult, classify_with_shared_client,
+    ClassifierConfig, GuardrailError, GuardrailFailMode, GuardrailSurface, Round, ScanResult, classify_with_shared_client,
 };
 
 use super::mcp::{encrypt_mcp_credential, is_valid_slug};
@@ -221,17 +221,12 @@ async fn screen_card(
         return Ok(());
     }
     let texts: Vec<&str> = prose.iter().map(|s| s.text.as_str()).collect();
-    // A card is third-party content the gateway fetched, so it draws on the
-    // content cap — the same budget a fetched page gets. Card prose is short in
-    // practice; the higher cap only means an unusually verbose (but honest) card
-    // is screened in full rather than rejected as unscannable.
-    let max_windows = cfg.max_windows_content;
     // The classifier may sit behind a CA a super-admin uploaded: read it fresh
     // on this replica, as every user-triggered outbound call here does.
     crate::custom_ca::refresh_from_conn(conn).await;
     // A failure mid-round is the classifier's, as one before it: the fail mode
     // decides — unless a slot read before it was flagged, which rejects anyway.
-    let outcome = classify_with_shared_client(cfg, &texts, max_windows)
+    let outcome = classify_with_shared_client(cfg, &texts, GuardrailSurface::A2aAgent)
         .await
         .and_then(|round| card_round_outcome(round, &prose));
     match outcome {
@@ -336,7 +331,8 @@ fn card_screen_decision(
         };
         return Err(ApiError::bad_request(format!(
             "agent card rejected: guardrail could not fully scan {shown}{} \
-             (the field is past the scan window cap or budget, or too dense for the classifier to read){also}",
+             (the field is past the scan window cap or budget, the classifier ran out of \
+             time on the card, or the classifier could not read the field){also}",
             overflow(unscanned.len())
         ))
         .code(ApiErrorCode::A2aAgentCardRejected));
@@ -815,6 +811,12 @@ mod tests {
         assert!(card_round_outcome(round(vec![clean(false), clean(false)], vec![None, timeout()]), &full).is_ok());
         assert!(card_round_outcome(round(vec![clean(false), clean(false)], vec![Some(GuardrailError::RoundBudget), timeout()]), &full).is_ok());
         assert!(card_round_outcome(round(vec![hit(), clean(false)], vec![None, timeout()]), &full).is_ok());
+        // A classifier that answers that time ran out: the card is more than the
+        // time, and is rejected for it.
+        let late = Round { results: vec![clean(true), clean(false)], failure: None, cut_short: vec![None, Some(GuardrailError::RoundBudget)] };
+        let (results, cut) = card_round_outcome(late, &full).expect("no outage");
+        let msg = format!("{:?}", card_screen_decision(&full, &results, &cut).unwrap_err());
+        assert!(msg.contains("/skills/0/description") && !msg.contains("unavailable"), "{msg}");
         // No failure: decided on.
         let ok = Round { results: vec![clean(true)], failure: None, cut_short: vec![None] };
         assert!(card_round_outcome(ok, &full[..1]).is_ok());
@@ -855,7 +857,7 @@ mod tests {
 
     #[test]
     fn empty_slot_short_circuit_is_not_a_truncation() {
-        // classify_texts marks empty inputs fully_scanned=false (nothing was
+        // A scan marks empty inputs fully_scanned=false (nothing was
         // sent to the detector) — that must admit, not reject.
         let slots = [slot("/description", "   ")];
         let prose: Vec<&TextSlot> = slots.iter().collect();

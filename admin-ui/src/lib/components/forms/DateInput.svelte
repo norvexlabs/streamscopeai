@@ -190,8 +190,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   bind:this={field}
-  class="di"
-  class:off={disabled}
+  class={['di', { off: disabled }]}
   onkeydown={onKey}
   onfocusout={onFocusOut}
   onpointerdown={() => (pressing = true)}
@@ -206,7 +205,7 @@
     {disabled}
     bind:this={input}
     aria-invalid={outOfRange || undefined}
-    class:out={outOfRange}
+    class={{ out: outOfRange }}
     value={text}
     oninput={(e) => typed(e.currentTarget.value)}
   />
@@ -230,9 +229,7 @@
       {#if d}
         <button
           type="button"
-          class="di-day"
-          class:selected={d.iso === value}
-          class:today={d.iso === today}
+          class={['di-day', { selected: d.iso === value, today: d.iso === today }]}
           disabled={!allowed(d.iso)}
           onclick={() => choose(d.iso)}
         >{d.day}</button>

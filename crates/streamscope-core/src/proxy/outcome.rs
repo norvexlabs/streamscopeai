@@ -107,10 +107,13 @@ pub enum Reason {
     /// A tool the request called reported its own failure (an MCP
     /// `CallToolResult` with `isError`).
     ToolError,
+    /// The guardrail's classifier did not answer, and the profile withholds
+    /// what it did not read.
+    GuardrailUnavailable,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 21] = [
+    pub const ALL: [Reason; 22] = [
         Self::Ok,
         Self::Auth,
         Self::RateLimit,
@@ -132,6 +135,7 @@ impl Reason {
         Self::UpstreamTimeout,
         Self::UpstreamUnreachable,
         Self::ToolError,
+        Self::GuardrailUnavailable,
     ];
 
     pub const fn index(self) -> usize {
@@ -159,7 +163,8 @@ impl Reason {
             | Self::Internal
             | Self::Unclassified => Origin::Gateway,
             Self::BadRequest | Self::ModelNotFound | Self::ClientCancelled => Origin::Client,
-            Self::UpstreamError | Self::UpstreamTimeout | Self::UpstreamUnreachable | Self::ToolError => {
+            Self::UpstreamError | Self::UpstreamTimeout | Self::UpstreamUnreachable | Self::ToolError
+            | Self::GuardrailUnavailable => {
                 Origin::Upstream
             }
         }
@@ -199,6 +204,8 @@ impl Reason {
             // The gateway's own request memory was full: it is saturated.
             AppError::RequestMemoryBusy { .. } => Self::GatewaySaturated,
             AppError::BadRequest(_) | AppError::PayloadTooLarge { .. } | AppError::UnsupportedFeature { .. } => Self::BadRequest,
+            AppError::GuardrailRefused { reason: crate::guardrail::Withheld::Unavailable } => Self::GuardrailUnavailable,
+            AppError::GuardrailRefused { .. } => Self::PolicyBlock,
             AppError::ModelNotFound(_) => Self::ModelNotFound,
             AppError::Upstream { .. } | AppError::UpstreamUnreadable { .. } => Self::UpstreamError,
             AppError::UpstreamUnreachable { kind: "timeout", .. } => Self::UpstreamTimeout,
@@ -224,6 +231,8 @@ impl Reason {
             Some("budget_exceeded") => Self::BudgetExceeded,
             Some("bad_request") => Self::BadRequest,
             Some("model_not_found") => Self::ModelNotFound,
+            Some("policy") => Self::PolicyBlock,
+            Some("guardrail_unavailable") => Self::GuardrailUnavailable,
             Some("egress_refused") => Self::EgressRefused,
             Some("internal") => Self::Internal,
             Some(_) => Self::Unclassified,
@@ -384,7 +393,8 @@ impl McpErrorType {
             | Reason::Superseded
             | Reason::NoRoute
             | Reason::EgressRefused
-            | Reason::PolicyBlock => Self::Refused,
+            | Reason::PolicyBlock
+            | Reason::GuardrailUnavailable => Self::Refused,
             Reason::Internal | Reason::Unclassified | Reason::BadRequest | Reason::ModelNotFound => {
                 Self::JsonRpcError
             }

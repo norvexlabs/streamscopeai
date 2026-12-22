@@ -710,6 +710,7 @@ def proxy_sections(t):
         rates_by(t, "Requests by surface", OUTCOMES, "surface", h=6),
         one(t, "Requests received", t.rate("streamscope_proxy_requests_total")),
         quantiles("Gateway overhead", t.percentiles(ovh)),
+        quantiles("Guardrail check", t.discovered_percentiles("streamscope_proxy_guardrail_scan_seconds")),
         quantiles("Request duration (arrival to last byte)", t.discovered_percentiles(dur)),
         Graph("Request duration p95 by surface", [(t.discovered_percentiles(dur, (95,), by="surface")[95], INFO)]),
         Graph("Upstream duration p95 by provider", [(t.discovered_percentiles(ups, (95,), by="provider")[95], INFO)]),
@@ -1193,6 +1194,16 @@ def proxy_triggers(t):
               f"min({t.ref(wait95)},15m)>30", priority="WARNING", anchor="streamscopedispatchwaithigh", scope="performance",
               description="The slowest 5% of the requests the dispatch gate sent upstream waited more than 30 seconds "
                           "for a free slot, for 15 minutes: the capacity in front of the models is the bottleneck.")
+    scan = "streamscope_proxy_guardrail_scan_seconds"
+    unread = t.share("guardrail_unread_share", "Guardrail checks not completed",
+                     t.hist_rate(scan, "_count", ("outcome", "=", "unread")), t.hist_rate(scan, "_count"),
+                     description="Guardrail checks the prompt-injection classifier failed or did not finish in time.",
+                     category="request_lifecycle")
+    t.trigger("StreamscopeGuardrailScansUnread", "Over 10% of guardrail checks not completed",
+              f"min({t.ref(unread)},10m)>10", priority="WARNING", anchor="streamscopeguardrailscansunread",
+              scope="performance",
+              description="The prompt-injection classifier fails or does not answer in time: messages go to the model "
+                          "unchecked, or are withheld where a guardrail profile says so.")
     t.trigger("StreamscopeEngineQuiet", "Inference endpoints quiet",
               f"min({t.ref(t.gauge('streamscope_proxy_engine_quiet_endpoints'))},10m)>0", priority="WARNING",
               anchor="streamscopeenginequiet",

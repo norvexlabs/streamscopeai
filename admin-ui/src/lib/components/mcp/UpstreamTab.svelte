@@ -145,11 +145,11 @@
   {:else}
     <div class="divide-y divide-(--border)">
       {#each upstreams as u (u.id)}
-        {@const isExpanded = expandedIds[u.id] ?? false}
-        {@const usingVses = usedBy(u.id)}
-        {@const isBuiltIn = u.built_in === true}
-        {@const oauthBad = oauthIncomplete(u)}
-        {@const summary = inputSummary(u)}
+        {const isExpanded = $derived(expandedIds[u.id] ?? false)}
+        {const usingVses = $derived(usedBy(u.id))}
+        {const isBuiltIn = $derived(u.built_in === true)}
+        {const oauthBad = $derived(oauthIncomplete(u))}
+        {const summary = $derived(inputSummary(u))}
         <div class="px-6 py-4" data-testid="upstream-row" data-upstream-id={u.id}>
           <div class="flex items-center justify-between gap-3">
             <div class="flex items-center gap-3 min-w-0 flex-1">

@@ -188,8 +188,8 @@
     <div>
       <h2 class="text-sm font-semibold text-(--text-primary)">Automation</h2>
       <p class="text-xs text-(--text-secondary) mt-0.5">
-        Long-lived <code class="font-mono">ak-</code> keys for scripts &amp; agents — they keep
-        working after a person leaves. Each acts with this workspace's manager authority.
+        Long-lived <code class="font-mono">ak-</code> keys for scripts &amp; agents. Each acts with this
+        workspace's manager authority, and keeps working after the person who made it leaves.
       </p>
     </div>
     <button
@@ -245,6 +245,7 @@
                       <span class="flex items-center gap-3 min-w-0">
                         <span class="text-sm text-(--text-primary)">{k.name || '(unnamed)'}</span>
                         <span class="font-mono text-xs text-(--text-secondary)">{k.key_prefix}…</span>
+                        {#if k.maker_left}<span class="text-[10px] text-(--warning)">{k.minted_by_email ?? 'The administrator who made it'} left: make a new key and revoke this one</span>{/if}
                         <span class="text-[10px] text-(--text-tertiary)">used {k.last_used_at ? formatTimeAgo(k.last_used_at) : 'never'}{#if k.expires_at} · expires {formatDateTime(k.expires_at)}{/if}</span>
                       </span>
                       <span class="flex items-center gap-3 shrink-0">

@@ -12,6 +12,9 @@ import { adminServer } from '#lib/admin-server-client.js';
 import { portalServer } from '#lib/portal-server-client.js';
 import { isPresentableSessionToken, sessionVerdict } from '#lib/server/session-verdict.js';
 import { SessionCheckCache, type SlugBoundAnswer } from '#lib/server/session-check-cache.js';
+import { clientAddressKey } from '#lib/server/admin-fetch.js';
+import { extractErrorCode } from '#lib/api-helpers.js';
+import { ADMIN_ADDRESS_REFUSED } from '#lib/oidc-login-errors.js';
 import { NETWORK_UNREACHABLE } from '#lib/network-error.js';
 import { consoleUser } from '#lib/server/console-user.js';
 import { PAGE_BODY_LIMIT, pageBodyVerdict } from '#lib/server/page-body-limit.js';
@@ -213,6 +216,26 @@ function refusal(kind: AnswerKind, status: number, code: string, message: string
   }));
 }
 
+/**
+ * The answer to a console request from a network address the operator does not
+ * accept administration from. It says nothing about the session, so the cookie
+ * stays: the same browser carries on from an allowed network. A page explains
+ * itself here rather than at the sign-in form, which would refuse the next
+ * attempt the same way.
+ */
+function addressRefused(kind: AnswerKind): Response {
+  const message = 'The admin console is not available from your network address.';
+  if (kind !== 'page') return refusal(kind, 403, ADMIN_ADDRESS_REFUSED, message, 'auth_error');
+  const html =
+    '<!doctype html><html lang="en"><meta charset="utf-8"><title>Not available from your network</title>' +
+    `<p>${message}</p><p>Connect from an allowed network and reload this page, or ask your administrator.</p>` +
+    '<p><a href="/">Go to the portal</a></p></html>';
+  return addSecurityHeaders(new Response(html, {
+    status: 403,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+  }));
+}
+
 /** The refusal of a body a non-forwarder route must not read, or `null`. */
 function pageBodyRefusal(event: RequestEvent): Response | null {
   const { request } = event;
@@ -393,9 +416,12 @@ const authHandle: Handle = async ({ event, resolve }) => {
       return new Response('Authentication required', { status: 401 });
     }
     try {
-      const { data, response: res } = await adminServer.GET('/api/v1/auth/me', {
+      const { data, error, response: res } = await adminServer.GET('/api/v1/auth/me', {
         headers: forwardAuthHeaders(event.request),
       });
+      if (extractErrorCode(error) === ADMIN_ADDRESS_REFUSED) {
+        return addressRefused(answerKind(event, apiPathOf(path) !== null));
+      }
       if (data) {
         const { user, token } = consoleUser(data);
         // Without this, a deployment pinned to a tenant other than `system`
@@ -518,7 +544,7 @@ const authHandle: Handle = async ({ event, resolve }) => {
     // throws is mistaken for a failed check.
     let portalUnanswered: Unanswered | null | undefined;
     try {
-      const { data, error, response: res } = await portalSessionChecks.shared(portalToken, () =>
+      const { data, error, response: res } = await portalSessionChecks.shared(portalToken, clientAddressKey(), () =>
         portalServer.GET('/api/v1/portal/auth/me', {
           headers: { Authorization: `Bearer ${portalToken}` },
         }),
@@ -611,12 +637,17 @@ const authHandle: Handle = async ({ event, resolve }) => {
 
     // Set when the check got no verdict — see the portal branch.
     let unanswered: Unanswered | null | undefined;
+    let refusedAddress = false;
     try {
-      const { data: user, error, response: res } = await adminSessionChecks.shared(token, () =>
+      const { data: user, error, response: res } = await adminSessionChecks.shared(token, clientAddressKey(), () =>
         adminServer.GET('/api/v1/auth/me', {
           headers: { Authorization: `Bearer ${token}` },
         }),
       );
+      if (extractErrorCode(error) === ADMIN_ADDRESS_REFUSED) {
+        refusedAddress = true;
+        throw NO_VERDICT;
+      }
       if (sessionVerdict(res.status) === 'no_verdict') {
         unanswered = { status: res.status, error, retryAfter: res.headers.get('retry-after') };
         throw NO_VERDICT;
@@ -644,6 +675,10 @@ const authHandle: Handle = async ({ event, resolve }) => {
       if (e instanceof Response || (e && typeof e === 'object' && 'status' in e)) throw e;
       // Otherwise a transport failure: no verdict on the session either.
       if (e !== NO_VERDICT) unanswered = null;
+    }
+    if (refusedAddress) {
+      // Signing out goes ahead from anywhere, as admin-api lets it.
+      return isLogout ? noVerdict() : addressRefused(answerKind(event, isAdminApi));
     }
     if (unanswered !== undefined) return noVerdict(unanswered ?? undefined);
 

@@ -817,9 +817,8 @@ async fn emit(ctx: &WebContext<'_>, record: WebAuditRecord) {
 ///
 /// The fetched/searched content goes straight back to the MCP client, so there
 /// is nothing to strip or block here: this is observe-only. We score the
-/// untrusted text inline — bounded by the tenant's `timeout_ms` per request
-/// and, for a described classifier, by its round's budget (at most 25 s, after a
-/// count of `timeout_ms` and, the first time, up to 2 s for its `/info`), fail-open —
+/// untrusted text inline — the whole scan bounded by the tenant's
+/// `timeout_ms`, fail-open —
 /// and return badges to stamp on the same `web_audit` row: a
 /// [`AuditBadge::Guardrail`] (`action: Flag`) when a finding clears the
 /// threshold, or [`AuditBadge::GuardrailError`] when the detector itself fails
@@ -841,10 +840,8 @@ async fn guardrail_observe_badges(ctx: &WebContext<'_>, classifiable: &str) -> V
     if classifiable.trim().is_empty() {
         return Vec::new();
     }
-    // Fetched page / search snippets — third-party content, so the content cap.
-    let max_windows = cfg.max_windows_content;
-    match crate::guardrail::classify_with_shared_client(cfg, &[classifiable], max_windows).await {
-        // `classify_texts` returns one `ScanResult` per input; we passed one.
+    match crate::guardrail::classify_with_shared_client(cfg, &[classifiable], crate::guardrail::GuardrailSurface::WebFetch).await {
+        // A scan returns one `ScanResult` per input; we passed one.
         // A failure mid-round leaves the page unread past it: a flag read
         // before it stands, else the failure is the badge.
         Ok(round) => match round.results.first() {
@@ -853,8 +850,8 @@ async fn guardrail_observe_badges(ctx: &WebContext<'_>, classifiable: &str) -> V
                 max_confidence: r.verdict.confidence,
                 action: crate::audit::badge::GuardrailAction::Flag,
             }],
-            // Clean, but the windows didn't cover the whole page: the tail went
-            // to the client unscreened. Badge it — same signal the fold-back
+            // Clean, but the page was not read whole: the rest went to the
+            // client unscreened. Badge it — same signal the fold-back
             // observe path emits — so a partial scan never reads as an all-clear.
             Some(r) if !r.fully_scanned => vec![AuditBadge::GuardrailError {
                 reason: round.cut_short.first().and_then(Option::as_ref).map_or_else(

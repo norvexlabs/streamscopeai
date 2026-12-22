@@ -113,8 +113,8 @@
   {:else}
     <div class="divide-y divide-(--border)">
       {#each virtualServers as v (v.id)}
-        {@const isExpanded = expandedIds[v.id] ?? false}
-        {@const vsRoutes = routesFor(v.id)}
+        {const isExpanded = $derived(expandedIds[v.id] ?? false)}
+        {const vsRoutes = $derived(routesFor(v.id))}
         <div class="px-6 py-4">
           <!-- Card header row -->
           <div class="flex items-center justify-between">

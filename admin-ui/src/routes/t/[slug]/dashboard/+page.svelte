@@ -226,6 +226,10 @@
 		return parts.join(' · ');
 	});
 
+	// Keys that still work while the person who made them lost the role: the Keys
+	// page's "Maker has left" status lists the same ones.
+	const makerLeftHref = $derived(thref(slug, '/users?status=maker_left'));
+
 	// The activity tiles count over the header period, labelled as every other
 	// period-scoped card of the dashboards is.
 	const attentionPeriod = $derived(`${consoleScope.periodDays}d`);
@@ -375,6 +379,7 @@
 			// key coming due opens the list the "Expiring keys" tile opens.
 			case 'api_key':
 			case 'automation_key':
+				if (n.kind === 'key_maker_left') return makerLeftHref;
 				return n.kind === 'credential_expiring' ? expiringHref : thref(slug, '/users');
 			case 'user':
 				return thref(slug, '/users');
@@ -473,6 +478,19 @@
 			iconTone="warning"
 			href={expiringHref}
 		/>
+		{#if attention && attention.keys_of_left_makers > 0}
+			<AttentionCard
+				{loading}
+				label="Keys of people who left"
+				period="now"
+				count={attention.keys_of_left_makers}
+				severity="warning"
+				subtitle="rotate or revoke"
+				icon="key"
+				iconTone="warning"
+				href={makerLeftHref}
+			/>
+		{/if}
 		<AttentionCard
 			{loading}
 			label="Budgets at risk"

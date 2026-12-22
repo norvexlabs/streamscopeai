@@ -559,11 +559,18 @@ pub async fn update_user(
 
     // Disable is REVERSIBLE: keys are kept but stop authenticating everywhere —
     // ak- lookups gate on `users.is_active` live, and the edge config body
-    // excludes inactive owners' keys. Only the user's MCP connections are
-    // dropped — per-user OAuth credentials and filled header inputs: they
-    // proxy a third-party grant that should be re-consented after a
-    // suspension, not silently resumed.
+    // excludes inactive owners' keys. The user's MCP access tokens, which the
+    // gateway verifies without reading the account, are revoked; the sign-ins
+    // they came from stay and renew once the account is enabled. The user's
+    // MCP connections are dropped — per-user OAuth credentials and filled
+    // header inputs: they proxy a third-party grant that should be
+    // re-consented after a suspension, not silently resumed.
     if req.is_active == Some(false) {
+        let tokens = super::oauth_common::revoke_mcp_access_tokens(&mut tx, id).await?;
+        if tokens > 0 {
+            tracing::info!(user_id = %id, revoked_access_tokens = tokens, "user disable cascade");
+        }
+
         let inputs = sqlx::query("DELETE FROM mcp_user_inputs WHERE user_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -865,11 +872,15 @@ pub async fn delete_user(
     // Workspace memberships and per-(workspace, user) rate-limit overrides drop
     // via `ON DELETE CASCADE` on `user_id` when the user row is deleted below.
 
-    // The keys they made for others, before that was recorded by kind, name them
-    // alone, and that reference goes with the row: keep what it said.
+    // The keys they made for others may name them by this reference alone, and it
+    // goes with the row: keep what it said ([`crate::key_maker`]). A service
+    // account is no person: its `ak-` made the key.
     sqlx::query(
-        "UPDATE api_keys SET minted_by = 'manager' \
-          WHERE minted_by_user_id = $1 AND user_id <> $1 AND minted_by IS NULL",
+        "UPDATE api_keys k SET minted_by = COALESCE(k.minted_by, 'manager'), \
+                minted_by_id = CASE WHEN u.auth_source IS DISTINCT FROM 'service' THEN COALESCE(k.minted_by_id, u.id) END, \
+                minted_by_email = CASE WHEN u.auth_source IS DISTINCT FROM 'service' THEN COALESCE(k.minted_by_email, u.email) END \
+           FROM users u \
+          WHERE u.id = $1 AND k.minted_by_user_id = u.id AND k.user_id <> u.id",
     )
     .bind(id)
     .execute(&mut *tx)

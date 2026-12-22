@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::AdminState;
 use crate::authz::AdminRole;
+use crate::authz::source_address::{Administration, Admitted, Caller};
 use crate::db::tenant::{AdminTenantCtx, Scoped, TenantConn, TenantId};
 use crate::db::Global;
 
@@ -1542,14 +1543,18 @@ pub async fn setup_status(
     responses(
         (status = 201, description = "Super-admin account created", body = SetupResponse),
         (status = 400, description = "Bad request", body = ApiErrorResponse),
+        (status = 403, description = "Platform administration is not allowed from this network address", body = ApiErrorResponse),
         (status = 409, description = "Setup already completed", body = ApiErrorResponse),
         (status = 503, description = "AUTH_SECRET not configured", body = ApiErrorResponse),
     ),
 )]
 pub async fn setup(
     State(state): State<Arc<AdminState>>,
+    caller: Caller,
     Json(mut req): Json<SetupRequest>,
 ) -> Result<(StatusCode, Json<SetupResponse>), ApiError> {
+    // Setup creates the platform's first administrator.
+    let admitted = state.address_policy.admit(Administration::Platform, caller)?;
     // Addresses are stored and compared normalized (`routes::normalize_email`).
     req.email = crate::routes::normalize_email(&req.email);
     crate::routes::require_address(&req.email)?;
@@ -1638,7 +1643,7 @@ pub async fn setup(
 
     // Generate JWT with per-tenant key.
     let tenant_str = TenantId::SYSTEM.as_uuid().to_string();
-    let token = generate_jwt(&ring, &row.id, &row.email, "admin", &tenant_str, true, Utc::now())?;
+    let token = generate_jwt(&ring, admitted, &row.id, &row.email, "admin", &tenant_str, true, Utc::now())?;
 
     tracing::info!(email = %req.email, "setup wizard: super-admin account created");
 
@@ -1659,14 +1664,19 @@ pub async fn setup(
         (status = 200, description = "Login successful", body = LoginResponse),
         (status = 400, description = "Bad request (password login disabled)", body = ApiErrorResponse),
         (status = 401, description = "Invalid credentials", body = ApiErrorResponse),
+        (status = 403, description = "Tenant suspended, or administration is not allowed from this network address", body = ApiErrorResponse),
         (status = 429, description = "Too many login attempts", body = ApiErrorResponse),
         (status = 503, description = "AUTH_SECRET not configured, or the database did not answer", body = ApiErrorResponse),
     ),
 )]
 pub async fn login(
     State(state): State<Arc<AdminState>>,
+    caller: Caller,
     Json(mut req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
+    // First, so a refused address neither learns about an account nor spends
+    // its sign-in attempts.
+    let admitted = state.address_policy.admit(Administration::of_slug(&req.tenant_slug), caller)?;
     // Addresses are stored and compared normalized (`routes::normalize_email`).
     req.email = crate::routes::normalize_email(&req.email);
     // Rate limit by account (tenant_slug:email) — only failed attempts count.
@@ -1784,7 +1794,7 @@ pub async fn login(
 
     // Generate per-tenant JWT.
     let tenant_str = tenant_id.to_string();
-    let token = generate_jwt(&ring, &id, &email, &role, &tenant_str, is_super_admin, signed_in_at)?;
+    let token = generate_jwt(&ring, admitted, &id, &email, &role, &tenant_str, is_super_admin, signed_in_at)?;
 
     if !record_login(db.conn(), LoginPlane::Console, id, password_hash.as_deref()).await? {
         return Err(ApiError::unauthorized("invalid credentials"));
@@ -1839,17 +1849,20 @@ pub struct MeResponse {
     responses(
         (status = 200, description = "Current session info", body = MeResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
-        (status = 403, description = "Forbidden (tenant suspended or not in admin group)", body = ApiErrorResponse),
+        (status = 403, description = "Forbidden (tenant suspended, not in admin group, or administration is not allowed from this network address)", body = ApiErrorResponse),
         (status = 503, description = "The session could not be checked (database unavailable); it is not ended", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn me(
     State(state): State<Arc<AdminState>>,
+    caller: Caller,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<MeResponse>, ApiError> {
     match auth_mode() {
         AuthMode::Header => {
+            let tenant_slug = header_auth_tenant_slug(&headers);
+            let admitted = state.address_policy.admit(Administration::of_slug(&tenant_slug), caller)?;
             // Checked before provisioning writes anything a retry would repeat.
             let ring = keyring().ok_or_else(super::no_signing_key)?;
             let email = headers
@@ -1864,8 +1877,6 @@ pub async fn me(
                 .and_then(|v| v.to_str().ok())
                 .map(|g| g.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
                 .unwrap_or_default();
-
-            let tenant_slug = header_auth_tenant_slug(&headers);
 
             // A database that does not answer is a 503, never the 404 for a
             // missing tenant: a 404 is an answer about the tenant, an outage
@@ -1919,7 +1930,7 @@ pub async fn me(
             .await?;
 
             let tenant_str = tenant_uuid.to_string();
-            let token = generate_jwt(&ring, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin, signed_in_at)?;
+            let token = generate_jwt(&ring, admitted, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin, signed_in_at)?;
 
             Ok(Json(MeResponse {
                 user: account,
@@ -1932,7 +1943,7 @@ pub async fn me(
         AuthMode::Standard => {
             super::bearer_token(&headers)?;
             keyring().ok_or_else(super::no_signing_key)?;
-            let claims = validate_session_token(&headers, &state.db)
+            let claims = validate_session_token(&headers, &state, caller)
                 .await?
                 .ok_or_else(super::rejected_credential)?;
             let id: Uuid = claims.sub.parse().map_err(|_| super::rejected_credential())?;
@@ -2011,29 +2022,32 @@ impl From<SessionLookupFailed> for ApiError {
 /// Performs per-tenant key derivation and tenant active check.
 ///
 /// `Ok(None)` is a refusal — no token, a bad one, or a session the database
-/// says is over. `Err` means the database did not answer, which proves nothing
-/// about the session.
+/// says is over. `Err` says nothing about the session: the database did not
+/// answer (503), or the caller's address may not administer the session's tenant
+/// (403), which is decided before the database is asked.
 pub async fn validate_session_token(
     headers: &axum::http::HeaderMap,
-    pool: &crate::db::Db,
-) -> Result<Option<AdminClaims>, SessionLookupFailed> {
-    let Some(ring) = keyring() else { return Ok(None) };
+    state: &AdminState,
+    caller: Caller,
+) -> Result<Option<AdminClaims>, ApiError> {
+    let Some((claims, tenant_id_str)) = verified_session(headers) else { return Ok(None) };
+    let Ok(tenant_uuid) = tenant_id_str.parse::<Uuid>() else { return Ok(None) };
+    state.address_policy.admit(Administration::of_tenant(tenant_uuid), caller)?;
+    Ok(check_session_against_db(claims, &tenant_id_str, &state.db).await?)
+}
 
-    let Ok(token) = super::bearer_token(headers) else {
-        return Ok(None);
-    };
-
+/// The presented console session's claims and tenant, its signature verified
+/// and nothing else.
+fn verified_session(headers: &axum::http::HeaderMap) -> Option<(AdminClaims, String)> {
+    let ring = keyring()?;
+    let token = super::bearer_token(headers).ok()?;
     // The `kid` header names the signing generation and the tenant. Both are
     // unverified at this point — they select a key; `decode_session_jwt` is
     // what binds the verified token's `aud` and `tenant_id` to that tenant.
-    let Some((claims, tenant_id_str)) = decode_session_jwt::<AdminClaims>(&ring, token) else {
-        return Ok(None);
-    };
-    check_session_against_db(claims, &tenant_id_str, pool).await
+    decode_session_jwt::<AdminClaims>(&ring, token)
 }
 
-/// The database half of [`validate_session_token`], for a token whose
-/// signature already verified.
+/// The database half of [`validate_session_token`], for a [`verified_session`].
 async fn check_session_against_db(
     claims: AdminClaims,
     tenant_id_str: &str,
@@ -2141,7 +2155,7 @@ async fn check_session_against_db(
 /// after losing a device needs. Other tenants' sessions for the same person live
 /// in their own `admin_accounts` rows and are untouched.
 ///
-/// Requires a live session: `validate_session_token` refuses a token that a
+/// Requires a live session: `check_session_against_db` refuses a token that a
 /// previous sign-out already revoked, so a repeat call answers 401 rather than
 /// re-stamping the watermark. That refusal is the point — a re-stamp moves the
 /// watermark forward and would take out any session established since, turning
@@ -2164,7 +2178,10 @@ pub async fn logout(
 ) -> Result<Json<ActionResponse>, ApiError> {
     super::bearer_token(&headers)?;
     keyring().ok_or_else(super::no_signing_key)?;
-    let claims = validate_session_token(&headers, &state.db)
+    // Judged without the caller's address: this only ends sessions, and someone
+    // who left the allowed network must still be able to end theirs.
+    let (claims, tenant) = verified_session(&headers).ok_or_else(super::rejected_credential)?;
+    let claims = check_session_against_db(claims, &tenant, &state.db)
         .await?
         .ok_or_else(super::rejected_credential)?;
 
@@ -2240,8 +2257,13 @@ pub(crate) fn session_is_revoked(
 ///
 /// `signed_in_at` is a time read BEFORE the account was, so that whatever ends the
 /// account's sessions after that read ends this one.
+///
+/// `admitted` proves the caller's address was judged for this tenant; a proof
+/// for the other scope is a fault of the sign-in path, and mints nothing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_jwt(
     ring: &Keyring,
+    admitted: Admitted,
     id: &Uuid,
     email: &str,
     role: &str,
@@ -2249,6 +2271,11 @@ pub(crate) fn generate_jwt(
     is_super_admin: bool,
     signed_in_at: DateTime<Utc>,
 ) -> Result<String, ApiError> {
+    if !tenant_id.parse().is_ok_and(|id| admitted.covers(id)) {
+        tracing::error!(tenant_id, "console session refused: the sign-in judged the caller's address for another scope");
+        return Err(ApiError::internal("internal error"));
+    }
+    admitted.log_sign_in();
     let (header, signing_key) = ring.signing_header(tenant_id);
 
     let now = signed_in_at;
@@ -2275,6 +2302,7 @@ pub(crate) fn generate_jwt(
 
 /// Mint a console session for an account that has just been provisioned.
 pub(crate) fn generate_session_jwt(
+    admitted: Admitted,
     account: &AdminAccountResponse,
     tenant_id: Uuid,
     signed_in_at: DateTime<Utc>,
@@ -2283,6 +2311,7 @@ pub(crate) fn generate_session_jwt(
         keyring().ok_or_else(crate::routes::no_signing_key)?;
     generate_jwt(
         &ring,
+        admitted,
         &account.id,
         &account.email,
         &account.role,
@@ -2325,7 +2354,7 @@ pub struct OidcExchangeRequest {
     responses(
         (status = 200, description = "OIDC exchange successful", body = MeResponse),
         (status = 401, description = "Missing or invalid service secret", body = ApiErrorResponse),
-        (status = 403, description = "Forbidden (tenant suspended, issuer mismatch, not in admin group, or the account is bound to another identity)", body = ApiErrorResponse),
+        (status = 403, description = "Forbidden (tenant suspended, issuer mismatch, not in admin group, the account is bound to another identity, or administration is not allowed from this network address)", body = ApiErrorResponse),
         (status = 404, description = "Tenant not found, or claim exchange is disabled", body = ApiErrorResponse),
         (status = 503, description = "The database did not answer, or the deployment lacks the service secret or signing key", body = ApiErrorResponse),
     ),
@@ -2333,6 +2362,7 @@ pub struct OidcExchangeRequest {
 )]
 pub async fn oidc_exchange(
     State(state): State<Arc<AdminState>>,
+    caller: Caller,
     headers: axum::http::HeaderMap,
     Json(mut req): Json<OidcExchangeRequest>,
 ) -> Result<Json<MeResponse>, ApiError> {
@@ -2342,6 +2372,9 @@ pub async fn oidc_exchange(
     // layer (`claim_exchange_router`); checked again so the handler is safe
     // wherever it is mounted.
     super::oidc_rp::require_internal_service_secret(&headers)?;
+    // The address of the service that asks, unless it relays its user's as the
+    // browser tier does. The session is judged by its own caller on every use.
+    let admitted = state.address_policy.admit(Administration::of_slug(&req.tenant_slug), caller)?;
     // Checked before provisioning writes anything a retry would repeat.
     let ring = keyring().ok_or_else(super::no_signing_key)?;
 
@@ -2399,7 +2432,7 @@ pub async fn oidc_exchange(
             .await?;
 
     let tenant_str = tenant_uuid.to_string();
-    let jwt = generate_jwt(&ring, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin, signed_in_at)?;
+    let jwt = generate_jwt(&ring, admitted, &account.id, &account.email, &account.role, &tenant_str, account.is_super_admin, signed_in_at)?;
 
     // Fetch tenant name.
     let tenant_name: Option<String> = sqlx::query_scalar("SELECT name FROM tenants WHERE id = $1")
@@ -2881,7 +2914,7 @@ mod tests {
     #[test]
     fn generate_jwt_stamps_the_expected_claims() {
         let id = Uuid::new_v4();
-        let token = generate_jwt(&ring(SECRET), &id, "a@example.com", "read_only", TENANT_A, false, Utc::now())
+        let token = generate_jwt(&ring(SECRET), proof(TENANT_A), &id, "a@example.com", "read_only", TENANT_A, false, Utc::now())
             .expect("generate_jwt");
         let claims = decode_minted(&token);
 
@@ -2905,7 +2938,7 @@ mod tests {
     /// being the sole console minter is what makes covering it here enough.
     #[test]
     fn generate_jwt_lifetime_follows_the_configured_expiry() {
-        let token = generate_jwt(&ring(SECRET), &Uuid::new_v4(), "a@example.com", "admin", TENANT_A, true, Utc::now())
+        let token = generate_jwt(&ring(SECRET), proof(TENANT_A), &Uuid::new_v4(), "a@example.com", "admin", TENANT_A, true, Utc::now())
             .expect("generate_jwt");
         let claims = decode_minted(&token);
 
@@ -2913,9 +2946,30 @@ mod tests {
         assert_eq!(claims.exp as i64 - claims.iat as i64, expected);
     }
 
+    /// The proof of an address check for `tenant`.
+    fn proof(tenant: &str) -> Admitted {
+        Admitted::for_test(tenant.parse().expect("tenant uuid"))
+    }
+
+    /// A session is minted only on an address check made for its own scope: a
+    /// sign-in that judged an organisation's list cannot open the platform, nor
+    /// the reverse. `generate_jwt_carries_super_admin` is the positive control
+    /// for an organisation; the platform's is here.
+    #[test]
+    fn a_session_is_minted_only_on_the_proof_of_its_own_scope() {
+        let system = TenantId::SYSTEM.as_uuid().to_string();
+        let mint = |proof, tenant: &str| {
+            generate_jwt(&ring(SECRET), proof, &Uuid::new_v4(), "a@example.com", "admin", tenant, true, Utc::now())
+        };
+        assert!(mint(proof(&system), &system).is_ok());
+        assert!(mint(proof(TENANT_A), &system).is_err());
+        assert!(mint(proof(&system), TENANT_A).is_err());
+        assert!(mint(proof(&system), "not-a-tenant").is_err());
+    }
+
     #[test]
     fn generate_jwt_carries_super_admin() {
-        let token = generate_jwt(&ring(SECRET), &Uuid::new_v4(), "a@example.com", "admin", TENANT_A, true, Utc::now())
+        let token = generate_jwt(&ring(SECRET), proof(TENANT_A), &Uuid::new_v4(), "a@example.com", "admin", TENANT_A, true, Utc::now())
             .expect("generate_jwt");
         let claims = decode_minted(&token);
         assert!(claims.is_super_admin);

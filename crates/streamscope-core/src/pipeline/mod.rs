@@ -1,7 +1,7 @@
 //! Request and response transform pipeline.
 //!
 //! Orchestrates all modifications to LLM requests and responses. Request-phase
-//! transforms run after routing in fixed order: tool policy enforcement, Rhai
+//! transforms run after routing in fixed order: tool policy enforcement, the
 //! script chain (by scope and priority), stream options injection, and tool name
 //! sanitization. Response-phase transforms run during SSE streaming via the
 //! [`response_blocks::BlockAccumulator`].
@@ -57,7 +57,7 @@ impl RequestPhaseOutcome {
 }
 
 /// Run the full request phase on `request` in place: the transform chain
-/// (gateway-owned field strip → tool policy → Rhai script chain →
+/// (gateway-owned field strip → tool policy → script chain →
 /// stream-options injection → tool-name sanitization → the history's tool
 /// references pointed at the final declarations, see
 /// [`request::transform_request`]) followed by the
@@ -81,7 +81,7 @@ pub async fn run_request_phase(
     field_profiles: Option<&crate::config::tool_rules::FieldProfileSet>,
     mcp_config: Option<&crate::config::mcp::McpConfig>,
     sanitize_tool_names: bool,
-    rhai_fail_mode: crate::scripting::ScriptFailMode,
+    script_fail_mode: crate::scripting::ScriptFailMode,
     request_content: Option<&crate::proxy::content::RequestContent>,
     conversation: Option<uuid::Uuid>,
     loop_guard: &crate::config::loop_guard::LoopGuardSettings,
@@ -104,7 +104,7 @@ pub async fn run_request_phase(
         field_profiles,
         mcp_config,
         sanitize_tool_names,
-        rhai_fail_mode,
+        script_fail_mode,
     )
     .await?;
 

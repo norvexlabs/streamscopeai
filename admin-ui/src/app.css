@@ -2,6 +2,15 @@
 @import 'tailwindcss' source(none);
 @source './**/*.{html,js,svelte,ts}';
 
+/* A dialog fades in. Opacity alone: a list or calendar placed from a control's
+   position while the dialog enters would land off a moving or scaled one. */
+@theme {
+  --animate-dialog-in: dialog-in 0.15s ease-out;
+  @keyframes dialog-in {
+    from { opacity: 0; }
+  }
+}
+
 /* Defaults drawn from the tokens: a border or divider whose class names
    no colour draws in --border (Tailwind's own default is the text colour), a
    placeholder in --text-secondary, and a button shows the pointer cursor
@@ -163,6 +172,28 @@
     background-color: var(--bg-primary);
     color: var(--text-primary);
     font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  /* The scrollbar's room is kept on every page, so nothing shifts between a
+     short page and a long one, nor when an open dialog holds the page still. */
+  html {
+    scrollbar-gutter: stable;
+  }
+  html:has([aria-modal='true']) {
+    overflow: hidden;
+  }
+
+  /* Someone who asks their system for less motion gets the end state at once.
+     A spinner still turns: stopped, it would read as a stuck page. Autofill is
+     left out because its rule below relies on a transition that never ends. */
+  @media (prefers-reduced-motion: reduce) {
+    *:not(.animate-spin, :autofill),
+    ::before,
+    ::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 
   /* Text selection — theme tint instead of the browser-default blue. */

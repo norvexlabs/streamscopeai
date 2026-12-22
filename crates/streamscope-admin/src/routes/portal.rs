@@ -421,6 +421,7 @@ pub async fn create_key(
 
     // A portal `ak-` key may only mint within its bound workspace.
     confine_to_key_workspace(&user, body.workspace_id)?;
+    user.may_make_key_until(body.expires_at)?;
 
     // The caller must be a member of the target workspace.
     let is_member: bool = sqlx::query_scalar(
@@ -862,13 +863,22 @@ pub struct PortalScopeQuery {
 pub struct PortalDataScope {
     user_id: Option<Uuid>,
     workspace_id: Option<Uuid>,
+    /// The person asking, whichever rows they asked for; `None` for an `ak-`
+    /// key, which is confined to its workspace whoever it belongs to.
+    person: Option<Uuid>,
 }
 
 #[cfg(test)]
 impl PortalDataScope {
-    /// A scope as `resolve` returns one, for tests of what consumes it.
+    /// A scope as `resolve` returns one to an `ak-` key, for tests of what
+    /// consumes it.
     pub(crate) fn for_test(user_id: Option<Uuid>, workspace_id: Option<Uuid>) -> Self {
-        Self { user_id, workspace_id }
+        Self { user_id, workspace_id, person: None }
+    }
+
+    /// The same scope, as `resolve` returns it to a signed-in `person`.
+    pub(crate) fn asked_by(self, person: Uuid) -> Self {
+        Self { person: Some(person), ..self }
     }
 }
 
@@ -881,6 +891,12 @@ impl PortalDataScope {
 
     pub fn workspace_id(&self) -> Option<Uuid> {
         self.workspace_id
+    }
+
+    /// The signed-in person asking (`None`: an `ak-` key). Their own session is
+    /// theirs to read whole, also while they look at a workspace they share.
+    pub fn person(&self) -> Option<Uuid> {
+        self.person
     }
 
     /// Resolve what the caller asked for against what the workspace allows.
@@ -899,9 +915,11 @@ impl PortalDataScope {
         user: &PortalUser,
         requested_workspace_id: Option<Uuid>,
     ) -> Result<Self, ApiError> {
+        let person = user.key_workspace_id.is_none().then_some(user.user_id);
         let own = Self {
             user_id: Some(user.user_id),
             workspace_id: user.key_workspace_id,
+            person,
         };
         let Some(workspace_id) = requested_workspace_id else {
             return Ok(own);
@@ -940,11 +958,13 @@ impl PortalDataScope {
             return Ok(Self {
                 user_id: Some(user.user_id),
                 workspace_id: Some(workspace_id),
+                person,
             });
         }
         Ok(Self {
             user_id: None,
             workspace_id: Some(workspace_id),
+            person,
         })
     }
 }
@@ -1393,7 +1413,7 @@ pub async fn my_trace(
     let scope = PortalDataScope::resolve(db.conn(), &user, q.workspace_id).await?;
     assert_request_owned(db.conn(), request_id, &scope).await?;
     let tenant_id = db.tenant_uuid();
-    let Json(trace) = get_trace_impl(db.conn(), tenant_id, request_id, ResponseFormat::Parsed).await?;
+    let Json(trace) = get_trace_impl(db.conn(), tenant_id, request_id, ResponseFormat::Parsed, &AuditScope::portal(&scope)).await?;
     Ok(Json(trace.for_member()))
 }
 

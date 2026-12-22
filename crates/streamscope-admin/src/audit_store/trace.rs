@@ -7,9 +7,10 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use super::scope::TurnsView;
 use super::timeline::{
     A2A_CALL_COLUMNS, A2A_CALL_JOINS, A2aCallRowForSession, RawJson, WEB_CALL_COLUMNS,
-    WebCallRowForSession,
+    WebCallRowForSession, own_session_sql, row_view_sql,
 };
 use crate::db::tenant::Scoped;
 use crate::audit_store::filters::window_sql;
@@ -151,7 +152,14 @@ pub(crate) async fn llm_meta(
 /// (`None`: no window); keep the `seq` window a function of those binds
 /// only, never of `ct.timestamp`, or the feed loses its Memoize node on
 /// (session_id, tenant_id, turn_number).
-pub(crate) fn answer_laterals(window: Option<(u32, u32)>) -> String {
+///
+/// `view` confines the children to the turns a reader is shown
+/// ([`answering_turn`]); `None`, every turn of the session. The session's next
+/// turn is chosen without it, and is the caller's to refuse: passing over a
+/// turn the reader is not shown would take the results it brought from the
+/// history of a later one.
+pub(crate) fn answer_laterals(window: Option<(u32, u32)>, view: Option<AnswerView>) -> String {
+    let kid_view = view.map(|v| format!(" AND {}", v.admits("kc.request_id", "kc.timestamp"))).unwrap_or_default();
     let (kid_window, seq_window) = match window {
         Some((lo, hi)) => (window_sql(&["kc.timestamp"], lo, hi), window_sql(&["nct.timestamp"], lo, hi)),
         None => (String::new(), String::new()),
@@ -165,7 +173,7 @@ pub(crate) fn answer_laterals(window: Option<(u32, u32)>) -> String {
                 AND kc.session_id = ct.session_id \
                 AND kc.timestamp >= ct.timestamp - interval '1 day' \
                 AND kc.added_from > 0 AND kc.added_from < kc.message_count \
-                AND NOT kc.is_baseline{kid_window} \
+                AND NOT kc.is_baseline{kid_window}{kid_view} \
               ORDER BY kc.turn_number, kc.timestamp, kc.request_id \
               LIMIT 1 \
          ) kid ON TRUE \
@@ -187,6 +195,28 @@ pub(crate) fn answer_laterals(window: Option<(u32, u32)>) -> String {
              OFFSET 0 \
          ) ans"
     )
+}
+
+/// The binds that say which answering turns a reader is shown: the session, and
+/// the first of a [`TurnsView`]'s person, user and workspaces.
+#[derive(Clone, Copy)]
+pub(crate) struct AnswerView {
+    session: u32,
+    first: u32,
+}
+
+impl AnswerView {
+    /// Whether the turn named by these columns is shown, beside a call turn
+    /// `ct`. The turn's gateway row is a scalar read, one key probe a turn: an
+    /// `EXISTS` under the `OR` may be planned as a hash of every gateway row.
+    fn admits(self, request_id: &'static str, timestamp: &'static str) -> String {
+        format!(
+            "({own} IS TRUE OR (SELECT {row} FROM gateway_audit vg \
+               WHERE vg.tenant_id = ct.tenant_id AND vg.request_id = {request_id} AND vg.timestamp = {timestamp}) IS TRUE)",
+            own = own_session_sql(self.session, self.first),
+            row = row_view_sql("vg", self.first + 1, self.first + 2),
+        )
+    }
 }
 
 /// The messages the client appended for the answering turn — where a call's
@@ -212,29 +242,38 @@ pub(crate) struct AnswerRef {
 }
 
 /// The turn answering the call turn `(request_id, timestamp)` of `session_id`
-/// at `turn_number` — `None` when the session has none after it.
+/// at `turn_number` — `None` when the session has none after it, or when the
+/// one that answered it is not a turn `view` admits.
 pub(crate) async fn answering_turn(
     conn: &mut Scoped,
     request_id: Uuid,
     timestamp: DateTime<Utc>,
     session_id: Uuid,
     turn_number: i32,
+    view: &TurnsView,
 ) -> sqlx::Result<Option<AnswerRef>> {
-    sqlx::query_as::<_, AnswerRef>(sqlx::AssertSqlSafe(&*format!(
+    let confined = (!view.is_everything()).then_some(AnswerView { session: 3, first: 5 });
+    let sql = format!(
         "SELECT ans.answer_request_id, ans.answer_timestamp, ans.answer_turn_number, ans.answer_sliced \
            FROM (SELECT current_tenant_id() AS tenant_id, $1::uuid AS request_id, \
                         $2::timestamptz AS timestamp, $3::uuid AS session_id, \
                         $4::int AS turn_number) ct \
            {laterals} \
-          WHERE ans.answer_request_id IS NOT NULL",
-        laterals = answer_laterals(None),
-    )))
-    .bind(request_id)
-    .bind(timestamp)
-    .bind(session_id)
-    .bind(turn_number)
-    .fetch_optional(&mut *conn)
-    .await
+          WHERE ans.answer_request_id IS NOT NULL{shown}",
+        laterals = answer_laterals(None, confined),
+        shown = confined
+            .map(|v| format!(" AND {}", v.admits("ans.answer_request_id", "ans.answer_timestamp")))
+            .unwrap_or_default(),
+    );
+    let mut query = sqlx::query_as::<_, AnswerRef>(sqlx::AssertSqlSafe(sql))
+        .bind(request_id)
+        .bind(timestamp)
+        .bind(session_id)
+        .bind(turn_number);
+    if confined.is_some() {
+        query = query.bind(view.person).bind(view.user).bind(&view.workspaces);
+    }
+    query.fetch_optional(&mut *conn).await
 }
 
 /// The turn that answers a call turn, resolved: its real turn number, the
@@ -257,15 +296,16 @@ pub(crate) struct NextTurn {
 }
 
 /// The turn answering the call turn `(request_id, timestamp)`
-/// ([`answering_turn`]), read by its key.
+/// ([`answering_turn`]) where `view` admits it, read by its key.
 pub(crate) async fn next_turn(
     conn: &mut Scoped,
     request_id: Uuid,
     timestamp: DateTime<Utc>,
     session_id: Uuid,
     turn_number: i32,
+    view: &TurnsView,
 ) -> sqlx::Result<Option<NextTurn>> {
-    let Some(answer) = answering_turn(&mut *conn, request_id, timestamp, session_id, turn_number).await? else {
+    let Some(answer) = answering_turn(&mut *conn, request_id, timestamp, session_id, turn_number, view).await? else {
         return Ok(None);
     };
     sqlx::query_as(

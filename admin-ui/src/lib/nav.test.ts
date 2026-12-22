@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { adminNav, breadcrumbFor, buildPortalNav, filterNavForViewer } from '#lib/nav.js';
 
 const UUID = 'e380e405-a1cb-40ac-9959-a2ff5ae15e89';

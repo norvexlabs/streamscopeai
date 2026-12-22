@@ -26,8 +26,32 @@ pub(crate) struct AuditScope {
     /// portal's) rather than a filter on a tenant-wide view: only a confined
     /// scope also confines the linked sessions its rows name.
     confined: bool,
-    /// The one workspace whose calls a session is read with ([`Self::calls_of`]).
-    calls_of: Option<Uuid>,
+    /// The one workspace a session is read with ([`Self::only_of`]).
+    only_of: Option<Uuid>,
+    /// The portal's signed-in person, whose own sessions are read whole.
+    person: Option<Uuid>,
+}
+
+/// Whose turns of one session a read returns. A session is its person's, not
+/// its workspace's: the same client session id sent through the keys of two
+/// workspaces is one session, so a reader admitted to the session is not
+/// thereby admitted to each of its turns.
+///
+/// Built by [`AuditScope::turns_view`] alone; its SQL is
+/// [`super::timeline`]'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnsView {
+    /// A person who reads every turn of a session that is their own.
+    pub(super) person: Option<Uuid>,
+    pub(super) user: Option<Uuid>,
+    pub(super) workspaces: Option<Vec<Uuid>>,
+}
+
+impl TurnsView {
+    /// Every turn of any session: the tenant-wide reader's view.
+    pub(super) fn is_everything(&self) -> bool {
+        self.user.is_none() && self.workspaces.is_none()
+    }
 }
 
 impl AuditScope {
@@ -42,7 +66,8 @@ impl AuditScope {
             workspace_ids: scope.workspace_id().map(|w| vec![w]),
             include_keyless: false,
             confined: true,
-            calls_of: None,
+            only_of: None,
+            person: scope.person(),
         }
     }
 
@@ -55,7 +80,8 @@ impl AuditScope {
             workspace_ids: parse_workspace_ids(&workspace_ids),
             include_keyless: false,
             confined: false,
-            calls_of: None,
+            only_of: None,
+            person: None,
         }
     }
 
@@ -67,21 +93,28 @@ impl AuditScope {
         self
     }
 
-    /// Read a session with the MCP, web and agent calls of `workspace` alone:
-    /// one client session id may carry calls made through the keys of several
-    /// workspaces, and what a workspace's rule sends out holds none of
-    /// another's.
-    pub(crate) fn calls_of(mut self, workspace: Uuid) -> Self {
-        self.calls_of = Some(workspace);
+    /// Read a session with the turns and the MCP, web and agent calls of
+    /// `workspace` alone: one client session id may carry requests made through
+    /// the keys of several workspaces, and what a workspace's rule sends out
+    /// holds none of another's.
+    pub(crate) fn only_of(mut self, workspace: Uuid) -> Self {
+        self.only_of = Some(workspace);
         self
     }
 
     /// The user and the workspaces a session's correlated calls must belong to.
     pub(crate) fn calls_view(&self) -> (Option<Uuid>, Option<Vec<Uuid>>) {
-        match self.calls_of {
+        match self.only_of {
             Some(workspace) => (self.linked_view().0, Some(vec![workspace])),
             None => self.linked_view(),
         }
+    }
+
+    /// Which turns of a session the reader is shown: those its correlated calls
+    /// are confined to, and every turn of a signed-in person's own session.
+    pub(crate) fn turns_view(&self) -> TurnsView {
+        let (user, workspaces) = self.calls_view();
+        TurnsView { person: self.person, user, workspaces }
     }
 
     pub(crate) fn user_id(&self) -> Option<Uuid> {
@@ -173,14 +206,39 @@ mod tests {
     }
 
     #[test]
-    fn the_calls_of_one_workspace_are_confined_to_it() {
-        let scope = AuditScope::tenant(None, None).calls_of(WS);
+    fn a_session_read_for_one_workspace_is_confined_to_it() {
+        let scope = AuditScope::tenant(None, None).only_of(WS);
         assert_eq!(scope.calls_view(), (None, Some(vec![WS])));
+        assert_eq!(scope.turns_view(), TurnsView { person: None, user: None, workspaces: Some(vec![WS]) });
+        assert!(!scope.turns_view().is_everything());
         assert_eq!(scope.linked_view(), (None, None), "its links are still named");
         // Without it, a session's calls follow the reader's view.
         assert_eq!(AuditScope::tenant(None, None).calls_view(), (None, None));
         let own = AuditScope::portal(&PortalDataScope::for_test(Some(USER), Some(WS)));
         assert_eq!(own.calls_view(), own.linked_view());
+    }
+
+    #[test]
+    fn a_tenant_wide_reader_is_shown_every_turn() {
+        assert!(AuditScope::tenant(None, None).turns_view().is_everything());
+        // Its filters narrow the rows it lists, never the session it opens.
+        assert!(AuditScope::tenant(Some(USER), Some(WorkspaceIds(vec![WS]))).turns_view().is_everything());
+    }
+
+    #[test]
+    fn a_portal_reader_is_shown_its_scopes_turns_and_a_person_their_own_sessions() {
+        // A shared workspace: its turns, and the person's own sessions whole.
+        let shared = AuditScope::portal(&PortalDataScope::for_test(None, Some(WS)).asked_by(USER));
+        assert_eq!(shared.turns_view(), TurnsView { person: Some(USER), user: None, workspaces: Some(vec![WS]) });
+        assert!(!shared.turns_view().is_everything());
+        let own = AuditScope::portal(&PortalDataScope::for_test(Some(USER), None).asked_by(USER));
+        assert_eq!(own.turns_view(), TurnsView { person: Some(USER), user: Some(USER), workspaces: None });
+        assert!(!own.turns_view().is_everything());
+        // An `ak-` key: its workspace's, also of its own account's sessions.
+        for user in [Some(USER), None] {
+            let key = AuditScope::portal(&PortalDataScope::for_test(user, Some(WS)));
+            assert_eq!(key.turns_view(), TurnsView { person: None, user, workspaces: Some(vec![WS]) });
+        }
     }
 
     #[test]

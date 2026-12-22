@@ -8,6 +8,14 @@
 {{- if and (eq .Values.adminApi.authMode "header") (not .Values.adminApi.headerAuthTrustedProxy) }}
 {{- fail "adminApi.authMode=header requires adminApi.headerAuthTrustedProxy. In header mode an X-Auth-Request-* header is accepted as proof of identity, so anything that can reach the API can sign in as any existing account — and this chart adds no authentication to the ingress. Set headerAuthTrustedProxy to the reverse proxy that authenticates your users, and put it in front of BOTH the console and api ingress hosts. That proxy MUST also discard any inbound X-Auth-Request-User/Email/Groups and X-Tenant-Slug before setting its own, or a caller supplies its own identity; unlike the VM appliance, which strips them at its own edge, nothing in this chart does that for you. For SSO without a front proxy, use authMode=standard with OIDC." }}
 {{- end }}
+{{- /* An empty list reads as "nobody" or as "everybody" depending on the reader,
+       so it is neither: the admin API makes the same refusal at boot. A value that
+       is absent (values recorded by an earlier chart) is the default. */}}
+{{- range $key := list "adminAllow" "systemAllow" }}
+{{- if and (hasKey $.Values.adminApi $key) (not (get $.Values.adminApi $key | toString | trim)) }}
+{{- fail (printf "adminApi.%s is empty. List the addresses allowed to administer (IPs and CIDR prefixes separated by commas), or leave it out to allow every address (0.0.0.0/0, ::/0)." $key) }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -22,6 +30,8 @@ data:
   HEADER_AUTH_TRUSTED_PROXY: {{ .Values.adminApi.headerAuthTrustedProxy | quote }}
   HEADER_AUTH_TENANT_SLUG: {{ .Values.adminApi.headerAuthTenantSlug | quote }}
   HEADER_AUTH_TRUST_TENANT_HEADER: {{ .Values.adminApi.headerAuthTrustTenantHeader | quote }}
+  ADMIN_ALLOW: {{ dig "adminAllow" "0.0.0.0/0, ::/0" .Values.adminApi | quote }}
+  SYSTEM_ALLOW: {{ dig "systemAllow" "0.0.0.0/0, ::/0" .Values.adminApi | quote }}
   DB_MANAGE_APP_ROLE: {{ include "streamscope.manageAppRole" . | quote }}
   # The in-memory rate limiter divides configured limits by this count so the
   # fleet enforces one aggregate limit. Tracks the admin-api upper bound

@@ -8,12 +8,11 @@
 //! - [`settings`] — [`GuardrailSettings`], the typed projection of the
 //!   `system_settings.guardrail` key, carried on
 //!   [`crate::config::TenantConfig::guardrail`].
-//! - [`classifier`] — the batch-first [`GuardrailDetector`] transport trait,
-//!   its standard-protocol adapters ([`HttpClassifier`]), windowing, and the
-//!   [`Verdict`] type.
-//! - [`discovery`] — what a classifier accepts, read from its `/info`:
-//!   [`DetectorInfo`], the [`WindowPlan`] it implies, and the positive-label
-//!   check.
+//! - `check` — the `guardrail_check` protocol the classifier extension speaks:
+//!   one request per scan, whole texts.
+//! - [`classifier`] — which detector a scan calls, the [`Verdict`] type, and the
+//!   windowed detectors: the [`GuardrailDetector`] trait, the moderations
+//!   adapter ([`HttpClassifier`]) and the cut into windows.
 //! - [`vendor`] / [`vendor_credential`] — the commercial detectors (Lakera,
 //!   Azure Prompt Shields, Model Armor, Bedrock Guardrails) and their sealed,
 //!   endpoint-bound credential.
@@ -27,9 +26,8 @@
 //! the reusable detector transport, the per-tenant configuration, and the shared
 //! fold.
 
+mod check;
 pub mod classifier;
-pub mod discovery;
-mod info_cache;
 pub mod pii;
 pub mod pii_recognizers;
 pub mod scan;
@@ -39,20 +37,19 @@ pub mod vendor;
 pub mod vendor_credential;
 
 pub use classifier::{
-    classify_texts, classify_with_shared_client, probe_classifier, windows, ClassifierProbe,
+    classify_texts, classify_with_shared_client, probe_classifier, scan_deadline, windows, ClassifierProbe,
     SampleScores,
     ClassifierConfig, GuardrailCategory, GuardrailDetector, GuardrailError, HttpClassifier,
-    BatchRead, Round, ScanResult, TokenCount, Verdict,
+    BatchRead, Round, ScanResult, Verdict, WindowPlan,
 };
 pub use pii::{
     detect_pii, redact, run_pii_enforce, run_pii_observe, PiiEnforceOutcome, PiiFinding,
     PiiObserveOutcome,
 };
 pub use scan::{
-    run_enforce, run_observe, GuardrailEnforceOutcome, GuardrailInput, GuardrailObserveOutcome,
-    GuardrailSurface, INCOMPLETE_SCAN_REASON,
+    run_enforce, run_enforce_by, run_observe, run_observe_by, GuardrailEnforceOutcome, GuardrailInput, GuardrailObserveOutcome,
+    GuardrailSurface, Withheld, INCOMPLETE_SCAN_REASON,
 };
-pub use discovery::{DetectorInfo, WindowPlan};
 pub use vendor_credential::{CredentialMiss, VendorCredential, VendorSecret, GUARDRAIL_CREDENTIAL_KEY};
 pub use settings::{
     ClassifierProtocol, GuardrailBackendSettings, GuardrailFailMode, GuardrailMode, GuardrailPolicy,

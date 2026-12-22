@@ -2,12 +2,14 @@
   import '@fontsource-variable/archivo';
   import '../app.css';
   import ToastHost from '#lib/components/ToastHost.svelte';
+  import NavigationProgress from '#lib/components/NavigationProgress.svelte';
   import HydrationGate from '#lib/components/HydrationGate.svelte';
 
   let { children } = $props();
 </script>
 
 <ToastHost />
+<NavigationProgress />
 
 <!-- Top-level shell: global toast host + page background. Authenticated chrome
      (sidebar/header) lives in the per-tenant layouts (t/[slug], portal/t/[slug]);

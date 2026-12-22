@@ -2,6 +2,8 @@ import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { cookiesAreSecure } from '#lib/server/cookie-security.js';
 import { adminFetch } from '#lib/server/admin-fetch.js';
+import { extractErrorCode } from '#lib/api-helpers.js';
+import { ADMIN_ADDRESS_REFUSED } from '#lib/oidc-login-errors.js';
 
 const ADMIN_API_URL = process.env.ADMIN_API_URL || 'http://localhost:9090';
 
@@ -9,7 +11,11 @@ export const load: PageServerLoad = async ({ params }) => {
   try {
     const res = await adminFetch(`${ADMIN_API_URL}/api/v1/invites/${params.token}`);
     if (!res.ok) {
-      return { invite: { valid: false } };
+      const body: unknown = await res.json().catch(() => null);
+      return {
+        invite: { valid: false },
+        addressRefused: extractErrorCode(body) === ADMIN_ADDRESS_REFUSED,
+      };
     }
     const invite = await res.json();
     return { invite, token: params.token };

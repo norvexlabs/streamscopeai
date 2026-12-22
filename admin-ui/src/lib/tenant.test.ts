@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import fc from 'fast-check';
-import { pthref, scopeHref, thref, untenant } from '#lib/tenant.js';
+import * as fc from 'fast-check';
+import { homeOf, pthref, scopeHref, thref, untenant } from '#lib/tenant.js';
 
 /**
  * The tenant scopers are canonicalisers over a path, and the path decides
@@ -181,5 +181,18 @@ describe('scopeHref', () => {
 		// Cross-tenant links are rare but legitimate (super-admin drill-down),
 		// and re-scoping one would silently retarget it at the current tenant.
 		expect(scopeHref('acme', '/t/acme/audit', '/t/globex/audit')).toBe('/t/globex/audit');
+	});
+});
+
+describe('homeOf', () => {
+	it('keeps an unknown address in its own plane and tenant', () => {
+		expect(homeOf('/t/acme/nope/deeper')).toBe('/t/acme/');
+		expect(homeOf('/t/acme')).toBe('/t/acme/');
+		expect(homeOf('/portal/t/acme/nope')).toBe('/portal/t/acme/');
+	});
+
+	it('is the root for an address outside every tenant', () => {
+		for (const p of ['/', '/nope', '/t', '/t/', '/portal/t/', '/portal/nope', '/x/t/acme/y', '//evil.example/t/acme'])
+			expect(homeOf(p)).toBe('/');
 	});
 });

@@ -132,7 +132,7 @@
         <span class="inline-block transition-transform {expanded ? 'rotate-90' : ''}">&#9654;</span>
         <span class="font-semibold uppercase tracking-wider text-[10px]">{m.event_response()}</span>
         {#if stripped && providerResponse}
-          {@const s = providerResponse as { stripped: true; size_bytes: number; reason: string }}
+          {const s = $derived(providerResponse as { stripped: true; size_bytes: number; reason: string })}
           <span
             class="ml-2 inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-medium border bg-(--warning)/10 border-(--warning)/30 text-(--warning)"
             title={m.event_provider_response_stripped_tooltip()}
@@ -148,7 +148,7 @@
 
       {#if expanded}
         {#if stripped && providerResponse}
-          {@const s = providerResponse as { stripped: true; size_bytes: number; reason: string }}
+          {const s = $derived(providerResponse as { stripped: true; size_bytes: number; reason: string })}
           <div class="px-4 py-3 bg-(--warning)/10 border-t border-(--warning)/30 text-[11px] text-(--text-primary)">
             <span class="font-semibold text-(--warning)">{m.event_response_oversized()}</span>
             <span class="text-(--text-secondary)">
@@ -168,16 +168,16 @@
              a fetch that ran the chain. Mirrors the per-tool result table
              pattern from ToolResultEvent. -->
         {#if row.url_results}
-          {@const verdicts = Array.isArray(row.url_results) ? row.url_results : []}
+          {const verdicts = $derived(Array.isArray(row.url_results) ? row.url_results : [])}
           {#if verdicts.length > 0}
             <div class="px-4 py-3 border-t border-(--border) space-y-1">
               <span class="block text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">
                 {m.event_url_filter_verdicts({ count: verdicts.length })}
               </span>
               {#each verdicts as v}
-                {@const verdict = (v as { verdict?: string }).verdict ?? 'unknown'}
-                {@const url = (v as { url?: string }).url ?? ''}
-                {@const reason = (v as { reason?: string | null }).reason ?? null}
+                {const verdict = $derived((v as { verdict?: string }).verdict ?? 'unknown')}
+                {const url = $derived((v as { url?: string }).url ?? '')}
+                {const reason = $derived((v as { reason?: string | null }).reason ?? null)}
                 <div class="flex items-start gap-2 text-[11px]">
                   <span
                     class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[9px] font-medium uppercase {verdict === 'allow' ? 'bg-(--success)/10 text-(--success) border border-(--success)/30' : 'bg-(--error)/10 text-(--error) border border-(--error)/30'}"

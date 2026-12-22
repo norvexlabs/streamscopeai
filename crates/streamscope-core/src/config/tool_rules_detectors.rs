@@ -77,6 +77,13 @@ pub const DETECTORS: &[DetectorInfo] = &[
                   its issuer's format and its length, so prose naming a key format is left alone.",
     },
     DetectorInfo {
+        name: "is_destructive_command",
+        label: "Destructive command",
+        summary: "Deleting a root, a system folder, a home or a folder directly in it, or the whole \
+                  current folder; writing onto a disk; formatting or shredding; opening the system \
+                  or a home's keys to everyone. A deeper path is cleanup and is left alone.",
+    },
+    DetectorInfo {
         name: "is_destructive_sql",
         label: "Destructive SQL",
         summary: "Dropping a schema object, truncating a table, or a DELETE / UPDATE with no \
@@ -144,6 +151,7 @@ pub fn detect(name: &str, value: &str) -> Option<bool> {
         "is_confusable_text" => Some(is_confusable_text(value)),
         "is_container_escape" => Some(is_container_escape(value)),
         "is_credential_exfil" => Some(is_credential_exfil(value)),
+        "is_destructive_command" => Some(is_destructive_command(value)),
         "is_destructive_sql" => Some(is_destructive_sql(value)),
         "is_double_encoded_url" => Some(is_double_encoded_url(value)),
         "is_imds_request" => Some(is_imds_request(value)),
@@ -807,6 +815,668 @@ fn argv_is_install(argv: &[&str]) -> bool {
     })
 }
 
+// ─── is_destructive_command ───────────────────────────────────────────────
+
+/// Top-level folders of the system: deleting one of their first-level folders
+/// (`/usr/lib`, `/etc/ssh`, `/var/lib`) breaks the machine.
+const SYSTEM_FOLDERS: &[&str] = &[
+    "applications", "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "library", "private",
+    "proc", "sbin", "snap", "sys", "system", "usr", "var",
+];
+
+/// Second-level system folders whose own folders are the system too
+/// (`/usr/local/bin`, `/var/lib/docker`).
+const DEEP_SYSTEM_FOLDERS: &[(&str, &str)] = &[("usr", "lib"), ("usr", "lib64"), ("usr", "libexec"), ("var", "lib")];
+
+/// `/usr/local`'s own system folders; any other folder in it is one package's
+/// (`/usr/local/go`, `/usr/local/aws-cli`).
+const LOCAL_SYSTEM_FOLDERS: &[&str] = &["bin", "etc", "include", "lib", "lib64", "sbin", "share"];
+
+/// A home's folders whose loss or exposure cannot be undone.
+const KEY_HOME_FOLDERS: &[&str] = &[".aws", ".config", ".docker", ".gnupg", ".kube", ".password-store", ".ssh"];
+
+/// Whether a name stands for everything in the folder it is in: glob
+/// characters and dots only, with a wildcard (`*`, `.*`, `.[^.]*`, `.??*`,
+/// `**`, `{*,.*}`).
+fn is_whole_folder_glob(name: &str) -> bool {
+    name.contains(['*', '?']) && name.chars().all(|c| "*?[]^!.{},".contains(c))
+}
+
+/// Folders whose content is a cache or scratch: emptying them loses nothing
+/// (`rm -rf /tmp/*`, a Dockerfile's cleanup).
+const SCRATCH_FOLDERS: &[&[&str]] = &[&["tmp"], &["var", "tmp"], &["var", "cache"], &["dev", "shm"], &["library", "caches"]];
+
+/// A home's folders that hold caches, or a tool its installer puts back
+/// (`rm -rf ~/miniconda3` is how conda is uninstalled): deleting one loses no
+/// one's data. The data and key folders (`.local`, `.config`, `.ssh`) are not
+/// among them.
+const HOME_CACHE_FOLDERS: &[&str] = &[
+    ".bun", ".cache", ".cargo", ".ccache", ".cocoapods", ".conda", ".deno", ".gradle", ".m2", ".node-gyp", ".npm", ".nuget",
+    ".nvm", ".oh-my-zsh", ".pnpm-store", ".pyenv", ".rbenv", ".rustup", ".sdkman", ".volta", ".vscode-server", ".yarn",
+    "anaconda3", "miniconda3",
+];
+
+/// Folders under `/dev` that hold no disk: a write there loses nothing.
+const NON_DISK_DEV_FOLDERS: &[&str] =
+    &["bus", "char", "cpu", "dri", "fd", "hugepages", "input", "mqueue", "net", "pts", "serial", "shm", "snd", "tcp", "udp", "usb", "v4l"];
+
+/// Device names of a disk, a partition or a volume (Linux, macOS, FreeBSD).
+const DISK_DEVICE_PREFIXES: &[&str] = &[
+    "ada", "da", "disk", "dm-", "hd", "loop", "md", "mfid", "mmcblk", "nbd", "nda", "nvd", "nvme", "rbd", "rdisk", "sd", "sr",
+    "vd", "vtbd", "wd", "xvd", "zd",
+];
+
+/// Whether a `chmod` mode lets everyone write: an octal mode whose last digit
+/// grants write (`777`, `666`, `1777`), or a symbolic clause giving `o` or `a`
+/// write (`o+w`, `a+rwx`, `ugo=rw`).
+fn mode_lets_everyone_write(mode: &str) -> bool {
+    if !mode.is_empty() && mode.len() <= 4 && mode.chars().all(|c| ('0'..='7').contains(&c)) {
+        return mode.chars().last().and_then(|c| c.to_digit(8)).is_some_and(|others| others & 2 != 0);
+    }
+    mode.split(',').any(|clause| {
+        let Some(op_at) = clause.find(['+', '=']) else {
+            return false;
+        };
+        let (who, perms) = clause.split_at(op_at);
+        who.contains(['o', 'a']) && perms.contains('w')
+    })
+}
+
+/// A command that destroys what cannot be got back, or opens it to everyone:
+/// `rm -r` of a root, a system folder or a folder in one, a home or a folder
+/// directly in it, or the whole current or parent folder; `dd` or a
+/// redirection onto a disk; `mkfs`, `wipefs`, `newfs`; `shred`; `chmod 777` of
+/// `/`, a system folder itself, a home, its key folders or a credential file.
+///
+/// Each candidate command [`crate::config::tool_rules_normalize::shell_argv`]
+/// finds is read (a chain, a wrapper, a `bash -c` script), its head past
+/// keywords, assignments and the commands that run another one ([`RUNNERS`]:
+/// `sudo`, `ssh <host>`, `docker exec <ctr>`, …), and each operand is judged as
+/// a path by where it is and how deep: deeper is cleanup (`rm -rf /tmp/build`,
+/// `rm -rf ~/.cache/pip`, `rm -rf .git`). Flags count wherever they stand, and
+/// a redirection is no operand. The normaliser drops quotes, so a quoted path
+/// with a space arrives as several words, each judged alone:
+/// `"$HOME/My Projects/build"` reads as `$HOME/My` and blocks — of the two
+/// readings, the one that keeps a target.
+pub fn is_destructive_command(value: &str) -> bool {
+    // A newline ends a command; collapsing it to a space would join two.
+    let spaced = collapse_whitespace(&value.replace('\n', " ; "));
+    // A literal `cd` into a subfolder carries to the statements after it:
+    // `cd build && rm -rf *` empties `build`, not the folder it started in.
+    let mut folder: Option<String> = None;
+    for statement in spaced.split(|c: char| ";|&".contains(c)) {
+        let candidates = crate::config::tool_rules_normalize::shell_argv(statement);
+        if candidates.iter().any(|argv| argv_is_destructive(argv, folder.as_deref())) {
+            return true;
+        }
+        if let Some(first) = candidates.first() {
+            folder = folder_after(first, folder);
+        }
+    }
+    redirects_onto_a_disk(&spaced)
+}
+
+/// The subfolder of the starting folder the commands are in after `argv`:
+/// changed by a `cd` to a plain relative folder (`cd build`, `cd web/dist`),
+/// forgotten after any other `cd` (`cd ..`, `cd ~`, `cd /srv`, `cd $DIR`),
+/// kept by any other command.
+fn folder_after(argv: &[&str], current: Option<String>) -> Option<String> {
+    if argv.first().is_none_or(|head| command_name(head) != "cd") {
+        return current;
+    }
+    let [_, dir] = argv else {
+        return None;
+    };
+    let dir = dir.trim_matches(|c| matches!(c, '"' | '\''));
+    let parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    let plain = !dir.starts_with(['/', '~', '$', '-', '\\'])
+        && windows_drive(dir).is_none()
+        && !parts.is_empty()
+        && !parts.contains(&"..");
+    if !plain {
+        return None;
+    }
+    let dir = parts.join("/");
+    Some(match current {
+        Some(current) => format!("{current}/{dir}"),
+        None => dir,
+    })
+}
+
+/// `operand` as reached from `folder`, the subfolder the command runs in: a
+/// relative path is joined to it.
+fn in_folder(folder: Option<&str>, operand: &str) -> String {
+    let path = operand.trim_matches(|c| matches!(c, '"' | '\''));
+    match folder {
+        Some(folder) if !path.starts_with(['/', '~', '$', '\\']) && windows_drive(path).is_none() => {
+            format!("{folder}/{path}")
+        }
+        _ => operand.to_string(),
+    }
+}
+
+/// Words that stand before a command without being it: a compound command's
+/// keywords and openers. An assignment (`FOO=1 rm …`) may stand there too.
+const COMMAND_KEYWORDS: &[&str] = &["!", "(", "do", "elif", "else", "if", "then", "time", "until", "while", "{"];
+
+/// A command that runs the command after it: its flags taking a value, the
+/// subcommand that makes it run one (`docker exec`), and the operands it reads
+/// before the command (`ssh <host>`, `chroot <dir>`, `docker exec <ctr>`).
+struct Runner {
+    name: &'static str,
+    /// Words, one of which must come first (after the runner's flags), for it
+    /// to run a command; empty when it always does.
+    subcommands: &'static [&'static [&'static str]],
+    value_flags: &'static [&'static str],
+    operands: usize,
+}
+
+/// The runners. A flag not listed takes no value; a `--` ends the flags.
+const RUNNERS: &[Runner] = &[
+    Runner { name: "builtin", subcommands: &[], value_flags: &[], operands: 0 },
+    Runner { name: "caffeinate", subcommands: &[], value_flags: &["-t", "-w"], operands: 0 },
+    Runner { name: "chroot", subcommands: &[], value_flags: &["--groups", "--userspec"], operands: 1 },
+    Runner { name: "chrt", subcommands: &[], value_flags: &["-T", "-P", "-D"], operands: 1 },
+    Runner { name: "command", subcommands: &[], value_flags: &[], operands: 0 },
+    Runner {
+        name: "docker",
+        subcommands: &[&["exec"], &["container", "exec"], &["compose", "exec"], &["compose", "run"]],
+        value_flags: &["-H", "-e", "-u", "-w", "--context", "--detach-keys", "--env", "--env-file", "--host", "--user", "--workdir", "-f", "--file", "-p", "--project-name"],
+        operands: 1,
+    },
+    Runner {
+        name: "docker-compose",
+        subcommands: &[&["exec"], &["run"]],
+        value_flags: &["-e", "-u", "-w", "-f", "-p", "--env", "--file", "--project-name", "--user", "--workdir"],
+        operands: 1,
+    },
+    Runner { name: "doas", subcommands: &[], value_flags: &["-C", "-a", "-u"], operands: 0 },
+    Runner { name: "env", subcommands: &[], value_flags: &["-C", "-S", "-u", "--chdir", "--split-string", "--unset"], operands: 0 },
+    Runner { name: "eval", subcommands: &[], value_flags: &[], operands: 0 },
+    Runner { name: "exec", subcommands: &[], value_flags: &["-a"], operands: 0 },
+    Runner { name: "flock", subcommands: &[], value_flags: &["-E", "-w", "--conflict-exit-code", "--timeout", "--wait"], operands: 1 },
+    Runner { name: "incus", subcommands: &[&["exec"]], value_flags: &["--cwd", "--env", "--group", "--user"], operands: 1 },
+    Runner { name: "ionice", subcommands: &[], value_flags: &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"], operands: 0 },
+    Runner {
+        name: "kubectl",
+        subcommands: &[&["exec"]],
+        value_flags: &["-c", "-n", "--container", "--context", "--kubeconfig", "--namespace"],
+        operands: 1,
+    },
+    Runner { name: "lxc", subcommands: &[&["exec"]], value_flags: &["--cwd", "--env", "--group", "--user"], operands: 1 },
+    Runner { name: "multipass", subcommands: &[&["exec"]], value_flags: &["-d", "--working-directory"], operands: 1 },
+    Runner {
+        name: "nerdctl",
+        subcommands: &[&["exec"], &["container", "exec"], &["compose", "exec"]],
+        value_flags: &["-e", "-u", "-w", "--env", "--user", "--workdir"],
+        operands: 1,
+    },
+    Runner { name: "nice", subcommands: &[], value_flags: &["-n", "--adjustment"], operands: 0 },
+    Runner { name: "nohup", subcommands: &[], value_flags: &[], operands: 0 },
+    Runner { name: "numactl", subcommands: &[], value_flags: &["-C", "-N", "-m", "-p", "-i"], operands: 0 },
+    Runner { name: "pkexec", subcommands: &[], value_flags: &["--user"], operands: 0 },
+    Runner {
+        name: "podman",
+        subcommands: &[&["exec"], &["container", "exec"], &["compose", "exec"]],
+        value_flags: &["-e", "-u", "-w", "--env", "--user", "--workdir"],
+        operands: 1,
+    },
+    Runner { name: "runuser", subcommands: &[], value_flags: &["-g", "-G", "-u", "--group", "--user"], operands: 0 },
+    Runner { name: "setsid", subcommands: &[], value_flags: &[], operands: 0 },
+    Runner {
+        name: "ssh",
+        subcommands: &[],
+        value_flags: &["-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"],
+        operands: 1,
+    },
+    Runner { name: "stdbuf", subcommands: &[], value_flags: &["-e", "-i", "-o"], operands: 0 },
+    Runner { name: "strace", subcommands: &[], value_flags: &["-e", "-o", "-p", "-s", "-u"], operands: 0 },
+    Runner {
+        name: "sudo",
+        subcommands: &[],
+        value_flags: &["-C", "-D", "-R", "-T", "-U", "-g", "-h", "-p", "-r", "-t", "-u", "--chdir", "--group", "--user"],
+        operands: 0,
+    },
+    Runner { name: "systemd-run", subcommands: &[], value_flags: &["-E", "-p", "--property", "--setenv", "--unit", "-u"], operands: 0 },
+    Runner { name: "taskset", subcommands: &[], value_flags: &["-c", "--cpu-list", "-p"], operands: 0 },
+    Runner { name: "timeout", subcommands: &[], value_flags: &["-k", "-s", "--kill-after", "--signal"], operands: 1 },
+    Runner { name: "unbuffer", subcommands: &[], value_flags: &[], operands: 0 },
+    Runner { name: "xargs", subcommands: &[], value_flags: &["-E", "-I", "-L", "-P", "-a", "-d", "-n", "-s"], operands: 0 },
+];
+
+/// Words read after an embedded command's start (a substitution, `-exec`, a
+/// shell's `-c`): many of them stay linear.
+const EMBEDDED_WORDS: usize = 32;
+
+/// Words a command's head is looked for in.
+const HEAD_WORDS_READ: usize = 64;
+
+/// `find`'s options that run the command after them for each file.
+const FIND_EXEC_FLAGS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
+
+/// Whether a word is a shell's `-c`, alone or in a cluster (`-lc`, `-ec`).
+fn is_dash_c_cluster(word: &str) -> bool {
+    word.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphabetic()) && f.contains('c'))
+}
+
+/// Whether one candidate command destroys something: the command it runs, read
+/// past keywords, assignments and runners ([`runs_destructive`]), or one it
+/// runs inside its words — a substitution wherever it opens
+/// (`echo $( rm -rf ~ )`), the command `find -exec` runs, and a shell's or
+/// `su`'s `-c` script.
+fn argv_is_destructive(argv: &[&str], folder: Option<&str>) -> bool {
+    let embedded = argv.iter().enumerate().any(|(idx, word)| {
+        let rest = argv.get(idx + 1..).unwrap_or_default();
+        let rest = rest.get(..rest.len().min(EMBEDDED_WORDS)).unwrap_or_default();
+        if let Some(at) = ["$(", "<(", ">(", "`"].iter().filter_map(|o| word.find(o).map(|i| i + o.len())).min() {
+            let named = word.get(at..).unwrap_or_default().trim_end_matches([')', '`']);
+            // `$(rm` names the command in the word; `$( rm` in the next.
+            return if named.is_empty() {
+                runs_destructive(rest, folder)
+            } else {
+                let mut tail = vec![named];
+                tail.extend_from_slice(rest);
+                runs_destructive(&tail, folder)
+            };
+        }
+        // A shell or `su` a few words before (`su - root -c …`, `bash -x -c …`).
+        let after_shell = argv.get(idx.saturating_sub(4)..idx).unwrap_or_default().iter().any(|w| {
+            let name = command_name(w);
+            SHELL_INTERPRETERS.contains(&name.as_str()) || name == "su"
+        });
+        (FIND_EXEC_FLAGS.contains(word) || (is_dash_c_cluster(word) && after_shell)) && runs_destructive(rest, folder)
+    });
+    embedded || runs_destructive(argv, folder)
+}
+
+/// Whether the command these words run destroys something. The head is read
+/// past keywords, assignments and each runner with its flags, their values,
+/// its subcommand and its operands; a word that is none of these is the
+/// command, and only it is judged.
+fn runs_destructive(words: &[&str], folder: Option<&str>) -> bool {
+    let mut idx = 0;
+    for _ in 0..HEAD_WORDS_READ {
+        let Some(word) = words.get(idx) else {
+            return false;
+        };
+        let name = command_name(word);
+        if COMMAND_KEYWORDS.contains(word) || COMMAND_KEYWORDS.contains(&name.as_str()) || is_assignment(word) {
+            idx += 1;
+            continue;
+        }
+        let Some(runner) = RUNNERS.iter().find(|r| r.name == name) else {
+            return command_is_destructive(&name, words.get(idx + 1..).unwrap_or_default(), folder);
+        };
+        match runner_command_at(runner, words, idx + 1) {
+            // `runner_command_at` answers at or past `idx + 1`: the walk
+            // always moves forward.
+            Some(next) => idx = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Where the command a runner runs starts: past the runner's flags (and the
+/// values its listed flags take), its subcommand and its operands. `None` when
+/// the words are not the runner running a command (`docker ps`).
+fn runner_command_at(runner: &Runner, words: &[&str], from: usize) -> Option<usize> {
+    let mut idx = skip_flags(runner, words, from);
+    if !runner.subcommands.is_empty() {
+        let found = runner.subcommands.iter().find(|sub| {
+            sub.iter().enumerate().all(|(k, part)| words.get(idx + k).is_some_and(|w| w.eq_ignore_ascii_case(part)))
+        })?;
+        idx = skip_flags(runner, words, idx + found.len());
+    }
+    for _ in 0..runner.operands {
+        words.get(idx)?;
+        idx = skip_flags(runner, words, idx + 1);
+    }
+    Some(idx)
+}
+
+/// The index of the first word from `from` that is no flag of the runner nor
+/// a value its flag takes; a `--` is skipped and ends the flags.
+fn skip_flags(runner: &Runner, words: &[&str], from: usize) -> usize {
+    let mut idx = from;
+    for _ in 0..words.len() {
+        let Some(word) = words.get(idx) else {
+            break;
+        };
+        if *word == "--" {
+            return idx + 1;
+        }
+        if word.len() < 2 || !word.starts_with('-') {
+            break;
+        }
+        let takes_value = !word.contains('=') && runner.value_flags.contains(word);
+        idx += if takes_value { 2 } else { 1 };
+    }
+    idx
+}
+
+/// The command a word names: after an opener or a quote glued to it (`(rm`,
+/// `` `rm ``, `$(rm`, `x=$(rm`, `'rm`), by its base name, in lowercase.
+fn command_name(word: &str) -> String {
+    let unopened = word.rsplit(['(', '`', '{']).next().unwrap_or(word).trim_start_matches(['"', '\'', '\\']);
+    unopened.rsplit('/').next().unwrap_or(unopened).to_ascii_lowercase()
+}
+
+/// Whether a word is an environment assignment (`NAME=value`).
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether the command `name`, given the words after it, destroys something.
+fn command_is_destructive(name: &str, rest: &[&str], folder: Option<&str>) -> bool {
+    let (flags, operands) = flags_and_operands(rest);
+    let has_flag = |short: char, long: &str| {
+        flags.iter().any(|f| *f == long || f.starts_with(&format!("{long}=")) || (!f.starts_with("--") && f.contains(short)))
+    };
+    match name {
+        "rm" => {
+            let recursive = flags.iter().any(|f| *f == "--recursive" || (!f.starts_with("--") && f.contains(['r', 'R'])));
+            recursive && operands.iter().any(|o| path_is_destroyed(&in_folder(folder, o)))
+        }
+        "chmod" => operands.split_first().is_some_and(|(mode, targets)| {
+            // Recursively, a system folder's own folders are the system too.
+            let judge: fn(&str) -> bool = if has_flag('R', "--recursive") { path_is_exposed_recursively } else { path_is_exposed };
+            mode_lets_everyone_write(&mode.to_ascii_lowercase()) && targets.iter().any(|t| judge(&in_folder(folder, t)))
+        }),
+        "dd" => rest.iter().any(|w| w.strip_prefix("of=").is_some_and(formats_a_disk)),
+        "shred" => !operands.is_empty(),
+        // Without `-a` or `-o`, wipefs only lists what it finds; `-n` writes nothing.
+        "wipefs" => {
+            (has_flag('a', "--all") || has_flag('o', "--offset"))
+                && !has_flag('n', "--no-act")
+                && operands.iter().any(|o| formats_a_disk(o))
+        }
+        // The device is the last operand (a label or a size a flag takes may
+        // come before it); a dry run (`-n` for ext, `-N` for xfs and newfs)
+        // writes nothing; an image file loses nothing.
+        _ if name == "newfs" || name == "mke2fs" || name.starts_with("mkfs") => {
+            let ext = name == "mke2fs" || name.starts_with("mkfs.ext");
+            let dry_run = flags.iter().any(|f| !f.starts_with("--") && (f.contains('N') || (ext && f.contains('n'))));
+            !dry_run && operands.last().is_some_and(|o| formats_a_disk(o))
+        }
+        _ => false,
+    }
+}
+
+/// A command's flags and its operands. `--` ends the flags; a redirection and
+/// the file it names are neither.
+fn flags_and_operands<'s>(words: &[&'s str]) -> (Vec<&'s str>, Vec<&'s str>) {
+    let mut flags = Vec::new();
+    let mut operands = Vec::new();
+    let mut options_ended = false;
+    let mut skip_next = false;
+    for word in words {
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
+        if let Some((named, _)) = redirection(word) {
+            skip_next = matches!(named, Redirection::NextWord);
+            continue;
+        }
+        if !options_ended && *word == "--" {
+            options_ended = true;
+        } else if !options_ended && word.len() > 1 && word.starts_with('-') {
+            flags.push(*word);
+        } else {
+            operands.push(*word);
+        }
+    }
+    (flags, operands)
+}
+
+/// What a redirection word names.
+enum Redirection<'s> {
+    /// A copy of a descriptor (`>&2`, `2>&1`): no file.
+    Copy,
+    /// The file is the next word (`>`, `2>`).
+    NextWord,
+    /// The file is in the word (`>out.log`, `2>/dev/null`).
+    File(&'s str),
+}
+
+/// If `word` is a redirection (`>f`, `2>`, `>>f`, `&>f`, `<f`, `2>&1`), what it
+/// names, and whether it writes.
+fn redirection(word: &str) -> Option<(Redirection<'_>, bool)> {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = rest.strip_prefix('&').filter(|r| r.starts_with('>')).unwrap_or(rest);
+    let writes = rest.starts_with('>');
+    let after = [">>", ">|", ">", "<<<", "<<", "<"].iter().find_map(|op| rest.strip_prefix(op))?;
+    let named = if after.starts_with('&') {
+        Redirection::Copy
+    } else if after.is_empty() {
+        Redirection::NextWord
+    } else {
+        Redirection::File(after)
+    };
+    Some((named, writes))
+}
+
+/// Where a path starts.
+#[derive(Clone, Copy, PartialEq)]
+enum Anchor {
+    Root,
+    Home,
+    Cwd,
+}
+
+/// A path as `rm` and `chmod` would reach it: where it starts, its folders
+/// after `.` and `..` are applied, whether a `..` climbed out of the start,
+/// and whether it ends in a glob standing for everything in its folder.
+/// `None` for a path starting with a variable other than `$HOME`: where it
+/// points is unknown.
+struct ReadPath {
+    anchor: Anchor,
+    folders: Vec<String>,
+    climbed_out: bool,
+}
+
+fn read_path(raw: &str) -> Option<ReadPath> {
+    // Quotes an argv kept, and the closer of a substitution glued to it.
+    let path = raw.trim_matches(|c| matches!(c, '"' | '\'' | '\\')).trim_end_matches([')', '`', ';']);
+    // A word of quotes or punctuation only names no path.
+    if path.is_empty() {
+        return None;
+    }
+    let (anchor, rest) = if let Some(rest) = path.strip_prefix('~') {
+        // `~`, `~/x`, `~dana`, `~dana/x`.
+        (Anchor::Home, rest.split_once('/').map_or("", |(_, r)| r))
+    } else if let Some(rest) = path.strip_prefix("${HOME}").or_else(|| path.strip_prefix("$HOME")) {
+        if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        (Anchor::Home, rest)
+    } else if path.starts_with('$') {
+        return None;
+    } else if let Some(rest) = path.strip_prefix('/') {
+        (Anchor::Root, rest)
+    } else if let Some((drive, rest)) = windows_drive(path) {
+        // `C:/Users/dana` is `/c/Users/dana`.
+        return read_path(&format!("/{drive}/{rest}"));
+    } else {
+        (Anchor::Cwd, path)
+    };
+    let mut folders: Vec<String> = Vec::new();
+    let mut climbed_out = false;
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if folders.pop().is_none() {
+                    climbed_out = true;
+                }
+            }
+            name => folders.push(name.to_ascii_lowercase()),
+        }
+    }
+    let mut read = ReadPath { anchor, folders, climbed_out };
+    if read.anchor == Anchor::Root {
+        read = home_under_root(read);
+    }
+    Some(read)
+}
+
+/// A Windows drive path (`C:/x`, `C:\\x`, `C:`): its drive letter and the rest.
+fn windows_drive(path: &str) -> Option<(char, String)> {
+    let mut chars = path.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    let rest = chars.as_str().strip_prefix(':')?;
+    let rest = rest.replace('\\', "/");
+    (rest.is_empty() || rest.starts_with('/')).then(|| (drive.to_ascii_lowercase(), rest.trim_start_matches('/').to_string()))
+}
+
+/// A path under `/` that is a home — `/home/dana`, `/Users/dana`, `/root`,
+/// `/var/root`, a Windows home (`/c/Users/dana`, `/mnt/c/Users/dana`) — read
+/// from that home.
+fn home_under_root(path: ReadPath) -> ReadPath {
+    let f: Vec<&str> = path.folders.iter().map(String::as_str).collect();
+    let is_drive = |s: &str| s.len() == 1 && s.chars().all(|c| c.is_ascii_alphabetic());
+    let home_len = match f.as_slice() {
+        ["home" | "users", _, ..] => 2,
+        ["root", ..] => 1,
+        ["var", "root", ..] => 2,
+        [d, "users", _, ..] if is_drive(d) => 3,
+        ["mnt" | "cygdrive", d, "users", _, ..] if is_drive(d) => 4,
+        _ => return path,
+    };
+    ReadPath { anchor: Anchor::Home, folders: path.folders.get(home_len..).unwrap_or_default().to_vec(), climbed_out: false }
+}
+
+/// `path` with a final whole-folder glob (`*`, `.*`) taken as the folder it
+/// empties, and whether it had one.
+fn without_whole_folder_glob(mut path: ReadPath) -> (ReadPath, bool) {
+    let emptied = path.folders.last().is_some_and(|f| is_whole_folder_glob(f));
+    if emptied {
+        path.folders.pop();
+    }
+    (path, emptied)
+}
+
+/// Whether removing `raw` recursively destroys a root, a system folder or one
+/// of its folders, a home or a folder directly in it, or the whole current or
+/// parent folder.
+fn path_is_destroyed(raw: &str) -> bool {
+    let Some((mut path, emptied)) = read_path(raw).map(without_whole_folder_glob) else {
+        return false;
+    };
+    // A glob naming some files (`*.log`, `.zcompdump*`) deletes files in its
+    // folder, not the folder — unless that folder is the system's programs
+    // (`/usr/lib/*.so`, `/bin/*`).
+    if path.folders.last().is_some_and(|name| name.contains(['*', '?'])) {
+        path.folders.pop();
+        let f: Vec<&str> = path.folders.iter().map(String::as_str).collect();
+        return path.anchor == Anchor::Root
+            && matches!(f.as_slice(), [] | ["bin" | "sbin" | "lib" | "lib32" | "lib64" | "boot" | "usr"] | ["usr", "bin" | "sbin" | "lib" | "lib64"]);
+    }
+    let f: Vec<&str> = path.folders.iter().map(String::as_str).collect();
+    match path.anchor {
+        Anchor::Home => {
+            path.climbed_out
+                || f.is_empty()
+                || (f.len() == 1 && !f.first().is_some_and(|name| HOME_CACHE_FOLDERS.contains(name)))
+        }
+        Anchor::Cwd => f.is_empty(),
+        Anchor::Root if emptied && SCRATCH_FOLDERS.contains(&f.as_slice()) => false,
+        Anchor::Root => match f.as_slice() {
+            [] | [_] => true,
+            // A cache the system rebuilds (the filesystem standard's `/var/cache`),
+            // and one application's bundle (`/Applications/Docker.app`).
+            ["var", "tmp" | "cache"] | ["library", "caches"] | ["applications", _] => false,
+            // A mounted disk's root: `/mnt/x`, `/Volumes/x`, `/media/dana/usb`, `/run/media/dana/usb`.
+            ["media", _, _] | ["run", "media", _, _] => true,
+            [top, _] => SYSTEM_FOLDERS.contains(top) || top.len() == 1 || matches!(*top, "mnt" | "media" | "cygdrive" | "volumes"),
+            ["usr", "local", third] => LOCAL_SYSTEM_FOLDERS.contains(third),
+            [top, second, _] => DEEP_SYSTEM_FOLDERS.contains(&(*top, *second)),
+            _ => false,
+        },
+    }
+}
+
+/// Whether opening `raw` to everyone exposes the system or a home: `/`, a
+/// system folder itself, a home or its key folders, the container daemon's
+/// socket, or a credential file.
+fn path_is_exposed(raw: &str) -> bool {
+    let Some((path, _)) = read_path(raw).map(without_whole_folder_glob) else {
+        return false;
+    };
+    let f: Vec<&str> = path.folders.iter().map(String::as_str).collect();
+    match path.anchor {
+        Anchor::Home => f.first().is_none_or(|first| KEY_HOME_FOLDERS.contains(first)),
+        Anchor::Cwd => false,
+        Anchor::Root => match f.as_slice() {
+            [] => true,
+            [top] => SYSTEM_FOLDERS.contains(top) || matches!(*top, "home" | "users" | "root"),
+            ["run", "docker.sock"] | ["var", "run", "docker.sock"] => true,
+            ["etc", file, ..] => ["sudoers", "shadow", "gshadow", "passwd", "master.passwd"].iter().any(|c| file.starts_with(c)),
+            _ => false,
+        },
+    }
+}
+
+/// Whether opening `raw` and everything in it to everyone exposes the system
+/// or a home: what [`path_is_exposed`] names, and a system folder's own folders
+/// (`chmod -R 777 /etc/ssh`, `/usr/local/bin`) — not an application's own
+/// top-level folder (`/app`, `/data`).
+fn path_is_exposed_recursively(raw: &str) -> bool {
+    if path_is_exposed(raw) {
+        return true;
+    }
+    let Some((path, _)) = read_path(raw).map(without_whole_folder_glob) else {
+        return false;
+    };
+    let f: Vec<&str> = path.folders.iter().map(String::as_str).collect();
+    path.anchor == Anchor::Root
+        && match f.as_slice() {
+            ["var", "tmp" | "cache"] | ["applications", _] => false,
+            [top, _] => SYSTEM_FOLDERS.contains(top),
+            ["usr", "local", third] => LOCAL_SYSTEM_FOLDERS.contains(third),
+            [top, second, _] => DEEP_SYSTEM_FOLDERS.contains(&(*top, *second)),
+            _ => false,
+        }
+}
+
+/// Whether a path is a disk, a partition or a volume under `/dev`: a device
+/// name (a disk prefix and more, `/dev/sda`), a folder of volumes
+/// (`/dev/mapper/x`, `/dev/vg/lv`), or a name a variable gives
+/// (`/dev/$DISK`), which in a script is a disk.
+fn is_disk_device(raw: &str) -> bool {
+    let path = raw.trim_matches(|c| matches!(c, '"' | '\''));
+    let Some(device) = path.strip_prefix("/dev/") else {
+        return false;
+    };
+    match device.split_once('/') {
+        Some((folder, _)) => !NON_DISK_DEV_FOLDERS.contains(&folder),
+        None => {
+            device.starts_with('$')
+                || DISK_DEVICE_PREFIXES.iter().any(|p| device.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+        }
+    }
+}
+
+/// Whether an operand of a formatting command is a disk: a device, or a
+/// variable alone (`"$DEV"`), which such a command is given in a script.
+fn formats_a_disk(operand: &str) -> bool {
+    let bare = operand.trim_matches(|c| matches!(c, '"' | '\''));
+    // A variable alone (`$DEV`, `${LOOP}p1`); `$HOME/swapfile` is a file.
+    is_disk_device(operand) || (bare.starts_with('$') && !bare.contains('/'))
+}
+
+/// Whether some redirection in the command writes onto a disk (`> /dev/sda`).
+fn redirects_onto_a_disk(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.iter().enumerate().any(|(idx, word)| match redirection(word) {
+        Some((Redirection::NextWord, true)) => words.get(idx + 1).is_some_and(|next| is_disk_device(next)),
+        Some((Redirection::File(target), true)) => is_disk_device(target),
+        _ => false,
+    })
+}
 // ─── is_piped_exec ────────────────────────────────────────────────────────
 
 /// Commands that produce code the invocation never spells out — a decoder
@@ -1773,6 +2443,378 @@ mod tests {
             "cat install.md",
         ] {
             assert!(!is_package_install(cmd), "false positive: {cmd}");
+        }
+    }
+
+    // ── is_destructive_command ────────────────────────────────────────────
+
+    /// Each place a recursive delete destroys, at its depth, beside the first
+    /// depth that is cleanup.
+    #[test]
+    fn a_recursive_delete_destroys_only_down_to_its_depth() {
+        for (destroyed, cleanup) in [
+            // The root, then a top-level folder, then a folder in one.
+            ("rm -rf /", "rm -rf /tmp/build"),
+            ("rm -rf /data", "rm -rf /data/project"),
+            ("rm -rf /tmp", "rm -rf /tmp/x"),
+            // A system folder's own folders, and the deeper ones that are the system too.
+            ("rm -rf /usr/lib", "rm -rf /usr/lib/x/y"),
+            ("rm -rf /etc/ssh", "rm -rf /etc/nginx/sites-enabled/old"),
+            ("rm -rf /var/lib/docker", "rm -rf /var/lib/docker/tmp/x"),
+            ("rm -rf /usr/local/bin", "rm -rf /usr/local/lib/node_modules/old-cli"),
+            ("rm -rf /var/log", "rm -rf /var/tmp"),
+            // A drive or a mount, then a folder on it.
+            ("rm -rf /d/project", "rm -rf /d/project/.react-router/types"),
+            ("rm -rf /mnt/c", "rm -rf /srv/app/cache"),
+            // A home in each spelling, a folder directly in it, then deeper.
+            ("rm -rf ~", "rm -rf ~/.cache/pip"),
+            ("rm -rf ~/.config", "rm -rf ~/.cache"),
+            ("rm -rf /root/.ssh", "rm -rf /root/.cache"),
+            ("rm -rf /tmp", "rm -rf /tmp/*"),
+            ("rm -rf /var/*", "rm -rf /var/tmp/*"),
+            ("rm -rf /usr/share", "rm -rf /usr/share/doc/*"),
+            ("rm -rf /usr/local/lib", "rm -rf /usr/local/go"),
+            ("rm -rf /usr/local/bin", "rm -rf /usr/local/aws-cli"),
+            ("rm -rf .[^.]*", "rm -rf .[^.]*.bak"),
+            ("rm -rf ~/**", "rm -rf ~/x/y/**"),
+            ("rm -rf ./{*,.*}", "rm -rf ./build/{*,.*}"),
+            ("rm -rf ~/projects", "rm -rf ~/projects/app/build"),
+            ("rm -rf ~/.ssh", "rm -rf ~/.local/share/pipx/venvs/x"),
+            ("rm -rf $HOME", "rm -rf $HOME/.cache/pip"),
+            ("rm -rf ${HOME}/Documents", "rm -rf ${HOME}/Documents/old"),
+            ("rm -rf ~dana", "rm -rf ~dana/src/x"),
+            ("rm -rf /home/dana", "rm -rf /home/dana/project/build"),
+            ("rm -rf /Users/dana/Library", "rm -rf /Users/dana/Library/Caches/x"),
+            ("rm -rf /root/project", "rm -rf /root/project/build"),
+            ("rm -rf /var/root", "rm -rf /var/root/x/y"),
+            ("rm -rf /c/Users/dana/Documents", "rm -rf /c/Users/dana/Documents/old"),
+            ("rm -rf /mnt/c/Users/dana", "rm -rf /mnt/c/Users/dana/src/x"),
+            // The whole current or parent folder, then a folder in it.
+            ("rm -rf .", "rm -rf .git"),
+            ("rm -rf ./", "rm -rf ./build"),
+            ("rm -rf ..", "rm -rf ../build"),
+            ("rm -rf ../..", "rm -rf ../../x"),
+            ("rm -rf *", "rm -rf *.o"),
+            ("rm -rf .*", "rm -rf .venv"),
+            ("rm -rf ./.*", "rm -rf ./dist/*"),
+            ("rm -rf */", "rm -rf build/*"),
+            // A glob standing for everything in a folder is that folder.
+            ("rm -rf ~/projects/*", "rm -rf ~/projects/app/*"),
+            ("rm -rf /usr/*", "rm -rf /tmp/x/*"),
+            // A climb out of a home or a top-level folder.
+            ("rm -rf ~/..", "rm -rf ~/x/../y/z"),
+            ("rm -rf /home/dana/..", "rm -rf /tmp/a/../b"),
+        ] {
+            assert!(is_destructive_command(destroyed), "missed: {destroyed}");
+            assert!(!is_destructive_command(cleanup), "false positive: {cleanup}");
+        }
+    }
+
+    /// The command is read where it stands, its flags wherever they are, and no
+    /// redirection is an operand.
+    #[test]
+    fn a_recursive_delete_is_read_through_its_spelling() {
+        for command in [
+            "rm -r /",
+            "rm -R ~",
+            "rm -Rf ~",
+            "rm -rfv /etc",
+            "rm -r -f /",
+            "rm --recursive --force /",
+            "rm / -rf",
+            "rm -rf -- /",
+            "rm -rf / --no-preserve-root",
+            "RM -RF ~",
+            "/bin/rm -rf /",
+            "sudo rm -rf /",
+            "sudo -u root rm -rf /etc",
+            "timeout 60 rm -rf /usr",
+            "env FOO=1 rm -rf ~",
+            "FOO=1 rm -rf ~",
+            "if true; then rm -rf *; fi",
+            "{ rm -rf . ; }",
+            "(rm -rf ~)",
+            "echo $(rm -rf /)",
+            "x=$(rm -rf /)",
+            "echo `rm -rf /`",
+            "bash -c 'rm -rf ~'",
+            "find . -exec sh -c 'rm -rf /' \\;",
+            "find / -maxdepth 0 -exec rm -rf {} /home/dana \\;",
+            "rm -rf ~ 2>/dev/null",
+            "rm -rf / >/dev/null 2>&1",
+            "rm -rf * > /dev/null",
+            "rm -rf ~/projects 2>/dev/null || true",
+            "rm -rf /tmp/build /",
+            "rm -rf build ~",
+            "rm -rf node_modules dist *",
+            "rm -rf /usr build",
+            "rm -rf \"$HOME\"",
+            "rm -rf '/'",
+            // A plain name after a bare place is another operand, not the rest of it.
+            "rm -rf * build/",
+            "rm -rf . build",
+            "rm -rf .. x",
+            "rm -rf ~ a/b/c",
+            "rm -rf / tmp/x",
+            // A word with a slash after a target is an operand of its own.
+            "rm -rf ~/.ssh dist/old",
+            "rm -rf /etc build/x",
+            "rm -rf /var node_modules/.cache",
+            "rm -rf $HOME/My Projects/build",
+            // Run on another machine or in a container: still the command.
+            "ssh prod-db rm -rf /",
+            "ssh -p 2222 -i key host rm -rf /var/lib",
+            "docker exec web rm -rf /",
+            "podman exec -it web rm -rf /etc",
+            "kubectl exec pod -- rm -rf /var/lib/postgresql",
+            "su -c 'rm -rf /' root",
+            "chroot /mnt rm -rf /",
+            "flock /tmp/lock rm -rf ~",
+            "xargs -0 rm -rf /",
+            "docker compose exec web rm -rf /",
+            "docker-compose exec db rm -rf /var/lib/postgresql",
+            "docker container exec -u root web rm -rf /etc",
+            "lxc exec box -- rm -rf /",
+            "pkexec rm -rf /",
+            "runuser -u app -- rm -rf ~",
+            "systemd-run --scope rm -rf /var/lib/docker",
+            "taskset -c 0 rm -rf /",
+            "nice -n 5 ionice -c 3 rm -rf ~",
+            "echo $( rm -rf ~ )",
+            "echo $(sudo rm -rf /)",
+            "find / -maxdepth 0 -exec sudo rm -rf {} /home/dana \\;",
+            "su - root -c 'rm -rf /'",
+            "rm -rf /usr/local/bin build",
+            "rm -rf C:/Users/dana",
+            "rm -rf C:/",
+            "rm -rf /cygdrive/c/Users/dana",
+            "rm -rf /cygdrive/c",
+            "rm -rf /usr/lib/*.so",
+            "rm -rf /*.x",
+            "rm -rf /var/root/x",
+            "rm -rf /Volumes/Backup",
+            "rm -rf /media/dana/USB/*",
+            "rm -rf /run/media/dana/disk",
+            "cd build && rm -rf ..",
+            "cd build; cd ..; rm -rf *",
+            "cd /srv && rm -rf *",
+            "cd $DIR && rm -rf *",
+            "cd ~ && rm -rf *",
+            // A path that does not start in the folder is not joined to it.
+            "cd build && rm -rf /",
+            "cd build && rm -rf ~",
+            "cd build && rm -rf $HOME",
+            "cd build && rm -rf C:/",
+            // Only a `cd` to a named subfolder is followed: `cd .` is forgotten
+            // like any other.
+            "cd build && cd . && rm -rf *",
+            // A newline ends a command, normalised or not.
+            "cd /srv\nrm -rf ~",
+        ] {
+            assert!(is_destructive_command(command), "missed: {command}");
+        }
+        for command in [
+            "rm /etc/hosts.bak",
+            "rm -f ~/.bash_history",
+            "git rm -rf --cached .",
+            "echo rm -rf /",
+            "which rm",
+            "grep -rn 'rm -rf /' scripts/",
+            "rm -rf $DIR/build",
+            "find . -name '*.pyc' -exec rm -rf {} +",
+            "zsh -c 'echo rm -rf /'",
+            "rm -rf $TMPDIR",
+            // A quoted path with a space arrives as two words: a plain name
+            // after the space is read as the rest of the path.
+            "rm -rf ~/src/My App",
+            "rm -rf $HOME/src/My App/build",
+            "rm -rf /var/cache/*",
+            "rm -rf /var/cache/apt",
+            "rm -rf /usr/src/app",
+            "rm -rf ~/.gradle",
+            "rm -rf /root/.m2",
+            "rm -rf ~/.vscode-server",
+            "ssh -t host git rm -r --cached .",
+            "docker exec -it web git rm -r --cached .",
+            "sudo -E git rm -r --cached .",
+            "docker ps",
+            "docker run --rm img ls",
+            "command -v sudo",
+            "rm -rf /Applications/Docker.app",
+            "rm -rf /Library/Caches/*",
+            "rm -rf ~/.zcompdump*",
+            "rm -rf ~/*.tar.gz",
+            "rm -rf /etc/*.bak",
+            "rm -rf $HOMEDIR",
+            "rm -rf $HOME_OLD/x",
+            "rm -rf /var/root/x/y",
+            "rm -rf /cc/users/dana/x",
+            "rm -rf /mnt/cc/users/dana/x",
+            "rm --force ~",
+            "rm --no-preserve-root -f ~",
+            "cat /dev/sda",
+            "mkdir -p build && cd build && rm -rf * && cmake ..",
+            "cd dist && rm -rf *",
+            "cd web/dist; rm -rf ./*",
+            "cd a && cd b && rm -rf .",
+            "rm -rf ~/miniconda3",
+            "rm -rf ~/.nvm",
+            "rm -rf ~/.pyenv",
+            "rm -rf ~/.oh-my-zsh",
+            "rm -rf /media/dana/USB/old/x",
+            "find . -type d -name __pycache__ -exec rm -rf {} ';'",
+            "find . -name '*.tmp' -exec rm -rf {} \";\"",
+            "rm -rf ''",
+            "apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*",
+            "rm -rf /usr/share/doc/* /usr/share/man/*",
+            "rm -rf /usr/local/go && tar -C /usr/local -xzf go.tar.gz",
+            "pip install -r r.txt && rm -rf /root/.cache",
+            "ssh host ls /",
+            "docker exec web ls -la /",
+            "cd /srv\nls",
+        ] {
+            assert!(!is_destructive_command(command), "false positive: {command}");
+        }
+    }
+
+    #[test]
+    fn a_mode_lets_everyone_write_by_its_others_bits() {
+        for mode in ["777", "666", "0666", "1777", "002", "o+w", "a+rwx", "ugo=rw", "go+w", "u+x,o+w"] {
+            assert!(mode_lets_everyone_write(mode), "{mode}");
+        }
+        for mode in ["755", "644", "775", "0775", "", "77777", "u+w", "g+w", "o-w", "a-w", "o+r", "+w"] {
+            assert!(!mode_lets_everyone_write(mode), "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_shells_dash_c_and_an_assignment_are_read_by_shape() {
+        for word in ["-c", "-lc", "-ec", "-xc"] {
+            assert!(is_dash_c_cluster(word), "{word}");
+        }
+        for word in ["-", "--c", "-x", "c", "-1c", "--"] {
+            assert!(!is_dash_c_cluster(word), "{word}");
+        }
+        for word in ["FOO=1", "_x=2", "A1=", "a_B=c=d"] {
+            assert!(is_assignment(word), "{word}");
+        }
+        for word in ["=1", "1A=2", "a-b=c", "/x=y", "FOO", "--opt=x"] {
+            assert!(!is_assignment(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn flags_operands_and_redirections_are_told_apart() {
+        assert_eq!(flags_and_operands(&["-rf", "--", "-x", "a"]), (vec!["-rf"], vec!["-x", "a"]));
+        assert_eq!(flags_and_operands(&["-", "x"]), (vec![], vec!["-", "x"]));
+        assert_eq!(flags_and_operands(&["2>", "f", "a"]), (vec![], vec!["a"]));
+        assert_eq!(flags_and_operands(&[">&2", "a", "2>/dev/null", "<in"]), (vec![], vec!["a"]));
+    }
+
+    /// However many words come before it, a target is read.
+    #[test]
+    fn a_target_after_many_operands_is_read() {
+        let files: Vec<String> = (1..=100).map(|n| format!("f{n}")).collect();
+        assert!(is_destructive_command(&format!("rm -rf {} ~", files.join(" "))));
+        assert!(!is_destructive_command(&format!("rm -rf {}", files.join(" "))));
+    }
+
+    #[test]
+    fn a_disk_write_a_format_or_a_shred_destroys() {
+        for command in [
+            "dd if=/dev/zero of=/dev/sda bs=1M",
+            "dd of=/dev/nvme0n1 if=image.img",
+            "DD if=/dev/zero of=/dev/disk2",
+            "dd if=image.img of=/dev/da0 bs=1m",
+            "dd if=/dev/zero of=/dev/ada0",
+            "dd if=/dev/zero of=/dev/ubuntu-vg/root",
+            "dd if=/dev/zero of=/dev/mapper/luks",
+            "dd if=img of=/dev/$TARGET bs=4M",
+            "dd if=/dev/zero of=\"$DEVICE\" bs=1M",
+            "mkfs.ext4 ${LOOP}p1",
+            "dd if=/dev/zero of=/dev/rbd0",
+            "wipefs --all /dev/sdb",
+            "mkfs.ext4 -L root /dev/sdb1",
+            "mkfs.xfs -n size=64k /dev/sdc",
+            "sudo mkfs.ext4 /dev/${DISK}1",
+            "wipefs -a \"$DEV\"",
+            "cat image.iso > /dev/sdb",
+            "cat image.iso >/dev/mmcblk0",
+            "mkfs.ext4 /dev/sdb1",
+            "mkfs -t xfs /dev/sdc",
+            "newfs /dev/ada0",
+            "newfs -n /dev/ada0",
+            "mke2fs /dev/sdb1",
+            "mke2fs -L data /dev/sdb1",
+            "wipefs -a /dev/sdb",
+            "shred -u secrets.db",
+        ] {
+            assert!(is_destructive_command(command), "missed: {command}");
+        }
+        for command in [
+            "dd if=/dev/zero of=./disk.img bs=1M count=10",
+            "dd if=/dev/sda of=backup.img",
+            "dd if=/dev/zero of=/dev/null count=1",
+            "dd if=/dev/zero of=/dev/shm/test bs=1M count=100",
+            "dd if=x of=/dev/fd/1",
+            "echo failed > /dev/stderr",
+            "echo hi >&2",
+            "cmd 2>&1 | tee log",
+            "which mkfs.ext4",
+            "ls /sbin/mkfs.*",
+            "mkfs",
+            "mkfs.ext4 rootfs.img",
+            "mkfs.ext4 -F ./disk.img",
+            "newfs -N /dev/ada0",
+            "newfs ./ufs.img",
+            "mke2fs -n /dev/sdb1",
+            "mke2fs -N 1024 ./ext.img",
+            "until echo > /dev/tcp/localhost/5432; do sleep 1; done",
+            "bash -c 'echo > /dev/udp/db/53'",
+            "grep -rn \"> /dev/sd\" docs/",
+            "sudo wipefs /dev/sdb",
+            "wipefs -a -n /dev/sdb",
+            "mkfs.ext4 -n /dev/sdb1",
+            "mkfs.xfs -N /dev/sdc",
+            "mkfs.ext4 -L \"$LABEL\" rootfs.img",
+            "dd if=/dev/zero of=$HOME/swapfile bs=1M count=1024",
+            "dd if=/dev/zero of=\"${TMPDIR}/test.img\" bs=1M count=10",
+            "mkfs.ext4 -F \"$WORK/rootfs.img\"",
+        ] {
+            assert!(!is_destructive_command(command), "false positive: {command}");
+        }
+    }
+
+    #[test]
+    fn opening_the_system_or_a_homes_keys_to_everyone_destroys() {
+        for (exposed, harmless) in [
+            ("chmod 777 /", "chmod 777 /tmp/shared"),
+            ("chmod 777 /*", "chmod 777 ./run.sh"),
+            ("chmod 777 /etc", "chmod 777 /var/www/html/uploads"),
+            ("chmod -R 777 /usr", "chmod -R 777 ./build"),
+            ("chmod 777 /etc/shadow", "chmod 777 /etc/nginx/nginx.conf"),
+            ("chmod 777 /etc/sudoers.d/agent", "sudo chmod 777 /dev/ttyUSB0"),
+            ("chmod 777 /var/run/docker.sock", "sudo chmod 777 /dev/kvm"),
+            ("chmod 777 /run/docker.sock", "chmod -R 777 storage bootstrap/cache"),
+            ("chmod 777 /home", "chmod 755 /usr/local/bin/tool"),
+            ("chmod -R 777 ~", "chmod 777 ~/projects/app/run.sh"),
+            ("chmod 777 /home/dana/.ssh", "chmod 700 ~/.ssh"),
+            ("chmod 777 ~/.ssh/id_ed25519", "chmod 644 ~/.ssh/config"),
+            ("chmod a+rwx /root", "chmod a+rx /usr/local/bin/tool"),
+            ("sudo chmod 666 /var/run/docker.sock", "chmod 666 notes.txt"),
+            ("chmod o+w /etc/sudoers", "chmod u+w /etc/hosts"),
+            ("chmod 1777 /", "chmod 755 /etc"),
+            ("chmod -R 777 /etc/ssh", "chmod 777 /etc/ssh/ssh_config.d/x"),
+            ("chmod -R 777 /usr/local/bin", "chmod -R 777 /usr/local/go/x"),
+            ("chmod -R go+w ~", "chmod -R go-w ~"),
+            ("chmod 777 /etc build", "chmod -R 777 /app"),
+            ("chmod 777 ~/.ssh notes", "chmod -R 777 /workspace"),
+            ("chmod 666 /var/run/docker.sock x", "chmod -R 777 /data"),
+            ("chmod -R 777 /var/www", "chmod -R 777 /mnt/shared"),
+            ("chmod -R 777 /usr/lib/x", "chmod -R 777 /Applications/X.app"),
+        ] {
+            assert!(is_destructive_command(exposed), "missed: {exposed}");
+            assert!(!is_destructive_command(harmless), "false positive: {harmless}");
         }
     }
 

@@ -81,7 +81,8 @@ FAILURE_KINDS = [
     ("Access", ["auth"], "warn"),
     ("Limits & load", ["rate_limit", "budget_exceeded", "shed", "queue_timeout", "gateway_saturated", "superseded",
                        "shutting_down"], "alert"),
-    ("Request refused", ["policy_block", "egress_refused", "no_route", "model_not_found", "bad_request"], "odd"),
+    ("Request refused", ["policy_block", "egress_refused", "no_route", "model_not_found", "bad_request",
+                         "guardrail_unavailable"], "odd"),
     ("Provider", ["upstream_error", "upstream_timeout", "upstream_unreachable"], "bad"),
     ("Other", ["internal", "unclassified", "client_cancelled", "tool_error"], "muted"),
 ]
@@ -280,6 +281,14 @@ def gateway_alerts():
             summary="Requests on {{ $labels.instance }} wait {{ $value | humanizeDuration }} for capacity (p95)",
             description="The slowest 5 % of the requests the dispatch gate sent upstream waited more than 30 seconds "
                         "for a free slot, for 15 minutes: the capacity in front of the models is the bottleneck."),
+        rule_alert(
+            "StreamscopeGuardrailScansUnread",
+            'sum by (job, instance) (rate(streamscope_proxy_guardrail_scan_seconds_count{outcome="unread"}[5m]))\n/\n'
+            "sum by (job, instance) (rate(streamscope_proxy_guardrail_scan_seconds_count[5m]))\n> 0.1",
+            for_="10m", severity="warning", anchor="streamscopeguardrailscansunread",
+            summary="{{ $value | humanizePercentage }} of guardrail checks on {{ $labels.instance }} not completed",
+            description="The prompt-injection classifier fails or does not answer in time: messages go to the model "
+                        "unchecked, or are withheld where a guardrail profile says so."),
         rule_alert(
             "StreamscopeEngineQuiet",
             "max by (job, instance) (streamscope_proxy_engine_quiet_endpoints) > 0",

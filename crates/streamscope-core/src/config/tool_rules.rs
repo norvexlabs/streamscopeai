@@ -995,7 +995,7 @@ fn resolve_canonical_arg(
         .and_then(|set| set.lookup(tool_name, app_id, mcp_server, canonical_field))
         .map(|m| (m.wire_field.unwrap_or(canonical_field), Some(m.normalizer)))
         .unwrap_or((canonical_field, None));
-    let raw = args.get(wire_field).map(|v| value_to_match_string(v, normalizer))?;
+    let raw = args.get(wire_field).map(|v| value_to_match_string(v, normalizer, wire_field, tool_name))?;
     Some(match normalizer {
         Some(n) => crate::config::tool_rules_normalize::apply_forms(n, &raw),
         // Unprofiled: the value is matched as it arrived, and it is ONE form —
@@ -1028,7 +1028,7 @@ fn resolve_any_canonical_arg(
     let mut forms: Vec<String> = Vec::new();
     for (field, m) in &matches {
         let wire = m.wire_field.unwrap_or(field.as_str());
-        if let Some(raw) = args.get(wire).map(|v| value_to_match_string(v, Some(m.normalizer))) {
+        if let Some(raw) = args.get(wire).map(|v| value_to_match_string(v, Some(m.normalizer), wire, tool_name)) {
             forms.extend(crate::config::tool_rules_normalize::apply_forms(
                 m.normalizer,
                 &raw,
@@ -1086,7 +1086,7 @@ fn resolve_argv(
             continue;
         }
         let wire = m.wire_field.unwrap_or(field.as_str());
-        let Some(raw) = args.get(wire).map(|v| value_to_match_string(v, Some(m.normalizer))) else {
+        let Some(raw) = args.get(wire).map(|v| value_to_match_string(v, Some(m.normalizer), wire, tool_name)) else {
             continue;
         };
         for normalized in crate::config::tool_rules_normalize::apply_forms(m.normalizer, &raw) {
@@ -1119,11 +1119,32 @@ fn resolve_argv(
 /// comment, a quote gluing the words after it into one, a backslash — is
 /// escaped, since exec passes each word as it is. An element that is not a
 /// string is no word of a command and is left out.
+///
+/// The one exception is a list of command lines, not words: a Responses
+/// `shell_call`'s `commands` ([`SHELL_COMMAND_LINES_FIELD`] of the item
+/// [`SHELL_CALL_ITEM`]), one command per element, run one after another. Any
+/// other tool's list, under whatever name, is an argv. It reads as those lines, one per line, so
+/// each is a statement of its own and no word of one is read as an argument of
+/// another (`rm -rf dist/` then `find . -name x` never reads as `rm -rf … .`).
 /// Locked by `an_argv_array_reads_as_the_command_line_it_spells`,
-/// `a_separator_inside_a_word_is_read_as_one`.
-fn value_to_match_string(v: &Value, normalizer: Option<crate::config::tool_rules_normalize::Normalizer>) -> String {
+/// `a_separator_inside_a_word_is_read_as_one`,
+/// `a_shell_calls_commands_are_read_one_per_statement`.
+fn value_to_match_string(
+    v: &Value,
+    normalizer: Option<crate::config::tool_rules_normalize::Normalizer>,
+    field: &str,
+    tool_name: &str,
+) -> String {
     match v {
         Value::String(s) => s.clone(),
+        Value::Array(lines)
+            if normalizer == Some(crate::config::tool_rules_normalize::Normalizer::Shell)
+                && field == SHELL_COMMAND_LINES_FIELD
+                && tool_name == SHELL_CALL_ITEM
+                && lines.iter().any(Value::is_string) =>
+        {
+            lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")
+        }
         Value::Array(words)
             if normalizer == Some(crate::config::tool_rules_normalize::Normalizer::Shell)
                 && words.iter().any(Value::is_string) =>
@@ -1133,6 +1154,14 @@ fn value_to_match_string(v: &Value, normalizer: Option<crate::config::tool_rules
         other => other.to_string(),
     }
 }
+
+/// The wire field of a Responses `shell_call`: a list of command lines, each a
+/// command run after the one before, not the words of one command.
+const SHELL_COMMAND_LINES_FIELD: &str = "commands";
+
+/// The Responses built-in item whose `commands` are command lines, as policy
+/// names it (by its item type).
+const SHELL_CALL_ITEM: &str = "shell_call";
 
 /// `word` with every character the shell reading would take as syntax that
 /// hides words (`#`, `'`, `"`, `\`) escaped, so it reads as written.

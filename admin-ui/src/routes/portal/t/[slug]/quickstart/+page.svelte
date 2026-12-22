@@ -1268,7 +1268,7 @@
         {#if localServers.length > 0 && localMcp === 'none'}
           <p class="text-[11px] text-(--text-tertiary)" data-testid="qs-local-not-offered">{m.portal_qs_local_not_offered()}</p>
         {:else if localServers.length > 0}
-          {@const projectOnly = localMcp === 'project'}
+          {const projectOnly = $derived(localMcp === 'project')}
           <div class="space-y-2 pt-1" data-testid="qs-local-servers">
             <div class="text-xs font-semibold text-(--text-secondary)">{m.portal_qs_local_title()}</div>
             <p class="text-[11px] text-(--text-tertiary)">{m.portal_qs_local_help()}</p>
@@ -1278,7 +1278,7 @@
               <p class="text-[11px] text-(--text-tertiary)" data-testid="qs-local-runner">{m.portal_qs_local_runner()}</p>
             {/if}
             {#each localServers as l (l.id)}
-              {@const toFill = localEnvToFill(l)}
+              {const toFill = $derived(localEnvToFill(l))}
               <label
                 class="block space-y-1 text-sm text-(--text-primary) rounded-sm border border-(--border) bg-(--bg-secondary) p-3 {projectOnly ? 'opacity-60' : ''}"
                 data-testid="qs-local-server"

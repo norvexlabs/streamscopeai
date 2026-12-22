@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { enhance } from '$app/forms';
   import { page } from '$app/state';
   import BrandHeader from '#lib/components/BrandHeader.svelte';
@@ -65,6 +66,8 @@
     switch (failure) {
       case 'access_denied':
         return variant === 'admin' ? m.login_error_no_console_access() : m.login_error_no_portal_access();
+      case 'address_refused':
+        return m.login_error_address_refused();
       case 'email_missing':
         return m.login_error_email_missing();
       case 'email_unverified':
@@ -124,10 +127,10 @@
           </div>
         {/if}
 
-        <form method="POST" use:enhance={() => {
+        <form method="POST" {@attach fromAction(enhance, () => () => {
           loading = true;
           return async ({ update }) => { loading = false; await update(); };
-        }}>
+        })}>
           <div class="space-y-4">
             <div>
               <label for="email" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{m.login_email()}</label>

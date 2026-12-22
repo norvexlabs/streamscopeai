@@ -174,8 +174,7 @@
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <div
         id="{uid}-o{i}"
-        class="ts-option"
-        class:active={i === active}
+        class={['ts-option', { active: i === active }]}
         role="option"
         tabindex="-1"
         aria-selected={i === active}
@@ -183,7 +182,7 @@
         onpointerenter={() => (active = i)}
         onclick={() => pick(s)}
       >
-        <span class="ts-value" class:font-mono={mono}>{s.value}</span>
+        <span class={['ts-value', { 'font-mono': mono }]}>{s.value}</span>
         {#if s.label}<span class="ts-label">{s.label}</span>{/if}
       </div>
     {/each}

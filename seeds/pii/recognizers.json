@@ -67,8 +67,9 @@
       ],
       "context": ["account", "routing", "bank", "aba", "checking", "savings"],
       "processor": {
-        "kind": "script",
-        "source": "fn process(candidate, context) {\n    // A bare 8-17 digit run is far too false-positive-prone to accept on the\n    // pattern alone (it matches order numbers, IDs, timestamps). Require a\n    // banking context word nearby — logic a simple +/-N score boost cannot\n    // express (it can only raise a score, never gate acceptance).\n    let lc = context.to_lower();\n    let has_ctx = lc.contains(\"account\") || lc.contains(\"routing\")\n        || lc.contains(\"bank\") || lc.contains(\"aba\");\n    #{ is_pii: has_ctx, score: 0.6 }\n}\n"
+        "kind": "context_required",
+        "any": ["account", "routing", "bank", "aba"],
+        "score": 0.6
       }
     },
 

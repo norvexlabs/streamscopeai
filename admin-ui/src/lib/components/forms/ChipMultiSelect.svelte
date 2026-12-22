@@ -20,7 +20,7 @@
 
 <div class="flex flex-wrap gap-2 mt-1.5">
   {#each options as option (option.value)}
-    {@const on = selected.includes(option.value)}
+    {const on = $derived(selected.includes(option.value))}
     <button
       type="button"
       aria-pressed={on}

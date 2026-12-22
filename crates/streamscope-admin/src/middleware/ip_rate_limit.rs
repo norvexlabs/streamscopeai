@@ -25,7 +25,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use streamscope_core::middleware::ip_rate_limit::{extract_client_ip, limiter_key};
+use streamscope_core::middleware::ip_rate_limit::{attested_source, extract_client_ip, limiter_key, AttestedSource};
 use crate::routes::ApiError;
 use crate::AdminState;
 
@@ -61,6 +61,50 @@ static BROWSER_TIER_PROOF: std::sync::LazyLock<Option<String>> = std::sync::Lazy
     browser_tier_proof(&std::env::var("INTERNAL_SERVICE_SECRET").unwrap_or_default())
 });
 
+/// Whether the request proves it was relayed by the browser tier.
+fn from_browser_tier(headers: &HeaderMap, browser_tier_proof: Option<&str>) -> bool {
+    browser_tier_proof.is_some_and(|proof| {
+        headers.get(BROWSER_TIER_HEADER).is_some_and(|v| {
+            subtle::ConstantTimeEq::ct_eq(v.as_bytes(), proof.as_bytes()).into()
+        })
+    })
+}
+
+/// Who sends a request, for a decision that admits an address
+/// ([`crate::authz::source_address`]): [`client_ip`]'s reading without its
+/// fallbacks, so the browser tier's own address never passes for the browser's.
+///
+/// The tier puts [`BROWSER_TIER_HEADER`] on every call it makes, even one it
+/// cannot prove or attribute. A request that carries the header without the
+/// proof (the two services hold different secrets, or somebody typed it), or
+/// with no address behind it, therefore names nobody.
+pub fn attested_client(headers: &HeaderMap, extensions: &axum::http::Extensions) -> AttestedSource {
+    attested_client_with(
+        headers,
+        extensions,
+        streamscope_core::settings::core_settings().trusted_proxy_hops,
+        BROWSER_TIER_PROOF.as_deref(),
+    )
+}
+
+fn attested_client_with(
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    trusted_proxy_hops: u32,
+    browser_tier_proof: Option<&str>,
+) -> AttestedSource {
+    if !headers.contains_key(BROWSER_TIER_HEADER) {
+        return attested_source(headers, extensions, trusted_proxy_hops);
+    }
+    if !from_browser_tier(headers, browser_tier_proof) {
+        return AttestedSource::Unattested;
+    }
+    match attested_source(headers, extensions, trusted_proxy_hops.saturating_add(1)) {
+        AttestedSource::Inside => AttestedSource::Unattested,
+        source => source,
+    }
+}
+
 /// The client address a request is attributed to — the key of every per-IP
 /// limiter and the `actor_ip` of every audit row. Every admin-api consumer
 /// resolves it here, never through core `extract_client_ip` directly.
@@ -91,12 +135,7 @@ fn client_ip_with(
     trusted_proxy_hops: u32,
     browser_tier_proof: Option<&str>,
 ) -> Option<std::net::IpAddr> {
-    let from_browser_tier = browser_tier_proof.is_some_and(|proof| {
-        headers.get(BROWSER_TIER_HEADER).is_some_and(|v| {
-            subtle::ConstantTimeEq::ct_eq(v.as_bytes(), proof.as_bytes()).into()
-        })
-    });
-    let hops = if from_browser_tier {
+    let hops = if from_browser_tier(headers, browser_tier_proof) {
         trusted_proxy_hops.saturating_add(1)
     } else {
         trusted_proxy_hops
@@ -425,6 +464,46 @@ mod tests {
         // One hop, no proof: the last entry — the hop the deployment trusts.
         let (h, e) = relayed(Some("203.0.113.7, 172.18.0.2"), None);
         assert_eq!(client_ip_with(&h, &e, 1, Some("proof")), ip("172.18.0.2"));
+    }
+
+    /// Whose address a list judges: the browser's through a proven browser
+    /// tier, the caller's on a direct call, and nobody's wherever a fallback
+    /// would name the tier or a proxy instead.
+    #[test]
+    fn an_admission_never_reads_the_browser_tiers_own_address() {
+        use AttestedSource::{Address, Inside, Unattested};
+        let address = |s: &str| Address(s.parse().expect("ip"));
+        let browser = address("203.0.113.7");
+        for (xff, presented, hops, expected) in [
+            // Through the console, behind one front proxy and behind none.
+            (Some("203.0.113.7, 172.18.0.2"), Some("proof"), 1, browser),
+            (Some("203.0.113.7"), Some("proof"), 0, browser),
+            (Some("10.0.0.1, 203.0.113.7, 172.18.0.2"), Some("proof"), 1, browser),
+            // The tier could not name an address at the browser's position.
+            (Some("unknown, 172.18.0.2"), Some("proof"), 1, Unattested),
+            (Some("unknown"), Some("proof"), 0, Unattested),
+            // It was reached around the front proxy.
+            (Some("203.0.113.7"), Some("proof"), 1, Unattested),
+            (None, Some("proof"), 1, Unattested),
+            // The header without the proof: the last entry is the front proxy's.
+            (Some("203.0.113.7, 172.18.0.2"), Some("unproven"), 1, Unattested),
+            (None, Some("unproven"), 1, Unattested),
+            (None, Some("unproven"), 0, Unattested),
+            // A direct call.
+            (Some("10.0.0.1, 203.0.113.7"), None, 1, browser),
+            (None, None, 1, Inside),
+            (None, None, 0, address("172.18.0.5")),
+        ] {
+            let (h, e) = relayed(xff, presented);
+            assert_eq!(
+                attested_client_with(&h, &e, hops, Some("proof")),
+                expected,
+                "{xff:?} {presented:?} at {hops}"
+            );
+        }
+        // No secret configured here: nothing is proven.
+        let (h, e) = relayed(Some("203.0.113.7, 172.18.0.2"), Some(""));
+        assert_eq!(attested_client_with(&h, &e, 1, None), Unattested);
     }
 
     /// Both sides of the one decision: the per-request portal check under

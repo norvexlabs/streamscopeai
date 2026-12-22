@@ -182,6 +182,7 @@ pub(crate) fn badges_without_content(badges: &mut [AuditBadge]) {
             | AuditBadge::Spilled
             | AuditBadge::OverLimitAdmitted { .. }
             | AuditBadge::Unpriced
+            | AuditBadge::CostEstimated
             | AuditBadge::Unattested
             | AuditBadge::UpstreamAdapted { .. }
             | AuditBadge::SessionAlert { .. } => {}

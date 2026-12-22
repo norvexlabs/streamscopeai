@@ -117,7 +117,7 @@
 
   <!-- ─── Transform Summary ─────────────────────────────────────────── -->
   {#if row.transform_diff && row.filter_chain}
-    {@const chainArr = Array.isArray(row.filter_chain) ? row.filter_chain : []}
+    {const chainArr = $derived(Array.isArray(row.filter_chain) ? row.filter_chain : [])}
     {#if chainArr.length > 0}
       <div class="flex flex-wrap items-center gap-2 text-[11px]">
         <span class="text-[10px] font-semibold uppercase tracking-wider text-(--text-secondary)">

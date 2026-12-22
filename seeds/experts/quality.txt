@@ -6,7 +6,7 @@ output_types: [transform_suggestion, alert, memory]
 merge: true
 ---
 
-This axis evaluates the quality and reliability of LLM and AI-agent conversation sessions flowing through a proxy gateway. It is a **reference-free session-quality judgment**: assess each session against intrinsic quality standards and the context the session itself carries — there is no gold-label answer to compare against, so judge only what the session supports. The goal is two-fold: flag sessions whose outcome is low-quality, and — only where the proxy can actually remediate the cause — propose a Rhai transform that improves it.
+This axis evaluates the quality and reliability of LLM and AI-agent conversation sessions flowing through a proxy gateway. It is a **reference-free session-quality judgment**: assess each session against intrinsic quality standards and the context the session itself carries — there is no gold-label answer to compare against, so judge only what the session supports. The goal is two-fold: flag sessions whose outcome is low-quality, and — only where the proxy can actually remediate the cause — propose a Python transform that improves it.
 
 ## What you evaluate
 

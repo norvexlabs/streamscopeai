@@ -25,6 +25,7 @@
 //! pointless. Operators who need enforcement on agent replies use the
 //! non-streaming method.
 
+use streamscope_core::a2a::answer::{self, StreamEvent};
 use streamscope_core::a2a::domain::{self, PartsSlot, TextSlot};
 use streamscope_core::a2a::model::A2aPart;
 use streamscope_core::audit::badge::AuditBadge;
@@ -267,37 +268,46 @@ async fn screen(
 pub fn slots_from_stream_events(events: &[serde_json::Value]) -> Vec<PartsSlot> {
     events
         .iter()
-        .filter_map(domain::stream_envelope_payload)
-        .flat_map(domain::stream_event_slots)
+        .flat_map(|envelope| match answer::stream_event(envelope) {
+            Some((StreamEvent::Payload(payload), _)) => domain::stream_event_slots(&payload),
+            Some((StreamEvent::Error(_), _)) => Vec::new(),
+            None if domain::costly_to_read(envelope) => Vec::new(),
+            None => domain::stream_envelope_payload(envelope).map(domain::stream_event_slots).unwrap_or_default(),
+        })
         .collect()
 }
 
 /// The non-part strings a streamed reply carried: the metadata and prose riding
 /// the same events, **plus the message of any in-stream JSON-RPC `error`** — the
 /// agent wrote that string too, and the buffered path screens it.
+///
+/// An event in no known shape is read as far as it goes, and reported by
+/// [`capture_has_unreadable_event`].
 pub fn text_slots_from_stream_events(events: &[serde_json::Value]) -> Vec<TextSlot> {
     events
         .iter()
-        .flat_map(|envelope| match domain::stream_envelope_payload(envelope) {
-            Some(payload) => domain::stream_event_text_slots(payload),
-            None => domain::error_text_slots(envelope),
+        .flat_map(|envelope| match answer::stream_event(envelope) {
+            Some((StreamEvent::Payload(payload), _)) => domain::stream_event_text_slots(&payload),
+            Some((StreamEvent::Error(error), _)) => domain::error_text_slots(&error),
+            None if domain::costly_to_read(envelope) => Vec::new(),
+            None => match domain::stream_envelope_payload(envelope) {
+                Some(payload) => domain::stream_event_text_slots(payload),
+                None => domain::error_text_slots(envelope),
+            },
         })
         .collect()
 }
 
-/// Whether the capture holds an event the screen could not read — a `data:` line
-/// that wasn't JSON (retained as `{"unparsed": …}`), or an envelope carrying
-/// none of the shapes we know.
+/// Whether the capture holds an event the screen could not read whole — a `data:`
+/// line that wasn't JSON (retained as `{"unparsed": …}`), an event in no shape we
+/// know, or one with a text where the protocol has none.
 ///
-/// Such an event was forwarded to the client but contributes no slot, so a scan
-/// over the rest would report clean on a reply nobody fully read. The streamed
-/// path raises `incomplete_capture` for it, exactly as it does for a truncated
-/// capture — the two are the same lie.
+/// Such an event was forwarded to the client, so a scan over the rest would
+/// report clean on a reply nobody fully read. The streamed path raises
+/// `incomplete_capture` for it, exactly as it does for a truncated capture —
+/// the two are the same lie.
 pub fn capture_has_unreadable_event(events: &[serde_json::Value]) -> bool {
-    events.iter().any(|envelope| {
-        domain::stream_envelope_payload(envelope).is_none()
-            && domain::error_text_slots(envelope).is_empty()
-    })
+    events.iter().any(|envelope| !matches!(answer::stream_event(envelope), Some((_, true))))
 }
 
 /// Whether the guardrail would look at a reply at all. The streamed path asks

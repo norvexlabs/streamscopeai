@@ -9,8 +9,7 @@
  * `@sveltejs/adapter-node`: re-read its `files/index.js` and carry over any
  * server behaviour a deploy shape relies on — this file does not inherit it.
  *
- * It also gives the handler the deployment's origin, which the adapter reads
- * from no runtime setting — see `origin.js`.
+ * It also pins the deployment's origin on every request — see `origin.js`.
  *
  * Mirrors the adapter's own `build/index.js` for what the deployment relies on:
  * `HOST`/`PORT`, the optional `KEEP_ALIVE_TIMEOUT`/`HEADERS_TIMEOUT` (seconds),

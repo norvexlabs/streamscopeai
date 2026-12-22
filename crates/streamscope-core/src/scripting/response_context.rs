@@ -1,4 +1,4 @@
-//! ResponseBlockContext — the Rhai-visible data model for response-phase scripts.
+//! ResponseBlockContext — the script-visible data model for response-phase scripts.
 //!
 //! Operates on individual content blocks (text, tool_use, thinking) from the
 //! response stream. Mirrors the `RequestContext` pattern with scope projection
@@ -6,9 +6,12 @@
 
 use std::collections::HashMap;
 
-use rhai::Dynamic;
+use streamscope_sandbox::{Input, Value};
 
-/// The Rhai-visible response block context.
+use super::context::write_notes;
+use super::returned::Returned;
+
+/// The script-visible response block context.
 #[derive(Debug, Clone)]
 pub struct ResponseBlockContext {
     /// Block type: "text", "tool_use", "thinking" (read-only)
@@ -83,321 +86,42 @@ impl ResponseBlockContext {
         Ok(changed)
     }
 
-    /// Convert to a Rhai `Dynamic` map with all fields.
-    pub fn to_dynamic(&self) -> Dynamic {
-        let mut map = rhai::Map::new();
-
-        map.insert("block_type".into(), self.block_type.clone().into());
-        map.insert("content".into(), self.content.clone().into());
-        map.insert(
-            "tool_name".into(),
-            self.tool_name
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert(
-            "tool_id".into(),
-            self.tool_id
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert(
-            "arguments".into(),
-            self.arguments
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert("model".into(), self.model.clone().into());
-        map.insert("user_id".into(), self.user_id.clone().into());
-        map.insert(
-            "app_id".into(),
-            self.app_id
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert("api_version".into(), self.api_version.clone().into());
-
-        let meta: rhai::Map = self
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone().into(), Dynamic::from(v.clone())))
-            .collect();
-        map.insert("metadata".into(), Dynamic::from_map(meta));
-
-        let labels: rhai::Array = self.labels.iter().map(|l| Dynamic::from(l.clone())).collect();
-        map.insert("labels".into(), Dynamic::from_array(labels));
-
-        Dynamic::from_map(map)
+    /// The `ctx` a script of this scope is given. What the scope does not cover is `None`:
+    /// a `tool` script sees no content, a `text` or `thinking` one no tool.
+    pub fn project_for_scope(&self, scope: &str) -> Input<'_> {
+        let (content, tool) = (scope != "tool", matches!(scope, "tool" | "global"));
+        let mut input = Input::default();
+        input.object(11);
+        input.key("block_type").text(&self.block_type);
+        input.key("model").text(&self.model);
+        input.key("user_id").text(&self.user_id);
+        input.key("app_id").optional_text(self.app_id.as_deref());
+        input.key("api_version").text(&self.api_version);
+        input.key("tool_id").optional_text(self.tool_id.as_deref());
+        write_notes(&mut input, &self.metadata, &self.labels);
+        input.key("content").optional_text(content.then_some(self.content.as_str()));
+        input.key("tool_name").optional_text(self.tool_name.as_deref().filter(|_| tool));
+        input.key("arguments").optional_text(self.arguments.as_deref().filter(|_| tool));
+        input
     }
 
-    /// Convert from a Rhai `Dynamic` map back to ResponseBlockContext.
-    pub fn from_dynamic(val: &Dynamic) -> Option<Self> {
-        let map = val.read_lock::<rhai::Map>()?;
-
-        let block_type = map
-            .get("block_type")
-            .and_then(|v| v.clone().into_string().ok())
-            .unwrap_or_default();
-
-        let content = map
-            .get("content")
-            .and_then(|v| v.clone().into_string().ok())
-            .unwrap_or_default();
-
-        let tool_name = map.get("tool_name").and_then(|v| {
-            if v.is_unit() {
-                None
-            } else {
-                v.clone().into_string().ok()
-            }
-        });
-
-        let tool_id = map.get("tool_id").and_then(|v| {
-            if v.is_unit() {
-                None
-            } else {
-                v.clone().into_string().ok()
-            }
-        });
-
-        let arguments = map.get("arguments").and_then(|v| {
-            if v.is_unit() {
-                None
-            } else {
-                v.clone().into_string().ok()
-            }
-        });
-
-        let model = map
-            .get("model")
-            .and_then(|v| v.clone().into_string().ok())
-            .unwrap_or_default();
-
-        let user_id = map
-            .get("user_id")
-            .and_then(|v| v.clone().into_string().ok())
-            .unwrap_or_default();
-
-        let app_id = map.get("app_id").and_then(|v| {
-            if v.is_unit() {
-                None
-            } else {
-                v.clone().into_string().ok()
-            }
-        });
-
-        let api_version = map
-            .get("api_version")
-            .and_then(|v| v.clone().into_string().ok())
-            .unwrap_or_default();
-
-        let metadata = map
-            .get("metadata")
-            .and_then(|v| v.read_lock::<rhai::Map>())
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.clone().into_string().ok().map(|s| (k.to_string(), s)))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let labels = map
-            .get("labels")
-            .and_then(|v| v.read_lock::<rhai::Array>())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.clone().into_string().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Some(Self {
-            block_type,
-            content,
-            tool_name,
-            tool_id,
-            arguments,
-            model,
-            user_id,
-            app_id,
-            api_version,
-            metadata,
-            labels,
-        })
-    }
-
-    /// Build a projected Dynamic map for a specific response scope.
-    ///
-    /// - `"global"`: all fields, writable fields depend on block type
-    /// - `"text"`: content + metadata + labels writable; tool fields hidden
-    /// - `"tool"`: tool_name + arguments + metadata + labels writable; content hidden
-    /// - `"thinking"`: content + metadata + labels writable; tool fields hidden
-    pub fn project_for_scope(&self, scope: &str) -> Dynamic {
-        let mut map = rhai::Map::new();
-
-        // Read-only context (always included)
-        map.insert("block_type".into(), self.block_type.clone().into());
-        map.insert("model".into(), self.model.clone().into());
-        map.insert("user_id".into(), self.user_id.clone().into());
-        map.insert(
-            "app_id".into(),
-            self.app_id
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-        map.insert("api_version".into(), self.api_version.clone().into());
-        map.insert(
-            "tool_id".into(),
-            self.tool_id
-                .as_ref()
-                .map_or(Dynamic::UNIT, |s| s.clone().into()),
-        );
-
-        // Metadata and labels (always writable)
-        let meta: rhai::Map = self
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone().into(), Dynamic::from(v.clone())))
-            .collect();
-        map.insert("metadata".into(), Dynamic::from_map(meta));
-        let labels: rhai::Array = self.labels.iter().map(|l| Dynamic::from(l.clone())).collect();
-        map.insert("labels".into(), Dynamic::from_array(labels));
-
-        match scope {
-            "global" => {
-                // All fields visible — writable fields depend on block type
-                map.insert("content".into(), self.content.clone().into());
-                map.insert(
-                    "tool_name".into(),
-                    self.tool_name
-                        .as_ref()
-                        .map_or(Dynamic::UNIT, |s| s.clone().into()),
-                );
-                map.insert(
-                    "arguments".into(),
-                    self.arguments
-                        .as_ref()
-                        .map_or(Dynamic::UNIT, |s| s.clone().into()),
-                );
-            }
-            "text" | "thinking" => {
-                // Content writable, tool fields hidden
-                map.insert("content".into(), self.content.clone().into());
-                // tool_name and arguments set to unit (hidden)
-                map.insert("tool_name".into(), Dynamic::UNIT);
-                map.insert("arguments".into(), Dynamic::UNIT);
-            }
-            "tool" => {
-                // tool_name + arguments writable, content hidden
-                map.insert("content".into(), Dynamic::UNIT);
-                map.insert(
-                    "tool_name".into(),
-                    self.tool_name
-                        .as_ref()
-                        .map_or(Dynamic::UNIT, |s| s.clone().into()),
-                );
-                map.insert(
-                    "arguments".into(),
-                    self.arguments
-                        .as_ref()
-                        .map_or(Dynamic::UNIT, |s| s.clone().into()),
-                );
-            }
-            _ => {
-                // Unknown scope — treat as global
-                return self.to_dynamic();
-            }
+    /// Takes over what a script of this scope returned, for the fields this kind of block has: all
+    /// of it, or nothing when any of it is refused.
+    pub fn merge_from_scope(&mut self, scope: &str, returned: Value) -> Result<(), String> {
+        let tool = scope == "tool" || (scope == "global" && self.block_type == "tool_use");
+        let mut ctx = Returned::new("ctx", returned)?;
+        let metadata = ctx.text_map("metadata")?;
+        let labels = ctx.texts("labels")?;
+        if tool {
+            let (name, arguments) = (ctx.nullable_text("tool_name")?, ctx.nullable_text("arguments")?);
+            self.tool_name = name;
+            self.arguments = arguments;
+        } else {
+            self.content = ctx.text("content")?;
         }
-
-        Dynamic::from_map(map)
-    }
-
-    /// Merge writable fields from a scoped execution result back into this context.
-    ///
-    /// Only fields writable for the given scope + block type are read back.
-    pub fn merge_from_scope(&mut self, scope: &str, result: &Dynamic) {
-        let Some(map) = result.read_lock::<rhai::Map>() else {
-            return;
-        };
-
-        // Always merge metadata and labels
-        if let Some(meta) = map.get("metadata").and_then(|v| v.read_lock::<rhai::Map>()) {
-            self.metadata = meta
-                .iter()
-                .filter_map(|(k, v)| v.clone().into_string().ok().map(|s| (k.to_string(), s)))
-                .collect();
-        }
-        if let Some(arr) = map.get("labels").and_then(|v| v.read_lock::<rhai::Array>()) {
-            self.labels = arr
-                .iter()
-                .filter_map(|v| v.clone().into_string().ok())
-                .collect();
-        }
-
-        match scope {
-            "global" => {
-                // Writable fields depend on block type
-                match self.block_type.as_str() {
-                    "text" | "thinking" => {
-                        if let Some(content) =
-                            map.get("content").and_then(|v| v.clone().into_string().ok())
-                        {
-                            self.content = content;
-                        }
-                    }
-                    "tool_use" => {
-                        self.tool_name = map.get("tool_name").and_then(|v| {
-                            if v.is_unit() {
-                                None
-                            } else {
-                                v.clone().into_string().ok()
-                            }
-                        });
-                        self.arguments = map.get("arguments").and_then(|v| {
-                            if v.is_unit() {
-                                None
-                            } else {
-                                v.clone().into_string().ok()
-                            }
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            "text" | "thinking" => {
-                if let Some(content) =
-                    map.get("content").and_then(|v| v.clone().into_string().ok())
-                {
-                    self.content = content;
-                }
-            }
-            "tool" => {
-                self.tool_name = map.get("tool_name").and_then(|v| {
-                    if v.is_unit() {
-                        None
-                    } else {
-                        v.clone().into_string().ok()
-                    }
-                });
-                self.arguments = map.get("arguments").and_then(|v| {
-                    if v.is_unit() {
-                        None
-                    } else {
-                        v.clone().into_string().ok()
-                    }
-                });
-            }
-            _ => {
-                // Unknown scope — merge all writable fields
-                if let Some(full) = ResponseBlockContext::from_dynamic(result) {
-                    self.content = full.content;
-                    self.tool_name = full.tool_name;
-                    self.arguments = full.arguments;
-                    self.metadata = full.metadata;
-                    self.labels = full.labels;
-                }
-            }
-        }
+        self.metadata = metadata.unwrap_or_else(|| std::mem::take(&mut self.metadata));
+        self.labels = labels.unwrap_or_else(|| std::mem::take(&mut self.labels));
+        Ok(())
     }
 
     /// Returns true if the block was modified compared to original values.
@@ -426,6 +150,8 @@ pub fn scope_matches_block_type(scope: &str, block_type: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scripting::{Mode, run};
+    use serde_json::json;
 
     fn sample_text_ctx() -> ResponseBlockContext {
         ResponseBlockContext {
@@ -475,162 +201,136 @@ mod tests {
         }
     }
 
+    /// A script of `scope` run over `ctx`, and what it returned taken over.
+    fn run_script(ctx: &mut ResponseBlockContext, scope: &str, source: &str) {
+        let returned = run(source, Mode::Once, &ctx.project_for_scope(scope), &mut streamscope_sandbox::Budget::new()).unwrap();
+        ctx.merge_from_scope(scope, returned).unwrap();
+    }
+
+    /// The `ctx` a script of `scope` reads.
+    fn seen(ctx: &ResponseBlockContext, scope: &str) -> serde_json::Value {
+        let source = "import json\ndef transform(ctx): return json.dumps(ctx)";
+        match run(source, Mode::Once, &ctx.project_for_scope(scope), &mut streamscope_sandbox::Budget::new()).unwrap() {
+            Value::Text(text) => serde_json::from_str(&text).unwrap(),
+            other => panic!("expected a text, got {other:?}"),
+        }
+    }
+
     #[test]
     fn roundtrip_text_block() {
         let ctx = sample_text_ctx();
-        let dyn_val = ctx.to_dynamic();
-        let restored = ResponseBlockContext::from_dynamic(&dyn_val).unwrap();
-        assert_eq!(restored.block_type, "text");
-        assert_eq!(restored.content, "Hello world");
-        assert!(restored.tool_name.is_none());
-        assert_eq!(restored.model, "gpt-4o");
-        assert_eq!(restored.user_id, "user-123");
-        assert_eq!(restored.app_id.as_deref(), Some("test-app"));
+        assert_eq!(seen(&ctx, "global"), json!({
+            "block_type": "text", "content": "Hello world", "tool_name": null, "tool_id": null, "arguments": null,
+            "model": "gpt-4o", "user_id": "user-123", "app_id": "test-app", "api_version": "chat_completions",
+            "metadata": {}, "labels": [],
+        }));
+        let mut restored = ctx.clone();
+        run_script(&mut restored, "global", "def transform(ctx): return ctx");
+        assert_eq!(format!("{restored:?}"), format!("{ctx:?}"));
     }
 
     #[test]
     fn roundtrip_tool_block() {
         let ctx = sample_tool_ctx();
-        let dyn_val = ctx.to_dynamic();
-        let restored = ResponseBlockContext::from_dynamic(&dyn_val).unwrap();
-        assert_eq!(restored.block_type, "tool_use");
-        assert_eq!(restored.tool_name.as_deref(), Some("Bash"));
-        assert_eq!(restored.tool_id.as_deref(), Some("call_123"));
-        assert!(restored.arguments.as_ref().unwrap().contains("ls"));
+        let seen = seen(&ctx, "global");
+        assert_eq!(seen["block_type"], "tool_use");
+        assert_eq!(seen["tool_name"], "Bash");
+        assert_eq!(seen["tool_id"], "call_123");
+        assert_eq!(seen["arguments"], r#"{"command":"ls"}"#);
+        let mut restored = ctx.clone();
+        run_script(&mut restored, "global", "def transform(ctx): return ctx");
+        assert_eq!(format!("{restored:?}"), format!("{ctx:?}"));
     }
 
     #[test]
     fn text_scope_hides_tool_fields() {
-        let ctx = sample_tool_ctx();
-        let projected = ctx.project_for_scope("text");
-        let map = projected.read_lock::<rhai::Map>().unwrap();
-        // tool fields should be unit
-        assert!(map.get("tool_name").unwrap().is_unit());
-        assert!(map.get("arguments").unwrap().is_unit());
-        // content should be visible
-        assert!(map.contains_key("content"));
+        let mut ctx = sample_tool_ctx();
+        ctx.content = "beside".to_string();
+        let seen = seen(&ctx, "text");
+        assert!(seen["tool_name"].is_null());
+        assert!(seen["arguments"].is_null());
+        assert_eq!(seen["content"], "beside");
     }
 
     #[test]
     fn tool_scope_hides_content() {
-        let ctx = sample_text_ctx();
-        let projected = ctx.project_for_scope("tool");
-        let map = projected.read_lock::<rhai::Map>().unwrap();
-        // content should be unit
-        assert!(map.get("content").unwrap().is_unit());
-        // tool_name should be visible (unit because text block has no tool_name)
-        assert!(map.contains_key("tool_name"));
+        let mut ctx = sample_tool_ctx();
+        ctx.content = "beside".to_string();
+        let seen = seen(&ctx, "tool");
+        assert_eq!(seen.get("content"), Some(&serde_json::Value::Null));
+        assert_eq!(seen["tool_name"], "Bash");
+        // A text block has no tool: the key is there, and empty.
+        assert_eq!(self::seen(&sample_text_ctx(), "tool").get("tool_name"), Some(&serde_json::Value::Null));
     }
 
     #[test]
     fn global_scope_shows_all_fields() {
-        let ctx = sample_tool_ctx();
-        let projected = ctx.project_for_scope("global");
-        let map = projected.read_lock::<rhai::Map>().unwrap();
-        assert!(!map.get("tool_name").unwrap().is_unit());
-        assert!(!map.get("arguments").unwrap().is_unit());
-        assert_eq!(
-            map.get("block_type")
-                .unwrap()
-                .clone()
-                .into_string()
-                .unwrap(),
-            "tool_use"
-        );
+        let mut ctx = sample_tool_ctx();
+        ctx.content = "beside".to_string();
+        let seen = seen(&ctx, "global");
+        assert_eq!(seen["tool_name"], "Bash");
+        assert_eq!(seen["arguments"], r#"{"command":"ls"}"#);
+        assert_eq!(seen["content"], "beside");
+        assert_eq!(seen["block_type"], "tool_use");
     }
 
     #[test]
     fn merge_text_scope_updates_content() {
         let mut ctx = sample_text_ctx();
-        let mut projected = ctx.project_for_scope("text");
-        {
-            let mut map = projected.write_lock::<rhai::Map>().unwrap();
-            map.insert("content".into(), "Modified text".into());
-        }
-        ctx.merge_from_scope("text", &projected);
+        run_script(&mut ctx, "text", "def transform(ctx): ctx['content'] = 'Modified text'; return ctx");
         assert_eq!(ctx.content, "Modified text");
     }
 
     #[test]
     fn merge_tool_scope_updates_tool_fields() {
         let mut ctx = sample_tool_ctx();
-        let mut projected = ctx.project_for_scope("tool");
-        {
-            let mut map = projected.write_lock::<rhai::Map>().unwrap();
-            map.insert("tool_name".into(), "Write".into());
-            map.insert(
-                "arguments".into(),
-                r#"{"path":"/tmp/x"}"#.to_string().into(),
-            );
-        }
-        ctx.merge_from_scope("tool", &projected);
+        run_script(&mut ctx, "tool", r#"
+def transform(ctx):
+    ctx['tool_name'] = 'Write'
+    ctx['arguments'] = '{"path":"/tmp/x"}'
+    ctx['tool_id'] = 'other'
+    return ctx
+"#);
         assert_eq!(ctx.tool_name.as_deref(), Some("Write"));
-        assert!(ctx.arguments.as_ref().unwrap().contains("/tmp/x"));
-        // tool_id should be unchanged (read-only)
+        assert_eq!(ctx.arguments.as_deref(), Some(r#"{"path":"/tmp/x"}"#));
+        // Read only: the script's write is not taken over.
         assert_eq!(ctx.tool_id.as_deref(), Some("call_123"));
     }
 
     #[test]
     fn merge_text_scope_does_not_affect_tool_fields() {
         let mut ctx = sample_tool_ctx();
-        let original_tool = ctx.tool_name.clone();
-        let original_args = ctx.arguments.clone();
-        let projected = ctx.project_for_scope("text");
-        ctx.merge_from_scope("text", &projected);
-        // Tool fields preserved
-        assert_eq!(ctx.tool_name, original_tool);
-        assert_eq!(ctx.arguments, original_args);
+        run_script(&mut ctx, "text", "def transform(ctx): ctx['tool_name'] = 'x'; ctx['arguments'] = '{}'; return ctx");
+        assert_eq!(ctx.tool_name, sample_tool_ctx().tool_name);
+        assert_eq!(ctx.arguments, sample_tool_ctx().arguments);
     }
 
     #[test]
     fn merge_global_scope_text_block() {
         let mut ctx = sample_text_ctx();
-        let mut projected = ctx.project_for_scope("global");
-        {
-            let mut map = projected.write_lock::<rhai::Map>().unwrap();
-            map.insert("content".into(), "New content".into());
-        }
-        ctx.merge_from_scope("global", &projected);
+        run_script(&mut ctx, "global", "def transform(ctx): ctx['content'] = 'New content'; return ctx");
         assert_eq!(ctx.content, "New content");
     }
 
     #[test]
     fn merge_global_scope_tool_block() {
         let mut ctx = sample_tool_ctx();
-        let mut projected = ctx.project_for_scope("global");
-        {
-            let mut map = projected.write_lock::<rhai::Map>().unwrap();
-            map.insert("tool_name".into(), "Read".into());
-        }
-        ctx.merge_from_scope("global", &projected);
+        run_script(&mut ctx, "global", "def transform(ctx): ctx['tool_name'] = 'Read'; return ctx");
         assert_eq!(ctx.tool_name.as_deref(), Some("Read"));
     }
 
     #[test]
     fn labels_are_always_merged() {
         let mut ctx = sample_text_ctx();
-        let mut projected = ctx.project_for_scope("text");
-        {
-            let mut map = projected.write_lock::<rhai::Map>().unwrap();
-            let labels = vec![Dynamic::from("pii_redacted".to_string())];
-            map.insert("labels".into(), Dynamic::from_array(labels));
-        }
-        ctx.merge_from_scope("text", &projected);
+        run_script(&mut ctx, "text", "def transform(ctx): ctx['labels'].append('pii_redacted'); return ctx");
         assert_eq!(ctx.labels, vec!["pii_redacted"]);
     }
 
     #[test]
     fn metadata_is_always_merged() {
         let mut ctx = sample_text_ctx();
-        let mut projected = ctx.project_for_scope("tool");
-        {
-            let mut map = projected.write_lock::<rhai::Map>().unwrap();
-            let mut meta = rhai::Map::new();
-            meta.insert("key".into(), "value".into());
-            map.insert("metadata".into(), Dynamic::from_map(meta));
-        }
-        ctx.merge_from_scope("tool", &projected);
-        assert_eq!(ctx.metadata.get("key").unwrap(), "value");
+        run_script(&mut ctx, "tool", "def transform(ctx): ctx['metadata']['key'] = 'value'; return ctx");
+        assert_eq!(ctx.metadata["key"], "value");
     }
 
     #[test]
@@ -665,12 +365,7 @@ mod tests {
     #[test]
     fn thinking_scope_projection_roundtrip() {
         let mut ctx = sample_thinking_ctx();
-        let mut projected = ctx.project_for_scope("thinking");
-        {
-            let mut map = projected.write_lock::<rhai::Map>().unwrap();
-            map.insert("content".into(), "Redacted thinking".into());
-        }
-        ctx.merge_from_scope("thinking", &projected);
+        run_script(&mut ctx, "thinking", "def transform(ctx): ctx['content'] = 'Redacted thinking'; return ctx");
         assert_eq!(ctx.content, "Redacted thinking");
     }
 }

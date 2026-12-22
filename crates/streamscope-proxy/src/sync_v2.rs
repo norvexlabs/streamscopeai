@@ -504,7 +504,6 @@ mod tests {
     fn targets() -> ConfigTargets {
         ConfigTargets {
             tenant_registry: streamscope_core::config::new_tenant_registry(),
-            script_engine: Arc::new(streamscope_core::scripting::ScriptEngine::new()),
             active_programs: Arc::new(arc_swap::ArcSwap::from_pointee(Vec::new())),
             config_ready: Arc::default(),
             response_cache: Arc::new(streamscope_core::proxy::response_cache::ResponseCache::new(1 << 20, 100)),

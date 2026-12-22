@@ -1,5 +1,8 @@
 # Rust
 target/
+# The sandboxed Python, built from its source before any cargo run
+crates/streamscope-sandbox/module/*
+!crates/streamscope-sandbox/module/.gitkeep
 # Proptest failure seeds — regenerated on demand; the property is the guard.
 *.proptest-regressions
 proptest-regressions/

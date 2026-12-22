@@ -2595,6 +2595,10 @@ async fn token_authorization_code(
         return Err(refused);
     }
 
+    // Disabled since they consented: a token minted now would miss the
+    // revocation that ended their others.
+    super::oauth_common::require_active_subject(&mut tx, user_id).await?;
+
     // Re-resolve the access-granting workspace (membership may have changed
     // since the code was issued); reject if the subject no longer has a path.
     let workspace_id = resolve_mcp_workspace(tenant_id, &mut tx, user_id, virtual_server_id)
@@ -2857,17 +2861,7 @@ async fn token_refresh(
     // outlive its access token — present a refresh token and you get another
     // hour, plus another 30 days of refresh — so without this a disabled user
     // renews forever.
-    let subject_active: Option<bool> = sqlx::query_scalar("SELECT is_active FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| {
-            tracing::error!("refresh: subject lookup: {e}");
-            ApiError::internal("failed to verify account")
-        })?;
-    if subject_active != Some(true) {
-        return Err(ApiError::forbidden("account disabled").code(ApiErrorCode::PermissionDenied));
-    }
+    super::oauth_common::require_active_subject(&mut tx, user_id).await?;
 
     // Re-resolve the workspace on rotation so a member moved between workspaces
     // (or stripped of access) gets a token reflecting current state.

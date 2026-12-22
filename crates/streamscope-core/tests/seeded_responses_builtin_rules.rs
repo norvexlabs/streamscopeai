@@ -103,6 +103,46 @@ fn a_patch_to_a_credential_file_is_blocked_and_one_to_source_is_not() {
     assert_eq!(fired, None, "the rule fired on an ordinary source file");
 }
 
+/// A `shell_call` lists command lines, each run after the one before: each is a
+/// statement of its own, so no word of one reads as an argument of another.
+#[test]
+fn a_shell_calls_commands_are_read_one_per_statement() {
+    const RULE: &str = "ASI02-06";
+    for commands in [
+        &["rm -rf dist/", "/usr/bin/find . -name x"][..],
+        &["rm -rf ./dist", "./node_modules/.bin/eslint ."],
+        &["rm -rf build", "mkdir -p build", "cd build", "cmake .."],
+    ] {
+        let item = shell(commands);
+        let (tool_id, fired) = read_through(RULE, &item);
+        assert_eq!(tool_id.as_deref(), Some("shell_exec"), "the profile no longer resolves for {item}");
+        assert_eq!(fired, None, "a word of a later command read as rm's target: {item}");
+    }
+    // The positive control: a command of its own is still read.
+    let (_, fired) = read_through(RULE, &shell(&["cd /srv", "rm -rf ."]));
+    assert_eq!(fired.as_deref(), Some(RULE));
+    // A `cd` into a subfolder carries to the commands after it.
+    let (_, fired) = read_through(RULE, &shell(&["cd build", "rm -rf *"]));
+    assert_eq!(fired, None, "emptying the subfolder a command changed into read as the starting folder");
+}
+
+/// Only a `shell_call`'s `commands` are command lines: another tool's list
+/// under that name is still an argv, read as the one command it spells.
+#[test]
+fn another_tools_commands_list_is_an_argv() {
+    let rules: Vec<Rule> = seed::<Rule>("rules.json").into_iter().filter(|r| r.id == "ASI02-06").collect();
+    let mut profiles = seed::<FieldProfile>("tool_field_profiles.json");
+    let mut own = profiles.iter().find(|p| p.tool_pattern == "shell_call").cloned().expect("the shell_call profile");
+    own.tool_pattern = "run_commands".into();
+    own.id = None;
+    profiles.push(own);
+    let profiles = FieldProfileSet::new(profiles);
+    let args = json!({"commands": ["rm", "-rf", "/"]});
+    let result = classify_tool_call(&rules, None, None, Some(&profiles), None, "run_commands", Some(&args));
+    assert_eq!(result.tool_id.as_deref(), Some("shell_exec"));
+    assert_eq!(result.id.as_deref(), Some("ASI02-06"), "an argv under `commands` was read one word per line");
+}
+
 #[test]
 fn a_computer_call_resolves_to_a_tool_a_rule_can_name() {
     // No shipped rule targets a computer action; an operator's can, only

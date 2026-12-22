@@ -1101,11 +1101,6 @@ async fn sync_scripts(
         })?;
 
     for script in loader.load_scripts() {
-        let engine = streamscope_core::scripting::ScriptEngine::new();
-        if engine.validate(&script.source).is_err() {
-            tracing::warn!(name = %script.name, "seed script failed validation, skipping sync");
-            continue;
-        }
         // Upsert: insert new, update existing builtins, skip user-edited.
         // Note: `enabled` is deliberately excluded from updates — operators may have
         // toggled scripts on/off, and we don't want to override that choice on restart.

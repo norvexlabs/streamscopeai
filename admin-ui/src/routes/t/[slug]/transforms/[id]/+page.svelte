@@ -290,10 +290,10 @@
             <p class="mt-1 text-xs text-(--text-secondary)">
               {#if matchMode === 'span'}
                 The engine finds every match of the pattern below and runs your script once per match:
-                <code>fn transform(m)</code> with <code>m.matched</code>, <code>m.groups</code>,
-                <code>m.before</code>, <code>m.after</code> — return the replacement string.
+                <code>def transform(m)</code> with <code>m['matched']</code>, <code>m['groups']</code>,
+                <code>m['before']</code>, <code>m['after']</code> — return the replacement string.
               {:else}
-                Your script runs once over the whole scope: <code>fn transform(ctx)</code>.
+                Your script runs once over the whole scope: <code>def transform(ctx)</code>.
               {/if}
             </p>
           </div>
@@ -363,7 +363,7 @@
         <!-- Source editor -->
         <div class="rounded-xl border border-(--border) bg-(--bg-secondary) overflow-hidden">
           <div class="flex items-center justify-between px-4 py-3 border-b border-(--border)">
-            <span class="text-sm font-medium text-(--text-primary)">Rhai Source</span>
+            <span class="text-sm font-medium text-(--text-primary)">Python source</span>
             <div class="flex items-center gap-2">
               {#if validationStatus === 'checking'}
                 <span class="text-xs text-(--text-secondary)">Checking…</span>

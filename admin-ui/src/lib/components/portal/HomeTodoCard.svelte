@@ -35,7 +35,7 @@
     </header>
     <ul class="divide-y divide-(--border)">
       {#each todos as t, i (i)}
-        {@const l = look(t)}
+        {const l = $derived(look(t))}
         <li class="flex items-center gap-3 px-5 py-2.5 text-sm" data-testid="home-todo-item" data-kind={t.kind}>
           <Icon name={l.icon} size="sm" tone={l.tone} />
           {#if t.kind === 'no_key'}

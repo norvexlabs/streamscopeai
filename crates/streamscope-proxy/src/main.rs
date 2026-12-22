@@ -171,8 +171,14 @@ async fn run() -> anyhow::Result<()> {
     let edge_shutdown_token = tokio_util::sync::CancellationToken::new();
     let loops_shutdown_token = tokio_util::sync::CancellationToken::new();
 
+    // The tasks that write audit records after their request's connection
+    // has ended (a stream's audit, a row a cancelled caller handed over):
+    // graceful shutdown waits on it before draining the writers.
+    let audit_task_tracker = tokio_util::task::TaskTracker::new();
+
     // Create audit channel.
     let (audit_tx, audit_rx) = audit::create_audit_channel();
+    let audit_tx = audit_tx.tracked(audit_task_tracker.clone());
 
     let audit_writer_handle = tokio::spawn(audit::audit_writer_task(
         audit_rx,
@@ -185,6 +191,7 @@ async fn run() -> anyhow::Result<()> {
     // record delivered again is stored once.
     let (mcp_audit_tx, mcp_audit_rx) =
         streamscope_core::audit::mcp::create_mcp_audit_channel();
+    let mcp_audit_tx = mcp_audit_tx.tracked(audit_task_tracker.clone());
     // Per-(tenant, user) MCP event bus, shared by the MCP gateway (the
     // `tools/call` SSE pump and the GET-channel handler) and the edge link,
     // which publishes the events other instances relay through admin-api.
@@ -227,7 +234,6 @@ async fn run() -> anyhow::Result<()> {
 
     // What `outbox_pending` counts: the LLM pipeline's unfinished stream audit
     // tasks, every audit channel's records not yet forwarded, and the outbox.
-    let audit_task_tracker = tokio_util::task::TaskTracker::new();
     let pending = edge_link::Pending::new(
         audit_task_tracker.clone(),
         vec![
@@ -255,6 +261,7 @@ async fn run() -> anyhow::Result<()> {
     let http_client = UpstreamClient::new()?;
 
     // Create script engine and active programs store.
+    streamscope_core::scripting::init().map_err(anyhow::Error::msg)?;
     let script_engine = Arc::new(streamscope_core::scripting::ScriptEngine::new());
     let initial_programs = if let Ok(Some(snapshot)) = config_snapshot::load_snapshot(&data_dir) {
         config_sync::collect_multi_tenant_programs(&snapshot)
@@ -472,7 +479,6 @@ async fn run() -> anyhow::Result<()> {
     let edge_handle = {
         let targets = config_sync::ConfigTargets {
             tenant_registry: tenant_registry.clone(),
-            script_engine: script_engine.clone(),
             active_programs: active_programs.clone(),
             config_ready: config_ready.clone(),
             response_cache: state.response_cache.clone(),

@@ -44,7 +44,7 @@ pub struct TenantSettings {
     /// One of "error", "warn", "info", "debug".
     pub log_level: Option<String>,
     /// One of "open", "closed".
-    pub rhai_fail_mode: Option<String>,
+    pub script_fail_mode: Option<String>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub retention_days: Option<i64>,
 
@@ -192,7 +192,7 @@ impl TenantSettings {
             content_logging_enabled: Some(cfg.content_logging_enabled),
             sanitize_tool_names: Some(cfg.sanitize_tool_names),
             log_level: Some(cfg.log_level.clone()),
-            rhai_fail_mode: Some(cfg.rhai_fail_mode.clone()),
+            script_fail_mode: Some(cfg.script_fail_mode.clone()),
             stream_idle_timeout_secs: Some(cfg.stream_idle_timeout_secs),
             retention_days: Some(crate::retention::DEFAULT_RETENTION_DAYS),
             agent_enabled: Some(false),
@@ -258,6 +258,20 @@ fn loop_guard_save(
             streamscope_core::config::loop_guard::LoopGuardSettings { mode, nudge_at, stop_at }.validate()
         }
         _ => Err("its mode and two thresholds are all set, or all null"),
+    }
+}
+
+#[cfg(test)]
+mod db_stats_tests {
+    use super::*;
+    use crate::db::tenant::TenantId;
+
+    /// The whole database's storage is the platform's to see; an organisation
+    /// sharing it is not shown it. The SYSTEM side is the positive control.
+    #[test]
+    fn only_the_platform_sees_the_whole_databases_storage() {
+        assert!(sees_platform_storage(TenantId::SYSTEM));
+        assert!(!sees_platform_storage(TenantId::from_credential(uuid::Uuid::from_u128(0xacde))));
     }
 }
 
@@ -419,10 +433,20 @@ fn savings_pct(stored: i64, projected: i64) -> f64 {
     ((1.0 - stored as f64 / projected as f64) * 100.0).max(0.0)
 }
 
+/// The whole database's storage, every organisation's rows together.
 #[derive(Serialize, ToSchema)]
-pub struct DbStatsResponse {
+pub struct PlatformStorage {
     pub tables: Vec<TableStats>,
     pub total_db_size_bytes: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DbStatsResponse {
+    /// The whole database's size and its largest tables: present for the
+    /// platform (the SYSTEM organisation) only. An organisation's own share of
+    /// a table is not measured, and the whole is not an organisation's to see.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<PlatformStorage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_dedup: Option<ContentDedupStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -591,16 +615,16 @@ pub async fn update_settings(
     // never makes it into `system_settings`. The pipeline still falls back
     // safely (unknown fail-mode → Open, unknown log-level → ignored), but
     // surfacing the error to the UI is strictly better than silent fallback.
-    if let Some(v) = raw_map.get("rhai_fail_mode")
+    if let Some(v) = raw_map.get("script_fail_mode")
         && !v.is_null()
     {
         let s = v.as_str().ok_or_else(|| {
-            ApiError::bad_request("rhai_fail_mode must be a string")
+            ApiError::bad_request("script_fail_mode must be a string")
                 .code(super::ApiErrorCode::SettingInvalid)
         })?;
         if !matches!(s, "open" | "closed") {
             return Err(ApiError::bad_request(format!(
-                "rhai_fail_mode must be 'open' or 'closed' (got '{s}')"
+                "script_fail_mode must be 'open' or 'closed' (got '{s}')"
             ))
             .code(super::ApiErrorCode::SettingInvalid));
         }
@@ -873,7 +897,7 @@ pub struct PurgeResponse {
     path = "/api/v1/admin/settings/db-stats",
     tag = "Settings",
     responses(
-        (status = 200, description = "Database statistics", body = DbStatsResponse),
+        (status = 200, description = "Database statistics: this organisation's deduplication, and for the platform (the SYSTEM organisation) the whole database's storage", body = DbStatsResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -883,6 +907,87 @@ pub async fn get_db_stats(
     State(state): State<Arc<AdminState>>,
     mut db: TenantConn,
 ) -> Result<Json<DbStatsResponse>, ApiError> {
+    let platform = if sees_platform_storage(db.tenant_id()) {
+        Some(platform_storage(&state).await?)
+    } else {
+        None
+    };
+
+    // Content dedup stats: queries tenant-scoped tables — use RLS connection.
+    // Every turn records its history's length and stored size, so the logical
+    // volume is a sum over turns, never a walk of their histories.
+    let content_dedup = crate::audit_store::stats::message_dedup(db.conn())
+    .await
+    .ok()
+    .and_then(|(unique, refs, stored, projected)| {
+        if unique == 0 {
+            None
+        } else {
+            Some(ContentDedupStats {
+                unique_messages: unique,
+                total_message_refs: refs,
+                stored_bytes: stored,
+                projected_bytes: projected,
+                savings_pct: savings_pct(stored, projected),
+            })
+        }
+    });
+
+    // Media blob dedup stats — tenant-scoped via RLS. References are counted
+    // where the purge looks for them: the blob_ref blocks of a media call and
+    // the entries of a chat's media summary.
+    let media_dedup = crate::audit_store::stats::media_dedup(db.conn())
+    .await
+    .ok()
+    .and_then(|(total, unique, refs, stored, projected)| {
+        (total > 0).then(|| MediaDedupStats {
+            total_blobs: total,
+            unique_hashes: unique,
+            total_refs: refs,
+            stored_bytes: stored,
+            projected_bytes: projected,
+            savings_pct: savings_pct(stored, projected),
+        })
+    });
+
+    // Tool-definition dedup stats — unions ref counts across both
+    // `tools_available_hash` and `tools_effective_hash`, so a turn with a
+    // policy-modified effective set contributes two refs (and we get the
+    // savings_pct that reflects both sides).
+    let tools_dedup = crate::audit_store::stats::tool_definition_dedup(db.conn())
+    .await
+    .ok()
+    .and_then(|(unique, refs, stored, projected)| {
+        if unique == 0 {
+            None
+        } else {
+            Some(ToolsDedupStats {
+                unique_tool_sets: unique,
+                total_tool_set_refs: refs,
+                stored_bytes: stored,
+                projected_bytes: projected,
+                savings_pct: savings_pct(stored, projected),
+            })
+        }
+    });
+
+    Ok(Json(DbStatsResponse {
+        platform,
+        content_dedup,
+        media_dedup,
+        tools_dedup,
+    }))
+}
+
+/// Whether the caller's organisation is shown the whole database's storage:
+/// the platform alone. Every other organisation shares that database, so its
+/// size and its tables' sizes say how much every other organisation uses.
+fn sees_platform_storage(tenant: crate::db::tenant::TenantId) -> bool {
+    tenant == crate::db::tenant::TenantId::SYSTEM
+}
+
+/// The whole database's size and its largest tables, read from the catalog.
+async fn platform_storage(state: &AdminState) -> Result<PlatformStorage, ApiError> {
     let db_err = |e: sqlx::Error| {
         tracing::error!("db stats query failed: {e}");
         ApiError::internal("internal error")
@@ -973,71 +1078,7 @@ pub async fn get_db_stats(
     .await
     .map_err(db_err)?;
 
-    // Content dedup stats: queries tenant-scoped tables — use RLS connection.
-    // Every turn records its history's length and stored size, so the logical
-    // volume is a sum over turns, never a walk of their histories.
-    let content_dedup = crate::audit_store::stats::message_dedup(db.conn())
-    .await
-    .ok()
-    .and_then(|(unique, refs, stored, projected)| {
-        if unique == 0 {
-            None
-        } else {
-            Some(ContentDedupStats {
-                unique_messages: unique,
-                total_message_refs: refs,
-                stored_bytes: stored,
-                projected_bytes: projected,
-                savings_pct: savings_pct(stored, projected),
-            })
-        }
-    });
-
-    // Media blob dedup stats — tenant-scoped via RLS. References are counted
-    // where the purge looks for them: the blob_ref blocks of a media call and
-    // the entries of a chat's media summary.
-    let media_dedup = crate::audit_store::stats::media_dedup(db.conn())
-    .await
-    .ok()
-    .and_then(|(total, unique, refs, stored, projected)| {
-        (total > 0).then(|| MediaDedupStats {
-            total_blobs: total,
-            unique_hashes: unique,
-            total_refs: refs,
-            stored_bytes: stored,
-            projected_bytes: projected,
-            savings_pct: savings_pct(stored, projected),
-        })
-    });
-
-    // Tool-definition dedup stats — unions ref counts across both
-    // `tools_available_hash` and `tools_effective_hash`, so a turn with a
-    // policy-modified effective set contributes two refs (and we get the
-    // savings_pct that reflects both sides).
-    let tools_dedup = crate::audit_store::stats::tool_definition_dedup(db.conn())
-    .await
-    .ok()
-    .and_then(|(unique, refs, stored, projected)| {
-        if unique == 0 {
-            None
-        } else {
-            Some(ToolsDedupStats {
-                unique_tool_sets: unique,
-                total_tool_set_refs: refs,
-                stored_bytes: stored,
-                projected_bytes: projected,
-                savings_pct: savings_pct(stored, projected),
-            })
-        }
-    });
-
-    Ok(Json(DbStatsResponse {
-        tables,
-        total_db_size_bytes,
-        content_dedup,
-        media_dedup,
-        tools_dedup,
-    }))
+    Ok(PlatformStorage { tables, total_db_size_bytes })
 }
 
 #[utoipa::path(

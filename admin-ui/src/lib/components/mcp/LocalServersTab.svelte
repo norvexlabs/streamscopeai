@@ -126,7 +126,7 @@
   {:else}
     <div class="divide-y divide-(--border)">
       {#each servers as s (s.id)}
-        {@const filled = developerFilled(s)}
+        {const filled = $derived(developerFilled(s))}
         <div class="px-6 py-4" data-testid="local-server-row" data-local-server-id={s.id}>
           <div class="flex items-center justify-between gap-3">
             <div class="min-w-0 flex-1">

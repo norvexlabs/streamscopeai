@@ -9,7 +9,7 @@
 //!
 //! Flow: the combined Stage-1 [`RegexSet`](regex::RegexSet) gate skips the whole
 //! no-PII case for free; on a hit each candidate runs its Stage-2 processor
-//! (native validator or AST-cached Rhai script), a context boost, the threshold,
+//! (native validator or required context word), a context boost, the threshold,
 //! and overlap resolution. [`redact`] masks findings in place
 //! (`[REDACTED:US_SSN]`), splicing right-to-left so byte offsets stay stable.
 //!
@@ -27,7 +27,7 @@ use crate::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
 use super::pii_recognizers::{engine, Processor};
 
 /// Bytes of surrounding text scanned on each side of a candidate for context
-/// words (boosts pattern-only/native scores; read by script processors).
+/// words (boosts pattern-only/native scores; gates a `ContextRequired` one).
 const CONTEXT_WINDOW_BYTES: usize = 48;
 
 /// Score added when a recognizer's context word appears near a candidate.
@@ -60,9 +60,6 @@ pub fn detect_pii(text: &str, settings: &PiiSettings) -> Vec<PiiFinding> {
         return Vec::new();
     }
 
-    // Created lazily — only when a script processor is actually reached, so the
-    // common native/pattern-only path pays nothing.
-    let mut script_engine: Option<rhai::Engine> = None;
     // (byte_start, byte_end, entity, score)
     let mut raw: Vec<(usize, usize, &'static str, f32)> = Vec::new();
 
@@ -81,19 +78,17 @@ pub fn detect_pii(text: &str, settings: &PiiSettings) -> Vec<PiiFinding> {
             let (accept, base) = match &rec.processor {
                 Processor::None => (true, pat.score),
                 Processor::Native(validate) => (validate(candidate), pat.score),
-                Processor::Script(ast) => {
-                    let engine_ref =
-                        script_engine.get_or_insert_with(crate::scripting::engine::create_engine);
-                    run_script(engine_ref, ast.as_ref(), candidate, &context, pat.score)
+                Processor::ContextRequired { any, score } => {
+                    (any.iter().any(|w| context_lc.contains(w.as_str())), *score)
                 }
             };
             if !accept {
                 continue;
             }
-            // A script owns its own score (it already weighed the context); the
+            // A `ContextRequired` score already counts the context; the
             // ±N context boost applies only to pattern-only / native findings.
             let mut score = base;
-            if !matches!(rec.processor, Processor::Script(_))
+            if !matches!(rec.processor, Processor::ContextRequired { .. })
                 && has_context(&context_lc, &rec.context)
             {
                 score = (score + CONTEXT_BOOST).min(1.0);
@@ -226,41 +221,6 @@ fn surrounding(text: &str, byte_start: usize, byte_end: usize) -> String {
 /// window.
 fn has_context(window_lc: &str, words: &[String]) -> bool {
     words.iter().any(|w| window_lc.contains(&w.to_lowercase()))
-}
-
-/// Run a Stage-2 script: `process(candidate, context) -> #{ is_pii, score? }`.
-/// A script error drops the candidate (fail-safe), never panics.
-fn run_script(
-    engine: &rhai::Engine,
-    ast: &rhai::AST,
-    candidate: &str,
-    context: &str,
-    base: f32,
-) -> (bool, f32) {
-    let mut scope = rhai::Scope::new();
-    match engine.call_fn::<rhai::Map>(
-        &mut scope,
-        ast,
-        "process",
-        (candidate.to_string(), context.to_string()),
-    ) {
-        Ok(map) => {
-            let is_pii = map
-                .get("is_pii")
-                .and_then(|v| v.as_bool().ok())
-                .unwrap_or(false);
-            let score = map
-                .get("score")
-                .and_then(|v| v.as_float().ok())
-                .map(|f| f as f32)
-                .unwrap_or(base);
-            (is_pii, score)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "PII recognizer script error; dropping candidate");
-            (false, base)
-        }
-    }
 }
 
 /// Distinct entity types in `findings`, in first-seen order.
@@ -442,11 +402,11 @@ mod tests {
     }
 
     #[test]
-    fn script_recognizer_requires_context() {
-        // Bare digit run with no banking context → the script rejects it.
+    fn a_context_required_recognizer_needs_its_word() {
+        // Bare digit run with no banking context → rejected.
         let bare = detect_pii("order number 12345678901", &settings());
         assert!(!bare.iter().any(|f| f.entity_type == "US_BANK_NUMBER"));
-        // Same digits with banking context → the script accepts it.
+        // Same digits with banking context → accepted.
         let ctx = detect_pii("my bank account number is 12345678901", &settings());
         assert!(ctx.iter().any(|f| f.entity_type == "US_BANK_NUMBER"));
     }

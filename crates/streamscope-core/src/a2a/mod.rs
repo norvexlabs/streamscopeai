@@ -9,6 +9,7 @@
 //! message's parts into the canonical block vocabulary shared with the LLM
 //! protocols — the one place policy, guardrail, and rendering read content from.
 
+pub mod answer;
 pub mod card;
 pub mod domain;
 pub mod errors;

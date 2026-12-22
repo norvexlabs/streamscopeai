@@ -128,14 +128,14 @@
     {#if row.kind === 'llm'}
       <div class="flex flex-wrap items-center gap-1.5">
         {#each row.outcomes as o (o)}
-          {@const s = outcomeStyle(o)}
+          {const s = $derived(outcomeStyle(o))}
           <span
             class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase border"
             style="color: {s.fg}; border-color: {s.border}; background: {s.bg}"
           >{s.label}</span>
         {/each}
         {#if row.risk_level && row.risk_level !== 'safe' && row.risk_level !== 'blocked'}
-          {@const fg = riskFg(row.risk_level)}
+          {const fg = $derived(riskFg(row.risk_level))}
           <span
             class="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase"
             style="color: {fg}; background: color-mix(in srgb, {fg} 10%, transparent)"
@@ -171,7 +171,7 @@
         <span class="font-mono truncate max-w-xl" title={row.argument_summary}>{row.argument_summary}</span>
       {/if}
     {:else if row.kind === 'mcp'}
-      {@const mk = methodKind(row.method)}
+      {const mk = $derived(methodKind(row.method))}
       {#if row.virtual_server_slug}
         <span class="font-mono text-(--text-primary)">{row.virtual_server_slug}</span>
         <span>&middot;</span>

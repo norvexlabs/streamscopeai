@@ -241,7 +241,7 @@
       {:else}
         <div class="space-y-2">
           {#each rows as row, i (row)}
-            {@const dupe = duplicatePairs.has(`${row.from.toUpperCase()}>${row.to.toUpperCase()}`)}
+            {const dupe = $derived(duplicatePairs.has(`${row.from.toUpperCase()}>${row.to.toUpperCase()}`))}
             <div class="flex items-center gap-2">
               <div class="w-24"><CurrencyInput bind:value={row.from} placeholder="From" /></div>
               <Icon name="chevronRight" size="sm" tone="neutral" />

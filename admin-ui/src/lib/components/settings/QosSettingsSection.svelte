@@ -268,8 +268,8 @@
         </thead>
         <tbody>
           {#each classes as c (c.id)}
-            {@const wait = effectiveWait(c.queue_ttl_ms, holds)}
-            {@const assigned = assignmentSummary(c)}
+            {const wait = $derived(effectiveWait(c.queue_ttl_ms, holds))}
+            {const assigned = $derived(assignmentSummary(c))}
             <tr class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors" data-qos-class={c.name}>
               <td class="px-3 py-2">
                 <div class="flex items-center gap-2 flex-wrap">

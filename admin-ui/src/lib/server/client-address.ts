@@ -15,6 +15,13 @@
  * the chain is read exactly as far as `TRUSTED_PROXY_HOPS` plus this tier — a
  * browser-written entry in front of those is never read.
  *
+ * The proof header is on EVERY call, with a value that proves nothing when
+ * there is no secret, and the chain always has an entry for this tier's peer, a
+ * placeholder when it is not known. Where the operator limits administration to
+ * a list of addresses, admin-api must be able to tell "a browser I cannot name"
+ * from a direct call: sent bare, this tier's own address would be judged in the
+ * browser's place.
+ *
  * Keep the two constants identical to `BROWSER_TIER_HEADER` and
  * `BROWSER_TIER_PROOF_DOMAIN` in admin-api's `middleware/ip_rate_limit.rs` —
  * the `lint-admin-fetch.sh` lint fails when they differ.
@@ -35,6 +42,9 @@ export function browserTierProof(internalServiceSecret: string): string | null {
     .digest('hex');
 }
 
+/** The header's value when no secret is configured. */
+const UNPROVEN = 'unproven';
+
 /** Placeholder for a chain entry that is not an address — see `forwardingHeaders`. */
 const NOT_AN_ADDRESS = 'unknown';
 
@@ -49,11 +59,9 @@ export function forwardingHeaders(
   peerAddress: string | null,
   proof: string | null,
 ): Record<string, string> {
-  // Without the address this tier was reached from, relaying the incoming
-  // chain alone would make admin-api read one entry too far to the left — the
-  // one a client can write.
-  const peer = asAddress(peerAddress);
-  if (!peer || !proof) return {};
+  // Without the proof no extra hop is read: the chain would be read one entry
+  // too far to the right, so it is not relayed.
+  if (!proof) return { [BROWSER_TIER_HEADER]: UNPROVEN };
   // Every entry keeps its POSITION: admin-api reads a fixed distance from the
   // right, so dropping an entry would shift that read onto one the client wrote.
   // An entry that is not an address is replaced by a placeholder admin-api
@@ -64,8 +72,11 @@ export function forwardingHeaders(
     .split(',')
     .filter((entry) => entry.trim() !== '')
     .map((entry) => asAddress(entry) ?? NOT_AN_ADDRESS);
+  // The peer's entry is there even when unknown: relaying the incoming chain
+  // alone would make admin-api read one entry too far to the left — the one a
+  // client can write.
   return {
-    'x-forwarded-for': [...chain, peer].join(', '),
+    'x-forwarded-for': [...chain, asAddress(peerAddress) ?? NOT_AN_ADDRESS].join(', '),
     [BROWSER_TIER_HEADER]: proof,
   };
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import {
 	BADGE_REGISTRY,
 	badgeFilterGroups,
@@ -197,6 +197,11 @@ describe('guardrail_error tooltip', () => {
 	it('names any other reason as the detector error it is', () => {
 		expect(tooltip('timeout')).toContain('detector errored (timeout)');
 		expect(tooltip('transport')).toContain('detector errored (transport)');
+	});
+
+	it('sends an unreadable classifier setting to where it is saved again', () => {
+		expect(tooltip('settings')).toContain('Save them again under Settings → Guardrail');
+		expect(tooltip('settings')).not.toContain('detector errored');
 	});
 
 	it('tells a missing credential from one the vendor refused', () => {

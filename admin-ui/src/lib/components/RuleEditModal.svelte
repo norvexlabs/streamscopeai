@@ -740,8 +740,8 @@
                   class="text-xs text-(--accent) hover:underline self-start">+ Add substring</button>
               </div>
             {:else if cond.op === 'detector'}
-              {@const selectedName = typeof cond.value === 'string' ? cond.value : ''}
-              {@const selected = detectors.find((d) => d.name === selectedName)}
+              {const selectedName = $derived(typeof cond.value === 'string' ? cond.value : '')}
+              {const selected = $derived(detectors.find((d) => d.name === selectedName))}
               <SelectInput
                 value={selectedName}
                 onchange={(e) => setStringValue(i, (e.currentTarget as HTMLSelectElement).value)}

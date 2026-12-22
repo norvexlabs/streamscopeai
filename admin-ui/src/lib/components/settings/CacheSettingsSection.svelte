@@ -333,7 +333,7 @@
           </thead>
           <tbody>
             {#each presets as p (p.id)}
-              {@const status = semanticStatus(p.mode)}
+              {const status = $derived(semanticStatus(p.mode))}
               <tr class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors">
                 <td class="px-3 py-2 font-medium text-(--text-primary)">{p.name}</td>
                 <td class="px-3 py-2">

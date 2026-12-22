@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fromAction } from 'svelte/attachments';
   import { enhance } from '$app/forms';
   import BrandHeader from '#lib/components/BrandHeader.svelte';
   import SourceLink from '#lib/components/SourceLink.svelte';
@@ -34,7 +35,7 @@
         </div>
       {/if}
 
-      <form method="POST" use:enhance>
+      <form method="POST" {@attach fromAction(enhance)}>
         <div class="space-y-4">
           <div>
             <label for="slug" class="block text-sm font-medium text-(--text-secondary) mb-1.5">{orgLabel}</label>

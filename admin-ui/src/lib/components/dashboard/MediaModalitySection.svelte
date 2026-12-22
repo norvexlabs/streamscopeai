@@ -178,7 +178,7 @@
     </div>
   {:else}
     {#each categoryGroups as [category, dirs]}
-      {@const color = getColor(category)}
+      {const color = $derived(getColor(category))}
       <div>
         <div class="flex items-center gap-2 mb-3">
           <Icon name={categoryIcon(category)} color={color.text} />
@@ -186,7 +186,7 @@
         </div>
         <div class="grid grid-cols-1 {dirs.length > 1 ? 'md:grid-cols-2' : ''} gap-4">
           {#each dirs as dir}
-            {@const link = drillLink(dir.drill_down)}
+            {const link = $derived(drillLink(dir.drill_down))}
             <a
               href={link ? thref(slug, link) : undefined}
               class="block bg-(--bg-card) rounded-xl p-5 border border-(--border) hover:bg-(--bg-elevated) hover:border-(--accent) transition-colors cursor-pointer"

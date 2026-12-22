@@ -22,6 +22,11 @@ describe('classifyCallbackRefusal', () => {
     expect(classifyCallbackRefusal('domain_not_allowed')).toBe('access_denied');
   });
 
+  it('reads a refused network address as its own class, never as a decision about the account', () => {
+    expect(classifyCallbackRefusal('admin_address_refused')).toBe('address_refused');
+    expect(forcesAccountChooser('address_refused')).toBe(false);
+  });
+
   it('reads an outage — the database or the identity provider not answering — as temporary', () => {
     expect(classifyCallbackRefusal('maintenance_in_progress')).toBe('unavailable');
     expect(classifyCallbackRefusal('oidc_provider_unreachable')).toBe('unavailable');
@@ -57,6 +62,10 @@ describe('classifyBeginRefusal', () => {
     expect(classifyBeginRefusal(null, 504)).toBe('unavailable');
   });
 
+  it('reads a refused network address as that, not as a missing configuration', () => {
+    expect(classifyBeginRefusal('admin_address_refused', 403)).toBe('address_refused');
+  });
+
   it('reads every other refusal as the tenant not being set up', () => {
     expect(classifyBeginRefusal('tenant_not_found', 404)).toBe('not_configured');
     expect(classifyBeginRefusal('permission_denied', 403)).toBe('not_configured');
@@ -69,7 +78,7 @@ describe('classifyBeginRefusal', () => {
 
 describe('parseLoginFailure', () => {
   it('round-trips every class', () => {
-    for (const f of ['access_denied', 'email_missing', 'email_unverified', 'idp_refused', 'sign_in_failed'] as const) {
+    for (const f of ['access_denied', 'address_refused', 'email_missing', 'email_unverified', 'idp_refused', 'sign_in_failed'] as const) {
       expect(parseLoginFailure(f)).toBe(f);
     }
   });

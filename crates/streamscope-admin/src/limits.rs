@@ -369,8 +369,8 @@ pub async fn load_member_buckets(
     if limited_workspaces.is_empty() {
         return Ok(HashMap::new());
     }
-    let members: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
-        "SELECT m.workspace_id, m.user_id, u.auth_source FROM workspace_members m \
+    let members: Vec<(Uuid, Uuid, Option<String>, Option<Uuid>)> = sqlx::query_as(
+        "SELECT m.workspace_id, m.user_id, u.auth_source, u.made_in_workspace_id FROM workspace_members m \
            JOIN users u ON u.id = m.user_id \
           WHERE m.workspace_id = ANY($1) AND ($2::uuid IS NULL OR m.user_id = $2)",
     )
@@ -380,11 +380,11 @@ pub async fn load_member_buckets(
     .await?;
     Ok(members
         .into_iter()
-        .filter_map(|(ws, uid, auth_source)| {
+        .filter_map(|(ws, uid, auth_source, made_in)| {
             streamscope_core::auth::member_limits::resolve_member_limit(
                 defaults.get(&ws),
                 exceptions.get(&(ws, uid)),
-                crate::service_account::member_kind(auth_source.as_deref()),
+                crate::service_account::member_kind(auth_source.as_deref(), made_in, ws),
             )
             .map(|bucket| ((ws, uid), bucket))
         })
@@ -767,12 +767,13 @@ pub async fn effective_stack(
     let defaults = load_defaults_where(&mut *conn, Some(workspace_id)).await?;
     let exceptions = load_exceptions_where(&mut *conn, Some(workspace_id), Some(user_id)).await?;
     let exception = exceptions.get(&(workspace_id, user_id));
-    let auth_source: Option<String> = sqlx::query_scalar("SELECT auth_source FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .flatten();
-    let member = crate::service_account::member_kind(auth_source.as_deref());
+    let (auth_source, made_in): (Option<String>, Option<Uuid>) =
+        sqlx::query_as("SELECT auth_source, made_in_workspace_id FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .unwrap_or_default();
+    let member = crate::service_account::member_kind(auth_source.as_deref(), made_in, workspace_id);
     if let Some(bucket) =
         streamscope_core::auth::member_limits::resolve_member_limit(defaults.get(&workspace_id), exception, member)
     {

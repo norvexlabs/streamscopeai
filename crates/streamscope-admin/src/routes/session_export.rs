@@ -283,8 +283,8 @@ pub(crate) enum Reader<'a> {
     Console,
     /// A portal member: their scope, never the raw view.
     Portal(&'a PortalDataScope),
-    /// A destination: what the console reads, with the calls of one workspace
-    /// alone.
+    /// A destination: what the console reads, with the turns and the calls of
+    /// one workspace alone.
     Workspace(Uuid),
 }
 
@@ -304,7 +304,7 @@ impl ExportSource for DbSource<'_> {
         };
         let scope = match self.reader {
             Reader::Console => AuditScope::tenant(None, None),
-            Reader::Workspace(workspace) => AuditScope::tenant(None, None).calls_of(workspace),
+            Reader::Workspace(workspace) => AuditScope::tenant(None, None).only_of(workspace),
             Reader::Portal(scope) => {
                 // A session the member could not open themselves is not
                 // theirs to export — the same gate as the conversation's.

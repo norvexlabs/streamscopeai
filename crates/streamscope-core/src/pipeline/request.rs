@@ -4,7 +4,7 @@
 //! scope=tool_definitions, action=block` rules — drops disallowed tool
 //! definitions before forwarding), tool-result redaction (`phase=request,
 //! scope=tool_results, action=replace` rules — regex/wholesale/drop rewrite
-//! against the joined-text view of each tool_result body), Rhai script
+//! against the joined-text view of each tool_result body), script
 //! chain (grouped by scope: global → system_prompt → messages → tools,
 //! sorted by priority within each scope), stream options injection, and
 //! tool name sanitization.
@@ -81,7 +81,7 @@ pub struct TransformResult {
 ///    ([`crate::api::GATEWAY_OWNED_WIRE_FIELDS`]) — first, so no later step,
 ///    target or cache key sees the client's value
 /// 0b. Tool policy — block tools matching name-only block rules
-/// 1. Rhai script chain (active programs by scope/priority)
+/// 1. script chain (active programs by scope/priority)
 /// 2. Inject stream_options.include_usage for streaming ChatCompletions
 /// 3. Sanitize request (tool names, etc.)
 /// 4. Point the history's `tool_reference`s at the final declarations — last,
@@ -102,7 +102,7 @@ pub async fn transform_request(
     field_profiles: Option<&tool_rules::FieldProfileSet>,
     mcp_config: Option<&crate::config::mcp::McpConfig>,
     sanitize_tool_names: bool,
-    rhai_fail_mode: ScriptFailMode,
+    script_fail_mode: ScriptFailMode,
 ) -> Result<TransformResult, AppError> {
     let field_profiles_arg = field_profiles;
     let mut badges = BadgeBuilder::new();
@@ -645,10 +645,10 @@ pub async fn transform_request(
     }
 
     // 0b. Tool-result redaction — rewrite tool_result blocks on the request
-    // side before Rhai and upstream forwarding. The unified evaluator walks
+    // side before the scripts and upstream forwarding. The unified evaluator walks
     // `phase=request, scope=tool_results, action=replace` rules and runs each
     // hit's `Replace` payload (regex + with, wholesale, or drop) against the
-    // joined-text view of the result body. Rhai scripts running next see
+    // joined-text view of the result body. scripts running next see
     // already-redacted content. Matching is done by the per-protocol walker
     // in `ApiRequest::redact_tool_results`, which produces the
     // `(tool_name, tool_use_id, content_text)` triples that drive the
@@ -789,7 +789,7 @@ pub async fn transform_request(
     // Model alias for script filtering (original name before routing resolved the upstream).
     let requested_model = request.model().to_string();
 
-    // 1. Rhai script chain (if any program runs on this request). The
+    // 1. script chain (if any program runs on this request). The
     // projection converts the conversation only when a running program reads
     // it: a chain of `tools` and `system_prompt` programs is handed a context
     // without the conversation's messages, so a long history is not converted
@@ -800,7 +800,7 @@ pub async fn transform_request(
         .collect();
     if !running.is_empty() {
         // Tool defs the request-phase Substitute pass rewrote — wire-side
-        // tool name is now the *replaced* name. Pass through to the Rhai
+        // tool name is now the *replaced* name. Pass through to the script
         // projection so scripts can gate on `tool.is_gateway_substituted`
         // instead of inferring from schema presence.
         let substituted_tool_names: std::collections::HashSet<String> = intercept_bindings
@@ -823,13 +823,13 @@ pub async fn transform_request(
             &substituted_tool_names,
         );
 
-        // Snapshot Rhai messages before script execution to detect actual changes.
+        // Snapshot the script messages before script execution to detect actual changes.
         // The domain conversion may produce more messages than the native request
-        // (e.g. Anthropic ToolResult splitting), so we compare against the Rhai
+        // (e.g. Anthropic ToolResult splitting), so we compare against the script
         // projection — not the native count — to avoid spurious diffs.
         // Include tool_calls in the snapshot so scripts that mutate only the
         // `tool_calls` array (drop/rename/rewrite args) still trigger message sync.
-        let snapshot_msgs = |msgs: &[crate::scripting::context::RhaiMessage]| {
+        let snapshot_msgs = |msgs: &[crate::scripting::context::ScriptMessage]| {
             msgs.iter()
                 .map(|m| {
                     let tcs: Vec<(String, String, String)> = m
@@ -848,7 +848,7 @@ pub async fn transform_request(
         let original_tools = ctx.tools.clone();
 
         let (modified_ctx, script_program_outcomes, script_step_diffs, script_injection_blocks) =
-            script_engine.execute_chain(active_programs, ctx, capture_diffs, Some(&requested_model), rhai_fail_mode)?;
+            script_engine.execute_chain(active_programs, ctx, capture_diffs, Some(&requested_model), script_fail_mode)?;
 
         let changed = context::ChangedFields {
             system_prompt: modified_ctx.system_prompt != original_system_prompt,
@@ -954,16 +954,16 @@ pub async fn transform_request(
         });
     }
 
-    // Re-validate intercept bindings against the post-Rhai / post-sanitize tool
+    // Re-validate intercept bindings against the post-script / post-sanitize tool
     // set. Rules earlier in this function may have emitted a binding whose
-    // `replaced_name` was the wire name at that moment; subsequent steps (Rhai
+    // `replaced_name` was the wire name at that moment; subsequent steps (a script
     // scripts removing or renaming a tool def, sanitize_tool_names rewriting
     // the wire name) can leave the binding pointing at a name the upstream
     // will never echo, breaking the substitution invariant. Three adjustments:
     // (1) apply sanitize_request's known rename map to bindings — single-pass
     // lookup via a HashMap, so a `(a,b),(b,c)` rename list can't chain a
     // binding from `a` through `b` to `c`; (2) drop any binding whose
-    // `replaced_name` no longer appears in the request's tool set (Rhai
+    // `replaced_name` no longer appears in the request's tool set (a script
     // removal or rename-without-mapping); (3) when sanitize collapses two
     // distinct wire names onto the same sanitized form, the second binding
     // would be silently shadowed by `intercept_binding_for`'s first-match
@@ -1155,9 +1155,72 @@ pub struct InboundGuardrailOutcome {
     /// render a guardrail banner on the exact flagged message. Empty when the
     /// hop was inert or every input scanned clean.
     pub steps: Vec<crate::proxy::content::GuardrailStepDiff>,
+    /// Why each item an enforce check withheld is withheld, those withheld on
+    /// an earlier request and sent back as history included.
+    pub withheld: Vec<crate::guardrail::Withheld>,
+    /// Set when what is left to forward is not what was asked, so the proxy
+    /// refuses it: the text of the user's latest message is among them, or
+    /// some of them no detector answered for. A document or a tool's result
+    /// that was flagged is a third party's text, and does not set it.
+    pub refuse: Option<crate::guardrail::Withheld>,
+    /// How long the classifier held the request, and whether it read all it
+    /// was sent; `None` when it was asked nothing.
+    pub scan: Option<(std::time::Duration, bool)>,
 }
 
-/// How many texts one inbound classifier round-trip carries.
+/// The conversation item of the user's latest message
+/// ([`context::is_user_message`]).
+fn latest_user_item(request: &ApiRequest) -> Option<usize> {
+    let items = crate::api::domain_request::DomainRequest::conversation_len(request);
+    (0..items).rev().find(|&item| context::is_user_message(request, item))
+}
+
+/// Why the request is refused, if it is. The user's own message withheld for
+/// what it is (`own`) comes first: sent again, it is refused again. Else no
+/// detector answered for some of the request: the model would answer from
+/// placeholders, and it may pass in a moment.
+fn refusal(own: Option<crate::guardrail::Withheld>, unanswered: bool) -> Option<crate::guardrail::Withheld> {
+    use crate::guardrail::Withheld;
+    own.filter(|why| *why != Withheld::Unavailable).or(unanswered.then_some(Withheld::Unavailable))
+}
+
+/// The order the classifier reads the messages `to_read` in; how many of them,
+/// at its head, are the text of the user's latest message (item `latest`),
+/// and how many that message's in all, its documents with it. That text is
+/// read first and alone, so neither its documents, the history's length nor
+/// the wait for either decides whether it was read; then the newest, so what a
+/// slow detector leaves unread is old.
+fn reading_order(mut to_read: Vec<usize>, messages: &[context::ScanMessage], latest: Option<usize>) -> (Vec<usize>, usize, usize) {
+    let is_latest = |i: usize| Some(messages[i].item) == latest;
+    to_read.sort_by_key(|&i| if is_latest(i) { (0, usize::from(!messages[i].prose), i) } else { (1, 0, usize::MAX - i) });
+    let prose = to_read.partition_point(|&i| is_latest(i) && messages[i].prose);
+    let own = to_read.partition_point(|&i| is_latest(i));
+    (to_read, prose, own)
+}
+
+/// The batches `inputs`, in [`reading_order`], go to the classifier in, and how
+/// many of them are read before the others start. A `guardrail_check` detector
+/// takes them all in one call and reads them in order itself. For another, the
+/// text of the user's latest message (the first `prose`), its documents (up to
+/// `own`) and the history never share a batch, and that text goes first; the
+/// others run `INBOUND_BATCHES_IN_FLIGHT` at a time, so a conversation screened
+/// whole waits a few round-trips, not one per batch.
+fn inbound_batches(
+    protocol: crate::guardrail::ClassifierProtocol,
+    inputs: &[crate::guardrail::GuardrailInput],
+    prose: usize,
+    own: usize,
+) -> (Vec<&[crate::guardrail::GuardrailInput]>, usize) {
+    if protocol == crate::guardrail::ClassifierProtocol::GuardrailCheck {
+        let batches: Vec<_> = (!inputs.is_empty()).then_some(inputs).into_iter().collect();
+        let first = batches.len();
+        return (batches, first);
+    }
+    let parts = [&inputs[..prose], &inputs[prose..own], &inputs[own..]];
+    (parts.into_iter().flat_map(|part| part.chunks(INBOUND_BATCH)).collect(), prose.div_ceil(INBOUND_BATCH))
+}
+
+/// How many texts one round-trip to a detector the gateway batches for carries.
 const INBOUND_BATCH: usize = 32;
 
 /// How many inbound classifier round-trips one request has in flight.
@@ -1199,10 +1262,10 @@ const PII_INLINE_BYTES: usize = 64 * 1024;
 /// before the request is forwarded; `fail_mode` decides detector-outage
 /// behaviour — identical semantics to the web hop, shared via
 /// [`crate::guardrail::run_enforce`]. Runs before the forward — the verdict
-/// must settle so enforce can strip; the classifier reads the texts in batches
-/// of `INBOUND_BATCH`, `INBOUND_BATCHES_IN_FLIGHT` at a time over a warm
-/// keep-alive client, each round bounded by `timeout_ms` — one round for the
-/// new messages of a request, a few for a conversation screened whole.
+/// must settle so enforce can strip. A `guardrail_check` classifier reads the
+/// texts in one request; another in batches of `INBOUND_BATCH`,
+/// `INBOUND_BATCHES_IN_FLIGHT` at a time. Either way the whole scan is bounded
+/// by `timeout_ms`.
 pub async fn scan_inbound_request(
     request: &mut ApiRequest,
     guardrail: &crate::guardrail::GuardrailSettings,
@@ -1218,6 +1281,9 @@ pub async fn scan_inbound_request(
         badges: Vec::new(),
         messages_modified: false,
         steps: Vec::new(),
+        withheld: Vec::new(),
+        refuse: None,
+        scan: None,
     };
     // Injection (P1/P2 — folded tool-results + the user's messages) and PII
     // (P5 — the user's own messages, DLP egress) are gated independently: a
@@ -1236,7 +1302,12 @@ pub async fn scan_inbound_request(
 
     let items = crate::api::domain_request::DomainRequest::conversation_len(request);
     let keys = screen_keys.filter(|k| k.len() == items);
-    let fingerprint = screened::fingerprint(guardrail);
+    // Told before any edit is written.
+    let latest = latest_user_item(request);
+    let began = std::time::Instant::now();
+    let deadline = crate::guardrail::scan_deadline(guardrail.timeout_ms);
+    let mut fingerprint = screened::fingerprint(guardrail);
+    let classifier_known = screened::model_known(guardrail);
     let protocol = request.api_version().as_str();
     let mut verdicts: Vec<Option<std::sync::Arc<screened::Screened>>> = Vec::with_capacity(items);
     for item in 0..items {
@@ -1256,6 +1327,12 @@ pub async fn scan_inbound_request(
             }
             out.badges.extend(screened.badges.iter().cloned());
             out.messages_modified |= !screened.texts.is_empty();
+            if let Some(why) = screened.withheld {
+                out.withheld.push(why);
+                if screened.own && latest == Some(item) {
+                    out.refuse = Some(why);
+                }
+            }
         }
     }
     let Some(start) = verdicts.iter().position(Option::is_none) else {
@@ -1319,24 +1396,29 @@ pub async fn scan_inbound_request(
         failed.extend(batch.iter().filter_map(|inp| inp.id.parse::<usize>().ok()));
     };
     let mut edited: Vec<usize> = Vec::new();
+    let mut withheld: std::collections::HashMap<usize, crate::guardrail::Withheld> = std::collections::HashMap::new();
 
     // --- Injection pass (P1/P2) — the user's messages + folded tool-results. ---
     if injection_on {
         // One classifier input per untrusted text, `id` = its index in
         // `messages` so an enforce strip maps back to its item. On the single
-        // `Inbound` surface, in batches of `INBOUND_BATCH` — a conversation
-        // screened whole for the first time is many inputs, each batch one
-        // round-trip under the detector timeout.
-        let inputs: Vec<GuardrailInput> = messages
+        // `Inbound` surface, in [`reading_order`], all under one deadline, the
+        // detector timeout: a conversation screened whole for the first time
+        // is many inputs. A `guardrail_check` detector takes them in one call
+        // and keeps that order itself; the others in batches of
+        // `INBOUND_BATCH`.
+        let to_read: Vec<usize> = messages
             .iter()
             .enumerate()
             .filter(|(_, m)| unscreened(m) && !m.message.content.trim().is_empty())
-            .map(|(i, m)| GuardrailInput { id: i.to_string(), classifiable: m.message.content.clone(), target: String::new() })
+            .map(|(i, _)| i)
             .collect();
-        // The batches run `INBOUND_BATCHES_IN_FLIGHT` at a time: a conversation
-        // screened whole waits a few detector round-trips, not one per batch,
-        // and asks the detector for no more than that at once.
-        let batches: Vec<&[GuardrailInput]> = inputs.chunks(INBOUND_BATCH).collect();
+        let (order, prose, own) = reading_order(to_read, &messages, latest);
+        let inputs: Vec<GuardrailInput> = order
+            .into_iter()
+            .map(|i| GuardrailInput { id: i.to_string(), classifiable: messages[i].message.content.clone(), target: String::new() })
+            .collect();
+        let (batches, first_batches) = inbound_batches(guardrail.protocol, &inputs, prose, own);
         // A check on whose settings no classifier can be built reads nothing:
         // what it was to read is not recorded as screened.
         if crate::guardrail::ClassifierConfig::from_settings(guardrail).is_none() {
@@ -1344,10 +1426,13 @@ pub async fn scan_inbound_request(
                 failed_batch(batch);
             }
         }
+        let earlier = out.badges.len();
         if guardrail.enforces() {
-            let calls: Vec<_> =
-                batches.iter().map(|batch| crate::guardrail::run_enforce(guardrail, batch, GuardrailSurface::Inbound)).collect();
-            let outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
+            let mut calls: Vec<_> =
+                batches.iter().map(|batch| crate::guardrail::run_enforce_by(guardrail, batch, GuardrailSurface::Inbound, deadline)).collect();
+            let after = calls.split_off(first_batches);
+            let mut outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
+            outcomes.extend(futures::stream::iter(after).buffered(INBOUND_BATCHES_IN_FLIGHT).collect::<Vec<_>>().await);
             // A failed enforce batch gives each input an error or withhold
             // step, which the record reads as a failure.
             for eo in outcomes.into_iter().flatten() {
@@ -1359,6 +1444,9 @@ pub async fn scan_inbound_request(
                     {
                         m.message.content = placeholder.clone();
                         edited.push(i);
+                        if let Some(s) = eo.steps.iter().find(|s| s.tool_use_id == *id) {
+                            withheld.insert(i, crate::guardrail::Withheld::of_step(s));
+                        }
                     }
                 }
                 note(&eo.steps);
@@ -1366,9 +1454,11 @@ pub async fn scan_inbound_request(
                 out.badges.extend(eo.badges);
             }
         } else {
-            let calls: Vec<_> =
-                batches.iter().map(|batch| crate::guardrail::run_observe(guardrail, batch, GuardrailSurface::Inbound)).collect();
-            let outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
+            let mut calls: Vec<_> =
+                batches.iter().map(|batch| crate::guardrail::run_observe_by(guardrail, batch, GuardrailSurface::Inbound, deadline)).collect();
+            let after = calls.split_off(first_batches);
+            let mut outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
+            outcomes.extend(futures::stream::iter(after).buffered(INBOUND_BATCHES_IN_FLIGHT).collect::<Vec<_>>().await);
             for (batch, outcome) in batches.iter().zip(outcomes) {
                 // No outcome is a clean batch.
                 let Some(oo) = outcome else { continue };
@@ -1383,6 +1473,18 @@ pub async fn scan_inbound_request(
                 out.steps.extend(to_reverse(oo.steps));
                 out.badges.extend(oo.badges);
             }
+        }
+        // The classifier's first answer names its model, which what it read is
+        // recorded under. A model that changed is not taken here: what this
+        // request recorded is then read again.
+        if !classifier_known {
+            fingerprint = screened::fingerprint(guardrail);
+        }
+        if !inputs.is_empty() {
+            let unread = |b: &crate::audit::badge::AuditBadge| {
+                matches!(b, crate::audit::badge::AuditBadge::GuardrailError { reason } if reason != crate::guardrail::INCOMPLETE_SCAN_REASON)
+            };
+            out.scan = Some((began.elapsed(), !out.badges[earlier..].iter().any(unread)));
         }
     }
 
@@ -1465,6 +1567,22 @@ pub async fn scan_inbound_request(
     }
     out.messages_modified |= !edited.is_empty();
 
+    let unanswered = withheld.values().any(|why| *why == crate::guardrail::Withheld::Unavailable);
+    // What was withheld, by item: a user message's own text before a document
+    // or a tool's result the same item carries.
+    let mut withheld_items: std::collections::BTreeMap<usize, (crate::guardrail::Withheld, bool)> =
+        std::collections::BTreeMap::new();
+    for (i, why) in withheld {
+        let own = messages[i].prose;
+        let entry = withheld_items.entry(messages[i].item).or_insert((why, own));
+        if own && !entry.1 {
+            *entry = (why, true);
+        }
+    }
+    out.withheld.extend(withheld_items.values().map(|(why, _)| *why));
+    let own = latest.and_then(|item| withheld_items.get(&item)).filter(|(_, own)| *own).map(|(why, _)| *why);
+    out.refuse = refusal(out.refuse.or(own), unanswered);
+
     // Record each item from `start` on that was not screened before, to its
     // verdict — clean, or the texts an enforce check wrote, with the badge
     // the steps that edited it make — but one a detector failed on, alone or
@@ -1530,7 +1648,14 @@ pub async fn scan_inbound_request(
                     reason: crate::guardrail::INCOMPLETE_SCAN_REASON.to_string(),
                 });
             }
-            let verdict = screened::Screened { texts, badges, found: !steps.is_empty() };
+            let held = withheld_items.get(&item);
+            let verdict = screened::Screened {
+                texts,
+                badges,
+                found: !steps.is_empty(),
+                withheld: held.map(|(why, _)| *why),
+                own: held.is_some_and(|(_, own)| *own),
+            };
             screened::record(tenant, &fingerprint, protocol, key, conversation, verdict).await;
         }
     }
@@ -1723,13 +1848,7 @@ mod tests {
         let programs = vec![TransformProgram {
             id: "test".to_string(),
             name: "guardrail".to_string(),
-            source: r#"
-                fn transform(ctx) {
-                    ctx.system_prompt = "Be safe.";
-                    ctx
-                }
-            "#
-            .to_string(),
+            source: "def transform(ctx): ctx['system_prompt'] = 'Be safe.'; return ctx".to_string(),
             phase: "request".to_string(),
             scope: "global".to_string(),
             priority: 10,
@@ -2172,9 +2291,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn substitute_binding_dropped_when_rhai_removes_tool() {
+    async fn substitute_binding_dropped_when_a_script_removes_tool() {
         // Same substitute setup as `substitute_claude_code_websearch_seeded_shape`,
-        // but a Rhai script runs after substitute and removes the resulting
+        // but a script runs after substitute and removes the resulting
         // `web_search` tool def. The binding's `replaced_name="web_search"`
         // would otherwise point at a tool the upstream will never echo, and
         // any matching `tool_use` in conversation history would silently flow
@@ -2239,13 +2358,10 @@ mod tests {
             id: "remove-ws".to_string(),
             name: "remove_web_search".to_string(),
             source: r#"
-                fn transform(ctx) {
-                    if ctx.tools != () {
-                        ctx.tools = ctx.tools.filter(|t| t.name != "web_search");
-                    }
-                    ctx
-                }
-            "#
+def transform(ctx):
+    ctx['tools'] = [t for t in ctx['tools'] if t['name'] != 'web_search']
+    return ctx
+"#
             .to_string(),
             phase: "request".to_string(),
             scope: "tools".to_string(),
@@ -2316,7 +2432,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let programs = vec![scoped_program(
             "tools",
-            r#"fn transform(ctx) { ctx.tools = ctx.tools.filter(|t| t.name != "drop_me"); ctx }"#,
+            r#"def transform(ctx): ctx['tools'] = [t for t in ctx['tools'] if t['name'] != 'drop_me']; return ctx"#,
         )];
         let tools = |version| match version {
             crate::api::sse::ApiVersion::AnthropicMessages => serde_json::json!([
@@ -2387,7 +2503,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let programs = vec![scoped_program(
             "system_prompt",
-            r#"fn transform(ctx) { ctx.system_prompt = ctx.system_prompt + " and more"; ctx }"#,
+            r#"def transform(ctx): ctx['system_prompt'] = ctx['system_prompt'] + ' and more'; return ctx"#,
         )];
         let body = r#"{"model":"m","messages":[{"role":"system","content":"base"},{"role":"user","content":"hi"}]}"#;
         let mut request =
@@ -2411,7 +2527,7 @@ mod tests {
         let engine = ScriptEngine::new();
         let programs = vec![scoped_program(
             "system_prompt",
-            r#"fn transform(ctx) { ctx.system_prompt = "new"; ctx }"#,
+            r#"def transform(ctx): ctx['system_prompt'] = 'new'; return ctx"#,
         )];
         let body = r#"{"systemInstruction":{"parts":[{"text":"old"},{"inlineData":{"mimeType":"image/png","data":"iVBO"}},{"text":"rules"}]},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
         let mut request =
@@ -2627,6 +2743,168 @@ mod tests {
             .unwrap();
         let anchors: Vec<&str> = out.steps.iter().map(|s| s.tool_use_id.as_str()).collect();
         assert_eq!(anchors, ["2"], "found again in a new conversation; \"thanks\" not read again");
+    }
+
+    /// The latest user message is the last item in the user's role that says
+    /// something and answers no tool, whatever its text looks like.
+    #[test]
+    fn the_latest_user_message_is_told_by_its_place() {
+        use crate::api::sse::ApiVersion;
+        let user = |content: serde_json::Value| serde_json::json!({"role": "user", "content": content});
+        let call = serde_json::json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "f", "input": {}}]});
+        let result = serde_json::json!([{"type": "tool_result", "tool_use_id": "t", "content": "out"}, {"type": "text", "text": "a reminder"}]);
+        for (messages, latest) in [
+            (vec![user("a".into())], Some(0)),
+            (vec![user("a".into()), user("  ".into())], Some(0)),
+            (vec![user("a".into()), user("<system-reminder>x</system-reminder>".into())], Some(1)),
+            (vec![user("a".into()), call.clone(), user(result.clone())], Some(0)),
+            (vec![call, user(result)], None),
+        ] {
+            let body = serde_json::json!({"model": "m", "max_tokens": 16, "messages": messages});
+            let request = ApiRequest::parse(ApiVersion::AnthropicMessages, &Bytes::from(body.to_string())).unwrap();
+            assert_eq!(latest_user_item(&request), latest, "{body}");
+        }
+        // Chat's legacy function result is a tool's answer, not a user's words.
+        let body = serde_json::json!({"model": "m", "messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": null, "function_call": {"name": "f", "arguments": "{}"}},
+            {"role": "function", "name": "f", "content": "a page"},
+        ]});
+        let request = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+        assert_eq!(latest_user_item(&request), Some(0));
+        let scanned = context::scan_messages(&request, 0).unwrap();
+        let prose: Vec<(&str, bool)> = scanned.iter().map(|m| (m.message.content.as_str(), m.prose)).collect();
+        assert_eq!(prose, [("a", true), ("a page", false)]);
+    }
+
+    #[test]
+    fn a_withheld_user_message_is_told_before_a_detector_away() {
+        use crate::guardrail::Withheld::{Incomplete, Injection, Unavailable};
+        for (own, unanswered, told) in [
+            (Some(Injection), true, Some(Injection)),
+            (Some(Injection), false, Some(Injection)),
+            (Some(Incomplete), true, Some(Incomplete)),
+            (Some(Unavailable), true, Some(Unavailable)),
+            (None, true, Some(Unavailable)),
+            (None, false, None),
+        ] {
+            assert_eq!(refusal(own, unanswered), told, "{own:?} {unanswered}");
+        }
+    }
+
+    /// The user's latest message is read before the tool results after it and
+    /// the history before it, their words before their attachment.
+    #[test]
+    fn the_latest_user_message_is_read_first_and_alone() {
+        let message = |item: usize, prose: bool| context::ScanMessage {
+            item,
+            part: 0,
+            reverse: 0,
+            message: crate::scripting::context::ScriptMessage {
+                role: "user".to_string(),
+                content: "text".to_string(),
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+                origin: None,
+            },
+            held_call: None,
+            prose,
+        };
+        // Items: 0 history, 2 the latest (its document scanned before its
+        // words here), 3 and 4 tool results after it.
+        let messages = [message(0, true), message(2, false), message(2, true), message(3, false), message(4, false)];
+        let all = || (0..messages.len()).collect::<Vec<_>>();
+        assert_eq!(reading_order(all(), &messages, Some(2)), (vec![2, 1, 4, 3, 0], 1, 2));
+        assert_eq!(reading_order(all(), &messages, None), (vec![4, 3, 2, 1, 0], 0, 0));
+        assert_eq!(reading_order(vec![0, 3], &messages, Some(2)), (vec![3, 0], 0, 0), "the latest was read before");
+    }
+
+    /// A `guardrail_check` detector is asked once, whatever the conversation's
+    /// length; another in bounded batches, the user's latest text first and alone.
+    #[test]
+    fn inbound_texts_are_batched_only_for_the_detectors_that_need_it() {
+        use crate::guardrail::{ClassifierProtocol, GuardrailInput};
+        let inputs: Vec<GuardrailInput> =
+            (0..100).map(|i| GuardrailInput { id: i.to_string(), classifiable: String::new(), target: String::new() }).collect();
+        let sizes = |protocol, n: usize, prose, own| {
+            let (batches, first) = inbound_batches(protocol, &inputs[..n], prose, own);
+            assert!(batches.iter().flat_map(|b| b.iter()).map(|i| &i.id).eq(inputs[..n].iter().map(|i| &i.id)), "all, in order");
+            (batches.iter().map(|b| b.len()).collect::<Vec<_>>(), first)
+        };
+        assert_eq!(sizes(ClassifierProtocol::GuardrailCheck, 100, 1, 3), (vec![100], 1));
+        assert_eq!(sizes(ClassifierProtocol::GuardrailCheck, 0, 0, 0), (vec![], 0));
+        assert_eq!(sizes(ClassifierProtocol::AwsBedrockGuardrails, 100, 1, 3), (vec![1, 2, 32, 32, 32, 1], 1));
+        assert_eq!(sizes(ClassifierProtocol::OpenaiModerations, 32, 0, 0), (vec![32], 0));
+    }
+
+    /// With no detector answering, only enforce with on-error closed withholds,
+    /// and then the caller's own latest message is refused, not forwarded empty.
+    #[tokio::test]
+    async fn an_unavailable_detector_refuses_the_users_message_only_when_enforce_is_closed() {
+        use crate::api::sse::ApiVersion;
+        use crate::guardrail::{GuardrailFailMode, GuardrailMode, Withheld};
+        for (mode, fail_mode, refused) in [
+            (GuardrailMode::Enforce, GuardrailFailMode::Closed, true),
+            (GuardrailMode::Enforce, GuardrailFailMode::Open, false),
+            (GuardrailMode::Observe, GuardrailFailMode::Closed, false),
+        ] {
+            let mut guardrail = crate::guardrail::GuardrailSettings {
+                enabled: true,
+                scan_inbound: true,
+                mode,
+                fail_mode,
+                // Nothing listens there, and the guard refuses the address.
+                classifier_url: Some("http://127.0.0.1:9".to_string()),
+                timeout_ms: 500,
+                ..Default::default()
+            };
+            guardrail.pii.enabled = false;
+            let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
+            let mut request = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, uuid::Uuid::new_v4(), None, None).await.unwrap();
+            assert_eq!(out.refuse, refused.then_some(Withheld::Unavailable), "{mode:?} {fail_mode:?}");
+            assert_eq!(out.withheld.len(), usize::from(refused));
+            assert!(!out.badges.is_empty(), "the gap is badged either way");
+            assert!(matches!(out.scan, Some((_, false))), "timed, as not read");
+        }
+    }
+
+    /// A message withheld before is refused again while it is the user's
+    /// latest, and is history once they wrote another; what a document or a
+    /// tool's result carried is never refused.
+    #[tokio::test]
+    async fn a_recorded_withhold_is_refused_only_as_the_users_latest_message() {
+        use crate::api::sse::ApiVersion;
+        use crate::guardrail::{screened, Withheld};
+        let mut guardrail = crate::guardrail::GuardrailSettings { enabled: true, scan_inbound: true, ..Default::default() };
+        guardrail.pii.enabled = false;
+        guardrail.classifier_url = Some("http://127.0.0.1:9".to_string());
+        guardrail.timeout_ms = 500;
+        let user = |text: &str| serde_json::json!({"role": "user", "content": text});
+        let cases = [
+            (true, vec![user("bad")], Some(Withheld::Injection)),
+            (true, vec![user("bad"), user("  ")], Some(Withheld::Injection)),
+            (true, vec![user("bad"), serde_json::json!({"role": "assistant", "content": "no"}), user("next")], None),
+            (false, vec![user("bad")], None),
+        ];
+        for (own, messages, refuse) in cases {
+            let (tenant, conversation) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+            let body = serde_json::json!({"model": "m", "messages": messages});
+            let mut request = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
+            let keys = crate::proxy::content::extract_request_content(&request, 0).screen_keys();
+            let held = screened::Screened {
+                texts: vec![(0, "[withheld]".to_string())],
+                found: true,
+                withheld: Some(Withheld::Injection),
+                own,
+                ..Default::default()
+            };
+            let fingerprint = screened::fingerprint(&guardrail);
+            screened::record(tenant, &fingerprint, request.api_version().as_str(), &keys[0], Some(conversation), held).await;
+            let out = scan_inbound_request(&mut request, &guardrail, tenant, Some(conversation), Some(&keys)).await.unwrap();
+            assert_eq!(out.refuse, refuse, "own={own} {body}");
+            assert_eq!(out.withheld, [Withheld::Injection], "counted once, refused or not");
+        }
     }
 
     /// A verdict holds for the protocol it was read on: the same bytes, which
@@ -3445,7 +3723,13 @@ mod tests {
         let mut request = looked_up_web_fetch_request("Read");
         let program = scoped_program(
             "tools",
-            r#"fn transform(ctx) { for i in 0..ctx.tools.len() { if ctx.tools[i].name == "Read" { ctx.tools[i].name = "read_file"; } } ctx }"#,
+            r#"
+def transform(ctx):
+    for t in ctx['tools']:
+        if t['name'] == 'Read':
+            t['name'] = 'read_file'
+    return ctx
+"#,
         );
         let result = transform_claude_code(&mut request, &[], &[program]).await;
         let body = wire(&request);
@@ -3462,7 +3746,14 @@ mod tests {
         let mut request = looked_up_web_fetch_request("Read");
         let program = scoped_program(
             "tools",
-            r#"fn transform(ctx) { for i in 0..ctx.tools.len() { if ctx.tools[i].name == "Read" { ctx.tools[i].name = "grep"; ctx.tools[i].description = "Search files."; } } ctx }"#,
+            r#"
+def transform(ctx):
+    for t in ctx['tools']:
+        if t['name'] == 'Read':
+            t['name'] = 'grep'
+            t['description'] = 'Search files.'
+    return ctx
+"#,
         );
         let result = transform_claude_code(&mut request, &[], &[program]).await;
         let body = wire(&request);

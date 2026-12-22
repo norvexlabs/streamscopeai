@@ -159,8 +159,15 @@ pub struct KeyListItem {
     pub qos_class_elevated: Option<bool>,
     /// Who made the key: `owner` | `manager` | `admin`. A key made by a manager
     /// or an administrator never uses its user's connected accounts. `null` when
-    /// not recorded (made before this was) and for automation keys.
+    /// not recorded (made before this was). An automation key's is `manager` or
+    /// `admin`.
     pub minted_by: Option<String>,
+    /// The manager or administrator who made the key: their address at the time.
+    /// `null` when not recorded, or when an automation key made it.
+    pub minted_by_email: Option<String>,
+    /// The key still works, and the person who made it (and saw its value) is no
+    /// longer a manager of its workspace, or an administrator. Rotate or revoke it.
+    pub maker_left: bool,
     /// The device whose CLI sign-in made the key, as that device named itself.
     pub cli_device_name: Option<String>,
 }
@@ -215,6 +222,7 @@ pub struct ListKeysQuery {
 )]
 pub async fn create_key(
     State(state): State<Arc<AdminState>>,
+    axum::Extension(ctx): axum::Extension<crate::db::tenant::AdminTenantCtx>,
     mut db: TenantConn,
     Json(req): Json<CreateKeyRequest>,
 ) -> Result<(StatusCode, Json<CreateKeyResponse>), ApiError> {
@@ -305,12 +313,16 @@ pub async fn create_key(
     )
     .await?;
 
+    let maker = crate::key_maker::Maker::administrator(db.conn(), &ctx).await.map_err(|e| {
+        tracing::error!("create key: read its maker: {e}");
+        ApiError::internal("failed to create key")
+    })?;
     // Always 'admin', also when the administrator is the member: a console
     // account's address proves nothing here, as an administrator can set it. A
     // member makes their own key in the portal.
     sqlx::query(
-        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, downstream_provider_id, qos_class_id, qos_class_elevated, minted_by) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'admin')",
+        "INSERT INTO api_keys (id, tenant_id, workspace_id, user_id, key_hash, key_prefix, name, forward_auth, expires_at, created_at, daily_budget, monthly_budget, budget_mode, downstream_provider_id, qos_class_id, qos_class_elevated, minted_by, minted_by_id, minted_by_email) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'admin', $17, $18)",
     )
     .bind(id)
     .bind(db.tenant_uuid())
@@ -328,6 +340,8 @@ pub async fn create_key(
     .bind(bound_downstream_id)
     .bind(qos_class_id)
     .bind(qos_class_elevated)
+    .bind(maker.id)
+    .bind(&maker.email)
     .execute(db.conn())
     .await
     .map_err(|e| {
@@ -388,12 +402,17 @@ fn gateway_select_base(agent_param: &'static str) -> String {
         k.created_at, k.expires_at, k.revoked_at, k.last_used_at,
         k.daily_budget, k.monthly_budget, k.budget_mode,
         k.qos_class_id, k.qos_class_elevated,
-        COALESCE(k.minted_by, CASE WHEN k.minted_by_user_id IS NOT NULL THEN 'manager' END) as minted_by,
+        {maker_kind} as minted_by,
+        {maker_email} as minted_by_email,
+        {maker_left} as maker_left,
         k.cli_device_name
     FROM api_keys k
     JOIN users u ON u.id = k.user_id
     JOIN workspaces w ON w.id = k.workspace_id"#,
         owner_kind = owner_kind_sql(agent_param),
+        maker_kind = crate::key_maker::GATEWAY_KEY_MAKER_KIND,
+        maker_email = crate::key_maker::gateway_maker_email(),
+        maker_left = crate::key_maker::gateway_maker_left(),
     )
 }
 
@@ -416,12 +435,15 @@ fn automation_select_base(agent_param: &'static str) -> String {
         NULL::text as budget_mode,
         NULL::uuid as qos_class_id,
         NULL::boolean as qos_class_elevated,
-        NULL::text as minted_by,
+        k.minted_by,
+        k.minted_by_email,
+        {maker_left} as maker_left,
         NULL::text as cli_device_name
     FROM automation_keys k
     JOIN users u ON u.id = k.service_account_id
     LEFT JOIN workspaces w ON w.id = k.workspace_id"#,
         owner_kind = owner_kind_sql(agent_param),
+        maker_left = crate::key_maker::automation_maker_left(),
     )
 }
 
@@ -592,6 +614,27 @@ pub async fn update_key(
         ),
         None => (None, None, crate::routes::workspaces::default_budget_mode()),
     };
+    // The gateway finds a built-in account's key by its name: renamed, a rotation
+    // would miss it and leave the old value working.
+    if req.name.is_some() {
+        let managed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM api_keys k JOIN users u ON u.id = k.user_id \
+              WHERE k.id = $1 AND u.auth_source = 'service' AND u.email IN ($2, $3))",
+        )
+        .bind(id)
+        .bind(crate::agent::AGENT_EMAIL)
+        .bind(crate::service_account::INLINE_AI_EMAIL)
+        .fetch_one(db.conn())
+        .await
+        .map_err(|e| {
+            tracing::error!("update key: read its account: {e}");
+            ApiError::internal("failed to update key")
+        })?;
+        if managed {
+            return Err(ApiError::bad_request("the key of a built-in account cannot be renamed")
+                .code(ApiErrorCode::ValidationFailed));
+        }
+    }
     // A class edit needs the key's workspace: the rule is about the class's rank
     // against that workspace's, not against the tenant.
     let (qos_class_id, qos_class_elevated) = match req.qos_class_id {

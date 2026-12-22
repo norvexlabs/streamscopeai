@@ -20,7 +20,7 @@ export interface SlugBoundAnswer {
  * (`remember`); a refusal, a check without a verdict, or an answer
  * that could not name its tenant never is. An entry lives `ttlMs`, the oldest
  * goes first once `maxEntries` is reached, and concurrent checks of one token
- * share one call (`shared`) — a dashboard refresh fires its API
+ * from one address share one call (`shared`) — a dashboard refresh fires its API
  * calls together, after any earlier entry has expired.
  */
 export class SessionCheckCache<T extends SlugBoundAnswer> {
@@ -45,9 +45,13 @@ export class SessionCheckCache<T extends SlugBoundAnswer> {
     if (answer.tenant_slug === slug) this.set(token, answer);
   }
 
-  /** Run `check` for `token`, or join the one already running for it. */
-  shared<R>(token: string, check: () => Promise<R>): Promise<R> {
-    const key = keyOf(token);
+  /**
+   * Run `check` for `token`, or join the one already running for it from the
+   * same client address (`from`). The address is part of the question: the
+   * operator may accept administration from some addresses only.
+   */
+  shared<R>(token: string, from: string, check: () => Promise<R>): Promise<R> {
+    const key = `${keyOf(token)} ${from}`;
     const running = this.inflight.get(key);
     if (running) return running as Promise<R>;
     const p = check().finally(() => this.inflight.delete(key));

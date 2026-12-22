@@ -158,12 +158,12 @@
       </h5>
       <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
         {#each group.units as unit (unit.key)}
-          {@const inherited = resolved?.units?.[unit.key]}
-          {@const tiered = form.overriding
+          {const inherited = $derived(resolved?.units?.[unit.key])}
+          {const tiered = $derived(form.overriding
             ? form.tiers[unit.key]
             : isTiered(inherited)
               ? inherited
-              : undefined}
+              : undefined)}
           <div class="text-xs text-(--text-secondary)">
             <label class="block" for="{idPrefix}-{unit.key}">{unit.label}</label>
             {#if tiered}
@@ -223,7 +223,7 @@
     </h5>
     <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
       {#each RATE_MODIFIERS as modifier (modifier.key)}
-        {@const inherited = resolved?.modifiers?.[modifier.key]}
+        {const inherited = $derived(resolved?.modifiers?.[modifier.key])}
         <div class="text-xs text-(--text-secondary)">
           <label class="block" for="{idPrefix}-{modifier.key}">{modifier.label}</label>
           {#if form.overriding}

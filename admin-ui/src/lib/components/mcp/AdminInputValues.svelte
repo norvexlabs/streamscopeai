@@ -35,7 +35,7 @@
   <div class="space-y-2 rounded-lg border border-(--border) p-3" data-testid="admin-input-values">
     <div class="text-xs uppercase tracking-wide text-(--text-secondary)">Administrator values</div>
     {#each inputs as d (d.id)}
-      {@const stored = storedSecrets.includes(d.id)}
+      {const stored = $derived(storedSecrets.includes(d.id))}
       <div class="block" data-testid="admin-input" data-input-id={d.id}>
         <span class="text-xs text-(--text-primary) font-mono">
           {d.id}{#if d.isRequired}<span class="text-(--warning-text)"> *</span>{/if}
@@ -44,7 +44,7 @@
           <span class="text-xs text-(--text-secondary) ml-1">{d.input.description}</span>
         {/if}
         {#if d.isSecret}
-          {@const s = secrets[d.id] ?? { action: 'replace', value: '' }}
+          {const s = $derived(secrets[d.id] ?? { action: 'replace', value: '' })}
           {#if !secrets[d.id]}
             <!-- filled in by the effect above before the next paint -->
           {:else if stored && s.action === 'keep'}

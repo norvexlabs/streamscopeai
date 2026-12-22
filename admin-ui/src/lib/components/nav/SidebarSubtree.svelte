@@ -51,7 +51,7 @@
   {#if open && !collapsed}
     <ul class="mt-0.5 mb-1 space-y-0.5">
       {#each item.children as child (child.href)}
-        {@const childActive = isLeafActive(child.href)}
+        {const childActive = $derived(isLeafActive(child.href))}
         <li>
           <a
             href={child.href}

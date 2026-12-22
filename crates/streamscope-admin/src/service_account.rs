@@ -25,13 +25,23 @@ use crate::db::tenant::Scoped;
 /// surfaces can filter it out and the OIDC upsert can leave it sticky.
 pub const SERVICE_AUTH_SOURCE: &str = "service";
 
-/// Who a `users` row is for the member bucket, from its `auth_source`: the
-/// one reading of the service-account marker every member-limit resolution
-/// goes through (a workspace's default member limit never applies to a
-/// service account).
-pub fn member_kind(auth_source: Option<&str>) -> streamscope_core::auth::member_limits::MemberKind {
+/// Who a `users` row is for the member bucket of `workspace_id`: the one
+/// reading every member-limit resolution goes through. A workspace's default
+/// member limit never applies to a service account an administrator made. One
+/// its own managers made (`made_in`, `users.made_in_workspace_id`) is held to
+/// it like the person who made it, or a manager would have an account without
+/// the limit by making one.
+pub fn member_kind(
+    auth_source: Option<&str>,
+    made_in: Option<Uuid>,
+    workspace_id: Uuid,
+) -> streamscope_core::auth::member_limits::MemberKind {
     use streamscope_core::auth::member_limits::MemberKind;
-    if auth_source == Some(SERVICE_AUTH_SOURCE) { MemberKind::ServiceAccount } else { MemberKind::Person }
+    if auth_source == Some(SERVICE_AUTH_SOURCE) && made_in != Some(workspace_id) {
+        MemberKind::ServiceAccount
+    } else {
+        MemberKind::Person
+    }
 }
 
 /// The built-in Inline AI service account — the principal external content
@@ -72,23 +82,26 @@ pub fn slugify(s: &str) -> String {
 ///
 /// Runs on a tenant-scoped connection (RLS confines reads/writes to `tenant_id`),
 /// but binds `tenant_id` explicitly since column DEFAULTs are unsafe for
-/// non-SYSTEM tenants. Returns the service account's `user_id`.
+/// non-SYSTEM tenants. `made_in` is the workspace whose manager makes it in the
+/// portal; `None` for an administrator's. Returns the service account's `user_id`.
 pub async fn create_service_account(
     conn: &mut Scoped,
     tenant_id: Uuid,
     email: &str,
     display_name: &str,
+    made_in: Option<Uuid>,
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO users (id, tenant_id, email, display_name, auth_source, is_active) \
-         VALUES ($1, $2, $3, $4, $5, true)",
+        "INSERT INTO users (id, tenant_id, email, display_name, auth_source, is_active, made_in_workspace_id) \
+         VALUES ($1, $2, $3, $4, $5, true, $6)",
     )
     .bind(id)
     .bind(tenant_id)
     .bind(email)
     .bind(display_name)
     .bind(SERVICE_AUTH_SOURCE)
+    .bind(made_in)
     .execute(&mut *conn)
     .await?;
     Ok(id)
@@ -169,9 +182,18 @@ mod member_kind_tests {
 
     #[test]
     fn only_the_service_marker_is_a_service_account() {
-        assert_eq!(member_kind(Some(SERVICE_AUTH_SOURCE)), MemberKind::ServiceAccount);
+        let ws = Uuid::from_u128(1);
+        assert_eq!(member_kind(Some(SERVICE_AUTH_SOURCE), None, ws), MemberKind::ServiceAccount);
         for person in [None, Some("oidc"), Some("header"), Some(""), Some("Service")] {
-            assert_eq!(member_kind(person), MemberKind::Person, "{person:?}");
+            assert_eq!(member_kind(person, None, ws), MemberKind::Person, "{person:?}");
         }
+    }
+
+    /// Held to the default where its manager made it, and only there.
+    #[test]
+    fn an_account_a_manager_made_takes_the_default_of_that_workspace_alone() {
+        let (ws, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert_eq!(member_kind(Some(SERVICE_AUTH_SOURCE), Some(ws), ws), MemberKind::Person);
+        assert_eq!(member_kind(Some(SERVICE_AUTH_SOURCE), Some(ws), other), MemberKind::ServiceAccount);
     }
 }

@@ -156,7 +156,7 @@
         <span class="text-[10px] px-1 py-0.5 rounded-sm {line.level === 'major' ? 'bg-(--error-bg) text-(--error)/80' : line.level === 'minor' ? 'bg-(--warning-bg) text-(--warning)/80' : 'bg-(--tag-neutral-bg) text-(--tag-neutral-text)'}">{line.axis}</span>
       {/each}
       {#if session.links && session.links.sub_agents > 0}
-        {@const label = `${session.links.sub_agents} ${session.links.sub_agents === 1 ? m.session_row_child() : m.session_row_children()}`}
+        {const label = $derived(`${session.links.sub_agents} ${session.links.sub_agents === 1 ? m.session_row_child() : m.session_row_children()}`)}
         {#if expand}
           <span
             role="button"
@@ -181,7 +181,7 @@
         </span>
       {/if}
       {#each chips as code (code)}
-        {@const entry = BADGE_REGISTRY[code]}
+        {const entry = $derived(BADGE_REGISTRY[code])}
         {#if onbadge}
           <span
             role="button"
@@ -202,7 +202,7 @@
         >+{moreChips.length}</span>
       {/if}
       {#if session.links?.continued_in}
-        {@const next = session.links.continued_in}
+        {const next = $derived(session.links.continued_in)}
         <span
           role="link"
           tabindex="0"
@@ -214,7 +214,7 @@
         </span>
       {/if}
       {#if parentChip}
-        {@const link = parentChip}
+        {const link = $derived(parentChip)}
         <span
           role="link"
           tabindex="0"

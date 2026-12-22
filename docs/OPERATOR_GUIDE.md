@@ -114,6 +114,7 @@ With the default settings, only your computer can reach the services.
   - [Public URLs and caller addresses](#public-urls-and-caller-addresses)
   - [Allow access to private services](#allow-access-to-private-services)
   - [Browser access and proxy authentication](#browser-access-and-proxy-authentication)
+  - [Limit where administrators connect from](#limit-where-administrators-connect-from)
   - [Request limits, memory and cache capacity](#request-limits-memory-and-cache-capacity)
     - [Gateway memory examples](#gateway-memory-examples)
   - [Monitoring — Prometheus metrics](#monitoring--prometheus-metrics)
@@ -612,6 +613,9 @@ If `health` reports `the boot is still bringing the install up` or
 | Organisation administrator | `https://<console-host>/admin` |
 | Platform administrator | `https://<console-host>/system` |
 | Users | `https://<console-host>/` |
+
+By default administrators can sign in from any network. To accept them only from your office or VPN, see
+[Limit where administrators connect from](#limit-where-administrators-connect-from).
 
 Before you connect a local model server, an internal MCP server or an extension, ask the platform
 administrator to allow the destination under **Settings → Egress**. See *Internal-egress posture*
@@ -1610,6 +1614,7 @@ default.
 |---|---|
 | Authentication | `AUTH_MODE`, `FORWARD_AUTH_ADDRESS`, `FORWARD_AUTH_URI`, `AUTHELIA_LOGOUT_URL` |
 | Identity and tenant selection | `HEADER_AUTH_TRUSTED_PROXY`, `HEADER_AUTH_TENANT_SLUG`, `HEADER_AUTH_TRUST_TENANT_HEADER`, `ALLOW_OIDC_CLAIM_EXCHANGE` |
+| Where administrators connect from | `ADMIN_ALLOW`, `SYSTEM_ALLOW` (see [Limit where administrators connect from](#limit-where-administrators-connect-from)) |
 | API documentation, browser access and logging | `API_DOCS_PUBLIC`, `PROXY_CORS_ORIGIN`, `RUST_LOG` |
 
 The deployment determines internal listening ports, storage paths, edge connection timeouts and CPU
@@ -1660,7 +1665,7 @@ separately. Each has its own installer in the same registry as Streamscope.
 | Extension | What it serves | Installer image (`docker run`) | Installer command (day-2) |
 |---|---|---|---|
 | Web search | A self-hosted SearXNG metasearch engine, behind the built-in web tool | `ssai-searxng-installer` | `ssai-searxng-stow` |
-| Prompt-injection classifier | A text-classification service (Hugging Face Text Embeddings Inference with a prompt-injection model baked in — Horizon-Labs prompt-injection-guard by default — fully offline) that the guardrail uses to screen untrusted text | `ssai-classifier-installer` | `ssai-classifier-stow` |
+| Prompt-injection classifier | A prompt-injection detector with its model built in (Horizon-Labs prompt-injection-guard by default), fully offline, that the guardrail uses to screen untrusted text | `ssai-classifier-installer` | `ssai-classifier-stow` |
 
 Follow [Getting the installer](#getting-the-installer) with the extension's image name.
 
@@ -1693,13 +1698,23 @@ your firewall if you filter outbound traffic.
 | `horizon-small` | Horizon-Labs prompt-injection-guard small, 141M | multilingual | 1.2 GiB; 1.1 GiB | 2,048 tokens |
 | `protectai-v2` | ProtectAI deberta-v3-base-prompt-injection-v2 | English | 1.3 GiB; 1.3 GiB | 512 tokens |
 
-The gateway reads the model's limits from the endpoint and adjusts request sizes automatically. You
-can keep your guardrail settings when you switch models.
+The extension reads long texts in parts that fit its model. You can keep your guardrail settings when
+you switch models.
 
 Allow at least 2 vCPUs if you enforce the guardrail on long pages. On two CPU cores the classifier
-processes about one token per millisecond. The gateway aims to finish each request within half the
-organisation's detector timeout. A long page may need several consecutive requests. See the [Admin
-Guide](ADMIN_GUIDE.md) for the timeout.
+processes about one token per millisecond, so a long page can take longer than the organisation's
+detector timeout. See the [Admin Guide](ADMIN_GUIDE.md) for the timeout.
+
+**Upgrade the classifier extension before Streamscope.** From Streamscope 2026.12.60, the gateway needs
+the classifier extension 2026.12.9 or later.
+
+| What you do | What happens |
+|---|---|
+| Upgrade the extension, then Streamscope | Checks continue. The new extension also serves the earlier Streamscope release |
+| Upgrade Streamscope first | Checks fail until you upgrade the extension. Text is sent unchecked, or withheld if the guardrail profile says so. **Test Classifier** says that the extension is too old |
+
+Your own text-classification server (Hugging Face Text Embeddings Inference, for example) no longer works
+as a classifier. Install the extension in its place.
 
 **Hosted detection.** Every screened text goes to the vendor. Under **Settings → Guardrail**, enter
 credentials for Lakera Guard, Azure AI Content Safety Prompt Shields, Google Cloud Model Armor or AWS
@@ -1755,7 +1770,8 @@ address. The API counts the console as one additional trusted proxy.
 
 If you put an authentication proxy or web application firewall only in front of the console, the API
 can record that proxy's address for every user. Users then share one sign-in limit and audit address.
-Put the extra proxy in front of both services or neither.
+Put the extra proxy in front of both services or neither. This matters most if you
+[limit where administrators connect from](#limit-where-administrators-connect-from).
 
 ### Allow access to private services
 
@@ -1913,6 +1929,104 @@ verified identity source. Both assertion paths are disabled by default.
 
 On VM and Docker use `--set ALLOW_OIDC_CLAIM_EXCHANGE=true`. On Kubernetes set the variable in
 `adminApi.extraEnv`.
+
+### Limit where administrators connect from
+
+**The idea.** A stolen administrator password or key works from any network. You can tell Streamscope
+which networks administrators connect from. It then refuses administration from every other address,
+even with the right password. Users are not affected: the portal, the gateway and the command line
+keep working from everywhere.
+
+There are two lists, because two groups of people administer Streamscope.
+
+| Setting | Who it limits |
+|---|---|
+| `ADMIN_ALLOW` | The administrators of every organisation |
+| `SYSTEM_ALLOW` | The platform administrators: the system tenant, the first-run setup and the actions across organisations |
+
+Each list holds IPv4 and IPv6 addresses and networks (CIDR prefixes), separated by commas. The default
+is `0.0.0.0/0, ::/0`, which means every address. The lists are independent: an address on one is not
+on the other.
+
+**Example.** Your administrators work from the office network `203.0.113.0/24` and over IPv6 from
+`2001:db8:a::/48`. The platform team connects through one VPN address, `198.51.100.7`.
+
+| Deployment | What to do |
+|---|---|
+| VM | `ssh -t <user>@<vm> sudo ssai-stow install --set ADMIN_ALLOW=203.0.113.0/24,2001:db8:a::/48 --set SYSTEM_ALLOW=198.51.100.7` |
+| Docker | `streamscopeai/ssai-stow --dir ./streamscopeai --set ADMIN_ALLOW=203.0.113.0/24,2001:db8:a::/48 --set SYSTEM_ALLOW=198.51.100.7` |
+| Kubernetes | Set `adminApi.adminAllow` and `adminApi.systemAllow` in your `--values` file, then upgrade |
+
+The change restarts the admin service. It applies at once to everybody, also to administrators who are
+already signed in.
+
+**Before you set a list, check which address Streamscope sees.** It can differ from the one you expect.
+
+1. Sign in to the console from the network you want to allow.
+2. Read the log of the admin service: `ssai-stow logs admin-api` (on Kubernetes, `kubectl logs` of the admin API).
+3. Find the line `console sign-in: the address the administration lists read`. Make sure the list holds its `address`. Use this
+   line and not the IP address in **Audit → Security**, which can show a best guess.
+
+| The address in the line | What it means |
+|---|---|
+| Your own public or office address | The list will work. |
+| `unknown: do not set a list yet` | The proxies in front do not pass the address on as configured. Every administrator would be refused. Check `TRUSTED_PROXY_HOPS` first. |
+| The same address for everybody, such as `172.18.0.1` | Something in front hides the caller. Do not set a list yet: it would admit everyone or no one. |
+
+Common causes of one address for everybody:
+
+- **Docker on the same machine.** A browser on the Docker host may appear as the bridge gateway.
+- **Kubernetes.** The load balancer replaces the address. Many controllers need
+  `externalTrafficPolicy: Local` on their Service, or the PROXY protocol.
+- **An extra proxy or CDN.** Check `TRUSTED_PROXY_HOPS` under
+  [Public URLs and caller addresses](#public-urls-and-caller-addresses). Put the same number of
+  proxies in front of the console and the API.
+
+If users connect over IPv4 and IPv6, list both. An entry for one does not cover the other.
+
+**What the lists cover**
+
+| Checked | Open from everywhere |
+|---|---|
+| Console sign-in with a password, single sign-on or an authentication proxy | The user portal and its API |
+| Every console page and action of an open session | Portal automation keys of workspace managers |
+| Every admin API request, also with an automation key (`ak-…`) | The gateway: model, MCP and agent requests |
+| Opening and accepting an administrator invitation | The `ssai` command line and its sign-in |
+| First-run setup (`SYSTEM_ALLOW`) | MCP client sign-in, health checks and the API reference |
+
+Signing out of the console also works from everywhere.
+
+Scripts that use an operator key or an admin automation key need their address on the list too. An
+operator key belongs to the platform, so `SYSTEM_ALLOW` applies to it.
+
+**What a refused person sees.** The console shows a page that says it is not available from their
+network address. They stay signed in and can continue from an allowed network. The API answers HTTP 403:
+
+```json
+{"error":{"message":"administration is not allowed from your network address","type":"auth_error","code":"admin_address_refused"}}
+```
+
+The answer does not say which addresses are allowed, or whether the account exists. The admin service
+logs each refusal with the address and the setting. Refused sign-ins also appear under
+**Audit → Security**.
+
+**Requests from inside the deployment** are not limited. The installer signs in from there on each
+update. On Kubernetes, a pod that calls the admin API's Service directly does not pass the Ingress,
+so the lists do not apply to it. To close that path, turn on `networkPolicy.enabled` (see
+[Hardening](#hardening)).
+
+**Get back in after a mistake.** The lists live in the installation's settings, not in the console.
+You can always change them from the host or the cluster.
+
+| What happened | What to do |
+|---|---|
+| You locked yourself out | Run the command above with the right addresses. To open access again, give an empty value: `--set ADMIN_ALLOW= --set SYSTEM_ALLOW=`. On Kubernetes remove the two values and upgrade. |
+| The admin service does not become ready after the change | One entry is not an address or a network. Read `ssai-stow logs admin-api`: the message names the setting and the position of the entry. Correct the value and run the command again. |
+| On Kubernetes the upgrade stops before it changes anything | The value is empty. Write the addresses, or remove the value to allow every address. |
+
+Streamscope never ignores an entry it cannot read, because the list would then be wrong without
+anyone noticing. The admin service refuses to start instead, and the portal and sign-in wait with it.
+Host names and ranges such as `10.0.0.1-10.0.0.9` are not accepted.
 
 ### Request limits, memory and cache capacity
 
@@ -2087,7 +2201,7 @@ stream. Subtract completions from arrivals to estimate requests in progress.
 | Gateway checks and errors | `auth`, `rate_limit`, `budget_exceeded`, `policy_block`, `no_route`, `egress_refused`, `internal` |
 | Dispatch | `shed`, `queue_timeout`, `gateway_saturated`, `shutting_down`, `superseded` |
 | Client or model request | `bad_request`, `model_not_found`, `client_cancelled` |
-| Server or tool | `upstream_error`, `upstream_timeout`, `upstream_unreachable`, `tool_error` (the tool reported failure) |
+| Server or tool | `upstream_error`, `upstream_timeout`, `upstream_unreachable`, `tool_error` (the tool reported failure), `guardrail_unavailable` (the guardrail's classifier did not answer, and the profile withholds what was not checked) |
 
 Report `unclassified` if it appears. It means an error status has no recorded reason.
 
@@ -2378,7 +2492,7 @@ levels share the same instructions.
 | Availability and latency | [GatewayAvailabilityBurn](#streamscopegatewayavailabilityburn), [GatewayOverheadBurn](#streamscopegatewayoverheadburn) |
 | Audit delivery | [AuditRecordsLost](#streamscopeauditrecordslost), [AuditOutboxNearCeiling](#streamscopeauditoutboxnearceiling), [AuditOutboxNotDraining](#streamscopeauditoutboxnotdraining) |
 | Gateway configuration | [ConfigSyncStale](#streamscopeconfigsyncstale), [ConfigRefused](#streamscopeconfigrefused), [ConfigRestartPending](#streamscopeconfigrestartpending) |
-| Providers and queues | [UpstreamBreakersOpen](#streamscopeupstreambreakersopen), [DispatchRefusalsRising](#streamscopedispatchrefusalsrising), [DispatchWaitHigh](#streamscopedispatchwaithigh), [EngineQuiet](#streamscopeenginequiet) |
+| Providers and queues | [UpstreamBreakersOpen](#streamscopeupstreambreakersopen), [DispatchRefusalsRising](#streamscopedispatchrefusalsrising), [DispatchWaitHigh](#streamscopedispatchwaithigh), [GuardrailScansUnread](#streamscopeguardrailscansunread), [EngineQuiet](#streamscopeenginequiet) |
 | Sessions, requests and tools | [McpSessionCapDrops](#streamscopemcpsessioncapdrops), [RequestMemoryRefusals](#streamscoperequestmemoryrefusals), [WebFetchMemoryRefusals](#streamscopewebfetchmemoryrefusals), [VendorChannelUnmatched](#streamscopevendorchannelunmatched) |
 | Resources and monitoring | [MemoryNearLimit](#streamscopememorynearlimit), [ProcessRestarting](#streamscopeprocessrestarting), [MetricsAbsent](#streamscopemetricsabsent) |
 | Control plane and sign-in | [AdminDegraded](#streamscopeadmindegraded), [AdminServerErrors](#streamscopeadminservererrors), [SignInFailuresHigh](#streamscopesigninfailureshigh), [SignInErrors](#streamscopesigninerrors), [DbPoolAcquireTimeouts](#streamscopedbpoolacquiretimeouts) |
@@ -2459,6 +2573,20 @@ For 15 minutes, the 95th percentile wait for dispatched requests has exceeded 30
 at the gate** on the Gateway dashboard. These requests eventually reached an endpoint. Check
 [refusals](#streamscopedispatchrefusalsrising) separately. Add capacity, raise concurrency if the
 engines have room or reduce load.
+
+##### StreamscopeGuardrailScansUnread
+
+For 10 minutes, more than one guardrail check in ten was not completed. The prompt-injection
+classifier fails, or does not answer within the detector timeout. Messages it did not read go to the
+model unchecked, or are withheld if the guardrail profile says so.
+
+1. Look at **Guardrail check p95 by outcome** on the Gateway dashboard. Checks that end at the detector
+   timeout (2 seconds by default) mean a slow classifier. Checks that end at once mean one that cannot
+   be reached or refuses the call.
+2. In the console, open **Settings → Guardrail** and press **Test Classifier**. It shows the error, or
+   how long 8 KB of text takes. "Too old: upgrade it" means that the classifier extension must be
+   [upgraded](#extensions-web-search-and-the-prompt-injection-classifier).
+3. For a slow classifier, run it on a GPU or add replicas. A classifier on a CPU is for tests only.
 
 ##### StreamscopeEngineQuiet
 
@@ -3077,6 +3205,9 @@ Application pods do not need a Kubernetes API token.
 Use each component's `resources` to adjust CPU and memory requests and memory limits. The gateway and
 admin API have no CPU limit by default. See [CPU sizing](#backups-ha-and-scaling).
 
+**Restrict administrators.** You can accept administration only from your own networks. See
+[Limit where administrators connect from](#limit-where-administrators-connect-from).
+
 **Restrict network access.** First confirm that your cluster network plugin enforces NetworkPolicy.
 Calico, Cilium and equivalent controllers can enforce it. If your plugin ignores these rules, enabling
 them offers no protection.
@@ -3460,7 +3591,8 @@ secret](#replacing-internal_service_secret) in one pass, run
 
 ### Hardening
 
-- **Limit access.** Keep HTTP on loopback. Use TLS for network access.
+- **Limit access.** Keep HTTP on loopback. Use TLS for network access. You can also
+  [limit where administrators connect from](#limit-where-administrators-connect-from).
 - **Secure the credentials.** Move both administrator passwords, the platform operator key and
   organisation automation key from `credentials.txt` to your secret store. Then delete the file.
 - **Export the secrets.** Run
@@ -3506,6 +3638,15 @@ Follow [local backup instructions](#backups-kept-on-the-appliance) for `backup e
 
 Docker upgrades write snapshots separately from retained backups. Check free space on both the
 installation filesystem and the Docker data filesystem. The disk monitor checks only the latter.
+
+**Delete old snapshots yourself.** A snapshot is a full copy of the database, with every conversation. It is not encrypted
+(only root can read it), and nothing deletes it, also when your retention has removed the same conversations from the
+gateway. When an upgrade works and you have a newer backup, remove the older files:
+
+```bash
+sudo ls -lh streamscopeai/snapshots/
+sudo rm streamscopeai/snapshots/<file>.sql.gz
+```
 
 **Rebuild on another host.** Store your encrypted secrets export with your backups. Export again after
 upgrading to 2026.12.15 or later. The export now also includes other installation inputs, TLS mode and
@@ -3554,6 +3695,7 @@ Choose the topic that matches your setup. You can skip these procedures for a lo
 | Automate VM creation | [Use OpenTofu](#creating-the-vm-with-opentofu-truenas-and-others) |
 | Keep storage credentials off the VM | [Pull backups over SSH](#backups-kept-on-the-appliance) |
 | Use an authentication proxy | [Protect the console and API](#browser-access-and-proxy-authentication) |
+| Accept administrators only from your networks | [Limit where administrators connect from](#limit-where-administrators-connect-from) |
 | Run your own inference engines | [Configure vLLM](#h-serving-your-own-models-with-vllm) |
 
 ## H. Serving your own models with vLLM

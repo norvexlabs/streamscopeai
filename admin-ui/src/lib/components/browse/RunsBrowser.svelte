@@ -281,8 +281,8 @@
 {/snippet}
 
 {#snippet row(run: RunSummary)}
-  {@const opened = open?.key === keyOf(run) ? open : null}
-  {@const sandbox = runSandbox(run.attestation)}
+  {const opened = $derived(open?.key === keyOf(run) ? open : null)}
+  {const sandbox = $derived(runSandbox(run.attestation))}
   <div data-testid="run-row" data-run={run.run_id}>
     <div class="flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3 transition-colors hover:bg-(--bg-elevated) {opened ? 'bg-(--bg-elevated)' : ''}">
       <button

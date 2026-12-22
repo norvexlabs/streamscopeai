@@ -1,6 +1,6 @@
 //! Transform program CRUD and agent suggestion management.
 //!
-//! Manages Rhai scripts that modify LLM requests and responses. Programs have
+//! Manages scripts that modify LLM requests and responses. Programs have
 //! a phase (request/response), scope (global, system_prompt, messages, tools),
 //! priority, and optional model/app filters. Also manages program suggestions
 //! from the LLM agent: approve, reject, dismiss, and wipe operations.
@@ -99,10 +99,6 @@ pub(crate) async fn seed_programs_onto_profile(
     let suffix = format!(" ({})", &profile_id.simple().to_string()[..8]);
     let mut count = 0i64;
     for script in loader.load_scripts() {
-        let engine = streamscope_core::scripting::ScriptEngine::new();
-        if engine.validate(&script.source).is_err() {
-            continue;
-        }
         let name = if as_default {
             script.name.clone()
         } else {
@@ -244,7 +240,7 @@ pub struct SuggestionResponse {
     pub proposed_app_filter: Option<String>,
     /// Optional fast-find / span-finder regex carried onto the promoted program.
     pub proposed_trigger_regex: Option<String>,
-    /// `span` = per-match `fn transform(m)`; `None`/`full` = whole-scope `fn transform(ctx)`.
+    /// `span` = per-match `def transform(m)`; `None`/`full` = whole-scope `def transform(ctx)`.
     pub proposed_match_mode: Option<String>,
     pub status: String,
     pub program_id: Option<uuid::Uuid>,
@@ -475,6 +471,31 @@ pub struct ExpertDashboardResponse {
     pub agent: AgentMetrics,
 }
 
+/// Runs `work` on a blocking thread: compiling or running a script holds its thread up to the
+/// sandbox's wall-clock limit, which no async worker of the control plane may wait out.
+pub(crate) async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| {
+        tracing::error!("a script check did not finish: {e}");
+        ApiError::internal("the script could not be checked now; try again")
+    })
+}
+
+/// Refuses a source that does not compile, and says so when it could not be checked.
+async fn must_compile(source: &str) -> Result<(), ApiError> {
+    use streamscope_core::scripting::{NotValid, ScriptEngine};
+    let source = source.to_owned();
+    off_worker(move || ScriptEngine::new().validate(&source)).await?.map_err(|e| match e {
+        NotValid::Refused(message) => ApiError::bad_request(format!("the script does not compile: {message}"))
+            .code(ApiErrorCode::TransformScriptCompileError),
+        NotValid::Unchecked(reason) => not_checked(&reason),
+    })
+}
+
+fn not_checked(reason: &str) -> ApiError {
+    tracing::warn!(reason, "a script could not be checked");
+    ApiError::internal("the script could not be checked now; try again")
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/admin/transforms/programs",
@@ -508,19 +529,10 @@ pub async fn create_program(
             .code(ApiErrorCode::TransformScopeInvalid));
     }
 
-    // Reject excessively large scripts before compilation
-    let max_script_size = crate::settings::admin_settings().max_script_size;
-    if req.source.len() > max_script_size {
-        return Err(ApiError::bad_request(format!("script too large ({} bytes, max {max_script_size})", req.source.len()))
-            .code(ApiErrorCode::TransformScriptTooLarge));
-    }
+    within_size(&req.source)?;
 
     // Validate script compiles
-    let engine = streamscope_core::scripting::ScriptEngine::new();
-    if let Err(e) = engine.validate(&req.source) {
-        return Err(ApiError::bad_request(format!("script compilation error: {e}"))
-            .code(ApiErrorCode::TransformScriptCompileError));
-    }
+    must_compile(&req.source).await?;
 
     // Normalize empty filter strings to NULL
     let model_filter = req.model_filter.as_deref().filter(|s| !s.is_empty());
@@ -797,16 +809,8 @@ pub async fn update_program(
 
     // Validate new source if provided
     if let Some(source) = &req.source {
-        let max_script_size = crate::settings::admin_settings().max_script_size;
-        if source.len() > max_script_size {
-            return Err(ApiError::bad_request(format!("script too large ({} bytes, max {max_script_size})", source.len()))
-                .code(ApiErrorCode::TransformScriptTooLarge));
-        }
-        let engine = streamscope_core::scripting::ScriptEngine::new();
-        if let Err(e) = engine.validate(source) {
-            return Err(ApiError::bad_request(format!("script compilation error: {e}"))
-                .code(ApiErrorCode::TransformScriptCompileError));
-        }
+        within_size(source)?;
+        must_compile(source).await?;
     }
 
 
@@ -999,6 +1003,17 @@ pub struct ValidateRequest {
     pub source: String,
 }
 
+/// Refuses a source over the size limit, before anything compiles it: every path that takes a
+/// source from a request or a suggestion calls this first.
+fn within_size(source: &str) -> Result<(), ApiError> {
+    let max_script_size = crate::settings::admin_settings().max_script_size;
+    if source.len() > max_script_size {
+        return Err(ApiError::bad_request(format!("script too large ({} bytes, max {max_script_size})", source.len()))
+            .code(ApiErrorCode::TransformScriptTooLarge));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/admin/transforms/programs/actions/validate",
@@ -1006,6 +1021,7 @@ pub struct ValidateRequest {
     request_body = ValidateRequest,
     responses(
         (status = 200, description = "Validation result", body = ValidateProgramResponse),
+        (status = 400, description = "Script too large", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -1013,17 +1029,15 @@ pub struct ValidateRequest {
 pub async fn validate_program(
     Json(req): Json<ValidateRequest>,
 ) -> Result<Json<ValidateProgramResponse>, ApiError> {
-    let engine = streamscope_core::scripting::ScriptEngine::new();
-    match engine.validate(&req.source) {
-        Ok(()) => Ok(Json(ValidateProgramResponse {
-            valid: true,
-            error: None,
-        })),
-        Err(e) => Ok(Json(ValidateProgramResponse {
-            valid: false,
-            error: Some(e),
-        })),
-    }
+    use streamscope_core::scripting::{NotValid, ScriptEngine};
+    within_size(&req.source)?;
+    let source = req.source;
+    let error = match off_worker(move || ScriptEngine::new().validate(&source)).await? {
+        Ok(()) => None,
+        Err(NotValid::Refused(message)) => Some(message),
+        Err(NotValid::Unchecked(reason)) => return Err(not_checked(&reason)),
+    };
+    Ok(Json(ValidateProgramResponse { valid: error.is_none(), error }))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -1057,7 +1071,7 @@ pub struct TestProgramRequest {
 pub async fn test_program(
     Json(req): Json<TestProgramRequest>,
 ) -> Result<Json<TestProgramResponse>, ApiError> {
-    let engine = streamscope_core::scripting::ScriptEngine::new();
+    within_size(&req.source)?;
 
     // Parse context from JSON
     let ctx = parse_test_context(&req.context).map_err(|e| {
@@ -1071,15 +1085,22 @@ pub async fn test_program(
         .trigger_regex
         .as_deref()
         .map(str::trim)
-        .filter(|t| !t.is_empty());
-    let outcome = if req.match_mode.as_deref() == Some("span") {
-        match span_trigger {
-            Some(t) => engine.test_execute_span(&req.source, t, ctx),
-            None => Err("span match_mode requires a non-blank trigger_regex".to_string()),
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let span = req.match_mode.as_deref() == Some("span");
+    let source = req.source;
+    let outcome = off_worker(move || {
+        let engine = streamscope_core::scripting::ScriptEngine::new();
+        if span {
+            match span_trigger {
+                Some(t) => engine.test_execute_span(&source, &t, ctx),
+                None => Err("span match_mode requires a non-blank trigger_regex".to_string()),
+            }
+        } else {
+            engine.test_execute(&source, ctx)
         }
-    } else {
-        engine.test_execute(&req.source, ctx)
-    };
+    })
+    .await?;
 
     match outcome {
         Ok(result) => Ok(Json(TestProgramResponse {
@@ -1098,7 +1119,7 @@ pub async fn test_program(
 fn parse_test_context(
     val: &serde_json::Value,
 ) -> Result<streamscope_core::scripting::context::RequestContext, String> {
-    use streamscope_core::scripting::context::{RhaiMessage, RhaiTool, RequestContext};
+    use streamscope_core::scripting::context::{ScriptMessage, ScriptTool, RequestContext};
 
     let obj = val.as_object().ok_or("expected JSON object")?;
 
@@ -1114,7 +1135,7 @@ fn parse_test_context(
             arr.iter()
                 .filter_map(|m| Some((m.get("role")?.as_str()?, m.get("content")?.as_str()?, m)))
                 .enumerate()
-                .map(|(i, (role, content, m))| RhaiMessage {
+                .map(|(i, (role, content, m))| ScriptMessage {
                     role: role.to_string(),
                     content: content.to_string(),
                     tool_call_id: m.get("tool_call_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -1132,7 +1153,7 @@ fn parse_test_context(
         .map(|arr| {
             arr.iter()
                 .filter_map(|t| {
-                    Some(RhaiTool {
+                    Some(ScriptTool {
                         name: t.get("name")?.as_str()?.to_string(),
                         description: t.get("description").and_then(|v| v.as_str()).map(|s| s.to_string()),
                         parameters_json: t.get("parameters_json").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -1426,12 +1447,9 @@ pub async fn approve_suggestion(
     let match_mode = validate_match_mode(match_mode_raw.as_deref(), trigger_regex.as_deref())?;
 
     // Validate the proposed source compiles. Span sources use
-    // `fn transform(m)`; the compile check is contract-agnostic.
-    let engine = streamscope_core::scripting::ScriptEngine::new();
-    if let Err(e) = engine.validate(&source) {
-        return Err(ApiError::bad_request(format!("proposed script does not compile: {e}"))
-            .code(ApiErrorCode::TransformScriptCompileError));
-    }
+    // `def transform(m)`; the compile check is contract-agnostic.
+    within_size(&source)?;
+    must_compile(&source).await?;
 
     // Validate phase/scope combination
     let valid_scopes = match phase.as_str() {

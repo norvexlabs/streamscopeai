@@ -47,7 +47,7 @@
   {:else}
     <div class="rounded-lg border border-(--border) divide-y divide-(--border)">
       {#each value as a (a.list_id)}
-        {@const list = byId.get(a.list_id)}
+        {const list = $derived(byId.get(a.list_id))}
         <div class="px-3 py-2 flex items-center gap-3" data-testid="attached-list">
           <span class="text-sm text-(--text-primary) truncate flex-1">{list?.name ?? a.list_id}</span>
           {#if list}

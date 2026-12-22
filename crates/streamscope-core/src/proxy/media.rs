@@ -337,6 +337,12 @@ fn extract_file_from_multipart(body: &[u8], content_type: &str, endpoint: MediaE
     None
 }
 
+/// The video length a request asked for, in whole seconds
+/// ([`extract_requested_video_seconds`]).
+pub(super) fn requested_video_seconds(body: &[u8]) -> Option<u64> {
+    extract_requested_video_seconds(body)
+}
+
 /// Extract a text field value from a multipart/form-data body.
 fn extract_text_field_from_multipart(body: &[u8], content_type: &str, field_name: &str) -> Option<String> {
     let boundary = content_type
@@ -1171,38 +1177,158 @@ async fn send_media_error_audit(state: &AppState, ctx: &MediaErrorAuditCtx<'_>, 
         ctx.currency,
         error,
     );
-    record.provenance = ctx.provenance.record().or(record.provenance);
-    record.model_requested = ctx.model_requested.to_string();
-    if let Some(m) = ctx.model_used {
-        record.model_used = m.to_string();
-    }
-    if let Some(p) = ctx.provider {
-        record.provider = p.to_string();
-    }
-    // After the primary's model and provider: the upstream last attempted
-    // names its own, so the row never pairs one target's server with
-    // another's model.
-    ctx.attempted.stamp(&mut record);
-    record.moved_on_from = ctx.attempts.moved_on_from().to_vec();
-    record.app_id = ctx.app_id.map(|s| s.to_string());
-    record.detection_method = ctx.detection_method.map(|s| s.to_string());
-    record.user_agent = ctx.user_agent.map(|s| s.to_string());
-    if let Some(ep) = ctx.endpoint {
-        // Even on pre-request errors we tag the canonical endpoint so analytics
-        // can classify the failure; input/output are empty because the body was
-        // never successfully forwarded.
-        record.media_call = Some(crate::api::domain_request::DomainMediaCall {
-            endpoint: ep.into(),
-            model: ctx.model_requested.to_string(),
-            input: Vec::new(),
-            output: Vec::new(),
-            output_structured: None,
-            job: None,
-            params: Default::default(),
-            output_units: None,
-        });
-    }
+    ctx.describe(&mut record);
     send_audit(&state.audit_tx, record, &ctx.request_id.to_string()).await;
+}
+
+impl MediaErrorAuditCtx<'_> {
+    /// Put what is known of the request on its row.
+    fn describe(&self, record: &mut AuditRecord) {
+        let ctx = self;
+        record.provenance = ctx.provenance.record().or(record.provenance);
+        record.model_requested = ctx.model_requested.to_string();
+        if let Some(m) = ctx.model_used {
+            record.model_used = m.to_string();
+        }
+        if let Some(p) = ctx.provider {
+            record.provider = p.to_string();
+        }
+        // After the primary's model and provider: the upstream last attempted
+        // names its own, so the row never pairs one target's server with
+        // another's model.
+        ctx.attempted.stamp(record);
+        record.moved_on_from = ctx.attempts.moved_on_from().to_vec();
+        record.app_id = ctx.app_id.map(|s| s.to_string());
+        record.detection_method = ctx.detection_method.map(|s| s.to_string());
+        record.user_agent = ctx.user_agent.map(|s| s.to_string());
+        if let Some(ep) = ctx.endpoint {
+            // Even on pre-request errors we tag the canonical endpoint so analytics
+            // can classify the failure; input/output are empty because the body was
+            // never successfully forwarded.
+            record.media_call = Some(crate::api::domain_request::DomainMediaCall {
+                endpoint: ep.into(),
+                model: ctx.model_requested.to_string(),
+                input: Vec::new(),
+                output: Vec::new(),
+                output_structured: None,
+                job: None,
+                params: Default::default(),
+                output_units: None,
+            });
+        }
+    }
+}
+
+/// Charge a media request's cost to every budget that covers it. A cost of
+/// nothing moves nothing.
+fn accrue_media_cost(ctx: &TenantRequestCtx, state: &AppState, cost: f64) {
+    crate::middleware::rate_limit::update_budget_usage(
+        ctx.user.tenant_id,
+        ctx.user.tenant_budget.is_some(),
+        ctx.user.workspace_id,
+        ctx.user.user_id,
+        ctx.user.user_rate_override.is_some(),
+        ctx.user.key_budget.as_ref().and(ctx.user.key_id),
+        cost,
+        &state.usage,
+    );
+}
+
+/// What a media request whose client left while a provider worked on it is
+/// charged: what the request itself states is measured (a speech request's
+/// characters, the length a video asked for); the rest, which only an answer
+/// states, is estimated ([`media_charge`]).
+fn abandoned_charge(
+    rates: &crate::pricing::Rates,
+    endpoint: MediaEndpoint,
+    body: &[u8],
+    content_type: &str,
+    pricing: &crate::pricing::PricingSettings,
+) -> MediaCharge {
+    let measured = match endpoint {
+        MediaEndpoint::AudioSpeech | MediaEndpoint::VideosGenerations => extract_billable_units(b"", body, endpoint),
+        _ => crate::pricing::Units::new(),
+    };
+    media_charge(rates, endpoint, measured, body, content_type, pricing)
+}
+
+/// The status of a row a guard writes for a handler that was dropped: the
+/// client's leaving (499), or — dropped by a panic unwinding it — the
+/// gateway's internal error (500).
+fn abandoned_status(panicked: bool) -> AuditRecord {
+    if panicked {
+        tracing::error!("the handler of a forwarded request panicked");
+        AuditRecord {
+            status_code: Some(500),
+            error_category: Some("internal".to_string()),
+            error_detail: Some("the gateway failed while the request was with the provider".to_string()),
+            ..Default::default()
+        }
+    } else {
+        tracing::warn!("client disconnected before the answer was read");
+        AuditRecord {
+            status_code: Some(499),
+            error_category: Some("client_disconnect".to_string()),
+            ..Default::default()
+        }
+    }
+}
+
+/// A media request's row from its first forward on: while an attempt is sent
+/// (`in_flight`), a handler dropped because its client left writes the row
+/// here — `client_disconnect` (499), naming that attempt. It is charged only
+/// while a provider works on it (`working`, set by the forward as its bytes go
+/// out, cleared during a retry's backoff, a refusal's read and an answer that
+/// is not a success): first what the request itself measures (a speech
+/// request's characters), else its estimate ([`media_charge`]). A handler
+/// dropped by a panic writes the gateway's internal error (500) instead, with
+/// no charge. Every other end writes its own row and clears `in_flight` first,
+/// so a request has one row.
+struct MediaRow<'a> {
+    ctx: MediaErrorAuditCtx<'a>,
+    state: &'a Arc<AppState>,
+    user: &'a TenantRequestCtx,
+    /// The request as sent (shared bytes, not a copy).
+    body: bytes::Bytes,
+    content_type: &'a str,
+    endpoint: MediaEndpoint,
+    /// The attempt sent.
+    in_flight: Option<&'a super::routing::UpstreamTarget>,
+    /// Whether a provider is working on it ([`super::client::InFlight`]).
+    working: super::client::InFlight,
+}
+
+impl Drop for MediaRow<'_> {
+    fn drop(&mut self) {
+        let Some(target) = self.in_flight.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(request_id = %self.ctx.request_id, "a media request's client left outside the runtime; its row is lost");
+            return;
+        };
+        let panicked = std::thread::panicking();
+        let mut record = AuditRecord {
+            request_id: self.ctx.request_id,
+            timestamp: chrono::Utc::now(),
+            user_id: self.ctx.user_id,
+            tenant_id: self.ctx.tenant_id,
+            workspace_id: self.ctx.workspace_id,
+            key_id: self.ctx.key_id,
+            cost_currency: self.ctx.currency,
+            finish_reason: "error".to_string(),
+            ..abandoned_status(panicked)
+        };
+        self.ctx.attempted = super::AttemptedUpstream::sent_to(target);
+        self.ctx.describe(&mut record);
+        record.upstream_model_id = target.upstream_model_id.as_deref().and_then(|s| uuid::Uuid::parse_str(s).ok());
+        if !panicked && self.working.get() {
+            abandoned_charge(&target.pricing, self.endpoint, &self.body, self.content_type, &self.user.config.pricing)
+                .stamp(&mut record);
+            accrue_media_cost(self.user, self.state, record.cost);
+        }
+        let state = self.state.clone();
+        let request_id = self.ctx.request_id.to_string();
+        self.state.audit_task_tracker.spawn_on(async move { send_audit(&state.audit_tx, record, &request_id).await }, &runtime);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,6 +1607,19 @@ async fn media_handler_inner(
     // target, so the first preparation's record stands for the row.
     let mut forward_diff = None;
 
+    // The request's row from the first forward on, written whatever happens to
+    // its caller ([`MediaRow`]).
+    let mut row = MediaRow {
+        ctx: err_ctx,
+        state: &state,
+        user: &ctx,
+        body: body_bytes.clone(),
+        content_type: &content_type,
+        endpoint,
+        in_flight: None,
+        working: Default::default(),
+    };
+
     // Routes whose replica gave an answer no other replica would change (a
     // client error): their remaining replicas are skipped, their fallbacks are
     // not. A set — the breaker reorder can interleave one route's replicas
@@ -1498,7 +1637,7 @@ async fn media_handler_inner(
         // own); no body carries a gateway-owned field.
         // An attempt begins here: the one before it, if any, is one the
         // request moved on from.
-        err_ctx.attempts.begin();
+        row.ctx.attempts.begin();
         let prepared = match super::forward_body::prepare(&body_bytes, &content_type, target.forward_model()) {
             Ok(p) => p,
             Err(e) => {
@@ -1506,8 +1645,8 @@ async fn media_handler_inner(
                 // request was never offered to it: the row names no upstream
                 // (its failure is not a server's), and the previous target's
                 // failure, if any, is one it moved on from.
-                err_ctx.attempted = super::AttemptedUpstream::default();
-                send_media_error_audit(&state, &err_ctx, &e).await;
+                row.ctx.attempted = super::AttemptedUpstream::default();
+                send_media_error_audit(&state, &row.ctx, &e).await;
                 state.proxy_stats.inc_errors();
                 return Err(e);
             }
@@ -1533,7 +1672,9 @@ async fn media_handler_inner(
             fwd_auth.as_ref()
         };
 
-        match state.http_client.forward_media_with_retry(
+        // Sent from here: should the client leave, the row names this attempt.
+        row.in_flight = Some(target);
+        match state.http_client.forward_media_with_retry_tracked(
             target.endpoint(),
             prepared.bytes,
             &headers,
@@ -1541,6 +1682,7 @@ async fn media_handler_inner(
             &content_type,
             max_retries,
             auth_override,
+            Some(&row.working),
         ).await {
             Ok(resp) => {
                 super::note_forward_outcome(&state, ctx.user.tenant_id, target, Ok(()));
@@ -1548,6 +1690,9 @@ async fn media_handler_inner(
                 break;
             }
             Err(e) => {
+                // The provider holds nothing of a failed attempt.
+                row.in_flight = None;
+                row.working.idle();
                 // Media is never gated, so an attempt waits for nothing.
                 if !super::record_failed_attempt(
                     &state,
@@ -1555,8 +1700,8 @@ async fn media_handler_inner(
                     target,
                     &e,
                     std::time::Duration::ZERO,
-                    &mut err_ctx.attempted,
-                    &mut err_ctx.attempts,
+                    &mut row.ctx.attempted,
+                    &mut row.ctx.attempts,
                 ) {
                     settled_slots.push(target.route_slot);
                 }
@@ -1581,16 +1726,23 @@ async fn media_handler_inner(
                 .unwrap_or_else(|| {
                     AppError::Internal("no upstream targets available for media".into())
                 })
-                .for_model(err_ctx.model_requested);
-            send_media_error_audit(&state, &err_ctx, &e).await;
+                .for_model(row.ctx.model_requested);
+            send_media_error_audit(&state, &row.ctx, &e).await;
             state.proxy_stats.inc_errors();
             return Err(e);
         }
     };
-    let moved_on_from = std::mem::take(&mut err_ctx.attempts).into_moved_on_from();
+    // The attempts the answering one followed; the row keeps them too, for
+    // a client that leaves while the answer is read.
+    let moved_on_from = row.ctx.attempts.moved_on_from().to_vec();
 
     let latency_total_ms = request_started_at.elapsed().as_millis() as u64;
     let upstream_status = upstream_resp.status();
+    // An answer that is not a success is billed nothing: a client leaving
+    // while it is read is charged nothing either.
+    if !upstream_status.is_success() {
+        row.working.idle();
+    }
 
     tracing::info!(
         request_id = %request_id,
@@ -1611,13 +1763,28 @@ async fn media_handler_inner(
         .to_string();
     let resp_headers = upstream_resp.headers().clone();
     let resp_bytes = crate::http_body::read_body_capped(upstream_resp, MAX_MEDIA_RESPONSE_SIZE as u64)
-        .await
-        .map_err(|e| {
+        .await;
+    let resp_bytes = match resp_bytes {
+        Ok(b) => b,
+        Err(e) => {
             // The upstream's answer broke off (or outgrew its cap): its
-            // failure, answered as the gateway's internal error.
+            // failure, answered as the gateway's internal error, and on the
+            // row as what the client was answered. Like a model answer that
+            // could not be read, nothing is charged.
             super::outcome::report(super::outcome::Reason::UpstreamError);
-            AppError::Internal(format!("failed to read upstream media response: {e}"))
-        })?;
+            let e = AppError::Internal(format!("failed to read upstream media response: {e}"));
+            row.in_flight = None;
+            row.ctx.attempted = super::AttemptedUpstream::sent_to(&actual_target);
+            send_media_error_audit(&state, &row.ctx, &e).await;
+            state.proxy_stats.inc_errors();
+            return Err(e);
+        }
+    };
+    // The answer is read: nothing awaits from here until its row is sent
+    // (`send_audit`, which delivers it whatever happens to the caller), so
+    // the request's row is that one.
+    row.in_flight = None;
+    drop(row);
     // What the answer states, for billing and the audit: the body, or a
     // streamed answer's final result event. The client is sent the body.
     let result_bytes = media_result(endpoint, &resp_bytes);
@@ -1879,54 +2046,18 @@ async fn media_handler_inner(
 
     // --- Calculate media cost from resolved pricing ---
     if upstream_status.is_success() {
-        let rates = &actual_target.pricing;
-        let media_units = extract_billable_units(&result_bytes, &body_bytes, endpoint);
-        let billing = rates.bill(
-            &media_units,
-            ctx.config.pricing.accounting_currency,
-            &ctx.config.pricing.fx,
-        );
-        record.cost = billing.amount();
-        record.cost_currency = billing.accounting;
-        record.source_cost = billing.source.amount;
-        record.source_currency = billing.source.currency;
-        record.fx_rate = billing.fx_rate;
-        record.billed_units = billing.accounted_lines();
-        // Same rule as the chat path: the cost above is a floor of zero rather
-        // than a measurement, and the budget accrual below is skipped. Badge it —
-        // a media request billed at $0 is otherwise indistinguishable from a free
-        // one, which is exactly the state this badge exists to prevent.
-        //
-        // Unlike the chat path, an empty measurement is badged too: a successful
-        // media call did work the provider will invoice, so a response carrying
-        // no meterable unit is a gap in what we can measure, not a free request.
-        // Traffic the client funded on its own account is the one exception —
-        // there the zero is the whole point.
-        if !billing.is_known() || (media_units.is_empty() && !rates.zero_rated) {
-            record.badges.push(crate::audit::AuditBadge::Unpriced);
-        }
+        let measured = extract_billable_units(&result_bytes, &body_bytes, endpoint);
+        media_charge(&actual_target.pricing, endpoint, measured, &body_bytes, &content_type, &ctx.config.pricing).stamp(&mut record);
     }
 
-    let media_cost = record.cost;
     // /metrics: media requests carry the upstream's actual status
     // (record.status_code is only set on failure), relayed to the client.
     state.proxy_stats.record_upstream_duration(super::outcome::ProviderLabel::of(&record.provider), latency_total_ms);
     super::outcome::report(super::outcome::Reason::of_upstream_status(upstream_status.as_u16()));
+    // The budget moves before the row is sent, since the send may wait for
+    // room and a caller gone then must not take the charge with it.
+    accrue_media_cost(&ctx, &state, record.cost);
     send_audit(&state.audit_tx, record, &request_id.to_string()).await;
-
-    // --- Budget accrual (post-response) ---
-    if media_cost > 0.0 {
-        crate::middleware::rate_limit::update_budget_usage(
-            ctx.user.tenant_id,
-            ctx.user.tenant_budget.is_some(),
-            ctx.user.workspace_id,
-            ctx.user.user_id,
-            ctx.user.user_rate_override.is_some(),
-            ctx.user.key_budget.as_ref().and(ctx.user.key_id),
-            media_cost,
-            &state.usage,
-        );
-    }
 
     // --- Validate response Content-Type for binary endpoints (audio/speech) ---
     let sanitized_resp_content_type = if endpoint == MediaEndpoint::AudioSpeech
@@ -1965,7 +2096,13 @@ async fn media_handler_inner(
         "x-ratelimit-limit-requests",
         "x-ratelimit-remaining-requests",
     ];
+    // The account the upstream billed is relayed only when it was the
+    // client's own ([`super::client::is_account_response_header`]).
+    let client_credential = fwd_auth.is_some() && !actual_target.has_stored_credential;
     for key in allowed_response_headers {
+        if !client_credential && super::client::is_account_response_header(key) {
+            continue;
+        }
         if let Some(value) = resp_headers.get(*key) {
             response = response.header(*key, value);
         }
@@ -1974,6 +2111,71 @@ async fn media_handler_inner(
     response
         .body(Body::from(resp_bytes))
         .map_err(|e| AppError::Internal(format!("failed to build media response: {e}")))
+}
+
+/// What a media request is charged, and how the row says so.
+struct MediaCharge {
+    billing: crate::pricing::Billing,
+    /// The charge is an estimate ([`super::media_measure`]): the provider
+    /// counted nothing the model is priced by.
+    estimated: bool,
+    /// Nothing priced was measured or estimated, or a price could not be
+    /// stated in the accounting currency: the cost is a floor.
+    unpriced: bool,
+}
+
+/// Price a media request: what the provider counted (`measured`), else — when
+/// it counted nothing and the model is priced by a unit the request itself
+/// shows — an estimate of it ([`super::media_measure::estimate`]).
+///
+/// Invariant to preserve: the row's billed lines are only ever the measured
+/// ones. An estimate moves the cost and the budget and is badged
+/// `cost_estimated`; it is never recorded as a count. Traffic the client
+/// funded on its own account is free, measured or not.
+fn media_charge(
+    rates: &crate::pricing::Rates,
+    endpoint: MediaEndpoint,
+    measured: crate::pricing::Units,
+    body: &[u8],
+    content_type: &str,
+    pricing: &crate::pricing::PricingSettings,
+) -> MediaCharge {
+    let bill = |units: &crate::pricing::Units| rates.bill(units, pricing.accounting_currency, &pricing.fx);
+    if !measured.is_empty() || rates.zero_rated {
+        let billing = bill(&measured);
+        // A successful media call did work the provider will invoice, so a
+        // response carrying no meterable unit is a gap in what is measured,
+        // not a free request — unless the client funded it.
+        let unpriced = !billing.is_known() || (measured.is_empty() && !rates.zero_rated);
+        return MediaCharge { billing, estimated: false, unpriced };
+    }
+    let priced = |unit: crate::pricing::Unit| rates.units.contains_key(&unit);
+    match super::media_measure::estimate(endpoint, body, content_type, priced) {
+        Some(estimate) => {
+            let billing = bill(&estimate);
+            MediaCharge { unpriced: !billing.is_known(), estimated: true, billing }
+        }
+        None => MediaCharge { billing: bill(&measured), estimated: false, unpriced: true },
+    }
+}
+
+impl MediaCharge {
+    /// Put the charge on the row: its amount and currencies, the measured
+    /// lines only, and its badges.
+    fn stamp(&self, record: &mut AuditRecord) {
+        record.cost = self.billing.amount();
+        record.cost_currency = self.billing.accounting;
+        record.source_cost = self.billing.source.amount;
+        record.source_currency = self.billing.source.currency;
+        record.fx_rate = self.billing.fx_rate;
+        record.billed_units = if self.estimated { Default::default() } else { self.billing.accounted_lines() };
+        if self.estimated {
+            record.badges.push(crate::audit::AuditBadge::CostEstimated);
+        }
+        if self.unpriced {
+            record.badges.push(crate::audit::AuditBadge::Unpriced);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2026,12 +2228,57 @@ async fn send_catchall_error_audit(state: &AppState, ctx: &CatchallErrorAuditCtx
         ctx.currency,
         error,
     );
-    record.provenance = ctx.provenance.record().or(record.provenance);
-    ctx.attempted.stamp(&mut record);
-    record.badges = vec![crate::audit::AuditBadge::Catchall];
-    record.catchall_path = Some(ctx.path.clone());
-    record.catchall_method = Some(ctx.method.clone());
+    ctx.describe(&mut record);
     send_audit(&state.audit_tx, record, &ctx.request_id.to_string()).await;
+}
+
+impl CatchallErrorAuditCtx {
+    /// Put what is known of the request on its row.
+    fn describe(&self, record: &mut AuditRecord) {
+        record.provenance = self.provenance.record().or(record.provenance);
+        self.attempted.stamp(record);
+        record.badges = vec![crate::audit::AuditBadge::Catchall];
+        record.catchall_path = Some(self.path.clone());
+        record.catchall_method = Some(self.method.clone());
+    }
+}
+
+/// A forwarded path's row while the request is with the provider: a handler
+/// dropped then because its client left writes it here, `client_disconnect`
+/// (499), naming the upstream it was sent to — or, dropped by a panic, the
+/// gateway's internal error (500). A forwarded path is priced by
+/// nothing, so nothing is charged. Every other end writes its own row and
+/// clears `in_flight` first.
+struct CatchallRow<'a> {
+    ctx: CatchallErrorAuditCtx,
+    state: &'a Arc<AppState>,
+    in_flight: Option<super::AttemptedUpstream>,
+}
+
+impl Drop for CatchallRow<'_> {
+    fn drop(&mut self) {
+        let Some(attempted) = self.in_flight.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(request_id = %self.ctx.request_id, "a forwarded path's client left outside the runtime; its row is lost");
+            return;
+        };
+        let mut record = AuditRecord {
+            request_id: self.ctx.request_id,
+            timestamp: chrono::Utc::now(),
+            user_id: self.ctx.user_id,
+            tenant_id: self.ctx.tenant_id,
+            workspace_id: self.ctx.workspace_id,
+            key_id: self.ctx.key_id,
+            cost_currency: self.ctx.currency,
+            finish_reason: "error".to_string(),
+            ..abandoned_status(std::thread::panicking())
+        };
+        self.ctx.attempted = attempted;
+        self.ctx.describe(&mut record);
+        let state = self.state.clone();
+        let request_id = self.ctx.request_id.to_string();
+        self.state.audit_task_tracker.spawn_on(async move { send_audit(&state.audit_tx, record, &request_id).await }, &runtime);
+    }
 }
 
 /// Catch-all proxy handler — forwards unmatched `/v1/{*path}` requests as-is.
@@ -2348,6 +2595,12 @@ async fn catchall_handler_inner(
         }
     };
     let forward_diff = prepared.audit_diff();
+    // Sent from here: should the client leave, the row names this upstream.
+    let mut row = CatchallRow {
+        ctx: err_ctx,
+        state: &state,
+        in_flight: Some(super::AttemptedUpstream::new(upstream_server_id.as_deref(), endpoint_id, &upstream_url)),
+    };
     let upstream_resp = state.http_client.forward_catchall_with_retry(
         crate::proxy::client::UpstreamEndpoint { url: &upstream_url, api_key: &upstream_api_key, transport },
         reqwest_method,
@@ -2370,14 +2623,15 @@ async fn catchall_handler_inner(
     let upstream_resp = match upstream_resp {
         Ok(resp) => resp,
         Err(e) => {
+            row.in_flight = None;
             // A request that never left names no replica.
             let reached = super::ReplicaSignal::of(Err(&e)) != super::ReplicaSignal::NotReached;
-            err_ctx.attempted = super::AttemptedUpstream::new(
+            row.ctx.attempted = super::AttemptedUpstream::new(
                 upstream_server_id.as_deref(),
                 endpoint_id.filter(|_| reached),
                 &upstream_url,
             );
-            send_catchall_error_audit(&state, &err_ctx, &e).await;
+            send_catchall_error_audit(&state, &row.ctx, &e).await;
             state.proxy_stats.inc_errors();
             return Err(e);
         }
@@ -2404,13 +2658,21 @@ async fn catchall_handler_inner(
         .to_string();
     let resp_headers = upstream_resp.headers().clone();
     let resp_bytes = crate::http_body::read_body_capped(upstream_resp, MAX_MEDIA_RESPONSE_SIZE as u64)
-        .await
-        .map_err(|e| {
+        .await;
+    let resp_bytes = match resp_bytes {
+        Ok(b) => b,
+        Err(e) => {
             // The upstream's answer broke off (or outgrew its cap): its
-            // failure, answered as the gateway's internal error.
+            // failure, answered as the gateway's internal error, and on the
+            // row as what the client was answered.
             super::outcome::report(super::outcome::Reason::UpstreamError);
-            AppError::Internal(format!("failed to read upstream catchall response: {e}"))
-        })?;
+            let e = AppError::Internal(format!("failed to read upstream catchall response: {e}"));
+            row.ctx.attempted = row.in_flight.take().unwrap_or_default();
+            send_catchall_error_audit(&state, &row.ctx, &e).await;
+            state.proxy_stats.inc_errors();
+            return Err(e);
+        }
+    };
 
     // --- Build audit record (minimal — path, status, latency, body size) ---
     // Forwarded end-client identity is honored only from an inline key (the
@@ -2491,6 +2753,8 @@ async fn catchall_handler_inner(
     // /metrics: same single-completion-point rule as the JSON media path.
     state.proxy_stats.record_upstream_duration(super::outcome::ProviderLabel::of(&record.provider), latency_total_ms);
     super::outcome::report(super::outcome::Reason::of_upstream_status(upstream_status.as_u16()));
+    // This is the row.
+    row.in_flight = None;
     super::send_audit(&state.audit_tx, record, &request_id.to_string()).await;
 
     // --- Build client response ---
@@ -2499,7 +2763,9 @@ async fn catchall_handler_inner(
     // Forward content-type from upstream.
     response = response.header("content-type", &resp_content_type);
 
-    // Forward select response headers.
+    // Forward select response headers; the account the upstream billed only
+    // when it was the client's own.
+    let client_credential = auth_override.is_some();
     for key in &[
         "x-request-id",
         "openai-organization",
@@ -2507,6 +2773,9 @@ async fn catchall_handler_inner(
         "x-ratelimit-limit-requests",
         "x-ratelimit-remaining-requests",
     ] {
+        if !client_credential && super::client::is_account_response_header(key) {
+            continue;
+        }
         if let Some(value) = resp_headers.get(*key) {
             response = response.header(*key, value);
         }
@@ -2979,6 +3248,86 @@ data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3}}\n\n",
                 "invented characters nobody sent"
             );
         }
+    }
+
+    /// A transcription whose answer states no duration (`text`, `srt`, `vtt`)
+    /// is charged nothing and marked unpriced — no estimate, no
+    /// `cost_estimated` — on the answered path and on the abandoned one (a
+    /// cost of 0 accrues to no budget). The positive control: the same
+    /// request answered as `verbose_json` with a duration is charged it.
+    #[test]
+    fn an_unmeasured_transcription_is_unpriced_answered_or_abandoned() {
+        use crate::audit::AuditBadge;
+        use crate::pricing::{Currency, PricingSettings, Rate, Rates, Unit};
+        let rates = Rates::from_units(std::collections::BTreeMap::from([(Unit::AudioSecond, Rate::Flat(0.01))]), Currency::USD);
+        let pricing = PricingSettings::default();
+        let ct = "multipart/form-data; boundary=B";
+        let mut body = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n".to_vec();
+        body.resize(body.len() + 160_000, 0);
+        body.extend_from_slice(b"\r\n--B--\r\n");
+        let unpriced = |record: &AuditRecord| {
+            assert_eq!(record.cost, 0.0);
+            assert!(record.billed_units.is_empty());
+            assert_eq!(record.badges, vec![AuditBadge::Unpriced]);
+        };
+        for endpoint in [MediaEndpoint::AudioTranscriptions, MediaEndpoint::AudioTranslations] {
+            let mut answered = AuditRecord::default();
+            let measured = extract_billable_units(b"hello there", &body, endpoint);
+            media_charge(&rates, endpoint, measured, &body, ct, &pricing).stamp(&mut answered);
+            unpriced(&answered);
+
+            let mut abandoned = AuditRecord::default();
+            abandoned_charge(&rates, endpoint, &body, ct, &pricing).stamp(&mut abandoned);
+            unpriced(&abandoned);
+
+            let mut counted = AuditRecord::default();
+            let measured = extract_billable_units(br#"{"text":"hi","duration":9.2}"#, &body, endpoint);
+            media_charge(&rates, endpoint, measured, &body, ct, &pricing).stamp(&mut counted);
+            assert!((counted.cost - 0.10).abs() < 1e-9, "charged {}", counted.cost);
+            assert_eq!(counted.billed_units.get(&Unit::AudioSecond).map(|l| l.count), Some(10));
+            assert!(counted.badges.is_empty(), "{:?}", counted.badges);
+        }
+
+        // Funded by the client: free, and not unpriced.
+        let mut funded = AuditRecord::default();
+        media_charge(&Rates::free(), MediaEndpoint::AudioTranscriptions, crate::pricing::Units::new(), &body, ct, &pricing)
+            .stamp(&mut funded);
+        assert_eq!(funded.cost, 0.0);
+        assert!(funded.badges.is_empty(), "{:?}", funded.badges);
+    }
+
+    /// A speech request whose client left is charged the characters it asked
+    /// to speak, as counted from the request (no estimate badge); a
+    /// transcription on a model priced by tokens has nothing to measure or
+    /// estimate and stays unpriced.
+    #[test]
+    fn an_abandoned_speech_request_is_charged_its_characters() {
+        use crate::pricing::{Currency, PricingSettings, Rate, Rates, Unit};
+        let pricing = PricingSettings::default();
+        let per_char = Rates::from_units(std::collections::BTreeMap::from([(Unit::InputCharacter, Rate::Flat(15.0))]), Currency::USD);
+        let mut speech = AuditRecord::default();
+        abandoned_charge(&per_char, MediaEndpoint::AudioSpeech, br#"{"model":"tts","input":"0123456789"}"#, "application/json", &pricing)
+            .stamp(&mut speech);
+        assert!((speech.cost - 10.0 * 15.0 / 1_000_000.0).abs() < 1e-12, "charged {}", speech.cost);
+        assert_eq!(speech.billed_units.get(&Unit::InputCharacter).map(|l| l.count), Some(10));
+        assert!(speech.badges.is_empty(), "{:?}", speech.badges);
+
+        let per_token = Rates::from_units(std::collections::BTreeMap::from([(Unit::InputToken, Rate::Flat(6.0))]), Currency::USD);
+        let mut transcription = AuditRecord::default();
+        abandoned_charge(&per_token, MediaEndpoint::AudioTranscriptions, b"", "multipart/form-data; boundary=B", &pricing)
+            .stamp(&mut transcription);
+        assert_eq!(transcription.cost, 0.0);
+        assert_eq!(transcription.badges, vec![crate::audit::AuditBadge::Unpriced]);
+    }
+
+    /// A guard's row for a handler unwound by a panic is the gateway's
+    /// internal error; for one its client dropped, the client's leaving.
+    #[test]
+    fn a_guard_row_says_whether_the_client_left_or_the_gateway_failed() {
+        let failed = abandoned_status(true);
+        assert_eq!((failed.status_code, failed.error_category.as_deref()), (Some(500), Some("internal")));
+        let left = abandoned_status(false);
+        assert_eq!((left.status_code, left.error_category.as_deref()), (Some(499), Some("client_disconnect")));
     }
 
     /// Video generation is priced per second of the video asked for, and the

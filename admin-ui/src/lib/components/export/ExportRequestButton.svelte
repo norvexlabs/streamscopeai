@@ -28,7 +28,10 @@
     <ExportSendPanel
       {sessionId}
       what="request"
-      offers={consolePlane.send.offers}
+      offers={(session_id) =>
+        adminApi.GET('/api/v1/admin/sessions/{session_id}/export-destinations', {
+          params: { path: { session_id }, query: { request_id: requestId } },
+        })}
       send={(destination_id) =>
         adminApi.POST('/api/v1/admin/audit/{request_id}/actions/export', {
           params: { path: { request_id: requestId } },

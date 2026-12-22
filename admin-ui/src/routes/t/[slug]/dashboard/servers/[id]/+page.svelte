@@ -1091,9 +1091,9 @@
             </thead>
             <tbody>
               {#each endpoints as e (e.id)}
-                {@const a = dash?.endpoints.find((x) => x.endpoint_id === e.id)}
-                {@const now = liveEndpoints.find((x) => x.endpoint_id === e.id)?.live}
-                {@const status = endpointStatus(e)}
+                {const a = $derived(dash?.endpoints.find((x) => x.endpoint_id === e.id))}
+                {const now = $derived(liveEndpoints.find((x) => x.endpoint_id === e.id)?.live)}
+                {const status = $derived(endpointStatus(e))}
                 <tr class="border-b border-(--border) last:border-0" data-endpoint-row={e.url}>
                   <td class="px-5 py-3"><Copyable value={e.url} /></td>
                   <td class="px-3 py-3"><StatusChip {...ENDPOINT_STATUS[status]} {status} title={isOutOfRotation(status) ? breakerTitle(e.health, formatTimeAgo(e.health.down_since)) : undefined} /></td>
@@ -1103,7 +1103,7 @@
                   <td class="px-3 py-3 text-right font-mono tabular-nums">{formatCount(a?.traffic.spilled ?? 0)}</td>
                   <td class="px-3 py-3">
                     {#if now?.gated}
-                      {@const limit = limitOf(e.id)}
+                      {const limit = $derived(limitOf(e.id))}
                       <LimitMeter label="In flight" used={now.in_flight} cap={now.capacity} fmt={formatCount} />
                       {#if !now.adaptive && limit}
                         <!-- Whose limit this is: the endpoint's own wins over the server's. -->
@@ -1112,7 +1112,7 @@
                         </span>
                       {/if}
                       {#if now.adaptive}
-                        {@const learned = ADAPTIVE_STATE[now.adaptive.state]}
+                        {const learned = $derived(ADAPTIVE_STATE[now.adaptive.state])}
                         <div class="mt-1.5" data-adaptive-state={now.adaptive.state}>
                           <StatusChip {...learned} title={learned.detail} status={now.adaptive.state} />
                           <span class="block text-[10px] text-(--text-tertiary) mt-0.5">Learned limit</span>

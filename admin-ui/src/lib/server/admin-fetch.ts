@@ -1,7 +1,7 @@
 /**
  * `fetch` for every call this server makes to admin-api: it adds the headers
  * that attribute the call to the browser it serves (see `client-address.ts`).
- * Outside a request there is no browser to attribute, and nothing is added.
+ * Outside a request there is no browser to attribute: the headers then say so.
  */
 import { getRequestEvent } from '$app/server';
 import type { Middleware } from 'openapi-fetch';
@@ -9,12 +9,20 @@ import { browserTierProof, forwardingHeaders } from './client-address';
 
 const PROOF = browserTierProof(process.env.INTERNAL_SERVICE_SECRET || '');
 
+/**
+ * Whom the current request's calls are attributed to, as one comparable value:
+ * an answer admin-api gave for one address is not the answer for another.
+ */
+export function clientAddressKey(): string {
+  return clientAddressHeaders()['x-forwarded-for'] ?? '';
+}
+
 function clientAddressHeaders(): Record<string, string> {
   let event: ReturnType<typeof getRequestEvent>;
   try {
     event = getRequestEvent();
   } catch {
-    return {};
+    return forwardingHeaders(null, null, PROOF);
   }
   let peer: string | null = null;
   try {

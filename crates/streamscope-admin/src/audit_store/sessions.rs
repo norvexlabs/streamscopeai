@@ -565,9 +565,17 @@ pub(crate) async fn conversation_session(
 ) -> sqlx::Result<Option<ConversationSessionRow>> {
     let (view_user, view_workspaces) = scope.linked_view();
     let linked = LinkedView::at(2, 3, scope);
+    // The key and the workspace the row names are those of its first call: for a
+    // reader of another workspace's calls ($4), that workspace names itself.
+    let (_, workspaces) = scope.calls_view();
     let row = sqlx::query_as::<_, ConversationSessionColumns>(sqlx::AssertSqlSafe(&*format!(
         "SELECT {ALERT_COLUMNS}, {LINKAGE_COLUMNS}, s.app_id, \
-                s.user_email, COALESCE(ak.name, ic.name) AS key_name, ak.key_prefix, ws.name AS workspace_name, \
+                s.user_email, \
+                CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN COALESCE(ak.name, ic.name) END AS key_name, \
+                CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN ak.key_prefix END AS key_prefix, \
+                CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN ws.name \
+                     ELSE (SELECT w4.name FROM workspaces w4 WHERE w4.id = ($4::uuid[])[1] AND cardinality($4::uuid[]) = 1) \
+                END AS workspace_name, \
                 (SELECT cs.session_id FROM sessions cs \
                   WHERE cs.tenant_id = s.tenant_id AND cs.session_id = s.correlation_id \
                     AND cs.turn_count = 0 AND {admits}) \
@@ -579,6 +587,7 @@ pub(crate) async fn conversation_session(
     .bind(session_id)
     .bind(view_user)
     .bind(view_workspaces)
+    .bind(workspaces)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(row.map(|r| ConversationSessionRow {

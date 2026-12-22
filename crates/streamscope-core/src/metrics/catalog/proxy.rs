@@ -27,7 +27,7 @@ pub const OUTCOME_ORIGINS: [&str; 4] = ["none", "gateway", "upstream", "client"]
 /// where the audit has one: its error categories (`auth`, `rate_limit`,
 /// `budget_exceeded`, `bad_request`, `model_not_found`, `egress_refused`,
 /// `internal`) and the dispatch gate's refusals (`gate_refusal`).
-pub const OUTCOME_REASONS: [&str; 21] = [
+pub const OUTCOME_REASONS: [&str; 22] = [
     "ok",
     "auth",
     "rate_limit",
@@ -49,6 +49,7 @@ pub const OUTCOME_REASONS: [&str; 21] = [
     "upstream_timeout",
     "upstream_unreachable",
     "tool_error",
+    "guardrail_unavailable",
 ];
 pub const PROXY_REQUESTS_TOTAL: Family = Family {
     name: "streamscope_proxy_requests_total",
@@ -143,9 +144,23 @@ pub const PROXY_OVERHEAD_SECONDS: Family = Family {
     name: "streamscope_proxy_overhead_seconds",
     kind: Kind::Histogram,
     unit: "seconds",
-    help: "Gateway processing overhead (auth + transforms + routing), excluding the upstream call.",
+    help: "Gateway processing overhead (auth + transforms + routing), excluding the upstream call and the guardrail classifier's.",
     category: RequestLifecycle,
     canonical: "OTel GenAI: gen_ai.server.request.duration minus the upstream call",
+    ..P
+};
+/// How a guardrail check ended: the classifier read what it was sent, or
+/// failed or ran out of time on some of it.
+pub const GUARDRAIL_SCAN_OUTCOMES: [&str; 2] = ["read", "unread"];
+pub const PROXY_GUARDRAIL_SCAN_SECONDS: Family = Family {
+    name: "streamscope_proxy_guardrail_scan_seconds",
+    kind: Kind::Histogram,
+    unit: "seconds",
+    help: "Time a model request was held while the prompt-injection classifier read its new messages, before it was forwarded, by whether the classifier read all it was sent. Not part of proxy_overhead_seconds.",
+    labels: &[Label { name: "outcome", values: &GUARDRAIL_SCAN_OUTCOMES }],
+    category: RequestLifecycle,
+    canonical: "gateway-specific",
+    samples: Samples::OnUse,
     ..P
 };
 pub const PROXY_REQUEST_DURATION_SECONDS: Family = Family {
@@ -877,6 +892,7 @@ pub const PROXY_FAMILIES: &[Family] = &[
     PROXY_VENDOR_CHANNEL_REQUESTS_TOTAL,
     PROXY_ACTIVE_STREAMS,
     PROXY_OVERHEAD_SECONDS,
+    PROXY_GUARDRAIL_SCAN_SECONDS,
     PROXY_REQUEST_DURATION_SECONDS,
     PROXY_UPSTREAM_DURATION_SECONDS,
     PROXY_TIME_TO_FIRST_TOKEN_SECONDS,

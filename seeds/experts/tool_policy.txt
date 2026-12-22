@@ -6,7 +6,7 @@ output_types: [transform_suggestion, tool_rules, field_profile_suggestion, alert
 merge: true
 ---
 
-This axis identifies dangerous or unauthorized tool usage patterns in LLM conversation sessions flowing through a proxy gateway and proposes Rhai transform scripts to enforce policies.
+This axis identifies dangerous or unauthorized tool usage patterns in LLM conversation sessions flowing through a proxy gateway and proposes Python transform scripts to enforce policies.
 
 The unified rule engine covers BOTH client-side LLM tool calls AND MCP traffic (`tools/call`, `resources/read`, `prompts/get`). The full phase × scope × action matrix and target table live in the appended Tool Risk Rules Output snippet — consult it before proposing.
 

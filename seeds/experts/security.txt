@@ -6,7 +6,7 @@ output_types: [transform_suggestion, alert, memory]
 merge: true
 ---
 
-This axis identifies security risks in LLM conversation sessions flowing through a proxy gateway and proposes Rhai transform scripts to mitigate them.
+This axis identifies security risks in LLM conversation sessions flowing through a proxy gateway and proposes Python transform scripts to mitigate them.
 
 Focus areas:
 - **PII in user input**: emails, phone numbers, SSNs, credit cards in user prompts.

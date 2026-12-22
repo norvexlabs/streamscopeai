@@ -71,6 +71,14 @@ pub enum AppError {
     #[error("{feature} is not supported through this gateway: {remedy}")]
     UnsupportedFeature { feature: &'static str, remedy: &'static str },
 
+    /// The guardrail, enforcing, withheld what the request asks (the user's
+    /// latest message, or anything no detector answered for):
+    /// nothing was forwarded, and the request has its row
+    /// (`response_pipeline::finalize_refused_request`). 400 for what the message itself is; 503 when no detector answered, so a
+    /// client may try again.
+    #[error("{}", withheld_message(*.reason))]
+    GuardrailRefused { reason: crate::guardrail::Withheld },
+
     /// An upstream answered with an error status. `model` is the alias the
     /// client asked for, attached by [`AppError::for_model`] once the request
     /// has given up on every target, so the client is told which of its
@@ -272,6 +280,20 @@ impl IntoResponse for AppError {
     }
 }
 
+/// What the caller of a refused request is told, never what was found in it.
+fn withheld_message(reason: crate::guardrail::Withheld) -> &'static str {
+    use crate::guardrail::Withheld;
+    match reason {
+        Withheld::Injection => "the gateway's guardrail blocked your message: it, or context your client added to it, reads as a prompt-injection attempt",
+        Withheld::Unavailable => {
+            "the gateway's guardrail could not check your request, so it was not sent: its classifier did not answer in time; try again shortly"
+        }
+        Withheld::Incomplete => {
+            "the gateway's guardrail could not read your whole message, with the context your client added to it, so it was not sent: send it again and, if that is refused too, shorten it or send it in parts"
+        }
+    }
+}
+
 impl AppError {
     /// What the client is told: status, category and message, decided here for
     /// every protocol. An upstream refusal reaches the client only as the
@@ -343,6 +365,10 @@ impl AppError {
             AppError::UnsupportedFeature { .. } => {
                 (StatusCode::BAD_REQUEST, "unsupported_feature", self.to_string())
             }
+            AppError::GuardrailRefused { reason: crate::guardrail::Withheld::Unavailable } => {
+                (StatusCode::SERVICE_UNAVAILABLE, "guardrail_unavailable", self.to_string())
+            }
+            AppError::GuardrailRefused { .. } => (StatusCode::BAD_REQUEST, "guardrail_blocked", self.to_string()),
             AppError::Upstream { status, body, model } => {
                 // The message keeps the status the upstream sent — or, for an
                 // error inside a 2xx, the one that error names; the client is
@@ -618,6 +644,11 @@ impl AppError {
             AppError::BadRequest(msg) => (400, "bad_request", truncate_error_detail(msg, 500)),
             AppError::PayloadTooLarge { .. } => (413, "bad_request", self.to_string()),
             AppError::UnsupportedFeature { .. } => (400, "bad_request", self.to_string()),
+            AppError::GuardrailRefused { reason } => (
+                self.client_error().status.as_u16(),
+                if *reason == crate::guardrail::Withheld::Unavailable { "guardrail_unavailable" } else { "policy" },
+                format!("guardrail: {}", reason.token()),
+            ),
             AppError::Upstream { status, body, .. } => {
                 let detail = envelope::upstream_error_detail(body).unwrap_or_else(|| {
                     if (200..300).contains(status) {
@@ -758,6 +789,27 @@ mod tests {
         };
         let response = err.into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn a_guardrail_refusal_says_why_and_whether_to_try_again() {
+        use crate::guardrail::Withheld;
+        use crate::proxy::outcome::{Origin, Reason};
+        for (reason, status, kind, category, detail, origin) in [
+            (Withheld::Injection, 400, "guardrail_blocked", "policy", "guardrail: injection", Origin::Gateway),
+            (Withheld::Incomplete, 400, "guardrail_blocked", "policy", "guardrail: incomplete_scan", Origin::Gateway),
+            (Withheld::Unavailable, 503, "guardrail_unavailable", "guardrail_unavailable", "guardrail: classifier_unavailable", Origin::Upstream),
+        ] {
+            let e = AppError::GuardrailRefused { reason };
+            let told = e.client_error();
+            assert_eq!((told.status.as_u16(), told.kind), (status, kind));
+            assert_eq!(e.audit_error_info(), (status, category, detail.to_string()));
+            // The row and the answer name one reason, and a detector being
+            // away is not the gateway's own failure.
+            assert_eq!(Reason::of_error(&e), Reason::of_llm_category(Some(category)));
+            assert_eq!(Reason::of_error(&e).origin(), origin);
+            assert_eq!(told.message.contains("try again"), status == 503);
+        }
     }
 
     #[test]
