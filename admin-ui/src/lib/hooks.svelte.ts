@@ -1,7 +1,7 @@
 import { onMount, onDestroy, tick, untrack } from 'svelte';
 import { consoleScope, periodFromFilters, periodToFilters, loadPersistedAuditFilters, persistAuditFilters, AUDIT_PERSIST_KEYS, type PeriodValue } from '#lib/scope.svelte.js';
 import { beforeNavigate, goto } from '$app/navigation';
-import { page } from '$app/state';
+import { navigating, page } from '$app/state';
 import { getTabFromUrl, setTabParam } from '#lib/tabs.js';
 import { singleFlight } from '#lib/singleFlight.js';
 import { Pagination, type ClientList } from '#lib/pagination.svelte.js';
@@ -242,12 +242,16 @@ export class UrlFilters<K extends string = string> {
 			// Touch every key so the effect re-runs on any change.
 			for (const k of this.keys) void this.values[k];
 			if (!this.ready) return;
-			if (this.flushTimer != null) clearTimeout(this.flushTimer);
-			this.flushTimer = setTimeout(() => {
-				this.flushTimer = null;
-				this.flush();
-			}, UrlFilters.FLUSH_DEBOUNCE_MS);
+			this.flushSoon();
 		});
+	}
+
+	private flushSoon() {
+		if (this.flushTimer != null) clearTimeout(this.flushTimer);
+		this.flushTimer = setTimeout(() => {
+			this.flushTimer = null;
+			this.flush();
+		}, UrlFilters.FLUSH_DEBOUNCE_MS);
 	}
 
 	/** Mark the filters as ready to track. Call after first load completes. */
@@ -298,6 +302,10 @@ export class UrlFilters<K extends string = string> {
 	 *  short and consistent. Idempotent. */
 	private flush() {
 		if (this.gone) return;
+		// A page being opened wins: a `goto` now would cancel the click. The
+		// filters are written after it, if this view is still there.
+		const to = navigating.to;
+		if (to && (navigating.type !== 'goto' || to.url.pathname !== page.url.pathname)) return this.flushSoon();
 		const next = new URLSearchParams(page.url.search);
 		const defaults = this.defaults as Record<string, string | undefined>;
 		for (const k of this.keys) {

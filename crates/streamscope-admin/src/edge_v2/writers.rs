@@ -1640,12 +1640,22 @@ async fn insert_audit_jsonb(
 /// request_id)` pairs [`insert_gateway_audit_jsonb_fresh`] returned) takes this
 /// transaction's id as `landed_xid`, so the expert agent reads it again; a
 /// redelivered call leaves the stamp where it was.
+///
+/// The run (`run_id`, `run_attestation`) is the latest delivered call's, and only
+/// while the session has no LLM turn (`last_llm_at`): a conversation's run is its
+/// turns' to state. A redelivered call says nothing of it, nor does an event the
+/// upstream sent on the session's stream ([`UPSTREAM_EVENTS`]): no request made
+/// it, so it has no run ([`calls_of`]). A delivery without a call leaves the
+/// session's run as the locked row has it. The order is the delivery's, never `updated_at`'s: a call
+/// is recorded once answered, after an event that came during it. The app is the earliest call's that names one,
+/// write-once.
 async fn upsert_gateway_only_sessions(
     conn: &mut IngestConn,
     payload: &serde_json::Value,
     fresh: &[(uuid::Uuid, uuid::Uuid)],
 ) -> Result<(), sqlx::Error> {
     let (fresh_tenants, fresh_requests): (Vec<uuid::Uuid>, Vec<uuid::Uuid>) = fresh.iter().copied().unzip();
+    let (called, calls) = calls_of(payload, fresh);
     sqlx::query(
         // `session_id` is the hashed session UUID — typed on the wire, so it
         // always casts — and absent on untracked traffic (an admin test call).
@@ -1654,9 +1664,11 @@ async fn upsert_gateway_only_sessions(
         // A new row has no LLM turn, so no spend to name a currency for
         // (`cost_currency_count` 0); the update arm leaves the classification
         // to the LLM upsert, the only writer that adds spend.
+        // The run: the newest call's; the update arm takes it only for the
+        // sessions of `$6`, those this delivery has a call of.
         "INSERT INTO sessions (session_id, tenant_id, user_id, user_email, source, key_id, \
                                workspace_id, turn_count, cost_currency, cost_currency_count, \
-                               created_at, updated_at, landed_xid) \
+                               created_at, updated_at, landed_xid, run_id, run_attestation, app_id) \
          SELECT DISTINCT ON (tid, sid) \
                 sid, tid, uid, \
                 (SELECT email FROM users WHERE tenant_id = tid AND id = uid), \
@@ -1670,7 +1682,10 @@ async fn upsert_gateway_only_sessions(
                 MIN(ts) OVER (PARTITION BY tid, sid), \
                 MAX(ts) OVER (PARTITION BY tid, sid), \
                 CASE WHEN bool_or(fresh) OVER (PARTITION BY tid, sid) \
-                     THEN pg_current_xact_id()::text::bigint END \
+                     THEN pg_current_xact_id()::text::bigint END, \
+                FIRST_VALUE(run) OVER (PARTITION BY tid, sid ORDER BY rq = ANY($5) DESC, ts DESC, rq DESC), \
+                FIRST_VALUE(att) OVER (PARTITION BY tid, sid ORDER BY rq = ANY($5) DESC, ts DESC, rq DESC), \
+                FIRST_VALUE(app) OVER (PARTITION BY tid, sid ORDER BY (app IS NULL), ts, rq) \
          FROM ( \
              SELECT (j->>'session_id')::uuid      AS sid, \
                     (j->>'tenant_id')::uuid       AS tid, \
@@ -1679,6 +1694,10 @@ async fn upsert_gateway_only_sessions(
                     COALESCE((j->>'workspace_id')::uuid, \
                              '00000000-0000-0000-0000-000000000000'::uuid) AS wid, \
                     (j->>'timestamp')::timestamptz AS ts, \
+                    (j->>'request_id')::uuid      AS rq, \
+                    j->>'app_id'                  AS app, \
+                    (j->'provenance'->>'run_id')::uuid AS run, \
+                    CASE WHEN j->'provenance'->>'run_id' IS NOT NULL THEN j->'provenance'->'attestation' END AS att, \
                     ((j->>'tenant_id')::uuid, (j->>'request_id')::uuid) IN \
                         (SELECT f.t, f.r FROM unnest($3::uuid[], $4::uuid[]) AS f(t, r)) AS fresh \
              FROM jsonb_array_elements($1) AS j \
@@ -1692,6 +1711,11 @@ async fn upsert_gateway_only_sessions(
              created_at = LEAST(sessions.created_at, EXCLUDED.created_at), \
              updated_at = GREATEST(sessions.updated_at, EXCLUDED.updated_at), \
              landed_xid = COALESCE(EXCLUDED.landed_xid, sessions.landed_xid), \
+             run_id = CASE WHEN sessions.last_llm_at IS NULL AND sessions.session_id = ANY($6) \
+                           THEN EXCLUDED.run_id ELSE sessions.run_id END, \
+             run_attestation = CASE WHEN sessions.last_llm_at IS NULL AND sessions.session_id = ANY($6) \
+                                    THEN EXCLUDED.run_attestation ELSE sessions.run_attestation END, \
+             app_id = COALESCE(sessions.app_id, EXCLUDED.app_id), \
              workspace_id = COALESCE( \
                  NULLIF(sessions.workspace_id, '00000000-0000-0000-0000-000000000000'::uuid), \
                  EXCLUDED.workspace_id)",
@@ -1700,6 +1724,8 @@ async fn upsert_gateway_only_sessions(
     .bind(crate::agent::AGENT_EMAIL)
     .bind(&fresh_tenants)
     .bind(&fresh_requests)
+    .bind(&calls)
+    .bind(&called)
     .execute(&mut *conn)
     .await
     .map_err(|e| {
@@ -1707,6 +1733,26 @@ async fn upsert_gateway_only_sessions(
         e
     })?;
     Ok(())
+}
+
+/// The `transform_diff` keys by which the gateway marks an MCP row that is an event
+/// its upstream sent, not a request.
+const UPSTREAM_EVENTS: [&str; 3] = ["mcp_server_initiated", "mcp_list_changed", "mcp_elicitation_complete"];
+
+/// The sessions `payload` has a call of, and those calls' request ids: a row this
+/// delivery inserted (`fresh`) that a request made.
+fn calls_of(payload: &serde_json::Value, fresh: &[(uuid::Uuid, uuid::Uuid)]) -> (Vec<uuid::Uuid>, Vec<uuid::Uuid>) {
+    let id = |row: &serde_json::Value, key: &str| row.get(key)?.as_str()?.parse::<uuid::Uuid>().ok();
+    let fresh: std::collections::HashSet<_> = fresh.iter().copied().collect();
+    payload
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("transform_diff").is_none_or(|d| UPSTREAM_EVENTS.iter().all(|event| d.get(event).is_none())))
+        .filter_map(|row| Some((id(row, "tenant_id")?, id(row, "session_id")?, id(row, "request_id")?)))
+        .filter(|(tenant, _, request)| fresh.contains(&(*tenant, *request)))
+        .map(|(_, session, request)| (session, request))
+        .unzip()
 }
 
 /// What a session says of the MCP and agent calls made under it: that the
@@ -2442,6 +2488,8 @@ async fn upsert_session_for_turn(
         })
     });
 
+    let run = record.provenance.filter(|p| p.run_id.is_some());
+
     sqlx::query(SESSION_TURN_UPSERT)
     .bind(session_id)            // $1
     .bind(record.tenant_id)      // $2
@@ -2476,6 +2524,9 @@ async fn upsert_session_for_turn(
     .bind(correlation_of(record, session_id))
     // $20 — the turn's distinct badge codes, unioned into the session's.
     .bind(turn_badge_codes(&record.badges))
+    // $21, $22 — the run the turn was sent from, and the sandbox it stated.
+    .bind(run.and_then(|r| r.run_id))
+    .bind(run.map(|r| sqlx::types::Json(r.attestation)))
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -2546,13 +2597,13 @@ const SESSION_TURN_UPSERT: &str = concat!(
          total_cache_creation_tokens, total_cache_read_tokens, total_reasoning_tokens, \
          total_cost, cost_currency, cost_currency_count, \
          first_user_prompt, created_at, updated_at, last_latency_ms, last_llm_at, first_prompt_at, landed_xid, \
-         correlation_id, badge_codes) \
+         correlation_id, badge_codes, run_id, run_attestation) \
          VALUES ($1, $2, $3, (SELECT email FROM users WHERE tenant_id = $2 AND id = $3), \
                  CASE WHEN (SELECT email FROM users WHERE tenant_id = $2 AND id = $3) = $16 THEN 'agent' ELSE 'user' END, \
                  $14, $17, $4, $5, \
                  1, $6, $7, $12, $13, $15, $8, $18, 1, $9, $10::timestamptz, $10::timestamptz, $11, \
                  $10::timestamptz, CASE WHEN $9::text IS NULL THEN NULL ELSE $10::timestamptz END, \
-                 pg_current_xact_id()::text::bigint, $19, $20::text[]) \
+                 pg_current_xact_id()::text::bigint, $19, $20::text[], $21, $22) \
          ON CONFLICT (tenant_id, session_id) DO UPDATE SET \
              turn_count = sessions.turn_count + 1, \
              landed_xid = EXCLUDED.landed_xid, \
@@ -2569,6 +2620,12 @@ const SESSION_TURN_UPSERT: &str = concat!(
              model_used = CASE WHEN EXCLUDED.last_llm_at >= sessions.last_llm_at \
                                     OR sessions.last_llm_at IS NULL \
                                THEN EXCLUDED.model_used ELSE sessions.model_used END, \
+             run_id = CASE WHEN EXCLUDED.last_llm_at >= sessions.last_llm_at \
+                                OR sessions.last_llm_at IS NULL \
+                           THEN EXCLUDED.run_id ELSE sessions.run_id END, \
+             run_attestation = CASE WHEN EXCLUDED.last_llm_at >= sessions.last_llm_at \
+                                         OR sessions.last_llm_at IS NULL \
+                                    THEN EXCLUDED.run_attestation ELSE sessions.run_attestation END, \
              user_email = COALESCE(EXCLUDED.user_email, sessions.user_email), \
              key_id = COALESCE(sessions.key_id, EXCLUDED.key_id), \
              workspace_id = COALESCE( \
@@ -2645,6 +2702,41 @@ mod session_spend_currency_tests {
         }
         assert_eq!(arm.matches("cost_currency_count = CASE").count(), 1, "{arm}");
         assert_eq!(arm.matches("cost_currency = CASE").count(), 1, "{arm}");
+    }
+
+    /// What a session says of its latest turn — its model, its run and what the
+    /// run stated — moves together, to that turn's own value: a turn sent
+    /// outside a run clears the run, so no arm keeps an older one.
+    #[test]
+    fn the_run_follows_the_latest_turn_as_the_model_does() {
+        let arm = update_arm();
+        for column in ["model_used", "run_id", "run_attestation", "last_latency_ms"] {
+            let rule = format!(
+                "{column} = CASE WHEN EXCLUDED.last_llm_at >= sessions.last_llm_at OR sessions.last_llm_at IS NULL \
+                 THEN EXCLUDED.{column} ELSE sessions.{column} END,"
+            );
+            assert_eq!(arm.matches(&rule).count(), 1, "{column}: {arm}");
+        }
+    }
+
+    #[test]
+    fn only_a_new_call_states_a_sessions_run() {
+        let id = uuid::Uuid::from_u128;
+        let row = |session: u128, request: u128, diff: serde_json::Value| {
+            serde_json::json!({"tenant_id": id(1), "session_id": id(session), "request_id": id(request), "transform_diff": diff})
+        };
+        let mut rows = vec![row(10, 100, serde_json::json!({})), row(11, 101, serde_json::Value::Null)];
+        // Named as the proxy writes them.
+        for (n, event) in (0u128..).zip(["mcp_server_initiated", "mcp_list_changed", "mcp_elicitation_complete"]) {
+            rows.push(row(20 + n, 200 + n, serde_json::json!({event: {}})));
+        }
+        // Redelivered: not of this delivery's `fresh`.
+        rows.push(row(30, 300, serde_json::json!({})));
+        let fresh: Vec<_> = [100, 101, 200, 201, 202].map(|r| (id(1), id(r))).to_vec();
+        assert_eq!(
+            super::calls_of(&serde_json::Value::Array(rows), &fresh),
+            (vec![id(10), id(11)], vec![id(100), id(101)])
+        );
     }
 
     /// A new session row starts in its first turn's currency, classified.

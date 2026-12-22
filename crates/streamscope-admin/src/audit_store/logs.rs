@@ -5,6 +5,7 @@
 
 use std::sync::LazyLock;
 
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::filters::chat_media_of;
@@ -207,7 +208,7 @@ static SEARCH_KEYS_JOIN: LazyLock<String> = LazyLock::new(|| keys_driven(AUDIT_L
 
 /// A row's place in its arm's order — `(timestamp, request_id)`, newest first —
 /// read without the row. The `kind=all` merges order these, not rows.
-#[derive(sqlx::FromRow, Clone, Copy, PartialEq, Eq)]
+#[derive(sqlx::FromRow, ToSchema, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArmKey {
     pub request_id: Uuid,
     pub timestamp: chrono::DateTime<chrono::Utc>,
@@ -219,13 +220,12 @@ const KEY_COLUMNS: &str = "g.request_id, g.timestamp";
 /// What one arm's list statement reads.
 #[derive(Clone, Copy)]
 pub(crate) enum ArmRead<'k> {
-    /// Its rows, whole: the arm's own page.
-    Rows,
-    /// Each row's [`ArmKey`] alone — a merge's first pass, which holds
-    /// `offset + limit + 1` keys per arm and no payload.
+    /// Each row's [`ArmKey`] alone — a list's first pass, which carries no
+    /// payload and joins only what a filter reads (the planner drops the rest).
     Keys,
-    /// These rows, whole, driven from their keys — a merge's second pass,
-    /// which reads only the page. Run under [`rows_of_query`]'s query, so the
+    /// These rows, whole, driven from their keys — a list's second pass,
+    /// which reads only the page: no list reads whole rows before its LIMIT,
+    /// where every join would run for every row of the window. Run under [`rows_of_query`]'s query, so the
     /// read is windowed on the keys' own span.
     RowsOf(&'k [ArmKey]),
 }
@@ -235,7 +235,6 @@ impl ArmRead<'_> {
     /// row is `columns` over `join`.
     fn shape(self, columns: &'static str, join: &'static str) -> (&'static str, String, u32) {
         match self {
-            ArmRead::Rows => (columns, join.to_string(), 1),
             ArmRead::Keys => (KEY_COLUMNS, join.to_string(), 1),
             ArmRead::RowsOf(_) => (columns, keys_driven(join), 3),
         }
@@ -250,7 +249,7 @@ impl ArmRead<'_> {
             ArmRead::RowsOf(keys) => q
                 .bind(keys.iter().map(|k| k.request_id).collect::<Vec<_>>())
                 .bind(keys.iter().map(|k| k.timestamp).collect::<Vec<_>>()),
-            ArmRead::Rows | ArmRead::Keys => q,
+            ArmRead::Keys => q,
         }
     }
 }
@@ -288,9 +287,14 @@ pub(crate) async fn list_audit_logs_llm(
     scope: &AuditScope,
     limit: i64,
     offset: i64,
-) -> Result<SearchRows<AuditLogEntry>, ApiError> {
-    let found = read_llm::<AuditLogEntry>(conn, query, scope, ArmRead::Rows, limit, offset).await?;
-    Ok(SearchRows { rows: finish_rows(found.rows), scan_cut: found.scan_cut })
+) -> Result<OffsetPage<AuditLogEntry>, ApiError> {
+    let found = read_llm::<ArmKey>(conn, query, scope, ArmRead::Keys, limit, offset).await?;
+    let keys = OffsetPage::from_overfetched(found.rows, limit, offset).with_scan_cut(found.scan_cut);
+    let rows = match rows_of_query(&keys.items) {
+        Some(q) => finish_rows(read_llm(conn, &q, scope, ArmRead::RowsOf(&keys.items), 0, 0).await?.rows),
+        None => Vec::new(),
+    };
+    Ok(rows_of_page(keys, rows, |r| r.request_id))
 }
 
 /// The LLM arm's statement up to its ORDER BY: `columns` over `from`, the
@@ -303,11 +307,27 @@ fn llm_list_sql(
     first_bind: u32,
 ) -> (String, LlmFilters) {
     let filters = llm_filters(query, scope, first_bind);
+    // The turn and the session give a whole row its columns, and no filter or
+    // order reads them: a key pass names neither. The planner cannot drop them
+    // itself (the fence below keeps both), and would probe a turn for every row
+    // of the window.
+    //
     // The turn is outer-joined, so its window rides the join's ON clause: a
     // WHERE bound would drop every row that has no turn. The session is joined
     // by a key computed in its own fenced lateral (`OFFSET 0`): joined on the
     // COALESCE inline, the key is not an index condition and every listed row
     // is compared against every session of the tenant.
+    let turn_and_session = if columns == KEY_COLUMNS {
+        String::new()
+    } else {
+        format!(
+            "LEFT JOIN conversation_turns ct ON ct.request_id = a.request_id AND ct.timestamp = a.timestamp{} \
+             LEFT JOIN LATERAL (SELECT COALESCE(ct.session_id, g.session_id) AS session_id OFFSET 0) sk ON true \
+             LEFT JOIN sessions sa ON sa.session_id = sk.session_id{} ",
+            filters.turn_window,
+            session_alert_shown(scope),
+        )
+    };
     let sql = format!(
         "SELECT {columns} FROM {from} \
          LEFT JOIN users u ON g.user_id = u.id \
@@ -315,11 +335,8 @@ fn llm_list_sql(
          LEFT JOIN api_keys ak ON ak.id = g.key_id \
          LEFT JOIN oidc_apps ic ON ic.id = g.key_id \
          LEFT JOIN workspaces ws ON ws.id = g.workspace_id \
-         LEFT JOIN conversation_turns ct ON ct.request_id = a.request_id AND ct.timestamp = a.timestamp{} \
-         LEFT JOIN LATERAL (SELECT COALESCE(ct.session_id, g.session_id) AS session_id OFFSET 0) sk ON true \
-         LEFT JOIN sessions sa ON sa.session_id = sk.session_id{} \
-         WHERE 1=1{}",
-        filters.turn_window, session_alert_shown(scope), filters.sql
+         {turn_and_session}WHERE 1=1{}",
+        filters.sql
     );
     (sql, filters)
 }
@@ -742,8 +759,14 @@ pub(crate) async fn list_audit_logs_mcp(
     scope: &AuditScope,
     limit: i64,
     offset: i64,
-) -> Result<Vec<McpAuditLogEntry>, ApiError> {
-    read_mcp(conn, query, scope, ArmRead::Rows, limit, offset).await
+) -> Result<OffsetPage<McpAuditLogEntry>, ApiError> {
+    let keys = read_mcp::<ArmKey>(conn, query, scope, ArmRead::Keys, limit, offset).await?;
+    let keys = OffsetPage::from_overfetched(keys, limit, offset);
+    let rows = match rows_of_query(&keys.items) {
+        Some(q) => read_mcp(conn, &q, scope, ArmRead::RowsOf(&keys.items), page_len(&keys.items), 0).await?,
+        None => Vec::new(),
+    };
+    Ok(rows_of_page(keys, rows, |r: &McpAuditLogEntry| r.request_id))
 }
 
 /// An MCP list row, whole.
@@ -979,8 +1002,14 @@ pub(crate) async fn list_audit_logs_web(
     limit: i64,
     offset: i64,
     parent_request_id_filter: Option<Uuid>,
-) -> Result<Vec<WebAuditLogEntry>, ApiError> {
-    read_web(conn, query, scope, ArmRead::Rows, limit, offset, parent_request_id_filter).await
+) -> Result<OffsetPage<WebAuditLogEntry>, ApiError> {
+    let keys = read_web::<ArmKey>(conn, query, scope, ArmRead::Keys, limit, offset, parent_request_id_filter).await?;
+    let keys = OffsetPage::from_overfetched(keys, limit, offset);
+    let rows = match rows_of_query(&keys.items) {
+        Some(q) => read_web(conn, &q, scope, ArmRead::RowsOf(&keys.items), page_len(&keys.items), 0, None).await?,
+        None => Vec::new(),
+    };
+    Ok(rows_of_page(keys, rows, |r: &WebAuditLogEntry| r.request_id))
 }
 
 /// A web list row, whole.
@@ -1214,8 +1243,14 @@ pub(crate) async fn list_audit_logs_a2a(
     scope: &AuditScope,
     limit: i64,
     offset: i64,
-) -> Result<Vec<A2aAuditLogEntry>, ApiError> {
-    read_a2a(conn, query, scope, ArmRead::Rows, limit, offset).await
+) -> Result<OffsetPage<A2aAuditLogEntry>, ApiError> {
+    let keys = read_a2a::<ArmKey>(conn, query, scope, ArmRead::Keys, limit, offset).await?;
+    let keys = OffsetPage::from_overfetched(keys, limit, offset);
+    let rows = match rows_of_query(&keys.items) {
+        Some(q) => read_a2a(conn, &q, scope, ArmRead::RowsOf(&keys.items), page_len(&keys.items), 0).await?,
+        None => Vec::new(),
+    };
+    Ok(rows_of_page(keys, rows, |r: &A2aAuditLogEntry| r.request_id))
 }
 
 /// An A2A list row, whole.
@@ -1443,34 +1478,19 @@ pub(crate) async fn list_audit_rows(
 ) -> Result<OffsetPage<AuditLogRow>, ApiError> {
     // Both planes reach the list here: the order is checked once, for both.
     AuditSort::check(query.sort, query.kind, query.search.as_deref(), (query.start, query.end))?;
-    let wrap = |rows: Vec<AuditLogRow>| OffsetPage::from_overfetched(rows, limit, offset);
     Ok(match query.kind.unwrap_or_default() {
-        AuditKind::Llm => {
-            let found = list_audit_logs_llm(conn, query, scope, limit, offset).await?;
-            wrap(found.rows.into_iter().map(|entry| AuditLogRow::Llm { entry: Box::new(entry) }).collect())
-                .with_scan_cut(found.scan_cut)
-        }
-        AuditKind::Mcp => wrap(
-            list_audit_logs_mcp(conn, query, scope, limit, offset)
-                .await?
-                .into_iter()
-                .map(|entry| AuditLogRow::Mcp { entry: Box::new(entry) })
-                .collect(),
-        ),
-        AuditKind::Web => wrap(
-            list_audit_logs_web(conn, query, scope, limit, offset, None)
-                .await?
-                .into_iter()
-                .map(|entry| AuditLogRow::Web { entry: Box::new(entry) })
-                .collect(),
-        ),
-        AuditKind::A2a => wrap(
-            list_audit_logs_a2a(conn, query, scope, limit, offset)
-                .await?
-                .into_iter()
-                .map(|entry| AuditLogRow::A2a { entry: Box::new(entry) })
-                .collect(),
-        ),
+        AuditKind::Llm => list_audit_logs_llm(conn, query, scope, limit, offset)
+            .await?
+            .map(|entry| AuditLogRow::Llm { entry: Box::new(entry) }),
+        AuditKind::Mcp => list_audit_logs_mcp(conn, query, scope, limit, offset)
+            .await?
+            .map(|entry| AuditLogRow::Mcp { entry: Box::new(entry) }),
+        AuditKind::Web => list_audit_logs_web(conn, query, scope, limit, offset, None)
+            .await?
+            .map(|entry| AuditLogRow::Web { entry: Box::new(entry) }),
+        AuditKind::A2a => list_audit_logs_a2a(conn, query, scope, limit, offset)
+            .await?
+            .map(|entry| AuditLogRow::A2a { entry: Box::new(entry) }),
         AuditKind::All => list_audit_logs_all(conn, query, scope, limit, offset).await?,
     })
 }
@@ -1596,6 +1616,17 @@ pub(crate) async fn list_audit_logs_all(
     Ok(found)
 }
 
+/// The page of `keys` with its `rows`, read by those keys, in the keys' order:
+/// the second pass knows nothing of the figure the first was sorted by. Whether
+/// more follow is the key pass's answer: a row purged between the two leaves the
+/// page one row short, never the last one.
+fn rows_of_page<T: ToSchema>(keys: OffsetPage<ArmKey>, rows: Vec<T>, id: impl Fn(&T) -> Uuid) -> OffsetPage<T> {
+    let mut by_id: std::collections::HashMap<Uuid, T> = rows.into_iter().map(|r| (id(&r), r)).collect();
+    let OffsetPage { items, limit, offset, has_more, scan_cut } = keys;
+    let items = items.iter().filter_map(|k| by_id.remove(&k.request_id)).collect();
+    OffsetPage { items, limit, offset, has_more, scan_cut }
+}
+
 /// The `limit` of an [`ArmRead::RowsOf`] read of `keys`: all of them.
 pub(crate) fn page_len(keys: &[ArmKey]) -> i64 {
     i64::try_from(keys.len()).unwrap_or(i64::MAX)
@@ -1703,7 +1734,7 @@ mod tests {
         let (llm_columns, llm_from, llm_first) = read.shape(ALL_COLUMNS, AUDIT_LOG_JOIN);
         let llm_from = match read {
             ArmRead::RowsOf(_) => SEARCH_KEYS_JOIN.clone(),
-            ArmRead::Rows | ArmRead::Keys => llm_from,
+            ArmRead::Keys => llm_from,
         };
         vec![
             ("llm", llm_list_sql(query, &scope, llm_columns, &llm_from, llm_first).0, ALL_COLUMNS),
@@ -1714,14 +1745,16 @@ mod tests {
     }
 
     #[test]
-    fn the_merges_key_pass_reads_no_payload_column() {
+    fn the_key_pass_reads_no_payload_column() {
         let query = AuditQuery::default();
         for (arm, sql, _) in arm_statements(ArmRead::Keys, &query) {
             assert_eq!(select_list(&sql), KEY_COLUMNS, "{arm}: the key pass selects the key alone");
+            assert!(!sql.contains("conversation_turns") && !sql.contains("sessions sa"), "{arm}: no turn is probed: {sql}");
         }
-        // Positive control: an arm's own page reads the whole row, payload included.
-        for (arm, sql, whole) in arm_statements(ArmRead::Rows, &query) {
+        // Positive control: the row pass reads the whole row, payload included.
+        for (arm, sql, whole) in arm_statements(ArmRead::RowsOf(&[key(100, 1)]), &query) {
             assert_eq!(select_list(&sql), whole.trim(), "{arm}: a page reads its rows whole");
+            assert_eq!(sql.contains("conversation_turns"), arm == "llm", "{arm}: {sql}");
         }
         assert!(MCP_COLUMNS.contains("m.params") && A2A_COLUMNS.contains("a2.stream_events"));
     }
@@ -1746,7 +1779,7 @@ mod tests {
         query.key_id = Some(Uuid::nil());
         query.run_id = Some(Uuid::nil());
         query.sort = Some(AuditSort::Latency);
-        for (arm, sql, _) in arm_statements(ArmRead::Rows, &query) {
+        for (arm, sql, _) in arm_statements(ArmRead::Keys, &query) {
             let alias = match arm {
                 "llm" => "a",
                 "mcp" => "m",
@@ -1767,7 +1800,7 @@ mod tests {
         }
         // Positive control: without them, no arm names either filter, and the
         // order is by time alone.
-        for (arm, sql, _) in arm_statements(ArmRead::Rows, &AuditQuery::default()) {
+        for (arm, sql, _) in arm_statements(ArmRead::Keys, &AuditQuery::default()) {
             assert!(!sql.contains(".badges @> ANY(") && !sql.contains("g.key_id = $"), "{arm}: {sql}");
             assert!(!sql.contains("g.run_id = $"), "{arm}: {sql}");
             assert!(!sql.contains("latency_total_ms DESC"), "{arm}: {sql}");
@@ -1785,7 +1818,7 @@ mod tests {
     }
 
     #[test]
-    fn the_merges_row_pass_reads_only_its_keys_inside_their_window() {
+    fn the_row_pass_reads_only_its_keys_inside_their_window() {
         let keys = [key(100, 1), key(300, 2), key(200, 3)];
         let query = rows_of_query(&keys).expect("keys to read");
         let end = query.end.expect("an end");
@@ -1805,10 +1838,26 @@ mod tests {
                 "{arm}: the read is windowed: {sql}"
             );
         }
-        // Positive control: an arm's own page is not driven from keys.
-        for (arm, sql, _) in arm_statements(ArmRead::Rows, &AuditQuery::default()) {
+        // Positive control: the key pass is not driven from keys.
+        for (arm, sql, _) in arm_statements(ArmRead::Keys, &AuditQuery::default()) {
             assert!(!sql.contains("unnest($1"), "{arm}: {sql}");
         }
+    }
+
+    #[test]
+    fn a_page_keeps_the_order_of_its_keys() {
+        #[derive(ToSchema)]
+        struct Row(Uuid);
+        let rows = |ids: &[u128]| ids.iter().map(|id| Row(Uuid::from_u128(*id))).collect::<Vec<_>>();
+        let page = |read: Vec<Row>| {
+            // Sorted by a figure: the newest is not first. The fourth says more follow.
+            let keys = OffsetPage::from_overfetched(vec![key(100, 1), key(300, 2), key(200, 3), key(50, 4)], 3, 0);
+            let page = rows_of_page(keys, read, |r| r.0);
+            (page.items.iter().map(|r| r.0.as_u128()).collect::<Vec<_>>(), page.has_more)
+        };
+        assert_eq!(page(rows(&[2, 3, 1])), (vec![1, 2, 3], true));
+        // One purged between the two passes is left out, never another in its place, and more still follow.
+        assert_eq!(page(rows(&[3, 1])), (vec![1, 3], true));
     }
 
     #[test]

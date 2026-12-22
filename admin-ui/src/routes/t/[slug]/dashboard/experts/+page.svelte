@@ -13,6 +13,7 @@
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
   import SessionRow from '#lib/components/SessionRow.svelte';
+  import SessionListHead from '#lib/components/browse/SessionListHead.svelte';
   import SessionLinkList from '#lib/components/SessionLinkList.svelte';
 
   let dashboard = $state<ExpertDashboardResponse | null>(null);
@@ -213,7 +214,8 @@
         </p>
       </div>
     {/snippet}
-    <div class="divide-y divide-(--border)">
+    <div class="@container divide-y divide-(--border)">
+      <SessionListHead />
       {#each flaggedSessions as session (session.session_id)}
         <SessionRow {session} appName={(id) => appName(appRegistry, id)} />
       {/each}

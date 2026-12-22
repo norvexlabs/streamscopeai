@@ -3151,43 +3151,6 @@ export interface paths {
         patch: operations["update_route_policy"];
         trace?: never;
     };
-    "/api/v1/admin/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * The runs of `ssai run` whose requests fall in the window, the one with the
-         *     newest request first.
-         */
-        get: operations["list_runs"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/admin/runs/{run_id}/sessions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** The sessions one run's requests went to, the oldest first. */
-        get: operations["list_run_sessions"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/admin/security-audit": {
         parameters: {
             query?: never;
@@ -6040,40 +6003,6 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["create_run_key"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/portal/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** The caller's own runs, or a sharing workspace's. */
-        get: operations["my_runs"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/portal/runs/{run_id}/sessions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** The sessions one run's requests went to, among those the caller may read. */
-        get: operations["my_run_sessions"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -17953,58 +17882,6 @@ export interface components {
          * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
          *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
          */
-        OffsetPage_RunSummary: {
-            has_more: boolean;
-            items: {
-                /** @description The apps the run's requests came from; empty when none was detected. */
-                app_ids: string[];
-                attestation?: components["schemas"]["RecordedAttestation"] | null;
-                /**
-                 * Format: int64
-                 * @description Those that failed.
-                 */
-                failed_count: number;
-                /**
-                 * Format: date-time
-                 * @description The run's first request in the window. When the run itself started or
-                 *     ended is not known: `ssai` does not report it.
-                 */
-                first_request_at: string;
-                /** Format: date-time */
-                last_request_at: string;
-                /**
-                 * Format: int64
-                 * @description Requests of every kind: models, MCP, A2A and web.
-                 */
-                request_count: number;
-                /**
-                 * Format: uuid
-                 * @description The id the developer's `ssai` gave the run: unique for one person, so a
-                 *     run is named by this and `user_id`.
-                 */
-                run_id: string;
-                spend?: components["schemas"]["SpendTotal"] | null;
-                user_email?: string | null;
-                /** Format: uuid */
-                user_id: string;
-                workspace_names: string[];
-            }[];
-            /** Format: int64 */
-            limit: number;
-            /** Format: int64 */
-            offset: number;
-            /**
-             * @description `true` when a text search stopped at its scan budget before it could
-             *     fill the page: more matches may exist past what was scanned, and
-             *     `has_more` says nothing about them — narrow the window or the term.
-             *     Always `false` for a list without a search.
-             */
-            scan_cut: boolean;
-        };
-        /**
-         * @description Default pagination shape — no `total`, cheap on partitioned/hot tables.
-         *     Handlers select `limit + 1` rows; `has_more` is `true` when the extra row existed.
-         */
         OffsetPage_SecurityAuditRow: {
             has_more: boolean;
             items: {
@@ -18117,6 +17994,8 @@ export interface components {
                 model_requested?: string | null;
                 model_used?: string | null;
                 provider?: string | null;
+                run?: components["schemas"]["SessionRun"] | null;
+                run_group?: components["schemas"]["RunGroup"] | null;
                 /** Format: uuid */
                 session_id: string;
                 spend?: components["schemas"]["SpendTotal"] | null;
@@ -21577,45 +21456,42 @@ export interface components {
             tool_count_window: number;
         };
         /**
+         * @description What the sessions of one run add up to, among those the list's filters keep
+         *     and the caller may see. Each session counts whole, with its sub-agents.
+         */
+        RunGroup: {
+            alert_level?: components["schemas"]["AlertLevel"] | null;
+            /** @description The apps its sessions came from; empty when none was detected. */
+            app_ids: string[];
+            /** @description The distinct badge codes of its sessions. */
+            badge_codes: components["schemas"]["AuditBadgeCode"][];
+            /**
+             * Format: int64
+             * @description Those that are conversations; 0 for a run that only used tools.
+             */
+            conversation_count: number;
+            /** Format: date-time */
+            first_timestamp: string;
+            /** Format: date-time */
+            last_timestamp: string;
+            /**
+             * Format: int64
+             * @description The rows the run opens into, at least 2: its conversations, and its calls
+             *     where they are a row.
+             */
+            session_count: number;
+            spend?: components["schemas"]["SpendTotal"] | null;
+            /** Format: int64 */
+            total_tokens: number;
+            /** Format: int64 */
+            turn_count: number;
+            workspace_names: string[];
+        };
+        /**
          * @description The sandbox a run is in.
          * @enum {string}
          */
         RunSandbox: "native" | "docker";
-        /** @description One `ssai run`, as its requests in the window show it. */
-        RunSummary: {
-            /** @description The apps the run's requests came from; empty when none was detected. */
-            app_ids: string[];
-            attestation?: components["schemas"]["RecordedAttestation"] | null;
-            /**
-             * Format: int64
-             * @description Those that failed.
-             */
-            failed_count: number;
-            /**
-             * Format: date-time
-             * @description The run's first request in the window. When the run itself started or
-             *     ended is not known: `ssai` does not report it.
-             */
-            first_request_at: string;
-            /** Format: date-time */
-            last_request_at: string;
-            /**
-             * Format: int64
-             * @description Requests of every kind: models, MCP, A2A and web.
-             */
-            request_count: number;
-            /**
-             * Format: uuid
-             * @description The id the developer's `ssai` gave the run: unique for one person, so a
-             *     run is named by this and `user_id`.
-             */
-            run_id: string;
-            spend?: components["schemas"]["SpendTotal"] | null;
-            user_email?: string | null;
-            /** Format: uuid */
-            user_id: string;
-            workspace_names: string[];
-        };
         /**
          * @description The operating system of the developer's machine.
          * @enum {string}
@@ -22480,7 +22356,17 @@ export interface components {
          * @description How a session sits in a cross-session relation.
          * @enum {string}
          */
-        SessionLinkage: "has_children" | "has_parent" | "unlinked" | "top_level";
+        SessionLinkage: "has_children" | "has_parent" | "unlinked" | "top_level" | "by_run";
+        /** @description The `ssai run` a session belongs to: the one its latest turn was sent from. */
+        SessionRun: {
+            attestation?: components["schemas"]["RecordedAttestation"] | null;
+            /**
+             * Format: uuid
+             * @description The id the developer's `ssai` gave the run: unique for one person, so a
+             *     run is named by this and the session's `user_id`.
+             */
+            run_id: string;
+        };
         /**
          * @description The order of a session list. A text search pages through its matches by
          *     `updated_at`, so under a search term only `newest` and `oldest` exist.
@@ -22515,6 +22401,8 @@ export interface components {
             model_requested?: string | null;
             model_used?: string | null;
             provider?: string | null;
+            run?: components["schemas"]["SessionRun"] | null;
+            run_group?: components["schemas"]["RunGroup"] | null;
             /** Format: uuid */
             session_id: string;
             spend?: components["schemas"]["SpendTotal"] | null;
@@ -40414,138 +40302,6 @@ export interface operations {
             };
         };
     };
-    list_runs: {
-        parameters: {
-            query?: {
-                user_id?: string;
-                /** @description Comma-separated workspace ids to include (UUIDs). Omit for all workspaces. */
-                workspace_ids?: string;
-                /** @description A piece of the person's email. */
-                user_email?: string;
-                /**
-                 * @description A piece of an app's id or registry name, case ignored: the runs that
-                 *     used it at least once, each with all its requests.
-                 */
-                app_id?: string;
-                run_id?: string;
-                /** @description Inclusive window start (RFC3339). Default: 7 days before `end`. */
-                start?: string;
-                /** @description Exclusive window end (RFC3339), at most 31 days after `start`. Default: now. */
-                end?: string;
-                limit?: number;
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Paginated runs */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_RunSummary"];
-                };
-            };
-            /** @description `start` is not before `end`, or the window is over 31 days */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    list_run_sessions: {
-        parameters: {
-            query: {
-                /** @description Whose run: two people's runs can have the same id. */
-                user_id: string;
-                /**
-                 * @description Comma-separated workspace ids (UUIDs): the run's requests in these
-                 *     alone, as the runs list counted them. Omit for all workspaces.
-                 */
-                workspace_ids?: string;
-                /**
-                 * @description The window of the run's requests (its `first_request_at`). Default: 7
-                 *     days before `end`.
-                 */
-                start?: string;
-                /** @description Exclusive, at most 31 days after `start`. Default: now. */
-                end?: string;
-                limit?: number;
-                offset?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Run id */
-                run_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The run's sessions; empty for a run with none in the window */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_SessionSummary"];
-                };
-            };
-            /** @description `start` is not before `end`, or the window is over 31 days */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     list_security_audit: {
         parameters: {
             query?: {
@@ -42292,6 +42048,10 @@ export interface operations {
                  *     attribution at all. Ignored when `workspace_ids` is omitted.
                  */
                 include_keyless?: boolean;
+                /** @description The `ssai run` a session's latest turn was sent from. */
+                run_id?: string;
+                /** @description Whose run, with `run_id`: two people's runs can have the same id. */
+                run_user_id?: string;
             };
             header?: never;
             path?: never;
@@ -42308,7 +42068,7 @@ export interface operations {
                     "application/json": components["schemas"]["OffsetPage_SessionSummary"];
                 };
             };
-            /** @description `start` is not before `end`, a search term under 3 characters, `sort=alerts`, a sort by figure or `linked=top_level` with a search term, a sort by figure without a `start` within 31 days of its `end`, or an unknown or alert badge code */
+            /** @description `start` is not before `end`, a search term under 3 characters, `sort=alerts`, a sort by figure, `linked=top_level` or `linked=by_run` with a search term, a sort by figure without a `start` within 31 days of its `end`, or an unknown or alert badge code */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -51114,155 +50874,6 @@ export interface operations {
             };
         };
     };
-    my_runs: {
-        parameters: {
-            query?: {
-                /**
-                 * @description Read this workspace's runs instead of only your own, when the workspace
-                 *     shares with its members. Absent = your own runs.
-                 */
-                workspace_id?: string;
-                /** @description A teammate's email (substring), in a shared-workspace view only. */
-                user_email?: string;
-                /**
-                 * @description A piece of an app's id or registry name, case ignored: the runs that
-                 *     used it at least once, each with all its requests.
-                 */
-                app_id?: string;
-                run_id?: string;
-                /** @description Inclusive window start (RFC3339). Default: 7 days before `end`. */
-                start?: string;
-                /** @description Exclusive window end (RFC3339), at most 31 days after `start`. Default: now. */
-                end?: string;
-                limit?: number;
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The runs the caller may read */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_RunSummary"];
-                };
-            };
-            /** @description `start` is not before `end`, or the window is over 31 days */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description The Requests page is hidden for the caller's workspaces (`portal_page_hidden`) */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    my_run_sessions: {
-        parameters: {
-            query: {
-                /** @description The workspace being viewed, as the runs list was read. */
-                workspace_id?: string;
-                /** @description Whose run; it narrows what the caller may read, and never widens it. */
-                user_id: string;
-                /**
-                 * @description The window of the run's requests (its `first_request_at`). Default: 7
-                 *     days before `end`.
-                 */
-                start?: string;
-                /** @description Exclusive, at most 31 days after `start`. Default: now. */
-                end?: string;
-                limit?: number;
-                offset?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Run id */
-                run_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The run's sessions the caller may read; empty for a run that is not theirs to read */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OffsetPage_SessionSummary"];
-                };
-            };
-            /** @description `start` is not before `end`, or the window is over 31 days */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description The Sessions page is hidden for the caller's workspaces (`portal_page_hidden`) */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Internal server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     my_sessions: {
         parameters: {
             query?: {
@@ -51297,6 +50908,13 @@ export interface operations {
                 linked?: components["schemas"]["SessionLinkage"];
                 /** @description A teammate's email (substring), in a shared-workspace view only. */
                 user_email?: string;
+                /** @description The `ssai run` a session's latest turn was sent from. */
+                run_id?: string;
+                /**
+                 * @description Whose run, with `run_id`; it narrows what the caller may read, and never
+                 *     widens it.
+                 */
+                run_user_id?: string;
                 /**
                  * @description Sessions whose LLM turns carried ANY of these badge codes
                  *     (comma-separated). An unknown code is a 400.
@@ -51320,7 +50938,7 @@ export interface operations {
                     "application/json": components["schemas"]["OffsetPage_SessionSummary"];
                 };
             };
-            /** @description `start` is not before `end`, a search term under 3 characters, or `sort=alerts`, a sort by figure or `linked=top_level` with a search term, a sort by figure without a `start` within 31 days of its `end`, or an unknown or alert badge code */
+            /** @description `start` is not before `end`, a search term under 3 characters, or `sort=alerts`, a sort by figure, `linked=top_level` or `linked=by_run` with a search term, a sort by figure without a `start` within 31 days of its `end`, or an unknown or alert badge code */
             400: {
                 headers: {
                     [name: string]: unknown;

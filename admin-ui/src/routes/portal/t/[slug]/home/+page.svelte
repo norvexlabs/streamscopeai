@@ -26,6 +26,7 @@
   import HomeTodoCard from '#lib/components/portal/HomeTodoCard.svelte';
   import SpendStripCard from '#lib/components/portal/SpendStripCard.svelte';
   import SessionRow from '#lib/components/SessionRow.svelte';
+  import SessionListHead from '#lib/components/browse/SessionListHead.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import type { PageProps } from './$types';
 
@@ -162,7 +163,8 @@
           loading={loading && !home}
           empty={!!home && (home.recent_sessions ?? []).length === 0}
           emptyMessage={home?.has_active_key ? m.portal_home_no_sessions() : m.portal_home_no_sessions_yet()}>
-          <div class="divide-y divide-(--border)">
+          <div class="@container divide-y divide-(--border)">
+            <SessionListHead />
             {#each home?.recent_sessions ?? [] as session (session.session_id)}
               <SessionRow {session} selfScoped />
             {/each}

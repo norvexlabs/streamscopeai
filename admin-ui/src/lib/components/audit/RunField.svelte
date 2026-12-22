@@ -1,9 +1,10 @@
 <script lang="ts">
   // The Run line of a request's detail: the sandbox it was sent from, linking
-  // to its run on the Runs tab. Nothing where the gateway asked nothing.
+  // to its run's requests: they always exist, where a session goes on to
+  // another run. Nothing where the gateway asked nothing.
   import { page } from '$app/state';
   import type { AuditLogRow } from '#lib/api-types.js';
-  import { runsHref } from '#lib/deeplinks.js';
+  import { auditHref } from '#lib/deeplinks.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import { portalWorkspace } from '#lib/selfScoped.js';
   import { runOrigin, runLinkWindow } from '#lib/runOrigin.js';
@@ -12,13 +13,12 @@
   import DetailField from '#lib/components/audit/DetailField.svelte';
   import { m } from '#lib/paraglide/messages.js';
 
-  type RunOf = Pick<AuditLogRow, 'run_id' | 'attestation' | 'timestamp' | 'user_id'>;
+  type RunOf = Pick<AuditLogRow, 'run_id' | 'attestation' | 'timestamp' | 'user_id' | 'user_email'>;
 
   let { row }: { row: RunOf } = $props();
 
   const origin = $derived(runOrigin(row.attestation));
-  // The portal's Runs tab is there only while both its pages are.
-  const reachable = $derived(!pageHidden('sessions', page.data) && !pageHidden('requests', page.data));
+  const reachable = $derived(!pageHidden('requests', page.data));
   const viewedWorkspace = portalWorkspace();
   const portal = $derived(page.url.pathname.startsWith('/portal/'));
   const href = $derived(
@@ -26,10 +26,15 @@
       ? scopeHref(
           page.params.slug ?? '',
           page.url.pathname,
-          runsHref({
+          auditHref({ // drilldown-ok: a request's own run, no figure
+            kind: 'all',
             run_id: row.run_id,
             ...runLinkWindow(row.timestamp),
-            ...(portal ? { workspace_id: viewedWorkspace() } : { user_id: row.user_id }),
+            // A run is one person's: two may give theirs the same id. In the portal
+            // only a team's view holds other people's rows.
+            ...(portal
+              ? viewedWorkspace() ? { workspace_id: viewedWorkspace(), user_email: row.user_email } : {}
+              : { user_id: row.user_id }),
           }),
         )
       : undefined,

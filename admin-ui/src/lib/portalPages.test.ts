@@ -29,7 +29,6 @@ describe('pagesOfRoute', () => {
 			'/sessions',
 			'/sessions/0b0e/conversation',
 			'/sessions/0b0e/linked',
-			'/runs/0b0e/sessions',
 			'/audit/0b0e',
 			'/audit/0b0e/web',
 			'/audit/media/abc',
@@ -42,7 +41,6 @@ describe('pagesOfRoute', () => {
 	it('names_requests_for_the_list_alone_and_both_for_the_filter_options', () => {
 		expect(pagesOfRoute(under('/audit'))).toEqual(['requests']);
 		expect(pagesOfRoute(under('/audit/'))).toEqual(['requests']);
-		expect(pagesOfRoute(under('/runs'))).toEqual(['requests']);
 		expect(pagesOfRoute('/api/v1/portal/audit')).toEqual(['requests']);
 		expect(pagesOfRoute(under('/audit/filter-options'))).toEqual(['sessions', 'requests']);
 	});

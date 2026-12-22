@@ -999,6 +999,11 @@ pub struct PortalSessionQuery {
     pub linked: Option<SessionLinkage>,
     /// A teammate's email (substring), in a shared-workspace view only.
     pub user_email: Option<String>,
+    /// The `ssai run` a session's latest turn was sent from.
+    pub run_id: Option<Uuid>,
+    /// Whose run, with `run_id`; it narrows what the caller may read, and never
+    /// widens it.
+    pub run_user_id: Option<Uuid>,
     /// Sessions whose LLM turns carried ANY of these badge codes
     /// (comma-separated). An unknown code is a 400.
     #[param(value_type = Option<String>)]
@@ -1092,7 +1097,7 @@ pub(crate) fn teammate_filter(scope: &PortalDataScope, user_email: Option<String
     params(PortalSessionQuery),
     responses(
         (status = 200, description = "The session summaries the caller may read", body = OffsetPage<SessionSummary>),
-        (status = 400, description = "`start` is not before `end`, a search term under 3 characters, or `sort=alerts`, a sort by figure or `linked=top_level` with a search term, a sort by figure without a `start` within 31 days of its `end`, or an unknown or alert badge code", body = ApiErrorResponse),
+        (status = 400, description = "`start` is not before `end`, a search term under 3 characters, or `sort=alerts`, a sort by figure, `linked=top_level` or `linked=by_run` with a search term, a sort by figure without a `start` within 31 days of its `end`, or an unknown or alert badge code", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 403, description = "The Sessions page is hidden for the caller's workspaces (`portal_page_hidden`)", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
@@ -1126,6 +1131,8 @@ pub async fn my_sessions(
     query.end = q.end;
     query.app_id = q.app_id;
     query.linked = q.linked;
+    query.run_id = q.run_id;
+    query.run_user_id = q.run_user_id;
     query.user_email = teammate_filter(&data_scope, q.user_email);
     // Both read the alert as the store masks it for this scope, so neither
     // reveals one a session's workspace hides.
@@ -1449,7 +1456,7 @@ pub async fn my_web_calls_for_request(
         .unwrap_or(PORTAL_AUDIT_DEFAULT_LIMIT)
         .clamp(1, crate::settings::admin_settings().audit_max_limit.max(1));
     let offset = crate::routes::resolve_offset(page.offset);
-    let rows = crate::audit_store::logs::list_audit_logs_web(
+    let page = crate::audit_store::logs::list_audit_logs_web(
         db.conn(),
         &AuditQuery::default(),
         &AuditScope::portal(&scope),
@@ -1458,7 +1465,7 @@ pub async fn my_web_calls_for_request(
         Some(request_id),
     )
     .await?;
-    Ok(Json(OffsetPage::from_overfetched(rows.for_member(), limit, offset)))
+    Ok(Json(page.map(MemberView::for_member)))
 }
 
 /// Media-blob fetch — requires the owning `request_id` so ownership is a single

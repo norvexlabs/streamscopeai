@@ -696,8 +696,6 @@ async fn advance_cors_origins(
         routes::portal::my_sessions,
         routes::portal::my_session_conversation,
         routes::portal::my_session_linked,
-        routes::runs::my_runs,
-        routes::runs::my_run_sessions,
         routes::session_export::my_session_export,
         routes::portal::my_audit,
         routes::portal::my_trace,
@@ -877,8 +875,6 @@ async fn advance_cors_origins(
         routes::audit::get_session_conversation,
         routes::audit::list_sessions,
         routes::audit::get_session_linked,
-        routes::runs::list_runs,
-        routes::runs::list_run_sessions,
         routes::session_export::export_session,
         // Platform runtime config
         routes::runtime_config::get_runtime_config,

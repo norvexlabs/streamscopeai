@@ -30,7 +30,6 @@ pub(crate) mod guardrail;
 pub(crate) mod logs;
 pub(crate) mod ownership;
 pub(crate) mod purge;
-pub(crate) mod runs;
 pub(crate) mod scope;
 pub(crate) mod search;
 pub(crate) mod sessions;

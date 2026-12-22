@@ -4467,9 +4467,12 @@ column.
 
   A single line two conversations share links nothing, and a side call such as a title stays a
   session of its own. The **Sessions** list is a tree: a sub-agent is not a row of its own while
-  its parent is on the list — the parent's **N sub-agents** badge opens them under it (up to 25;
-  past that the row says how many more, and the session itself lists them all), and a sub-agent's
-  own sub-agents open the same way, three levels deep.
+  its parent is on the list. The arrow before the parent opens them under it (up to 25; past that
+  the row says how many more, and the session itself lists them all). A sub-agent's own sub-agents
+  open the same way.
+
+  A developer's sandboxed run can hold several conversations. They are one row too: see
+  [The runs of `ssai run`](#the-runs-of-ssai-run).
 
   A sub-agent whose parent the list leaves out — another user's, a parent no longer kept, one your
   filters exclude — stays a row, with a **→ Parent** link. A search, an **Alert** filter or a
@@ -4574,30 +4577,37 @@ toggle, so it never skews your real-usage numbers. Retention is set in Settings 
 #### The runs of `ssai run`
 
 **The idea.** A developer who types `ssai run claude` starts one run. During a run, the tool can open
-several sessions and send many requests. **Sessions → Runs** puts them on one row, so you see who ran
-which tool, in which sandbox, and what it cost.
+several conversations. **Sessions** shows them as one row, so the list stays short and you see what the
+whole run cost. A conversation from a run has the tag **Sandboxed**, with the system of the developer's
+computer.
 
-**Example.** Dana's spend is high today. Open **Sessions**, then **Runs**, and filter on `dana@`. One
-run cost more than the others. Click it to see its sessions, and open one to replay it. Or click
-**View requests** to see every request of the run in **Audit Log**.
+**Example.** Dana's spend is high today. Open **Sessions**, filter on `dana@`, and sort by **Most
+expensive**. The first row is `Claude Code run · 3 conversations`. Click it: its conversations open under it.
+Click one to replay it.
 
-| On the row | What it means |
-|---|---|
-| Tool | The tools that sent requests during the run |
-| Sandbox | The sandbox (native or container) and the system, as the developer's `ssai` stated them |
-| Person, workspace | Who started the run, and the workspaces it used |
-| Requests, failed | All kinds of request: models, MCP, agents and web |
-| Two times | The first and the last request in the period. `ssai` does not report when a run starts or ends |
-| Cost | What its model requests cost in the period |
+| The row | What it is | A click |
+|---|---|---|
+| `Claude Code run · 3 conversations` | A run with several conversations. Turns, tokens and cost are the total of the run, with its sub-agents | opens the conversations under the row |
+| A title and the tag **Sandboxed** | A run with one conversation | opens the conversation |
+| `Cursor run · tools only, no conversation` | A run that used MCP tools or agents and sent nothing to a model through the gateway | opens its calls |
+| A title without the tag | A conversation from outside a run | opens the conversation |
 
-- **Runs need their own key.** A run is listed only if the workspace's profile asks for the sandbox:
-  **Observe** or **Enforce** in [Ask for the sandbox](#ask-for-the-sandbox). With **Off**, requests do
-  not say which run they come from.
-- **A run that sent no request is not listed.** It did nothing at the gateway.
-- **The period is 31 days at most.**
-- **Requests from outside the sandbox belong to no run.** Click **Outside the sandbox** at the top
-  right to list them. The same button is in the filters of **Audit Log** and **Sessions**.
-- To go the other way, open a request and click its **Run** line.
+- **To see every request of a run**, open its row, then click **View the run's requests**. For a run with
+  one conversation, click its tag **Sandboxed**. **Audit Log** opens with the requests of this run: models,
+  MCP, agents and web.
+- You can also start from a request: open it and click its **Run** line. It opens the requests of the same run.
+- **The row counts what your filters keep.** With an **App** filter, for example, the run shows only the
+  conversations of this app, and their cost.
+- **A search, an Alert filter or a Linked choice** lists every matching conversation by itself. The tag
+  still says which ones came from a run.
+- **A conversation belongs to the run of its last turn.** When a developer resumes it in a new run, it
+  moves to that run. When they resume it outside the sandbox, it leaves the run and loses the tag.
+- **Runs need their own key.** The gateway knows a run only if the workspace's profile asks for the
+  sandbox: **Observe** or **Enforce** in [Ask for the sandbox](#ask-for-the-sandbox). With **Off**,
+  requests do not say which run they come from.
+- **Requests from outside the sandbox belong to no run.** To list them, open **Badges** in the filters
+  of **Audit Log** or **Sessions** and tick **Outside the sandbox**.
+- Conversations from before version 2026.12.63 show without the tag until their next turn.
 
 ### Send sessions to another product
 
@@ -5176,11 +5186,11 @@ Set it in the profile's **Sandbox** tab:
 1. Open the **Finance** profile, then **Sandbox**, and choose **Observe**.
 2. Ask each developer to run `ssai update`, then `ssai sync`, once. Their tools' files then take the
    key of each run. They start their tools with `ssai run`, as before.
-3. In **Audit Log**, click **Outside the sandbox** in the filters. Each request names the person and
+3. In **Audit Log**, open **Badges** in the filters and tick **Outside the sandbox**. Each request names the person and
    the tool. Open one: **Run** says where it came from.
 4. When no new request is marked, choose **Enforce**.
 
-To see each run on one row, open **Sessions**, then **Runs**
+To see each run on one row, open **Sessions**
 ([The runs of `ssai run`](#the-runs-of-ssai-run)).
 
 **Who is asked:**
@@ -5364,7 +5374,7 @@ Portal pages use `/portal/t/acme/`.
 | Platform | Edge Nodes | `/admin/edge` | Proxy nodes and their syncing replicas, config convergence, proxy log level (super-admin) |
 | Platform | Appliance | `/admin/appliance` | VM-appliance lifecycle (restart/shutdown/upgrade/rollback), updates, network settings, and backup config (super-admin; appliance only) |
 | Observability | Dashboard | `/dashboard` | Volume/tokens/cost + per-surface sub-views (LLM, Servers, Media, MCP, Web, A2A, Users, Tools, Transforms, Experts, Proxy) |
-| Observability | Sessions | `/sessions` | Conversation timelines replayed turn-by-turn, alert badges, sub-agent linkage; the **Runs** tab lists the runs of `ssai run` |
+| Observability | Sessions | `/sessions` | Conversation timelines replayed turn-by-turn, alert badges, sub-agent linkage; a run of `ssai run` with several conversations is one row |
 | Observability | Tool Calls | `/tool-calls` | Tool invocations (LLM + MCP) with the policy rule that handled each |
 | Observability | Audit Log | `/audit` | Request logs (LLM/MCP/web/A2A), full traces, error/app/status filters |
 | Governance | Workspaces | `/workspaces` | Members/roles, provider+MCP+A2A allowlists, limits/budgets, OIDC, tool profile |

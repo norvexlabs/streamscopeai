@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::audit_store::AuditScope;
 use crate::audit_store::tool_activity::ToolCallScan;
 use crate::audit_store::filters::{
-    A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_TURN_WINDOW, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder,
+    A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder,
     WEB_AUDIT_JOIN, WEB_AUDIT_WINDOW, window_sql,
 };
 use crate::db::tenant::{Scoped, TenantConn};
@@ -784,26 +784,34 @@ pub(crate) async fn transform_stats(
                     ApiError::internal("database query failed")
                 })?;
             let mut tr_filters = AnalyticsFilterBuilder::new(2);
-            // The window on every fact of the join — the turn's too.
-            tr_filters.push_time_window(AUDIT_LOG_TURN_WINDOW, (start_ts, end_ts));
+            // On `$2` and `$3`, which the turns below are windowed on too.
+            tr_filters.push_time_window(&["g.timestamp"], (start_ts, end_ts));
             if let Some(ws) = &workspace_ids {
                 tr_filters.push_workspaces("g.workspace_id", ws);
             }
             let tr_where = tr_filters.where_sql();
+            // The turns a transform ran on first, in one pass over the turns alone:
+            // few of the window's, where joined to the requests before that is
+            // known, every request of the window is probed for its turn.
+            let turn_window = window_sql(&["ct.timestamp"], 2, 3);
             let labels_sql = format!(
-                r#"WITH tr_programs AS (
+                r#"WITH turns AS MATERIALIZED (
+                    SELECT ct.request_id, ct.timestamp, ct.transform_diff
+                    FROM conversation_turns ct
+                    WHERE ct.tenant_id = $1{turn_window}
+                      AND ct.transform_diff ?| ARRAY['transform_programs', 'response_transform_programs']
+                ), tr_programs AS (
                     SELECT
                         prog->>'name' AS name,
                         prog->>'outcome' AS outcome,
                         ct.timestamp
-                    FROM {AUDIT_LOG_JOIN}
-                    JOIN conversation_turns ct ON ct.tenant_id = a.tenant_id
-                      AND ct.request_id = a.request_id AND ct.timestamp = a.timestamp
+                    FROM turns ct
+                    JOIN gateway_audit g ON g.request_id = ct.request_id AND g.timestamp = ct.timestamp
                     CROSS JOIN LATERAL jsonb_array_elements(
                         COALESCE(ct.transform_diff->'transform_programs', '[]'::jsonb)
                         || COALESCE(ct.transform_diff->'response_transform_programs', '[]'::jsonb)
                     ) AS prog
-                    WHERE a.tenant_id = $1
+                    WHERE g.tenant_id = $1
                       {tr_where}
                 )
                 SELECT

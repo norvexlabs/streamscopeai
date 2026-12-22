@@ -20,10 +20,10 @@ function members<T extends string>(all: Record<T, true>): readonly T[] {
   return Object.keys(all) as T[];
 }
 
-export const SESSION_LINKAGE = members<SessionLinkage>({ has_children: true, has_parent: true, unlinked: true, top_level: true });
-/** The linkage a viewer picks in the Linked filter. `top_level` is not one:
- *  the session list sends it itself while it shows the list as a tree. */
-export const LINKAGE_CHOICES = SESSION_LINKAGE.filter((l) => l !== 'top_level');
+export const SESSION_LINKAGE = members<SessionLinkage>({ has_children: true, has_parent: true, unlinked: true, top_level: true, by_run: true });
+/** The linkage a viewer picks in the Linked filter. `top_level` and `by_run` are
+ *  not: the session list sends them itself while it shows the list as a tree. */
+export const LINKAGE_CHOICES = SESSION_LINKAGE.filter((l) => l !== 'top_level' && l !== 'by_run');
 export const ALERT_LEVELS = members<SessionAlertFilter>({ major: true, minor: true, info: true, major_or_minor: true });
 export const TOOL_RISKS = members<ToolRiskFilter>({ safe: true, caution: true, danger: true, unknown: true, blocked: true });
 export const TOOL_CALL_OUTCOMES = members<ToolCallOutcome>({ ok: true, blocked: true, not_applied: true, redacted: true, args_modified: true, would_block: true });

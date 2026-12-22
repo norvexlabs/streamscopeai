@@ -1258,7 +1258,7 @@ pub async fn tool_calls(
             AuditKind::Mcp,
             Some("tools/call,resources/read,prompts/get".into()),
         );
-        let rows = crate::audit_store::logs::list_audit_logs_mcp(
+        let page = crate::audit_store::logs::list_audit_logs_mcp(
             db.conn(),
             &mcp_query,
             &scope,
@@ -1266,18 +1266,12 @@ pub async fn tool_calls(
             offset,
         )
         .await?;
-        let wrapped: Vec<ToolCallRow> = rows
-            .into_iter()
-            .map(|entry| ToolCallRow::Mcp { entry: Box::new(entry) })
-            .collect();
-        return Ok(Json(super::OffsetPage::from_overfetched(
-            wrapped, limit, offset,
-        )));
+        return Ok(Json(page.map(|entry| ToolCallRow::Mcp { entry: Box::new(entry) })));
     }
 
     if kind == ToolCallKind::Web {
         let web_query = make_audit_query(AuditKind::Web, None);
-        let rows = crate::audit_store::logs::list_audit_logs_web(
+        let page = crate::audit_store::logs::list_audit_logs_web(
             db.conn(),
             &web_query,
             &scope,
@@ -1286,13 +1280,7 @@ pub async fn tool_calls(
             None,
         )
         .await?;
-        let wrapped: Vec<ToolCallRow> = rows
-            .into_iter()
-            .map(|entry| ToolCallRow::Web { entry: Box::new(entry) })
-            .collect();
-        return Ok(Json(super::OffsetPage::from_overfetched(
-            wrapped, limit, offset,
-        )));
+        return Ok(Json(page.map(|entry| ToolCallRow::Web { entry: Box::new(entry) })));
     }
 
     // `kind == All` — every arm's first `offset + limit + 1` entries, merged by

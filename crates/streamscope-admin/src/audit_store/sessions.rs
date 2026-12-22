@@ -5,11 +5,11 @@
 //! the reads of one session's own row: its linked parent and children, and the
 //! alert and linkage its conversation shows.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use super::filters::{app_matches_sql, window_sql};
+use super::filters::app_matches_sql;
 use super::scope::AuditScope;
 use super::search::{SearchRows, SearchWalk};
 use crate::sql_pattern::{contains_pattern, search_pattern};
@@ -18,11 +18,12 @@ use crate::routes::{ApiError, SpendTotal, spend_total};
 use streamscope_core::pricing::Currency;
 use crate::routes::audit::{
     LINKED_SESSIONS_MAX_LIMIT, LinkedCounts, LinkedSessions, LinkedSessionsQuery, SessionLink, SessionLinkEvidence, SessionLinkKind, SessionLinkage,
-    SessionListQuery, SessionSort, SessionSummary, SpawnAnchor,
+    RunGroup, SessionListQuery, SessionRun, SessionSort, SessionSummary, SpawnAnchor,
 };
 use crate::routes::client_access_profiles::{CHILD_ALERTS_SHOWN, PARENT_ALERTS_SHOWN, SESSION_ALERTS_SHOWN};
 use crate::routes::portal::PortalDataScope;
 use streamscope_core::audit::AlertLevel;
+use streamscope_core::auth::provenance::RecordedAttestation;
 
 /// The page size of a session list that names none.
 pub(crate) const SESSIONS_DEFAULT_LIMIT: i64 = 50;
@@ -262,6 +263,8 @@ struct SessionSummaryRow {
     cost_currency: Option<String>,
     cost_currency_count: i16,
     badge_codes: Vec<String>,
+    run_id: Option<Uuid>,
+    run_attestation: Option<sqlx::types::Json<RecordedAttestation>>,
 }
 
 /// A session's spend from its row's running total and classification
@@ -296,6 +299,7 @@ impl SessionSummaryRow {
             link: self.links.link(),
             links: self.links.links(),
             badge_codes: stored_badge_codes(self.badge_codes),
+            run: self.run_id.map(|run_id| SessionRun { run_id, attestation: self.run_attestation.map(|a| a.0) }),
             ..self.summary
         }
     }
@@ -332,7 +336,7 @@ fn summary_columns() -> &'static str {
              (s.total_prompt_tokens + s.total_completion_tokens)::bigint AS total_tokens, \
              s.total_cache_creation_tokens, s.total_cache_read_tokens, s.total_reasoning_tokens, \
              s.total_cost, s.cost_currency, s.cost_currency_count, s.badge_codes, s.created_at AS first_timestamp, s.updated_at AS last_timestamp, \
-             s.last_latency_ms, s.model_used, s.user_id, s.user_email, s.key_id, s.app_id, \
+             s.run_id, s.run_attestation, s.last_latency_ms, s.model_used, s.user_id, s.user_email, s.key_id, s.app_id, \
              {ALERT_COLUMNS}, s.first_user_prompt, \
              {LINKAGE_COLUMNS}"
         )
@@ -447,74 +451,6 @@ async fn linked_sessions(
     Ok(LinkedSessions { parent, children: summaries })
 }
 
-/// One run's sessions, as [`sessions_of_run`] reads them. A run is a person
-/// and a run id (`audit_store::runs`).
-pub(crate) struct RunSessions {
-    pub run_id: Uuid,
-    pub user_id: Uuid,
-    /// The window of the run's requests, not of its sessions: one continued
-    /// after the run still lists.
-    pub window: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
-}
-
-/// [`sessions_of_run`]'s statement: the run at `$1` / `$2`, the window at `$3` /
-/// `$4`, `scope`'s view at `$5` / `$6`, the page at `$7` / `$8`, the workspaces
-/// the run's requests are read in at `$9` (NULL: all).
-///
-/// A request's session is its turn's, else the one it was sent under. A
-/// session with no turn, whose id is the client's name for a conversation of
-/// the same run, folds into it as on the session list.
-fn run_sessions_sql(scope: &AuditScope) -> String {
-    let view = LinkedView::at(5, 6, scope);
-    format!(
-        "WITH sent AS MATERIALIZED (SELECT DISTINCT COALESCE(ct.session_id, g.session_id) AS session_id \
-           FROM gateway_audit g \
-           LEFT JOIN conversation_turns ct ON ct.request_id = g.request_id AND ct.timestamp = g.timestamp{turn_window} \
-           WHERE g.run_id = $1 AND g.user_id = $2 AND ($9::uuid[] IS NULL OR g.workspace_id = ANY($9)){window}), \
-         page AS MATERIALIZED (SELECT s.session_id, s.created_at FROM sent JOIN sessions s ON s.session_id = sent.session_id \
-           WHERE {admits} AND NOT (s.turn_count = 0 AND (s.alert_level IS NULL OR NOT ({shown})) \
-             AND EXISTS (SELECT 1 FROM sent other \
-             JOIN sessions ps ON ps.session_id = other.session_id \
-             WHERE ps.correlation_id = s.session_id AND {parent_admits})) \
-           ORDER BY s.created_at, s.session_id LIMIT $7 OFFSET $8) \
-         SELECT {cols} FROM page p JOIN sessions s ON s.session_id = p.session_id \
-         {join} {MODEL_REQUESTED_JOIN} {WORKSPACE_JOIN} ORDER BY p.created_at, p.session_id",
-        turn_window = window_sql(&["ct.timestamp"], 3, 4),
-        window = window_sql(&["g.timestamp"], 3, 4),
-        admits = view.admits_row("s"),
-        shown = view.alerts_shown(),
-        parent_admits = view.admits_row("ps"),
-        cols = session_cols(),
-        join = view.join(),
-    )
-}
-
-/// The sessions a run's requests went to, the oldest first. A portal scope
-/// confines them by the session's own user and workspace, as it does a linked
-/// session; `limit` as given (the caller overfetches for `has_more`).
-pub(crate) async fn sessions_of_run(
-    conn: &mut Scoped,
-    run: &RunSessions,
-    scope: &AuditScope,
-    limit: i64,
-    offset: i64,
-) -> sqlx::Result<Vec<SessionSummary>> {
-    let (view_user, view_workspaces) = scope.linked_view();
-    let rows: Vec<SessionSummaryRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*run_sessions_sql(scope)))
-        .bind(run.run_id)
-        .bind(run.user_id)
-        .bind(run.window.0)
-        .bind(run.window.1)
-        .bind(view_user)
-        .bind(view_workspaces)
-        .bind(limit)
-        .bind(offset)
-        .bind(scope.workspace_ids())
-        .fetch_all(&mut *conn)
-        .await?;
-    Ok(into_summaries(conn, rows).await)
-}
-
 /// A session's alert, links and `app_id`, for its conversation.
 #[derive(Default)]
 pub(crate) struct ConversationSessionRow {
@@ -618,12 +554,15 @@ fn session_cols() -> String {
 
 /// Lateral subquery to get model_requested + provider from the most recent
 /// llm_audit entry via conversation_turns (LLM-only cols → no need to JOIN
-/// gateway_audit on this hot path).
+/// gateway_audit on this hot path). The session states when its latest turn was
+/// sent (`last_llm_at`), so each row reads that instant in one partition: an
+/// `ORDER BY … LIMIT 1` over the session's turns probes every retained week,
+/// and under a plan prepared for a smaller tenant it read this one's whole.
 const MODEL_REQUESTED_JOIN: &str = "LEFT JOIN LATERAL ( \
      SELECT a.model_requested, a.provider FROM conversation_turns ct2 \
      JOIN llm_audit a ON a.request_id = ct2.request_id AND a.timestamp = ct2.timestamp \
-     WHERE ct2.session_id = s.session_id \
-     ORDER BY ct2.timestamp DESC LIMIT 1 \
+     WHERE ct2.session_id = s.session_id AND ct2.timestamp = s.last_llm_at AND a.timestamp = s.last_llm_at \
+     LIMIT 1 \
  ) mr ON true";
 
 /// `ak` supplies the issuing key's name/prefix, which only a key-authenticated
@@ -783,7 +722,7 @@ pub(crate) async fn landed_keys(
     } else {
         2
     };
-    let (limit_idx, _) = push_session_filters(&mut sql, &query, scope, linked, first_filter);
+    let limit_idx = push_session_filters(&mut sql, &query, scope, linked, first_filter).next;
     sql.push_str(&format!(" ORDER BY s.landed_xid, s.session_id LIMIT ${limit_idx}"));
     let mut first = sqlx::query_as::<_, (Uuid, i64)>(sqlx::AssertSqlSafe(&*sql)).bind(bound);
     if let Some(after) = after {
@@ -842,9 +781,12 @@ pub(crate) async fn list_sessions_landed(
 /// before invoking — this function trusts the passed-through value so handlers
 /// can overfetch by +1 without the clamp silently stripping it — and for
 /// refusing `sort=alerts` ([`SessionSort::check_with_search`], read here as
-/// `newest`) and `linked=top_level` ([`SessionLinkage::check_with_search`],
-/// whose fold here would not know whether a parent matches the search) with a
+/// `newest`) and a list that folds rows ([`SessionLinkage::check_with_search`]:
+/// the fold here would not know whether the other row matches the search) with a
 /// search term.
+///
+/// It reads without JIT: the per-row probes put the statement's estimated cost
+/// past `jit_above_cost`, and compiling costs more than any page here takes.
 ///
 /// A search walks `search_sessions` (001_init.sql) with [`SearchWalk`]: the
 /// function answers the text match — the session's model and first prompt, a
@@ -852,6 +794,18 @@ pub(crate) async fn list_sessions_landed(
 /// it used — inside the window, the user and the workspaces, and every other
 /// filter applies to the keys it returns.
 pub(crate) async fn list_sessions_impl(
+    conn: &mut Scoped,
+    query: SessionListQuery,
+    scope: &AuditScope,
+) -> anyhow::Result<SearchRows<SessionSummary>> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
+    let found = list_sessions_page(&mut tx, query, scope).await?;
+    tx.commit().await?;
+    Ok(found)
+}
+
+async fn list_sessions_page(
     conn: &mut Scoped,
     query: SessionListQuery,
     scope: &AuditScope,
@@ -882,7 +836,7 @@ pub(crate) async fn list_sessions_impl(
         // alert as the reader is shown it, so a confined view ranks no hidden
         // one; a figure negated, so the largest comes first; 0 under the
         // orders by time.
-        let rank = match sort {
+        let rank_sql = match sort {
             SessionSort::Alerts => format!(
                 "CASE WHEN s.alert_level IS NULL OR NOT ({shown}) THEN 2 WHEN s.alert_level = 'major' THEN 0 \
                  WHEN s.alert_level = 'minor' THEN 1 ELSE 2 END",
@@ -893,33 +847,59 @@ pub(crate) async fn list_sessions_impl(
             SessionSort::Tokens => "-(s.total_prompt_tokens + s.total_completion_tokens)::float8".to_string(),
             SessionSort::Oldest | SessionSort::Newest => "0".to_string(),
         };
-        let mut sql = format!(
-            "WITH page AS MATERIALIZED (SELECT s.session_id, s.updated_at, {rank} AS rank FROM sessions s WHERE 1=1"
-        );
-        let (bind_idx, _) = push_session_filters(&mut sql, &query, scope, linked, 3);
+        let mut filters = String::new();
+        let pushed = push_session_filters(&mut filters, &query, scope, linked, 3);
+        let ranked = !matches!(sort, SessionSort::Oldest | SessionSort::Newest);
         let (inner_order, outer_order) = match sort {
-            SessionSort::Alerts | SessionSort::Turns | SessionSort::Cost | SessionSort::Tokens => (
-                "ORDER BY rank, s.updated_at DESC, s.session_id DESC".to_string(),
-                "ORDER BY p.rank, p.updated_at DESC, p.session_id DESC",
-            ),
-            SessionSort::Oldest => ("ORDER BY s.updated_at ASC, s.session_id ASC".to_string(), "ORDER BY p.updated_at ASC, p.session_id ASC"),
-            SessionSort::Newest => ("ORDER BY s.updated_at DESC, s.session_id DESC".to_string(), "ORDER BY p.updated_at DESC, p.session_id DESC"),
+            SessionSort::Oldest => ("s.updated_at ASC, s.session_id ASC", "p.updated_at ASC, p.session_id ASC"),
+            SessionSort::Newest => ("s.updated_at DESC, s.session_id DESC", "p.updated_at DESC, p.session_id DESC"),
+            _ => ("s.rank, s.updated_at DESC, s.session_id DESC", "p.rank, p.updated_at DESC, p.session_id DESC"),
         };
+        let mut sql = if ranked {
+            // Every row of the window is ranked on its bare columns first; the
+            // linkage probes then run in rank order, and stop once the page is
+            // full.
+            let (rank, runs) = if query.linked == Some(SessionLinkage::ByRun) {
+                (RUN_RANK, format!(" LEFT JOIN ({}) g ON g.user_id = r.user_id AND g.run_id = r.run_id", run_ranks_sql(sort)))
+            } else {
+                ("r.rank", String::new())
+            };
+            format!(
+                "WITH ranked AS MATERIALIZED (SELECT s.tenant_id, s.session_id, s.user_id, s.workspace_id, s.run_id, \
+                   s.turn_count, CASE WHEN s.alert_level IS NOT NULL AND ({shown}) THEN s.alert_level END AS alert_level, \
+                   s.correlation_id, s.updated_at, {rank_of_row} AS rank FROM sessions s WHERE 1=1{filters}), \
+                 page AS MATERIALIZED (SELECT s.session_id, s.updated_at, s.rank FROM ( \
+                   SELECT r.tenant_id, r.session_id, r.user_id, r.workspace_id, r.run_id, r.turn_count, r.alert_level, \
+                     r.updated_at, {rank} AS rank FROM ranked r{runs} \
+                   ORDER BY rank, r.updated_at DESC, r.session_id DESC OFFSET 0) s WHERE 1=1",
+                rank_of_row = rank_sql,
+                shown = linked.alerts_shown(),
+            )
+        } else {
+            format!(
+                "WITH page AS MATERIALIZED (SELECT s.session_id, s.updated_at FROM sessions s WHERE 1=1{filters}"
+            )
+        };
+        let bind_idx = pushed.next;
         sql.push_str(&format!(
-            " {inner_order} LIMIT ${bind_idx} OFFSET ${off}) \
+            "{linkage} ORDER BY {inner_order} LIMIT ${bind_idx} OFFSET ${off}) \
              SELECT {cols} FROM page p JOIN sessions s ON s.session_id = p.session_id \
-             {join} {model_req_join} {workspace_join} {outer_order}",
+             {join} {model_req_join} {workspace_join} ORDER BY {outer_order}",
+            linkage = pushed.linkage,
             off = bind_idx + 1,
             cols = session_cols(),
             join = linked.join(),
         ));
-        let first = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(view_user).bind(view_workspaces);
+        let first = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(view_user).bind(view_workspaces.clone());
         let rows: Vec<SessionSummaryRow> = bind_session_filters(first, &query, scope)
             .bind(limit)
             .bind(offset)
             .fetch_all(&mut *conn)
             .await?;
-        let rows = into_summaries(conn, rows).await;
+        let mut rows = into_summaries(conn, rows).await;
+        if query.linked == Some(SessionLinkage::ByRun) {
+            read_run_groups(conn, &mut rows, &query, scope).await?;
+        }
         return Ok(SearchRows { rows, scan_cut: false });
     };
 
@@ -933,7 +913,9 @@ pub(crate) async fn list_sessions_impl(
         .to_string();
     // The keys at `$1`, the view at `$2` / `$3`, the filters after it.
     let linked = LinkedView::at(2, 3, scope);
-    let (limit_idx, post_filtered) = push_session_filters(&mut sql, &query, scope, linked, 4);
+    let pushed = push_session_filters(&mut sql, &query, scope, linked, 4);
+    let (limit_idx, post_filtered) = (pushed.next, pushed.post_filtered);
+    sql.push_str(&pushed.linkage);
     sql.push_str(&format!(
         " ORDER BY k.ord LIMIT ${limit_idx}) \
          SELECT {cols} FROM page p JOIN sessions s ON s.session_id = p.session_id \
@@ -1004,25 +986,168 @@ pub(crate) async fn list_sessions_impl(
     Ok(SearchRows { rows, scan_cut: walk.cut() })
 }
 
+/// A run's place in an order by figure or by alert, the row `r` of `ranked` and
+/// its run's rank `g`: a run listed as one row of several conversations stands
+/// where its total does, any other row where its own figure does.
+const RUN_RANK: &str = "CASE WHEN g.held >= 2 THEN g.rank ELSE r.rank END";
+
+/// The rank of each run of `ranked` (a figure's sum, the most severe alert), and
+/// how many rows it holds, by the list's own rule worked out over the whole
+/// window at once: `folded` are the sub-agents whose parent is in the window and
+/// the calls of a conversation in it, and a run's calls count only beside no
+/// conversation, or with an alert the view is shown (`ranked` carries no other).
+/// A link cycle is not looked for: it costs a run its place, never its row.
+fn run_ranks_sql(sort: SessionSort) -> String {
+    let total = if sort == SessionSort::Alerts { "MIN" } else { "SUM" };
+    format!(
+        "SELECT k.user_id, k.run_id, {total}(k.rank) AS rank, \
+           CASE WHEN BOOL_OR(k.turn_count > 0 AND f.session_id IS NULL) \
+             THEN COUNT(*) FILTER (WHERE (k.turn_count > 0 OR k.alert_level IS NOT NULL) AND f.session_id IS NULL) \
+             ELSE COUNT(*) FILTER (WHERE f.session_id IS NULL) END AS held \
+         FROM ranked k LEFT JOIN ( \
+             SELECT cm.session_id FROM cross_session_relation_members cm \
+               JOIN cross_session_relations r ON r.id = cm.relation_id AND r.kind = 'linkage' \
+               JOIN cross_session_relation_members pm ON pm.relation_id = cm.relation_id AND pm.role = 'parent' \
+               JOIN ranked p ON p.session_id = pm.session_id WHERE cm.role = 'child' \
+             UNION SELECT t.session_id FROM ranked t JOIN ranked n ON n.correlation_id = t.session_id AND n.turn_count > 0 \
+               WHERE t.turn_count = 0 AND t.alert_level IS NULL) f ON f.session_id = k.session_id \
+         WHERE k.run_id IS NOT NULL GROUP BY k.user_id, k.run_id"
+    )
+}
+
+#[derive(sqlx::FromRow)]
+struct RunGroupRow {
+    user_id: Uuid,
+    run_id: Uuid,
+    session_count: i64,
+    conversation_count: i64,
+    turn_count: i64,
+    total_tokens: i64,
+    total_cost: f64,
+    currency_count: i16,
+    currency: Option<String>,
+    first_timestamp: chrono::DateTime<chrono::Utc>,
+    last_timestamp: chrono::DateTime<chrono::Utc>,
+    app_ids: Vec<String>,
+    workspace_names: Vec<String>,
+    badge_codes: Vec<String>,
+    alert_level: Option<String>,
+}
+
+/// [`read_run_groups`]' statement: the runs' people at `$1` and ids at `$2`, the
+/// view at `$3` / `$4`, the list's filters after it. `listed` is what the list
+/// itself says of each session of the run, but that only the newest of them
+/// stands for the run; the fence (`OFFSET 0`) has it worked out once a session,
+/// not once for each figure that reads it.
+fn run_groups_sql(query: &SessionListQuery, scope: &AuditScope) -> String {
+    let view = LinkedView::at(3, 4, scope);
+    let mut filters = String::new();
+    let pushed = push_session_filters(&mut filters, query, scope, view, 5);
+    format!(
+        "SELECT me.user_id, me.run_id, rg.* FROM unnest($1::uuid[], $2::uuid[]) AS me(user_id, run_id) \
+         CROSS JOIN LATERAL (SELECT COUNT(*) FILTER (WHERE m.listed) AS session_count, \
+             COUNT(*) FILTER (WHERE m.listed AND m.turn_count > 0) AS conversation_count, \
+             SUM(m.turn_count)::bigint AS turn_count, SUM(m.tokens)::bigint AS total_tokens, \
+             SUM(m.total_cost) AS total_cost, \
+             (CASE WHEN BOOL_OR(m.cost_currency_count = 2 AND m.total_cost <> 0) THEN 2 \
+                ELSE LEAST(COUNT(DISTINCT m.cost_currency) FILTER (WHERE m.total_cost <> 0), 2) END)::smallint AS currency_count, \
+             MIN(m.cost_currency) FILTER (WHERE m.total_cost <> 0) AS currency, \
+             MIN(m.created_at) AS first_timestamp, MAX(m.updated_at) AS last_timestamp, \
+             COALESCE(ARRAY_AGG(DISTINCT m.app_id) FILTER (WHERE m.app_id IS NOT NULL), '{{}}') AS app_ids, \
+             ARRAY(SELECT w.name FROM workspaces w WHERE w.id = ANY(ARRAY_AGG(m.workspace_id)) ORDER BY w.name) AS workspace_names, \
+             ARRAY(SELECT DISTINCT c FROM unnest(string_to_array(STRING_AGG(array_to_string(m.badge_codes, ','), ',') \
+               FILTER (WHERE m.badge_codes <> '{{}}'), ',')) AS c ORDER BY c) AS badge_codes, \
+             (ARRAY_AGG(m.alert ORDER BY CASE m.alert WHEN 'major' THEN 0 WHEN 'minor' THEN 1 ELSE 2 END) \
+               FILTER (WHERE m.alert IS NOT NULL))[1] AS alert_level \
+           FROM (SELECT s.turn_count, s.total_prompt_tokens + s.total_completion_tokens AS tokens, s.total_cost, \
+                   s.cost_currency, s.cost_currency_count, s.created_at, s.updated_at, s.app_id, s.workspace_id, s.badge_codes, \
+                   CASE WHEN {shown} THEN s.alert_level END AS alert, (true{folds}) AS listed \
+                 FROM sessions s WHERE s.user_id = me.user_id AND s.run_id = me.run_id{filters} OFFSET 0) m) rg \
+         WHERE rg.session_count >= 2",
+        shown = view.alerts_shown(),
+        folds = pushed.folds,
+    )
+}
+
+/// Give each row of a `by_run` page that stands for several sessions of its run
+/// what they add up to, under the list's own filters.
+async fn read_run_groups(
+    conn: &mut Scoped,
+    rows: &mut [SessionSummary],
+    query: &SessionListQuery,
+    scope: &AuditScope,
+) -> sqlx::Result<()> {
+    let key = |s: &SessionSummary| Some((s.user_id?, s.run.as_ref()?.run_id));
+    let (users, runs): (Vec<Uuid>, Vec<Uuid>) = rows.iter().filter_map(key).unzip();
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let sql = run_groups_sql(query, scope);
+    let (view_user, view_workspaces) = scope.linked_view();
+    let first = sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(users).bind(runs).bind(view_user).bind(view_workspaces);
+    let groups: Vec<RunGroupRow> = bind_session_filters(first, query, scope).fetch_all(&mut *conn).await?;
+    let fallback = if groups.iter().any(|g| g.total_cost == 0.0) {
+        crate::routes::pricing::accounting_currency(conn).await
+    } else {
+        Currency::USD
+    };
+    let mut groups: HashMap<(Uuid, Uuid), RunGroup> = groups
+        .into_iter()
+        .map(|g| {
+            ((g.user_id, g.run_id), RunGroup {
+                session_count: g.session_count,
+                conversation_count: g.conversation_count,
+                turn_count: g.turn_count,
+                total_tokens: g.total_tokens,
+                spend: session_spend(g.currency_count, g.currency, g.total_cost, fallback),
+                first_timestamp: g.first_timestamp,
+                last_timestamp: g.last_timestamp,
+                app_ids: g.app_ids,
+                workspace_names: g.workspace_names,
+                badge_codes: stored_badge_codes(g.badge_codes),
+                alert_level: g.alert_level.as_deref().and_then(AlertLevel::parse),
+            })
+        })
+        .collect();
+    for row in rows {
+        row.run_group = key(row).and_then(|k| groups.remove(&k));
+    }
+    Ok(())
+}
+
 /// The `badges` filter's codes as the stored set spells them, or `None` when
 /// it names none.
 fn badge_codes(query: &SessionListQuery) -> Option<Vec<&'static str>> {
     crate::routes::BadgeCodes::codes(&query.badges).map(|c| c.iter().map(|c| c.as_str()).collect())
 }
 
+/// What [`push_session_filters`] left to its caller.
+struct PushedFilters {
+    /// The next bind index.
+    next: u32,
+    /// Whether a filter the search lookup does not apply itself was added (it
+    /// applies the user, the workspaces and the window's inclusive bounds).
+    post_filtered: bool,
+    /// The `linked` filter: conditions on the row `s` that probe other rows, so
+    /// a caller that ranks the window first runs them after. It binds nothing
+    /// of its own.
+    linkage: String,
+    /// The part of `linkage` that says whether `s` is a row of the list by
+    /// itself: without what only one row of a run passes.
+    folds: String,
+}
+
 /// Append the session list's filters to `sql`, numbering binds from
-/// `bind_idx`; [`bind_session_filters`] binds them in the same order. Returns
-/// the next bind index, and whether a filter the search lookup does not apply
-/// itself was added (it applies the user, the workspaces and the window's
-/// inclusive bounds).
+/// `bind_idx`; [`bind_session_filters`] binds them in the same order.
 fn push_session_filters(
     sql: &mut String,
     query: &SessionListQuery,
     scope: &AuditScope,
     view: LinkedView,
     mut bind_idx: u32,
-) -> (u32, bool) {
+) -> PushedFilters {
     let mut post_filtered = false;
+    let from = sql.len();
     // Every row filter, stated for the row `s` and again, on the same bind,
     // for a parent `ps`: `top_level` hides a sub-agent only when its parent is
     // a row of this same list.
@@ -1114,16 +1239,42 @@ fn push_session_filters(
         // authenticated by a spec-OAuth token carries that token's jti in
         // `key_id` rather than an `api_keys` id, and the console always sends
         // an explicit workspace set.
+        //
+        // One workspace is an equality, so `idx_sessions_workspace` gives the
+        // rows in the list's order. Several are kept off the indexes: that one
+        // would return them workspace by workspace, and the whole window would
+        // be read and probed before the first page is known. As a filter, the
+        // walk by `updated_at` stops at the page.
         let keyless = scope.include_keyless();
+        let single = !keyless && scope.workspace_ids().is_some_and(|ids| ids.len() == 1);
         both(sql, &|a| {
+            if single {
+                return format!("{a}.workspace_id = (${bind_idx}::uuid[])[1]");
+            }
             let unattributed = if keyless {
                 format!("{a}.workspace_id = '00000000-0000-0000-0000-000000000000'::uuid OR ")
             } else {
                 String::new()
             };
-            format!("({unattributed}{a}.workspace_id = ANY(${bind_idx}))")
+            format!("({unattributed}{a}.workspace_id = ANY(${bind_idx})) IS TRUE")
         });
         bind_idx += 1;
+    }
+    // The run last: `parent` up to here is a parent's conditions whatever its run.
+    let any_run = parent.len();
+    let mut both = |sql: &mut String, cond: &dyn Fn(&'static str) -> String| {
+        sql.push_str(&format!(" AND {}", cond("s")));
+        parent.push_str(&format!(" AND {}", cond("ps")));
+    };
+    if query.run_id.is_some() {
+        both(sql, &|a| format!("{a}.run_id = ${bind_idx}"));
+        bind_idx += 1;
+        post_filtered = true;
+    }
+    if query.run_user_id.is_some() {
+        both(sql, &|a| format!("{a}.user_id = ${bind_idx}"));
+        bind_idx += 1;
+        post_filtered = true;
     }
     // Linkage as the row states it through the view: a linked session the
     // view admits (what `links` counts), a session it is linked to that the
@@ -1146,19 +1297,27 @@ fn push_session_filters(
     // parent leaves an orphan), the view admits it, and it passes every
     // filter above. Continuations are not folded: a successor is the live
     // part of its conversation. The role and kind are literals, so the
-    // one-parent index serves the probe. `OFFSET 0` fences the subquery so it
-    // stays a probe per listed row under any plan: unfenced, a generic plan (a
-    // prepared statement's, from its sixth run) drove a bare `NOT EXISTS` of it
-    // from every parent the filters admit.
-    let folded = format!(
-        "(EXISTS (SELECT 1 FROM cross_session_relation_members cm \
-           JOIN cross_session_relations r ON r.id = cm.relation_id AND r.kind = 'linkage' \
-           JOIN cross_session_relation_members pm ON pm.relation_id = cm.relation_id AND pm.role = 'parent' \
-           JOIN sessions ps ON ps.session_id = pm.session_id \
-           WHERE cm.session_id = s.session_id AND cm.role = 'child' AND {admits}{parent} \
-             AND NOT {cycle_root} OFFSET 0))",
+    // one-parent index serves the probe.
+    //
+    // It is a walk of one link, each step fenced (`OFFSET 0`) and given its key
+    // by the step before: the planner keeps the order under any plan and any
+    // statistics. As a plain join it is free to start at the parents: a generic
+    // plan (a prepared statement's, from its sixth run) read every parent the
+    // filters admit, and on tables not analysed yet (a new install, a bulk
+    // load) every session of the tenant, for each row and each row's siblings.
+    let folded_under = |parent: &str| format!(
+        "(EXISTS (SELECT 1 \
+           FROM (SELECT cm.relation_id FROM cross_session_relation_members cm \
+             WHERE cm.session_id = s.session_id AND cm.role = 'child' OFFSET 0) cm \
+           CROSS JOIN LATERAL (SELECT 1 FROM cross_session_relations r \
+             WHERE r.id = cm.relation_id AND r.kind = 'linkage' OFFSET 0) r \
+           CROSS JOIN LATERAL (SELECT pm.session_id FROM cross_session_relation_members pm \
+             WHERE pm.relation_id = cm.relation_id AND pm.role = 'parent' OFFSET 0) pm \
+           CROSS JOIN LATERAL (SELECT 1 FROM sessions ps \
+             WHERE ps.session_id = pm.session_id AND {admits}{parent} AND NOT {cycle_root} OFFSET 0) ps))",
         admits = view.admits_row("ps"),
     );
+    let folded = folded_under(&parent);
     // A session with no turn keyed by a client session id (the MCP and A2A
     // calls a client made under it) whose id a conversation of this same list
     // names (`correlation_id`): the calls replay in that conversation, which
@@ -1179,14 +1338,47 @@ fn push_session_filters(
         shown = view.alerts_shown(),
         admits = view.admits_row("ps"),
     );
+    let own = if view.confined { format!(" AND {}", view.admits_row("s")) } else { String::new() };
+    let filters = &sql[from..];
+    // A session with no turn, in a run that has a conversation listed: the
+    // run's calls, which its requests show. A conversation folded under a parent
+    // does not count: the parent may have gone on in another run, and this one
+    // would have no row left. That holds in a list of one run too (`any_run`), so
+    // an opened run shows the calls its row counts. As above, never one carrying
+    // an alert the view is shown. The conversation is named `s` too, as in `ByRun`
+    // below.
+    let run_calls = format!(
+        "(s.turn_count = 0 AND s.run_id IS NOT NULL AND (s.alert_level IS NULL OR NOT ({shown})) \
+           AND EXISTS (SELECT 1 FROM (SELECT s.tenant_id, s.user_id, s.run_id) me \
+             JOIN sessions s ON s.tenant_id = me.tenant_id AND s.user_id = me.user_id AND s.run_id = me.run_id \
+             WHERE s.turn_count > 0{own}{filters} AND NOT {folded_in_any} OFFSET 0))",
+        shown = view.alerts_shown(),
+        folded_in_any = folded_under(&parent[..any_run]),
+    );
+    let (mut linkage, mut folds) = (String::new(), String::new());
     match query.linked {
-        Some(SessionLinkage::HasChildren) => sql.push_str(&format!(" AND {has_children}")),
-        Some(SessionLinkage::HasParent) => sql.push_str(&format!(" AND {has_parent}")),
-        Some(SessionLinkage::Unlinked) => sql.push_str(&format!(" AND NOT {has_children} AND NOT {has_parent}")),
-        Some(SessionLinkage::TopLevel) => sql.push_str(&format!(" AND NOT {folded} AND NOT {correlated}")),
+        Some(SessionLinkage::HasChildren) => linkage = format!(" AND {has_children}"),
+        Some(SessionLinkage::HasParent) => linkage = format!(" AND {has_parent}"),
+        Some(SessionLinkage::Unlinked) => linkage = format!(" AND NOT {has_children} AND NOT {has_parent}"),
+        Some(SessionLinkage::TopLevel) => linkage = format!(" AND NOT {folded} AND NOT {correlated} AND NOT {run_calls}"),
+        Some(SessionLinkage::ByRun) => {
+            folds = format!(" AND NOT {folded} AND NOT {correlated} AND NOT {run_calls}");
+            // The newest row of a run stands for it: `s` is not listed while the
+            // run has a newer one that is. That one is named `s` too, inside a
+            // subquery that knows the listed row as `me`, so it passes the very
+            // same text — every filter, the view, the folds: a run is never
+            // hidden behind a session this list does not show.
+            linkage = format!(
+                "{folds} AND NOT (s.run_id IS NOT NULL AND EXISTS (SELECT 1 \
+                   FROM (SELECT s.tenant_id, s.user_id, s.run_id, s.updated_at, s.session_id) me \
+                   JOIN sessions s ON s.tenant_id = me.tenant_id AND s.user_id = me.user_id AND s.run_id = me.run_id \
+                     AND (s.updated_at, s.session_id) > (me.updated_at, me.session_id) \
+                   WHERE true{own}{filters}{folds} OFFSET 0))",
+            );
+        }
         None => {}
     }
-    (bind_idx, post_filtered || query.linked.is_some())
+    PushedFilters { next: bind_idx, post_filtered: post_filtered || query.linked.is_some(), linkage, folds }
 }
 
 /// Bind [`push_session_filters`]' parameters, in its order.
@@ -1233,6 +1425,12 @@ fn bind_session_filters<'q, O>(
     }
     if let Some(workspace_ids) = scope.workspace_ids() {
         q = q.bind(workspace_ids);
+    }
+    if let Some(run_id) = query.run_id {
+        q = q.bind(run_id);
+    }
+    if let Some(user_id) = query.run_user_id {
+        q = q.bind(user_id);
     }
     q
 }

@@ -44,9 +44,8 @@
   import AppFilter from '#lib/components/filter/AppFilter.svelte';
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
-  import OutsideSandboxToggle from '#lib/components/filter/OutsideSandboxToggle.svelte';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
-  import { offeredBadgeFilter, type BadgeSurface } from '#lib/badges.js';
+  import { sentBadgeFilter, type BadgeSurface } from '#lib/badges.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
   import DiffPanel, { type DiffDetail } from '#lib/components/browse/DiffPanel.svelte';
   import { m } from '#lib/paraglide/messages.js';
@@ -133,8 +132,8 @@
   });
   /** The row kinds the badge filter's choices are narrowed to. */
   const badgeSurfaces = $derived<BadgeSurface[]>(filterKind === 'all' ? ['llm', 'mcp', 'web', 'a2a'] : [filterKind]);
-  /** The badge codes the list sends: those the picker shows ticked. */
-  const badgesSent = $derived(offeredBadgeFilter(filters.values.badges, badgeSurfaces).join(','));
+  /** The badge codes the list sends. */
+  const badgesSent = $derived(sentBadgeFilter(filters.values.badges, badgeSurfaces));
 
   usePeriodicLoad(async () => {
     try {
@@ -383,7 +382,6 @@
     </FilterField>
     <!-- Any of the picked badges, on every arm the kind lists. -->
     <BadgePicker bind:value={filters.values.badges} surfaces={badgeSurfaces} onchange={applyFilters} />
-    <OutsideSandboxToggle bind:value={filters.values.badges} onchange={applyFilters} />
     {#if !p.portal && options.keys.length > 0}
       <FilterField label={m.browse_filter_key()} class="min-w-40">
         <SelectInput bind:value={filters.values.key_id} onchange={applyFilters}>

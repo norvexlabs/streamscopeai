@@ -32,7 +32,7 @@ const LINK_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** The window a link from a request at `at` opens its run in: the days around
- *  it, within the 31 the runs list reads. */
+ *  it. */
 export function runLinkWindow(at: string): { start: string; end: string } {
   const t = Date.parse(at);
   return { start: new Date(t - LINK_DAYS * DAY_MS).toISOString(), end: new Date(t + LINK_DAYS * DAY_MS).toISOString() };

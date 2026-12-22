@@ -1197,9 +1197,9 @@ pub async fn list_web_calls_for_request(
     // identical row shape + ordering. No filter of its own: the parent filter
     // narrows to a single LLM turn's children, tenant-wide.
     let query = AuditQuery::default();
-    let rows =
-        list_audit_logs_web(db.conn(), &query, &AuditScope::tenant(None, None), limit, offset, Some(request_id)).await?;
-    Ok(Json(OffsetPage::from_overfetched(rows, limit, offset)))
+    list_audit_logs_web(db.conn(), &query, &AuditScope::tenant(None, None), limit, offset, Some(request_id))
+        .await
+        .map(Json)
 }
 
 #[utoipa::path(
@@ -1954,7 +1954,7 @@ pub async fn get_session_linked(
 }
 
 /// How a session sits in a cross-session relation.
-#[derive(Debug, Clone, Copy, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionLinkage {
     HasChildren,
@@ -1963,16 +1963,24 @@ pub enum SessionLinkage {
     /// Every session but a sub-agent whose parent is a row of the same list
     /// (the same filters, the parent's row on record and visible to the
     /// caller): the list as a tree's top level. A continuation stays a row.
+    /// The calls of an `ssai run` that name no conversation (a session with no
+    /// turn) are a row only when the run has no conversation on the list, or
+    /// when they carry an alert.
     TopLevel,
+    /// `top_level`, with one row per `ssai run`: its newest conversation, whose
+    /// `run_group` says what the run's sessions add up to. A run with one
+    /// conversation is that conversation's row. `run_id` and `run_user_id` with
+    /// `top_level` list what one run holds.
+    ByRun,
 }
 
 impl SessionLinkage {
-    /// Refuse `top_level` with a search term: whether a parent is a row of
-    /// the list would need the parent's own match, which the search lookup
-    /// does not state.
+    /// Refuse `top_level` and `by_run` with a search term: whether another
+    /// session is a row of the list would need that session's own match, which
+    /// the search lookup does not state.
     pub fn check_with_search(linked: Option<Self>, search: Option<&str>) -> Result<(), ApiError> {
-        if matches!(linked, Some(Self::TopLevel)) && search_text(search).is_some() {
-            return Err(ApiError::bad_request("linked=top_level cannot be combined with a search term")
+        if matches!(linked, Some(Self::TopLevel | Self::ByRun)) && search_text(search).is_some() {
+            return Err(ApiError::bad_request("linked=top_level and linked=by_run cannot be combined with a search term")
                 .code(super::ApiErrorCode::TopLevelUnsupportedWithSearch));
         }
         Ok(())
@@ -2103,6 +2111,10 @@ pub struct SessionListQuery {
     /// With `workspace_ids`: also include sessions carrying no workspace
     /// attribution at all. Ignored when `workspace_ids` is omitted.
     include_keyless: Option<bool>,
+    /// The `ssai run` a session's latest turn was sent from.
+    pub run_id: Option<Uuid>,
+    /// Whose run, with `run_id`: two people's runs can have the same id.
+    pub run_user_id: Option<Uuid>,
 }
 
 impl SessionListQuery {
@@ -2177,6 +2189,42 @@ pub struct LinkedCounts {
     pub sub_agent_alert: Option<streamscope_core::audit::AlertLevel>,
 }
 
+/// The `ssai run` a session belongs to: the one its latest turn was sent from.
+#[derive(Serialize, ToSchema, Clone, Debug, PartialEq, Eq)]
+pub struct SessionRun {
+    /// The id the developer's `ssai` gave the run: unique for one person, so a
+    /// run is named by this and the session's `user_id`.
+    pub run_id: Uuid,
+    /// The sandbox and the system, as the developer's `ssai` stated them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attestation: Option<streamscope_core::auth::provenance::RecordedAttestation>,
+}
+
+/// What the sessions of one run add up to, among those the list's filters keep
+/// and the caller may see. Each session counts whole, with its sub-agents.
+#[derive(Serialize, ToSchema, Clone, Debug)]
+pub struct RunGroup {
+    /// The rows the run opens into, at least 2: its conversations, and its calls
+    /// where they are a row.
+    pub session_count: i64,
+    /// Those that are conversations; 0 for a run that only used tools.
+    pub conversation_count: i64,
+    pub turn_count: i64,
+    pub total_tokens: i64,
+    /// `null` when its turns were booked in more than one accounting currency.
+    pub spend: Option<SpendTotal>,
+    pub first_timestamp: chrono::DateTime<chrono::Utc>,
+    pub last_timestamp: chrono::DateTime<chrono::Utc>,
+    /// The apps its sessions came from; empty when none was detected.
+    pub app_ids: Vec<String>,
+    pub workspace_names: Vec<String>,
+    /// The distinct badge codes of its sessions.
+    pub badge_codes: Vec<streamscope_core::audit::AuditBadgeCode>,
+    /// The most severe alert among its sessions the caller may see.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_level: Option<streamscope_core::audit::AlertLevel>,
+}
+
 /// Session summary for list view.
 // Decoded only inside the session store's row type, which fills `spend`.
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
@@ -2229,6 +2277,15 @@ pub struct SessionSummary {
     #[sqlx(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub links: Option<LinkedCounts>,
+    /// The run it belongs to; absent when its latest turn was sent outside one.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<SessionRun>,
+    /// With `linked=by_run`, on a row that stands for several sessions of its
+    /// run: what they add up to.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_group: Option<RunGroup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2247,7 +2304,7 @@ pub struct SessionSummary {
     params(SessionListQuery),
     responses(
         (status = 200, description = "Paginated session summaries", body = OffsetPage<SessionSummary>),
-        (status = 400, description = "`start` is not before `end`, a search term under 3 characters, `sort=alerts`, a sort by figure or `linked=top_level` with a search term, a sort by figure without a `start` within 31 days of its `end`, or an unknown or alert badge code", body = ApiErrorResponse),
+        (status = 400, description = "`start` is not before `end`, a search term under 3 characters, `sort=alerts`, a sort by figure, `linked=top_level` or `linked=by_run` with a search term, a sort by figure without a `start` within 31 days of its `end`, or an unknown or alert badge code", body = ApiErrorResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -4568,6 +4625,8 @@ mod tests {
         assert!(SessionSort::check_with_search(None, Some("x")).is_ok());
         // `top_level` alone, or with a blank term, is a tree; with a term, refused.
         assert!(SessionLinkage::check_with_search(Some(SessionLinkage::TopLevel), Some("x")).is_err());
+        assert!(SessionLinkage::check_with_search(Some(SessionLinkage::ByRun), Some("x")).is_err());
+        assert!(SessionLinkage::check_with_search(Some(SessionLinkage::ByRun), None).is_ok());
         assert!(SessionLinkage::check_with_search(Some(SessionLinkage::TopLevel), Some("  ")).is_ok());
         assert!(SessionLinkage::check_with_search(Some(SessionLinkage::TopLevel), None).is_ok());
         assert!(SessionLinkage::check_with_search(Some(SessionLinkage::Unlinked), Some("x")).is_ok());

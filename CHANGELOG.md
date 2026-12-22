@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.63]
+
+### Changed
+
+- **Sessions is one list again.** A run of `ssai run` with several conversations is one row, with their total turns,
+  tokens and cost. Click it to see them. A run with one conversation is simply that conversation, with the tag
+  **Sandboxed**. The separate **Runs** tab is gone. The portal has the same list.
+- **Session rows are easier to read.** The title comes first, then the alert, then one quiet line with the person, the
+  app, the workspace and the model. Turns, tokens, cost and last activity are in columns. An arrow opens a run, or
+  the sub-agents of a conversation. The name of the key is on the session's page.
+- **A run that only used tools is in Sessions too**, for example `Cursor run · tools only, no conversation`.
+- **Sessions opens much faster on a large organisation.** With 100,000 sessions in a month, sorting by cost takes about
+  0.3 seconds instead of up to 2, and a page far down the list about 0.1 seconds instead of 1.
+- **BREAKING (API):** `GET /api/v1/admin/runs`, `GET /api/v1/admin/runs/{run_id}/sessions` and their portal
+  equivalents are removed. Use `GET /api/v1/admin/sessions?linked=by_run`: a row that stands for several sessions
+  carries `run_group`, and `run_id` with `run_user_id` lists the sessions of one run. The number of requests and of
+  failed requests of a run is no longer returned: read them from `GET /api/v1/admin/audit?run_id=`.
+- **Audit Log opens much faster on a busy organisation** when it lists one kind of request, and so does **Requests** in
+  the portal. The statistics of **Transforms** and the usage of a workspace's members are faster too.
+- The **Outside the sandbox** button is gone from the filters of Audit Log and Sessions. Tick **Outside the sandbox** in
+  the **Badges** filter instead. Links that use it still work.
+- Conversations from before the upgrade show without the **Sandboxed** tag, each on its own row, until their next turn.
+
+### Fixed
+
+- A link to Audit Log or Sessions with a misspelled badge says that the badge does not exist. Before, it showed the whole
+  list, as if every row had the badge.
+- In the console, a link clicked just after typing in a filter opens. Before, the click could be lost.
+
 ## [2026.12.62]
 
 ### Added

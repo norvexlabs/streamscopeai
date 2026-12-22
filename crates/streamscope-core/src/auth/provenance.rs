@@ -99,6 +99,16 @@ pub struct RecordedProvenance {
 }
 
 impl Provenance {
+    /// The name a run's calls are correlated by when the client gave them no
+    /// session of its own (a modern MCP call, an A2A call), so they are recorded
+    /// as one session of the run. `None` outside a run.
+    pub fn run_session(self) -> Option<String> {
+        match self {
+            Self::Run(run) => Some(format!("run:{}", run.id)),
+            Self::NotAsked | Self::Unattested => None,
+        }
+    }
+
     pub fn record(self) -> Option<RecordedProvenance> {
         match self {
             Self::NotAsked => None,

@@ -143,6 +143,8 @@ export const ICON = {
    *  developer's sandbox, wherever one is named. */
   sandbox:
     'M3.5 9.5v8a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-8M2 9.5h3M19 9.5h3M3.5 16.5c3 0 4.5-5 8.5-5s5.5 5 8.5 5M12 11.5V3.5l4.5 2-4.5 2',
+  /** Down and to the right: a sub-agent, under the session that spawned it. */
+  subAgent: 'm16.49 12 3.75 3.75m0 0-3.75 3.75m3.75-3.75H3.74V4.499',
   /** [`sandbox`] struck through: a request from outside one. */
   sandboxOff:
     'M3.5 9.5v8a3 3 0 0 0 3 3h11M20.5 9.5v7M2 9.5h3M19 9.5h3M3.5 16.5c2.4 0 3.8-3.2 6-4.5M12 8V3.5l4.5 2-4.5 2M3 3l18 18',
@@ -290,6 +292,7 @@ export const ICON_TONE: Record<IconName, Tone> = {
   bag: 'neutral',
   policy: 'neutral',
   sandbox: 'info',
+  subAgent: 'neutral',
   sandboxOff: 'warning',
   cube: 'neutral',
   building: 'neutral',

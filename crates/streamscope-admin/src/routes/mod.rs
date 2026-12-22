@@ -50,7 +50,6 @@ pub mod portal_mcp_connections;
 pub mod portal_mcp_test;
 pub mod portal_pages;
 pub mod run_keys;
-pub mod runs;
 pub mod export;
 pub mod session_export;
 pub mod cli_dist;
@@ -922,7 +921,7 @@ pub enum ApiErrorCode {
     /// reference from a registry, or its memory or CPU limit is out of range.
     /// Append-only.
     SandboxDefaultImageInvalid,
-    /// `linked=top_level` with a search term: the search's matches are listed
+    /// `linked=top_level` or `linked=by_run` with a search term: the search's matches are listed
     /// as they are, so a match inside a sub-agent is never folded under a
     /// parent the search did not return. Append-only.
     TopLevelUnsupportedWithSearch,
@@ -1396,6 +1395,12 @@ impl<T: ToSchema> OffsetPage<T> {
             rows.truncate(limit as usize);
         }
         Self { items: rows, limit, offset, has_more, scan_cut: false }
+    }
+
+    /// The same page of other items.
+    pub fn map<U: ToSchema>(self, f: impl FnMut(T) -> U) -> OffsetPage<U> {
+        let Self { items, limit, offset, has_more, scan_cut } = self;
+        OffsetPage { items: items.into_iter().map(f).collect(), limit, offset, has_more, scan_cut }
     }
 
     /// The same page, saying whether its search stopped at the scan budget.
@@ -2761,8 +2766,6 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             get(audit::get_session_conversation),
         )
         .route("/sessions", get(audit::list_sessions))
-        .route("/runs", get(runs::list_runs))
-        .route("/runs/{run_id}/sessions", get(runs::list_run_sessions))
         .route(
             "/sessions/{session_id}/linked",
             get(audit::get_session_linked),
@@ -3352,7 +3355,6 @@ pub fn portal_sessions_router() -> Router<Arc<AdminState>> {
         .route("/sessions", get(portal::my_sessions))
         .route("/sessions/{id}/conversation", get(portal::my_session_conversation))
         .route("/sessions/{id}/linked", get(portal::my_session_linked))
-        .route("/runs/{run_id}/sessions", get(runs::my_run_sessions))
         .route("/sessions/{id}/export", session_export::portal_export_route())
         .route_layer(axum::middleware::from_fn(portal_pages::sessions_fence))
 }
@@ -3371,13 +3373,11 @@ pub fn portal_content_router() -> Router<Arc<AdminState>> {
         .route_layer(axum::middleware::from_fn(portal_pages::content_fence))
 }
 
-/// The Requests page's list, and the runs (figures of those requests, no
-/// content) — refused while `requests` is hidden for the caller; the list is
-/// answered without content while `sessions` is.
+/// The Requests page's list — refused while `requests` is hidden for the
+/// caller, and answered without content while `sessions` is.
 pub fn portal_requests_router() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/audit", get(portal::my_audit))
-        .route("/runs", get(runs::my_runs))
         .route_layer(axum::middleware::from_fn(portal_pages::requests_fence))
 }
 

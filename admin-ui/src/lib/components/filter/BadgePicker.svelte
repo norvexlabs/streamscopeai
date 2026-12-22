@@ -3,14 +3,14 @@
   // multi-select of badge codes, URL-bound by the page's `UrlFilters` as a
   // comma-separated value. A row matches when it carries ANY picked badge.
   // The choices are the codes the listed kinds can carry (`surfaces`), grouped
-  // by family; each says what it means. A value naming a code not offered
-  // here (unknown, an alert, one the listed kinds cannot carry) reads as the
-  // codes that are — the list sends the same (`offeredBadgeFilter`).
+  // by family; each says what it means. A code no badge has is shown as typed:
+  // the list sends it, and the server refuses it (`sentBadgeFilter`).
   import FilterField from '#lib/components/filter/FilterField.svelte';
   import {
     BADGE_REGISTRY,
     badgeFilterGroups,
     offeredBadgeFilter,
+    unknownBadgeFilter,
     type BadgeCode,
     type BadgeFamily,
     type BadgeSurface,
@@ -53,6 +53,7 @@
   };
 
   const selected = $derived(new Set(offeredBadgeFilter(value, surfaces)));
+  const unknown = $derived(unknownBadgeFilter(value));
   const groups = $derived.by(() => {
     const q = query.trim().toLowerCase();
     return badgeFilterGroups(surfaces)
@@ -67,6 +68,7 @@
 
   const label = $derived.by(() => {
     const picked = [...selected];
+    if (unknown.length > 0) return unknown.join(', ');
     if (picked.length === 0) return m.browse_filter_badges_any();
     if (picked.length === 1) return BADGE_REGISTRY[picked[0]].label;
     return m.browse_filter_badges_count({ count: picked.length });
@@ -98,7 +100,7 @@
     <div class="bp-panel">
       <div class="bp-actions">
         <input class="bp-search" type="search" bind:value={query} placeholder={m.browse_filter_badges_search()} aria-label={m.browse_filter_badges_search()} />
-        <button type="button" onclick={() => commit(new Set())} disabled={selected.size === 0}>{m.browse_filter_badges_clear()}</button>
+        <button type="button" onclick={() => commit(new Set())} disabled={selected.size === 0 && unknown.length === 0}>{m.browse_filter_badges_clear()}</button>
       </div>
       {#each groups as g (g.family)}
         <div class="bp-family">{FAMILY_LABEL[g.family]()}</div>

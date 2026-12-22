@@ -213,6 +213,18 @@ fn a_run_key_is_refused_on_the_pass_through_mount() {
     );
 }
 
+/// Only a run has a session of its own; two runs never share one.
+#[test]
+fn only_a_run_names_a_session_for_its_calls() {
+    let run = |id| Run { id, attestation: claims().attestation, assurance: Assurance::Asserted };
+    let (one, two) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let named = |id| Provenance::Run(run(id)).run_session();
+    assert_eq!(named(one), Some(format!("run:{one}")));
+    assert_ne!(named(one), named(two));
+    assert_eq!(Provenance::NotAsked.run_session(), None);
+    assert_eq!(Provenance::Unattested.run_session(), None);
+}
+
 #[test]
 fn the_record_names_the_run_the_sandbox_and_who_vouches() {
     assert_eq!(Provenance::NotAsked.record(), None);

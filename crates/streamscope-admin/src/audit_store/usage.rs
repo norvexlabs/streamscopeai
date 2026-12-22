@@ -265,7 +265,9 @@ pub(crate) struct WorkspaceMemberUsageRow {
 
 /// Each member of `workspace_id` with their traffic **in this workspace**
 /// only (the workspace stamped on the row), busiest first; `exclude_email`
-/// (the internal agent account) is left out.
+/// (the internal agent account) is left out. The traffic is summed per user
+/// before the members are joined: joined first, the workspace's requests are
+/// read again for each member.
 pub(crate) async fn workspace_member_usage(
     conn: &mut Scoped,
     workspace_id: Uuid,
@@ -273,16 +275,21 @@ pub(crate) async fn workspace_member_usage(
     exclude_email: &str,
 ) -> sqlx::Result<Vec<WorkspaceMemberUsageRow>> {
     let sql = format!(
-        r#"SELECT u.id AS user_id, u.email,
-                  COUNT(a.request_id)::bigint AS requests,
-                  COALESCE(SUM(a.prompt_tokens + a.completion_tokens), 0)::bigint AS tokens,
-                  {SPEND_TOTAL_COLUMNS}
+        r#"WITH used AS MATERIALIZED (
+               SELECT g.user_id, COUNT(*)::bigint AS requests,
+                      COALESCE(SUM(a.prompt_tokens + a.completion_tokens), 0)::bigint AS tokens,
+                      {SPEND_TOTAL_COLUMNS}
+               FROM {AUDIT_LOG_JOIN}
+               WHERE g.workspace_id = $1{window}
+               GROUP BY g.tenant_id, g.user_id
+           )
+           SELECT u.id AS user_id, u.email,
+                  COALESCE(used.requests, 0) AS requests, COALESCE(used.tokens, 0) AS tokens,
+                  COALESCE(used.amount, 0) AS amount, COALESCE(used.currency_count, 0) AS currency_count, used.currency
            FROM workspace_members m
            JOIN users u ON u.id = m.user_id
-           LEFT JOIN ({AUDIT_LOG_JOIN})
-             ON g.user_id = m.user_id AND g.workspace_id = m.workspace_id{window}
+           LEFT JOIN used ON used.user_id = m.user_id
            WHERE m.workspace_id = $1 AND u.email <> $4
-           GROUP BY u.tenant_id, u.id, u.email
            ORDER BY requests DESC, u.id"#,
         window = window_sql(AUDIT_LOG_WINDOW, 2, 3),
     );

@@ -742,11 +742,13 @@ impl Identity {
     }
 
     /// The session an audit row of this request is grouped under: the
-    /// conversation the client named, else its MCP session. Hashed with the
-    /// user, never the key — see `session_id_from_client`.
+    /// conversation the client named, else its MCP session, else the run it was
+    /// sent from (a modern call carries no MCP session). Hashed with the user,
+    /// never the key — see `session_id_from_client`.
     fn audit_session_id(&self, mcp_session_id: Option<&str>) -> Option<Uuid> {
-        let raw = self.conversation_id.as_deref().or(mcp_session_id)?;
-        Some(streamscope_core::proxy::content::session_id_from_client(raw, self.tenant_id, self.user_id))
+        let run = || self.user.provenance.run_session();
+        let raw = self.conversation_id.as_deref().or(mcp_session_id).map(str::to_string).or_else(run)?;
+        Some(streamscope_core::proxy::content::session_id_from_client(&raw, self.tenant_id, self.user_id))
     }
 
     /// The account, where it is not the user.

@@ -5,14 +5,18 @@
   // only where the profile of each session's workspace shows them — the
   // server masks them, and the alert filter matches only what it shows.
   //
-  // The list is a tree (`#lib/browse/sessionTree.js`): its rows are the top
-  // level, and a row's sub-agents badge loads them under it. A search, or a
-  // Linked choice, lists flat — each sub-agent then carries its parent chip.
-  import type { Snippet } from 'svelte';
-  import type { SessionSummary } from '#lib/api-types.js';
+  // The list is a tree (`#lib/browse/sessionTree.js`): one row per run of
+  // `ssai run`, or per conversation; opening a run lists its conversations, and
+  // opening a conversation its sub-agents. A search, an alert filter or a Linked
+  // choice lists flat — each sub-agent then carries its parent chip.
+  import type { RunGroup, SessionRun, SessionSummary } from '#lib/api-types.js';
   import type { BrowsePlane, SessionFilterQuery } from '#lib/browse/planes.js';
   import { ALERT_LEVELS, LINKAGE_CHOICES, oneOf } from '#lib/filter-values.js';
-  import { canExpand, EXPAND_LIMIT, listLinkage, nests, unlisted } from '#lib/browse/sessionTree.js';
+  import { aroundRun, aroundSession, canExpand, EXPAND_LIMIT, listLinkage, nests, runKey, unlisted, type Around } from '#lib/browse/sessionTree.js';
+  import { auditHref, sessionsHref } from '#lib/deeplinks.js';
+  import { runLinkWindow } from '#lib/runOrigin.js';
+  import { pageHidden } from '#lib/portalPages.svelte.js';
+  import { scopeHref } from '#lib/tenant.js';
   import { page } from '$app/state';
   import { toast } from '#lib/toast.svelte.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -25,6 +29,8 @@
   import Page from '#lib/components/page/Page.svelte';
   import PeriodSelector from '#lib/components/PeriodSelector.svelte';
   import SessionRow from '#lib/components/SessionRow.svelte';
+  import RunRow from '#lib/components/browse/RunRow.svelte';
+  import SessionListHead from '#lib/components/browse/SessionListHead.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
@@ -35,21 +41,18 @@
   import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import ScopeFilters from '#lib/components/browse/ScopeFilters.svelte';
-  import OutsideSandboxToggle from '#lib/components/filter/OutsideSandboxToggle.svelte';
   import BadgePicker from '#lib/components/filter/BadgePicker.svelte';
-  import { offeredBadgeFilter } from '#lib/badges.js';
+  import { sentBadgeFilter } from '#lib/badges.js';
   import { FIGURE_SORT_MAX_DAYS, figureSortFits } from '#lib/browse/sort.js';
   import { m } from '#lib/paraglide/messages.js';
 
   interface Props {
-    /** The page's tabs, above the filters. */
-    tabs: Snippet;
     plane: BrowsePlane;
     /** The heading, given the name of the team being viewed (portal only). */
     heading: (team: string | undefined) => { title: string; subtitle: string };
   }
 
-  let { plane, heading, tabs }: Props = $props();
+  let { plane, heading }: Props = $props();
 
   // The plane is fixed for the component's life.
   // svelte-ignore state_referenced_locally
@@ -58,8 +61,12 @@
   let sessions = $state<SessionSummary[]>([]);
   // Whether the rows shown are a tree's top level, as the last load asked.
   let nested = $state(false);
-  /** A row's sub-agents, once its badge was opened: `null` while they load. */
+  /** What an open row holds, by its key ([`keyOf`]): `null` while it loads. */
   let expanded = $state<Record<string, SessionSummary[] | null>>({});
+  /** The open runs that hold more sessions than were listed. */
+  let cut = $state<Record<string, boolean>>({});
+  /** A row's key: the run it stands for, else its session. */
+  const keyOf = (s: SessionSummary) => runKey(s) ?? s.session_id;
   let apps = $state<Map<string, { name?: string }>>(new Map());
   let loading = $state(true);
   // A refresh keeps what is shown; a filter or page change shows the skeleton.
@@ -91,9 +98,9 @@
     const v = oneOf(SORTS, filters.values.sort);
     return v && !unservable(v) ? v : undefined;
   });
-  /** The badge codes the list sends: those the picker shows ticked (a
+  /** The badge codes the list sends (a
    *  session's codes are its LLM turns'). */
-  const badgesSent = $derived(offeredBadgeFilter(filters.values.badges, ['llm']).join(','));
+  const badgesSent = $derived(sentBadgeFilter(filters.values.badges, ['llm']));
 
   // Each row opens in the workspace being viewed (portal).
   setPortalWorkspace(() => filters.values.workspace_id || undefined);
@@ -129,11 +136,16 @@
       alert_level: alertLevel,
       badges: badgesSent || undefined,
       sort: sortSent,
-      linked: listLinkage(oneOf(LINKAGE_CHOICES, v.linked), shortSearch ? undefined : v.search?.trim() || undefined, alertLevel),
+      run_id: v.run_id?.trim() || undefined,
+      linked: listLinkage(oneOf(LINKAGE_CHOICES, v.linked), shortSearch ? undefined : v.search?.trim() || undefined, alertLevel, v.run_id?.trim()),
       limit: pager.limit,
       offset: pager.offset,
     };
   }
+
+  // What the rows shown were asked with: a run opened under them, and its links,
+  // read it, never the filter boxes, whose text may not be applied yet.
+  let asked = $state.raw<{ q: SessionFilterQuery; scope: Record<string, string> }>({ q: {}, scope: {} });
 
   // Monotonic load token: only the latest load writes.
   let loadGen = 0;
@@ -143,9 +155,11 @@
     const gen = ++loadGen;
     try {
       const q = query();
-      const { data, error: err } = await p.listSessions(q, scope);
+      const askedScope = scope;
+      const { data, error: err } = await p.listSessions(q, askedScope);
       if (gen !== loadGen) return;
       nested = nests(q.linked);
+      if (!err) asked = { q, scope: askedScope };
       if (err) {
         toast.error(extractError(err));
         // A failed refresh keeps the list it showed.
@@ -154,8 +168,9 @@
         sessions = pager.absorbOffset(data);
         // A refresh keeps what is open and still shown, read again; a flat
         // list shows nothing under a row.
-        expanded = nested ? shownOpen() : {};
-        for (const id of Object.keys(expanded)) void loadChildren(id);
+        const open = nested ? shownOpen() : [];
+        expanded = Object.fromEntries(open.map((row) => [keyOf(row), expanded[keyOf(row)]]));
+        for (const row of open) void loadChildren(row);
       }
     } catch (e) {
       toast.error(extractError(e));
@@ -175,7 +190,12 @@
     if (e.key === 'Enter') void applyFilters();
   }
 
+  // One run, set by a request's Run link: its field shows only while it is set.
+  // svelte-ignore state_referenced_locally
+  let runShown = $state(!!filters.values.run_id);
+
   async function applyFilters() {
+    runShown = !!filters.values.run_id;
     pager.reset();
     await changeList();
   }
@@ -187,20 +207,20 @@
     await loadSessions();
   }
 
-  /** The open rows still on the list: a row of the page, or a sub-agent shown
-   *  under an open row that is. */
-  function shownOpen(): Record<string, SessionSummary[] | null> {
-    const kept: Record<string, SessionSummary[] | null> = {};
+  /** The open rows still on the list: a row of the page, or one shown under an
+   *  open row that is. */
+  function shownOpen(): SessionSummary[] {
+    const kept = new Map<string, SessionSummary>();
     const visit = (rows: SessionSummary[]) => {
       for (const row of rows) {
-        const id = row.session_id;
-        if (!(id in expanded) || id in kept) continue;
-        kept[id] = expanded[id];
-        visit(expanded[id] ?? []);
+        const key = keyOf(row);
+        if (!(key in expanded) || kept.has(key)) continue;
+        kept.set(key, row);
+        visit(expanded[key] ?? []);
       }
     };
     visit(sessions);
-    return kept;
+    return [...kept.values()];
   }
 
   // The latest read of each open row: an older answer arriving after a newer
@@ -208,37 +228,50 @@
   const childGen: Record<string, number> = {};
 
   async function toggle(session: SessionSummary) {
-    const id = session.session_id;
+    const id = keyOf(session);
     if (id in expanded) {
       // Closing a row closes what was open under it.
       const closed = new Set<string>();
       const close = (rowId: string) => {
         if (closed.has(rowId) || !(rowId in expanded)) return;
         closed.add(rowId);
-        for (const child of expanded[rowId] ?? []) close(child.session_id);
+        for (const child of expanded[rowId] ?? []) close(keyOf(child));
       };
       close(id);
       expanded = Object.fromEntries(Object.entries(expanded).filter(([k]) => !closed.has(k)));
       return;
     }
     expanded = { ...expanded, [id]: null };
-    await loadChildren(id);
+    await loadChildren(session);
   }
 
-  /** Read the sub-agents of an open row; a row closed meanwhile stays closed.
+  /** What `row` holds: a run's sessions under the list's own filters and
+   *  period, or a session's sub-agents. */
+  async function readHeld(row: SessionSummary): Promise<{ rows?: SessionSummary[]; more?: boolean; error?: unknown }> {
+    if (runKey(row)) {
+      const { data, error } = await p.listSessions(
+        { ...asked.q, linked: 'top_level', run_id: row.run?.run_id, run_user_id: row.user_id ?? undefined, limit: EXPAND_LIMIT, offset: 0 },
+        asked.scope,
+      );
+      return { rows: data?.items, more: data?.has_more, error };
+    }
+    const { data, error } = await p.linked(row.session_id, filters.values.workspace_id || undefined, { kind: 'sub_agent', limit: EXPAND_LIMIT });
+    return { rows: data?.children, error };
+  }
+
+  /** Read what an open row holds; a row closed meanwhile stays closed.
    *  A failed read closes a row that was opening, and keeps what a row already
    *  showed (a refresh), as the list does. */
-  async function loadChildren(id: string) {
+  async function loadChildren(row: SessionSummary) {
+    const id = keyOf(row);
     const gen = (childGen[id] = (childGen[id] ?? 0) + 1);
     let failure: unknown;
     try {
-      const { data, error: err } = await p.linked(id, filters.values.workspace_id || undefined, {
-        kind: 'sub_agent',
-        limit: EXPAND_LIMIT,
-      });
+      const { rows, more, error: err } = await readHeld(row);
       if (gen !== childGen[id] || !(id in expanded)) return; // superseded, or closed meanwhile
       if (!err) {
-        expanded = { ...expanded, [id]: data?.children ?? [] };
+        expanded = { ...expanded, [id]: rows ?? [] };
+        cut = { ...cut, [id]: more ?? false };
         return;
       }
       failure = err;
@@ -250,6 +283,28 @@
     const { [id]: _failed, ...rest } = expanded;
     expanded = rest;
   }
+
+  const slug = $derived(page.params.slug ?? '');
+  const INSET = 'ml-6 divide-y divide-(--border) border-l-2 border-l-(--border) bg-(--bg-secondary)';
+  const FOOT = 'block px-4 py-2 text-xs text-(--accent) hover:underline';
+
+  // A run and its person, in the scope its row was listed in.
+  function runLink(session: SessionSummary, run: SessionRun, span: { start: string; end: string }) {
+    return {
+      run_id: run.run_id,
+      ...span,
+      ...(p.portal
+        ? { workspace_id: asked.scope.workspace_id, user_email: userFilter ? session.user_email : undefined }
+        : { user_id: session.user_id, workspace_ids: asked.scope.workspace_ids }),
+    };
+  }
+  // Wider than the sessions listed: a request that made no session (a web call,
+  // a refused one) and a session the filters left out are the run's too.
+  const groupSpan = (g: RunGroup) => ({ start: runLinkWindow(g.first_timestamp).start, end: runLinkWindow(g.last_timestamp).end });
+  const requestsHref = (s: SessionSummary, run: SessionRun, span: { start: string; end: string }) =>
+    scopeHref(slug, page.url.pathname, auditHref({ ...runLink(s, run, span), kind: 'all' })); // drilldown-ok: a run is no dashboard figure; its id, span and scope are the row's own
+  const runHref = (s: SessionSummary, run: SessionRun, g: RunGroup) =>
+    scopeHref(slug, page.url.pathname, sessionsHref(runLink(s, run, groupSpan(g)))); // drilldown-ok: the rest of an opened row's own list, no figure
 
   async function clearFilters() {
     // The portal's Me/Team choice is not a filter: it stays.
@@ -266,7 +321,6 @@
 </script>
 
 <Page title={head.title} subtitle={head.subtitle}>
-  {@render tabs()}
   <!-- No Kind filter: a session is a conversation; its MCP and web calls show
        inside its turns. -->
   <FilterBar>
@@ -298,7 +352,6 @@
     </FilterField>
     <!-- The badges a session's LLM turns carried, any of them. -->
     <BadgePicker bind:value={filters.values.badges} surfaces={['llm']} onchange={applyFilters} />
-    <OutsideSandboxToggle bind:value={filters.values.badges} onchange={applyFilters} />
     <FilterField label={m.browse_sort()} class="min-w-32.5">
       <SelectInput
         bind:value={filters.values.sort}
@@ -310,6 +363,11 @@
         {/each}
       </SelectInput>
     </FilterField>
+    {#if runShown}
+      <FilterField label={m.browse_filter_run()} class="min-w-40">
+        <TextInput bind:value={filters.values.run_id} onkeydown={handleFilterKeydown} mono data-testid="filter-run" />
+      </FilterField>
+    {/if}
     <button
       onclick={clearFilters}
       class="px-3 py-1.5 border border-(--border) rounded-lg text-(--text-secondary) text-sm hover:text-(--text-primary) transition-colors"
@@ -326,9 +384,10 @@
       <Skeleton variant="row" count={8} height="3rem" />
     </div>
   {:else}
-    <div class="card overflow-hidden">
+    <div class="card @container overflow-hidden">
       <div class="divide-y divide-(--border)">
-        {#each sessions as session (session.session_id)}
+        {#if sessions.length > 0}<SessionListHead />{/if}
+        {#each sessions as session (keyOf(session))}
           {@render branch(session, 0)}
         {/each}
       </div>
@@ -345,39 +404,66 @@
   {/if}
 </Page>
 
-{#snippet branch(session: SessionSummary, depth: number)}
-  <SessionRow
-    {session}
-    selfScoped={p.portal && !userFilter}
-    appName={(id) => appName(apps, id)}
-    nested={depth > 0}
-    expand={canExpand(nested, depth, session.links?.sub_agents)
-      ? { open: session.session_id in expanded, toggle: () => void toggle(session) }
-      : undefined}
-    onbadge={filterByBadge}
-    filtered={badgesSent ? badgesSent.split(',') : []}
-  />
-  <!-- Only a row that offers the toggle shows its sub-agents: below the depth
-       cap a session open elsewhere (a link cycle) renders nothing more. -->
-  {#if canExpand(nested, depth, session.links?.sub_agents) && session.session_id in expanded}
-    {const children = $derived(expanded[session.session_id])}
-    <div class="ml-6 border-l-2 border-l-(--accent)/40 bg-(--bg-secondary) divide-y divide-(--border) border-t border-t-(--border)">
-      {#if children === null}
-        <p class="px-6 py-2 text-xs text-(--text-secondary)">{m.browse_subagents_loading()}</p>
-      {:else}
-        {const more = $derived(unlisted(session.links?.sub_agents, children.length))}
-        {#each children as child (child.session_id)}
-          {@render branch(child, depth + 1)}
+{#snippet branch(session: SessionSummary, depth: number, around: Around | undefined = undefined)}
+  {const key = $derived(keyOf(session))}
+  {const expand = $derived({ open: key in expanded, toggle: () => void toggle(session) })}
+  {const row = $derived({
+    session,
+    selfScoped: p.portal && !userFilter,
+    appName: (id: string | null) => appName(apps, id),
+    onbadge: filterByBadge,
+    filtered: badgesSent ? badgesSent.split(',') : [],
+  })}
+  {#if session.run && session.run_group}
+    <RunRow {...row} run={session.run} group={session.run_group} {expand} />
+    {#if expand.open}{@render held(session, session.run, session.run_group)}{/if}
+  {:else}
+    <!-- Only a row that offers the toggle shows its sub-agents: below the depth
+         cap a session open elsewhere (a link cycle) renders nothing more. -->
+    {const opens = $derived(canExpand(nested, depth, session.links?.sub_agents))}
+    <!-- A run of one conversation: its calls may have been sent after the last turn. -->
+    {const runRequests = $derived(session.run && !pageHidden('requests', page.data)
+      ? requestsHref(session, session.run, runLinkWindow(session.last_timestamp)) : undefined)}
+    <SessionRow {...row} {around} {runRequests} expand={opens ? expand : undefined} />
+    {#if opens && expand.open}
+      {const children = $derived(expanded[key])}
+      {const more = $derived(unlisted(session.links?.sub_agents, children?.length ?? 0))}
+      <div class={INSET}>
+        {#if !children}{@render opening()}{/if}
+        {#each children ?? [] as child (child.session_id)}
+          {@render branch(child, depth + 1, aroundSession(session))}
         {/each}
         {#if more > 0}
-          <a
-            href={sessionHref(page.params.slug ?? '', page.url.pathname, session.session_id, filters.values.workspace_id || undefined)}
-            class="block px-6 py-2 text-xs text-(--accent) hover:underline"
-          >
+          <a href={sessionHref(slug, page.url.pathname, session.session_id, filters.values.workspace_id || undefined)} class={FOOT}>
             {m.browse_subagents_more({ count: more })}
           </a>
         {/if}
-      {/if}
-    </div>
+      </div>
+    {/if}
   {/if}
+{/snippet}
+
+{#snippet opening()}
+  <p class="px-4 py-2 text-xs text-(--text-secondary)">{m.browse_opening()}</p>
+{/snippet}
+
+<!-- What an open run holds, and the way to its requests. -->
+{#snippet held(session: SessionSummary, run: SessionRun, group: RunGroup)}
+  {const rows = $derived(expanded[keyOf(session)])}
+  <div class={INSET}>
+    {#if !rows}{@render opening()}{/if}
+    {#each rows ?? [] as child (child.session_id)}
+      {@render branch(child, 1, aroundRun(group))}
+    {/each}
+    {#if rows}
+      <div class="flex flex-wrap gap-x-6">
+        {#if cut[keyOf(session)]}
+          <a href={runHref(session, run, group)} class={FOOT}>{m.session_run_more()}</a>
+        {/if}
+        {#if !pageHidden('requests', page.data)}
+          <a href={requestsHref(session, run, groupSpan(group))} class={FOOT}>{m.session_run_requests()} &rarr;</a>
+        {/if}
+      </div>
+    {/if}
+  </div>
 {/snippet}

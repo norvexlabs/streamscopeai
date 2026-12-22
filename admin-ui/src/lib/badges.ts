@@ -228,16 +228,29 @@ export function badgeFilterGroups(
 }
 
 /** The codes of a `badges` filter value that the badge filter offers for rows
- *  of `surfaces`: what the picker shows ticked and what a list sends — a code
- *  the kind cannot carry, an alert or an unknown code is neither. */
+ *  of `surfaces`: what the picker shows ticked. */
 export function offeredBadgeFilter(value: string | undefined, surfaces: readonly BadgeSurface[]): BadgeCode[] {
   const offered = new Set(badgeFilterGroups(surfaces).flatMap((g) => g.codes));
   return parseBadgeFilter(value).filter((c) => offered.has(c));
 }
 
+/** The codes of a `badges` filter value that no list can be filtered by: a
+ *  misspelled or stale one, or an alert. */
+export function unknownBadgeFilter(value: string | undefined): string[] {
+  const known = new Set<string>(parseBadgeFilter(value));
+  return [...new Set((value ?? '').split(',').map((c) => c.trim()))].filter((c) => c !== '' && !known.has(c));
+}
+
+/** What a list of `surfaces` sends for a `badges` filter value: the offered
+ *  codes, and the unknown ones too, for the server to refuse by name — dropped,
+ *  they would list everything as if it matched. A known code these kinds cannot
+ *  carry is left out: it was picked for another kind. */
+export function sentBadgeFilter(value: string | undefined, surfaces: readonly BadgeSurface[]): string {
+  return [...offeredBadgeFilter(value, surfaces), ...unknownBadgeFilter(value)].join(',');
+}
+
 /** A `badges` filter value (comma-separated codes) as the known codes it
- *  names, in order, once each — a stale or hand-typed unknown code is
- *  dropped here rather than refused by the server. */
+ *  names, in order, once each. */
 export function parseBadgeFilter(value: string | undefined): BadgeCode[] {
   const seen = new Set<BadgeCode>();
   for (const raw of (value ?? '').split(',')) {
@@ -245,12 +258,6 @@ export function parseBadgeFilter(value: string | undefined): BadgeCode[] {
     if (Object.hasOwn(BADGE_REGISTRY, c) && BADGE_REGISTRY[c as BadgeCode].family !== 'alert') seen.add(c as BadgeCode);
   }
   return [...seen];
-}
-
-/** A `badges` filter value with `code` added, or taken off where it was set. */
-export function toggleBadgeFilter(value: string | undefined, code: BadgeCode): string {
-  const codes = parseBadgeFilter(value);
-  return (codes.includes(code) ? codes.filter((c) => c !== code) : [...codes, code]).join(',');
 }
 
 /** Collapse badges to one per code, preserving first-seen order. Several audit

@@ -7,7 +7,7 @@ import {
 	needsAttention,
 	offeredBadgeFilter,
 	parseBadgeFilter,
-	toggleBadgeFilter,
+	sentBadgeFilter,
 	turnScopedBadges,
 	type AuditBadge,
 	type BadgeCode,
@@ -135,7 +135,7 @@ describe('parseBadgeFilter', () => {
 		expect(parseBadgeFilter(undefined)).toEqual([]);
 	});
 
-	it('drops what the filter never sends: an unknown code, an alert, a prototype key', () => {
+	it('leaves out what is no filterable code: an unknown code, an alert, a prototype key', () => {
 		expect(parseBadgeFilter('nope,session_alert,agent_alert,constructor,toString,__proto__,tool_loop')).toEqual(['tool_loop']);
 	});
 
@@ -211,11 +211,16 @@ describe('guardrail_error tooltip', () => {
 	});
 });
 
-describe('toggleBadgeFilter', () => {
-	it('sets and clears its own code and keeps the others', () => {
-		expect(toggleBadgeFilter('', 'unattested')).toBe('unattested');
-		expect(toggleBadgeFilter('guardrail', 'unattested')).toBe('guardrail,unattested');
-		expect(toggleBadgeFilter('guardrail,unattested', 'unattested')).toBe('guardrail');
-		expect(toggleBadgeFilter('unattested', 'unattested')).toBe('');
+describe('sentBadgeFilter', () => {
+	it('sends a code no badge has, for the server to refuse, never nothing', () => {
+		expect(sentBadgeFilter('unatested', ['llm'])).toBe('unatested');
+		expect(sentBadgeFilter(' nope, guardrail,nope,,constructor', ['llm'])).toBe('guardrail,nope,constructor');
+		expect(sentBadgeFilter('session_alert', ['llm'])).toBe('session_alert');
+	});
+
+	it('leaves out a known code the listed kinds cannot carry', () => {
+		expect(sentBadgeFilter('cache_hit,mcp_rpc_error', ['mcp'])).toBe('mcp_rpc_error');
+		expect(sentBadgeFilter('cache_hit', ['mcp'])).toBe('');
+		expect(sentBadgeFilter('', ['llm'])).toBe('');
 	});
 });

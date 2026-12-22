@@ -69,7 +69,7 @@ export function auditHref(params: Partial<Record<AuditLinkKey, string | null>>):
  *  come from `PERIOD_FILTER_KEYS`. */
 export const SESSIONS_FILTER_KEYS = [
   'user_email', 'user_id', 'workspace_ids', 'app_id', 'model', 'search', 'alert_level', 'linked',
-  'badges', 'sort',
+  'badges', 'sort', 'run_id',
 ] as const;
 
 export type SessionsFilterKey = (typeof SESSIONS_FILTER_KEYS)[number];
@@ -81,21 +81,6 @@ export function sessionsHref(
   params: Partial<Record<SessionsFilterKey | PeriodLinkKey | 'workspace_id', string | null>>,
 ): string {
   return buildHref('/sessions', params);
-}
-
-// ── /sessions?tab=runs ────────────────────────────────────────────────────────
-
-/** Filter keys the Runs tab of the /sessions page reads from the URL. Those it
- *  shares with the Sessions tab follow the viewer from one to the other. */
-export const RUNS_FILTER_KEYS = ['user_email', 'user_id', 'workspace_ids', 'app_id', 'run_id'] as const;
-
-type RunsFilterKey = (typeof RUNS_FILTER_KEYS)[number];
-
-/** Build a tenant-relative link to the Runs tab. `workspace_id` is the portal's. */
-export function runsHref(
-  params: Partial<Record<RunsFilterKey | PeriodLinkKey | 'workspace_id', string | null>>,
-): string {
-  return buildHref('/sessions', { tab: 'runs', ...params });
 }
 
 // ── /tool-calls ─────────────────────────────────────────────────────────────

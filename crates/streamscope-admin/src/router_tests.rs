@@ -130,8 +130,6 @@ async fn unauthenticated_requests_are_rejected_before_any_handler() {
         ("GET", "/api/v1/portal/auth/me"),
         ("GET", "/api/v1/portal/sessions"),
         ("GET", "/api/v1/portal/audit"),
-        ("GET", "/api/v1/admin/runs"),
-        ("GET", "/api/v1/portal/runs"),
         ("GET", "/api/v1/portal/audit/00000000-0000-0000-0000-000000000000"),
         (
             "GET",

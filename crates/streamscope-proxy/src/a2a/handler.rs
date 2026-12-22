@@ -235,9 +235,11 @@ pub async fn a2a_handler(
     let session_id = headers
         .get("x-session-id")
         .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| identity.user.provenance.run_session())
         .map(|raw| {
             streamscope_core::proxy::content::session_id_from_client(
-                raw,
+                &raw,
                 identity.tenant_id,
                 identity.user_id,
             )

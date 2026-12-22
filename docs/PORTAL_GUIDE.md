@@ -1177,11 +1177,12 @@ tokens, cost and status, and you cannot open a request.
     period of 31 days at most.
 - **Sessions** shows each session's attention badges (click one to filter by it). It filters and
   sorts as the console does: by badge, and by the most turns, cost or tokens.
-- **Runs**, the second tab of Sessions, has one row for each `ssai run`: the tool, the sandbox, the
-  number of requests and the cost. Click a row to see its sessions, or **View requests** to see its
-  requests. A run is listed when your workspace asks for the sandbox and the tool has sent a request.
-  **Outside the sandbox** opens the requests you sent without one.
-  The tab is not there when your administrator hides the Requests page.
+- **A run of `ssai run` with several conversations is one row** of Sessions, for example
+  `Claude Code run · 3 conversations`, with their total cost. Click it to see them, then **View the
+  run's requests** to see everything the run sent (this link is not there when your administrator hides
+  the Requests page). A conversation from a run has the tag **Sandboxed**. The gateway knows your runs
+  only when your workspace asks for the sandbox. To list what you sent without one, tick **Outside the
+  sandbox** in the **Badges** filter.
 - **A session** opens in the same conversation viewer as the console, with its linked parent and
   child sessions, the web calls a turn made, and the before-and-after view of a changed message.
 - Every field the console shows is shown, including the provider server and address that answered a
