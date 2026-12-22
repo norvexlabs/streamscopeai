@@ -169,9 +169,10 @@ pub async fn resolve_user_bearer(
         return decrypt_access_token(&cred);
     }
 
-    // Single-flight: serialize concurrent refreshes for the same triple.
+    // Single-flight: serialize concurrent refreshes for the same triple. Waited
+    // for here, so a caller that leaves also leaves the queue.
     let lock = state.refresh_lock_for(tenant_id, user_id, upstream.id);
-    let _guard = lock.lock().await;
+    let guard = lock.lock_owned().await;
 
     // Re-check after acquiring the lock — another task may have refreshed
     // already and recorded the rotation in the overlay.
@@ -182,9 +183,28 @@ pub async fn resolve_user_bearer(
         return decrypt_access_token(&cred);
     }
 
-    // Refresh.
+    // On a task of its own: the provider may replace the refresh token before it
+    // answers, so a caller that stops waiting (a deadline, a client that left)
+    // must not stop the new one from being kept.
+    let renewal = renew_user_bearer(state.clone(), upstream.clone(), cred, rotation_sink.cloned(), guard);
+    tokio::spawn(renewal).await.unwrap_or_else(|e| {
+        tracing::error!(upstream = %upstream.id, "MCP: renewing a user's sign-in ended early: {e}");
+        Err(UpstreamError::UserOauthRefreshFailed("the renewal ended early".into()))
+    })
+}
+
+/// Exchange `cred`'s refresh token and keep what the provider answers. Holds the
+/// single-flight lock until then.
+async fn renew_user_bearer(
+    state: Arc<OauthState>,
+    upstream: McpUpstreamServer,
+    cred: McpUserCredential,
+    rotation_sink: Option<Arc<dyn RotationSink>>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<String, UpstreamError> {
+    let (tenant_id, user_id) = (cred.tenant_id, cred.user_id);
     let refresh_token = decrypt_refresh_token(&cred)?;
-    let refreshed = call_token_endpoint(upstream, &refresh_token).await?;
+    let refreshed = call_token_endpoint(&upstream, &refresh_token).await?;
 
     let key = streamscope_core::crypto::get_encryption_key()
         .ok_or(UpstreamError::CredentialUnavailable)?;
@@ -346,7 +366,10 @@ async fn call_token_endpoint(
     // prompts the user to reconnect. Retrying cannot help.
     let to_upstream_error = |e| match e {
         oauth_client::UpstreamTokenError::InvalidGrant => UpstreamError::UserCredentialExpired,
-        oauth_client::UpstreamTokenError::Failed(msg) => UpstreamError::UserOauthRefreshFailed(msg),
+        oauth_client::UpstreamTokenError::Failed(msg) => {
+            tracing::warn!(upstream = %upstream.id, "MCP: a user's sign-in could not be renewed: {msg}");
+            UpstreamError::UserOauthRefreshFailed(msg)
+        }
     };
 
     let response = request

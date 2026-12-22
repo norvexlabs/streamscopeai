@@ -638,6 +638,7 @@ pub(crate) const ADMIN_ACTION_OVERRIDES: &[(Method, &str, &str)] = &[
     (Method::POST, "/workspaces/{id}/providers", "workspaces.grant_provider"),
     (Method::DELETE, "/workspaces/{id}/providers/{provider_id}", "workspaces.revoke_provider"),
     (Method::POST, "/workspaces/{id}/mcp-servers", "workspaces.grant_mcp_access"),
+    (Method::PATCH, "/workspaces/{id}/mcp-servers/{server_id}", "workspaces.update_mcp_access"),
     (Method::DELETE, "/workspaces/{id}/mcp-servers/{server_id}", "workspaces.revoke_mcp_access"),
     (Method::POST, "/workspaces/{id}/mcp-local-servers", "workspaces.grant_mcp_local_access"),
     (Method::DELETE, "/workspaces/{id}/mcp-local-servers/{server_id}", "workspaces.revoke_mcp_local_access"),

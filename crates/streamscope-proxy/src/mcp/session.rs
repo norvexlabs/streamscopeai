@@ -127,7 +127,7 @@ impl TenantKeyed for (Uuid, Uuid) {
     }
 }
 
-impl TenantKeyed for (Uuid, Uuid, Uuid, bool) {
+impl TenantKeyed for (Uuid, Uuid, Uuid, Leg) {
     fn tenant(&self) -> Uuid {
         self.0
     }
@@ -334,7 +334,7 @@ pub struct McpSessionMap {
     /// under another one misses, and the next handshake replaces the entry —
     /// one entry per `(tenant, user, upstream, era)`, never a caller riding a
     /// session another credential opened.
-    upstream_handshakes: Held<(Uuid, Uuid, Uuid, bool), (UpstreamHandshake, u64)>,
+    upstream_handshakes: Held<(Uuid, Uuid, Uuid, Leg), (UpstreamHandshake, u64)>,
     /// Which protocol eras each upstream implements. Key is `(tenant_id,
     /// upstream_server_id)` — **not** the user.
     ///
@@ -374,6 +374,41 @@ struct UpstreamEraEntry {
     resolved_at: Instant,
 }
 
+/// What the gateway said it can be asked when it opened a legacy upstream's
+/// session. An upstream acts on it for the whole session, so two declarations
+/// are two sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Declared {
+    /// Every question: the client can be handed one.
+    #[default]
+    Questions,
+    /// Sampling only, which the gateway answers itself.
+    Sampling,
+    Nothing,
+}
+
+/// One of the connections the gateway holds with an upstream for a user, side
+/// by side: the modern one, and a legacy session per [`Declared`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Leg {
+    modern: bool,
+    declared: Declared,
+}
+
+impl Leg {
+    /// A modern upstream is told per request, so its one connection serves all.
+    pub fn new(era: UpstreamEra, declared: Declared) -> Self {
+        let modern = era.is_modern();
+        Self { modern, declared: if modern { Declared::default() } else { declared } }
+    }
+}
+
+impl From<UpstreamEra> for Leg {
+    fn from(era: UpstreamEra) -> Self {
+        Self::new(era, Declared::default())
+    }
+}
+
 /// What the gateway learned when it opened an upstream connection on its own
 /// behalf.
 #[derive(Debug, Clone)]
@@ -401,6 +436,8 @@ pub struct UpstreamHandshake {
     /// on using that server. `server/discover` concatenates these so a modern
     /// client gets the same guidance a legacy client reads off `initialize`.
     pub instructions: Option<String>,
+    /// What this session was opened with ([`Self::declaring`]).
+    pub declared: Declared,
     established_at: Instant,
 }
 
@@ -420,8 +457,14 @@ impl UpstreamHandshake {
             capabilities,
             protocol_version,
             instructions,
+            declared: Declared::default(),
             established_at: Instant::now(),
         }
+    }
+
+    pub fn declaring(mut self, declared: Declared) -> Self {
+        self.declared = declared;
+        self
     }
 
     /// Record what `server/discover` told us about a **modern** upstream.
@@ -439,6 +482,7 @@ impl UpstreamHandshake {
             capabilities,
             protocol_version: crate::mcp::modern::MODERN_PROTOCOL_VERSION.to_string(),
             instructions,
+            declared: Declared::default(),
             established_at: Instant::now(),
         }
     }
@@ -823,9 +867,9 @@ impl McpSessionMap {
         user_id: Uuid,
         upstream_id: Uuid,
         inputs: u64,
-        era: UpstreamEra,
+        leg: impl Into<Leg>,
     ) -> Option<UpstreamHandshake> {
-        let key = (tenant_id, user_id, upstream_id, era.is_modern());
+        let key = (tenant_id, user_id, upstream_id, leg.into());
         let (stale, same_inputs) =
             self.upstream_handshakes.with(&key, |e| (e.0.established_at.elapsed() > idle_ttl(), e.1 == inputs))?;
         if stale {
@@ -850,9 +894,9 @@ impl McpSessionMap {
         inputs: u64,
         handshake: UpstreamHandshake,
     ) -> UpstreamHandshake {
-        // The era comes off the handshake itself, so a caller cannot file a
+        // The leg comes off the handshake itself, so a caller cannot file a
         // modern connection under the legacy slot.
-        let key = (tenant_id, user_id, upstream_id, handshake.era.is_modern());
+        let key = (tenant_id, user_id, upstream_id, Leg::new(handshake.era, handshake.declared));
         let weight = handshake_weight(&handshake);
         if self.refuses(CappedMap::UpstreamHandshakes, &self.upstream_handshakes, &key, weight) {
             // Dropping the write costs a re-handshake on the next request,
@@ -877,10 +921,10 @@ impl McpSessionMap {
         tenant_id: Uuid,
         user_id: Uuid,
         upstream_id: Uuid,
-        era: UpstreamEra,
+        leg: impl Into<Leg>,
     ) {
         self.upstream_handshakes
-            .remove(&(tenant_id, user_id, upstream_id, era.is_modern()));
+            .remove(&(tenant_id, user_id, upstream_id, leg.into()));
     }
 
     /// Test-only — current entry count.
@@ -995,6 +1039,28 @@ mod tests {
         m.forget_handshake(tenant, user, upstream, UpstreamEra::Legacy);
         assert!(m.handshake(tenant, user, upstream, 0, UpstreamEra::Legacy).is_none());
         assert_eq!(m.handshake_len(), 0);
+    }
+
+    /// Neither replaces the other: a search and a call that declare differently
+    /// would open a session each time.
+    #[test]
+    fn sessions_that_declare_differently_are_held_side_by_side() {
+        let m = McpSessionMap::new();
+        let (t, user, up) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let open = |sid: &str, d| {
+            UpstreamHandshake::legacy(Some(sid.into()), serde_json::json!({}), "2025-11-25".into(), None).declaring(d)
+        };
+        let all = [Declared::Questions, Declared::Sampling, Declared::Nothing];
+        for d in all {
+            m.set_handshake(t, user, up, 0, open(&format!("{d:?}"), d));
+        }
+        let held = |d| m.handshake(t, user, up, 0, Leg::new(UpstreamEra::Legacy, d)).and_then(|h| h.session_id);
+        for d in all {
+            assert_eq!(held(d), Some(format!("{d:?}")));
+        }
+        m.forget_handshake(t, user, up, Leg::new(UpstreamEra::Legacy, Declared::Nothing));
+        assert_eq!((held(Declared::Nothing), held(Declared::Questions).is_some()), (None, true));
+        assert_eq!(Leg::new(UpstreamEra::Modern, Declared::Nothing), UpstreamEra::Modern.into());
     }
 
     #[test]

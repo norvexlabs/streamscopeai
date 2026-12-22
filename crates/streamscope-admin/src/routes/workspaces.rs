@@ -21,6 +21,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{ActionResponse, ApiError, ApiErrorCode, ApiErrorResponse, OffsetPage, PageQuery};
+use super::mcp_merged::McpAccessMode;
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::middleware::AuditDiffSink;
 use streamscope_core::config::loop_guard::LoopGuardSettings;
@@ -345,11 +346,21 @@ pub struct WorkspaceMcpServer {
     pub name: String,
     pub description: Option<String>,
     pub enabled: bool,
+    /// Whether the server accepts OAuth sign-in. One that does not is reached
+    /// through the merged connection with a gateway key only.
+    pub oauth_enabled: bool,
+    /// How the workspace's clients reach the server.
+    pub mode: McpAccessMode,
 }
 
 #[derive(Deserialize, ToSchema)]
 pub struct AddMcpServerRequest {
     pub virtual_server_id: Uuid,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateMcpServerRequest {
+    pub mode: McpAccessMode,
 }
 
 /// A local MCP server granted to a workspace.
@@ -646,7 +657,8 @@ pub async fn list_workspaces(
         "SELECT w.id, w.name, w.description, w.role, \
             (SELECT COUNT(*) FROM workspace_members m WHERE m.workspace_id = w.id) AS member_count, \
             (SELECT COUNT(*) FROM workspace_downstream_access a WHERE a.workspace_id = w.id) AS provider_count, \
-            (SELECT COUNT(*) FROM workspace_mcp_access x WHERE x.workspace_id = w.id) AS mcp_server_count, \
+            (SELECT COUNT(*) FROM workspace_mcp_access x JOIN mcp_virtual_servers v ON v.id = x.virtual_server_id \
+              WHERE x.workspace_id = w.id AND v.workspace_id IS NULL) AS mcp_server_count, \
             w.created_at \
          FROM workspaces w \
          ORDER BY (w.role = 'default') DESC, (w.role = 'agent') DESC, (w.role = 'inline') DESC, w.name ASC \
@@ -1751,8 +1763,9 @@ async fn fetch_mcp_servers(
 ) -> Result<Vec<WorkspaceMcpServer>, ApiError> {
     // Every workspace — the Default included — shows the MCP servers in its
     // explicit allowlist.
-    let sql = "SELECT vs.id, vs.slug, vs.name, vs.description, vs.enabled FROM mcp_virtual_servers vs \
+    let sql = "SELECT vs.id, vs.slug, vs.name, vs.description, vs.enabled, vs.oauth_enabled, a.mode FROM mcp_virtual_servers vs \
          JOIN workspace_mcp_access a ON a.virtual_server_id = vs.id AND a.workspace_id = $1 \
+         WHERE vs.workspace_id IS NULL \
          ORDER BY vs.name ASC LIMIT $2 OFFSET $3";
     sqlx::query_as::<_, WorkspaceMcpServer>(sql)
         .bind(id)
@@ -1812,7 +1825,7 @@ pub async fn add_mcp_server(
     let tenant_id = db.tenant_uuid();
     // FK validation bypasses RLS — confirm the virtual server is in this tenant
     // (RLS-scoped SELECT) before inserting, else a cross-tenant id would take.
-    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM mcp_virtual_servers WHERE id = $1")
+    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM mcp_virtual_servers WHERE id = $1 AND workspace_id IS NULL")
         .bind(req.virtual_server_id)
         .fetch_optional(db.conn())
         .await
@@ -1847,6 +1860,49 @@ pub async fn add_mcp_server(
 }
 
 #[utoipa::path(
+    patch,
+    path = "/api/v1/admin/workspaces/{id}/mcp-servers/{server_id}",
+    tag = "Workspaces",
+    params(
+        ("id" = Uuid, Path, description = "Workspace id"),
+        ("server_id" = Uuid, Path, description = "Virtual server id"),
+    ),
+    request_body = UpdateMcpServerRequest,
+    responses(
+        (status = 200, description = "How the workspace reaches the server changed", body = ActionResponse),
+        (status = 400, description = "Invalid", body = ApiErrorResponse),
+        (status = 404, description = "The workspace has no grant on the server", body = ApiErrorResponse),
+        (status = 409, description = "The server reads a header from the client", body = ApiErrorResponse),
+        (status = 500, description = "Internal server error", body = ApiErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn update_mcp_server(
+    mut db: TenantConn,
+    Path((id, server_id)): Path<(Uuid, Uuid)>,
+    axum::Extension(audit_sink): axum::Extension<AuditDiffSink>,
+    Json(req): Json<UpdateMcpServerRequest>,
+) -> Result<Json<ActionResponse>, ApiError> {
+    workspace_role(&mut db, id).await?;
+    let failed = |e: sqlx::Error| {
+        tracing::error!("update workspace mcp server: {e}");
+        ApiError::internal("failed to change how the MCP server is reached")
+    };
+    let tenant_id = db.tenant_uuid();
+    let mut tx = db.conn().begin().await.map_err(failed)?;
+    // Refused = nothing committed, the merged connection included.
+    let before = super::mcp_merged::set_mode(&mut tx, tenant_id, id, server_id, req.mode)
+        .await?
+        .ok_or_else(|| ApiError::not_found("MCP server not found", ApiErrorCode::McpVirtualServerNotFound))?;
+    tx.commit().await.map_err(failed)?;
+    let row = |mode: McpAccessMode| {
+        serde_json::json!({ "workspace_id": id, "virtual_server_id": server_id, "mode": mode })
+    };
+    audit_sink.set(row(before), row(req.mode));
+    Ok(Json(ActionResponse::ok().with_message("MCP server updated")))
+}
+
+#[utoipa::path(
     delete,
     path = "/api/v1/admin/workspaces/{id}/mcp-servers/{server_id}",
     tag = "Workspaces",
@@ -1873,7 +1929,8 @@ pub async fn remove_mcp_server(
     };
     let tenant_id = db.tenant_uuid();
     let mut tx = db.conn().begin().await.map_err(failed)?;
-    sqlx::query("DELETE FROM workspace_mcp_access WHERE workspace_id = $1 AND virtual_server_id = $2")
+    sqlx::query("DELETE FROM workspace_mcp_access WHERE workspace_id = $1 AND virtual_server_id = $2 \
+                 AND virtual_server_id NOT IN (SELECT id FROM mcp_virtual_servers WHERE workspace_id IS NOT NULL)")
         .bind(id)
         .bind(server_id)
         .execute(&mut *tx)
@@ -2990,7 +3047,7 @@ pub fn workspaces_router() -> axum::Router<Arc<AdminState>> {
         .route("/{id}/providers", get(list_workspace_providers).post(add_provider))
         .route("/{id}/providers/{provider_id}", delete(remove_provider))
         .route("/{id}/mcp-servers", get(list_workspace_mcp_servers).post(add_mcp_server))
-        .route("/{id}/mcp-servers/{server_id}", delete(remove_mcp_server))
+        .route("/{id}/mcp-servers/{server_id}", axum::routing::patch(update_mcp_server).delete(remove_mcp_server))
         .route("/{id}/mcp-local-servers", get(list_workspace_mcp_local_servers).post(add_mcp_local_server))
         .route("/{id}/mcp-local-servers/{server_id}", delete(remove_mcp_local_server))
         .route("/{id}/a2a-agents", get(list_workspace_a2a_agents).post(add_a2a_agent))

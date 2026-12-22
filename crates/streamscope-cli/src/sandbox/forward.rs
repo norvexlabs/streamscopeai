@@ -321,10 +321,18 @@ mod tests {
                 c.write_all(&buf).unwrap();
             }
         });
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let path = sock.clone();
         let connect: Connector = Arc::new(move |_| std::os::unix::net::UnixStream::connect(&path));
-        let fw = HostForwards::start(&[Forward { port, from: ForwardFrom::Flag }], connect.clone()).await.unwrap();
+        // A free port is another test's to take until it is ours: try a few.
+        let mut started = None;
+        for _ in 0..10 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            if let Ok(fw) = HostForwards::start(&[Forward { port, from: ForwardFrom::Flag }], connect.clone()).await {
+                started = Some((port, fw));
+                break;
+            }
+        }
+        let (port, fw) = started.expect("one of ten free ports");
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         c.write_all(b"hello").await.unwrap();
         let mut back = [0u8; 5];

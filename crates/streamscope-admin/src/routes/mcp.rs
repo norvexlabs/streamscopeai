@@ -1062,11 +1062,11 @@ pub async fn update_mcp_upstream_server(
     }
     let admin_changed = admin_values != existing.encrypted_admin_inputs.0;
 
-    // A change of the client-filled headers re-runs the collision rule on
-    // every virtual server this upstream is routed on.
-    if mcp_inputs::client_headers(&specs) != mcp_inputs::client_headers(&stored_specs) {
+    // A change of the client-filled headers or of the transport re-runs the
+    // binding rules on every virtual server this upstream is routed on.
+    if mcp_inputs::client_headers(&specs) != mcp_inputs::client_headers(&stored_specs) || transport != existing.transport {
         let name = body.name.as_deref().unwrap_or(&existing.name);
-        mcp_inputs::check_upstream_collisions(&mut tx, id, name, &specs, &locked_vs).await?;
+        mcp_inputs::check_upstream_collisions(&mut tx, id, name, &specs, remote.kind, &locked_vs).await?;
     }
 
     // Users keep only the values of inputs that are still user-filled and
@@ -1761,21 +1761,51 @@ pub struct McpVirtualServerRow {
     /// then rides the `/fwd/{key}/mcp/<slug>` path instead of that header.
     #[sqlx(skip)]
     pub fwd_mount: bool,
+    /// The workspaces granted this server, by name, and how each one's AI
+    /// clients reach it. Set on the workspace.
+    #[sqlx(skip)]
+    pub workspaces: Vec<McpVirtualServerWorkspace>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Fill each row's client-header facts.
+/// A workspace a virtual server is granted to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct McpVirtualServerWorkspace {
+    pub id: Uuid,
+    pub name: String,
+    pub mode: super::mcp_merged::McpAccessMode,
+}
+
+/// Fill what is read beside each row: its client-header facts and the
+/// workspaces it is granted to.
 async fn with_client_facts(
     conn: &mut crate::db::tenant::Scoped,
     rows: &mut [McpVirtualServerRow],
 ) -> Result<(), ApiError> {
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let mut facts = mcp_inputs::vs_client_facts(conn, &ids).await?;
+    let grants: Vec<(Uuid, Uuid, String, super::mcp_merged::McpAccessMode)> = sqlx::query_as(
+        "SELECT a.virtual_server_id, w.id, w.name, a.mode FROM workspace_mcp_access a \
+           JOIN workspaces w ON w.tenant_id = a.tenant_id AND w.id = a.workspace_id \
+          WHERE a.virtual_server_id = ANY($1) ORDER BY w.name, w.id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "load virtual servers' workspaces");
+        ApiError::internal("failed to load mcp virtual servers")
+    })?;
     for r in rows {
         let f = facts.remove(&r.id).unwrap_or_default();
         r.client_headers = f.client_headers;
         r.fwd_mount = f.fwd_mount;
+        r.workspaces = grants
+            .iter()
+            .filter(|(server, ..)| *server == r.id)
+            .map(|(_, id, name, mode)| McpVirtualServerWorkspace { id: *id, name: name.clone(), mode: *mode })
+            .collect();
     }
     Ok(())
 }
@@ -1889,7 +1919,7 @@ pub async fn list_mcp_virtual_servers(
 ) -> Result<Json<TotalPage<McpVirtualServerRow>>, ApiError> {
     let page = PageQuery { limit: query.limit, offset: query.offset };
     let (limit, offset) = page.resolve();
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_virtual_servers")
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_virtual_servers WHERE workspace_id IS NULL")
         .fetch_one(db.conn())
         .await
         .map_err(|e| {
@@ -1914,6 +1944,7 @@ pub async fn list_mcp_virtual_servers(
                   ) AS oauth_incomplete,
                   created_at, updated_at
            FROM mcp_virtual_servers vs
+           WHERE vs.workspace_id IS NULL
            ORDER BY slug
            LIMIT $1 OFFSET $2"#,
     )
@@ -1962,7 +1993,7 @@ pub async fn get_mcp_virtual_server(
                            OR u.oauth_token_url IS NULL OR u.oauth_token_url = '')
                   ) AS oauth_incomplete,
                   created_at, updated_at
-           FROM mcp_virtual_servers vs WHERE vs.id = $1"#,
+           FROM mcp_virtual_servers vs WHERE vs.id = $1 AND vs.workspace_id IS NULL"#,
     )
     .bind(id)
     .fetch_optional(db.conn())
@@ -2131,7 +2162,7 @@ pub async fn update_mcp_virtual_server(
                   sampling_model_alias,
                   oauth_enabled
            FROM mcp_virtual_servers
-           WHERE id = $1
+           WHERE id = $1 AND workspace_id IS NULL
            FOR UPDATE"#,
     )
     .bind(id)
@@ -2203,7 +2234,7 @@ pub async fn update_mcp_virtual_server(
                display_title = CASE WHEN $11 THEN $12 ELSE display_title END,
                website_url = CASE WHEN $13 THEN $14 ELSE website_url END,
                updated_at = NOW()
-           WHERE id = $1
+           WHERE id = $1 AND workspace_id IS NULL
            RETURNING id, slug, name, description, display_title, website_url,
                      enabled, oauth_enabled,
                      sampling_intercept_enabled,
@@ -2295,7 +2326,7 @@ pub async fn delete_mcp_virtual_server(
     // Routes cascade via the FK; mcp_sessions cascade too (live sessions
     // disappear on delete — operator should disable first if they want to
     // drain).
-    let result = sqlx::query("DELETE FROM mcp_virtual_servers WHERE id = $1")
+    let result = sqlx::query("DELETE FROM mcp_virtual_servers WHERE id = $1 AND workspace_id IS NULL")
         .bind(id)
         .execute(db.conn())
         .await

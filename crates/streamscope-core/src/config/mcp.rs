@@ -262,6 +262,20 @@ pub struct McpVirtualServer {
     /// connected agent. `None` preserves legacy forward-to-agent behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_intercept: Option<SamplingInterceptConfig>,
+    /// Set = this is a workspace's merged connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged: Option<MergedConnection>,
+}
+
+/// A workspace's merged connection: one address whose `search` and `call` reach
+/// the servers granted to the workspace in `search` mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedConnection {
+    /// The one workspace a credential must act in to use the connection.
+    pub workspace_id: Uuid,
+    /// The servers granted in `search` mode, whatever their own state: read
+    /// them through [`McpConfig::merged_servers`].
+    pub servers: Vec<Uuid>,
 }
 
 /// Per-virtual-server sampling intercept configuration. Present iff the
@@ -472,7 +486,8 @@ impl McpConfig {
                 continue;
             }
             // Drop routes whose virtual server or upstream is missing/disabled.
-            if !virtual_servers.contains_key(&route.virtual_server_id) {
+            // A merged connection has none: one written on it is ignored.
+            if virtual_servers.get(&route.virtual_server_id).is_none_or(|vs| vs.merged.is_some()) {
                 continue;
             }
             if !upstream_servers.contains_key(&route.upstream_server_id) {
@@ -547,6 +562,34 @@ impl McpConfig {
     /// A user's filled inputs for an upstream.
     pub fn user_inputs(&self, user_id: Uuid, upstream_id: Uuid) -> Option<&McpUserInputs> {
         self.user_inputs.get(&(user_id, upstream_id))
+    }
+
+    /// The servers `connection` reaches now, by address: those granted to its
+    /// workspace in `search` mode that are enabled and have a route. With
+    /// `signed_in` (the caller holds a token this gateway issued, not a key)
+    /// only those that accept OAuth sign-in themselves.
+    ///
+    /// The one test behind what `search` offers and what `call` accepts, so a
+    /// tool is never offered and then refused, nor called without being offered.
+    pub fn merged_servers(
+        &self,
+        connection: &MergedConnection,
+        signed_in: bool,
+    ) -> Vec<(&McpVirtualServer, &[McpVirtualRoute])> {
+        let mut servers: Vec<_> = connection
+            .servers
+            .iter()
+            .filter_map(|id| Some((self.virtual_servers.get(id)?, self.routes_by_virtual_server.get(id)?.as_slice())))
+            .filter(|(vs, _)| vs.merged.is_none() && (vs.oauth_enabled || !signed_in))
+            .collect();
+        servers.sort_by(|a, b| a.0.slug.cmp(&b.0.slug));
+        servers
+    }
+
+    /// Whether an OAuth sign-in on `vs` leads anywhere: a server's own switch,
+    /// or for a merged connection, one server in it that accepts sign-in.
+    pub fn accepts_sign_in(&self, vs: &McpVirtualServer) -> bool {
+        vs.oauth_enabled && vs.merged.as_ref().is_none_or(|m| !self.merged_servers(m, true).is_empty())
     }
 
     /// Resolve `/mcp/<slug>` to `(virtual_server, routes)`.
@@ -663,6 +706,7 @@ mod tests {
                 description: None, display_title: None, website_url: None,
                 enabled: true, oauth_enabled: false,
                 sampling_intercept: None,
+                merged: None,
             }],
             vec![McpVirtualRoute {
                 id: id(), tenant_id, virtual_server_id: vs_id, upstream_server_id: up_id,
@@ -700,6 +744,7 @@ mod tests {
                 description: None, display_title: None, website_url: None,
                 enabled: true, oauth_enabled: false,
                 sampling_intercept: None,
+                merged: None,
             }],
             vec![McpVirtualRoute {
                 id: id(), tenant_id, virtual_server_id: vs_id, upstream_server_id: up_id,
@@ -709,6 +754,65 @@ mod tests {
         );
         let (_, routes) = cfg.lookup_by_slug("alpha").expect("vs is enabled");
         assert!(routes.is_empty(), "route dropped because upstream disabled");
+    }
+
+    fn server(id: Uuid, slug: &str, enabled: bool, oauth_enabled: bool, merged: Option<MergedConnection>) -> McpVirtualServer {
+        McpVirtualServer {
+            id, tenant_id: Uuid::nil(), slug: slug.into(), name: slug.into(),
+            description: None, display_title: None, website_url: None,
+            enabled, oauth_enabled, sampling_intercept: None, merged,
+        }
+    }
+
+    fn route_to(virtual_server_id: Uuid, upstream_server_id: Uuid) -> McpVirtualRoute {
+        McpVirtualRoute {
+            id: id(), tenant_id: Uuid::nil(), virtual_server_id, upstream_server_id,
+            prefix: "".into(), tools_filter: None, resources_filter: None,
+            prompts_filter: None, enabled: true, position: 0,
+        }
+    }
+
+    /// `(what a key reaches, what a sign-in reaches, whether sign-in is offered)`.
+    fn reach(servers: Vec<McpVirtualServer>, granted: Vec<Uuid>, routed: &[Uuid]) -> (Vec<String>, Vec<String>, bool) {
+        let up: McpUpstreamServer =
+            serde_json::from_value(serde_json::json!({"id": id(), "tenant_id": id(), "name": "u", "upstream_url": "http://u"}))
+                .expect("an upstream with every default");
+        let merged_id = id();
+        let connection = MergedConnection { workspace_id: id(), servers: granted };
+        let mut all = servers;
+        all.push(server(merged_id, "team-tools", true, true, Some(connection.clone())));
+        // A route written on the merged connection itself is ignored.
+        let routes = routed.iter().chain([&merged_id]).map(|vs| route_to(*vs, up.id)).collect();
+        let cfg = McpConfig::from_rows(vec![up], all, routes);
+        let (vs, own_routes) = cfg.lookup_by_slug("team-tools").expect("published");
+        assert!(own_routes.is_empty());
+        let names = |signed_in| cfg.merged_servers(&connection, signed_in).iter().map(|(vs, _)| vs.slug.clone()).collect();
+        (names(false), names(true), cfg.accepts_sign_in(vs))
+    }
+
+    #[test]
+    fn a_merged_connection_reaches_the_granted_servers_that_can_answer() {
+        let [open, key_only, off, bare, other] = [id(), id(), id(), id(), id()];
+        let servers = vec![
+            server(open, "open", true, true, None),
+            server(key_only, "key-only", true, false, None),
+            server(off, "off", false, true, None),
+            server(bare, "bare", true, true, None),
+            server(other, "other", true, true, None),
+        ];
+        let (key, signed_in, offered) = reach(servers, vec![open, key_only, off, bare], &[open, key_only, off, other]);
+        assert_eq!(key, ["key-only", "open"]);
+        assert_eq!(signed_in, ["open"]);
+        assert!(offered);
+    }
+
+    #[test]
+    fn a_merged_connection_offers_sign_in_only_when_it_leads_to_a_server() {
+        let key_only = id();
+        let (key, signed_in, offered) =
+            reach(vec![server(key_only, "key-only", true, false, None)], vec![key_only], &[key_only]);
+        assert_eq!((key.len(), signed_in.len(), offered), (1, 0, false));
+        assert!(!reach(vec![], vec![], &[]).2);
     }
 }
 

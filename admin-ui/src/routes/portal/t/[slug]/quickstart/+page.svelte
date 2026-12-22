@@ -76,6 +76,10 @@
         return m.portal_qs_mcp_warning_disabled_not_supported();
       case 'disabled_project_only':
         return m.portal_qs_mcp_warning_disabled_project_only();
+      case 'searched_without_sign_in':
+        return m.portal_qs_mcp_warning_searched_without_sign_in();
+      case 'disabled_shared_connection':
+        return m.portal_qs_mcp_warning_disabled_shared_connection();
       default:
         return serverText;
     }
@@ -1220,6 +1224,12 @@
             <span class="text-xs text-(--text-tertiary)">{m.portal_qs_slug_label({ slug: v.slug })}</span>
             {#if v.built_in}
               <span class="px-1 py-0.5 rounded-sm bg-(--bg-card) text-[10px] text-(--text-secondary)">{m.portal_qs_built_in()}</span>
+            {/if}
+            {#if v.searched}
+              <span
+                class="px-1 py-0.5 rounded-sm bg-(--bg-card) text-[10px] text-(--text-secondary)"
+                title={m.portal_qs_searched_help()}
+                data-testid="qs-searched">{m.portal_qs_searched()}</span>
             {/if}
             {#if v.connection_status === 'needs_connection'}
               <a

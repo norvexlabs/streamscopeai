@@ -727,8 +727,17 @@ pub async fn build_tenant_body(
                   -- BYTEA holds the base64 ciphertext as UTF-8 bytes;
                   -- convert::TEXT to round-trip through the tenant body.
                   convert_from(sampling_credential, 'UTF8') AS sampling_credential,
-                  sampling_model_alias
-           FROM mcp_virtual_servers
+                  sampling_model_alias,
+                  CASE WHEN workspace_id IS NOT NULL THEN jsonb_build_object(
+                      'workspace_id', workspace_id,
+                      'servers', ARRAY(SELECT a.virtual_server_id
+                                         FROM workspace_mcp_access a
+                                        WHERE a.tenant_id = vs.tenant_id
+                                          AND a.workspace_id = vs.workspace_id
+                                          AND a.mode = 'search'
+                                        ORDER BY a.virtual_server_id))
+                  END AS merged
+           FROM mcp_virtual_servers vs
            WHERE tenant_id = $1
            ORDER BY slug"#,
     )

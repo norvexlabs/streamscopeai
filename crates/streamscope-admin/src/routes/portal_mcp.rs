@@ -55,6 +55,9 @@ pub struct PortalMcpVirtualServer {
     /// then rides the `/fwd/{key}/mcp/<slug>` path.
     #[sqlx(skip)]
     pub fwd_mount: bool,
+    /// `true` when a workspace the list is for sets this server to "Search and
+    /// call": its AI clients reach it through the workspace's shared connection.
+    pub searched: bool,
 }
 
 /// A virtual server the caller may use: enabled, and in one of their
@@ -62,7 +65,7 @@ pub struct PortalMcpVirtualServer {
 /// workspace or NULL). The Default workspace gates on its explicit allowlist
 /// like any other. A disabled server is hidden: the proxy rejects it at request
 /// time, so the portal must not offer it.
-pub(crate) const VISIBLE_VS: &str = "vs.enabled \
+pub(crate) const VISIBLE_VS: &str = "vs.enabled AND vs.workspace_id IS NULL \
     AND vs.id IN ( \
           SELECT wma.virtual_server_id \
           FROM workspace_mcp_access wma \
@@ -228,7 +231,16 @@ pub async fn list_virtual_servers(
                     ) THEN 'none'
                     WHEN {NEEDS_CONNECTION} THEN 'needs_connection'
                     ELSE 'connected'
-                  END AS connection_status
+                  END AS connection_status,
+                  EXISTS (
+                      SELECT 1
+                        FROM workspace_mcp_access wma
+                        JOIN workspace_members wm ON wm.workspace_id = wma.workspace_id
+                       WHERE wma.virtual_server_id = vs.id
+                         AND wma.mode = 'search'
+                         AND wm.user_id = $1
+                         AND ($2::uuid IS NULL OR wm.workspace_id = $2)
+                  ) AS searched
            FROM mcp_virtual_servers vs
            WHERE {VISIBLE_VS}
            ORDER BY vs.slug

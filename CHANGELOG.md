@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.62]
+
+### Added
+
+- **Search and call: many MCP servers in one connection.** On a workspace's **Access** tab, choose for each MCP server
+  how AI clients reach it: **All tools** (the default, as before) or **Search and call**. The servers with **Search and
+  call** share one connection with two tools: `search` finds a tool by what it does, and `call` runs it. The model no
+  longer loads the description of every tool: with 75 tools, a request started about 9,100 tokens shorter in our test.
+  Tool rules, limits, guardrails and the audit log apply to the tool that runs. Members get the new connection with
+  `ssai sync` or the Quickstart page.
+  Keep **All tools** for small models, and for clients that already load tools only when they need them, such as Codex:
+  the Admin Guide explains why.
+- With OAuth, a user approves this shared connection once for the workspace. Servers added later are included.
+- The audit log marks a call made this way with the badge **Via search**.
+
+### Fixed
+
+- A user no longer loses the sign-in to an MCP server when their client disconnects while the gateway renews it.
+- When an MCP server restarts and forgets the gateway's session, the gateway opens a new one and sends the call again,
+  instead of returning an error. It does so only when the server says that the session is gone, so no call runs twice.
+- When a sign-in to an MCP server cannot be renewed, the client gets a clear message instead of the technical error.
+
 ## [2026.12.61]
 
 ### Added

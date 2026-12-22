@@ -172,7 +172,7 @@ pub async fn list_clients(
     let has_mcp_access: bool = sqlx::query_scalar(
         r#"SELECT EXISTS(
             SELECT 1 FROM mcp_virtual_servers vs
-            WHERE vs.enabled AND EXISTS (
+            WHERE vs.enabled AND vs.workspace_id IS NULL AND EXISTS (
                     SELECT 1 FROM workspace_mcp_access wma
                     WHERE wma.workspace_id = $1 AND wma.virtual_server_id = vs.id
                   )
@@ -607,7 +607,7 @@ pub struct KeySpec {
     pub external: bool,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Clone, Deserialize, ToSchema)]
 pub struct McpServerSelection {
     pub virtual_server_id: Uuid,
     /// `false` writes the server OFF: the client lists it, and the developer
@@ -790,14 +790,23 @@ pub enum McpServerOmitReason {
     /// project's own settings: the config rendered here (the one outside a
     /// project) writes it ON. `ssai provision` in a project writes it off.
     DisabledProjectOnly,
+    /// A sign-in (OAuth) template, and a server reached through the workspace's
+    /// shared connection ("Search and call") that has no OAuth sign-in: a
+    /// signed-in client does not reach it there.
+    SearchedWithoutSignIn,
+    /// A server selected OFF, reached through the workspace's shared connection
+    /// ("Search and call") with one selected ON: the connection is one entry,
+    /// written ON.
+    DisabledSharedConnection,
 }
 
 /// Why a virtual server is left out — the two reasons [`mcp_server_item`]
-/// gives, each one of [`McpServerOmitReason`].
+/// gives and the merged connection's, each one of [`McpServerOmitReason`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VirtualOmit {
     SignInCannotReachFwd,
     PassThroughKeyNotAccepted,
+    SearchedWithoutSignIn,
 }
 
 /// A selected MCP server the rendered config leaves out, or writes on though
@@ -833,6 +842,14 @@ impl McpServerWarning {
                      gateway key for it"
                 ),
             ),
+            VirtualOmit::SearchedWithoutSignIn => (
+                McpServerOmitReason::SearchedWithoutSignIn,
+                format!(
+                    "MCP server '{slug}' was left out: your workspace reaches it through its shared connection \
+                     (\"Search and call\"), and OAuth sign-in is off for this server — use a setup that embeds a \
+                     gateway key, or ask your administrator to turn OAuth sign-in on for it"
+                ),
+            ),
         };
         Self { virtual_server_id: Some(virtual_server_id), local_server_id: None, slug: slug.to_string(), reason, message }
     }
@@ -858,6 +875,20 @@ impl McpServerWarning {
             )
         };
         Self { virtual_server_id: None, local_server_id: Some(local_server_id), slug: slug.to_string(), reason, message }
+    }
+
+    /// A server selected off whose shared connection is on for another one.
+    fn on_with_others(virtual_server_id: Uuid, slug: &str) -> Self {
+        Self {
+            virtual_server_id: Some(virtual_server_id),
+            local_server_id: None,
+            slug: slug.to_string(),
+            reason: McpServerOmitReason::DisabledSharedConnection,
+            message: format!(
+                "MCP server '{slug}' stays on: your workspace reaches it through its shared connection (\"Search \
+                 and call\"), which is on for another server you selected"
+            ),
+        }
     }
 
     /// A server selected off that this config writes on: the client has no
@@ -1660,14 +1691,17 @@ pub(crate) async fn populate_template_placeholders(
         // The slug of every entry this config holds, gateway or local.
         let mut slugs: HashSet<String> = HashSet::new();
         let mut mcp_items: Vec<BTreeMap<String, Value>> = Vec::new();
-        for mcp in mcp_servers {
-            if !seen.insert(mcp.virtual_server_id) {
-                return Err(ApiError::bad_request(
-                    "the same MCP virtual server was selected twice",
-                )
+        if !mcp_servers.iter().all(|mcp| seen.insert(mcp.virtual_server_id)) {
+            return Err(ApiError::bad_request("the same MCP virtual server was selected twice")
                 .code(ApiErrorCode::ValidationFailed));
-            }
-
+        }
+        let signs_in = matches!(template.mcp_auth_mode, McpAuthMode::SpecOauth);
+        let merged = super::mcp_merged::merge_selection(tx, workspace_id, mcp_servers, signs_in).await?;
+        warnings.extend(
+            merged.not_signed_in.iter().map(|(id, slug)| McpServerWarning::new(*id, slug, VirtualOmit::SearchedWithoutSignIn)),
+        );
+        warnings.extend(merged.on_with_others.iter().map(|(id, slug)| McpServerWarning::on_with_others(*id, slug)));
+        for mcp in &merged.entries {
             // Look up the virtual server for slug + naming. A disabled server is
             // treated as not found — the proxy rejects it at request time, so
             // the portal must not wire a snippet against it.

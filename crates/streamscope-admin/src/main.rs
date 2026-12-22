@@ -523,6 +523,7 @@ async fn advance_cors_origins(
         routes::workspaces::remove_provider,
         routes::workspaces::list_workspace_mcp_servers,
         routes::workspaces::add_mcp_server,
+        routes::workspaces::update_mcp_server,
         routes::workspaces::remove_mcp_server,
         routes::workspaces::list_workspace_mcp_local_servers,
         routes::workspaces::add_mcp_local_server,

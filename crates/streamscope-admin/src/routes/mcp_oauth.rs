@@ -1115,6 +1115,10 @@ pub enum AuthorizePreviewResponse {
         virtual_server_name: String,
         virtual_server_slug: String,
         virtual_server_id: Uuid,
+        /// The servers behind a workspace's merged connection, by name. The
+        /// approval also covers those added to it later. Empty for a server
+        /// reached on its own.
+        merged_servers: Vec<String>,
         scope: String,
     },
     /// The request is invalid, but the client and its redirect URI are
@@ -1314,8 +1318,15 @@ async fn validate_authorize_request(
         ));
     };
     let vs = sqlx::query_as::<_, McpVirtualServerStub>(
-        r#"SELECT id, slug, name, oauth_enabled
-           FROM mcp_virtual_servers WHERE slug = $1"#,
+        // A merged connection offers sign-in while one server it reaches does.
+        r#"SELECT vs.id, vs.slug, vs.name, vs.workspace_id,
+                  vs.oauth_enabled AND (vs.workspace_id IS NULL OR EXISTS (
+                      SELECT 1 FROM workspace_mcp_access a
+                      JOIN mcp_virtual_servers s ON s.id = a.virtual_server_id
+                      WHERE a.workspace_id = vs.workspace_id AND a.mode = 'search'
+                        AND s.workspace_id IS NULL AND s.enabled AND s.oauth_enabled
+                  )) AS oauth_enabled
+           FROM mcp_virtual_servers vs WHERE vs.slug = $1"#,
     )
     .bind(slug)
     .fetch_optional(db.conn())
@@ -1430,6 +1441,8 @@ fn check_cimd_url(url: &str) -> Result<url::Url, ApiError> {
 #[derive(sqlx::FromRow)]
 struct McpVirtualServerStub {
     id: Uuid,
+    /// Set = the merged connection of that workspace.
+    workspace_id: Option<Uuid>,
     slug: String,
     name: String,
     oauth_enabled: bool,
@@ -1675,6 +1688,10 @@ pub async fn authorize_preview(
         virtual_server_name: vs.name,
         virtual_server_slug: vs.slug,
         virtual_server_id: vs.id,
+        merged_servers: match vs.workspace_id {
+            Some(ws) => super::mcp_merged::sign_in_servers(db.conn(), ws).await?,
+            None => Vec::new(),
+        },
         scope: granted_scope,
     }))
 }
@@ -2080,7 +2097,7 @@ pub async fn register_dynamic_client(
     //      large tenants who legitimately register many spec-OAuth clients.
     let oauth_enabled_vs: Option<i64> = sqlx::query_scalar(
         "SELECT 1::bigint FROM mcp_virtual_servers \
-         WHERE oauth_enabled = true LIMIT 1",
+         WHERE oauth_enabled = true AND workspace_id IS NULL LIMIT 1",
     )
     .fetch_optional(db.conn())
     .await

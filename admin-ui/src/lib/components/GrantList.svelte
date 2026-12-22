@@ -4,7 +4,8 @@
   candidates through the shared `EntityPicker`. The caller decides what is a
   candidate (never what is already granted, never what cannot be granted) and
   says in `unavailableNote` what it left out and why. `confirmRemove` returns
-  the question to ask before a removal, or null to remove at once.
+  the question to ask before a removal, or null to remove at once. With
+  `choices`, each granted entry has a select over them.
 -->
 <script lang="ts" module>
   export interface GrantEntry {
@@ -17,10 +18,13 @@
     off?: boolean;
     /** Why a granted entry does not work yet, shown under it. */
     warning?: string;
+    /** The selected one of the list's `choices`. */
+    choice?: string;
   }
 </script>
 
 <script lang="ts">
+  import SelectInput from '#lib/components/forms/SelectInput.svelte';
   import EntityPicker, { type PickerItem } from '#lib/components/EntityPicker.svelte';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
@@ -38,6 +42,10 @@
     onadd,
     onremove,
     confirmRemove,
+    choices = [],
+    choicesLabel = '',
+    choicesHelp = '',
+    onchoose,
   }: {
     title: string;
     granted: GrantEntry[];
@@ -51,6 +59,12 @@
     onadd: (id: string) => Promise<boolean>;
     onremove: (id: string) => Promise<boolean>;
     confirmRemove?: (entry: GrantEntry) => string | null;
+    choices?: { value: string; label: string }[];
+    /** What the select sets, for assistive technology. */
+    choicesLabel?: string;
+    /** What the choices mean, shown over the list. */
+    choicesHelp?: string;
+    onchoose?: (id: string, choice: string) => Promise<boolean>;
   } = $props();
 
   let picked = $state<PickerItem | null>(null);
@@ -77,6 +91,18 @@
         picked = null;
         pickerGen += 1;
       }
+    } finally {
+      busy = false;
+    }
+  }
+
+  // Bumped after a refused choice: the selects remount on what is still true.
+  let choiceGen = $state(0);
+
+  async function choose(entry: GrantEntry, choice: string) {
+    busy = true;
+    try {
+      if (!(await onchoose?.(entry.id, choice))) choiceGen += 1;
     } finally {
       busy = false;
     }
@@ -109,6 +135,7 @@
   {#if granted.length === 0}
     <EmptyState compact title={emptyTitle} body={emptyText} />
   {:else}
+    {#if choicesHelp}<p class="text-xs text-(--text-secondary) max-w-2xl">{choicesHelp}</p>{/if}
     <ul class="card divide-y divide-(--border)">
       {#each granted as entry (entry.id)}
         <li class="flex items-center justify-between gap-3 px-4 py-2.5" data-testid="grant-row">
@@ -126,11 +153,26 @@
           </div>
           {#if entry.warning}<p class="mt-0.5 text-xs text-(--warning)">{entry.warning}</p>{/if}
           </div>
-          <button
-            onclick={() => remove(entry)}
-            disabled={busy}
-            class="shrink-0 text-xs text-(--error) hover:underline font-medium disabled:opacity-50"
-          >Remove</button>
+          <div class="flex items-center gap-3 shrink-0">
+            {#if choices.length > 0}
+              {#key choiceGen}
+                <SelectInput
+                  aria-label={`${choicesLabel}: ${entry.label}`}
+                  value={entry.choice}
+                  disabled={busy}
+                  fluid={false}
+                  onchange={(e) => choose(entry, e.currentTarget.value)}
+                >
+                  {#each choices as c (c.value)}<option value={c.value}>{c.label}</option>{/each}
+                </SelectInput>
+              {/key}
+            {/if}
+            <button
+              onclick={() => remove(entry)}
+              disabled={busy}
+              class="text-xs text-(--error) hover:underline font-medium disabled:opacity-50"
+            >Remove</button>
+          </div>
         </li>
       {/each}
     </ul>

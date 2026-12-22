@@ -720,6 +720,7 @@ fn build_mcp_config(resp: &ConfigResponse) -> streamscope_core::config::mcp::Mcp
                 v.sampling_credential.as_deref(),
                 v.sampling_model_alias.as_deref(),
             ),
+            merged: v.merged.clone(),
         })
         .collect();
 

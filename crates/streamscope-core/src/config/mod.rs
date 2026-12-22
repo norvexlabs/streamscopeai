@@ -928,7 +928,7 @@ impl Registry {
                 if let Some(url) = cfg.proxy_public_url.as_ref() {
                     entry.proxy_urls.push(url.trim_end_matches('/').to_string());
                 }
-                if cfg.mcp.virtual_servers.get(vs_id).is_some_and(|vs| vs.oauth_enabled) {
+                if cfg.mcp.virtual_servers.get(vs_id).is_some_and(|vs| cfg.mcp.accepts_sign_in(vs)) {
                     entry.oauth = Some(McpSlugOauth {
                         tenant_slug: cfg.tenant_slug.clone(),
                         proxy_url: cfg.proxy_public_url.clone(),

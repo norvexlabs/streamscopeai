@@ -176,6 +176,14 @@
           <!-- Expanded view: attached upstreams (routes) -->
           {#if isExpanded}
             <div class="mt-4 ml-7 bg-(--bg-primary) rounded-lg p-4">
+              <p class="mb-3 text-xs text-(--text-secondary)" data-testid="vs-workspaces">
+                {#if v.workspaces.length > 0}
+                  Granted to: {v.workspaces.map((w) => `${w.name} (${w.mode === 'search' ? 'search and call' : 'all tools'})`).join(', ')}.
+                  Change it on the workspace's Access tab.
+                {:else}
+                  Granted to no workspace
+                {/if}
+              </p>
               {#if v.client_headers.length > 0}
                 <p class="mb-3 text-xs text-(--text-secondary)" data-testid="vs-client-note">
                   Clients send

@@ -42,6 +42,7 @@ use streamscope_core::config::mcp::{McpAuthMode, McpUpstreamServer};
 use uuid::Uuid;
 
 use super::jsonrpc::JsonRpcResponse;
+use super::session::Leg;
 
 /// Default entry-count fallback (4096) — used by the test-only
 /// `with_ttl` constructor so unit tests don't need a live `ProxySettings`.
@@ -72,7 +73,9 @@ pub struct CacheKey {
     /// JSON-RPC method, e.g. `"tools/list"`. `&'static str` would be ideal
     /// but the handler builds method names dynamically.
     pub method: String,
-    /// Which of the upstream's two legs produced the entry.
+    /// Which of the upstream's legs produced the entry: its era, and on the
+    /// legacy one what the session declared, since an upstream may offer a tool
+    /// only to a client it can ask.
     ///
     /// **Load-bearing: a dual-era upstream serves a DIFFERENT catalog on each
     /// leg.** Its modern leg may expose tools that only exist there, and its
@@ -85,7 +88,29 @@ pub struct CacheKey {
     /// handed a catalog naming tools its leg cannot invoke, or missing tools
     /// its leg does serve. Nothing about the response looks wrong — it is a
     /// well-formed catalog for the wrong half of the server.
-    pub upstream_is_modern: bool,
+    pub leg: Leg,
+    /// On the modern leg, what the request declared the client can do
+    /// ([`declares`]): that era says it per request, and the list may follow it.
+    pub declares: Option<u16>,
+}
+
+/// The declared capabilities a tool list may follow, one bit each. A closed list:
+/// the client writes that object, and a key that took all of it would let one
+/// client fill the cache every tenant shares.
+const DECLARABLE: [&str; 8] = [
+    "/roots",
+    "/sampling",
+    "/sampling/tools",
+    "/sampling/context",
+    "/elicitation",
+    "/elicitation/form",
+    "/elicitation/url",
+    "/extensions/io.modelcontextprotocol~1ui",
+];
+
+pub fn declares(capabilities: &serde_json::Value) -> Option<u16> {
+    let bits = DECLARABLE.iter().enumerate().filter(|(_, path)| capabilities.pointer(path).is_some());
+    Some(bits.fold(0, |all, (i, _)| all | 1 << i))
 }
 
 #[derive(Clone)]
@@ -204,6 +229,8 @@ pub fn is_cacheable_method(method: &str) -> bool {
 mod tests {
     use super::*;
     use crate::mcp::jsonrpc::{JsonRpcResponse, RpcId};
+    use crate::mcp::modern::UpstreamEra;
+    use crate::mcp::session::Declared;
 
     fn upstream(auth: McpAuthMode, fillers: &[&str], enabled: bool) -> McpUpstreamServer {
         let headers: Vec<serde_json::Value> = (0..fillers.len())
@@ -229,7 +256,8 @@ mod tests {
             upstream_id,
             cred_version,
             method: method.into(),
-            upstream_is_modern: false,
+            leg: UpstreamEra::Legacy.into(),
+            declares: None,
         }
     }
 
@@ -239,7 +267,8 @@ mod tests {
             upstream_id,
             cred_version,
             method: method.into(),
-            upstream_is_modern: false,
+            leg: UpstreamEra::Legacy.into(),
+            declares: None,
         }
     }
 
@@ -284,12 +313,24 @@ mod tests {
         let tenant = Uuid::new_v4();
         let upstream_id = Uuid::new_v4();
         let legacy = key_t(tenant, upstream_id, 1, "tools/list");
-        let modern = CacheKey { upstream_is_modern: true, ..legacy.clone() };
+        let modern = CacheKey { leg: UpstreamEra::Modern.into(), ..legacy.clone() };
+        let asks_nothing = CacheKey { leg: Leg::new(UpstreamEra::Legacy, Declared::Nothing), ..legacy.clone() };
 
         cache.insert(legacy.clone(), ok_resp(serde_json::json!({ "tools": [] })));
         assert!(
             cache.get(&modern).is_none(),
             "a modern client was served the catalog the legacy leg returned"
+        );
+        assert!(cache.get(&asks_nothing).is_none(), "a session that declares nothing was served another's catalog");
+        // A modern list belongs to what its request declared.
+        let said = |v| CacheKey { declares: declares(&v), ..modern.clone() };
+        cache.insert(said(serde_json::json!({"elicitation": {}})), ok_resp(serde_json::json!({ "tools": [] })));
+        assert!(cache.get(&said(serde_json::json!({}))).is_none(), "declaring nothing was served the longer list");
+        assert!(cache.get(&said(serde_json::json!({"elicitation": {}}))).is_some());
+        // Nothing else a client writes there makes an entry of its own.
+        assert_eq!(
+            declares(&serde_json::json!({"elicitation": {"n": 1}, "experimental": {"n": 2}})),
+            declares(&serde_json::json!({"elicitation": {}})),
         );
         // The positive control: the leg that stored it still reads it back,
         // or this test would pass just as well against a cache that never

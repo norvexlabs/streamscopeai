@@ -268,6 +268,10 @@ pub struct EdgeMcpVirtualServer {
     pub sampling_credential: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_model_alias: Option<String>,
+    /// Set = this is a workspace's merged connection: it has no routes of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "sqlx", sqlx(json(nullable)))]
+    pub merged: Option<streamscope_core::config::mcp::MergedConnection>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

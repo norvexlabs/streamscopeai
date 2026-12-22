@@ -101,6 +101,9 @@ mod tests {
             let room = room.clone();
             async move { room.wait().await }
         });
+        // One thread: this lets the task run until it waits, however busy the
+        // machine is. Then time for the wait to count as one.
+        tokio::task::yield_now().await;
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!waiting.is_finished(), "held while the channel is full");
         llm_rx.recv().await.expect("the record");

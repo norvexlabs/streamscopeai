@@ -490,6 +490,7 @@
       id: s.id,
       label: s.name,
       sublabel: s.slug,
+      choice: s.mode,
       warning: allMcp.find((vs) => vs.id === s.id)?.oauth_incomplete
         ? 'OAuth client incomplete — set the Client ID and Secret on the upstream; members cannot connect until then.'
         : undefined,
@@ -550,6 +551,20 @@
     grantChange(adminApi.POST('/api/v1/admin/workspaces/{id}/mcp-servers', { params: { path: { id } }, body: { virtual_server_id: serverId } }));
   const removeMcp = (serverId: string) =>
     grantChange(adminApi.DELETE('/api/v1/admin/workspaces/{id}/mcp-servers/{server_id}', { params: { path: { id, server_id: serverId } } }));
+  const mcpModes: { value: WorkspaceMcpServer['mode']; label: string }[] = [
+    { value: 'all', label: 'All tools' },
+    { value: 'search', label: 'Search and call' },
+  ];
+  const setMcpMode = (serverId: string, mode: string) => {
+    const chosen = mcpModes.find((m) => m.value === mode);
+    if (!chosen) return Promise.resolve(false);
+    return grantChange(
+      adminApi.PATCH('/api/v1/admin/workspaces/{id}/mcp-servers/{server_id}', {
+        params: { path: { id, server_id: serverId } },
+        body: { mode: chosen.value },
+      }),
+    );
+  };
   const addLocalMcp = (serverId: string) =>
     grantChange(adminApi.POST('/api/v1/admin/workspaces/{id}/mcp-local-servers', { params: { path: { id } }, body: { local_server_id: serverId } }));
   const removeLocalMcp = (serverId: string) =>
@@ -1001,6 +1016,10 @@
               : ''}
             onadd={addMcp}
             onremove={removeMcp}
+            choices={mcpModes}
+            choicesLabel="How AI clients reach"
+            choicesHelp="All tools: the AI client gets a connection to this server and sees every tool. Search and call: the servers set to this share one connection with two tools, search and call, so many tools do not fill the model's context. Members set up their AI client again after a change (ssai sync)."
+            onchoose={setMcpMode}
           />
           <!-- The Agent and Inline AI workspaces have no developers to run one. -->
           {#if !isAgent && !isInlineAi}

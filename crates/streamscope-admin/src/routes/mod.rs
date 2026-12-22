@@ -30,6 +30,7 @@ pub mod mcp_catalog;
 pub mod mcp_discovery;
 pub mod mcp_inputs;
 pub mod mcp_local;
+pub mod mcp_merged;
 pub mod mcp_oauth;
 pub mod model_presets;
 pub mod model_fusion;
@@ -1060,6 +1061,10 @@ pub enum ApiErrorCode {
     /// operator's `ADMIN_ALLOW` or `SYSTEM_ALLOW`). Says nothing about the
     /// credential or the account, and ends no session. Append-only.
     AdminAddressRefused,
+    /// An upstream a workspace's merged connection cannot carry (it reads a
+    /// header from the client, or uses the legacy SSE transport), on a virtual
+    /// server some workspace reaches through it.
+    McpSearchNotSupported,
 }
 
 /// Structured error response body matching the proxy's `ErrorResponse` format.

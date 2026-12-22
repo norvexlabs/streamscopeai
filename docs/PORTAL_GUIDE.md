@@ -373,6 +373,9 @@ workspace. When a tool can use MCP (all tools except Aider, Zed and the curl/SDK
 - **A server marked *connect first*** signs in with your own account (OAuth). It is written into your
   configuration, and it starts to work when you connect your account under **Portal → Sign-ins**
   ([section 8](#8-connect-your-accounts-to-mcp-servers)). You do not need to run anything again.
+- **A server marked *search and call*** shares one connection with the other servers marked the same
+  way. Your tool then shows one server with two tools, `search` and `call`
+  ([Search and call](#search-and-call)).
 - **A server the tool's setup cannot reach** is left out, with a warning that names the tool and the
   server. For example, an OAuth setup cannot reach a server that needs your tool's own
   `Authorization` header. A pass-through key reaches only a server that uses nothing but what your
@@ -3354,6 +3357,32 @@ server you ask for off is written on, with a warning naming the tool and the ser
   (`--mcp-disabled <slug>`, or `--mcp <slug>`) does not change it — the run names what it kept. To
   have the server written as you ask again, provision the tool with `--no-mcp` (which takes its
   servers out), then with the flags you want.
+
+### Search and call
+
+**The idea.** Your administrator can put several MCP servers behind one connection. Your tool then
+does not load the description of every tool. It has two tools: `search` finds a tool by what it does,
+and `call` runs it. This leaves more room for your work in the model's context.
+
+**Example.** You ask your agent to open an issue. The agent calls `search` with "create an issue",
+finds `github__create_issue`, and runs it with `call`. You do not have to do anything.
+
+- **In your tool's configuration** there is one server for all of them. Its name starts with your
+  workspace's name. When you choose any of these servers, this one entry is written.
+- **In the portal** each server keeps its own line. If one needs your account, connect it under
+  **Portal → Sign-ins** as usual.
+- **To see the tools of one server**, ask your agent to search for the server's name.
+- **When the tool signs in by itself (OAuth)**, you approve once. The page lists the servers it
+  reaches. A server your administrator adds later is included.
+
+| What you see | Why | What to do |
+|---|---|---|
+| `this MCP server needs you to sign in first` | The server uses your own account | Connect it under **Portal → Sign-ins** |
+| `this MCP server needs values only you can enter` | The server needs a value of yours, such as a token | Enter it under **Portal → Sign-ins** |
+| `this key was created for you by someone else` | The server uses your own account, and this key cannot | Create a key yourself in the portal, and use that one |
+| `MCP server '…' was left out: your workspace reaches it through its shared connection` | Your tool signs in by itself (OAuth), and this server has no OAuth sign-in | Use a setup with a gateway key, or ask your administrator |
+| `MCP server '…' stays on` | You turned this server off, but another server on the shared connection is on. They share one entry | Turn them all off, or leave them on |
+| `The tool asked the user a question, which this connection cannot carry` | The tool needs an answer from you during the call | Add the server's own address, `/mcp/<slug>`, to your tool |
 
 ### Local MCP servers in depth
 

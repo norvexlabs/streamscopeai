@@ -600,6 +600,15 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     classes: 'bg-(--accent)/15 text-(--accent) border border-(--accent)',
     iconName: 'shield',
   },
+  mcp_tool_search: {
+    label: 'Via search',
+    help: () => m.badge_help_mcp_tool_search(),
+    family: 'mcp',
+    surfaces: ['mcp'],
+    tooltip: () => "Found and called through the workspace's shared MCP connection (search, then call)",
+    classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
+    iconName: 'search',
+  },
   llm_synthetic_sampling: {
     label: 'Synthetic Sampling',
     help: () => m.badge_help_llm_synthetic_sampling(),

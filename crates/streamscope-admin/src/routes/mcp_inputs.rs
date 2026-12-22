@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use streamscope_core::mcp::header_inputs::{
-    self as hi, Filler, InputSpec, KeyValueInput, Remote, RemoteError,
+    self as hi, Filler, InputSpec, KeyValueInput, Remote, RemoteError, RemoteType,
 };
 use uuid::Uuid;
 
@@ -468,6 +468,7 @@ pub(crate) struct Bound {
     pub upstream_id: Uuid,
     pub upstream_name: String,
     pub specs: Vec<InputSpec>,
+    pub transport: RemoteType,
 }
 
 /// The first binding `specs` (of upstream `upstream_id`) would collide with: a
@@ -506,6 +507,50 @@ fn oauth_binding_error(virtual_server_slug: &str, upstream_name: &str) -> ApiErr
     )
 }
 
+/// Why a workspace's merged connection cannot carry an upstream, as the end of
+/// a sentence about it; `None` when it can.
+///
+/// - A header read from the client: one client entry carries the servers of
+///   several upstreams, and cannot say whose value a header is.
+/// - The legacy SSE transport: its answers and its questions come on one stream
+///   per client session, and the merged connection's clients open none, so the
+///   conversations of one user would share a stream and get each other's.
+fn search_obstacle(specs: &[InputSpec], transport: RemoteType) -> Option<String> {
+    if let Some(s) = specs.iter().find(|s| s.filler == Filler::Client) {
+        return Some(format!(
+            "reads the header '{}' from the client (have the administrator or each user fill it)",
+            s.declared.header
+        ));
+    }
+    (transport == RemoteType::Sse).then(|| "uses the legacy SSE transport (use its Streamable HTTP address)".to_string())
+}
+
+fn search_binding_error(virtual_server_slug: &str, upstream_name: &str, obstacle: &str) -> ApiError {
+    ApiError::conflict(
+        format!(
+            "upstream '{upstream_name}' {obstacle}, and virtual server '{virtual_server_slug}' is reached \
+             through a workspace's shared connection (\"Search and call\"), which cannot carry it — or give \
+             the workspace the server's own connection (\"All tools\")"
+        ),
+        ApiErrorCode::McpSearchNotSupported,
+    )
+}
+
+/// Whether some workspace reaches one of `virtual_server_ids` through its merged
+/// connection: the first such server's slug. Read after the caller locked those
+/// servers' rows, which a change of mode locks too.
+async fn searched_server(conn: &mut Scoped, virtual_server_ids: &[Uuid]) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT vs.slug FROM mcp_virtual_servers vs \
+          WHERE vs.id = ANY($1) AND EXISTS (SELECT 1 FROM workspace_mcp_access a \
+                                             WHERE a.virtual_server_id = vs.id AND a.mode = 'search') \
+          ORDER BY vs.slug LIMIT 1",
+    )
+    .bind(virtual_server_ids)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
 fn collision_error(header: &str, b: &Bound) -> ApiError {
     ApiError::conflict(
         format!(
@@ -530,6 +575,7 @@ fn bound_of(rows: Vec<BoundRow>) -> Vec<Bound> {
     rows.into_iter()
         .map(|r| Bound {
             specs: stored_specs(r.upstream_id, &r.remote, &r.auth_mode).unwrap_or_default(),
+            transport: r.remote.kind,
             virtual_server_slug: r.slug,
             upstream_id: r.upstream_id,
             upstream_name: r.upstream_name,
@@ -560,7 +606,7 @@ pub(crate) async fn lock_and_check_route_binding(
         ApiError::internal("failed to validate route")
     };
     let vs: Option<(String, bool)> =
-        sqlx::query_as("SELECT slug, oauth_enabled FROM mcp_virtual_servers WHERE id = $1 FOR UPDATE")
+        sqlx::query_as("SELECT slug, oauth_enabled FROM mcp_virtual_servers WHERE id = $1 AND workspace_id IS NULL FOR UPDATE")
             .bind(virtual_server_id)
             .fetch_optional(&mut *conn)
             .await
@@ -591,6 +637,11 @@ pub(crate) async fn lock_and_check_route_binding(
     if oauth_enabled && let Some(b) = first_unusable_on_oauth(std::slice::from_ref(new)) {
         return Err(oauth_binding_error(&slug, &b.upstream_name));
     }
+    if let Some(obstacle) = search_obstacle(&new.specs, new.transport)
+        && searched_server(conn, &[virtual_server_id]).await.map_err(fail)?.is_some()
+    {
+        return Err(search_binding_error(&slug, &new.upstream_name, &obstacle));
+    }
     Ok(Some(true))
 }
 
@@ -605,6 +656,35 @@ pub(crate) async fn check_oauth_sign_in_bindings(
     virtual_server_id: Uuid,
     virtual_server_slug: &str,
 ) -> Result<(), ApiError> {
+    let bound = routed_upstreams(conn, virtual_server_id, virtual_server_slug).await?;
+    match first_unusable_on_oauth(&bound) {
+        Some(b) => Err(oauth_binding_error(virtual_server_slug, &b.upstream_name)),
+        None => Ok(()),
+    }
+}
+
+/// The rule for a virtual server a workspace is about to reach through its
+/// merged connection: that connection can carry every upstream on it
+/// ([`search_obstacle`]). Locks as [`check_oauth_sign_in_bindings`] does.
+pub(crate) async fn check_search_bindings(
+    conn: &mut Scoped,
+    virtual_server_id: Uuid,
+    virtual_server_slug: &str,
+) -> Result<(), ApiError> {
+    let bound = routed_upstreams(conn, virtual_server_id, virtual_server_slug).await?;
+    match bound.iter().find_map(|b| search_obstacle(&b.specs, b.transport).map(|o| (o, b))) {
+        Some((obstacle, b)) => Err(search_binding_error(virtual_server_slug, &b.upstream_name, &obstacle)),
+        None => Ok(()),
+    }
+}
+
+/// Every upstream routed on a virtual server, read `FOR SHARE`: the second half
+/// of the lock order, after the caller's lock on the virtual server's row.
+async fn routed_upstreams(
+    conn: &mut Scoped,
+    virtual_server_id: Uuid,
+    virtual_server_slug: &str,
+) -> Result<Vec<Bound>, ApiError> {
     let rows = sqlx::query_as::<_, BoundRow>(
         r#"SELECT $2::text AS slug, u.id AS upstream_id, u.name AS upstream_name, u.remote, u.auth_mode
            FROM mcp_upstream_servers u
@@ -618,14 +698,10 @@ pub(crate) async fn check_oauth_sign_in_bindings(
     .fetch_all(&mut *conn)
     .await
     .map_err(|e| {
-        tracing::error!("virtual server OAuth binding check: {e}");
-        ApiError::internal("failed to update mcp virtual server")
+        tracing::error!("virtual server binding check: {e}");
+        ApiError::internal("failed to check the virtual server's upstreams")
     })?;
-    let bound = bound_of(rows);
-    match first_unusable_on_oauth(&bound) {
-        Some(b) => Err(oauth_binding_error(virtual_server_slug, &b.upstream_name)),
-        None => Ok(()),
-    }
+    Ok(bound_of(rows))
 }
 
 /// Lock every virtual server `upstream_id` is routed on (`FOR UPDATE`, in id
@@ -651,9 +727,9 @@ pub(crate) async fn lock_upstream_virtual_servers(
     })
 }
 
-/// The collision rule — and the OAuth binding rule
-/// ([`first_unusable_on_oauth`]) — for an upstream whose declaration changes
-/// to `specs`,
+/// The collision rule, the OAuth binding rule ([`first_unusable_on_oauth`]) and
+/// the merged connection's ([`search_obstacle`]), for an upstream whose
+/// declaration changes to `specs` and `transport`,
 /// inside the caller's transaction, after [`lock_upstream_virtual_servers`]
 /// and the upstream's own row lock. A route created between the two locks
 /// (it committed before the row lock was granted) is locked here too.
@@ -662,6 +738,7 @@ pub(crate) async fn check_upstream_collisions(
     upstream_id: Uuid,
     upstream_name: &str,
     specs: &[InputSpec],
+    transport: RemoteType,
     locked: &[Uuid],
 ) -> Result<(), ApiError> {
     let fail = |e: sqlx::Error| {
@@ -711,6 +788,11 @@ pub(crate) async fn check_upstream_collisions(
         if let Some(slug) = oauth_vs {
             return Err(oauth_binding_error(&slug, upstream_name));
         }
+    }
+    if let Some(obstacle) = search_obstacle(specs, transport)
+        && let Some(slug) = searched_server(conn, &now).await.map_err(fail)?
+    {
+        return Err(search_binding_error(&slug, upstream_name, &obstacle));
     }
     Ok(())
 }
@@ -974,6 +1056,7 @@ mod tests {
             upstream_name: name.into(),
             specs: hi::validate_fillers(&remote(vec![header_decl(h)], &[(h, f)]), false)
                 .unwrap(),
+            transport: RemoteType::StreamableHttp,
         };
         let ok = vec![bound("admin", "Authorization", Filler::Admin), bound("key", "X-Key", Filler::Client)];
         assert!(first_unusable_on_oauth(&ok).is_none());
@@ -994,6 +1077,7 @@ mod tests {
             upstream_id: id,
             upstream_name: "other".into(),
             specs: hi::validate_fillers(&r, false).unwrap(),
+            transport: RemoteType::StreamableHttp,
         };
         // Same name, other case, on another upstream: collides.
         let clash = vec![bound(remote(vec![header("x-key", true, true)], &[("x-key", Filler::Client)]), other_id)];
@@ -1004,5 +1088,13 @@ mod tests {
         // The same upstream routed twice never collides with itself.
         let twice = vec![bound(remote(vec![header("X-Key", true, true)], &[("X-Key", Filler::Client)]), me)];
         assert!(first_collision(me, &mine, &twice).is_none());
+    }
+
+    #[test]
+    fn a_merged_connection_carries_no_client_header_and_no_sse_upstream() {
+        let specs = |f| hi::validate_fillers(&remote(vec![header("X-Key", true, true)], &[("X-Key", f)]), false).unwrap();
+        assert!(search_obstacle(&specs(Filler::Admin), RemoteType::StreamableHttp).is_none());
+        assert!(search_obstacle(&specs(Filler::Client), RemoteType::StreamableHttp).unwrap().contains("'X-Key'"));
+        assert!(search_obstacle(&specs(Filler::Admin), RemoteType::Sse).unwrap().contains("SSE"));
     }
 }

@@ -205,6 +205,11 @@ pub enum AuditBadge {
     /// `llm_audit` row carries the matching [`AuditBadge::LlmSyntheticSampling`].
     McpSamplingIntercepted,
 
+    /// The tool was found and called through a workspace's merged connection
+    /// (`search`, then `call`), not on its server's own address. Badged on the
+    /// `mcp_audit` row of the tool that ran.
+    McpToolSearch,
+
     /// LLM call was synthesized by the gateway in response to an MCP
     /// `sampling/createMessage` interception (not initiated by an
     /// upstream client). Badged on the `llm_audit` row.
@@ -584,6 +589,7 @@ badge_codes! {
     McpRpcError => "mcp_rpc_error",
     McpLegacySse => "mcp_legacy_sse",
     McpSamplingIntercepted => "mcp_sampling_intercepted",
+    McpToolSearch => "mcp_tool_search",
     LlmSyntheticSampling => "llm_synthetic_sampling",
     CacheHit => "cache_hit",
     CacheObserveHit => "cache_observe_hit",
@@ -666,6 +672,7 @@ impl AuditBadge {
             Self::McpRpcError { .. } => AuditBadgeCode::McpRpcError,
             Self::McpLegacySse => AuditBadgeCode::McpLegacySse,
             Self::McpSamplingIntercepted => AuditBadgeCode::McpSamplingIntercepted,
+            Self::McpToolSearch => AuditBadgeCode::McpToolSearch,
             Self::LlmSyntheticSampling => AuditBadgeCode::LlmSyntheticSampling,
             Self::CacheHit { .. } => AuditBadgeCode::CacheHit,
             Self::CacheObserveHit { .. } => AuditBadgeCode::CacheObserveHit,
@@ -751,6 +758,7 @@ pub struct BadgeBuilder {
     mcp_rpc_error: Option<i32>,
     mcp_legacy_sse: bool,
     mcp_sampling_intercepted: bool,
+    mcp_tool_search: bool,
     llm_synthetic_sampling: bool,
     /// One entry per emulated server tool type, with the union of the keys
     /// every badge for it named (sorted).
@@ -928,6 +936,9 @@ impl BadgeBuilder {
             }
             AuditBadge::McpSamplingIntercepted => {
                 self.mcp_sampling_intercepted = true;
+            }
+            AuditBadge::McpToolSearch => {
+                self.mcp_tool_search = true;
             }
             AuditBadge::LlmSyntheticSampling => {
                 self.llm_synthetic_sampling = true;
@@ -1365,6 +1376,9 @@ impl BadgeBuilder {
         if other.mcp_sampling_intercepted {
             self.mcp_sampling_intercepted = true;
         }
+        if other.mcp_tool_search {
+            self.mcp_tool_search = true;
+        }
         if other.llm_synthetic_sampling {
             self.llm_synthetic_sampling = true;
         }
@@ -1472,6 +1486,7 @@ impl BadgeBuilder {
             && self.mcp_rpc_error.is_none()
             && !self.mcp_legacy_sse
             && !self.mcp_sampling_intercepted
+            && !self.mcp_tool_search
             && !self.llm_synthetic_sampling
             && self.web_search_substituted_servers.is_empty()
             && self.web_search_substituted_clients.is_empty()
@@ -1617,6 +1632,9 @@ impl BadgeBuilder {
         }
         if self.mcp_sampling_intercepted {
             out.push(AuditBadge::McpSamplingIntercepted);
+        }
+        if self.mcp_tool_search {
+            out.push(AuditBadge::McpToolSearch);
         }
         if self.llm_synthetic_sampling {
             out.push(AuditBadge::LlmSyntheticSampling);
@@ -2020,6 +2038,7 @@ mod tests {
             AuditBadge::McpRpcError { .. } => {}
             AuditBadge::McpLegacySse => {}
             AuditBadge::McpSamplingIntercepted => {}
+            AuditBadge::McpToolSearch => {}
             AuditBadge::Queued { .. } => {}
             AuditBadge::Spilled => {}
             AuditBadge::OverLimitAdmitted { .. } => {}
@@ -2113,6 +2132,7 @@ mod tests {
             AuditBadge::McpRpcError { rpc_code: -32429 },
             AuditBadge::McpLegacySse,
             AuditBadge::McpSamplingIntercepted,
+            AuditBadge::McpToolSearch,
             AuditBadge::LlmSyntheticSampling,
             AuditBadge::WebBlocked,
             AuditBadge::WebUrlFiltered { count: 1 },
@@ -2499,6 +2519,7 @@ mod tests {
             mcp_rpc_error: Some(-32601),
             mcp_legacy_sse: true,
             mcp_sampling_intercepted: true,
+            mcp_tool_search: true,
             llm_synthetic_sampling: true,
             web_search_substituted_servers: vec![("srv".into(), vec!["max_uses".into()])],
             web_search_substituted_clients: vec!["cli".into()],

@@ -56,6 +56,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
   - [Service accounts](#service-accounts)
   - [4c. Automation recipes (curl)](#4c-automation-recipes-curl)
   - [Remote MCP servers](#remote-mcp-servers)
+  - [Search and call: many MCP tools in one connection](#search-and-call-many-mcp-tools-in-one-connection)
   - [Local MCP servers](#local-mcp-servers)
   - [5b. A2A gateway — Gateways → A2A page](#5b-a2a-gateway--gateways--a2a-page)
   - [Web search and fetch](#web-search-and-fetch)
@@ -411,6 +412,8 @@ provider is what you grant to a workspace.
    permissions, limits or policies.
 2. Open **Access**. Under **LLM providers**, choose **+ Add** and select the downstream provider.
    Grant **MCP servers**, **Local MCP servers** and **A2A agents** separately.
+   If a team uses many MCP tools, set its MCP servers to **Search and call**
+   ([why and how](#search-and-call-many-mcp-tools-in-one-connection)).
 3. Check each grant before you use **Remove**. Existing keys lose access after the next update,
    usually within two seconds. The keys remain valid for other grants. For a pass-through provider,
    the confirmation shows how many keys will stop working until you restore the grant.
@@ -3039,6 +3042,56 @@ Editing a built-in turns it into your own copy, so it's no longer overwritten wh
 updated (and returns to the shipped version only if you reset). You can also **remove** an entry (a
 removed built-in stays gone) or **reset** the catalog to its shipped state — none of these affect
 servers you've already adopted.
+
+### Search and call: many MCP tools in one connection
+
+**The idea.** An AI client sends the description of every tool to the model with each request. With
+many MCP servers, these descriptions fill the model's context, cost money and make it harder for
+the model to choose the right tool. With **Search and call**, the client sees two tools only:
+`search` finds a tool, and `call` runs it.
+
+**Example.** The workspace `acme` uses GitHub, Jira and a database server. Together they have 90
+tools. Set the three servers to **Search and call**. The client now has one connection with two
+tools. To open an issue, the model searches for "create an issue", reads the parameters of the tool
+it finds, and calls it.
+
+To set it up:
+
+1. Open the workspace in **Governance → Workspaces**, then its **Access** tab.
+2. Under **MCP servers**, choose how AI clients reach each server:
+
+   | Choice | What the AI client gets |
+   |---|---|
+   | **All tools** (the default) | A connection to this server. The model sees every tool of it. |
+   | **Search and call** | One connection for the workspace, shared by all the servers with this choice. The model sees `search` and `call`. |
+
+3. Write a clear **description** on each server. `search` shows the model the name and the
+   description of each server, so the model knows what it can look for.
+4. Ask members to update their client: `ssai sync`, or the Quickstart page.
+
+What stays the same:
+
+- **Tool rules, limits and guardrails** apply to the tool that runs, not to `call`.
+- **The audit log** shows the server and the tool that ran, with the badge **Via search**. A search has
+  its own line, with the tool name `search`.
+- **Each server keeps its own line in the portal**, with its own description and sign-in.
+- **Each server's own address** (`/mcp/<server>`) keeps working.
+
+What to know:
+
+| Situation | What happens |
+|---|---|
+| The workspace uses a small model, for example one you host yourself | Keep **All tools**. A small model often finds the right tool with `search`, then does not run it with `call`. Try your own model before you change the choice for a team. |
+| The AI client loads tools only when it needs them, for example Codex | **Search and call** saves nothing there, and adds a step to each task. Keep **All tools**. |
+| You grant or remove a server, or change its choice | The shared connection follows at once. Its address does not change. |
+| A client signs in with OAuth instead of a key | The user approves once for the workspace. The sign-in reaches only the servers that have OAuth turned on. Servers you add later are included without a new approval, and the approval page says so. |
+| A server needs the user's own account | The user connects it under **Portal → Sign-ins**. Until then, `search` tells the model that the server needs a sign-in. |
+| A server does not answer | `search` returns the tools of the other servers and names the one that did not answer. |
+| A server takes more than 10 seconds to list its tools | A search does not wait longer: it answers without that server, and says so. Keep it on **All tools**. |
+| A server needs a header from the client | **Search and call** is refused for it. Keep it on **All tools**. |
+| A server uses the old SSE transport | **Search and call** is refused for it. Use its Streamable HTTP address if it has one, or keep it on **All tools**. |
+| A server offers prompts or resources | They are not in the shared connection, which has tools only. Use the server's own address. |
+| A tool asks the user a question during a call | The call ends with an error that says so. Use the server's own address for that tool. |
 
 ### Local MCP servers
 

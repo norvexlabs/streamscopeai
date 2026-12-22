@@ -78,6 +78,16 @@
               {/each}
             </ul>
           </div>
+          {#if preview.merged_servers.length > 0}
+            <div>
+              <span class="font-medium text-(--text-primary)">{m.portal_mcp_authorize_merged_servers()}</span>
+              <ul class="mt-1 space-y-0.5 list-disc list-inside">
+                {#each preview.merged_servers as server, i (i)}
+                  <li>{server}</li>
+                {/each}
+              </ul>
+            </div>
+          {/if}
           <div class="break-all">
             <span class="font-medium text-(--text-primary)">{m.portal_consent_redirects_to()}</span>
             <code class="font-mono">{data.consent.redirect_uri}</code>
@@ -129,7 +139,7 @@
         </form>
 
         <p class="text-xs text-(--text-secondary) text-center">
-          {m.portal_mcp_authorize_footer()}
+          {preview.merged_servers.length > 0 ? m.portal_mcp_authorize_merged_footer() : m.portal_mcp_authorize_footer()}
         </p>
       </div>
     {/if}
