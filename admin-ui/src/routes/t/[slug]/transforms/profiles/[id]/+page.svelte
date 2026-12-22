@@ -111,7 +111,7 @@
         {#if ownPhase.length === 0}
           <EmptyState title={`No ${phase} programs`} body={`Add a ${phase} program scoped to this profile.`} />
         {:else}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) divide-y divide-(--border)">
+          <div class="card divide-y divide-(--border)">
             {#each ownPhase as p (p.id)}
               <div class="flex items-center justify-between px-5 py-3 gap-4">
                 <div class="min-w-0">
@@ -126,8 +126,8 @@
                   {#if p.description}<p class="text-xs text-(--text-secondary) mt-1 line-clamp-2">{p.description}</p>{/if}
                 </div>
                 <div class="flex items-center gap-4 shrink-0">
-                  <button onclick={() => toggleProgram(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} {p.name}" class="w-11 h-6 rounded-full transition-colors {p.enabled ? 'bg-(--success)' : 'bg-(--bg-elevated)'} relative">
-                    <span class="absolute top-0.5 {p.enabled ? 'right-0.5' : 'left-0.5'} w-5 h-5 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all"></span>
+                  <button onclick={() => toggleProgram(p)} aria-label="{p.enabled ? 'Disable' : 'Enable'} {p.name}" class="w-11 h-6 rounded-full transition-colors {p.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} relative">
+                    <span class="absolute top-0.5 {p.enabled ? 'right-0.5' : 'left-0.5'} w-5 h-5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
                   </button>
                   <button onclick={() => openEdit(p)} class="text-(--accent) hover:underline text-sm">Edit</button>
                   <button onclick={() => removeProgram(p.id)} class="text-(--error) hover:underline text-sm">Delete</button>

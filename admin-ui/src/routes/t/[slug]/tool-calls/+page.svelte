@@ -273,7 +273,7 @@
   <!-- Filter Bar — Kind → Common → Kind-specific. The kind-specific block is
        hidden under `kind=all` so the operator narrows by kind first, then
        refines. Same layout as /audit. -->
-  <div class="bg-(--bg-card) rounded-xl p-3 border border-(--border) mb-6">
+  <div class="card p-3 mb-6">
     <div class="flex flex-wrap items-end gap-3">
       <!-- ── Kind (plain combo, matches App / Risk styling) ── -->
       <FilterField label="Kind" class="min-w-30">
@@ -434,11 +434,11 @@
 
   <!-- Card list -->
   {#if view.skeleton}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4">
+    <div class="card p-4">
       <Skeleton variant="row" count={10} height="2.75rem" />
     </div>
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+    <div class="card overflow-hidden">
       {#each calls as row (rowKey(row))}
         {const key = $derived(rowKey(row))}
         <ToolCallRowCard

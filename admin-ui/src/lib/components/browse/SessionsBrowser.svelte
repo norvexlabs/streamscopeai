@@ -322,11 +322,11 @@
   {/if}
 
   {#if view.skeleton}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4">
+    <div class="card p-4">
       <Skeleton variant="row" count={8} height="3rem" />
     </div>
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+    <div class="card overflow-hidden">
       <div class="divide-y divide-(--border)">
         {#each sessions as session (session.session_id)}
           {@render branch(session, 0)}

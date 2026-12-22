@@ -93,7 +93,7 @@
             <!-- The other side of the rewrite: what the model was sent before it, or
                  — an observing policy's rewrite, which left the result as sent —
                  what it would have been sent. -->
-            <pre class="text-xs font-mono text-(--error)/80 whitespace-pre-wrap">{event.redacted.not_applied ? event.redacted.redacted_content : event.redacted.original_content}</pre>
+            <pre class="text-xs font-mono text-(--error) whitespace-pre-wrap">{event.redacted.not_applied ? event.redacted.redacted_content : event.redacted.original_content}</pre>
           {:else if resultObj}
             <table class="w-full">
               <tbody>
@@ -115,15 +115,15 @@
           <span class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-mono font-semibold text-(--warning) bg-(--warning-bg) border border-(--warning-border)">{event.redacted.rule_id}</span>
           <div class="flex-1 text-[11px] leading-snug">
             <span class="font-semibold text-(--warning)">{event.redacted.rule_name || m.event_redacted_by_policy()}</span>
-            <span class="text-(--warning)/80"> {event.redacted.not_applied ? m.event_result_rewrite_not_applied() : m.event_result_rewritten()}</span>
+            <span class="text-(--warning)"> {event.redacted.not_applied ? m.event_result_rewrite_not_applied() : m.event_result_rewritten()}</span>
             {#if event.redacted.reason}
-              <div class="text-[10px] text-(--warning)/80 mt-0.5 wrap-break-word">{event.redacted.reason}</div>
+              <div class="text-[10px] text-(--warning) mt-0.5 wrap-break-word">{event.redacted.reason}</div>
             {/if}
           </div>
           <button
             type="button"
             onclick={(e) => { e.stopPropagation(); showOriginal = !showOriginal; expanded = true; }}
-            class="text-[9px] uppercase tracking-wider text-(--warning)/80 hover:text-(--warning) font-semibold border border-(--warning-border) px-1.5 py-0.5 rounded-sm"
+            class="text-[9px] uppercase tracking-wider text-(--warning) hover:text-(--warning-text) font-semibold border border-(--warning-border) px-1.5 py-0.5 rounded-sm"
             title={m.event_toggle_redacted_original()}
           >{showOriginal === !event.redacted.not_applied ? m.event_show_redacted() : m.event_show_original()}</button>
         </div>

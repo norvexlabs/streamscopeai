@@ -15,7 +15,7 @@
     <BrandHeader subtitle="Initial Setup" />
 
     <!-- Setup card -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6">
+    <div class="card p-6">
       <h2 class="text-lg font-semibold text-(--text-primary) mb-2">Create super-admin account</h2>
       <p class="text-sm text-(--text-secondary) mb-6">This account will manage all tenants.</p>
 

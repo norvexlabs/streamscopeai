@@ -167,7 +167,7 @@
   <Tabs {tabs} active={activeTab} onchange={(t) => activeTab = t} />
 
   {#if activeTab === 'overview' && tenant}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6 space-y-4">
+    <div class="card p-6 space-y-4">
       <div class="grid grid-cols-2 gap-4">
         <div>
           <p class="text-xs text-(--text-secondary) mb-1">Name</p>
@@ -213,7 +213,7 @@
         </button>
       </div>
 
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+      <div class="card overflow-hidden">
         <table class="w-full">
           <thead>
             <tr class="border-b border-(--border)">
@@ -328,7 +328,7 @@
   {/if}
 
   {#if activeTab === 'admins'}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+    <div class="card overflow-hidden">
       <table class="w-full">
         <thead>
           <tr class="border-b border-(--border)">

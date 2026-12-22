@@ -438,7 +438,7 @@
       <button
         onclick={confirmDelete}
         disabled={deleting || (referenceCount(deleteTarget) > 0 && !reassignTo)}
-        class="px-3 py-1.5 bg-(--error) hover:opacity-90 text-(--error-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
+        class="px-3 py-1.5 bg-(--error) hover:bg-(--error)/85 text-(--error-fg) text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
       >
         {deleting ? 'Deleting…' : 'Delete'}
       </button>

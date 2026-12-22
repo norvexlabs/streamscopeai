@@ -102,7 +102,7 @@
 </script>
 
 <div class="space-y-4">
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4">
+  <div class="card p-4">
     <div class="flex flex-wrap gap-3 items-end justify-between">
       <p class="text-sm text-(--text-secondary) max-w-2xl">
         Every <span class="font-mono text-(--text-primary)">ssai login</span> registers the
@@ -127,7 +127,7 @@
     </div>
   {/if}
 
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+  <div class="card overflow-hidden">
     {#if loading && rows.length === 0}
       <div class="px-5 py-12 flex justify-center"><Spinner /></div>
     {:else if rows.length === 0}

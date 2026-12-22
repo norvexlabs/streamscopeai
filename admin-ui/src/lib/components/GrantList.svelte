@@ -109,7 +109,7 @@
   {#if granted.length === 0}
     <EmptyState compact title={emptyTitle} body={emptyText} />
   {:else}
-    <ul class="bg-(--bg-card) rounded-xl border border-(--border) divide-y divide-(--border)">
+    <ul class="card divide-y divide-(--border)">
       {#each granted as entry (entry.id)}
         <li class="flex items-center justify-between gap-3 px-4 py-2.5" data-testid="grant-row">
           <div class="min-w-0">

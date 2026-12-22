@@ -151,7 +151,7 @@
       </div>
     {/if}
 
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) mb-4 overflow-hidden">
+    <div class="card mb-4 overflow-hidden">
       <div class="flex items-center justify-between p-5 border-b border-(--border)">
         <div>
           <p class="font-medium text-(--text-primary)">Audit Logging</p>
@@ -159,7 +159,7 @@
         </div>
         <label class="relative inline-flex items-center cursor-pointer shrink-0 ml-4">
           <input type="checkbox" checked={auditEnabled} onchange={toggleAuditEnabled} class="sr-only peer" />
-          <div class="w-11 h-6 bg-(--border) peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:inset-s-0.5 after:bg-white after:ring-1 after:ring-(--bg-primary)/60 after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-(--success)"></div>
+          <div class="w-11 h-6 bg-(--toggle-off) peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-0.5 after:inset-s-0.5 after:bg-(--toggle-knob) after:ring-1 after:ring-(--bg-primary)/60 after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-(--success)"></div>
         </label>
       </div>
 
@@ -172,9 +172,9 @@
           onclick={toggleContentLogging}
           disabled={contentLoggingToggling || !auditEnabled}
           aria-label={contentLoggingEnabled ? 'Disable content logging' : 'Enable content logging'}
-          class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors shrink-0 ml-4 {contentLoggingEnabled && auditEnabled ? 'bg-(--success)' : 'bg-(--border)'}"
+          class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors shrink-0 ml-4 {contentLoggingEnabled && auditEnabled ? 'bg-(--success)' : 'bg-(--toggle-off)'}"
         >
-          <span class="inline-block h-5 w-5 transform rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-transform {contentLoggingEnabled && auditEnabled ? 'translate-x-5' : 'translate-x-0.5'}"></span>
+          <span class="inline-block h-5 w-5 transform rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-transform {contentLoggingEnabled && auditEnabled ? 'translate-x-5' : 'translate-x-0.5'}"></span>
         </button>
       </div>
 
@@ -188,9 +188,9 @@
             onclick={toggleMediaStorage}
             disabled={!contentLoggingEnabled || !auditEnabled}
             aria-label={mediaStorageEnabled ? 'Disable media blob storage' : 'Enable media blob storage'}
-            class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors shrink-0 ml-4 {mediaStorageEnabled && contentLoggingEnabled && auditEnabled ? 'bg-(--success)' : 'bg-(--border)'} {contentLoggingEnabled && auditEnabled ? 'cursor-pointer' : 'cursor-not-allowed'}"
+            class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors shrink-0 ml-4 {mediaStorageEnabled && contentLoggingEnabled && auditEnabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} {contentLoggingEnabled && auditEnabled ? 'cursor-pointer' : 'cursor-not-allowed'}"
           >
-            <span class="inline-block h-5 w-5 transform rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-transform {mediaStorageEnabled && contentLoggingEnabled && auditEnabled ? 'translate-x-5' : 'translate-x-0.5'}"></span>
+            <span class="inline-block h-5 w-5 transform rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-transform {mediaStorageEnabled && contentLoggingEnabled && auditEnabled ? 'translate-x-5' : 'translate-x-0.5'}"></span>
           </button>
         </div>
         {#if mediaStorageEnabled && contentLoggingEnabled && auditEnabled}
@@ -208,7 +208,7 @@
       </div>
     </div>
 
-    <div class="bg-(--bg-card) rounded-xl p-6 border border-(--border) mb-4">
+    <div class="card p-6 mb-4">
       <div class="flex items-center justify-between mb-3">
         <div>
           <p class="font-medium text-(--text-primary)">Retention Policy</p>
@@ -251,7 +251,7 @@
       </div>
     </div>
 
-    <div class="bg-(--bg-card) rounded-xl p-6 border border-(--border)">
+    <div class="card p-6">
       <div class="flex items-center justify-between mb-4">
         <div>
           <p class="font-medium text-(--text-primary)">Database Statistics</p>

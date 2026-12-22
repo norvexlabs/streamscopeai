@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PortalHome } from './api-types.js';
-import { homeTodos, spendBars } from './portalHome.js';
+import { homeTodos, highestDay, spendBars } from './portalHome.js';
 
 const NOW = Date.parse('2026-11-11T12:00:00Z');
 const usd = (amount: number) => ({ amount, currency: 'USD' });
@@ -119,4 +119,15 @@ describe('spendBars', () => {
   it('is empty for no days', () => {
     expect(spendBars([])).toEqual([]);
   });
+});
+
+describe('highestDay', () => {
+	const bar = (day: string, ratio: number) => ({ day, ratio, requests: 1, amount: ratio, currency: 'USD', today: false });
+	it('is the day the strip is scaled to, the later of two alike', () => {
+		expect(highestDay([bar('a', 0.2), bar('b', 1), bar('c', 1), bar('d', 0)])?.day).toBe('c');
+	});
+	it('is none in a week that spent nothing', () => {
+		expect(highestDay([bar('a', 0), bar('b', 0)])).toBeNull();
+		expect(highestDay([])).toBeNull();
+	});
 });

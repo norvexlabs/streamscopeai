@@ -57,7 +57,7 @@
             href={child.href}
             class="flex items-center gap-2 pl-11 pr-3 py-1.5 rounded-lg text-[13px] transition-colors
               {childActive
-              ? 'text-(--accent) bg-(--accent)/10'
+              ? 'text-(--accent) bg-(--nav-active-bg)'
               : 'text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated)'}"
           >
             <span

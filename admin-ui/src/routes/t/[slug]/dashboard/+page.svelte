@@ -23,7 +23,8 @@
 	import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
 	import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
 	import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
-	import TimeSeriesChart, { type ChartRow, type ChartSeries } from '#lib/components/charts/TimeSeriesChart.svelte';
+	import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
+	import type { ChartRow, ChartSeries } from '#lib/chartSeries.js';
 	import { trailingIncomplete } from '#lib/chartHelpers.js';
 	import { upstreamAttention } from '#lib/endpoints.js';
 	import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
@@ -334,12 +335,17 @@
 		})),
 	);
 	const VOLUME_SERIES: ChartSeries[] = [
-		{ key: 'llm', label: 'LLM', color: 'var(--chart-2)', fill: true },
-		{ key: 'mcp', label: 'MCP', color: 'var(--chart-3)' },
-		{ key: 'web', label: 'Web', color: 'var(--chart-4)' },
-		{ key: 'a2a', label: 'A2A', color: 'var(--chart-5)' },
-		{ key: 'errors', label: 'Errors', color: 'var(--error)', dashArray: '4,3' },
+		{ key: 'llm', label: 'LLM', color: 'var(--chart-2)', mark: 'column' },
+		{ key: 'mcp', label: 'MCP', color: 'var(--chart-3)', mark: 'column' },
+		{ key: 'web', label: 'Web', color: 'var(--chart-4)', mark: 'column' },
+		{ key: 'a2a', label: 'A2A', color: 'var(--chart-5)', mark: 'column' },
 		{ key: 'total', label: 'All requests', color: 'var(--text-secondary)', tooltipOnly: true },
+	];
+	// On a scale of their own: beside the volume, a few failures in a hundred
+	// requests are a flat line.
+	const FAILED_SERIES: ChartSeries[] = [
+		{ key: 'errors', label: 'Failed', color: 'var(--error)', mark: 'column' },
+		{ key: 'total', label: 'Of all requests', color: 'var(--text-secondary)', tooltipOnly: true },
 	];
 	const partialLastLlm = $derived(trailingIncomplete(llmBucketStarts, llmInterval));
 	const partialLastMcp = $derived(trailingIncomplete(mcpBucketStarts, mcpInterval));
@@ -521,18 +527,30 @@
 			<div class="mb-3"><Callout severity="error" title={timeseriesError} /></div>
 		{/if}
 		{#if timeseries || !timeseriesError}
-			<TimeSeriesChart
-				title="Requests"
-				{loading}
-				empty={volumeRows.length === 0}
-				rows={volumeRows}
-				series={VOLUME_SERIES}
-				formatY={formatCount}
-				hourly={timeseries?.interval === 'hour'}
-				nowRule
-				legend
-				counts
-			/>
+			<div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+				<div class="lg:col-span-2 min-w-0">
+					<TimeSeriesChart
+						title="Requests"
+						{loading}
+						emptyText="No requests in this period"
+						rows={volumeRows}
+						series={VOLUME_SERIES}
+						formatY={formatCount}
+						hourly={timeseries?.interval === 'hour'}
+						unit="count"
+					/>
+				</div>
+				<TimeSeriesChart
+					title="Failed requests"
+					{loading}
+					rows={volumeRows}
+					series={FAILED_SERIES}
+					formatY={formatCount}
+					hourly={timeseries?.interval === 'hour'}
+					emptyText="Nothing failed in this period"
+					unit="count"
+				/>
+			</div>
 		{/if}
 		{#if cacheActive && cache?.savings?.net_saved !== 0}
 			<a

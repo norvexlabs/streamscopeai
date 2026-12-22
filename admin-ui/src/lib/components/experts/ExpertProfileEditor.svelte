@@ -216,7 +216,7 @@
 {:else if loadError}
   <div class="px-3 py-2 rounded-lg bg-(--error-bg) border border-(--error-border) text-sm text-(--error-text)">{loadError}</div>
 {:else}
-  <section class="bg-(--bg-card) rounded-xl p-5 border border-(--border) mb-6">
+  <section class="card p-5 mb-6">
     <div class="grid gap-4 md:grid-cols-[1fr_minmax(16rem,24rem)] md:items-start">
       <div>
         <h2 class="font-medium text-(--text-primary)">Judge model</h2>
@@ -297,7 +297,7 @@
   </section>
 
   {#if dirty}
-    <div class="sticky bottom-4 mt-6 flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-(--accent) bg-(--bg-secondary) shadow-lg">
+    <div class="sticky bottom-4 mt-6 flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-(--accent) bg-(--bg-secondary) shadow-(--shadow-pop)">
       <span class="text-sm text-(--text-primary)">Unsaved changes</span>
       <div class="flex gap-2">
         <button type="button" onclick={discard} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">Discard</button>

@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.61]
+
+### Added
+
+- **A light theme for the console and the portal.** A small moon, sun or screen icon at the bottom of the menu
+  changes the theme: dark, light, or the one of your device. The browser remembers the choice. Dark stays the
+  theme until you choose another.
+
+### Changed
+
+- **The charts are redrawn.** Each one uses the chart type that fits its data, with colours that stay easy to tell
+  apart, for colour-blind readers too, in both themes.
+- **You can read a chart in more ways.** Show it as a table, select a name in its key to hide that part, or move
+  through it with the arrow keys.
+- **Failed requests have their own chart on the Overview**, so a few failures stay visible beside many requests.
+- **A server's page shows each endpoint on its own.** The KV cache, the prefix cache and the time between tokens have
+  one small chart per endpoint, and the wait has one per priority class. Before, the lines of all endpoints were
+  drawn over each other.
+- **Counts over 7 days on a server's page are shown per 6 hours**, so the columns are wide enough to read. Lines such
+  as latency stay hour by hour.
+- The version, the source link and the theme icon stay in sight at the bottom of the menu while the menu scrolls.
+- Muted text and error text are slightly lighter in the dark theme, so they are easier to read.
+
+### Fixed
+
+- After you change the period on a server's page, the charts no longer show the previous period's figures while the
+  new ones load.
+- A chart's key names a target or a limit only when the chart draws it.
+
 ## [2026.12.60]
 
 ### Changed

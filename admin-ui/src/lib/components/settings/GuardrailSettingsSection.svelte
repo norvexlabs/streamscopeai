@@ -162,12 +162,12 @@
 
 <section class="space-y-4 max-w-4xl">
   {#if loading}
-    <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+    <div class="card p-5">
       <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
     </div>
   {:else}
     <!-- Overview -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Guardrail Classifier Backend</h3>
       <p class="text-xs text-(--text-secondary) mb-2">
         The tenant-wide injection-classifier deployment shared by every guardrail profile. One
@@ -192,7 +192,7 @@
     </div>
 
     <!-- Classifier endpoint -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Classifier</h3>
       <p class="text-xs text-(--text-secondary) mt-1 mb-3">
         The classifier endpoint: the classifier extension, an
@@ -292,7 +292,7 @@
     </div>
 
     <!-- Alerting + advanced -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-4">
+    <div class="card p-5 space-y-4">
       <h3 class="text-sm font-semibold text-(--text-primary)">Alerting &amp; Advanced</h3>
       <ToggleSetting
         label="Notify on Detection (observe)"
@@ -356,7 +356,7 @@
     </div>
 
     {#if testResult}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-3" data-testid="classifier-test-result">
+      <div class="card p-5 space-y-3" data-testid="classifier-test-result">
         <h3 class="text-sm font-semibold text-(--text-primary)">Classifier Test</h3>
         {#if testResult.error}
           <p class="text-xs px-3 py-2 rounded-lg bg-(--error-bg) text-(--error-text) border border-(--error-border)">

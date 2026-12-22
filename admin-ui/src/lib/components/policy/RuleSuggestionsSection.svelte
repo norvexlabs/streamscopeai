@@ -200,7 +200,7 @@
     <div class="flex items-center gap-1 bg-(--bg-primary) border border-(--border) rounded-lg p-0.5">
       {#each [['all', 'All'], ['traffic', 'Traffic-based'], ['framework', 'Framework-aligned']] as [key, label]}
         <button onclick={() => frameworkSource = key as typeof frameworkSource}
-          class="px-3 py-1 text-xs rounded-sm {frameworkSource === key ? 'bg-(--accent)/20 text-(--accent)' : 'text-(--text-secondary) hover:text-(--text-primary)'} transition-colors">
+          class="px-3 py-1 text-xs rounded-sm {frameworkSource === key ? 'bg-(--accent)/15 text-(--accent)' : 'text-(--text-secondary) hover:text-(--text-primary)'} transition-colors">
           {label}
         </button>
       {/each}

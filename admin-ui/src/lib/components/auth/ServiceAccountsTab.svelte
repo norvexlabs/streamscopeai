@@ -214,7 +214,7 @@
       {#snippet icon()}<Icon name="key" size="lg" tone="neutral" />{/snippet}
     </EmptyState>
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+    <div class="card overflow-hidden">
       <table class="w-full text-sm">
         <thead>
           <tr class="border-b border-(--border) bg-(--bg-primary)/30">

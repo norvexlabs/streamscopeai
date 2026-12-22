@@ -327,7 +327,7 @@
     Loading tool rules…
   </div>
 {:else}
-  <div class="bg-(--bg-card) rounded-xl p-3 border border-(--border) mb-4">
+  <div class="card p-3 mb-4">
     <div class="flex flex-wrap items-center gap-2">
       <button onclick={openCreateRule}
         class="px-3 py-1.5 bg-(--accent) text-(--accent-fg) rounded-lg text-sm font-medium hover:bg-(--accent-hover) transition-colors flex items-center gap-1">
@@ -389,7 +389,7 @@
 
   <div class="space-y-2">
     {#if filteredRules.length === 0}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) py-12 text-center">
+      <div class="card py-12 text-center">
         <p class="text-(--text-secondary)">No rules match your filters.</p>
         {#if toolRules.length === 0}
           <p class="text-sm text-(--text-secondary) mt-1">Click "Add Rule" to create one, or "Reset builtins…" to restore the shipped rule library.</p>
@@ -410,7 +410,7 @@
           })
           .join(' AND '))}
         <div id="rule-{rule.id}"
-          class="bg-(--bg-card) rounded-xl border border-(--border) p-3 scroll-mt-24 {isEnabled ? '' : 'opacity-60'}">
+          class="card p-3 scroll-mt-24 {isEnabled ? '' : 'opacity-60'}">
           <div class="flex items-center gap-3">
             <span class="text-xs text-(--text-secondary) w-6 text-right shrink-0 font-mono">{rulePos + 1}</span>
             <div class="flex-1 min-w-0">

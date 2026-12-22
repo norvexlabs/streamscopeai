@@ -77,8 +77,11 @@ function shadowedTokens(css: string, defaults: string): string[] {
 }
 
 // A `:root` token's literal value (`#rrggbb` or `rgba(r, g, b, a)`), as sRGB 0–255 and alpha.
-function tokenColour(name: string): { rgb: number[]; a: number } {
-	const v = new RegExp(`${name}:\\s*([^;]+);`).exec(appCss)?.[1].trim() ?? '';
+// The light sheet is the light block, then what it leaves to the dark one.
+const [darkSheet, lightBlock] = appCss.split('@variant light {');
+const SHEETS = { dark: darkSheet, light: lightBlock + darkSheet };
+function tokenColour(name: string, sheet = SHEETS.dark): { rgb: number[]; a: number } {
+	const v = new RegExp(`${name}:\\s*([^;]+);`).exec(sheet)?.[1].trim() ?? '';
 	const hex = /^#([0-9a-f]{6})$/i.exec(v);
 	if (hex) return { rgb: [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16)), a: 1 };
 	const rgba = /^rgba\(([^)]+)\)$/.exec(v);
@@ -178,7 +181,7 @@ describe('console stylesheet', () => {
 		// over Tailwind's own, at the same specificity and in the same layer.
 		const placeholders = [...css.matchAll(/(?:^|[{}])\s*::placeholder\s*\{([^}]*)\}/g)].flatMap((m) => [...m[1].matchAll(/(?:^|;)\s*color:\s*([^;]+)/g)].map((d) => d[1].trim()));
 		expect(placeholders.length).toBeGreaterThan(1);
-		expect(placeholders.at(-1)).toBe('var(--text-secondary)');
+		expect(placeholders.at(-1)).toBe('var(--text-placeholder)');
 	});
 
 	// Canonicalising costs about 3 ms per distinct utility — ~3 s for the
@@ -218,40 +221,78 @@ describe('console stylesheet', () => {
 		expect(shadowedTokens(appCss, defaults)).toEqual([]);
 	});
 
-	it('every_tag_reads_on_its_tint_and_stays_apart_from_the_others', () => {
-		const tags = [...appCss.matchAll(/--tag-([a-z]+)-text:/g)].map((m) => m[1]);
+	it.each(['dark', 'light'] as const)('every_tag_reads_on_its_tint_and_stays_apart_from_the_others: %s', (theme) => {
+		const sheet = SHEETS[theme];
+		const colour = (name: string) => tokenColour(name, sheet);
+		const tags = [...SHEETS.dark.matchAll(/--tag-([a-z]+)-text:/g)].map((m) => m[1]);
 		expect(tags.length).toBe(10);
 		// A tag sits on a card, or on a hovered row or tile.
 		const surfaces = ['--bg-card', '--bg-elevated'];
 		const low = surfaces.flatMap((surface) =>
 			tags
-				.map((t) => ({ t, ratio: contrast(tokenColour(`--tag-${t}-text`).rgb, over(tokenColour(`--tag-${t}-bg`), tokenColour(surface).rgb)) }))
+				.map((t) => ({ t, ratio: contrast(colour(`--tag-${t}-text`).rgb, over(colour(`--tag-${t}-bg`), colour(surface).rgb)) }))
 				.filter(({ ratio }) => ratio < 4.5)
 				.map(({ t, ratio }) => `${t} on ${surface} ${ratio.toFixed(2)}:1`),
 		);
 		expect(low).toEqual([]);
 		// Positive control: the measure sees text that is too dim on its tint.
-		expect(contrast([0xc0, 0x50, 0x7f], over(tokenColour('--tag-pink-bg'), tokenColour('--bg-card').rgb))).toBeLessThan(4.5);
+		expect(contrast(theme === 'dark' ? [0xc0, 0x50, 0x7f] : [0xd0, 0x70, 0xa0], over(colour('--tag-pink-bg'), colour('--bg-card').rgb))).toBeLessThan(4.5);
 		// Each tint is its own mark colour at 18%, so a retuned series moves both.
 		const markOf = (t: string) => {
-			const v = new RegExp(`--tag-${t}-mark:\\s*([^;]+);`).exec(appCss)?.[1].trim() ?? '';
-			return tokenColour(/^var\((--[\w-]+)\)$/.exec(v)?.[1] ?? `--tag-${t}-mark`);
+			const v = new RegExp(`--tag-${t}-mark:\\s*([^;]+);`).exec(sheet)?.[1].trim() ?? '';
+			return colour(/^var\((--[\w-]+)\)$/.exec(v)?.[1] ?? `--tag-${t}-mark`);
 		};
 		const drifted = tags.filter((t) => {
-			const bg = tokenColour(`--tag-${t}-bg`);
+			const bg = colour(`--tag-${t}-bg`);
 			return bg.a !== 0.18 || bg.rgb.join() !== markOf(t).rgb.join();
 		});
 		expect(drifted).toEqual([]);
 		const close: string[] = [];
 		tags.forEach((a, i) =>
 			tags.slice(i + 1).forEach((b) => {
-				const d = deltaE(tokenColour(`--tag-${a}-text`).rgb, tokenColour(`--tag-${b}-text`).rgb);
+				const d = deltaE(colour(`--tag-${a}-text`).rgb, colour(`--tag-${b}-text`).rgb);
 				if (d < 8) close.push(`${a}/${b} ${d.toFixed(1)}`);
 			}),
 		);
 		expect(close).toEqual([]);
 		// Positive control: the measure sees a pair that is too close.
 		expect(deltaE([0xff, 0xb4, 0x9a], [0xfd, 0xbe, 0xc1])).toBeLessThan(8);
+	});
+
+	it('every_colour_token_has_a_light_value', () => {
+		// A token that is another token's colour follows it; sizes and fonts are shared.
+		const literal = (css: string) => new Set([...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/(--[\w-]+):\s*([^;]*(?:#[0-9a-f]{6}|rgba?\()[^;]*);/gi)].map((m) => m[1]));
+		const root = SHEETS.dark.slice(SHEETS.dark.indexOf('\n:root {'));
+		expect(literal(root).size).toBeGreaterThan(60);
+		const light = declared(lightBlock.slice(0, lightBlock.indexOf('\n  }\n')));
+		expect([...literal(root)].filter((t) => !light.has(t))).toEqual([]);
+	});
+
+	it.each(['dark', 'light'] as const)('text_reads_on_every_surface: %s', (theme) => {
+		const colour = (name: string) => tokenColour(name, SHEETS[theme]);
+		const low: string[] = [];
+		const check = (text: string, under: number[], on: string) => {
+			const ratio = contrast(colour(text).rgb, under);
+			if (ratio < 4.5) low.push(`${text} on ${on} ${ratio.toFixed(2)}:1`);
+		};
+		for (const s of ['--bg-primary', '--bg-secondary', '--bg-card', '--bg-elevated'])
+			for (const text of ['primary', 'secondary', 'tertiary'].map((t) => `--text-${t}`).concat('--accent', '--error', '--warning', '--success')) check(text, colour(s).rgb, s);
+		for (const s of ['--bg-primary', '--bg-card']) {
+			check('--text-placeholder', colour(s).rgb, s);
+			for (const k of ['error', 'warning', 'success', 'info']) check(`--${k}-text`, over(colour(`--${k}-bg`), colour(s).rgb), `--${k}-bg over ${s}`);
+		}
+		check('--accent', over(colour('--nav-active-bg'), colour('--bg-secondary').rgb), 'the selected menu entry');
+		for (const k of ['accent', 'error', 'warning', 'success']) check(`--${k}-fg`, colour(`--${k}`).rgb, `--${k}`);
+		expect(low).toEqual([]);
+		expect(contrast([0x86, 0x97, 0xa0], tokenColour('--bg-elevated').rgb)).toBeLessThan(4.5);
+	});
+
+	// Lightness steps, not contrast: a card that melts into its page makes the whole theme look washed out.
+	it.each(['dark', 'light'] as const)('cards_and_menu_stand_apart_from_the_page: %s', (theme) => {
+		const lightness = (name: string) => oklab(tokenColour(name, SHEETS[theme]).rgb)[0];
+		const page = lightness('--bg-primary');
+		expect(Math.abs(lightness('--bg-card') - page)).toBeGreaterThanOrEqual(4.5);
+		expect(Math.abs(lightness('--bg-secondary') - page)).toBeGreaterThanOrEqual(2);
 	});
 
 	it('no_mark_is_drawn_in_a_tag_text_shade', () => {

@@ -195,7 +195,7 @@
 
       {#if caDescriptor}
         <!-- Trusted CAs — multi-line PEM, its own panel (not a table row). -->
-        <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4 mb-4">
+        <div class="card p-4 mb-4">
           <div class="flex items-center gap-2 mb-1.5">
             <h4 class="text-sm font-semibold text-(--text-primary)">Trusted CAs</h4>
             {#if pendingTokens.has(CA_TOKEN)}
@@ -220,7 +220,7 @@
         </div>
       {/if}
 
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+      <div class="card overflow-hidden">
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">
@@ -281,7 +281,7 @@
       <p class="text-xs text-(--text-secondary) mb-4">
         Live values from the admin-api process — read-only (set via the admin-api deploy environment).
       </p>
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+      <div class="card overflow-hidden">
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">
@@ -318,7 +318,7 @@
       <p class="text-xs text-(--text-secondary) mb-4">
         Presence of secret and bootstrap variables in the admin-api process — values are never displayed.
       </p>
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+      <div class="card overflow-hidden">
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-(--border) text-(--text-tertiary) text-xs uppercase tracking-wider">

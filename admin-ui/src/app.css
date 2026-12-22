@@ -2,6 +2,19 @@
 @import 'tailwindcss' source(none);
 @source './**/*.{html,js,svelte,ts}';
 
+/* The light theme: picked, or the device's own where the person left it to the
+   device. `data-theme` is on <html>, written by the server from the cookie. */
+@custom-variant light {
+  &:where([data-theme='light']) {
+    @slot;
+  }
+  @media (prefers-color-scheme: light) {
+    &:where([data-theme='system']) {
+      @slot;
+    }
+  }
+}
+
 /* A dialog fades in. Opacity alone: a list or calendar placed from a control's
    position while the dialog enters would land off a moving or scaled one. */
 @theme {
@@ -13,7 +26,7 @@
 
 /* Defaults drawn from the tokens: a border or divider whose class names
    no colour draws in --border (Tailwind's own default is the text colour), a
-   placeholder in --text-secondary, and a button shows the pointer cursor
+   placeholder in --text-placeholder, and a button shows the pointer cursor
    (locked by `a_border_with_no_colour_draws_in_the_border_token`). */
 @layer base {
   *,
@@ -24,7 +37,7 @@
     border-color: var(--border);
   }
   ::placeholder {
-    color: var(--text-secondary);
+    color: var(--text-placeholder);
   }
   button:not(:disabled),
   [role='button']:not(:disabled) {
@@ -43,11 +56,13 @@
   --bg-card: #142c38;
   --bg-elevated: #1c3a49;
   --bg-hover: rgba(244, 246, 245, 0.04);
+  --nav-active-bg: rgba(90, 180, 230, 0.1); /* the selected menu entry */
   --bg-scrim: rgba(0, 0, 0, 0.5);
   --bg-scrim-strong: rgba(0, 0, 0, 0.6);
   --text-primary: #f4f6f5;
   --text-secondary: #a9b8bf;
-  --text-tertiary: #8697a0;
+  --text-tertiary: #91a2ab;
+  --text-placeholder: #a9b8bf;
   --accent: #5ab4e6;
   --accent-hover: #7cc4ec;
   /* Text and icons drawn on an --accent fill: the accent is light, so dark ink — a literal,
@@ -56,14 +71,15 @@
   --border: #24404e;
   --success: #34c778;
   --warning: #e8c547;
-  --error: #f06a5b;
+  --warning-mark: var(--warning); /* a warning drawn as a bar or a line */
+  --error: #fd7666;
   /* Text and icons drawn on a solid status fill: the fills are light, so dark ink. */
   --success-fg: #0e1b24;
   --warning-fg: #0e1b24;
   --error-fg: #0e1b24;
 
-  --error-bg: rgba(240, 106, 91, 0.10);
-  --error-border: rgba(240, 106, 91, 0.26);
+  --error-bg: rgba(253, 118, 102, 0.10);
+  --error-border: rgba(253, 118, 102, 0.26);
   --error-text: #f7a79d;
   --warning-bg: rgba(232, 197, 71, 0.10);
   --warning-border: rgba(232, 197, 71, 0.26);
@@ -75,11 +91,28 @@
   --info-border: rgba(90, 180, 230, 0.26);
   --info-text: #9cd2f0;
 
+  /* The product mark (`<BrandMark>`): dark ink on an accent tile. */
+  --logo-scale: 1;
+  --logo-tile: var(--accent);
+  --logo-tile-hover: var(--accent-hover);
+  --logo-roof: var(--accent-fg);
+  --logo-wave: var(--accent-fg);
+  --logo-wave-far: var(--accent-fg);
+
   --focus-ring: #9cd2f0;
+  /* Highlighted code (`lib/syntax-highlight.css`), read on --bg-secondary. */
+  --syntax-keyword: #f47067;
+  --syntax-title: #dcbdfb;
+  --syntax-constant: #6cb6ff;
+  --syntax-string: #96d0ff;
+  --syntax-builtin: #f69d50;
+  --syntax-name: #8ddb8c;
   /* Dim off-state for toggle tracks / switches: one opaque colour, so a
      track reads the same on every background. Roughly text-secondary @ 30% on
      bg-card. */
   --toggle-off: #3d5866;
+  /* The knob of every toggle, on and off. */
+  --toggle-knob: #ffffff;
   /* Tell the browser to render native UI (form controls, date/time pickers,
      <select> popups, default scrollbars) in dark mode, and tint checkboxes /
      radios / range inputs with the brand accent instead of the default blue. */
@@ -99,6 +132,9 @@
      own stack (Inter, then the system sans). The --ui- prefix keeps it out of
      Tailwind's --font-* theme namespace. */
   --ui-font-heading: 'Archivo Variable', 'Inter', system-ui, -apple-system, sans-serif;
+  /* What sets a `card` apart from the page: its outline here, a shadow in light. */
+  --card-border: var(--border);
+  --card-shadow: none;
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.2);
   --shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.35);
 
@@ -106,7 +142,8 @@
      palette for distinguishing multi-series time-series. Cycle --chart-1..10.
      Validated as a set on --bg-card (OKLCH L 0.48–0.67, chroma >= 0.10,
      adjacent pairs >= 8 ΔE under protan/deutan simulation, >= 15 ΔE normal,
-     >= 3:1 contrast): keep the order when changing a value. */
+     >= 3:1 contrast): keep the order when changing a value. Lines cross, so the
+     first four also pass in every pair; past them a line has a dash too. */
   --chart-1: #419bd4; /* blue */
   --chart-2: #805fca; /* violet */
   --chart-3: #24ab7e; /* aurora */
@@ -117,6 +154,13 @@
   --chart-8: #dd6d45; /* orange */
   --chart-9: #13a5b2; /* cyan */
   --chart-10: #767f00; /* olive */
+
+  /* Steps of one measure (P50, P95, P99): one hue, and the figure
+     that is highest stands out most (lightest here, darkest on light). Percentiles are ordered, not good or bad, so they take neither the
+     categorical colours nor the status ones. Validated on --bg-card. */
+  --chart-level-1: #2f7fb4;
+  --chart-level-2: #5ab4e6;
+  --chart-level-3: #b4ddf5;
 
   /* Tag palette — for non-semantic category discrimination on pills/badges.
      Each color has a low-opacity bg (its mark colour at 18%) and a light-on-dark
@@ -153,15 +197,141 @@
   --tag-rose-bg:    rgba(216, 81, 100, 0.18);
   --tag-rose-text:  #fdd0d2;
   --tag-rose-mark:  #d85164;
-  --tag-neutral-bg: rgba(134, 151, 160, 0.18);
+  --tag-neutral-bg: rgba(145, 162, 171, 0.18);
   --tag-neutral-text:#abbec8;
   --tag-neutral-mark:var(--text-tertiary);
+}
+
+/* The light values of the tokens above, colours and shadows only: a neutral grey page,
+   white cards and menu, dark ink. A colour token added above gets its light value here
+   (locked by `every_colour_token_has_a_light_value`). */
+:root {
+  @variant light {
+    color-scheme: light;
+
+    --bg-primary: #eef0f2;
+    --bg-secondary: #ffffff;
+    --bg-card: #ffffff;
+    --bg-elevated: #f0f3f5;
+    --bg-hover: rgba(14, 27, 36, 0.05);
+    --nav-active-bg: #e3f0f9;
+    --bg-scrim: rgba(14, 27, 36, 0.4);
+    --bg-scrim-strong: rgba(14, 27, 36, 0.5);
+    --text-primary: #0e1b24;
+    --text-secondary: #334753;
+    --text-tertiary: #4e606b;
+    --text-placeholder: #586a75;
+    /* The light logo's #2b78a8 in its own hue, one step darker: as text it must read on
+       the page and on its own 10-20% tints, where #2b78a8 does not. */
+    --accent: #0a639f;
+    --accent-hover: #07507a;
+    /* The light fills are dark enough to carry white ink. */
+    --accent-fg: #ffffff;
+    --border: #d5dbe0;
+    --success: #056c32;
+    --warning: #8a5d00;
+    --warning-mark: #b87400; /* text must be darker than a mark; this one stays apart from the red */
+    --error: #c0202a;
+    --success-fg: #ffffff;
+    --warning-fg: #ffffff;
+    --error-fg: #ffffff;
+
+    --error-bg: rgba(192, 32, 42, 0.07);
+    --error-border: rgba(192, 32, 42, 0.32);
+    --error-text: #a3161f;
+    --warning-bg: rgba(255, 186, 32, 0.22);
+    --warning-border: rgba(201, 138, 0, 0.55);
+    --warning-text: #6a4b00;
+    --success-bg: rgba(6, 119, 55, 0.08);
+    --success-border: rgba(6, 119, 55, 0.3);
+    --success-text: #005f2f;
+    --info-bg: rgba(31, 127, 196, 0.09);
+    --info-border: rgba(31, 127, 196, 0.34);
+    --info-text: #0d5580;
+
+    /* The three-colour logo, with no tile. */
+    --logo-scale: 1.4;
+    --logo-tile: transparent;
+    --logo-tile-hover: var(--bg-elevated);
+    --logo-roof: #2b78a8;
+    --logo-wave: #0e1b24;
+    --logo-wave-far: #8697a0;
+
+    --focus-ring: #1f7fc4;
+    --toggle-off: #8697a0;
+    --toggle-knob: #ffffff;
+
+    --syntax-keyword: #b3202c;
+    --syntax-title: #6f3fc4;
+    --syntax-constant: #0550ae;
+    --syntax-string: #0a4a7a;
+    --syntax-builtin: #8f3e00;
+    --syntax-name: #116329;
+
+    --card-border: transparent;
+    --card-shadow: 0 1px 2px rgba(16, 36, 48, 0.07), 0 3px 12px rgba(16, 36, 48, 0.07);
+    --shadow-card: 0 1px 2px rgba(14, 27, 36, 0.07);
+    --shadow-pop: 0 8px 24px rgba(14, 27, 36, 0.18);
+
+    /* Chart series: the dark set's hues, darkened for a white card. Keep the order. */
+    --chart-1: #1f7fc4; /* blue */
+    --chart-2: #6a3fc9; /* violet */
+    --chart-3: #00a57a; /* aurora */
+    --chart-4: #c97a00; /* amber */
+    --chart-5: #cf4a8f; /* pink */
+    --chart-6: #2f8a1d; /* green */
+    --chart-7: #3f55c8; /* indigo */
+    --chart-8: #d9602f; /* orange */
+    --chart-9: #0097a7; /* cyan */
+    --chart-10: #7a8200; /* olive */
+
+    /* P50, P95, P99: one hue, DARK where the figure is highest (the reverse of the dark set). */
+    --chart-level-1: #4a99d6;
+    --chart-level-2: #1f7fc4;
+    --chart-level-3: #0a4a7c;
+
+    /* Tags: the tint is the mark colour at 18%, as in the dark set. */
+    --tag-blue-bg: rgba(31, 127, 196, 0.18);
+    --tag-blue-text: #055e9c;
+    --tag-violet-bg: rgba(106, 63, 201, 0.18);
+    --tag-violet-text: #7339af;
+    --tag-teal-bg: rgba(0, 165, 122, 0.18);
+    --tag-teal-text: #006a3e;
+    --tag-amber-bg: rgba(201, 122, 0, 0.18);
+    --tag-amber-text: #8a4c07;
+    --tag-pink-bg: rgba(207, 74, 143, 0.18);
+    --tag-pink-text: #a4216f;
+    --tag-cyan-bg: rgba(0, 151, 167, 0.18);
+    --tag-cyan-text: #004b58;
+    --tag-orange-bg: rgba(217, 96, 47, 0.18);
+    --tag-orange-text: #af220a;
+    --tag-indigo-bg: rgba(63, 85, 200, 0.18);
+    --tag-indigo-text: #2c3bad;
+    --tag-rose-bg: rgba(194, 58, 80, 0.18);
+    --tag-rose-text: #8c003a;
+    --tag-rose-mark: #c23a50;
+    --tag-neutral-bg: rgba(78, 96, 107, 0.18);
+    --tag-neutral-text: #46585f;
+  }
+}
+
+/* The box every page is made of. A state on it (hover, selected, error) sets `border-…` beside it. */
+@utility card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--card-shadow);
 }
 
 /* The global rules sit in the utilities layer after Tailwind's own: a
    utility of higher specificity (`focus:outline-hidden`) still beats them, and
    they beat an equal one. */
 @layer utilities {
+  /* Set for the instant a theme is changed (`<ThemeButton>`). */
+  [data-theme-changing] * {
+    transition: none !important;
+  }
+
   *:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 2px;

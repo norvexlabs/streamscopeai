@@ -311,7 +311,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       }
       return `Modified by: ${names.join(', ')}`;
     },
-    classes: 'bg-emerald-900/20 text-emerald-300 border border-emerald-500/30',
+    classes: 'bg-(--success-bg) text-(--success-text) border border-(--success-border)',
     iconName: 'pencil',
   },
   modified_not_applied: {
@@ -321,7 +321,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm', 'mcp', 'a2a'],
     tooltip: () =>
       'Policy produced a rewrite or a refusal that did not reach the wire — the tool policy observes, the submitting enforcement point is verdict-only, the analyzed answer had already reached the client, the block was a signed thinking block the provider requires back unchanged, a request script made an edit the request has no place for, or a script reshaping the conversation rebuilt a turn without content it could not see (an image, thinking, a signature)',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'pencil',
   },
   compressed: {
@@ -368,7 +368,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const list = b.names.length > 0 ? `: ${b.names.join(', ')}` : '';
       return `${phase}-phase tool policy blocked ${b.count} tool call(s)${list}`;
     },
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'shield',
   },
   tool_block_not_applied: {
@@ -382,7 +382,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const list = b.names.length > 0 ? `: ${b.names.join(', ')}` : '';
       return `${phase}-phase tool policy would have blocked ${b.count} tool call(s)${list}, and they were not stopped: the tool policy observes, the submitting enforcement point is verdict-only, or the analyzed answer had already reached the client`;
     },
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'shield',
   },
   tool_blocked_overflow: {
@@ -395,7 +395,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const list = b.names.length > 0 ? `: ${b.names.join(', ')}` : '';
       return `Tool block exceeded the analysis window — fail-closed dropped ${b.count} call(s)${list}`;
     },
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   block_overflow: {
@@ -407,7 +407,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'block_overflow') return '';
       return `${b.kind === 'text' ? 'Text' : 'Thinking'} block exceeded the buffered-event cap — ${b.count} block(s) dropped (fail-closed)`;
     },
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   script_error: {
@@ -421,7 +421,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const progs = b.programs.length > 0 ? `: ${b.programs.join(', ')}` : '';
       return `${b.count} ${phase}-phase script(s) failed in fail-closed mode${progs}`;
     },
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   protocol_translated: {
@@ -435,7 +435,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const dropped = b.not_carried ?? [];
       return dropped.length ? `${base}. Not carried to the upstream: ${dropped.join('; ')}` : base;
     },
-    classes: 'bg-zinc-800 text-zinc-300 border border-zinc-700',
+    classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'arrowsLR',
   },
   upstream_adapted: {
@@ -483,7 +483,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       }
       return 'Hit the catch-all proxy — request path did not match a dedicated handler';
     },
-    classes: 'bg-zinc-800 text-zinc-300 border border-zinc-700',
+    classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'compass',
   },
   sanitized_tool_names: {
@@ -495,7 +495,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'sanitized_tool_names') return '';
       return `${b.count} tool name(s) rewritten before forwarding upstream`;
     },
-    classes: 'bg-zinc-800 text-zinc-300 border border-zinc-700',
+    classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'broom',
   },
   response_sanitized_tool_names: {
@@ -507,7 +507,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'response_sanitized_tool_names') return '';
       return `${b.count} tool name(s) emitted by the model rewritten before delivery to the client (see transform_diff.injection_blocks for the original→sanitized mapping)`;
     },
-    classes: 'bg-zinc-800 text-zinc-300 border border-zinc-700',
+    classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'broom',
   },
   agent_alert: {
@@ -519,7 +519,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'agent_alert') return '';
       return `Agent expert "${b.axis}" raised a ${b.level} alert`;
     },
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'bell',
   },
   session_alert: {
@@ -533,7 +533,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       // on it; the per-expert breakdown is in the session detail.
       return `Session alert (${b.level}, the most severe) raised by ${b.experts.join(', ')} — open the session for the per-expert breakdown`;
     },
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'bell',
   },
   // MCP-specific signals. Both share the operator-attention treatment so
@@ -577,7 +577,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const label = codeMap[b.rpc_code] ?? `code ${b.rpc_code}`;
       return `JSON-RPC error ${b.rpc_code} — ${label}`;
     },
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   mcp_legacy_sse: {
@@ -587,7 +587,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['mcp'],
     tooltip: () =>
       'Upstream is using the legacy text/event-stream GET transport — has not migrated to Streamable HTTP (MCP spec 2025-03-26+)',
-    classes: 'bg-zinc-800 text-zinc-300 border border-zinc-700',
+    classes: 'bg-(--bg-elevated) text-(--text-secondary) border border-(--border)',
     iconName: 'arrowsLR',
   },
   mcp_sampling_intercepted: {
@@ -619,7 +619,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['mcp', 'web'],
     tooltip: () =>
       'Web-search request was blocked by tool policy before reaching the upstream search engine',
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'shield',
   },
   web_url_filtered: {
@@ -631,7 +631,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'web_url_filtered') return '';
       return `${b.count} URL(s) dropped by a URL filter: the Web tool's destination lists, or the client's own domain list (the web audit row names which)`;
     },
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'shield',
   },
   web_all_results_filtered: {
@@ -641,7 +641,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['web'],
     tooltip: () =>
       'Every result returned by the upstream search engine was filtered out by tenant policy — empty result list returned to the model',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'shield',
   },
   web_rate_limited: {
@@ -650,7 +650,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     family: 'web',
     surfaces: ['web'],
     tooltip: () => 'Web-search call rejected: per-tenant rate limit exceeded',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_content_stripped: {
@@ -662,7 +662,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'web_content_stripped') return '';
       return `Web-fetch content stripped before reaching the model: ${b.reason}`;
     },
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'broom',
   },
   record_stripped: {
@@ -675,7 +675,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       const why = b.reason === 'too_deep' ? 'nested too deep' : 'too large';
       return `This record was ${why} for the gateway to deliver whole: its structured payloads (parameters, results, diffs) were not stored and long text may be replaced by a size note — identity, status, tokens and cost were kept`;
     },
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'broom',
   },
   content_unavailable: {
@@ -685,7 +685,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Some content this request named — a conversation message, its tool definitions, its system prompt or a media file — never reached the console: the gateway could not deliver it, or the console could not store it. The request is recorded and its conversation renders without that content',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_ssrf_refused: {
@@ -695,7 +695,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['web'],
     tooltip: () =>
       'Web-fetch URL pointed at a private / link-local / loopback address — refused by the SSRF guard before any network call',
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'shield',
   },
   web_scheme_refused: {
@@ -705,7 +705,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['web'],
     tooltip: () =>
       'Web-fetch URL used a non-http(s) scheme (file:, gopher:, javascript:, …) — refused by the scheme allowlist',
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'shield',
   },
   web_substituted_server: {
@@ -744,7 +744,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Substitution loop hit the per-request iteration cap and stopped — final upstream output was forwarded as-is',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_tool_error: {
@@ -754,7 +754,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Substituted web call returned an executor error — the model received the error and continued',
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   web_substitution_truncated_stream: {
@@ -764,7 +764,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Upstream stream ended without a Done event while pending intercepts were queued — the loop forwarded the last bytes as-is and dropped the pending intercepts',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_mixed_pending: {
@@ -774,7 +774,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'One upstream turn emitted both intercepted and real tool_use blocks. The agent loop dispatched the intercepted call for audit and parked the result; the next request in the same session splices it back into history.',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_mixed_pending_spliced: {
@@ -786,7 +786,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'web_substitution_mixed_pending_spliced') return '';
       return `${b.count} parked mixed-pending result${b.count === 1 ? '' : 's'} from a prior request in this session were folded into the conversation as synthesised assistant tool_use → user tool_result pairs before forwarding upstream`;
     },
-    classes: 'bg-emerald-900/20 text-emerald-300 border border-emerald-500/30',
+    classes: 'bg-(--success-bg) text-(--success-text) border border-(--success-border)',
     iconName: 'alert',
   },
   web_substitution_mixed_pending_splice_failed: {
@@ -798,7 +798,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'web_substitution_mixed_pending_splice_failed') return '';
       return `${b.count} parked mixed-pending result${b.count === 1 ? '' : 's'} were drained from the cross-request cache but could not be folded into the upstream request (translation or re-parse failed) and were dropped — see injection_blocks for the underlying error`;
     },
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   web_replay_folded: {
@@ -810,7 +810,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       if (b.code !== 'web_replay_folded') return '';
       return `${b.count} web tool result${b.count === 1 ? '' : 's'} the client sent back could not be restored as the call the gateway ran and ${b.count === 1 ? 'was' : 'were'} forwarded as marked text instead`;
     },
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_withheld: {
@@ -820,7 +820,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'The model called a web tool beside a call the client runs, in one turn: the web call was withheld and not run (the model asks again once it has the client\'s results)',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_forward_failed: {
@@ -830,7 +830,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Re-issuing the upstream call after a substitution round failed (transport / HTTP error / closure missing); the agent loop stopped and yielded a synthetic error marker to the client',
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   web_substitution_serialize_failed: {
@@ -840,7 +840,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Re-serializing the cumulative DomainRequest for the next substitution round failed; the agent loop stopped and yielded a synthetic error marker',
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
   web_substitution_non_streaming: {
@@ -850,7 +850,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'A non-streaming request matched a substitution rule, but the agent loop is streaming-only — the upstream tool_use was forwarded to the client unchanged',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_history_cap: {
@@ -860,7 +860,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Cumulative DomainRequest body for the next substitution round exceeded web.substitution_history_max_bytes — the loop dropped its oldest tool_use/tool_result splices to bring the body under cap',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   web_substitution_cancelled: {
@@ -870,7 +870,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
     surfaces: ['llm'],
     tooltip: () =>
       'Substitution agent loop was cancelled mid-flight (client SSE disconnect or upstream timeout) — pending intercepted calls were dropped without dispatching, no further upstream egress was incurred',
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'alert',
   },
   // Inline injection guardrail — screens untrusted web search/fetch content
@@ -891,7 +891,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
           : 'flagged (content left untouched — observe mode)';
       return `Injection guardrail ${verb}: ${cats} — ${severityBucket(b.max_confidence)} confidence`;
     },
-    classes: 'bg-amber-900/20 text-amber-300 border border-amber-500/30',
+    classes: 'bg-(--warning-bg) text-(--warning-text) border border-(--warning-border)',
     iconName: 'shield',
   },
   cache_hit: {
@@ -1116,7 +1116,7 @@ export const BADGE_REGISTRY: Record<AuditBadge['code'], BadgeRegistryEntry> = {
       }
       return `Injection guardrail detector errored (${b.reason}) — fail-mode decided the outcome; content went unscored`;
     },
-    classes: 'bg-red-900/20 text-red-300 border border-red-500/30',
+    classes: 'bg-(--error-bg) text-(--error-text) border border-(--error-border)',
     iconName: 'alert',
   },
 };

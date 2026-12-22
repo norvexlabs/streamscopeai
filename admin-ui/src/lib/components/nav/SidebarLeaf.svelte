@@ -18,7 +18,7 @@
     href={item.href}
     class="flex items-center gap-3 px-3 py-2 rounded-lg transition-colors group relative
       {active
-      ? 'bg-(--accent)/10 text-(--accent)'
+      ? 'bg-(--nav-active-bg) text-(--accent)'
       : 'text-(--text-secondary) hover:bg-(--bg-elevated) hover:text-(--text-primary)'}"
     title={collapsed ? item.label : ''}
   >

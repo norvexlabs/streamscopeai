@@ -172,13 +172,13 @@
           <div class="flex-1 text-[11px] leading-snug">
             <span class="font-semibold text-(--warning)">{event.blocked.rule_title ?? msg.event_would_block()}</span>
             {#if event.blocked.rule_title}
-              <span class="text-(--warning)/80"> {msg.event_would_block_suffix()}</span>
+              <span class="text-(--warning)"> {msg.event_would_block_suffix()}</span>
             {/if}
             {#if event.blocked.reason}
-              <div class="text-[10px] text-(--warning)/80 mt-0.5 wrap-break-word">{event.blocked.reason}</div>
+              <div class="text-[10px] text-(--warning) mt-0.5 wrap-break-word">{event.blocked.reason}</div>
             {/if}
           </div>
-          <span class="text-[9px] uppercase tracking-wider text-(--warning)/70 font-semibold">{event.blocked.phase}</span>
+          <span class="text-[9px] uppercase tracking-wider text-(--warning) font-semibold">{event.blocked.phase}</span>
         </div>
       {:else if event.blocked}
         <div class="flex items-start gap-2 px-4 py-2 border-t border-(--error)/30 bg-(--error-bg)">
@@ -192,15 +192,15 @@
           <div class="flex-1 text-[11px] leading-snug">
             {#if event.blocked.rule_title}
               <span class="font-semibold text-(--error)">{event.blocked.rule_title}</span>
-              <span class="text-(--error)/80"> {msg.event_blocked_by_policy_suffix()}</span>
+              <span class="text-(--error)"> {msg.event_blocked_by_policy_suffix()}</span>
             {:else}
               <span class="font-semibold text-(--error)">{msg.event_blocked_by_policy()}</span>
             {/if}
             {#if event.blocked.reason}
-              <div class="text-[10px] text-(--error)/80 mt-0.5 wrap-break-word">{event.blocked.reason}</div>
+              <div class="text-[10px] text-(--error) mt-0.5 wrap-break-word">{event.blocked.reason}</div>
             {/if}
           </div>
-          <span class="text-[9px] uppercase tracking-wider text-(--error)/70 font-semibold">{event.blocked.phase}</span>
+          <span class="text-[9px] uppercase tracking-wider text-(--error) font-semibold">{event.blocked.phase}</span>
         </div>
       {/if}
       {#if event.intercepted}
@@ -209,7 +209,7 @@
           <a
             href={selfScoped ? undefined : scopeHref(slug, page.url.pathname, `/policy?rule_id=${encodeURIComponent(event.intercepted.rule_id)}`)}
             title={msg.event_view_rule({ id: event.intercepted.rule_id })}
-            class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-mono font-semibold text-(--accent) bg-(--accent)/20 border border-(--accent)/40 hover:bg-(--accent)/30 transition-colors"
+            class="inline-flex items-center px-1.5 py-0.5 rounded-sm text-[10px] font-mono font-semibold text-(--accent) bg-(--accent)/15 border border-(--accent)/40 hover:bg-(--accent)/30 transition-colors"
           >{event.intercepted.rule_id}</a>
           <div class="flex-1 text-[11px] leading-snug" style="color: var(--accent)">
             {#if event.intercepted.rule_title}

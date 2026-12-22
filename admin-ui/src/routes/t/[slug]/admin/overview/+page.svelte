@@ -23,21 +23,23 @@
   type ApplianceDisk = components['schemas']['ApplianceDisk'];
   type ApplianceDiskPressure = components['schemas']['ApplianceDiskPressure'];
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
+  import Meter from '#lib/components/Meter.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
   import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
   import DataTable from '#lib/components/dashboard/DataTable.svelte';
   import Callout from '#lib/components/Callout.svelte';
-  import TimeSeriesChart, { type ChartRow, type ChartSeries } from '#lib/components/charts/TimeSeriesChart.svelte';
-  import { seriesColor } from '#lib/chartHelpers.js';
+  import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
+  import { foldSmallest, type ChartRow, type ChartSeries } from '#lib/chartSeries.js';
+  import { seriesColor, seriesDash } from '#lib/chartHelpers.js';
   import AuditRowCard from '#lib/components/audit/AuditRowCard.svelte';
 
   // Latency percentile lines — severity colours, like the LLM latency card.
   const LATENCY_SERIES: ChartSeries[] = [
-    { key: 'p50', label: 'p50', color: 'var(--success)' },
-    { key: 'p95', label: 'p95', color: 'var(--warning)' },
-    { key: 'p99', label: 'p99', color: 'var(--error)' },
+    { key: 'p50', label: 'P50', color: 'var(--chart-level-1)' },
+    { key: 'p95', label: 'P95', color: 'var(--chart-level-2)' },
+    { key: 'p99', label: 'P99', color: 'var(--chart-level-3)' },
   ];
 
   let edgeStats = $state<GlobalEdgeStats | null>(null);
@@ -62,7 +64,7 @@
   const period = $derived(`${consoleScope.periodDays}d`);
   const isHourly = $derived(edgeStats?.interval === 'hour');
   const chartSeries = $derived<ChartSeries[]>(
-    series.map((e, i) => ({ key: e.edge_name, label: e.edge_name, color: seriesColor(i) })),
+    series.map((e, i) => ({ key: e.edge_name, label: e.edge_name, color: seriesColor(i), dashArray: seriesDash(i) })),
   );
 
   // Edge connectivity (live status) — fetched separately from /admin/edge-nodes.
@@ -171,9 +173,15 @@
     return rows;
   }
 
-  function formatMb(v: number): string {
-    return v >= 1024 ? `${(v / 1024).toFixed(1)} GB` : `${Math.round(v)} MB`;
-  }
+  // Every edge's requests add up to the platform's; past ten edges the smallest
+  // share one part, so no two parts look alike.
+  const requestChart = $derived(
+    foldSmallest(
+      chartData('requests'),
+      chartSeries.map((s): ChartSeries => ({ ...s, mark: 'column', dashArray: undefined })),
+    ),
+  );
+
   // Idle proxies run well below 1% CPU; rounding to a whole percent makes
   // every Y-axis tick read "0%" even when the line is clearly rising.
   function formatPct(v: number): string {
@@ -334,24 +342,21 @@
     for (const e of series) for (const b of e.buckets) if (b.memory_limit_mb) max = Math.max(max, b.memory_limit_mb);
     return max > 0 ? max : null;
   });
+  // Plotted in the unit it is labelled in, so that the axis is round in it.
+  const memoryChart = $derived.by(() => {
+    const rows = chartData('avg_memory_mb');
+    const top = Math.max(memLimitMb ?? 0, ...rows.flatMap((r) => series.map((e) => Number(r[e.edge_name]))));
+    if (top < 1024) return { rows, limit: memLimitMb, format: (v: number) => `${Math.round(v)} MB` };
+    return {
+      rows: rows.map((r): ChartRow => ({
+        timestamp: r.timestamp,
+        ...Object.fromEntries(series.map((e) => [e.edge_name, Number(r[e.edge_name]) / 1024])),
+      })),
+      limit: memLimitMb == null ? null : memLimitMb / 1024,
+      format: (v: number) => `${v.toFixed(v < 1 ? 2 : 1)} GB`,
+    };
+  });
 </script>
-
-{#snippet chart(
-  title: string,
-  metric: 'requests' | 'avg_cpu_percent' | 'avg_memory_mb',
-  formatY: (v: number) => string,
-  yFloor: number | null = null,
-)}
-  <TimeSeriesChart
-    {title}
-    {loading}
-    rows={chartData(metric)}
-    series={chartSeries}
-    {formatY}
-    hourly={isHourly}
-    yFloor={yFloor ?? 0}
-  />
-{/snippet}
 
 <DashboardScaffold
   title="Platform Overview"
@@ -419,6 +424,7 @@
       icon="memory"
       valueColor={memoryColor}
       trendValue={memoryPressure?.pct ?? undefined}
+      meter={memoryPressure?.pct ?? undefined}
       {loading}
     />
     <MetricCard
@@ -429,6 +435,7 @@
       icon="storage"
       valueColor={storageColor}
       trendValue={storageUsedPct}
+      meter={storageUsedPct}
       {loading}
     />
   </MetricGrid>
@@ -499,32 +506,44 @@
     </div>
   {/if}
 
-  <!-- Per-edge legend — shared across every chart below -->
-  {#if chartSeries.length > 0}
-    <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 mb-3">
-      {#each chartSeries as s (s.key)}
-        <span class="inline-flex items-center gap-1.5 text-xs text-(--text-secondary)">
-          <span class="w-2.5 h-2.5 rounded-xs" style="background-color: {s.color}"></span>
-          {s.key}
-        </span>
-      {/each}
-    </div>
-  {/if}
-
   <!-- Operational time-series — side by side -->
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
-    {@render chart('Requests', 'requests', formatCount)}
+    <TimeSeriesChart
+      title="Requests"
+      {loading}
+      rows={requestChart.rows}
+      series={requestChart.series}
+      formatY={formatCount}
+      hourly={isHourly}
+      unit="count"
+    />
     <TimeSeriesChart
       title="Platform Latency"
       {loading}
       rows={latencyRows}
       series={LATENCY_SERIES}
       formatY={formatLatency}
+      unit="duration"
       hourly={isHourly}
-      legend
     />
-    {@render chart('CPU', 'avg_cpu_percent', formatPct)}
-    {@render chart('Memory', 'avg_memory_mb', formatMb, memLimitMb)}
+    <TimeSeriesChart
+      title="CPU"
+      {loading}
+      rows={chartData('avg_cpu_percent')}
+      series={chartSeries}
+      formatY={formatPct}
+      hourly={isHourly}
+    />
+    <TimeSeriesChart
+      title="Memory"
+      {loading}
+      rows={memoryChart.rows}
+      series={chartSeries}
+      formatY={memoryChart.format}
+      hourly={isHourly}
+      yFloor={memoryChart.limit ?? 0}
+      references={memoryChart.limit == null ? [] : [{ value: memoryChart.limit, label: `Limit ${memoryChart.format(memoryChart.limit)}`, color: 'var(--warning-mark)' }]}
+    />
   </div>
 
   <!-- Tenant load + platform events — side by side -->
@@ -598,7 +617,8 @@
           {:else if column === 'used'}
             {formatBytes(e.bytes)}{#if e.pct != null}<span
                 style="color: {e.pct >= 90 ? 'var(--error)' : e.pct >= 75 ? 'var(--warning)' : 'var(--text-tertiary)'}"
-              > · {e.pct.toFixed(0)}%</span>{/if}
+              > · {e.pct.toFixed(0)}%</span>
+              <span class="block mt-1 ml-auto w-24"><Meter percent={e.pct} color={e.pct >= 90 ? 'var(--error)' : e.pct >= 75 ? 'var(--warning)' : 'var(--accent)'} /></span>{/if}
           {:else if column === 'ratio'}
             <span
               title={e.hitRatio

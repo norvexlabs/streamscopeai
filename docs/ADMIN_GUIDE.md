@@ -125,6 +125,10 @@ Bookmark the page after you sign in. Console addresses start with `/t/acme/` and
 with `/portal/t/acme/`. You can keep several organizations open in the same browser.
 Signing out of one leaves the others open.
 
+The console is dark at first. To change it, press the small icon at the bottom of the menu: a moon is
+dark, a sun is light, and a screen follows your device. This browser remembers your choice, for the
+portal too.
+
 Use Chrome or Edge 111 or later, Safari 16.4 or later, or Firefox 128 or later.
 Older browsers may display incorrect colours or omit styles.
 
@@ -4162,6 +4166,12 @@ Two protections can still change the result and cause the provider to refuse the
 | **Transforms**, **Experts** | Which programs fail? What did the experts find? |
 | **Proxy** | Which protocols do clients use, and what does the gateway translate? |
 
+**How to read a chart.**
+- Point at the chart to read one moment. With the keyboard, select the chart and press the left and right arrow keys.
+- Select a name in the key to hide that line or column. Select it again to show it.
+- Select the table icon at the top of a chart to read its figures as a table.
+- On **Overview**, failed requests have their own chart, **Failed requests**, so a few failures stay visible beside many requests.
+
 **How to read a dashboard.** The same rules hold on every page:
 - **One count.** The lists of a page count the same requests as its cards. A list that leaves some
   out says which under its title.
@@ -4285,7 +4295,8 @@ ended (a long answer lands whole in the step it ended in) — then its own queue
 first token (the time between tokens in the tooltip), with preemptions and the prefix-cache hit rate
 when there is something to show.
 
-These cards too show the last 15 minutes beside the period. A period with nothing held, or no
+These cards too show the last 15 minutes beside the period, with one small chart per endpoint. Over
+7 days, counts are shown for every 6 hours; percentiles stay hour by hour. A period with nothing held, or no
 preemption, says so in one line instead of a card of zeros. Then requests and waits per class over
 time, each replica's health, share of traffic, failures and in-flight limit (its own, or the
 server's default), the priority classes it served with how many waited and why any were refused, and

@@ -150,7 +150,7 @@
   </div>
 
   <!-- Filter bar -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4">
+  <div class="card p-4">
     <div class="flex flex-wrap gap-3 items-center">
       <input
         bind:value={filters.values.q}
@@ -194,7 +194,7 @@
   {/if}
 
   <!-- Table -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+  <div class="card overflow-hidden">
     {#if loading && !response}
       <div class="px-5 py-12 text-center text-sm text-(--text-secondary)">Loading tokens…</div>
     {:else if response && response.items.length === 0}

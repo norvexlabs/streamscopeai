@@ -89,16 +89,16 @@
     <BrandHeader subtitle={tenant ? tenant.name : subtitle} />
 
     {#if unavailable}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6 text-center">
+      <div class="card p-6 text-center">
         <p class="text-(--text-secondary)">{m.login_error_unavailable()}</p>
       </div>
     {:else if notFound}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6 text-center">
+      <div class="card p-6 text-center">
         <p class="text-(--text-secondary)">{notFoundLabel}</p>
         <a href={backHref} class="text-(--accent) text-sm mt-2 inline-block">{m.login_back_to_login()}</a>
       </div>
     {:else if tenant?.auth_mode === 'oidc'}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6">
+      <div class="card p-6">
         <h2 class="text-lg font-semibold text-(--text-primary) mb-6">{tenant.name}</h2>
         {#if failureLabel}
           <div class="mb-4 p-3 rounded-lg bg-(--error-bg) border border-(--error)/20 text-sm text-(--error)">
@@ -112,7 +112,7 @@
         </a>
       </div>
     {:else}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6">
+      <div class="card p-6">
         <h2 class="text-lg font-semibold text-(--text-primary) mb-6">
           {#if tenant?.name && tenant.slug !== 'system'}
             {tenant.name}

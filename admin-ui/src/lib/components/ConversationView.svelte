@@ -47,7 +47,7 @@
   } from '#lib/mediaCall.js';
   import hljs from 'highlight.js/lib/common';
   import { renderMarkdown as renderMd } from '#lib/markdown.js';
-  import 'highlight.js/styles/github-dark-dimmed.css';
+  import '#lib/syntax-highlight.css';
 
   type ConversationEvent = components['schemas']['ConversationEvent'];
   type WebAuditLogEntry = components['schemas']['WebAuditLogEntry'];
@@ -404,7 +404,7 @@
                 {#if txSummary.hasData}
                   <button
                     onclick={() => toggleBlock(`diff-${turnNum}`)}
-                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {expandedBlocks[`diff-${turnNum}`] ? 'bg-(--success) text-(--success-fg)' : 'bg-(--tag-teal-bg) text-(--success) hover:bg-(--success-bg)'}"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-[9px] font-medium transition-colors {expandedBlocks[`diff-${turnNum}`] ? 'bg-(--success) text-(--success-fg)' : 'bg-(--success-bg) text-(--success-text) hover:bg-(--bg-elevated)'}"
                     title={m.conv_transform_summary()}
                   >
                     {#if txSummary.requestTransforms > 0 || txSummary.responseTransforms > 0}
@@ -901,7 +901,7 @@
             <!-- Hidden prior media -->
           {:else}
             <div class="flex {event.role === 'assistant' ? 'justify-end' : 'justify-start'} {!event.is_new ? 'opacity-40' : ''}">
-              <div class="max-w-[85%] rounded-xl overflow-hidden border border-(--border) bg-(--bg-card)">
+              <div class="card max-w-[85%] overflow-hidden">
                 <div class="px-3 py-2 flex items-center gap-2 text-[10px] uppercase tracking-wider text-(--text-secondary) border-b border-(--border)">
                   {#if event.content_type === 'image'}
                     <span>{m.conv_media_image()}</span>

@@ -39,6 +39,9 @@ export const ICON = {
   trendingUp:
     'M2.25 18 9 11.25l4.306 4.306a11.95 11.95 0 0 1 5.814-5.518l2.74-1.22m0 0-5.94-2.281m5.94 2.28-2.28 5.941',
 
+  /** Rows and columns — a chart's figures as a table. */
+  table: 'M3.75 5.25h16.5v13.5H3.75zM3.75 9.75h16.5M3.75 14.25h16.5M9.75 9.75v9',
+
   // ── Dashboard cards ─────────────────────────────────────────────────
   /** Edge node / server stack — admin overview "Edge Nodes" tile. */
   edge:
@@ -56,6 +59,9 @@ export const ICON = {
     'M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1',
   /** Lightning bolt — "Anthropic Messages" protocol / "With transforms" tile. */
   bolt: 'M3.75 13.5l10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75z',
+  /** Sun and moon — the light and the dark theme. */
+  sun: 'M12 3v2.25m6.364.386-1.591 1.591M21 12h-2.25m-.386 6.364-1.591-1.591M12 18.75V21m-4.773-4.227-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0Z',
+  moon: 'M21.752 15.002A9.72 9.72 0 0 1 18 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 0 0 3 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 0 0 9.002-5.998Z',
   /** Product mark — a peak over two waves (the Norvex Labs mark); the console's brand tile. */
   brand:
     'M3.36 9.6 L12 4.32 L20.64 9.6 M3.36 14.88 Q7.68 12 12 14.88 T20.64 14.88 M3.36 19.68 Q7.68 16.8 12 19.68 T20.64 19.68',
@@ -245,6 +251,7 @@ export const ICON_TONE: Record<IconName, Tone> = {
   arrowUp: 'neutral',
   arrowDown: 'neutral',
   trendingUp: 'neutral',
+  table: 'neutral',
   // Dashboard cards
   edge: 'info',
   requests: 'info',
@@ -252,6 +259,8 @@ export const ICON_TONE: Record<IconName, Tone> = {
   tokens: 'success',
   cost: 'warning',
   bolt: 'warning',
+  sun: 'neutral',
+  moon: 'neutral',
   brand: 'info',
   settings: 'info',
   filtered: 'info',

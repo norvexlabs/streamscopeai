@@ -631,7 +631,7 @@
   {/if}
 
   {#if view.skeleton}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4">
+    <div class="card p-4">
       <Skeleton variant="row" count={10} height="2.75rem" />
     </div>
   {:else}
@@ -648,7 +648,7 @@
       </div>
     {/if}
     <!-- One card per row, every kind; the kind chip only when kinds mix. -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+    <div class="card overflow-hidden">
       {#each logs as row (row.request_id)}
         <AuditRowCard
           {row}

@@ -870,7 +870,7 @@
           {#if members.length === 0}
             <EmptyState title="No members" body="Add a user to this workspace." />
           {:else}
-            <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+            <div class="card overflow-hidden">
               <table class="w-full text-sm">
                 <thead><tr class="border-b border-(--border) bg-(--bg-primary)/30">
                   <th class="px-6 py-2.5 text-left text-xs text-(--text-secondary) uppercase tracking-wider">Email</th>
@@ -1110,7 +1110,7 @@
           {#if limits}
           {const l = $derived(limits)}
           <!-- Workspace pool: shared by all members -->
-          <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-4" data-testid="limits-pool">
+          <section class="card p-4 space-y-4" data-testid="limits-pool">
             <div class="flex items-baseline justify-between">
               <h3 class="text-sm font-semibold text-(--text-primary)">Workspace pool</h3>
               <span class="text-xs text-(--text-secondary)">shared by all members</span>
@@ -1137,7 +1137,7 @@
           </section>
 
           <!-- Each member: default -->
-          <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-4" data-testid="limits-member-default">
+          <section class="card p-4 space-y-4" data-testid="limits-member-default">
             <div class="flex items-baseline justify-between">
               <h3 class="text-sm font-semibold text-(--text-primary)">Each member — default</h3>
               <span class="text-xs text-(--text-secondary)">applies to every member separately</span>
@@ -1164,7 +1164,7 @@
           </section>
 
           <!-- What an LLM request over a rate limit does -->
-          <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-3" data-testid="limits-over-limit">
+          <section class="card p-4 space-y-3" data-testid="limits-over-limit">
             <div class="flex items-baseline justify-between">
               <h3 class="text-sm font-semibold text-(--text-primary)">When an LLM rate limit is reached</h3>
               <span class="text-xs text-(--text-secondary)">pool and members</span>
@@ -1187,7 +1187,7 @@
           </section>
 
           <!-- Agent loop guard: inherit the organisation default, or own -->
-          <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-4" data-testid="limits-loop-guard">
+          <section class="card p-4 space-y-4" data-testid="limits-loop-guard">
             <div class="flex items-baseline justify-between">
               <h3 class="text-sm font-semibold text-(--text-primary)">Agent loop guard</h3>
               <span class="text-xs text-(--text-secondary)">repeated tool calls</span>
@@ -1210,7 +1210,7 @@
           </section>
 
           <!-- Member exceptions -->
-          <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-3" data-testid="limits-exceptions">
+          <section class="card p-4 space-y-3" data-testid="limits-exceptions">
             <div class="flex items-center justify-between">
               <h3 class="text-sm font-semibold text-(--text-primary)">Member exceptions</h3>
               <button onclick={() => openException(null)} disabled={!overridesComplete} class="px-3 py-1.5 text-sm rounded-lg bg-(--accent) text-(--accent-fg) hover:bg-(--accent-hover) disabled:opacity-50">+ Add exception</button>
@@ -1284,7 +1284,7 @@
           {/if}
 
           <!-- Priority under load -->
-          <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-3" data-testid="limits-qos">
+          <section class="card p-4 space-y-3" data-testid="limits-qos">
             <h3 class="text-sm font-semibold text-(--text-primary)">Priority under load</h3>
             <p class="text-xs text-(--text-secondary)">
               Limits decide what this workspace may use; priority decides who goes first when a model
@@ -1315,7 +1315,7 @@
           </section>
 
           <!-- Organisation budget -->
-          <section class="rounded-xl border border-(--border) bg-(--bg-card) p-4 space-y-3">
+          <section class="card p-4 space-y-3">
             <h3 class="text-sm font-semibold text-(--text-primary)">Organisation budget</h3>
             <ToggleSetting
               label="Count this workspace's spend against the organisation budget"

@@ -1,90 +1,105 @@
-<script lang="ts" module>
-  /** One series of a time-series chart. `tooltipOnly` names a figure the
-   *  tooltip shows beside the plotted ones without drawing it. */
-  export type ChartSeries = {
-    key: string;
-    label: string;
-    color: string;
-    width?: number;
-    dashArray?: string;
-    fill?: boolean;
-    tooltipOnly?: boolean;
-  };
-  /** A row per bucket: its start, and each series' value — `null` where there
-   *  is no reading (drawn as a gap, shown as "—"). */
-  export type ChartRow = { timestamp: Date } & Record<string, number | null | Date>;
-  /** A labelled horizontal rule: a limit or capacity the series are read
-   *  against. The y-axis always reaches it. */
-  export type ChartReference = {
-    value: number;
-    label: string;
-    color: string;
-    /** What a narrow plot shows instead of `label` (the figure alone, say). */
-    short?: string;
-  };
-</script>
-
 <script lang="ts">
   // The one time-series chart every dashboard draws: a card, the bucket axis,
-  // a y-axis from zero to a nice-number max, one line per series and a
-  // hover tooltip. Pages pass rows and series; nothing here knows what the
-  // figures are.
+  // a value axis from zero to a nice-number max, the series and a tooltip.
+  // Pages pass rows and series; nothing here knows what the figures are.
   import ChartCard from './ChartCard.svelte';
+  import ChartTable from './ChartTable.svelte';
   import TimeSeriesPlot from './TimeSeriesPlot.svelte';
-  import ChartLegend from './ChartLegend.svelte';
-  import { chartHasValue, chartYMax, formatBucketTick, formatBucketTooltip } from '#lib/chartHelpers.js';
+  import {
+    chartHasValue,
+    chartYMax,
+    formatBucketTick,
+    formatBucketTooltip,
+    referencesInReach,
+    trailingIncomplete,
+    type AxisUnit,
+  } from '#lib/chartHelpers.js';
+  import { hiddenAmong, toggleHidden, withoutHidden, type ChartReference, type ChartRow, type ChartSeries } from '#lib/chartSeries.js';
 
   let {
     title,
+    subtitle,
     rows,
     series,
     formatY,
     hourly,
+    bucketHours = 1,
     loading = false,
     empty,
+    emptyText,
     yFloor = 0,
-    nowRule = false,
-    legend = false,
-    counts = false,
+    references = [],
+    unit,
   }: {
     title: string;
+    subtitle?: string;
     rows: ChartRow[];
     series: ChartSeries[];
     formatY: (v: number) => string;
     /** Hourly buckets (else daily) — decides the tick and tooltip labels. */
     hourly: boolean;
+    /** How many hours one of them spans. */
+    bucketHours?: number;
     loading?: boolean;
     /** Override the default emptiness (no plotted value above zero). */
     empty?: boolean;
-    /** The y-axis reaches at least this, e.g. a capacity the data is read
+    emptyText?: string;
+    /** The value axis reaches at least this, e.g. a capacity the data is read
      *  against. */
     yFloor?: number;
-    /** Mark "now" on a window that ends in the present. */
-    nowRule?: boolean;
-    /** A key under the card, for charts with more than one plotted series. */
-    legend?: boolean;
-    /** The value axis counts things (requests, holds): no tick step below one. */
-    counts?: boolean;
+    /** Horizontal rules, named in the key. */
+    references?: ChartReference[];
+    /** What the value axis counts in: `count` (requests, holds) or `duration`
+     *  (milliseconds). */
+    unit?: AxisUnit;
   } = $props();
 
+  let switchedOff = $state.raw<ReadonlySet<string>>(new Set());
+  let active = $state<string | null>(null);
+  let asTable = $state(false);
+
   const drawn = $derived(series.filter((s) => !s.tooltipOnly));
-  const yMax = $derived(chartYMax([rows], drawn, yFloor, counts));
+  const hidden = $derived(hiddenAmong(switchedOff, drawn.map((s) => s.key)));
+  const shown = $derived(withoutHidden(series, hidden));
+  const shownDrawn = $derived(shown.filter((s) => !s.tooltipOnly));
+  const dataTop = $derived(chartYMax([rows], shownDrawn, yFloor, unit));
+  const yMax = $derived(
+    chartYMax([rows], shownDrawn, Math.max(yFloor, ...referencesInReach(references, dataTop).map((r) => r.value)), unit),
+  );
   const isEmpty = $derived(empty ?? !chartHasValue(rows, drawn));
+  const partialLast = $derived(trailingIncomplete(rows.map((r) => r.timestamp), hourly ? bucketHours : 'day'));
+  const formatTooltip = (d: Date) => formatBucketTooltip(d, hourly, bucketHours);
 </script>
 
-<div>
-  <ChartCard {title} {loading} empty={isEmpty}>
+<ChartCard
+  {title}
+  {subtitle}
+  {loading}
+  empty={isEmpty}
+  {emptyText}
+  legend={drawn}
+  references={references.filter((r) => r.value <= yMax)}
+  {hidden}
+  onToggle={(key) => (switchedOff = toggleHidden(hidden, key, drawn.map((s) => s.key)))}
+  bind:active
+  bind:asTable
+>
+  {#if asTable}
+    <ChartTable {rows} {series} formatX={formatTooltip} {formatY} label={title} />
+  {:else}
     <TimeSeriesPlot
+      label={title}
       {rows}
-      {series}
+      series={shown}
       {formatY}
       {yMax}
-      {nowRule}
-      {counts}
+      {hourly}
+      {partialLast}
+      {references}
+      {unit}
+      {active}
       formatTick={(d: Date) => formatBucketTick(d, hourly)}
-      formatTooltip={(d: Date) => formatBucketTooltip(d, hourly)}
-      ticks={hourly ? 6 : undefined}
+      {formatTooltip}
     />
-  </ChartCard>
-  {#if legend}<ChartLegend series={drawn} />{/if}
-</div>
+  {/if}
+</ChartCard>

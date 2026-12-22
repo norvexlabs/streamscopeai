@@ -25,7 +25,7 @@
   tabindex="-1"
   id="flyout-{subtree.label}"
   aria-label={subtree.label}
-  class="fixed z-50 min-w-55 rounded-lg border border-(--border) bg-(--bg-card) shadow-2xl py-1.5"
+  class="fixed z-50 min-w-55 rounded-lg border border-(--border) bg-(--bg-card) shadow-(--shadow-pop) py-1.5"
   style="left: {anchor.right + 8}px; top: {anchor.top}px;"
   {onmouseenter}
   {onmouseleave}

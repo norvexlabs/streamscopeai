@@ -128,7 +128,7 @@
   }
 </script>
 
-<section class="bg-(--bg-card) rounded-xl p-5 border border-(--border) mb-6">
+<section class="card p-5 mb-6">
   <div class="grid gap-4 md:grid-cols-[1fr_minmax(16rem,24rem)] md:items-start">
     <div>
       <h2 class="font-medium text-(--text-primary)">Analysis start</h2>

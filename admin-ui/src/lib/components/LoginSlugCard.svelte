@@ -26,7 +26,7 @@
   <div class="w-full max-w-sm">
     <BrandHeader {subtitle} />
 
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6">
+    <div class="card p-6">
       <h2 class="text-lg font-semibold text-(--text-primary) mb-6">{m.login_sign_in()}</h2>
 
       {#if form?.error}

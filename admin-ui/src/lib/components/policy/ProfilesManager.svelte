@@ -281,7 +281,7 @@
   {#if profiles.length === 0}
     <EmptyState title={`No ${noun}s`} body={`Create one to apply a distinct ${info.distinct} to a workspace.`} />
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) divide-y divide-(--border)">
+    <div class="card divide-y divide-(--border)">
       {#each profiles as p (p.id)}
         <div class="px-5 py-3 flex items-center justify-between gap-4" data-testid="profile-row" data-profile={p.name}>
           <a href={manageLink(p.id)} class="min-w-0 group">

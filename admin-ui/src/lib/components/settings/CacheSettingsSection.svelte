@@ -279,7 +279,7 @@
 
 <section class="space-y-4 max-w-4xl">
   <!-- Overview -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+  <div class="card p-5">
     <h3 class="text-sm font-semibold text-(--text-primary)">Response Cache</h3>
     <p class="text-xs text-(--text-secondary) mt-1">
       Serve a repeated request from a stored answer instead of calling the provider again — cutting
@@ -296,7 +296,7 @@
   </div>
 
   <!-- Presets -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-3">
+  <div class="card p-5 space-y-3">
     <div class="flex items-center justify-between">
       <div>
         <h3 class="text-sm font-semibold text-(--text-primary)">Cache Presets</h3>
@@ -370,11 +370,11 @@
 
   <!-- Tenant-wide settings -->
   {#if loading}
-    <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+    <div class="card p-5">
       <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
     </div>
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-4">
+    <div class="card p-5 space-y-4">
       <h3 class="text-sm font-semibold text-(--text-primary)">Tenant Settings</h3>
       <ToggleSetting
         label="Response Cache Enabled"

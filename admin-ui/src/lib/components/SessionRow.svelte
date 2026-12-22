@@ -104,7 +104,7 @@
     </div>
     <!-- Alert note -->
     {#if topAlert}
-      <p class="text-xs mt-0.5 line-clamp-1 {topAlert.level === 'major' ? 'text-(--error)/70' : topAlert.level === 'minor' ? 'text-(--warning)/70' : 'text-(--text-secondary)'}">
+      <p class="text-xs mt-0.5 line-clamp-1 {topAlert.level === 'major' ? 'text-(--error)' : topAlert.level === 'minor' ? 'text-(--warning)' : 'text-(--text-secondary)'}">
         {topAlert.text}
       </p>
     {/if}
@@ -153,7 +153,7 @@
         </span>
       {/if}
       {#each alertLines as line}
-        <span class="text-[10px] px-1 py-0.5 rounded-sm {line.level === 'major' ? 'bg-(--error-bg) text-(--error)/80' : line.level === 'minor' ? 'bg-(--warning-bg) text-(--warning)/80' : 'bg-(--tag-neutral-bg) text-(--tag-neutral-text)'}">{line.axis}</span>
+        <span class="text-[10px] px-1 py-0.5 rounded-sm {line.level === 'major' ? 'bg-(--error-bg) text-(--error)' : line.level === 'minor' ? 'bg-(--warning-bg) text-(--warning)' : 'bg-(--tag-neutral-bg) text-(--tag-neutral-text)'}">{line.axis}</span>
       {/each}
       {#if session.links && session.links.sub_agents > 0}
         {const label = $derived(`${session.links.sub_agents} ${session.links.sub_agents === 1 ? m.session_row_child() : m.session_row_children()}`)}
@@ -176,7 +176,7 @@
         {/if}
       {/if}
       {#if subAgentAlert}
-        <span class="text-[10px] px-1.5 py-0.5 rounded-sm {subAgentAlert === 'major' ? 'bg-(--error-bg) text-(--error)/80' : subAgentAlert === 'minor' ? 'bg-(--warning-bg) text-(--warning)/80' : 'bg-(--tag-neutral-bg) text-(--tag-neutral-text)'}">
+        <span class="text-[10px] px-1.5 py-0.5 rounded-sm {subAgentAlert === 'major' ? 'bg-(--error-bg) text-(--error)' : subAgentAlert === 'minor' ? 'bg-(--warning-bg) text-(--warning)' : 'bg-(--tag-neutral-bg) text-(--tag-neutral-text)'}">
           {m.browse_subagent_alert({ level: subAgentAlert === 'major' ? m.browse_alert_major() : subAgentAlert === 'minor' ? m.browse_alert_minor() : m.browse_alert_info() })}
         </span>
       {/if}

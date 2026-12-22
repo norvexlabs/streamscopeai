@@ -108,7 +108,7 @@
   }
 </script>
 
-<div class="bg-(--bg-card) rounded-xl border border-(--border)">
+<div class="card">
   <!-- Header -->
   <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
     <div>
@@ -224,7 +224,7 @@
                 aria-label="Toggle enabled"
                 title="{u.enabled ? 'Disable' : 'Enable'} upstream"
                 onclick={() => onToggleEnabled(u, !u.enabled)}>
-                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all {u.enabled ? 'left-3.5' : 'left-0.5'}"></span>
+                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all {u.enabled ? 'left-3.5' : 'left-0.5'}"></span>
               </button>
               <button
                 type="button"

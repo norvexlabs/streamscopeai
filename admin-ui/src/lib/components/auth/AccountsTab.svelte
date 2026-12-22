@@ -468,7 +468,7 @@
   {:else if identities.length === 0 && !loadError}
     <EmptyState title="No accounts" body="Add an account to grant console or gateway access." />
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) divide-y divide-(--border) overflow-hidden">
+    <div class="card divide-y divide-(--border) overflow-hidden">
       {#each identities as identity (identity.email)}
         <IdentityCard
           {identity}

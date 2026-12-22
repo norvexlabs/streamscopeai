@@ -968,6 +968,8 @@ for each of those 7 days, and your 5 latest sessions. Next to them, only what ap
 - The button with the product's logo at the top of the menu makes the menu smaller (icons only).
   At the bottom of the full menu are the portal's version, a link to its **source code** and its
   licence (**AGPL-3.0**).
+- The small moon, sun or screen icon at the bottom of the menu changes the **theme**: dark, light, or
+  the one of your device. Press it to go to the next one. This browser remembers your choice.
 
 The header contains, from left to right:
 

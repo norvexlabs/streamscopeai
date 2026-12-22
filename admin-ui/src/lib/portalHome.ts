@@ -56,6 +56,12 @@ interface SpendBar {
   today: boolean;
 }
 
+/** The day that spent the most, the later of two alike; `null` when none spent
+ *  anything a single figure can say. */
+export function highestDay(bars: ReadonlyArray<SpendBar>): SpendBar | null {
+  return bars.findLast((b) => b.ratio === 1) ?? null;
+}
+
 /** The strip's bars, oldest first, scaled to the highest-spending day. A day
  *  without a single figure (two currencies) draws no bar; a week that spent
  *  nothing draws every bar flat. The last day is today. */

@@ -13,7 +13,7 @@
 </script>
 
 <div class="min-h-screen bg-(--bg-primary) flex items-center justify-center px-4 py-12">
-  <div class="w-full max-w-md bg-(--bg-card) border border-(--border) rounded-2xl shadow-2xl p-6">
+  <div class="w-full max-w-md bg-(--bg-card) border border-(--border) rounded-2xl shadow-(--shadow-pop) p-6">
     <h1 class="text-xl font-semibold text-(--text-primary) mb-1">{title}</h1>
     <p class="text-sm text-(--text-secondary) mb-6">
       {m.portal_comp_tenant_label()} <code class="bg-(--bg-primary) px-1.5 py-0.5 rounded-sm text-(--text-primary) font-mono">{slug}</code>

@@ -17,6 +17,7 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { scopeHref } from '#lib/tenant.js';
+  import Meter from '#lib/components/Meter.svelte';
   import Sparkline from '#lib/components/Sparkline.svelte';
   // Single row inside a Panel-based breakdown list:
   //   - label (truncating, optional monospace)
@@ -72,8 +73,6 @@
   }: Props = $props();
 
   const scopedHref = $derived(scopeHref(page.params.slug ?? '', page.url.pathname, href));
-
-  const pct = $derived(Math.min(100, Math.max(0, percent)));
 </script>
 
 {#snippet body()}
@@ -91,12 +90,7 @@
       {/if}
     </div>
   </div>
-  <div class="w-full h-1.5 bg-(--bg-primary) rounded-full overflow-hidden">
-    <div
-      class="h-full rounded-full transition-all duration-500"
-      style="width: {pct}%; background-color: {barColor}"
-    ></div>
-  </div>
+  <Meter {percent} color={barColor} />
   {#if meta && meta.length}
     <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1">
       {#each meta as m, i (i)}

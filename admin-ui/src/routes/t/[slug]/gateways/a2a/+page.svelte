@@ -212,7 +212,7 @@
   <div class="space-y-4">
     {#each agents as row (row.id)}
       {const t = $derived(traffic[row.slug])}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4 space-y-3">
+      <div class="card p-4 space-y-3">
         <div class="flex items-start justify-between gap-4">
           <div class="min-w-0">
             <div class="flex items-center gap-2 flex-wrap">

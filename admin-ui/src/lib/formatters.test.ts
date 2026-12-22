@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { formatAge, formatAmount, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, formatTimeSpan, parseAlertLines } from '#lib/formatters.js';
+import { formatAge, formatAmount, formatTimeAgo, formatCost, formatKeyLabel, formatPrice, formatShare, formatSpend, formatTimeSpan, formatCount,
+  formatRate, formatTokens, parseAlertLines } from '#lib/formatters.js';
 import { setAccountingCurrency } from '#lib/currency.svelte.js';
 
 /**
@@ -286,5 +287,24 @@ describe('formatTimeSpan', () => {
     expect(at).toContain('2:02');
     expect(at).not.toMatch(/[–-]/);
     expect(span('2026-12-07T14:02:00Z', '2026-12-07T14:00:00Z')).toBe(at);
+  });
+});
+
+describe('large values', () => {
+	it('change unit instead of growing digits', () => {
+		expect(formatCost(999_499)).toBe('$999K');
+		expect(formatCost(999_500)).toBe('$1.0M');
+		expect(formatCost(7_360_000)).toBe('$7.4M');
+		expect(formatTokens(999_900_000)).toBe('999.9M');
+		expect(formatTokens(39_200_000_000)).toBe('39.2B');
+		expect(formatCount(2_000_000_000)).toBe('2.0B');
+	});
+});
+
+
+describe('formatRate', () => {
+  it('keeps three digits, and whole numbers from a thousand', () => {
+    expect([0, 0.0123, 23.535, 999.4, 1234.5, 25_400].map(formatRate)).toEqual(['0', '0.012', '23.5', '999', '1,235', '25.4K']);
+    expect(formatRate(null)).toBe('--');
   });
 });

@@ -27,7 +27,7 @@
 </script>
 
 {#if diff?.title}
-  <div class="fixed inset-x-0 bottom-0 z-50 max-h-[60vh] bg-(--bg-card) border-t border-(--border) shadow-2xl overflow-auto">
+  <div class="fixed inset-x-0 bottom-0 z-50 max-h-[60vh] bg-(--bg-card) border-t border-(--border) shadow-(--shadow-pop) overflow-auto">
     <div class="sticky top-0 flex items-center justify-between px-4 py-2 bg-(--bg-card) border-b border-(--border)">
       <div class="flex items-center gap-3">
         <span class="text-sm font-semibold text-(--text-primary)">{diff.title}</span>

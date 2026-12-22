@@ -208,7 +208,7 @@
   {/if}
 
   <!-- My Keys -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) mb-6">
+  <div class="card mb-6">
     <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_keys_my_keys()}</h2>
       <button
@@ -331,7 +331,7 @@
   </div>
 
   <!-- My Workspaces -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border)">
+  <div class="card">
     <div class="px-6 py-4 border-b border-(--border)">
       <h2 class="text-sm font-semibold text-(--text-primary)">{m.portal_keys_my_workspaces()}</h2>
     </div>

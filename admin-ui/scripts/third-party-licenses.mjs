@@ -19,7 +19,7 @@ function fail(message) {
 	process.exit(1);
 }
 
-const ACCEPTED = new Set(['MIT', 'ISC', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', '0BSD', 'MPL-2.0', 'CC0-1.0', 'OFL-1.1']);
+const ACCEPTED = new Set(['MIT', 'ISC', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', '0BSD', 'MPL-2.0', 'CC0-1.0', 'Unlicense', 'OFL-1.1']);
 
 const pkgDir = (name) => join('node_modules', name);
 const manifest = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf-8'));

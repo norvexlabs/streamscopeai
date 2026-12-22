@@ -114,7 +114,7 @@
   {#if pickerOpen}
     <div
       bind:this={popoverEl}
-      class="absolute right-0 top-full mt-2 z-50 bg-(--bg-primary) border border-(--border) rounded-lg shadow-lg p-3 w-65"
+      class="absolute right-0 top-full mt-2 z-50 bg-(--bg-primary) border border-(--border) rounded-lg shadow-(--shadow-pop) p-3 w-65"
       role="dialog"
       aria-label={m.period_custom_picker()}
     >

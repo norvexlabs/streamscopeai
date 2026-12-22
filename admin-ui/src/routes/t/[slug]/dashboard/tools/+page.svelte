@@ -16,6 +16,7 @@
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
   import PeriodBadge from '#lib/components/dashboard/PeriodBadge.svelte';
+  import Meter from '#lib/components/Meter.svelte';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
   import RankedLists from '#lib/components/dashboard/RankedLists.svelte';
   import { callRow } from '#lib/callList.js';
@@ -257,6 +258,7 @@
     >
       {#snippet headerExtra()}<PeriodBadge period={consoleScope.periodDays} />{/snippet}
       <p class="text-2xl font-semibold text-(--text-primary)">{formatShare(coverage.profiled_calls, coverage.total_calls)}</p>
+      <div class="mt-2 mb-2"><Meter percent={coverage.total_calls > 0 ? (coverage.profiled_calls / coverage.total_calls) * 100 : 0} /></div>
       <p class="text-xs text-(--text-secondary) mt-1">{formatCount(coverage.profiled_calls)} of {formatCount(coverage.total_calls)} calls that ran</p>
       {#if coverage.top_unprofiled.length > 0}
         <p class="text-xs text-(--text-secondary) mt-4 mb-2">Not recognised, by calls</p>

@@ -154,10 +154,10 @@
   </Tabs>
 
   {#snippet scriptChain()}
-    <div class="w-full rounded-xl border border-(--border) bg-(--bg-card) p-5">
+    <div class="card w-full p-5">
       <div class="flex items-center justify-between mb-4">
         <div class="flex items-center gap-3">
-          <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--accent)/20 text-sm font-mono text-(--accent)">{currentPhase === 'response' ? '2' : '4'}</span>
+          <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--accent)/15 text-sm font-mono text-(--accent)">{currentPhase === 'response' ? '2' : '4'}</span>
           <span class="font-semibold text-(--text-primary)">Script Chain</span>
           <span class="text-xs text-(--text-secondary)">Scripts by scope then priority — all profiles</span>
         </div>
@@ -229,7 +229,7 @@
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
       <!-- ① Resolve Upstream -->
-      <div class="w-full rounded-xl border border-(--border) bg-(--bg-card) p-5">
+      <div class="card w-full p-5">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">1</span>
@@ -243,7 +243,7 @@
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
       <!-- ② Normalize -->
-      <div class="w-full rounded-xl border border-(--border) bg-(--bg-card) p-5">
+      <div class="card w-full p-5">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">2</span>
@@ -257,7 +257,7 @@
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
       <!-- ③ Tool Policy -->
-      <div class="w-full rounded-xl border border-(--border) bg-(--bg-card) p-5">
+      <div class="card w-full p-5">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">3</span>
@@ -277,7 +277,7 @@
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
       <!-- ⑤ Stream Options -->
-      <div class="w-full rounded-xl border border-(--border) bg-(--bg-card) p-5">
+      <div class="card w-full p-5">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">5</span>
@@ -291,7 +291,7 @@
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
       <!-- ⑥ Convert to Upstream Protocol -->
-      <div class="w-full rounded-xl border border-(--border) bg-(--bg-card) p-5">
+      <div class="card w-full p-5">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">6</span>
@@ -357,7 +357,7 @@
       <div class="w-0 h-7 border-l-2 border-dashed border-(--border)"></div>
 
       <!-- ④ Protocol Translation -->
-      <div class="w-full rounded-xl border border-(--border) bg-(--bg-card) p-5">
+      <div class="card w-full p-5">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-3">
             <span class="w-7 h-7 flex items-center justify-center rounded-full bg-(--bg-elevated) text-sm font-mono text-(--text-secondary)">4</span>
@@ -375,7 +375,7 @@
 
   {:else if activeTab === 'profiles'}
     <!-- Transform profiles: named program bundles a workspace can select. -->
-    <div class="rounded-xl border border-(--border) bg-(--bg-card) p-5">
+    <div class="card p-5">
       <ProfilesManager kind="transform" activate={activeTab === 'profiles'} />
     </div>
 

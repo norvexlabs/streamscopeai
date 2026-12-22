@@ -63,7 +63,7 @@
     </p>
   </div>
 
-  <div class="bg-(--bg-card) rounded-xl p-6 border border-(--border)">
+  <div class="card p-6">
     <LoopGuardFields bind:value={guard} idPrefix="tenant-loop-guard" disabled={!loaded} />
     <div class="flex items-center gap-3 mt-5">
       <button

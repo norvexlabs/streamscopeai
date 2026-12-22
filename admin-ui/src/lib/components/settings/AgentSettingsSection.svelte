@@ -119,11 +119,11 @@
   </div>
 
   {#if settingsLoading}
-    <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+    <div class="card p-5">
       <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
     </div>
   {:else}
-    <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border) mb-4">
+    <div class="card p-5 mb-4">
       <ToggleSetting
         label="Enable Agent"
         description="When enabled, the agent periodically analyzes sessions through expert lenses — flagging alerts, proposing transforms and tool rules, and detecting session linkage"
@@ -133,7 +133,7 @@
     </div>
 
     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-      <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+      <div class="card p-5">
         <div class="flex items-center gap-2">
           <div class="flex-1 min-w-0">
             <NumberSetting
@@ -149,7 +149,7 @@
         </div>
       </div>
 
-      <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+      <div class="card p-5">
         <div class="flex items-center gap-2">
           <div class="flex-1 min-w-0">
             <NumberSetting
@@ -165,7 +165,7 @@
         </div>
       </div>
 
-      <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border) md:col-span-2">
+      <div class="card p-5 md:col-span-2">
         <ToggleSetting
           label="Restrict to Run Window"
           description="When enabled, the agent only runs analysis cycles inside the configured UTC hour window. Outside the window, cycles skip with a log line. Useful for reserving on-premise LLM capacity for off-hours."

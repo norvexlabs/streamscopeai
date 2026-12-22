@@ -249,15 +249,15 @@
   </FilterBar>
 
   {#if !windowFits}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border)">
+    <div class="card">
       <EmptyState title={m.browse_runs_window_title()} body={m.browse_runs_window_body({ days: FIGURE_SORT_MAX_DAYS })} />
     </div>
   {:else if view.skeleton}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4">
+    <div class="card p-4">
       <Skeleton variant="row" count={8} height="3rem" />
     </div>
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden divide-y divide-(--border)">
+    <div class="card overflow-hidden divide-y divide-(--border)">
       {#each runs as run (keyOf(run))}
         {@render row(run)}
       {:else}

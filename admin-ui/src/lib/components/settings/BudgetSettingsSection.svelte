@@ -65,7 +65,7 @@
     </p>
   </div>
 
-  <div class="bg-(--bg-card) rounded-xl p-6 border border-(--border)">
+  <div class="card p-6">
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
       <FormField label="Daily ceiling ({accountingCurrency()})" for="tenant-daily-budget" help="0 = uncapped">
         <NumberInput id="tenant-daily-budget" bind:value={dailyBudget} min="0" step="1" mono />

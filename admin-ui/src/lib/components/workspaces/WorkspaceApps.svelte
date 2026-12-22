@@ -15,7 +15,7 @@
     <span class="ml-1 text-xs font-normal text-(--text-secondary)">{apps.length}</span>
   </h3>
   {#if apps.length > 0}
-    <ul class="divide-y divide-(--border) bg-(--bg-card) rounded-xl border border-(--border) text-sm">
+    <ul class="card divide-y divide-(--border) text-sm">
       {#each apps as a (a.id)}
         {const state = $derived(appState(a))}
         <li class="flex items-center justify-between gap-3 px-4 py-2.5">

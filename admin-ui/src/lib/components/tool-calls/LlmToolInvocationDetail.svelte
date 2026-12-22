@@ -45,8 +45,8 @@
     <div class="rounded-lg border border-(--warning-border) bg-(--warning-bg) px-3 py-2 text-[11px]">
       <div class="font-semibold text-(--warning) mb-1">Redacted — {item.redaction.rule_name}</div>
       <div class="text-(--text-secondary) mb-1">{item.redaction.reason}</div>
-      <div class="font-mono text-(--error)/80"><span class="text-(--text-secondary)">was:</span> {item.redaction.original_content.slice(0, 240)}{item.redaction.original_content.length > 240 ? '…' : ''}</div>
-      <div class="font-mono text-(--success)/80"><span class="text-(--text-secondary)">now:</span> {item.redaction.redacted_content.slice(0, 240)}{item.redaction.redacted_content.length > 240 ? '…' : ''}</div>
+      <div class="font-mono text-(--error)"><span class="text-(--text-secondary)">was:</span> {item.redaction.original_content.slice(0, 240)}{item.redaction.original_content.length > 240 ? '…' : ''}</div>
+      <div class="font-mono text-(--success)"><span class="text-(--text-secondary)">now:</span> {item.redaction.redacted_content.slice(0, 240)}{item.redaction.redacted_content.length > 240 ? '…' : ''}</div>
     </div>
   {/if}
 

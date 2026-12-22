@@ -354,7 +354,7 @@
           <div class="flex items-center gap-3">
             <label class="relative inline-flex items-center cursor-pointer">
               <input type="checkbox" bind:checked={enabled} class="sr-only peer" />
-              <div class="w-9 h-5 bg-(--border) peer-focus:ring-2 peer-focus:ring-(--accent) rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:ring-1 after:ring-(--bg-primary)/60 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-(--accent)"></div>
+              <div class="w-9 h-5 bg-(--toggle-off) peer-focus:ring-2 peer-focus:ring-(--accent) rounded-full peer peer-checked:after:translate-x-full after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-(--toggle-knob) after:ring-1 after:ring-(--bg-primary)/60 after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-(--accent)"></div>
             </label>
             <span class="text-sm text-(--text-secondary)">Enabled</span>
           </div>

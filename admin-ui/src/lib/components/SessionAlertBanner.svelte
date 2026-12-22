@@ -41,7 +41,7 @@
             {line.level === 'major' ? 'bg-(--error-bg) text-(--error)' : line.level === 'minor' ? 'bg-(--warning-bg) text-(--warning)' : 'bg-(--tag-neutral-bg) text-(--tag-neutral-text)'}">
             {line.axis || line.level}
           </span>
-          <p class="text-sm {line.level === 'major' ? 'text-(--error)/90' : line.level === 'minor' ? 'text-(--warning)/80' : 'text-(--text-secondary)'}">
+          <p class="text-sm {line.level === 'major' ? 'text-(--error)' : line.level === 'minor' ? 'text-(--warning)' : 'text-(--text-secondary)'}">
             {line.text}
           </p>
         </div>

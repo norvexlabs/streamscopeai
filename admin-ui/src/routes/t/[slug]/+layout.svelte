@@ -15,6 +15,8 @@
   import { setAccountingCurrency } from '#lib/currency.svelte.js';
   import SidebarNav from '#lib/components/nav/SidebarNav.svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import BrandMark from '#lib/components/BrandMark.svelte';
+  import ThemeButton from '#lib/components/ThemeButton.svelte';
   import { adminNav, breadcrumbFor, filterNavForViewer, scopeNav } from '#lib/nav.js';
   import { thref, untenant } from '#lib/tenant.js';
 
@@ -151,10 +153,10 @@
     <div class="flex items-center gap-3 px-4 h-16 border-b border-(--border) shrink-0">
       <button
         onclick={toggleSidebar}
-        class="w-8 h-8 rounded-lg bg-(--accent) flex items-center justify-center shrink-0 hover:bg-(--accent-hover) transition-all"
+        class="w-8 h-8 rounded-lg bg-(--logo-tile) flex items-center justify-center shrink-0 hover:bg-(--logo-tile-hover) transition-all"
         title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
       >
-        <Icon name="brand" color="var(--accent-fg)" />
+        <BrandMark />
       </button>
       {#if !collapsed}
         <div class="overflow-hidden whitespace-nowrap flex-1">
@@ -164,15 +166,13 @@
       {/if}
     </div>
 
-    <!-- Scrollable body: nav tree + version pushed to bottom -->
+    <!-- Scrollable body: nav tree, over a footer that stays in sight -->
     <div class="flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-visible">
       <SidebarNav nav={filteredNav} {collapsed} />
-      <div class="flex-1"></div>
-      {#if !collapsed}
-        <div class="border-t border-(--border) p-3 shrink-0">
-          <SourceLink />
-        </div>
-      {/if}
+    </div>
+    <div class="border-t border-(--border) p-3 shrink-0 flex items-center justify-center gap-2">
+      {#if !collapsed}<div class="flex-1 min-w-0"><SourceLink /></div>{/if}
+      <ThemeButton theme={data.theme} describe={(now, next) => `Theme: ${now}. Switch to ${next}.`} />
     </div>
   </nav>
 

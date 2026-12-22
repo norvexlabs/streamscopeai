@@ -187,7 +187,7 @@
     <div class="flex items-center gap-1 bg-(--bg-card) border border-(--border) rounded-lg p-0.5">
       {#each [['all', 'All'], ['builtin', 'Built-in'], ['custom', 'Custom']] as [key, label]}
         <button onclick={() => profileFilterSource = key as typeof profileFilterSource}
-          class="px-3 py-1 text-xs rounded-sm {profileFilterSource === key ? 'bg-(--accent)/20 text-(--accent)' : 'text-(--text-secondary) hover:text-(--text-primary)'} transition-colors">
+          class="px-3 py-1 text-xs rounded-sm {profileFilterSource === key ? 'bg-(--accent)/15 text-(--accent)' : 'text-(--text-secondary) hover:text-(--text-primary)'} transition-colors">
           {label}
         </button>
       {/each}
@@ -238,7 +238,7 @@
             {#if f.already_covered}
               <span class="text-(--success)">covered</span>
             {:else}
-              <button class="px-2 py-1 text-xs bg-(--accent)/20 text-(--accent) rounded-sm hover:bg-(--accent)/30"
+              <button class="px-2 py-1 text-xs bg-(--accent)/15 text-(--accent) rounded-sm hover:bg-(--accent)/30"
                 onclick={() => openCreateProfile({
                   tool_name: f.tool_name,
                   field: f.field,
@@ -263,7 +263,7 @@
 {:else}
   <div class="space-y-2">
     {#each filteredProfiles as p}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-3">
+      <div class="card p-3">
         <div class="flex items-start gap-3">
           <div class="flex-1 min-w-0">
             <div class="flex items-center gap-2 flex-wrap">

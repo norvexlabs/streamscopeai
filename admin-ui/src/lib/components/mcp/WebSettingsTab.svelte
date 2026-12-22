@@ -219,12 +219,12 @@
 
 <section class="space-y-4 max-w-4xl">
   {#if loading}
-    <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+    <div class="card p-5">
       <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
     </div>
   {:else}
     <!-- Backend selection -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Search Backend</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
         Pick a search provider for the built-in <code class="font-mono bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs">/mcp/web</code> tools.
@@ -296,7 +296,7 @@
 
     <!-- Credential -->
     {#if backend && backend !== 'searxng'}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary)">Credential</h3>
         <p class="text-xs text-(--text-secondary) mb-3">
           Your Staan API key. Encrypted at rest with AES-256-GCM (HKDF-SHA256 from <code>ENCRYPTION_KEY</code>); never echoed back.
@@ -337,7 +337,7 @@
     {/if}
 
     <!-- Result limits -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary) mb-3">Result Limits</h3>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <NumberSetting
@@ -380,7 +380,7 @@
     </div>
 
     <!-- Destination lists -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Destination Lists</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
         Applied to every URL the Web tool considers (search hits and fetch targets). With a list attached as allow, only
@@ -396,7 +396,7 @@
     </div>
 
     <!-- Substitution agent loop -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Substitution Agent Loop</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
         Caps for the gateway-managed substitution loop that intercepts client tool definitions and routes them through the built-in backend.
@@ -446,7 +446,7 @@
     </div>
 
     <!-- Test panel -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Test Search</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
         Dispatch one search through the configured backend. The audit row lands in <code class="font-mono bg-(--bg-primary) px-1 py-0.5 rounded-sm text-xs">web_audit</code> with <code>surface = "admin_test"</code>.

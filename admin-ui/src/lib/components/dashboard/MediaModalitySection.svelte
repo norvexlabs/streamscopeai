@@ -172,7 +172,7 @@
   {:else if !loaded}
     <!-- The banner above says why. -->
   {:else if totalRequests === 0}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) py-8 text-center">
+    <div class="card py-8 text-center">
       <p class="text-sm text-(--text-secondary)">No media requests in this window</p>
       <p class="text-xs text-(--text-secondary) mt-1">Media usage appears when endpoints are called or images are sent in chat</p>
     </div>
@@ -189,7 +189,7 @@
             {const link = $derived(drillLink(dir.drill_down))}
             <a
               href={link ? thref(slug, link) : undefined}
-              class="block bg-(--bg-card) rounded-xl p-5 border border-(--border) hover:bg-(--bg-elevated) hover:border-(--accent) transition-colors cursor-pointer"
+              class="card block p-5 hover:bg-(--bg-elevated) hover:border-(--accent) transition-colors cursor-pointer"
               style="border-left: 3px solid {color.accent}"
             >
               <div class="flex items-center justify-between mb-3">

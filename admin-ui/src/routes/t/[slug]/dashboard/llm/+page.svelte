@@ -33,7 +33,8 @@
   import { amountBeside } from '#lib/spend.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { LatestRead, readFailure } from '#lib/latestRead.js';
-  import TimeSeriesChart, { type ChartRow, type ChartSeries } from '#lib/components/charts/TimeSeriesChart.svelte';
+  import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
+  import { measuredOver, type ChartRow, type ChartSeries } from '#lib/chartSeries.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
@@ -193,12 +194,14 @@
       timestamp: new Date(b.timestamp),
       request_count: b.request_count,
       error_count: b.error_count,
+      answered: Math.max(0, b.request_count - b.error_count),
       // One axis is in one currency: a bucket booked in another, or in two, is a
       // gap. An idle one is a zero in any.
       cost: b.spend && (b.spend.amount === 0 || b.spend.currency === chartCurrency) ? b.spend.amount : null,
-      p50_latency_ms: b.p50_latency_ms,
-      p95_latency_ms: b.p95_latency_ms,
-      p99_latency_ms: b.p99_latency_ms,
+      // Measured over the requests that did not fail.
+      p50_latency_ms: measuredOver(b.request_count - b.error_count, b.p50_latency_ms),
+      p95_latency_ms: measuredOver(b.request_count - b.error_count, b.p95_latency_ms),
+      p99_latency_ms: measuredOver(b.request_count - b.error_count, b.p99_latency_ms),
     })),
   );
   const isHourly = $derived(timeseriesInterval === 'hourly');
@@ -212,14 +215,16 @@
   }
 
   const REQUEST_SERIES: ChartSeries[] = [
-    { key: 'request_count', label: 'Requests', color: 'var(--accent)', fill: true },
-    { key: 'error_count', label: 'Errors', color: 'var(--error)' },
+    // At the bottom: on the axis itself, few failures stay readable.
+    { key: 'error_count', label: 'Failed', color: 'var(--error)', mark: 'column' },
+    { key: 'answered', label: 'Answered', color: 'var(--chart-1)', mark: 'column' },
+    { key: 'request_count', label: 'All requests', color: 'var(--text-secondary)', tooltipOnly: true },
   ];
-  const COST_SERIES: ChartSeries[] = [{ key: 'cost', label: 'Cost', color: 'var(--chart-2)', fill: true }];
+  const COST_SERIES: ChartSeries[] = [{ key: 'cost', label: 'Cost', color: 'var(--chart-1)', mark: 'column' }];
   const LATENCY_SERIES: ChartSeries[] = [
-    { key: 'p50_latency_ms', label: 'P50', color: 'var(--success)' },
-    { key: 'p95_latency_ms', label: 'P95', color: 'var(--warning)' },
-    { key: 'p99_latency_ms', label: 'P99', color: 'var(--error)' },
+    { key: 'p50_latency_ms', label: 'P50', color: 'var(--chart-level-1)' },
+    { key: 'p95_latency_ms', label: 'P95', color: 'var(--chart-level-2)' },
+    { key: 'p99_latency_ms', label: 'P99', color: 'var(--chart-level-3)' },
   ];
 
   /** A list row: the figure the list is ordered by on the right, the rest as
@@ -436,32 +441,31 @@
     <TimeSeriesChart
       title="Cost"
       {loading}
-      empty={chartRows.length === 0}
+      emptyText={timeseriesBuckets.some((b) => !b.spend) ? m.spend_mixed_currency() : 'Nothing spent in this period'}
       rows={chartRows}
       series={COST_SERIES}
       formatY={(v) => formatCost(v, chartCurrency)}
       hourly={isHourly}
-      nowRule
     />
     <TimeSeriesChart
       title="Requests and Errors"
       {loading}
-      empty={chartRows.length === 0}
+      emptyText="No model requests in this period"
       rows={chartRows}
       series={REQUEST_SERIES}
       formatY={formatCount}
+      unit="count"
       hourly={isHourly}
-      nowRule
     />
     <TimeSeriesChart
       title="Latency"
       {loading}
-      empty={chartRows.length === 0}
+      emptyText="No request measured in this period"
       rows={chartRows}
       series={LATENCY_SERIES}
       formatY={formatDuration}
+      unit="duration"
       hourly={isHourly}
-      nowRule
     />
   </div>
 

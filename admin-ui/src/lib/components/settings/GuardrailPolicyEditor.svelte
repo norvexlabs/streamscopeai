@@ -193,12 +193,12 @@
 
 <section class="space-y-4 max-w-4xl">
   {#if loading}
-    <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+    <div class="card p-5">
       <div class="w-32 h-4 bg-(--bg-primary) rounded-sm animate-pulse"></div>
     </div>
   {:else}
     <!-- Enable -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">Injection Guardrail</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
         Screens untrusted content fetched by the built-in
@@ -217,7 +217,7 @@
 
     {#if enabled}
       <!-- Posture -->
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary) mb-3">Posture</h3>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <label class="block">
@@ -280,7 +280,7 @@
     {/if}
 
     <!-- PII Detection (independent of the injection guardrail above) -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary)">PII Detection</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
         Detects personally-identifiable information (emails, cards, SSNs, IBANs, phone numbers, IP

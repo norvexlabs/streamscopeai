@@ -280,7 +280,7 @@ For each proposed program you MUST explain:
   <!-- ===== Experts Tab ===== -->
   {#if activeTab === 'experts'}
 
-  <div class="bg-(--bg-card) rounded-xl border border-(--border)">
+  <div class="card">
     <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
       <div>
         <h3 class="text-sm font-semibold text-(--text-primary)">Expert definitions</h3>
@@ -309,9 +309,9 @@ For each proposed program you MUST explain:
                 aria-checked={e.enabled}
                 aria-label="Enable {e.axis}"
                 title={e.enabled ? 'On: runs in every profile that includes it' : 'Off: runs nowhere'}
-                class="w-10 h-5 rounded-full transition-colors {e.enabled ? 'bg-(--success)' : 'bg-(--bg-elevated)'} relative"
+                class="w-10 h-5 rounded-full transition-colors {e.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} relative"
               >
-                <span class="absolute top-0.5 {e.enabled ? 'right-0.5' : 'left-0.5'} w-4 h-4 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all"></span>
+                <span class="absolute top-0.5 {e.enabled ? 'right-0.5' : 'left-0.5'} w-4 h-4 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
               </button>
             {/snippet}
             {#snippet actions()}
@@ -330,7 +330,7 @@ For each proposed program you MUST explain:
   <!-- ===== Prompts Tab ===== -->
   {#if activeTab === 'prompts'}
 
-  <div class="bg-(--bg-card) rounded-xl border border-(--border)">
+  <div class="card">
     <div class="px-6 py-4 border-b border-(--border)">
       <h3 class="text-sm font-semibold text-(--text-primary)">Feature Prompts</h3>
       <p class="text-xs text-(--text-secondary) mt-0.5">Each input and output feature has a prompt snippet automatically included for experts that use it. Edit the content to customize expert behavior.</p>
@@ -596,7 +596,7 @@ For each proposed program you MUST explain:
         {#each EXPERT_COLORS as c}
           <button
             onclick={() => expertColor = c.value}
-            class="w-7 h-7 rounded-full border-2 {expertColor === c.value ? 'border-white ring-1 ring-(--accent)' : 'border-transparent'}"
+            class="w-7 h-7 rounded-full border-2 {expertColor === c.value ? 'border-(--text-primary) ring-1 ring-(--accent)' : 'border-transparent'}"
             style="background-color: {c.value}"
             title={c.label}
           ></button>

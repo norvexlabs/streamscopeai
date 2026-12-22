@@ -207,7 +207,7 @@
 </script>
 
 <div>
-  <div class="mb-6 rounded-xl border border-(--border) bg-(--bg-card) overflow-hidden">
+  <div class="card mb-6 overflow-hidden">
     <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-5 py-3 border-b border-(--border) bg-(--bg-secondary)/50">
       <div class="flex items-center gap-3 min-w-0">
         <a href={sessionsList} aria-label={m.browse_session_back()} class="text-(--text-secondary) hover:text-(--text-primary) transition-colors shrink-0">
@@ -376,7 +376,7 @@
     {const calls = $derived(conversation.client_session_id)}
     <button
       onclick={() => navigateToSession(calls)}
-      class="mb-4 w-full rounded-xl border border-(--border) bg-(--bg-card) hover:bg-(--bg-elevated) px-4 py-3 flex items-center gap-3 cursor-pointer transition-colors text-left"
+      class="card mb-4 w-full hover:bg-(--bg-elevated) px-4 py-3 flex items-center gap-3 cursor-pointer transition-colors text-left"
     >
       <Icon name="arrowRight" size="sm" color="var(--text-secondary)" />
       <span class="text-sm text-(--text-primary)">
@@ -387,7 +387,7 @@
   {/if}
 
   {#if sessionIssues.length > 0}
-    <div class="mb-4 rounded-xl border border-(--border) bg-(--bg-card) px-4 py-3">
+    <div class="card mb-4 px-4 py-3">
       <div class="flex items-center gap-2 mb-2.5">
         <Icon name="shield" tone="warning" size="sm" />
         <span class="text-xs font-semibold uppercase tracking-wider text-(--text-secondary)">
@@ -440,7 +440,7 @@
       onLoadWeb={loadWebCalls}
     />
 
-    <div class="max-w-full mt-6 bg-(--bg-card) rounded-xl border border-(--border) px-6 py-3">
+    <div class="card max-w-full mt-6 px-6 py-3">
       <div class="flex flex-wrap items-center gap-x-6 gap-y-1 text-sm">
         <div><span class="text-(--text-secondary)">{m.browse_session_sum_turns()} </span><span class="font-mono text-(--text-primary)">{conversation.summary.total_turns}</span></div>
         <div><span class="text-(--text-secondary)">{m.browse_session_sum_tokens()} </span><span class="font-mono text-(--text-primary)">{formatTokens(conversation.summary.total_tokens)}</span></div>
@@ -465,7 +465,7 @@
     <!-- Children not placed inline (no rendered spawn anchor or turn
          boundary), so each child appears once. -->
     {#if unplacedChildren.length > 0}
-      <div class="max-w-full mt-6 bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+      <div class="card max-w-full mt-6 overflow-hidden">
         <div class="px-6 py-4 border-b border-(--border)">
           <h3 class="text-sm font-semibold text-(--text-primary)">{m.browse_session_children()}</h3>
         </div>

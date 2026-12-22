@@ -9,7 +9,8 @@
   import { CALL_SORTS, callRow, callValue, type CallSort } from '#lib/callList.js';
   import { usePeriodicLoad } from '#lib/hooks.svelte.js';
   import { LatestRead, readFailure } from '#lib/latestRead.js';
-  import TimeSeriesChart, { type ChartRow, type ChartSeries } from '#lib/components/charts/TimeSeriesChart.svelte';
+  import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
+  import { measuredOver, type ChartRow, type ChartSeries } from '#lib/chartSeries.js';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
   import RankedLists from '#lib/components/dashboard/RankedLists.svelte';
   import ReadError from '#lib/components/dashboard/ReadError.svelte';
@@ -203,22 +204,25 @@
     (timeseries?.buckets ?? []).map((b) => ({
       timestamp: new Date(b.timestamp),
       call_count: b.call_count,
-      gw_p50: b.gateway_p50_ms,
-      gw_p95: b.gateway_p95_ms,
-      up_p50: b.upstream_p50_ms,
-      up_p95: b.upstream_p95_ms,
+      gw_p50: measuredOver(b.call_count, b.gateway_p50_ms),
+      gw_p95: measuredOver(b.call_count, b.gateway_p95_ms),
+      up_p50: measuredOver(b.call_count, b.upstream_p50_ms),
+      up_p95: measuredOver(b.call_count, b.upstream_p95_ms),
     })),
   );
   const isHourly = $derived(timeseries?.interval === 'hour');
 
   const CALL_SERIES: ChartSeries[] = [
-    { key: 'call_count', label: 'Calls', color: 'var(--accent)', fill: true },
+    { key: 'call_count', label: 'Calls', color: 'var(--chart-1)', mark: 'column' },
   ];
   const LATENCY_SERIES: ChartSeries[] = [
-    { key: 'gw_p50', label: 'Gateway P50', color: 'var(--success)', width: 1.5 },
-    { key: 'gw_p95', label: 'Gateway P95', color: 'var(--warning)', width: 2 },
-    { key: 'up_p50', label: 'Upstream P50', color: 'var(--success)', width: 1.5, dashArray: '4,3' },
-    { key: 'up_p95', label: 'Upstream P95', color: 'var(--warning)', width: 2, dashArray: '4,3' },
+    // The colour says whose time it is, the dash which percentile. The gateway's
+    // time holds the upstream's and is often close to it: the wider line, drawn
+    // first, still shows around the other.
+    { key: 'gw_p95', label: 'Gateway P95', color: 'var(--chart-1)', width: 5 },
+    { key: 'gw_p50', label: 'Gateway P50', color: 'var(--chart-1)', width: 4.5, dashArray: '4 3' },
+    { key: 'up_p95', label: 'Upstream P95', color: 'var(--chart-8)' },
+    { key: 'up_p50', label: 'Upstream P50', color: 'var(--chart-8)', width: 1.5, dashArray: '4 3' },
   ];
 </script>
 
@@ -241,8 +245,8 @@
     rows={chartRows}
     series={CALL_SERIES}
     formatY={formatCount}
+    unit="count"
     hourly={isHourly}
-    nowRule
   />
   <TimeSeriesChart
     title="Latency: gateway and upstream"
@@ -251,8 +255,8 @@
     rows={chartRows}
     series={LATENCY_SERIES}
     formatY={formatDuration}
+    unit="duration"
     hourly={isHourly}
-    nowRule
   />
 </div>
 
@@ -270,7 +274,7 @@
       label: item.key,
       ...callLink(item, sortBy, item.key),
       mono: true,
-      barColor: 'var(--chart-2)',
+      barColor: 'var(--chart-5)',
       ...callRow(figures(item), sortBy),
     })}
   />
@@ -288,7 +292,7 @@
       label: upstreamName(item.key),
       ...callLink(item, sortBy, upstreamName(item.key)),
       mono: true,
-      barColor: 'var(--warning)',
+      barColor: 'var(--chart-8)',
       ...callRow(figures(item), sortBy),
     })}
   />
@@ -306,7 +310,7 @@
       label: item.key,
       ...callLink(item, sortBy, item.key),
       mono: true,
-      barColor: 'var(--chart-3)',
+      barColor: 'var(--chart-2)',
       ...callRow(figures(item), sortBy),
     })}
   />
@@ -324,7 +328,7 @@
       label: endpointName(item.key),
       ...callLink(item, sortBy, endpointName(item.key)),
       mono: true,
-      barColor: 'var(--success)',
+      barColor: 'var(--chart-9)',
       ...callRow(figures(item), sortBy),
     })}
   />
@@ -358,7 +362,7 @@
       label: item.key,
       ...callLink(item, sortBy, item.key),
       mono: true,
-      barColor: 'var(--accent)',
+      barColor: 'var(--chart-1)',
       ...callRow(figures(item), sortBy),
     })}
   />
@@ -390,7 +394,7 @@
       label: item.key,
       ...callLink(item, sortBy, item.key),
       mono: true,
-      barColor: 'var(--chart-5)',
+      barColor: 'var(--chart-4)',
       ...callRow(figures(item), sortBy),
     })}
   />

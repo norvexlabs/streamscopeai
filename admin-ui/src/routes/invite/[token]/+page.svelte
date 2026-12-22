@@ -14,7 +14,7 @@
     <BrandHeader subtitle="Accept Invitation" />
 
     {#if data.addressRefused}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6 text-center">
+      <div class="card p-6 text-center">
         <p class="text-(--text-primary) font-medium mb-2">Not available from your network</p>
         <p class="text-sm text-(--text-secondary)">
           Administrators cannot sign in from your network address. Open this link again from an allowed
@@ -22,12 +22,12 @@
         </p>
       </div>
     {:else if !data.invite?.valid}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6 text-center">
+      <div class="card p-6 text-center">
         <p class="text-(--text-primary) font-medium mb-2">Invalid or expired invite</p>
         <p class="text-sm text-(--text-secondary)">This invite link is no longer valid.</p>
       </div>
     {:else}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-6">
+      <div class="card p-6">
         <h2 class="text-lg font-semibold text-(--text-primary) mb-1">
           Join {data.invite.tenant_name}
         </h2>

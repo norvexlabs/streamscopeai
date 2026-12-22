@@ -147,7 +147,7 @@
   </div>
 {:else}
   <article
-    class="flex flex-col gap-3 p-4 rounded-xl border border-(--border) bg-(--bg-card) {muted ? 'opacity-60' : ''}"
+    class="card flex flex-col gap-3 p-4 {muted ? 'opacity-60' : ''}"
   >
     {@render body()}
   </article>

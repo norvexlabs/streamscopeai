@@ -118,7 +118,7 @@
 
     <div class="grid gap-4 md:grid-cols-2">
       {#each SURFACES as s (s.id)}
-        <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4">
+        <div class="card p-4">
           <label for={`egress-${s.id}`} class="block text-sm font-semibold text-(--text-primary)">{s.label}</label>
           <p class="text-xs text-(--text-secondary) mt-0.5 mb-2">{s.hint}</p>
           <textarea

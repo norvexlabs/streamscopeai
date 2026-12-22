@@ -85,7 +85,7 @@
   }
 </script>
 
-<div class="bg-(--bg-card) rounded-xl border border-(--border)">
+<div class="card">
   <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
     <div>
       <h3 class="text-lg font-semibold text-(--text-primary)">Local servers</h3>
@@ -167,7 +167,7 @@
                 title="{s.enabled ? 'Disable' : 'Enable'} local server"
                 data-testid="local-server-toggle"
                 onclick={() => toggleEnabled(s, !s.enabled)}>
-                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all {s.enabled ? 'left-3.5' : 'left-0.5'}"></span>
+                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all {s.enabled ? 'left-3.5' : 'left-0.5'}"></span>
               </button>
               <button
                 type="button"

@@ -22,7 +22,7 @@
   let { clients, loading, error, onRevoke }: Props = $props();
 </script>
 
-<div class="bg-(--bg-card) rounded-xl border border-(--border)">
+<div class="card">
   <div class="px-6 py-4 border-b border-(--border)">
     <h3 class="text-lg font-semibold text-(--text-primary)">Metadata-document clients</h3>
     <p class="text-sm text-(--text-secondary) mt-1">

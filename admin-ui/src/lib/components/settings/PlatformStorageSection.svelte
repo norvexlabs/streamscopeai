@@ -45,7 +45,7 @@
   onMount(load);
 </script>
 
-<div class="bg-(--bg-card) rounded-xl p-6 border border-(--border)">
+<div class="card p-6">
   <div class="flex items-center justify-between mb-4">
     <div>
       <p class="font-medium text-(--text-primary)">Database storage</p>

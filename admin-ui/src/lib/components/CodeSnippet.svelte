@@ -62,7 +62,7 @@
         <span class="truncate">{filename}</span>
         <span class="opacity-50">·</span>
       {/if}
-      <span class="uppercase tracking-wider opacity-70">{format}</span>
+      <span class="uppercase tracking-wider text-(--text-tertiary)">{format}</span>
       {#if hasSecrets}
         <span class="opacity-50">·</span>
         <span class="text-(--success)" title={m.portal_comp_plaintext_available()}>🔒 {m.portal_comp_plaintext_ready()}</span>

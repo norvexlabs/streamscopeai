@@ -138,7 +138,7 @@
 </script>
 
 {#if profile}
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4 mb-4">
+  <div class="card p-4 mb-4">
     <label class="block max-w-md">
       <span class="text-[10px] text-(--text-secondary) uppercase tracking-wider">Mode</span>
       <span class="block text-xs text-(--text-secondary) mt-0.5">

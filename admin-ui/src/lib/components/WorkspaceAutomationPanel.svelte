@@ -183,7 +183,7 @@
   });
 </script>
 
-<div class="bg-(--bg-card) rounded-xl border border-(--border)">
+<div class="card">
   <div class="flex items-center justify-between px-6 py-4 border-b border-(--border) gap-3">
     <div>
       <h2 class="text-sm font-semibold text-(--text-primary)">Automation</h2>

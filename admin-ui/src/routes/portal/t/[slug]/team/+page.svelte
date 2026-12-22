@@ -453,7 +453,7 @@
   </EmptyState>
 {:else if !isManager}
   <!-- Member view: read-only roster of the user's own memberships. -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border)">
+  <div class="card">
     <div class="px-6 py-4 border-b border-(--border)">
       <h2 class="text-sm font-semibold text-(--text-primary)">{msg.portal_team_my_workspaces()}</h2>
     </div>
@@ -483,7 +483,7 @@
   </div>
 {:else}
   <!-- Manager view: roster + per-member usage, expand to manage keys. -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border)">
+  <div class="card">
     <div class="flex items-center justify-between px-6 py-4 border-b border-(--border) gap-3">
       <h2 class="text-sm font-semibold text-(--text-primary)">{msg.portal_team_members()}</h2>
       {#if members.length > 8}
@@ -593,7 +593,7 @@
 
   {#if limits}
     {const l = $derived(limits)}
-    <div class="mt-6 bg-(--bg-card) rounded-xl border border-(--border)" data-testid="team-limits">
+    <div class="card mt-6" data-testid="team-limits">
       <div class="px-6 py-4 border-b border-(--border) space-y-1">
         <h2 class="text-sm font-semibold text-(--text-primary)">{msg.portal_team_limits()}</h2>
         <p class="text-xs text-(--text-secondary)">{msg.portal_team_limits_blurb()}</p>
@@ -677,7 +677,7 @@
       oncancel={() => (removeExceptionFor = null)}
     />
   {:else if isManager && limitsFailed}
-    <div class="mt-6 bg-(--bg-card) rounded-xl border border-(--border) px-6 py-4 text-sm text-(--text-secondary)">
+    <div class="card mt-6 px-6 py-4 text-sm text-(--text-secondary)">
       {msg.portal_team_err_limits()}
       <button onclick={loadLimits} class="text-(--accent) hover:underline">{msg.portal_team_retry()}</button>
     </div>

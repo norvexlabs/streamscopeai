@@ -229,7 +229,7 @@
     {:else if apps.length === 0}
       <EmptyState title="No app yet" body="Add one, then copy three values: its client id, the audience and the gateway's address." />
     {:else}
-      <div class="overflow-x-auto bg-(--bg-card) rounded-xl border border-(--border)">
+      <div class="card overflow-x-auto">
         <table class="w-full text-sm">
           <thead><tr class="border-b border-(--border) bg-(--bg-primary)/30">
             <th class={th}>App</th>

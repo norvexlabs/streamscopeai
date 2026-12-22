@@ -75,7 +75,7 @@
   }
 </script>
 
-<div class="bg-(--bg-card) rounded-xl border border-(--border)">
+<div class="card">
   <!-- Header -->
   <div class="flex items-center justify-between px-6 py-4 border-b border-(--border)">
     <div>
@@ -166,7 +166,7 @@
                 aria-label="Toggle enabled"
                 title="{v.enabled ? 'Disable' : 'Enable'} endpoint"
                 onclick={() => onToggleEnabled(v, !v.enabled)}>
-                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all {v.enabled ? 'left-3.5' : 'left-0.5'}"></span>
+                <span class="absolute top-0.5 w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all {v.enabled ? 'left-3.5' : 'left-0.5'}"></span>
               </button>
               <button type="button" class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium" onclick={() => onOpenEdit(v)}>Edit</button>
               <button type="button" class="text-xs text-(--error) hover:bg-(--error-bg) px-1.5 rounded-sm font-medium" onclick={() => onDelete(v)}>Delete</button>
@@ -227,7 +227,7 @@
                               class="w-6 h-3 rounded-full relative transition-colors {r.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} mr-1"
                               aria-label="Toggle route enabled"
                               onclick={() => onToggleRouteEnabled(r, !r.enabled)}>
-                              <span class="absolute top-0.5 w-2 h-2 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all {r.enabled ? 'left-3' : 'left-0.5'}"></span>
+                              <span class="absolute top-0.5 w-2 h-2 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all {r.enabled ? 'left-3' : 'left-0.5'}"></span>
                             </button>
                             <button
                               type="button"

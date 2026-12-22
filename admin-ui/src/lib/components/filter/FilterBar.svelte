@@ -4,7 +4,7 @@
   let { children, class: extraClass = '' }: { children: Snippet; class?: string } = $props();
 </script>
 
-<div class="bg-(--bg-card) rounded-xl p-3 border border-(--border) {extraClass}">
+<div class="card p-3 {extraClass}">
   <div class="flex flex-wrap items-end gap-3">
     {@render children()}
   </div>

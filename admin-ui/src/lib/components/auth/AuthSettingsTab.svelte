@@ -144,7 +144,7 @@
     <FormError message={authError} />
 
     <!-- Auth Mode -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary) mb-1">Authentication Mode</h3>
       <p class="text-xs text-(--text-secondary) mb-3">
         How users authenticate to this tenant's admin UI and portal.
@@ -153,13 +153,13 @@
         <button
           onclick={() => editAuthMode = 'internal'}
           class="px-4 py-2 rounded-md text-sm font-medium transition-all {editAuthMode === 'internal'
-            ? 'bg-(--accent) text-(--accent-fg) shadow-xs'
+            ? 'bg-(--accent) text-(--accent-fg) shadow-(--shadow-card)'
             : 'text-(--text-secondary) hover:text-(--text-primary)'}"
         >Internal</button>
         <button
           onclick={() => editAuthMode = 'oidc'}
           class="px-4 py-2 rounded-md text-sm font-medium transition-all {editAuthMode === 'oidc'
-            ? 'bg-(--accent) text-(--accent-fg) shadow-xs'
+            ? 'bg-(--accent) text-(--accent-fg) shadow-(--shadow-card)'
             : 'text-(--text-secondary) hover:text-(--text-primary)'}"
         >OIDC</button>
       </div>
@@ -172,7 +172,7 @@
 
     <!-- OIDC Configuration -->
     {#if editAuthMode === 'oidc'}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary) mb-1">Register at your identity provider</h3>
         <p class="text-xs text-(--text-secondary) mb-3">
           Create a confidential web application (authorization-code flow) at the provider and register
@@ -201,7 +201,7 @@
         </p>
       </div>
 
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary) mb-3">OIDC Provider</h3>
         <div class="space-y-3">
           <div>
@@ -260,7 +260,7 @@
       </div>
 
       <!-- Claim mapping -->
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary) mb-1">Claim Mapping</h3>
         <p class="text-xs text-(--text-secondary) mb-3">
           Which ID-token claims a sign-in reads. The defaults suit most providers; AD FS sends groups as
@@ -317,7 +317,7 @@
       </div>
 
       <!-- Admin Group -->
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary) mb-1">Admin Group</h3>
         <p class="text-xs text-(--text-secondary) mb-3">Members of this <code class="text-(--text-primary)">{editGroupsClaim || 'groups'}</code>-claim value get the <strong>Admin</strong> console role. Leave empty to block admin auto-provisioning — only pre-existing admin rows (matched by verified email) can sign in. The console role is recomputed from groups on every login; a user in neither group loses console access.</p>
         <input bind:value={editAdminGroup} type="text" placeholder="e.g. streamscope-admins"
@@ -325,7 +325,7 @@
       </div>
 
       <!-- ReadOnly Group -->
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary) mb-1">Read-only Group</h3>
         <p class="text-xs text-(--text-secondary) mb-3">Members of this <code class="text-(--text-primary)">{editGroupsClaim || 'groups'}</code>-claim value get the <strong>Read-only</strong> console role (view, no changes). <code class="text-(--text-primary)">Admin Group</code> wins if a user is in both. Leave empty to disable read-only auto-provisioning.</p>
         <input bind:value={editReadonlyGroup} type="text" placeholder="e.g. streamscope-readonly"
@@ -333,7 +333,7 @@
       </div>
 
       <!-- MCP spec-OAuth consent delegation -->
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary) mb-1">
           MCP OAuth — Consent Delegation
         </h3>
@@ -356,7 +356,7 @@
       </div>
 
       <!-- OIDC Group Sync Info -->
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+      <div class="card p-5">
         <h3 class="text-sm font-semibold text-(--text-primary) mb-1">Group Sync</h3>
         <p class="text-xs text-(--text-secondary) mb-2">On every OIDC login, workspace memberships are synced from the ID-token claims.</p>
         <ul class="text-xs text-(--text-secondary) space-y-1 list-disc ml-4">
@@ -368,7 +368,7 @@
     {/if}
 
     <!-- MCP spec-OAuth client registration -->
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5">
+    <div class="card p-5">
       <h3 class="text-sm font-semibold text-(--text-primary) mb-1">
         MCP OAuth — Client ID Metadata Documents
       </h3>

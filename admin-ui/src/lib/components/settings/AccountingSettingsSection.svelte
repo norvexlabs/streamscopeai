@@ -161,7 +161,7 @@
       </Callout>
     {/if}
 
-    <div class="bg-(--bg-card) rounded-xl p-6 border border-(--border) space-y-4">
+    <div class="card p-6 space-y-4">
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <FormField
           label="Accounting currency"
@@ -216,7 +216,7 @@
       {/if}
     </div>
 
-    <div class="bg-(--bg-card) rounded-xl p-6 border border-(--border) space-y-3">
+    <div class="card p-6 space-y-3">
       <div class="flex items-start justify-between gap-4">
         <div>
           <h4 class="text-sm font-semibold text-(--text-primary)">Conversion table</h4>

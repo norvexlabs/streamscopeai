@@ -340,7 +340,7 @@
   <Tabs tabs={PLANES} active={plane} onchange={switchPlane} class="mb-4" />
 
   <!-- Filter bar -->
-  <div class="bg-(--bg-card) rounded-xl p-3 border border-(--border) mb-6">
+  <div class="card p-3 mb-6">
     <div class="flex flex-wrap items-end gap-3">
       <div class="pb-px"><PeriodSelector selected={period.value} onchange={period.change} /></div>
       {#if isSuperAdmin}
@@ -425,11 +425,11 @@
   </div>
 
   {#if view.skeleton}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4">
+    <div class="card p-4">
       <Skeleton variant="row" count={10} height="2.75rem" />
     </div>
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+    <div class="card overflow-hidden">
       {#each rows as row (row.id)}
         <div
           class="border-b border-(--border) hover:bg-(--bg-elevated) transition-colors cursor-pointer"

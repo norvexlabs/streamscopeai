@@ -132,7 +132,7 @@
   {/snippet}
 
   <!-- Global log level control -->
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) p-4 flex items-center justify-between">
+  <div class="card p-4 flex items-center justify-between">
     <div>
       <p class="text-sm font-medium text-(--text-primary)">Log Level</p>
       <p class="text-xs text-(--text-secondary) mt-0.5">Global setting — applies to all edge nodes</p>
@@ -169,7 +169,7 @@
       </div>
     </div>
   {:else if showAddNode}
-    <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+    <div class="card p-5">
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
         <div>
           <label class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">Node Name <span class="text-(--error)">*</span>
@@ -192,7 +192,7 @@
   {#if nodesView.skeleton}
     <Skeleton variant="row" count={4} />
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+    <div class="card overflow-hidden">
       <table class="w-full text-sm">
         <thead>
           <tr class="border-b border-(--border) bg-(--bg-primary)/50">

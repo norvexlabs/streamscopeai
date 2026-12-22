@@ -260,7 +260,7 @@
 
 <!-- Owner card list -->
 {#if filteredOwners.length > 0}
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) divide-y divide-(--border) overflow-hidden">
+  <div class="card divide-y divide-(--border) overflow-hidden">
     {#each filteredOwners as owner (owner.id)}
       <UserCard
         user={owner}
@@ -279,7 +279,7 @@
     {/each}
   </div>
 {:else}
-  <div class="bg-(--bg-card) rounded-xl border border-(--border) p-12 text-center">
+  <div class="card p-12 text-center">
     <div class="mx-auto mb-3 inline-block">
       <Icon name="users" size="lg" tone="neutral" />
     </div>

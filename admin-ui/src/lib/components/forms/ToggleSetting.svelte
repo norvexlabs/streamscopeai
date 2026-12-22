@@ -56,10 +56,10 @@
     type="button"
     onclick={handleToggle}
     disabled={disabled || saving}
-    class="relative w-11 h-6 rounded-full transition-colors shrink-0 {value ? 'bg-(--accent)' : 'bg-(--border)'} disabled:opacity-50"
+    class="relative w-11 h-6 rounded-full transition-colors shrink-0 {value ? 'bg-(--accent)' : 'bg-(--toggle-off)'} disabled:opacity-50"
     title={value ? 'Disable' : 'Enable'}
     aria-pressed={value}
   >
-    <span class="absolute top-0.5 left-0.5 w-5 h-5 bg-white ring-1 ring-(--bg-primary)/60 rounded-full shadow-sm transition-transform {value ? 'translate-x-5' : 'translate-x-0'}"></span>
+    <span class="absolute top-0.5 left-0.5 w-5 h-5 bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 rounded-full shadow-(--shadow-card) transition-transform {value ? 'translate-x-5' : 'translate-x-0'}"></span>
   </button>
 </div>

@@ -7,6 +7,7 @@ import { paraglideMiddleware } from '#lib/paraglide/server.js';
 import { getTextDirection } from '#lib/paraglide/runtime.js';
 import { isHeaderAuth } from '#lib/server/auth-mode.js';
 import { isCrossOriginRequest } from '#lib/server/cross-origin.js';
+import { THEME_COOKIE, themeOf } from '#lib/theme.js';
 import { safeSlug } from '#lib/server/slug.js';
 import { adminServer } from '#lib/admin-server-client.js';
 import { portalServer } from '#lib/portal-server-client.js';
@@ -301,7 +302,7 @@ const i18nHandle: Handle = ({ event, resolve }) =>
   paraglideMiddleware(event.request, ({ locale }) => {
     return resolve(event, {
       transformPageChunk: ({ html }) =>
-        html.replace('%lang%', locale).replace('%dir%', getTextDirection(locale)),
+        html.replace('%lang%', locale).replace('%dir%', getTextDirection(locale)).replace('%theme%', themeOf(event.cookies.get(THEME_COOKIE))),
     });
   });
 

@@ -65,7 +65,7 @@
   this={scopedHref ? 'a' : 'div'}
   href={scopedHref}
   data-stat-card
-  class="flex flex-col min-w-0 bg-(--bg-card) rounded-xl border border-(--border) {compact ? 'p-4' : 'p-5'} transition-colors {scopedHref ? 'cursor-pointer hover:border-(--accent) hover:bg-(--bg-elevated)' : ''}"
+  class="card flex flex-col min-w-0 {compact ? 'p-4' : 'p-5'} transition-colors {scopedHref ? 'cursor-pointer hover:border-(--accent) hover:bg-(--bg-elevated)' : ''}"
 >
   {#if skeleton}
     <div class="flex items-center justify-between mb-3">

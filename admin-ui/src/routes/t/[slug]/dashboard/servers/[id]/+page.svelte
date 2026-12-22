@@ -14,7 +14,7 @@
   import { LatestRead } from '#lib/latestRead.js';
   import { refreshCycle } from '#lib/refreshCycle.svelte.js';
   import { thref } from '#lib/tenant.js';
-  import { formatCount, formatDuration, formatShare, formatTimeAgo, formatTokens } from '#lib/formatters.js';
+  import { formatCount, formatDuration, formatRate, formatShare, formatTimeAgo, formatTokens } from '#lib/formatters.js';
   import { ENDPOINT_STATUS, SERVER_HEALTH, breakerTitle, endpointStatus, isOutOfRotation, sentOf, serverHealthReason } from '#lib/endpoints.js';
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import ReadError from '#lib/components/dashboard/ReadError.svelte';
@@ -22,9 +22,10 @@
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
   import Panel from '#lib/components/dashboard/Panel.svelte';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
-  import TimeSeriesChart, { type ChartRow, type ChartSeries } from '#lib/components/charts/TimeSeriesChart.svelte';
-  import LiveHistoryChart from '#lib/components/charts/LiveHistoryChart.svelte';
-  import { chartHasValue, seriesColor } from '#lib/chartHelpers.js';
+  import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
+  import { measuredOver, mergeHours, type ChartReference, type ChartRow, type ChartSeries, type MergeRule } from '#lib/chartSeries.js';
+  import LiveHistoryChart, { type LiveHistoryPanel } from '#lib/components/charts/LiveHistoryChart.svelte';
+  import { bucketHours, chartHasValue, seriesColor, seriesDash } from '#lib/chartHelpers.js';
   import StatusChip from '#lib/components/StatusChip.svelte';
   import LimitMeter from '#lib/components/limits/LimitMeter.svelte';
   import Copyable from '#lib/components/Copyable.svelte';
@@ -332,33 +333,38 @@
   ]);
 
   // ── Traffic over the period ──────────────────────────────────────────
+  type Traffic = components['schemas']['ServerTraffic'];
+  const waitP95 = (b: Traffic | undefined) => (b ? measuredOver(sentOf(b), b.queue_wait_p95_ms ?? 0) : null);
   const trafficRows = $derived<ChartRow[]>(
     (dash?.bucket_starts ?? []).map((ts, i) => {
       const b = dash?.series[i];
       return {
         timestamp: new Date(ts),
-        requests: b?.requests ?? 0,
+        served: b ? Math.max(0, sentOf(b) - b.errors) : 0,
         errors: b?.errors ?? 0,
         refusals: b?.refusals ?? 0,
         queued: b?.queued ?? 0,
-        // An empty bucket reads 0, as on the LLM dashboard: a line that breaks
-        // on every quiet hour reads as missing data.
-        latency: b?.latency_p95_ms ?? 0,
-        ttft: b?.ttft_p95_ms ?? 0,
-        wait: b?.queue_wait_p95_ms ?? 0,
+        // A percentile of no request is a gap, not a fast hour. The wait's is
+        // over what was sent: with none waiting it is a real 0.
+        latency: b?.latency_p95_ms ?? null,
+        ttft: b?.ttft_p95_ms ?? null,
+        wait: waitP95(b),
       };
     }),
   );
+  // Served, failed and refused are what a request can come to, so they stack to
+  // everything sent; one that waited is also one of the three, so it is a mark
+  // across the column, not a part of it.
   const TRAFFIC_SERIES: ChartSeries[] = [
-    { key: 'requests', label: 'Requests', color: 'var(--accent)', fill: true },
-    { key: 'queued', label: 'Waited', color: 'var(--warning)', width: 1.5 },
-    { key: 'refusals', label: 'Refused', color: 'var(--chart-2)', width: 1.5, dashArray: '4,3' },
-    { key: 'errors', label: 'Failed', color: 'var(--error)', width: 1.5 },
+    { key: 'errors', label: 'Failed', color: 'var(--error)', mark: 'column' },
+    { key: 'refusals', label: 'Refused', color: 'var(--warning-mark)', mark: 'column' },
+    { key: 'served', label: 'Served', color: 'var(--chart-1)', mark: 'column' },
+    { key: 'queued', label: 'Waited', color: 'var(--text-primary)', mark: 'tick' },
   ];
   const LATENCY_SERIES: ChartSeries[] = [
-    { key: 'latency', label: 'Latency P95', color: 'var(--warning)' },
-    { key: 'ttft', label: 'TTFT P95', color: 'var(--success)' },
-    { key: 'wait', label: 'Wait P95', color: 'var(--text-secondary)', dashArray: '4,3' },
+    { key: 'latency', label: 'Latency P95', color: 'var(--chart-1)' },
+    { key: 'ttft', label: 'TTFT P95', color: 'var(--chart-3)' },
+    { key: 'wait', label: 'Wait P95', color: 'var(--chart-4)' },
   ];
 
   // ── Load, one series per endpoint, at two time scales ────────────────
@@ -366,16 +372,37 @@
   // value since their previous heartbeat, and a bucket's mean would dilute a
   // burst by the bucket's length — with the mean beside it in the tooltip.
   // Each gauge card holds the last minutes (`recent`, polled) beside the
-  // period (`dash`), one colour per endpoint across both.
+  // period (`dash`). Every card gives each endpoint a plot of its own, so a
+  // colour is always the figure's, and a server of many endpoints needs no more
+  // colours than one of two. Those of one card stay apart for a colour-blind
+  // reader, crossing lines included: check every pair when changing one.
+  const FIGURE = { served: 'var(--chart-9)', waiting: 'var(--chart-8)', prompt: 'var(--chart-2)', computed: 'var(--chart-4)' };
+  // Over days, hourly points are too many for these small plots: they become
+  // buckets of several hours, where the figure can be merged (`MergeRule`).
+  // What is older than the live history is no reading at all, so it takes no
+  // room on the axis.
+  const hoursShown = $derived(hourly ? bucketHours(dash?.bucket_starts.length ?? 0) : 1);
+  const liveSince = $derived(dash ? Date.now() - dash.live_history_days * 86_400_000 : 0);
+  const inLiveHistory = (row: ChartRow) => row.timestamp.getTime() + (hourly ? 3_600_000 : 86_400_000) > liveSince;
+  const cropped = $derived(dash != null && dash.bucket_starts.some((ts) => !inLiveHistory({ timestamp: new Date(ts) })));
+  /** The period's rows of a load card; `rules` for one whose figures merge. */
+  function periodRows(rows: ChartRow[], rules?: Record<string, MergeRule>): ChartRow[] {
+    const kept = rows.filter(inLiveHistory);
+    return rules && hoursShown > 1 ? mergeHours(kept, hoursShown, rules) : kept;
+  }
+  const ruleFor = (keys: string[], rule: MergeRule) => Object.fromEntries(keys.map((k) => [k, rule]));
+  // Counts add up, so over days they take the wider buckets of the load cards;
+  // percentiles do not, and stay hourly.
+  const countRows = (rows: ChartRow[], keys: string[]) => (hoursShown > 1 ? mergeHours(rows, hoursShown, ruleFor(keys, 'sum')) : rows);
+  const trafficCounts = $derived(countRows(trafficRows, ['served', 'errors', 'refusals', 'queued']));
+  const countGrain = $derived(hoursShown > 1 ? `per ${hoursShown} hours` : undefined);
+  const percentileGrain = $derived(hoursShown > 1 ? 'hour by hour' : undefined);
   type Gauges = components['schemas']['EndpointGaugeSeries'];
   type GaugeKey = 'in_flight' | 'engine_waiting' | 'engine_running' | 'engine_kv_usage';
   // In the server's own endpoint order, then any endpoint it no longer lists:
-  // a colour stays with its endpoint as the recent window's set changes.
+  // a plot keeps its place as the recent window's set changes.
   // Joined into a string, so what follows recomputes only when the SET of
   // endpoints changes — not on every poll that returns the same ones.
-  // The colour index is the endpoint's place among ALL the server's endpoints
-  // (then any it no longer lists), never among those that reported — so one
-  // starting or stopping to report recolours no other.
   const gaugeEndpointKey = $derived.by(() => {
     const reported = new Set([...(dash?.load_series ?? []), ...(recent?.load_series ?? [])].map((s) => s.endpoint_id));
     const configured = endpoints.map((e) => e.id);
@@ -387,65 +414,46 @@
   const loadSeriesDefs = $derived.by(() => {
     const { order, reported } = JSON.parse(gaugeEndpointKey) as { order: string[]; reported: string[] };
     return order
-      .map((id, i) => ({ id, key: `e${i}`, label: endpointLabel(id), color: seriesColor(i) }))
+      .map((id) => ({ id, label: endpointLabel(id) }))
       .filter((d) => reported.includes(d.id));
   });
   const gaugeEndpoints = $derived(loadSeriesDefs.map((d) => d.id));
-  /** The peak lines, then their means as tooltip-only lines. */
-  function gaugeSeries(defs: typeof loadSeriesDefs, extra: ChartSeries[] = []): ChartSeries[] {
-    const peaks = defs.map((d) => ({ key: d.key, label: d.label, color: d.color }));
-    const means = defs.map((d) => ({ key: `${d.key}m`, label: `${d.label} · mean`, color: d.color, tooltipOnly: true }));
-    return [...peaks, ...extra, ...means];
-  }
-  /** One row per bucket of `axis`, one peak and one mean per endpoint. The
-   *  gateway's own counts (`zero`) read 0 in a bucket with no sample, like any
-   *  other count here; an engine's gauges keep the gap — an engine not heard
-   *  from is not idle. */
-  function gaugeRows(axis: string[], series: Gauges[], key: GaugeKey, { zero = false }: { zero?: boolean } = {}): ChartRow[] {
-    const meanKey = `${key}_mean` as const;
-    return axis.map((ts, i) => {
-      const row: ChartRow = { timestamp: new Date(ts) };
-      for (const s of series) {
-        const d = loadSeriesDefs.find((x) => x.id === s.endpoint_id);
-        if (!d) continue;
-        row[d.key] = s[key][i] ?? (zero ? 0 : null);
-        row[`${d.key}m`] = s[meanKey][i] ?? (zero ? 0 : null);
-        // What the gateways let through to it, where that is learned: a gap
-        // where it is not, never a zero limit.
-        if (key === 'in_flight') row[`${d.key}l`] = s.learned_limit[i] ?? null;
-      }
-      return row;
-    });
-  }
-  const historyRows = (key: GaugeKey, opts?: Parameters<typeof gaugeRows>[3]) =>
-    gaugeRows(dash?.bucket_starts ?? [], dash?.load_series ?? [], key, opts);
-  const recentRows = (key: GaugeKey, opts?: Parameters<typeof gaugeRows>[3]) =>
-    gaugeRows(recent?.bucket_starts ?? [], recent?.load_series ?? [], key, opts);
-  /** Two row sets on one axis as one: `b`'s keys renamed with `suffix`, so a
-   *  card can draw two figures per endpoint (running and waiting, say). */
-  function pairRows(a: ChartRow[], b: ChartRow[], suffix: string): ChartRow[] {
-    return a.map((row, i) => {
-      const out: ChartRow = { ...row };
-      for (const [k, v] of Object.entries(b[i] ?? {})) {
-        if (k !== 'timestamp') out[`${k}${suffix}`] = v as number | null;
-      }
-      return out;
-    });
-  }
   type LoadSeries = components['schemas']['EndpointLoadSeries'];
   type Side = 'recent' | 'history';
-  /** One of the engine's counter-derived series, one per endpoint (gaps
-   *  kept), for the last minutes (`recent`) or the period (`dash`). */
-  function counterRows(side: Side, pick: (s: LoadSeries, i: number) => number | null | undefined): ChartRow[] {
+  /** A figure of a card with one plot per endpoint: where it is read, how its
+   *  hours merge, and whether the gateway counts it itself — then a bucket with
+   *  no sample is a 0, while an engine's keeps the gap. */
+  type Figure = { pick: (s: LoadSeries) => (number | null)[]; rule?: MergeRule; counted?: boolean };
+  type Figures = Record<string, Figure>;
+  /** Each endpoint's rows of `figures`, by endpoint id. */
+  function figureRows(side: Side, figures: Figures): Map<string, ChartRow[]> {
     const src = side === 'recent' ? recent : dash;
-    return (src?.bucket_starts ?? []).map((ts, i) => {
-      const row: ChartRow = { timestamp: new Date(ts) };
-      for (const s of src?.load_series ?? []) {
-        const d = loadSeriesDefs.find((x) => x.id === s.endpoint_id);
-        if (d) row[d.key] = pick(s, i) ?? null;
-      }
-      return row;
-    });
+    const rules = Object.fromEntries(Object.entries(figures).flatMap(([k, f]) => (f.rule ? [[k, f.rule]] : [])));
+    const drawn = Object.entries(figures).filter(([k]) => !k.endsWith('_mean'));
+    const merges = drawn.every(([, f]) => f.rule);
+    return new Map(
+      (src?.load_series ?? []).map((s) => {
+        const rows = (src?.bucket_starts ?? []).map((ts, i) => {
+          const row: ChartRow = { timestamp: new Date(ts) };
+          for (const [k, f] of Object.entries(figures)) row[k] = f.pick(s)[i] ?? (f.counted ? 0 : null);
+          return row;
+        });
+        return [s.endpoint_id, side === 'recent' ? rows : periodRows(rows, merges ? rules : undefined)];
+      }),
+    );
+  }
+  function panelsOf(
+    defs: typeof loadSeriesDefs,
+    recentOf: Map<string, ChartRow[]>,
+    historyOf: Map<string, ChartRow[]>,
+    references?: (id: string) => ChartReference[],
+  ): LiveHistoryPanel[] {
+    return defs.map((d) => ({
+      label: d.label,
+      recent: recentOf.get(d.id) ?? [],
+      history: historyOf.get(d.id) ?? [],
+      references: references?.(d.id),
+    }));
   }
   /** Whether a pane holds a value of `pick`; `positive` asks for one above
    *  zero, for a card that would otherwise hold only zeros. */
@@ -458,11 +466,6 @@
   const reads = (series: Gauges[] | undefined, key: GaugeKey) =>
     (series ?? []).some((s) => s[key].some((v) => v != null));
   const anyReading = (key: GaugeKey) => reads(dash?.load_series, key) || reads(recent?.load_series, key);
-  /** Whether each pane has a reading of its own — never the other pane's. */
-  const recentReads = (key: GaugeKey) => reads(recent?.load_series, key);
-  const periodReads = (key: GaugeKey) => reads(dash?.load_series, key);
-  const recentHasLoad = $derived((recent?.load_series.length ?? 0) > 0);
-  const periodHasLoad = $derived((dash?.load_series.length ?? 0) > 0);
   const hasLoadHistory = $derived(gaugeEndpoints.length > 0);
   // Only endpoints the gateway counts: one read only for its engine metrics
   // has no in-flight series at all, which is not the same as none in flight.
@@ -471,69 +474,48 @@
    *  built from it recomputes only when the SET changes, not on every poll. */
   const idsWith = (pick: (s: Gauges) => (number | null)[]) =>
     [...new Set(allGauges.filter((s) => pick(s).some((v) => v != null)).map((s) => s.endpoint_id))].sort().join(',');
-  const learnedKey = $derived(idsWith((s) => s.learned_limit));
   const inFlightKey = $derived(idsWith((s) => s.in_flight));
   const engineKey = $derived(idsWith((s) => s.engine_waiting));
-  const learnedDefs = $derived(loadSeriesDefs.filter((d) => learnedKey.split(',').includes(d.id)));
-  const inFlightSeries = $derived(
-    gaugeSeries(
-      loadSeriesDefs.filter((d) => inFlightKey.split(',').includes(d.id)),
-      // The learned (dynamic) limit, in its endpoint's colour, dashed.
-      learnedDefs.map((d) => ({ key: `${d.key}l`, label: `${d.label} · learned limit`, color: d.color, dashArray: '6,4', width: 1.5 })),
-    ),
-  );
-  /** Rules for the values the gateway applies now, dotted: per endpoint, its
-   *  fixed in-flight limit across the replicas reporting (the series sums them)
-   *  — its own, else the server's, and the label says which. A learned limit is
-   *  its own dashed line instead. */
-  const inFlightReferences = $derived(
-    loadSeriesDefs.flatMap((d) => {
-      const now = liveEndpoints.find((e) => e.endpoint_id === d.id)?.live;
-      const limit = limitOf(d.id);
-      if (!now?.gated || now.adaptive || !limit) return [];
-      const total = limit.perReplica * now.replicas;
-      const many = loadSeriesDefs.length > 1 ? `${d.label}: ` : '';
-      const split = now.replicas > 1 ? ` (${formatCount(limit.perReplica)} × ${now.replicas} gateways)` : '';
-      return [{
-        value: total,
-        label: `${many}limit ${formatCount(total)}${split} · ${limit.source}`,
-        short: `limit ${formatCount(total)}`,
-        color: d.color,
-      }];
-    }),
-  );
-  /** The engine-queue bound each engine is held to: shared by every replica,
-   *  so drawn as is. */
-  const queueReferences = $derived.by(() =>
-    engineDefs.flatMap((d) => {
-      const bound = queueBoundOf(d.id);
-      if (!bound) return [];
-      const many = engineDefs.length > 1 ? `${d.label}: ` : '';
-      return [{
-        value: bound.value,
-        label: `${many}queue bound ${formatCount(bound.value)} · ${bound.source}`,
-        short: `queue ${formatCount(bound.value)}`,
-        color: d.color,
-      }];
-    }),
-  );
-  // Where each engine queues — the most it ran while still keeping requests
-  // waiting, which is not a capacity — as a labelled rule on the running
-  // card. Engines queueing from the same count share one rule, naming each.
-  const runningReferences = $derived.by(() => {
-    const byValue = new Map<number, typeof loadSeriesDefs>();
-    for (const d of engineDefs) {
-      const queueing = dash?.load_series.find((s) => s.endpoint_id === d.id)?.engine_queueing_at;
-      if (queueing != null) byValue.set(queueing, [...(byValue.get(queueing) ?? []), d]);
-    }
-    const many = engineDefs.length > 1;
-    return [...byValue].map(([value, defs]) => ({
-      value,
-      label: `${many ? `${defs.map((d) => d.label).join(', ')}: ` : ''}queueing from ${formatCount(value)} running`,
-      short: `queueing from ${formatCount(value)}`,
-      color: defs.length === 1 ? defs[0].color : 'var(--text-secondary)',
-    }));
-  });
+  const inFlightDefs = $derived(loadSeriesDefs.filter((d) => inFlightKey.split(',').includes(d.id)));
+  // The limit is the sum of what the gateways let through, a mean over the
+  // hour: merged, its highest hour is what a peak in flight is read against.
+  const IN_FLIGHT: Figures = {
+    in_flight: { pick: (s) => s.in_flight, rule: 'max', counted: true },
+    limit: { pick: (s) => s.learned_limit, rule: 'max' },
+    in_flight_mean: { pick: (s) => s.in_flight_mean, counted: true },
+  };
+  const limitLearned = $derived(allGauges.some((s) => s.learned_limit.some((v) => v != null)));
+  const inFlightSeries = $derived<ChartSeries[]>([
+    { key: 'in_flight', label: 'In flight', color: FIGURE.served },
+    ...(limitLearned ? [{ key: 'limit', label: 'Learned limit', color: 'var(--text-primary)', width: 1.5, dashArray: '6 4', step: true }] : []),
+    { key: 'in_flight_mean', label: 'In flight · mean', color: FIGURE.served, tooltipOnly: true, of: 'in_flight' },
+  ]);
+  /** The fixed limit the gateway applies to an endpoint now, across the
+   *  replicas reporting (the figure sums them) — its own, else the server's,
+   *  and the label says which. A learned limit is its own line instead. */
+  function limitReference(id: string): ChartReference[] {
+    const now = liveEndpoints.find((e) => e.endpoint_id === id)?.live;
+    const limit = limitOf(id);
+    if (!now?.gated || now.adaptive || !limit) return [];
+    const total = limit.perReplica * now.replicas;
+    const split = now.replicas > 1 ? ` (${formatCount(limit.perReplica)} × ${now.replicas} gateways)` : '';
+    return [{ value: total, name: 'Limit', label: `limit ${formatCount(total)}${split} · ${limit.source}`, color: 'var(--text-secondary)' }];
+  }
+  /** Where an engine queues — the most it ran while still keeping requests
+   *  waiting, which is not a capacity — and the engine-queue bound it is held
+   *  to, shared by every replica, so drawn as is. */
+  function engineReferences(id: string): ChartReference[] {
+    const queueing = dash?.load_series.find((s) => s.endpoint_id === id)?.engine_queueing_at;
+    const bound = queueBoundOf(id);
+    return [
+      ...(queueing != null
+        ? [{ value: queueing, name: 'Queueing from', label: `queueing from ${formatCount(queueing)} running`, color: FIGURE.served }]
+        : []),
+      ...(bound
+        ? [{ value: bound.value, name: 'Queue bound', label: `queue bound ${formatCount(bound.value)} · ${bound.source}`, color: FIGURE.waiting }]
+        : []),
+    ];
+  }
 
   // ── The figure now, beside each card's recent caption ──
   const liveEndpoints = $derived(
@@ -576,95 +558,94 @@
   });
   // The engine cards name only endpoints whose engine is read: one the gateway
   // only counts would sit in every legend reading "—", like an engine gone
-  // silent. Colours stay the endpoints' own.
+  // silent.
   const engineDefs = $derived(loadSeriesDefs.filter((d) => engineKey.split(',').includes(d.id)));
-  const engineSeries = $derived(gaugeSeries(engineDefs));
-  // Running solid, waiting dashed in the same colour: the queue appears where
-  // running reaches full.
-  const runWaitSeries = $derived<ChartSeries[]>([
-    ...engineDefs.map((d) => ({ key: d.key, label: `${d.label} · running`, color: d.color })),
-    ...engineDefs.map((d) => ({ key: `${d.key}w`, label: `${d.label} · waiting`, color: d.color, dashArray: '4,3' })),
-    ...engineDefs.map((d) => ({ key: `${d.key}m`, label: `${d.label} · running, mean`, color: d.color, tooltipOnly: true })),
-    ...engineDefs.map((d) => ({ key: `${d.key}mw`, label: `${d.label} · waiting, mean`, color: d.color, tooltipOnly: true })),
-  ]);
-  const runWaitRows = (side: 'recent' | 'history') => {
-    const rows = side === 'recent' ? recentRows : historyRows;
-    return pairRows(rows('engine_running'), rows('engine_waiting'), 'w');
+  const ENGINE: Figures = {
+    running: { pick: (s) => s.engine_running, rule: 'max' },
+    waiting: { pick: (s) => s.engine_waiting, rule: 'max' },
+    running_mean: { pick: (s) => s.engine_running_mean },
+    waiting_mean: { pick: (s) => s.engine_waiting_mean },
   };
-  const counterSeries = $derived<ChartSeries[]>(engineDefs.map((d) => ({ key: d.key, label: d.label, color: d.color })));
+  const ENGINE_SERIES: ChartSeries[] = [
+    { key: 'running', label: 'Running', color: FIGURE.served },
+    { key: 'waiting', label: 'Waiting', color: FIGURE.waiting },
+    { key: 'running_mean', label: 'Running · mean', color: FIGURE.served, tooltipOnly: true, of: 'running' },
+    { key: 'waiting_mean', label: 'Waiting · mean', color: FIGURE.waiting, tooltipOnly: true, of: 'waiting' },
+  ];
   // Each card's rows, built when their own data changes — not on every
   // render: the period's rows do not move when the recent poll lands.
-  const inFlightRecent = $derived(recentRows('in_flight', { zero: true }));
-  const inFlightHistory = $derived(historyRows('in_flight', { zero: true }));
-  const runWaitRecent = $derived(runWaitRows('recent'));
-  const runWaitHistory = $derived(runWaitRows('history'));
-  const kvRecent = $derived(recentRows('engine_kv_usage'));
-  const kvHistory = $derived(historyRows('engine_kv_usage'));
-  const preemptionRowsOf = (side: Side) => counterRows(side, (s, i) => s.engine_preemptions_per_min[i]);
-  const preemptionRecent = $derived(preemptionRowsOf('recent'));
-  const preemptionHistory = $derived(preemptionRowsOf('history'));
-  // Generated solid, prompt served dashed, prompt computed dotted: computed
-  // above served's share of misses is a history being recomputed.
-  const tokenRowsOf = (side: Side) =>
-    pairRows(
-      pairRows(
-        counterRows(side, (s, i) => s.engine_generation_tokens_per_s[i]),
-        counterRows(side, (s, i) => s.engine_prompt_tokens_per_s[i]),
-        'b',
-      ),
-      counterRows(side, (s, i) => s.engine_computed_prompt_tokens_per_s[i]),
-      'c',
-    );
-  const tokenRecent = $derived(tokenRowsOf('recent'));
-  const tokenHistory = $derived(tokenRowsOf('history'));
-  const tokenSeries = $derived<ChartSeries[]>(
-    engineDefs.flatMap((d) => [
-      { key: d.key, label: `${d.label} · generated`, color: d.color },
-      { key: `${d.key}b`, label: `${d.label} · prompt served`, color: d.color, dashArray: '4,3' },
-      { key: `${d.key}c`, label: `${d.label} · prompt computed`, color: d.color, dashArray: '1,3' },
-    ]),
-  );
-  // The tokens of the requests that finished, counted when each ended: answer
-  // solid, prompt dashed. A long answer lands here whole in the bucket it
+  const inFlightRecent = $derived(figureRows('recent', IN_FLIGHT));
+  const inFlightHistory = $derived(figureRows('history', IN_FLIGHT));
+  const inFlightPanels = $derived(panelsOf(inFlightDefs, inFlightRecent, inFlightHistory, limitReference));
+  const engineRecent = $derived(figureRows('recent', ENGINE));
+  const engineHistory = $derived(figureRows('history', ENGINE));
+  const enginePanels = $derived(panelsOf(engineDefs, engineRecent, engineHistory, engineReferences));
+  const KV: Figures = {
+    kv: { pick: (s) => s.engine_kv_usage, rule: 'max' },
+    kv_mean: { pick: (s) => s.engine_kv_usage_mean },
+  };
+  const KV_SERIES: ChartSeries[] = [
+    { key: 'kv', label: 'In use', color: FIGURE.served },
+    { key: 'kv_mean', label: 'In use · mean', color: FIGURE.served, tooltipOnly: true, of: 'kv' },
+  ];
+  const kvRecent = $derived(figureRows('recent', KV));
+  const kvHistory = $derived(figureRows('history', KV));
+  const kvPanels = $derived(panelsOf(engineDefs, kvRecent, kvHistory));
+  // Rare events: columns, as a line would draw a slope between two of them.
+  const preemptions = (s: LoadSeries) => s.engine_preemptions_per_min;
+  const PREEMPTIONS: Figures = { preemptions: { pick: preemptions, rule: 'rate' } };
+  const PREEMPTION_SERIES: ChartSeries[] = [{ key: 'preemptions', label: 'Preemptions per minute', color: FIGURE.waiting, mark: 'column' }];
+  const preemptionRecent = $derived(figureRows('recent', PREEMPTIONS));
+  const preemptionHistory = $derived(figureRows('history', PREEMPTIONS));
+  const preemptionPanels = $derived(panelsOf(engineDefs, preemptionRecent, preemptionHistory));
+  // Prompt computed above served's share of misses is a history being recomputed.
+  const TOKENS: Figures = {
+    generated: { pick: (s) => s.engine_generation_tokens_per_s, rule: 'rate' },
+    prompt: { pick: (s) => s.engine_prompt_tokens_per_s, rule: 'rate' },
+    computed: { pick: (s) => s.engine_computed_prompt_tokens_per_s, rule: 'rate' },
+  };
+  const TOKEN_SERIES: ChartSeries[] = [
+    { key: 'generated', label: 'Generated', color: FIGURE.served },
+    { key: 'prompt', label: 'Prompt served', color: FIGURE.prompt },
+    { key: 'computed', label: 'Prompt computed', color: FIGURE.computed },
+  ];
+  const tokenRecent = $derived(figureRows('recent', TOKENS));
+  const tokenHistory = $derived(figureRows('history', TOKENS));
+  const tokenPanels = $derived(panelsOf(engineDefs, tokenRecent, tokenHistory));
+  // The tokens of the requests that finished, counted when each ended. A long answer lands here whole in the bucket it
   // ended in, where the card above spreads it over the buckets it was made in.
-  const finishedRowsOf = (side: Side) =>
-    pairRows(
-      counterRows(side, (s, i) => s.engine_finished_generation_tokens_per_s[i]),
-      counterRows(side, (s, i) => s.engine_finished_prompt_tokens_per_s[i]),
-      'b',
-    );
-  const finishedRecent = $derived(finishedRowsOf('recent'));
-  const finishedHistory = $derived(finishedRowsOf('history'));
-  const finishedSeries = $derived<ChartSeries[]>(
-    engineDefs.flatMap((d) => [
-      { key: d.key, label: `${d.label} · answer`, color: d.color },
-      { key: `${d.key}b`, label: `${d.label} · prompt`, color: d.color, dashArray: '4,3' },
-    ]),
-  );
+  const FINISHED: Figures = {
+    answer: { pick: (s) => s.engine_finished_generation_tokens_per_s, rule: 'rate' },
+    prompt: { pick: (s) => s.engine_finished_prompt_tokens_per_s, rule: 'rate' },
+  };
+  const FINISHED_SERIES: ChartSeries[] = [
+    { key: 'answer', label: 'Answer', color: FIGURE.served },
+    { key: 'prompt', label: 'Prompt', color: FIGURE.prompt },
+  ];
+  const finishedRecent = $derived(figureRows('recent', FINISHED));
+  const finishedHistory = $derived(figureRows('history', FINISHED));
+  const finishedPanels = $derived(panelsOf(engineDefs, finishedRecent, finishedHistory));
   // Time between tokens rides the tooltip: tens of milliseconds on a card of
-  // seconds would draw as a flat line on the axis.
-  const insideRowsOf = (side: Side) =>
-    pairRows(
-      pairRows(
-        counterRows(side, (s, i) => s.engine_queue_time_ms[i]),
-        counterRows(side, (s, i) => s.engine_ttft_ms[i]),
-        'b',
-      ),
-      counterRows(side, (s, i) => s.engine_itl_ms[i]),
-      'i',
-    );
-  const insideRecent = $derived(insideRowsOf('recent'));
-  const insideHistory = $derived(insideRowsOf('history'));
-  const insideSeries = $derived<ChartSeries[]>(
-    engineDefs.flatMap((d) => [
-      { key: d.key, label: `${d.label} · in its queue`, color: d.color },
-      { key: `${d.key}b`, label: `${d.label} · to first token`, color: d.color, dashArray: '4,3' },
-      { key: `${d.key}i`, label: `${d.label} · between tokens`, color: d.color, tooltipOnly: true },
-    ]),
-  );
-  const prefixRowsOf = (side: Side) => counterRows(side, (s, i) => s.engine_prefix_hit_rate[i]);
-  const prefixRecent = $derived(prefixRowsOf('recent'));
-  const prefixHistory = $derived(prefixRowsOf('history'));
+  // seconds would draw as a flat line on the axis. Means of requests, which
+  // cannot be merged without their counts: hourly at any period.
+  const INSIDE: Figures = {
+    queue: { pick: (s) => s.engine_queue_time_ms },
+    ttft: { pick: (s) => s.engine_ttft_ms },
+    itl: { pick: (s) => s.engine_itl_ms },
+  };
+  const INSIDE_SERIES: ChartSeries[] = [
+    { key: 'queue', label: 'In its queue', color: FIGURE.waiting },
+    { key: 'ttft', label: 'To first token', color: FIGURE.served },
+    { key: 'itl', label: 'Between tokens', color: 'var(--text-secondary)', tooltipOnly: true },
+  ];
+  const insideRecent = $derived(figureRows('recent', INSIDE));
+  const insideHistory = $derived(figureRows('history', INSIDE));
+  const insidePanels = $derived(panelsOf(engineDefs, insideRecent, insideHistory));
+  const PREFIX: Figures = { hit: { pick: (s) => s.engine_prefix_hit_rate } };
+  const PREFIX_SERIES: ChartSeries[] = [{ key: 'hit', label: 'Hit rate', color: FIGURE.served }];
+  const prefixRecent = $derived(figureRows('recent', PREFIX));
+  const prefixHistory = $derived(figureRows('history', PREFIX));
+  const prefixPanels = $derived(panelsOf(engineDefs, prefixRecent, prefixHistory));
   // A learned limit's token-latency target, and the engine's time between
   // tokens against it: its own card, as the target is what the limit holds.
   // Kept while the limit is fixed, where it governs nothing: shown only while
@@ -683,29 +664,27 @@
   );
   // The median is drawn — what the target is held against; the mean, which
   // the pauses for new prompts inflate, rides the tooltip under its name.
-  const itlRowsOf = (side: Side) =>
-    pairRows(
-      counterRows(side, (s, i) => s.engine_itl_median_ms[i]),
-      counterRows(side, (s, i) => s.engine_itl_ms[i]),
-      'm',
-    );
-  const itlRecent = $derived(itlRowsOf('recent'));
-  const itlHistory = $derived(itlRowsOf('history'));
-  const itlSeries = $derived<ChartSeries[]>([
-    ...engineDefs.map((d) => ({ key: d.key, label: `${d.label} · median`, color: d.color })),
-    ...engineDefs.map((d) => ({ key: `${d.key}m`, label: `${d.label} · mean`, color: d.color, tooltipOnly: true })),
-  ]);
-  const itlIn = (side: Side) => paneHas(side, (s) => s.engine_itl_median_ms) || paneHas(side, (s) => s.engine_itl_ms);
-  // The target as set now, marked like the in-flight limits — a rule, not a
-  // series, so a far-off target does not flatten the measured lines.
-  const itlReferences = $derived(
+  const ITL: Figures = {
+    median: { pick: (s) => s.engine_itl_median_ms },
+    itl_mean: { pick: (s) => s.engine_itl_ms },
+  };
+  const ITL_SERIES: ChartSeries[] = [
+    { key: 'median', label: 'Median', color: FIGURE.served },
+    { key: 'itl_mean', label: 'Mean', color: FIGURE.served, tooltipOnly: true },
+  ];
+  const itlRecent = $derived(figureRows('recent', ITL));
+  const itlHistory = $derived(figureRows('history', ITL));
+  // The target as set now: a rule where the axis reaches it. One far above the
+  // measured lines would flatten them; the card's note says it in any case.
+  const itlReferences = $derived<ChartReference[]>(
     itlTarget == null
       ? []
-      : [{ value: itlTarget, label: `${itlAuto ? 'Automatic target, slowest engine' : 'Target'} ${formatDuration(itlTarget)} (median)`, color: 'var(--warning)', short: formatDuration(itlTarget) }],
+      : [{ value: itlTarget, name: itlAuto ? 'Automatic target, slowest engine' : 'Target', label: `target ${formatDuration(itlTarget)}`, color: 'var(--warning-mark)' }],
   );
+  const itlPanels = $derived(panelsOf(engineDefs, itlRecent, itlHistory, () => itlReferences));
   // What the learned limits did, summed over the server's endpoints and the
-  // replicas: one line per kind of decision, the causes of a back-off in the
-  // tooltip.
+  // replicas: one part of the column per kind of decision, the causes of a
+  // back-off in the tooltip.
   const decisionRowsOf = (side: Side): ChartRow[] => {
     const src = side === 'recent' ? recent : dash;
     return (src?.bucket_starts ?? []).map((ts, i) => {
@@ -725,14 +704,16 @@
     });
   };
   const decisionRecent = $derived(decisionRowsOf('recent'));
-  const decisionHistory = $derived(decisionRowsOf('history'));
+  const decisionHistory = $derived(
+    periodRows(decisionRowsOf('history'), ruleFor(['grew', 'stepped_down', 'cut', 'cut_preemption', 'cut_kv_full', 'idle_restart'], 'sum')),
+  );
   const decisionSeries: ChartSeries[] = [
-    { key: 'grew', label: 'Raised', color: 'var(--success)' },
-    { key: 'stepped_down', label: 'Stepped down · token latency above target', color: 'var(--warning)', dashArray: '4,3' },
-    { key: 'cut', label: 'Backed off', color: 'var(--error)' },
+    { key: 'cut', label: 'Backed off', color: 'var(--error)', mark: 'column' },
+    { key: 'stepped_down', label: 'Stepped down · token latency above target', color: 'var(--warning-mark)', mark: 'column' },
+    { key: 'idle_restart', label: 'Restarted after idle', color: 'var(--text-tertiary)', mark: 'column' },
+    { key: 'grew', label: 'Raised', color: 'var(--success)', mark: 'column' },
     { key: 'cut_preemption', label: 'Backed off · engine preempted', color: 'var(--error)', tooltipOnly: true },
     { key: 'cut_kv_full', label: 'Backed off · KV cache full', color: 'var(--error)', tooltipOnly: true },
-    { key: 'idle_restart', label: 'Restarted after idle', color: 'var(--text-tertiary)', dashArray: '1,3' },
   ];
   const decided = (s: LoadSeries) => s.adaptive_grew;
   const learnsLimit = $derived((server?.adaptive_concurrency ?? false) || eitherHas(decided));
@@ -760,7 +741,14 @@
   // Any reading at all: an idle engine reads 0 and must draw a zero line, not
   // the empty state — zero is a reading, a gap is not.
   const engineRead = $derived(anyReading('engine_waiting'));
-  const periodLabel = $derived(`Period · ${hourly ? 'hourly' : 'daily'} peak`);
+  // What a point of the period stands for: a gauge's highest reading in its
+  // bucket, a count's sum, or a rate over the whole bucket.
+  const periodName = $derived(cropped ? `Last ${dash?.live_history_days} days` : 'Period');
+  const hourLabel = $derived(`${periodName} · ${hourly ? 'hourly' : 'daily'}`);
+  const grainLabel = $derived(hoursShown > 1 ? `${periodName} · ${hoursShown}-hour` : hourLabel);
+  const peakLabel = $derived(`${grainLabel} peak`);
+  const totalLabel = $derived(`${grainLabel} total`);
+  const meanLabel = $derived(`${grainLabel} mean`);
   const recentLabel = $derived(recent ? `Last ${Math.round(recent.window_secs / 60)} min` : 'Last minutes');
 
   const formatKv = (v: number) => formatShare(v, 1);
@@ -808,44 +796,72 @@
     const at = id ? classes.findIndex((c) => c.id === id) : -1;
     return at >= 0 ? at : classes.length + i;
   };
+  /** By class, not by place: a class hidden in a chart's key stays that class. */
+  const classKey = (id: string | null) => id ?? 'none';
   const classSeries = $derived<ChartSeries[]>(
-    classOrder.map((id, i) => ({ key: `c${i}`, label: className(id), color: seriesColor(classColorIndex(id, i)) })),
+    classOrder.map((id, i) => ({ key: classKey(id), label: className(id), color: seriesColor(classColorIndex(id, i)) })),
   );
-  function classRows(pick: (classId: string | null, i: number) => number | null | undefined): ChartRow[] {
+  const classCountSeries = $derived(classSeries.map((c): ChartSeries => ({ ...c, mark: 'column' })));
+  function classRows(pick: (t: Traffic | undefined) => number | null): ChartRow[] {
     return (dash?.bucket_starts ?? []).map((ts, i) => {
       const row: ChartRow = { timestamp: new Date(ts) };
-      classOrder.forEach((id, j) => {
-        row[`c${j}`] = pick(id, i) ?? 0;
+      classOrder.forEach((id) => {
+        row[classKey(id)] = pick(classTraffic(id, i));
       });
       return row;
     });
   }
+  const classCounts = $derived(countRows(classRows((b) => b?.requests ?? 0), classSeries.map((c) => c.key)));
+  // One plot per class, in the class's colour: a wait swings between zero and a
+  // minute, and lines that all do cannot be followed in one plot.
+  const CLASS_WAIT_SERIES: ChartSeries[] = [{ key: 'wait', label: 'Wait P95', color: 'var(--chart-1)' }];
+  const classWaitPanels = $derived<LiveHistoryPanel[]>(
+    classSeries.map((c, i) => ({
+      label: c.label,
+      color: c.color,
+      recent: [],
+      history: (dash?.bucket_starts ?? []).map((ts, j) => ({ timestamp: new Date(ts), wait: waitP95(classTraffic(classOrder[i], j)) })),
+    })),
+  );
   const classTraffic = (id: string | null, i: number) =>
     dash?.class_series.find((c) => (c.qos_class_id ?? null) === id)?.series[i];
   // Held per class: each bucket's peak drawn, its mean in the tooltip.
   const classHeldSeries = $derived<ChartSeries[]>([
-    ...classSeries,
-    ...classSeries.map((c) => ({ ...c, key: `${c.key}m`, label: `${c.label} · mean`, tooltipOnly: true })),
+    // Lines cross, so a class past the fourth colour is dashed too.
+    ...classSeries.map((c, i) => ({ ...c, dashArray: seriesDash(classColorIndex(classOrder[i], i)) })),
+    ...classSeries.map((c) => ({ ...c, key: `${c.key}m`, label: `${c.label} · mean`, tooltipOnly: true, of: c.key })),
   ]);
   /** Held per class on `axis`: each class's peak and mean per bucket, 0 where
    *  it held nothing (a held count is the gateway's own, never unread). */
   function classHeldRowsOf(axis: string[], series: ClassHeld[]): ChartRow[] {
     return axis.map((ts, i) => {
       const row: ChartRow = { timestamp: new Date(ts) };
-      classOrder.forEach((id, j) => {
+      classOrder.forEach((id) => {
         const c = series.find((x) => heldKey(x) === id);
-        row[`c${j}`] = c?.held[i] ?? 0;
-        row[`c${j}m`] = c?.held_mean[i] ?? 0;
+        row[classKey(id)] = c?.held[i] ?? 0;
+        row[`${classKey(id)}m`] = c?.held_mean[i] ?? 0;
       });
       return row;
     });
   }
-  const classHeldRows = $derived(classHeldRowsOf(dash?.bucket_starts ?? [], dash?.class_held_series ?? []));
+  const classHeldRows = $derived(
+    periodRows(classHeldRowsOf(dash?.bucket_starts ?? [], dash?.class_held_series ?? []), ruleFor(classSeries.map((c) => c.key), 'max')),
+  );
   const recentClassHeldRows = $derived(
     classHeldRowsOf(recent?.bucket_starts ?? [], recent?.class_held_series ?? []),
   );
   // Held per class is shown only when something was held: a card of zeros
   // teaches nothing, and an ungated server never holds.
+  // Past four, lines that cross no longer tell their classes apart by colour.
+  const HELD_SERIES: ChartSeries[] = [
+    { key: 'held', label: 'Held', color: 'var(--chart-1)' },
+    { key: 'held_mean', label: 'Held · mean', color: 'var(--chart-1)', tooltipOnly: true },
+  ];
+  const heldPanels = $derived.by<LiveHistoryPanel[] | undefined>(() => {
+    if (classSeries.length <= 4) return undefined;
+    const of = (rows: ChartRow[], key: string) => rows.map((r): ChartRow => ({ timestamp: r.timestamp, held: r[key], held_mean: r[`${key}m`] ?? null }));
+    return classSeries.map((c) => ({ label: c.label, color: c.color, recent: of(recentClassHeldRows, c.key), history: of(classHeldRows, c.key) }));
+  });
   const heldSeen = $derived(
     chartHasValue(classHeldRows, classSeries) || chartHasValue(recentClassHeldRows, classSeries),
   );
@@ -884,7 +900,7 @@
 
     <MetricGrid class="mb-6">
       {#each cards as card (card.label)}
-        <MetricCard {...card} loading={loading && dash == null} />
+        <MetricCard {...card} {loading} />
       {/each}
     </MetricGrid>
 
@@ -892,24 +908,24 @@
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
       <TimeSeriesChart
         title="Requests"
-          counts
-        loading={loading && dash == null}
-        rows={trafficRows}
+        subtitle={countGrain}
+        unit="count"
+        {loading}
+        rows={trafficCounts}
+        bucketHours={hoursShown}
         series={TRAFFIC_SERIES}
         formatY={formatCount}
         {hourly}
-        nowRule
-        legend
       />
       <TimeSeriesChart
         title="Latency"
-        loading={loading && dash == null}
+        subtitle={percentileGrain}
+        {loading}
         rows={trafficRows}
         series={LATENCY_SERIES}
         formatY={formatDuration}
+        unit="duration"
         {hourly}
-        nowRule
-        legend
       />
     </div>
 
@@ -918,51 +934,55 @@
          period. Only where the gateway gates this server or reads its engines;
          a card that would hold only zeros is left out. -->
     {#if observed}
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6" data-load-charts>
+      <!-- How many cards there are depends on what the engine publishes: a last one alone in its row takes the row.
+           From three endpoints a card of several figures takes one by itself, and the others close up around it. -->
+      <div class={['grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6 grid-flow-dense', { 'lg:[&>*:last-child:nth-child(odd)]:col-span-2': gaugeEndpoints.length < 3 }]} data-load-charts>
         {#if heldSeen}
           <LiveHistoryChart
             title="Held at the gateway per class"
-          counts
-            series={classHeldSeries}
+            unit="count"
+            series={heldPanels ? HELD_SERIES : classHeldSeries}
+            panels={heldPanels}
             formatY={formatCount}
             {hourly}
+            bucketHours={hoursShown}
             recent={{ rows: recentClassHeldRows, label: recentLabel, loading: recentLoading, error: recentError, note: heldNote, emptyText: 'Nothing held lately' }}
-            history={{ rows: classHeldRows, label: periodLabel, loading: loading && dash == null, emptyText: 'Nothing held in this period' }}
-            legend
+            history={{ rows: classHeldRows, label: peakLabel, loading, emptyText: 'Nothing held in this period' }}
           />
         {/if}
         <LiveHistoryChart
           title="In flight per endpoint"
-          counts
+          unit="count"
           series={inFlightSeries}
           formatY={formatCount}
           {hourly}
-          recent={{ rows: inFlightRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !recentHasLoad, note: inFlightNote }}
-          history={{ rows: inFlightHistory, label: periodLabel, loading: loading && dash == null, empty: !periodHasLoad }}
-          references={inFlightReferences}
-          legend
+          bucketHours={hoursShown}
+          panels={inFlightPanels}
+          recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: inFlightNote }}
+          history={{ label: peakLabel, loading }}
         />
         {#if engineRead}
           <LiveHistoryChart
             title="Engine: running and waiting"
-          counts
-            series={runWaitSeries}
+            unit="count"
+            series={ENGINE_SERIES}
             formatY={formatCount}
             {hourly}
-            recent={{ rows: runWaitRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !recentReads('engine_running') && !recentReads('engine_waiting'), note: runningNow != null ? `now ${formatCount(runningNow)} running · ${formatCount(waitingNow ?? 0)} waiting` : undefined }}
-            history={{ rows: runWaitHistory, label: periodLabel, empty: !periodReads('engine_running') && !periodReads('engine_waiting') }}
-            references={[...runningReferences, ...queueReferences]}
-            legend
+            bucketHours={hoursShown}
+            panels={enginePanels}
+            recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: runningNow != null ? `now ${formatCount(runningNow)} running · ${formatCount(waitingNow ?? 0)} waiting` : undefined }}
+            history={{ label: peakLabel, loading }}
           />
           <LiveHistoryChart
             title="KV cache per endpoint"
-            series={engineSeries}
+            series={KV_SERIES}
             formatY={formatKv}
             yFloor={1}
             {hourly}
-            recent={{ rows: kvRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !recentReads('engine_kv_usage'), note: kvNow != null ? `now ${formatKv(kvNow)}${kvSizeNote}` : undefined }}
-            history={{ rows: kvHistory, label: periodLabel, empty: !periodReads('engine_kv_usage') }}
-            legend
+            bucketHours={hoursShown}
+            panels={kvPanels}
+            recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: kvNow != null ? `now ${formatKv(kvNow)}${kvSizeNote}` : undefined }}
+            history={{ label: peakLabel, loading }}
           />
         {:else}
           <Panel title="Inside each engine">
@@ -977,78 +997,86 @@
                period: the in-flight card shows where it stood, this one why. -->
           <LiveHistoryChart
             title="Learned limit: what it did"
-            counts
+            unit="count"
             series={decisionSeries}
             formatY={formatCount}
+            ownScales
             {hourly}
+            bucketHours={hoursShown}
             recent={{ rows: decisionRecent, label: recentLabel, loading: recentLoading, error: recentError, note: growthLabel, emptyText: 'No change lately' }}
-            history={{ rows: decisionHistory, label: periodLabel, emptyText: 'No change in this period' }}
-            legend
+            history={{ rows: decisionHistory, label: totalLabel, emptyText: 'No change in this period', loading }}
           />
         {/if}
         {#if engineCounters}
           {#if preemptionsSeen}
             <LiveHistoryChart
               title="Preemptions per minute"
-              series={counterSeries}
-              formatY={formatCount}
+              series={PREEMPTION_SERIES}
+              formatY={formatRate}
+              ownScales
               {hourly}
-              recent={{ rows: preemptionRecent, label: recentLabel, loading: recentLoading, error: recentError, emptyText: 'None lately' }}
-              history={{ rows: preemptionHistory, label: periodLabel }}
-              legend
+              bucketHours={hoursShown}
+              panels={preemptionPanels}
+              recent={{ label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', preemptions, true), emptyText: 'None lately' }}
+              history={{ label: meanLabel, loading, empty: !paneHas('history', preemptions, true), emptyText: 'None in this period' }}
             />
           {/if}
           <LiveHistoryChart
             title="Tokens per second"
-            series={tokenSeries}
-            formatY={formatCount}
+            series={TOKEN_SERIES}
+            formatY={formatRate}
+            ownScales
             {hourly}
-            recent={{ rows: tokenRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', (s) => s.engine_generation_tokens_per_s) }}
-            history={{ rows: tokenHistory, label: periodLabel, empty: !paneHas('history', (s) => s.engine_generation_tokens_per_s) }}
-            legend
+            bucketHours={hoursShown}
+            panels={tokenPanels}
+            recent={{ label: recentLabel, loading: recentLoading, error: recentError }}
+            history={{ label: meanLabel, loading }}
           />
           {#if finishedPublished}
             <LiveHistoryChart
               title="Tokens of finished requests per second"
-              series={finishedSeries}
-              formatY={formatCount}
+              series={FINISHED_SERIES}
+              formatY={formatRate}
+              ownScales
               {hourly}
-              recent={{ rows: finishedRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', (s) => s.engine_finished_generation_tokens_per_s) }}
-              history={{ rows: finishedHistory, label: periodLabel, empty: !paneHas('history', (s) => s.engine_finished_generation_tokens_per_s) }}
-              legend
+              bucketHours={hoursShown}
+              panels={finishedPanels}
+              recent={{ label: recentLabel, loading: recentLoading, error: recentError }}
+              history={{ label: meanLabel, loading }}
             />
           {/if}
           <LiveHistoryChart
             title="Inside the engine (mean)"
-            series={insideSeries}
+            series={INSIDE_SERIES}
             formatY={formatDuration}
+            unit="duration"
             {hourly}
-            recent={{ rows: insideRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', (s) => s.engine_ttft_ms) }}
-            history={{ rows: insideHistory, label: periodLabel, empty: !paneHas('history', (s) => s.engine_ttft_ms) }}
-            legend
+            panels={insidePanels}
+            recent={{ label: recentLabel, loading: recentLoading, error: recentError }}
+            history={{ label: hourLabel, loading }}
           />
           {#if learnsLimit && itlSetting != null && itlSetting.type !== 'off'}
             <LiveHistoryChart
               title="Time between tokens (median)"
-              series={itlSeries}
+              series={ITL_SERIES}
               formatY={formatDuration}
+              unit="duration"
               {hourly}
-              recent={{ rows: itlRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !itlIn('recent'), note: itlNote }}
-              history={{ rows: itlHistory, label: periodLabel, empty: !itlIn('history') }}
-              references={itlReferences}
-              legend
+              panels={itlPanels}
+              recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: itlNote }}
+              history={{ label: hourLabel, loading }}
             />
           {/if}
           {#if prefixPublished}
             <LiveHistoryChart
               title="Prefix cache hit rate"
-              series={counterSeries}
+              series={PREFIX_SERIES}
               formatY={formatKv}
               yFloor={1}
               {hourly}
-              recent={{ rows: prefixRecent, label: recentLabel, loading: recentLoading, error: recentError, empty: !paneHas('recent', (s) => s.engine_prefix_hit_rate), note: hitNow != null ? `now ${formatKv(hitNow)}` : undefined }}
-              history={{ rows: prefixHistory, label: periodLabel, empty: !paneHas('history', (s) => s.engine_prefix_hit_rate) }}
-              legend
+              panels={prefixPanels}
+              recent={{ label: recentLabel, loading: recentLoading, error: recentError, note: hitNow != null ? `now ${formatKv(hitNow)}` : undefined }}
+              history={{ label: hourLabel, loading }}
             />
           {/if}
         {/if}
@@ -1160,20 +1188,23 @@
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6" data-class-charts>
         <TimeSeriesChart
           title="Requests per class"
-          rows={classRows((id, i) => classTraffic(id, i)?.requests)}
-          series={classSeries}
+          subtitle={countGrain}
+          unit="count"
+          {loading}
+          rows={classCounts}
+          series={classCountSeries}
           formatY={formatCount}
           {hourly}
-          nowRule
-          legend
+          bucketHours={hoursShown}
         />
-        <TimeSeriesChart
+        <LiveHistoryChart
           title="Wait P95 per class"
-          rows={classRows((id, i) => classTraffic(id, i)?.queue_wait_p95_ms)}
-          series={classSeries}
+          series={CLASS_WAIT_SERIES}
           formatY={formatDuration}
+          unit="duration"
           {hourly}
-          legend
+          panels={classWaitPanels}
+          history={{ label: `Period · ${hourly ? 'hourly' : 'daily'}`, loading, emptyText: 'No request in this period' }}
         />
       </div>
     {/if}
@@ -1183,7 +1214,7 @@
       <BreakdownPanel
         title="Priority classes"
         subtitle="Requests per class · how many waited · refusals"
-        loading={loading && dash == null}
+        {loading}
         items={dash?.classes ?? []}
         getKey={(c) => c.qos_class_id ?? 'none'}
         period={consoleScope.periodDays}
@@ -1191,13 +1222,13 @@
         getRow={(c) => ({
           label: className(c.qos_class_id),
           value: formatCount(c.traffic.requests),
-          sub: [
+          meta: [
             `${formatShare(c.traffic.queued, sentOf(c.traffic))} waited`,
             c.traffic.queue_wait_p95_ms != null ? `P95 wait ${formatDuration(c.traffic.queue_wait_p95_ms)}` : null,
             c.refusals.length > 0
               ? c.refusals.map((r) => `${formatCount(r.count)} ${r.reason.replace(/_/g, ' ')}`).join(', ')
               : null,
-          ].filter(Boolean).join(' · '),
+          ].filter((text) => text != null).map((text) => ({ text })),
           barColor: 'var(--chart-2)',
         })}
       >
@@ -1211,7 +1242,7 @@
         subtitle={t && t.passed_on > 0
           ? `Why this server's capacity ran out — ${formatCount(t.passed_on)} moved on to another target`
           : "Why this server's capacity ran out"}
-        loading={loading && dash == null}
+        {loading}
         items={dash?.refusals ?? []}
         getKey={(r) => r.reason}
         getValue={(r) => r.count}
@@ -1221,7 +1252,7 @@
           value: formatCount(r.count),
           // No drill-down: a refusal a request moved on from is on the row of
           // the target it moved to, which names another server.
-          barColor: 'var(--warning)',
+          barColor: 'var(--warning-mark)',
         })}
       >
         {#snippet emptySlot()}
@@ -1232,7 +1263,7 @@
       <BreakdownPanel
         title="Who waited most"
         subtitle="Total time spent waiting for this server"
-        loading={loading && dash == null}
+        {loading}
         items={dash?.top_waiters ?? []}
         getKey={(w) => w.user_id}
         getValue={(w) => w.wait_ms_total}
@@ -1240,7 +1271,10 @@
         getRow={(w) => ({
           label: w.label,
           value: formatDuration(w.wait_ms_total),
-          sub: `${formatCount(w.queued)} of ${formatCount(w.requests)} waited${w.queue_wait_p95_ms != null ? ` · P95 ${formatDuration(w.queue_wait_p95_ms)}` : ''}`,
+          meta: [
+            { text: `${formatCount(w.queued)} of ${formatCount(w.requests)} waited` },
+            ...(w.queue_wait_p95_ms != null ? [{ text: `P95 ${formatDuration(w.queue_wait_p95_ms)}` }] : []),
+          ],
           // No drill-down: a wait here before an attempt the request moved on
           // from is on the row of the target it moved to, which names another
           // server.

@@ -111,7 +111,7 @@
   {:else if tenants.length === 0}
     <EmptyState title="No tenants yet" body="Create a tenant to onboard an organization." />
   {:else}
-    <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+    <div class="card overflow-hidden">
       <table class="w-full">
         <thead>
           <tr class="border-b border-(--border)">
@@ -154,7 +154,7 @@
 </Page>
 
 {#if createdInviteUrl}
-  <div class="bg-(--bg-card) rounded-xl border border-(--success)/30 p-4 space-y-2">
+  <div class="card border-(--success)/30 p-4 space-y-2">
     <p class="text-sm font-medium text-(--success)">Tenant created! Share this invite link with the admin (shown once):</p>
     <div class="flex items-center gap-2">
       <code class="flex-1 text-xs font-mono text-(--text-primary) bg-(--bg-primary) rounded-sm px-3 py-2 overflow-x-auto">

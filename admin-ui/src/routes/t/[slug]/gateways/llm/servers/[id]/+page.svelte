@@ -719,7 +719,7 @@
     {#snippet children(active)}
       {#if active === 'server'}
         <div class="space-y-4 max-w-2xl" data-testid="server-settings">
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-4">
+          <div class="card p-5 space-y-4">
             <div class="flex items-center gap-2">
               <ProviderIcon name={srv.provider} size="lg" className="text-(--text-secondary)" />
               <h3 class="text-sm font-semibold text-(--text-primary)">{providerLabel}</h3>
@@ -826,7 +826,7 @@
             >{savingSettings ? 'Saving…' : settingsDirty ? 'Save server' : 'Saved'}</button>
           </div>
 
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-3">
+          <div class="card p-5 space-y-3">
             <h3 class="text-sm font-semibold text-(--text-primary)">Model discovery</h3>
             {#if srv.byok}
               <p class="text-xs text-(--text-secondary)">A keyless pass-through has no credential to ask with, so its models are never discovered.</p>
@@ -862,7 +862,7 @@
           </div>
 
           {#if !srv.is_builtin}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-3">
+          <div class="card p-5 space-y-3">
             <h3 class="text-sm font-semibold text-(--text-primary)">Delete this server</h3>
             <p class="text-xs text-(--text-secondary)">
               Removes the server, its {endpoints.length} endpoint{endpoints.length === 1 ? '' : 's'} and its
@@ -894,7 +894,7 @@
             Until discovery answers from an endpoint, it is assumed to serve every model of this server. Replicas that serve different models need endpoints that answer the model list.
           </Callout>
         {/if}
-        <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+        <div class="card overflow-hidden">
           <div class="px-5 py-3 flex items-center gap-3 border-b border-(--border)">
             <h3 class="text-sm font-semibold text-(--text-primary)">Endpoints</h3>
             <HelpTooltip body="Replicas of one engine behind this server, sharing its credential and protocol. A conversation stays on one replica; it moves only when that replica fails or its breaker is open." />
@@ -992,7 +992,7 @@
               Endpoints report different context windows or serve different weights under one name ({mismatchedModels.map((m) => m.upstream_model).join(', ')}). The smallest window is advertised; check the replicas run the same model.
             </Callout>
           {/if}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+          <div class="card overflow-hidden">
             {#if membership && membership.models.length > 0}
               <MembershipMatrix {membership} />
             {:else}
@@ -1004,7 +1004,7 @@
         <!-- Frozen while a save is in flight: its answer re-seeds every field, so
              anything typed meanwhile would be discarded without ever being sent. -->
         <fieldset class="space-y-4 max-w-3xl min-w-0" disabled={savingSched} data-qos-tab>
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-4">
+          <div class="card p-5 space-y-4">
             <div>
               <h3 class="text-sm font-semibold text-(--text-primary)">Under load</h3>
               <p class="text-xs text-(--text-secondary) mt-1">
@@ -1140,7 +1140,7 @@
             {/if}
           </div>
 
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-4">
+          <div class="card p-5 space-y-4">
             <ToggleSetting
               label="Read engine metrics"
               description={metricsForced
@@ -1208,7 +1208,7 @@
             </Callout>
           {/if}
           {#if schedMode === 'gateway' && (endpoints.length > 1 || endpointOverrides.length > 0 || probeEnginesDiffer)}
-            <div class="bg-(--bg-card) rounded-xl border border-(--border) p-5 space-y-3">
+            <div class="card p-5 space-y-3">
               <div>
                 <h3 class="text-sm font-semibold text-(--text-primary)">Per endpoint</h3>
                 <p class="text-xs text-(--text-secondary) mt-1">Replicas are not always identical machines: an endpoint may override the server's limits.</p>

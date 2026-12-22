@@ -1679,7 +1679,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') cancelDelete(); }}>
     <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={cancelDelete} tabindex="-1" aria-label="Close dialog"></button>
-    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
+    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-(--shadow-pop) max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
@@ -1719,7 +1719,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') bulkModelConfirm = null; }}>
     <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={() => bulkModelConfirm = null} tabindex="-1" aria-label="Close dialog"></button>
-    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
+    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-(--shadow-pop) max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
@@ -1745,7 +1745,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="fixed inset-0 z-50 flex items-center justify-center p-4" onkeydown={(e) => { if (e.key === 'Escape') catalogBulkAction = null; }}>
     <button class="absolute inset-0 bg-(--bg-scrim-strong) backdrop-blur-xs cursor-default" onclick={() => catalogBulkAction = null} tabindex="-1" aria-label="Close dialog"></button>
-    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-2xl max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
+    <div class="relative bg-(--bg-secondary) border border-(--border) rounded-2xl shadow-(--shadow-pop) max-w-sm w-full p-6 animate-dialog-in" role="dialog" aria-modal="true" tabindex="-1" {@attach fromAction(focusTrap, () => ({ autoFocus: 'close-button' as const }))}>
       <div class="w-12 h-12 rounded-full bg-(--error)/10 flex items-center justify-center mx-auto mb-4">
         <Icon name="triangleAlert" size="lg" tone="error" />
       </div>
@@ -2021,7 +2021,7 @@
                                   class="w-7 h-3.5 rounded-full relative transition-colors {route.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'} {route.model_id === null ? 'opacity-40 cursor-not-allowed' : ''}"
                                   title={route.model_id === null ? 'Orphaned — its model was deleted. Repoint (Edit) or delete this route.' : (route.enabled ? 'Enabled' : 'Disabled')}
                                 >
-                                  <span class="absolute top-0.5 {route.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all"></span>
+                                  <span class="absolute top-0.5 {route.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
                                 </button>
                                 {#if route.auto_synced}
                                   <span class="text-[9px] text-(--tag-blue-text)" title="Auto-synced from upstream">S</span>
@@ -2093,7 +2093,7 @@
                                         class="w-7 h-3.5 rounded-full relative transition-colors {policy.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'}"
                                         title={policy.enabled ? 'Enabled' : 'Disabled'}
                                       >
-                                        <span class="absolute top-0.5 {policy.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all"></span>
+                                        <span class="absolute top-0.5 {policy.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
                                       </button>
                                     </td>
                                     <td class="px-4 py-2 text-right">
@@ -2171,7 +2171,7 @@
   <!-- ===== Downstream Tab ===== -->
   {#if active === 'downstream'}
     {#if showNewProvider}
-      <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border)">
+      <div class="card p-5">
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
           <label class="block text-xs text-(--text-secondary) mb-1.5 uppercase tracking-wider">Provider Name <span class="text-(--error)">*</span>
             <input bind:value={newProviderName} placeholder="e.g. Internal API" class="w-full mt-1 px-3 py-2 bg-(--bg-primary) border border-(--border) rounded-lg text-(--text-primary) text-sm" />
@@ -2227,7 +2227,7 @@
         Loading downstream providers…
       </div>
     {:else if visibleDownstreamProviders.length === 0}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) py-12 text-center">
+      <div class="card py-12 text-center">
         <p class="text-(--text-secondary)">No downstream providers configured</p>
         <p class="text-sm text-(--text-secondary) mt-1">Use “+ New Downstream” above to define model routing policies for clients</p>
       </div>
@@ -2237,7 +2237,7 @@
       </div>
       <div class="space-y-4">
         {#each filteredDownstreamProviders as provider}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden hover:border-(--accent) transition-colors">
+          <div class="card overflow-hidden hover:border-(--accent) transition-colors">
             <!-- Provider header -->
             <div class="flex items-center justify-between px-6 py-4">
               <button
@@ -2293,7 +2293,7 @@
         Loading pass-through providers…
       </div>
     {:else if passthroughProviders.length === 0}
-      <div class="bg-(--bg-card) rounded-xl border border-(--border) py-12 text-center">
+      <div class="card py-12 text-center">
         <p class="text-(--text-secondary)">No pass-through providers</p>
         <p class="text-sm text-(--text-secondary) mt-1">Use “+ Add Server” above and choose BYOK pass-through.</p>
       </div>
@@ -2301,7 +2301,7 @@
       <div class="space-y-4">
         {#each passthroughProviders as provider (provider.id)}
           {const server = $derived(serverOf(provider))}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden" data-testid="passthrough-card">
+          <div class="card overflow-hidden" data-testid="passthrough-card">
             <div class="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
               <button onclick={() => togglePassthroughCard(provider.id)} class="flex items-center gap-3 text-left hover:opacity-80 transition-opacity">
                 <span class="inline-flex transition-transform {expandedPassthroughIds.has(provider.id) ? 'rotate-90' : ''}"><Icon name="chevronRight" tone="neutral" /></span>
@@ -2323,9 +2323,9 @@
                     onclick={() => toggleServerEnabled(server)}
                     data-testid="toggle-server-enabled"
                     title={server.enabled ? 'On — turn off: the gateway stops passing traffic through, and workspaces can no longer be granted it' : 'Off — turn on: it can then be granted to workspaces (including Inline AI, to intercept it)'}
-                    class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {server.enabled ? 'bg-(--accent)' : 'bg-(--bg-elevated) border border-(--border)'}"
+                    class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {server.enabled ? 'bg-(--accent)' : 'bg-(--toggle-off)'}"
                   >
-                    <span class="inline-block h-3.5 w-3.5 transform rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-transform {server.enabled ? 'translate-x-4' : 'translate-x-1'}"></span>
+                    <span class="inline-block h-3.5 w-3.5 transform rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-transform {server.enabled ? 'translate-x-4' : 'translate-x-1'}"></span>
                   </button>
                   <a href={thref(tenantSlug, `/gateways/llm/servers/${server.id}?tab=server`)} class="text-xs text-(--accent) hover:text-(--accent-hover) font-medium" data-testid="edit-server" title="Endpoint, API format and the server's other settings">Server</a>
                 {/if}
@@ -2388,12 +2388,12 @@
         </div>
 
         {#if orderedServers.length === 0}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) py-12 text-center">
+          <div class="card py-12 text-center">
             <p class="text-(--text-secondary)">No servers configured</p>
             <p class="text-sm text-(--text-secondary) mt-1">Add a server to start routing requests to upstream LLM providers</p>
           </div>
         {:else}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+          <div class="card overflow-hidden">
             <table class="w-full">
               <thead>
                 <tr class="border-b border-(--border) bg-(--bg-primary)/50">
@@ -2464,9 +2464,9 @@
                             aria-checked={server.auto_sync_enabled}
                             onclick={() => toggleAutoSync(server)}
                             title={server.auto_sync_enabled ? 'Auto-sync on — discovers models + keeps the mirror downstream in sync; click to disable (freezes the mirror)' : 'Auto-sync off — manual server (no discovery, no mirror); click to enable'}
-                            class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {server.auto_sync_enabled ? 'bg-(--accent)' : 'bg-(--bg-elevated) border border-(--border)'}"
+                            class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {server.auto_sync_enabled ? 'bg-(--accent)' : 'bg-(--toggle-off)'}"
                           >
-                            <span class="inline-block h-3.5 w-3.5 transform rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-transform {server.auto_sync_enabled ? 'translate-x-4' : 'translate-x-1'}"></span>
+                            <span class="inline-block h-3.5 w-3.5 transform rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-transform {server.auto_sync_enabled ? 'translate-x-4' : 'translate-x-1'}"></span>
                           </button>
                           {#if st}
                             <span class="text-[10px] {st.ok ? 'text-(--text-tertiary)' : 'text-(--error-text)'}" title={st.detail}>{st.label}</span>
@@ -2512,7 +2512,7 @@
         </div>
 
         {#if allModels.length === 0}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) py-12 text-center">
+          <div class="card py-12 text-center">
             <p class="text-(--text-secondary)">No models configured</p>
             <p class="text-sm text-(--text-secondary) mt-1">Use Sync on a server to discover models, or add them manually</p>
           </div>
@@ -2523,7 +2523,7 @@
               {const shownModels = $derived(filteredModelsByServer[server.id] ?? [])}
               {const msPi = $derived(getProviderIcon(server.provider))}
               {#if models.length > 0 || filteredServers.length <= 3}
-                <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-hidden">
+                <div class="card overflow-hidden">
                   <!-- Server subheader -->
                   <div class="px-5 py-3 flex items-center gap-3 bg-(--bg-primary)/40 border-b border-(--border) cursor-pointer hover:bg-(--bg-elevated) transition-colors" onclick={() => toggleServer(server.id)} role="button" tabindex="0" onkeydown={(e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleServer(server.id); } }}>
                     <span class="inline-flex transition-transform {expandedServers.has(server.id) ? 'rotate-90' : ''}"><Icon name="chevronRight" size="sm" tone="neutral" /></span>
@@ -2600,7 +2600,7 @@
                                     class="w-7 h-3.5 rounded-full relative transition-colors {model.enabled ? 'bg-(--success)' : 'bg-(--toggle-off)'}"
                                     title="{model.enabled ? 'Enabled' : 'Disabled'}"
                                   >
-                                    <span class="absolute top-0.5 {model.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-white ring-1 ring-(--bg-primary)/60 transition-all"></span>
+                                    <span class="absolute top-0.5 {model.enabled ? 'right-0.5' : 'left-0.5'} w-2.5 h-2.5 rounded-full bg-(--toggle-knob) ring-1 ring-(--bg-primary)/60 transition-all"></span>
                                   </button>
                                 </td>
                                 <td class="px-5 py-2.5 text-right">
@@ -2662,7 +2662,7 @@
             Loading catalog…
           </div>
         {:else}
-          <div class="bg-(--bg-card) rounded-xl border border-(--border) overflow-x-auto">
+          <div class="card overflow-x-auto">
             <table class="w-full">
               <thead>
                 <tr class="border-b border-(--border) bg-(--bg-primary)/50">
@@ -2936,7 +2936,7 @@
       <div class="flex justify-end gap-2 pt-2">
         <button onclick={() => { showRouteModal = false; routeConflictMsg = ''; }} class="px-4 py-2 border border-(--border) rounded-lg text-sm text-(--text-secondary) hover:text-(--text-primary) transition-colors">Cancel</button>
         {#if routeConflictMsg}
-          <button onclick={() => handleSaveRoute(true)} disabled={savingRoute} class="px-4 py-2 bg-(--warning) hover:opacity-90 rounded-lg text-(--warning-fg) text-sm font-medium disabled:opacity-50 transition-colors">
+          <button onclick={() => handleSaveRoute(true)} disabled={savingRoute} class="px-4 py-2 bg-(--warning) hover:bg-(--warning)/85 rounded-lg text-(--warning-fg) text-sm font-medium disabled:opacity-50 transition-colors">
             {savingRoute ? 'Saving…' : 'Reassign default & save'}
           </button>
         {:else}

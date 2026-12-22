@@ -39,6 +39,7 @@ export function formatDuration(ms: number | null | undefined): string {
 /** Format token count: 842, 12.4K, 1.2M */
 export function formatTokens(n: number | null | undefined): string {
   if (n === null || n === undefined) return '--';
+  if (n >= 999_950_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toLocaleString(localeTag());
@@ -110,7 +111,8 @@ export function formatCost(cost: number | null | undefined, currency?: string | 
   // 999.995 rounds to 1000.00, which belongs to the next band.
   if (n < 999.995) return sign + withSymbol(s, n.toFixed(2));
   if (n < 10_000) return sign + withSymbol(s, (n / 1_000).toFixed(1) + 'K');
-  return sign + withSymbol(s, (n / 1_000).toFixed(0) + 'K');
+  if (n < 999_500) return sign + withSymbol(s, (n / 1_000).toFixed(0) + 'K');
+  return sign + withSymbol(s, (n / 1_000_000).toFixed(1) + 'M');
 }
 
 /** Format an exact monetary amount — always two decimals, never abbreviated
@@ -175,9 +177,16 @@ export function formatKeyLabel(name: string | null | undefined, prefix: string |
 /** Format a count with auto-scaling: 42, 1.2K, 3.5M */
 export function formatCount(n: number | null | undefined): string {
   if (n === null || n === undefined) return '--';
+  if (n >= 999_950_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toLocaleString(localeTag());
+}
+
+/** A rate, to three digits: "23.5", "1,235". */
+export function formatRate(n: number | null | undefined): string {
+  if (n === null || n === undefined) return '--';
+  return formatCount(n < 1000 ? Number(n.toPrecision(3)) : Math.round(n));
 }
 
 /** A part of a whole as a percentage: "12.5%". A share of nothing is "--",

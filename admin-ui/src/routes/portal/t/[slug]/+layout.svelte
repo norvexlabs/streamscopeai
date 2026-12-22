@@ -12,6 +12,8 @@
   import { setAccountingCurrency } from '#lib/currency.svelte.js';
   import SidebarNav from '#lib/components/nav/SidebarNav.svelte';
   import Icon from '#lib/components/Icon.svelte';
+  import BrandMark from '#lib/components/BrandMark.svelte';
+  import ThemeButton from '#lib/components/ThemeButton.svelte';
   import LocaleSelector from '#lib/components/LocaleSelector.svelte';
   import { buildPortalNav, filterNavForViewer, scopeNav } from '#lib/nav.js';
   import { pthref } from '#lib/tenant.js';
@@ -31,6 +33,7 @@
   });
 
   // Sidebar state from cookie — available during SSR, so zero flash on refresh.
+  const themeName = { dark: m.theme_dark, light: m.theme_light, system: m.theme_system };
   // svelte-ignore state_referenced_locally
   let collapsed = $state(data.sidebarCollapsed ?? false);
 
@@ -101,10 +104,10 @@
     <div class="flex items-center gap-3 px-4 h-16 border-b border-(--border) shrink-0">
       <button
         onclick={toggleSidebar}
-        class="w-8 h-8 rounded-lg bg-(--accent) flex items-center justify-center shrink-0 hover:bg-(--accent-hover) transition-all"
+        class="w-8 h-8 rounded-lg bg-(--logo-tile) flex items-center justify-center shrink-0 hover:bg-(--logo-tile-hover) transition-all"
         title={collapsed ? m.portal_layout_expand_sidebar() : m.portal_layout_collapse_sidebar()}
       >
-        <Icon name="brand" color="var(--accent-fg)" />
+        <BrandMark />
       </button>
       {#if !collapsed}
         <div class="overflow-hidden whitespace-nowrap flex-1">
@@ -115,12 +118,10 @@
     </div>
     <div class="flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-visible">
       <SidebarNav nav={filteredPortalNav} {collapsed} />
-      <div class="flex-1"></div>
-      {#if !collapsed}
-        <div class="border-t border-(--border) p-3 shrink-0">
-          <SourceLink />
-        </div>
-      {/if}
+    </div>
+    <div class="border-t border-(--border) p-3 shrink-0 flex items-center justify-center gap-2">
+      {#if !collapsed}<div class="flex-1 min-w-0"><SourceLink /></div>{/if}
+      <ThemeButton theme={data.theme} describe={(now, next) => m.theme_button({ now: themeName[now](), next: themeName[next]() })} />
     </div>
   </nav>
 

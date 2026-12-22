@@ -3,6 +3,7 @@
   // carried by text as well as colour (a reached limit says so in words), and
   // a limit with no cap shows only what was used. A `used` of null is use the
   // viewer may not see (other people's spend): the cap alone is shown.
+  import Meter from '#lib/components/Meter.svelte';
   import { m } from '#lib/paraglide/messages.js';
   import { meterRatio, meterTone } from '#lib/limits.js';
 
@@ -42,9 +43,7 @@
     </span>
   </div>
   {#if ratio != null}
-    <div class="h-1.5 rounded-full bg-(--bg-primary) overflow-hidden" role="presentation">
-      <div class="h-full rounded-full" style="width: {Math.min(100, ratio * 100)}%; background: {TONE_VAR[tone]}"></div>
-    </div>
+    <Meter percent={ratio * 100} color={TONE_VAR[tone]} />
     {#if tone === 'error'}<p class="text-[10px] font-medium {reachedNote ? 'text-(--text-secondary)' : 'text-(--error-text)'}">{reachedNote ?? m.limits_reached()}</p>{/if}
   {/if}
 </div>

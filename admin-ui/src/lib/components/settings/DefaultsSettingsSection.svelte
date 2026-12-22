@@ -80,7 +80,7 @@
     </p>
   </div>
 
-  <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border) space-y-4">
+  <div class="card p-5 space-y-4">
     <div>
       <label for="proxy-public-url" class="block text-xs text-(--text-secondary) font-medium mb-1">
         Proxy URL

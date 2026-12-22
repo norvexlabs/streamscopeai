@@ -121,7 +121,7 @@
   </p>
 {:else}
   {#if content.inherited.length > 0}
-    <section class="bg-(--bg-card) rounded-xl p-5 border border-(--border) mb-6">
+    <section class="card p-5 mb-6">
       <h2 class="font-medium text-(--text-primary) mb-2">From the Default profile</h2>
       <ul class="space-y-1 text-sm text-(--text-secondary)">
         {#each content.inherited as rule (rule.id)}<li>{@render line(rule)}</li>{/each}
@@ -152,7 +152,7 @@
     <div class="space-y-4">
       {#each rules as rule, i (i)}
         {const t = $derived(rule.trigger)}
-        <div class="bg-(--bg-card) rounded-xl p-5 border border-(--border) space-y-4" data-testid="export-rule">
+        <div class="card p-5 space-y-4" data-testid="export-rule">
           <div class="flex items-start justify-between gap-4">
             <p class="text-sm text-(--text-secondary)">{@render line(rule)}</p>
             <button type="button" onclick={() => (rules = rules.filter((_, at) => at !== i))} disabled={saving}
@@ -236,7 +236,7 @@
   </section>
 
   {#if dirty}
-    <div class="sticky bottom-4 mt-6 flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-(--accent) bg-(--bg-secondary) shadow-lg">
+    <div class="sticky bottom-4 mt-6 flex items-center justify-between gap-4 px-4 py-3 rounded-xl border border-(--accent) bg-(--bg-secondary) shadow-(--shadow-pop)">
       <span class="text-sm text-(--text-primary)">Unsaved changes</span>
       <div class="flex gap-2">
         <button type="button" onclick={() => (rules = structuredClone($state.snapshot(content.saved)))} disabled={saving} class="px-4 py-1.5 text-sm rounded-lg text-(--text-secondary) hover:text-(--text-primary) disabled:opacity-50">Discard</button>

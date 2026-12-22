@@ -140,7 +140,7 @@
     background: var(--bg-secondary);
     border: 1px solid var(--border);
     border-radius: 0.5rem;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    box-shadow: var(--shadow-pop);
   }
   .ws-actions {
     display: flex;
