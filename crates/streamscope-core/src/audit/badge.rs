@@ -382,18 +382,32 @@ pub enum AuditBadge {
     /// enforce (content stripped to a placeholder). `categories` lists the
     /// distinct finding categories; `max_confidence` is the highest positive
     /// score across the flagged items. Aggregated on the orchestrating
-    /// `llm_audit` row (substitution path) or stamped on the `web_audit` row
-    /// (direct `/mcp/web`).
+    /// `llm_audit` row (substitution path) or stamped on the `mcp_audit` row
+    /// (an MCP answer, `/mcp/web` included).
     Guardrail {
         categories: Vec<crate::guardrail::GuardrailCategory>,
         max_confidence: f32,
         action: GuardrailAction,
     },
 
+    /// A model request carried a text the guardrail had flagged when a tool
+    /// call brought it to this user: that call's row holds the finding, and
+    /// this one says it came by again. Not a finding of its own — the counts,
+    /// the filters and the alarms leave it out.
+    GuardrailRepeat {
+        categories: Vec<crate::guardrail::GuardrailCategory>,
+        max_confidence: f32,
+    },
+
     /// The guardrail detector errored (timeout / transport / parse) and the
     /// tenant's `fail_mode` decided the request's fate. Surfaced so a fetch
     /// that went unscored is never silently invisible.
-    GuardrailError { reason: String },
+    GuardrailError {
+        reason: String,
+        /// The content was withheld for it (enforce, on a fail-closed profile).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        withheld: bool,
+    },
 
     /// The answer came from the gateway's response cache — no upstream call was
     /// made. `avoided_cost` prices the cached response's stored token usage
@@ -629,6 +643,7 @@ badge_codes! {
     WebSubstitutionWithheld => "web_substitution_withheld",
     Guardrail => "guardrail",
     GuardrailError => "guardrail_error",
+    GuardrailRepeat => "guardrail_repeat",
 }
 
 impl std::str::FromStr for AuditBadgeCode {
@@ -712,6 +727,7 @@ impl AuditBadge {
             Self::WebSubstitutionWithheld => AuditBadgeCode::WebSubstitutionWithheld,
             Self::Guardrail { .. } => AuditBadgeCode::Guardrail,
             Self::GuardrailError { .. } => AuditBadgeCode::GuardrailError,
+            Self::GuardrailRepeat { .. } => AuditBadgeCode::GuardrailRepeat,
         }
     }
 }
@@ -792,6 +808,8 @@ pub struct BadgeBuilder {
     guardrail_action: Option<GuardrailAction>,
     /// First detector-error reason for this row, if the detector failed.
     guardrail_error: Option<String>,
+    guardrail_error_withheld: bool,
+    guardrail_repeat: Option<(Vec<crate::guardrail::GuardrailCategory>, f32)>,
     /// How the response cache served this row — a hit, or an observe-mode
     /// would-be hit. At most one per row (a served hit never also observes).
     cache_serve: Option<AuditBadge>,
@@ -1030,8 +1048,12 @@ impl BadgeBuilder {
             } => {
                 self.add_guardrail(categories, max_confidence, action);
             }
-            AuditBadge::GuardrailError { reason } => {
+            AuditBadge::GuardrailError { reason, withheld } => {
                 self.add_guardrail_error(reason);
+                self.guardrail_error_withheld |= withheld;
+            }
+            AuditBadge::GuardrailRepeat { categories, max_confidence } => {
+                self.add_guardrail_repeat(categories, max_confidence);
             }
             b @ (AuditBadge::CacheHit { .. } | AuditBadge::CacheObserveHit { .. }) => {
                 self.cache_serve = Some(b);
@@ -1268,6 +1290,18 @@ impl BadgeBuilder {
         });
     }
 
+    /// Record findings a tool call already reported: categories union, the
+    /// highest confidence.
+    pub fn add_guardrail_repeat(&mut self, categories: Vec<crate::guardrail::GuardrailCategory>, max_confidence: f32) {
+        let (held, max) = self.guardrail_repeat.get_or_insert_with(Default::default);
+        for c in categories {
+            if !held.contains(&c) {
+                held.push(c);
+            }
+        }
+        *max = max.max(max_confidence);
+    }
+
     /// Record a guardrail detector error (keeps the first reason).
     pub fn add_guardrail_error(&mut self, reason: impl Into<String>) {
         if self.guardrail_error.is_none() {
@@ -1434,6 +1468,10 @@ impl BadgeBuilder {
                 action,
             );
         }
+        if let Some((categories, max_confidence)) = other.guardrail_repeat {
+            self.add_guardrail_repeat(categories, max_confidence);
+        }
+        self.guardrail_error_withheld |= other.guardrail_error_withheld;
         if let Some(reason) = other.guardrail_error
             && self.guardrail_error.is_none()
         {
@@ -1504,6 +1542,7 @@ impl BadgeBuilder {
             && self.web_replay_folded_count == 0
             && !self.web_search_substitution_withheld
             && self.guardrail_action.is_none()
+            && self.guardrail_repeat.is_none()
             && self.guardrail_error.is_none()
             && self.cache_serve.is_none()
             && self.cache_store_skipped.is_none()
@@ -1696,7 +1735,10 @@ impl BadgeBuilder {
             });
         }
         if let Some(reason) = self.guardrail_error {
-            out.push(AuditBadge::GuardrailError { reason });
+            out.push(AuditBadge::GuardrailError { reason, withheld: self.guardrail_error_withheld });
+        }
+        if let Some((categories, max_confidence)) = self.guardrail_repeat {
+            out.push(AuditBadge::GuardrailRepeat { categories, max_confidence });
         }
         if let Some(b) = self.cache_serve {
             out.push(b);
@@ -2073,6 +2115,7 @@ mod tests {
             AuditBadge::WebReplayFolded { .. } => {}
             AuditBadge::WebSubstitutionWithheld => {}
             AuditBadge::Guardrail { .. } => {}
+            AuditBadge::GuardrailRepeat { .. } => {}
             AuditBadge::GuardrailError { .. } => {}
             AuditBadge::CacheHit { .. } => {}
             AuditBadge::CacheObserveHit { .. } => {}
@@ -2170,6 +2213,11 @@ mod tests {
             },
             AuditBadge::GuardrailError {
                 reason: "timeout".into(),
+                withheld: false,
+            },
+            AuditBadge::GuardrailRepeat {
+                categories: vec![crate::guardrail::GuardrailCategory::PromptInjection],
+                max_confidence: 0.95,
             },
             AuditBadge::CacheHit {
                 avoided_cost: 0.0012,
@@ -2448,7 +2496,7 @@ mod tests {
         b.add_guardrail_error("transport"); // first wins
         let out = b.finish();
         match out.iter().find(|x| matches!(x, AuditBadge::GuardrailError { .. })) {
-            Some(AuditBadge::GuardrailError { reason }) => assert_eq!(reason, "timeout"),
+            Some(AuditBadge::GuardrailError { reason, .. }) => assert_eq!(reason, "timeout"),
             other => panic!("unexpected: {other:?}"),
         }
     }
@@ -2540,6 +2588,8 @@ mod tests {
             guardrail_max_confidence: 0.9,
             guardrail_action: Some(GuardrailAction::Block),
             guardrail_error: Some("detector down".into()),
+            guardrail_error_withheld: true,
+            guardrail_repeat: Some((vec![crate::guardrail::GuardrailCategory::PromptInjection], 0.9)),
             cache_serve: Some(AuditBadge::CacheHit {
                 age_seconds: 12,
                 avoided_cost: 0.5,

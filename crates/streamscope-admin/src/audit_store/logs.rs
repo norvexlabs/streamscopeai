@@ -878,6 +878,10 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
         sql.push_str(&format!(" AND m.upstream_server_id = ${bind_idx}"));
         bind_idx += 1;
     }
+    if query.has_guardrail == Some(true) {
+        // Static clause — no bind: the predicate every arm shares.
+        sql.push_str(&format!(" AND {}", crate::audit_store::guardrail::guardrail_badge_predicate("m")));
+    }
     // `error_category` is a gateway-level filter shared across LLM and MCP, and
     // every arm of the `kind=all` merge must apply it: the Dashboard Overview's
     // "Errors" tile links to `?error_category=_any&kind=all`, so an arm that
@@ -1141,9 +1145,8 @@ fn web_list_sql(
         bind_idx += 1;
     }
     if query.has_guardrail == Some(true) {
-        // Static clause — no bind. Same shared predicate as the LLM listing: the
-        // inline guardrail also badges direct `/mcp/web` rows in observe mode, so
-        // the filter spans both surfaces.
+        // Static clause — no bind. Same shared predicate as the LLM listing: a
+        // web row's badge counts wherever it stands.
         sql.push_str(&format!(
             " AND {}",
             crate::audit_store::guardrail::guardrail_badge_predicate("w")
@@ -1541,12 +1544,7 @@ pub(crate) async fn list_audit_logs_all(
     } else {
         read_llm::<ArmKey>(conn, query, scope, ArmRead::Keys, target, 0).await?
     };
-    // `has_guardrail` is an LLM/web/A2A concept — the MCP arm has no guardrail
-    // badge and ignores the predicate, so under `kind=all` it would otherwise
-    // flood the interleave with every MCP row and make a `?has_guardrail=true`
-    // deep-link look unfiltered. Exclude the MCP arm entirely when the guardrail
-    // filter is requested (it can never contribute a match).
-    let mcp_keys = if query.has_guardrail == Some(true) || cache_only {
+    let mcp_keys = if cache_only {
         Vec::new()
     } else {
         read_mcp::<ArmKey>(conn, query, scope, ArmRead::Keys, target, 0).await?

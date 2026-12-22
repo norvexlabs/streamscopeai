@@ -1,7 +1,7 @@
 //! What a client-access profile hides in the portal, and the fences that hold
 //! it.
 //!
-//! Two switches, each hidden for a caller when **every** workspace they act in
+//! Three switches, each hidden for a caller when **every** workspace they act in
 //! resolves to a profile that hides it (a member of none follows the Default;
 //! an `ak-` key, its one bound workspace):
 //!
@@ -9,13 +9,15 @@
 //!   request's detail, its web calls, its media and its tool definitions are
 //!   refused, and the request list is answered without content
 //!   (`portal_view::WithoutContent`);
-//! - `requests` — the Requests page, the per-request list.
+//! - `requests` — the Requests page, the per-request list;
+//! - `activity` — the activity explorer. It lists requests and names their
+//!   conversations, so hiding either of the two above hides it too.
 //!
 //! Beside them, the conservative mirror: session export
 //! (`/sessions/{id}/export`) is allowed only when **every** such profile
 //! allows it ([`HiddenPages::export_allowed`], read by the export handler).
 //!
-//! `portal_auth` resolves all three once per request
+//! `portal_auth` resolves them all once per request
 //! ([`client_access_profiles::hidden_pages`], the one reader) and attaches the
 //! [`HiddenPages`] to the request; the fences here, the request list, the Home
 //! and `GET /portal/auth/me` read that. Hiding is enforced on the routes, not
@@ -42,6 +44,9 @@ pub enum PortalPage {
     Sessions,
     /// **Requests page**: the list of requests (model, tokens, cost, status).
     Requests,
+    /// **Activity explorer**: the graph and the timeline of a person's
+    /// requests. Hidden too wherever `sessions` or `requests` is.
+    Activity,
 }
 
 /// What the portal hides for one caller (or what one profile hides).
@@ -49,6 +54,9 @@ pub enum PortalPage {
 pub(crate) struct HiddenPages {
     sessions: bool,
     requests: bool,
+    /// The activity explorer's own switch; read it through [`Self::hides`],
+    /// which the two pages above weigh in on.
+    activity: bool,
     /// Session export is allowed: every workspace the caller acts in is on a
     /// profile that allows it. Off unless resolved so.
     export_allowed: bool,
@@ -58,9 +66,14 @@ pub(crate) struct HiddenPages {
 }
 
 impl HiddenPages {
-    /// The pages hidden, export not allowed.
+    /// The two pages hidden, the explorer's own switch off, export not allowed.
     pub(crate) fn new(sessions: bool, requests: bool) -> Self {
-        Self { sessions, requests, export_allowed: false, cli_auto_update: false }
+        Self { sessions, requests, activity: false, export_allowed: false, cli_auto_update: false }
+    }
+
+    /// The same, with the activity explorer's own switch.
+    pub(crate) fn with_activity_hidden(self, activity: bool) -> Self {
+        Self { activity, ..self }
     }
 
     /// The same, with session export allowed or not.
@@ -81,6 +94,7 @@ impl HiddenPages {
     /// The set a request body names; a page named twice is hidden once.
     pub(crate) fn from_pages(pages: &[PortalPage]) -> Self {
         Self::new(pages.contains(&PortalPage::Sessions), pages.contains(&PortalPage::Requests))
+            .with_activity_hidden(pages.contains(&PortalPage::Activity))
     }
 
     /// Whether the caller may export a session (`/sessions/{id}/export`).
@@ -92,7 +106,14 @@ impl HiddenPages {
         match page {
             PortalPage::Sessions => self.sessions,
             PortalPage::Requests => self.requests,
+            PortalPage::Activity => self.activity || self.sessions || self.requests,
         }
+    }
+
+    /// The explorer's own switch, whatever the two pages say: what a profile
+    /// stores.
+    pub(crate) fn activity_switch(self) -> bool {
+        self.activity
     }
 
     /// Whether conversation content is withheld from the caller — what hiding
@@ -101,9 +122,17 @@ impl HiddenPages {
         self.sessions
     }
 
-    /// `sessions` before `requests`, as the API sends them.
+    /// Every page hidden, in the order the API sends them: the activity
+    /// explorer among them wherever another switch hides it.
     pub(crate) fn into_vec(self) -> Vec<PortalPage> {
-        [PortalPage::Sessions, PortalPage::Requests].into_iter().filter(|p| self.hides(*p)).collect()
+        [PortalPage::Sessions, PortalPage::Requests, PortalPage::Activity].into_iter().filter(|p| self.hides(*p)).collect()
+    }
+
+    /// The switches that are on, in the same order: a profile's own answer. The
+    /// explorer is named only by its own switch, so showing a page again never
+    /// leaves it hidden.
+    pub(crate) fn switches(self) -> Vec<PortalPage> {
+        self.into_vec().into_iter().filter(|p| *p != PortalPage::Activity || self.activity).collect()
     }
 }
 
@@ -118,6 +147,8 @@ pub(crate) enum PageFence {
     Content,
     /// The Requests page's list, and the runs its requests came from.
     Requests,
+    /// The activity explorer's read: requests, and their conversations' titles.
+    Activity,
     /// The filter options both pages read; they carry no content.
     Options,
 }
@@ -133,6 +164,7 @@ impl PageFence {
             PageFence::Sessions => hidden.hides(PortalPage::Sessions),
             PageFence::Content => hidden.content_hidden(),
             PageFence::Requests => hidden.hides(PortalPage::Requests),
+            PageFence::Activity => hidden.hides(PortalPage::Activity),
             PageFence::Options => hidden.hides(PortalPage::Sessions) && hidden.hides(PortalPage::Requests),
         }
     }
@@ -168,6 +200,11 @@ pub async fn requests_fence(Extension(hidden): Extension<HiddenPages>, req: Requ
     fenced(PageFence::Requests, hidden, req, next).await
 }
 
+/// [`PageFence::Activity`] as a route layer.
+pub async fn activity_fence(Extension(hidden): Extension<HiddenPages>, req: Request, next: Next) -> Result<Response, ApiError> {
+    fenced(PageFence::Activity, hidden, req, next).await
+}
+
 /// [`PageFence::Options`] as a route layer.
 pub async fn options_fence(Extension(hidden): Extension<HiddenPages>, req: Request, next: Next) -> Result<Response, ApiError> {
     fenced(PageFence::Options, hidden, req, next).await
@@ -197,6 +234,10 @@ pub(crate) const CONTENT_ROUTES: &[&str] = &[
 /// The routes of [`PageFence::Requests`] (`portal_requests_router`).
 #[cfg(test)]
 pub(crate) const REQUESTS_ROUTES: &[&str] = &["/audit"];
+
+/// The routes of [`PageFence::Activity`] (`portal_activity_router`).
+#[cfg(test)]
+pub(crate) const ACTIVITY_ROUTES: &[&str] = &["/activity"];
 
 /// The routes of [`PageFence::Options`] (`portal_activity_options_router`).
 #[cfg(test)]
@@ -265,23 +306,28 @@ mod tests {
         assert!(!HiddenPages::from_pages(&[]).export_allowed());
         let allowed = HiddenPages::new(true, false).with_export_allowed(true);
         assert!(allowed.export_allowed());
-        for fence in [PageFence::Sessions, PageFence::Content, PageFence::Requests, PageFence::Options] {
+        for fence in [PageFence::Sessions, PageFence::Content, PageFence::Requests, PageFence::Activity, PageFence::Options] {
             assert_eq!(fence.refuses(allowed), fence.refuses(HiddenPages::new(true, false)), "{fence:?}");
         }
-        assert_eq!(allowed.into_vec(), vec![PortalPage::Sessions]);
+        assert_eq!(allowed.switches(), vec![PortalPage::Sessions]);
     }
 
     #[test]
     fn each_group_is_refused_by_the_switch_that_hides_what_it_reads() {
-        let cases: [((bool, bool), [bool; 4]); 4] = [
-            // (sessions, requests)   Sessions Content Requests Options
-            ((false, false), [false, false, false, false]),
-            ((true, false), [true, true, false, false]),
-            ((false, true), [false, false, true, false]),
-            ((true, true), [true, true, true, true]),
+        let cases: [((bool, bool, bool), [bool; 5]); 8] = [
+            // (sessions, requests, activity)   Sessions Content Requests Activity Options
+            ((false, false, false), [false, false, false, false, false]),
+            ((true, false, false), [true, true, false, true, false]),
+            ((false, true, false), [false, false, true, true, false]),
+            ((true, true, false), [true, true, true, true, true]),
+            ((false, false, true), [false, false, false, true, false]),
+            ((true, false, true), [true, true, false, true, false]),
+            ((false, true, true), [false, false, true, true, false]),
+            ((true, true, true), [true, true, true, true, true]),
         ];
-        for ((s, r), [sessions, content, requests, options]) in cases {
-            let h = HiddenPages::new(s, r);
+        for ((s, r, a), [sessions, content, requests, activity, options]) in cases {
+            let h = HiddenPages::new(s, r).with_activity_hidden(a);
+            assert_eq!(PageFence::Activity.refuses(h), activity, "{h:?}: Activity");
             assert_eq!(PageFence::Sessions.refuses(h), sessions, "{h:?}: Sessions");
             assert_eq!(PageFence::Content.refuses(h), content, "{h:?}: Content");
             assert_eq!(PageFence::Requests.refuses(h), requests, "{h:?}: Requests");
@@ -299,15 +345,19 @@ mod tests {
 
     #[test]
     fn the_hidden_set_is_sent_sessions_first_and_a_page_named_twice_counts_once() {
-        use PortalPage::{Requests, Sessions};
-        assert_eq!(HiddenPages::new(true, true).into_vec(), vec![Sessions, Requests]);
-        assert_eq!(HiddenPages::new(false, true).into_vec(), vec![Requests]);
+        use PortalPage::{Activity, Requests, Sessions};
+        assert_eq!(HiddenPages::new(true, true).into_vec(), vec![Sessions, Requests, Activity]);
+        assert_eq!(HiddenPages::new(false, true).into_vec(), vec![Requests, Activity]);
+        assert_eq!(HiddenPages::from_pages(&[Activity]).into_vec(), vec![Activity]);
+        // A profile names the explorer only by its own switch.
+        assert_eq!(HiddenPages::new(true, true).switches(), vec![Sessions, Requests]);
+        assert_eq!(HiddenPages::from_pages(&[Activity, Requests]).switches(), vec![Requests, Activity]);
         assert_eq!(HiddenPages::default().into_vec(), Vec::<PortalPage>::new());
         assert_eq!(HiddenPages::from_pages(&[Requests, Sessions, Requests]), HiddenPages::new(true, true));
-        assert_eq!(HiddenPages::from_pages(&[Sessions, Sessions]).into_vec(), vec![Sessions]);
+        assert_eq!(HiddenPages::from_pages(&[Sessions, Sessions]).switches(), vec![Sessions]);
         assert_eq!(HiddenPages::from_pages(&[]), HiddenPages::default());
         // The keys are sent as written here; they are append-only.
-        assert_eq!(serde_json::to_value(vec![Sessions, Requests]).unwrap(), serde_json::json!(["sessions", "requests"]));
+        assert_eq!(serde_json::to_value(vec![Sessions, Requests, Activity]).unwrap(), serde_json::json!(["sessions", "requests", "activity"]));
         assert!(serde_json::from_value::<PortalPage>(serde_json::json!("usage")).is_err());
     }
 
@@ -341,11 +391,12 @@ mod tests {
     }
 
     /// Each fenced router, its fence and its routes.
-    const FENCED: [(&str, &str, &[&str]); 4] = [
+    const FENCED: [(&str, &str, &[&str]); 5] = [
         ("portal_sessions_router", "sessions_fence", SESSIONS_ROUTES),
         ("portal_content_router", "content_fence", CONTENT_ROUTES),
         ("portal_requests_router", "requests_fence", REQUESTS_ROUTES),
         ("portal_activity_options_router", "options_fence", OPTIONS_ROUTES),
+        ("portal_activity_router", "activity_fence", ACTIVITY_ROUTES),
     ];
 
     #[test]
@@ -361,7 +412,7 @@ mod tests {
         assert_eq!(sorted(&open), sorted(NOT_FENCED_ROUTES));
         // No route is in two places.
         let mut all: Vec<&str> =
-            [SESSIONS_ROUTES, CONTENT_ROUTES, REQUESTS_ROUTES, OPTIONS_ROUTES, NOT_FENCED_ROUTES].concat();
+            [SESSIONS_ROUTES, CONTENT_ROUTES, REQUESTS_ROUTES, ACTIVITY_ROUTES, OPTIONS_ROUTES, NOT_FENCED_ROUTES].concat();
         all.sort_unstable();
         let before = all.len();
         all.dedup();
@@ -369,7 +420,7 @@ mod tests {
         // An activity path is never open: what lives under these prefixes
         // answers with sessions or requests.
         for path in NOT_FENCED_ROUTES {
-            assert!(!path.starts_with("/sessions") && !path.starts_with("/audit"), "{path}");
+            assert!(!["/sessions", "/audit", "/activity"].iter().any(|p| path.starts_with(p)), "{path}");
         }
     }
 
@@ -398,7 +449,7 @@ mod tests {
         if open.contains(".nest(") || open.contains(".merge(") || open.contains("layer(") {
             return Err("portal_router nests, merges or layers".into());
         }
-        // The portal's authenticated router is the open one and the four
+        // The portal's authenticated router is the open one and the five
         // fenced ones, each merged once, and nothing else.
         let main = squeeze(main);
         let start = main.find("letportal_routes=").ok_or("main.rs has no portal_routes")?;
@@ -409,11 +460,11 @@ mod tests {
             expected.push_str(&format!(".merge(routes::{router}())"));
         }
         if !mount.starts_with(&expected) {
-            return Err("portal_routes is not the open router and the four fenced ones, in order".into());
+            return Err("portal_routes is not the open router and the five fenced ones, in order".into());
         }
         let layers = &mount[expected.len()..];
         if layers.contains(".merge(") || layers.contains(".nest(") || layers.contains(".route(") {
-            return Err("portal_routes merges, nests or routes something besides the five routers".into());
+            return Err("portal_routes merges, nests or routes something besides the six routers".into());
         }
         for (router, _, _) in FENCED {
             if main.matches(&format!("routes::{router}()")).count() != 1 {

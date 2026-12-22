@@ -257,6 +257,7 @@ fn pii_step(
         confidence: Some(confidence),
         outcome,
         error: None,
+        repeat: false,
         entities: Some(entities),
     }
 }

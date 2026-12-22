@@ -23,7 +23,9 @@
 //! `TenantConn`, or one acquired for the caller's tenant), so RLS confines what
 //! it reads or deletes whatever its SQL says.
 
+pub(crate) mod activity;
 pub(crate) mod analytics;
+pub(crate) mod asking;
 pub(crate) mod exports;
 pub(crate) mod filters;
 pub(crate) mod guardrail;

@@ -85,6 +85,7 @@ pub(crate) fn abandoned(request_id: uuid::Uuid, method: String) -> McpAuditRecor
         tool_id: None,
         prompt_id: None,
         resource_uri: None,
+        tool_use_id: None,
         params: None,
         result: None,
         error_code: None,

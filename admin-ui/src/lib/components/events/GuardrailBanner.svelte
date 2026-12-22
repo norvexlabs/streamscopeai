@@ -87,6 +87,9 @@
         — {GUARDRAIL_CATEGORY_LABELS[guardrail.category] ?? guardrail.category},
         {m.event_confidence({ level: confidenceLabel(guardrail.confidence) })}
       </span>
+      {#if guardrail.repeat}
+        <span class="opacity-80">({m.event_already_reported_on_call()})</span>
+      {/if}
     {/if}
     {#if guardrail.target}
       <div class="text-[10px] opacity-70 mt-0.5 break-all font-mono">{guardrail.target}</div>

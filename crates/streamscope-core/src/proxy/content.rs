@@ -395,6 +395,10 @@ pub struct GuardrailStepDiff {
     /// `None` on injection-classifier steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entities: Option<Vec<String>>,
+    /// The finding is already reported, on the tool call that brought the text
+    /// to this user; it is shown here and not counted again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
     /// On the inbound surface, a finding about a tool output the conversation
     /// holds inside an assistant turn (a Responses built-in tool's output): the
     /// call it answers, naming which of that turn's results it is about. `None`

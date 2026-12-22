@@ -713,6 +713,11 @@ impl Screening {
     }
 }
 
+/// Whose texts the guardrail reads.
+fn reader(identity: &A2aIdentity) -> streamscope_core::guardrail::Reader {
+    streamscope_core::guardrail::Reader { tenant: identity.tenant_id, user: identity.user.user_id }
+}
+
 /// Resolve the workspace's effective tool rules + guardrail. Both go through the
 /// canonical per-workspace resolvers — never the tenant defaults directly — so an
 /// Off profile really means off.
@@ -816,7 +821,7 @@ async fn screen_request(
     }
 
     let outcome =
-        guardrail::screen_request(&guardrail, &mut slots, &mut texts, &identity.agent.slug).await;
+        guardrail::screen_request(&guardrail, reader(identity), &mut slots, &mut texts, &identity.agent.slug).await;
     rewritten |= outcome.modified;
     screening.badges.extend(outcome.badges);
     screening.guardrail_steps.extend(outcome.steps);
@@ -847,6 +852,7 @@ async fn screen_request(
 async fn screen_reply_slots(
     tool_policy: &ToolPolicy,
     guardrail: &streamscope_core::guardrail::GuardrailSettings,
+    reader: streamscope_core::guardrail::Reader,
     agent_slug: &str,
     app_id: Option<&str>,
     mut slots: Vec<streamscope_core::a2a::domain::PartsSlot>,
@@ -920,7 +926,7 @@ async fn screen_reply_slots(
     }
 
     let outcome =
-        guardrail::screen_reply(guardrail, &mut slots, &mut texts, agent_slug, enforce).await;
+        guardrail::screen_reply(guardrail, reader, &mut slots, &mut texts, agent_slug, enforce).await;
     rewritten |= outcome.modified;
     screening.badges.extend(outcome.badges);
     screening.guardrail_steps.extend(outcome.steps);
@@ -955,6 +961,7 @@ async fn screen_reply(
         screen_reply_slots(
             &rules,
             &guardrail,
+            reader(identity),
             &identity.agent.slug,
             identity.app_id.as_deref(),
             slots,
@@ -1225,6 +1232,7 @@ async fn stream_response(
                 audit.identity.app_id.clone(),
             )
         });
+    let read_for = reader(audit.identity);
     let mut screening = std::mem::take(&mut audit.screening);
 
     // Tracked, not a bare spawn: graceful shutdown waits on the tracker before
@@ -1357,6 +1365,7 @@ async fn stream_response(
             screen_reply_slots(
                 &rules,
                 &guardrail,
+                read_for,
                 &agent_slug,
                 app_id.as_deref(),
                 slots,

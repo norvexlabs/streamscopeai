@@ -1876,6 +1876,7 @@ pub(crate) mod tests {
                 confidence: Some(0.97),
                 outcome: GuardrailStepOutcome::Flagged,
                 error: None,
+                repeat: false,
                 entities: None,
             }]),
             original_response_content: None,
@@ -1953,6 +1954,7 @@ pub(crate) mod tests {
                 confidence: Some(0.97),
                 outcome: GuardrailStepOutcome::Blocked,
                 error: None,
+                repeat: false,
                 entities: None,
             }]),
             original_response_content: None,
@@ -2009,6 +2011,7 @@ pub(crate) mod tests {
             confidence: Some(confidence),
             outcome: GuardrailStepOutcome::Flagged,
             error: None,
+            repeat: false,
             entities: None,
         };
         let diff: &'static TransformDiff = Box::leak(Box::new(TransformDiff {
@@ -2095,6 +2098,7 @@ pub(crate) mod tests {
                 confidence: Some(0.99),
                 outcome: GuardrailStepOutcome::Blocked,
                 error: None,
+                repeat: false,
                 entities: None,
             }]),
             intercepted_tool_calls: Some(vec![InterceptedToolCall {

@@ -57,6 +57,19 @@ pub struct JsonRpcResponse {
     /// puts in an upstream's place) is the gateway's. Never on the wire.
     #[serde(skip, default = "Producer::upstream")]
     pub by: Producer,
+    /// The whole page a built-in fetch answers with a slice of, for the
+    /// guardrail: the caller picks the cut, so a text split across two slices
+    /// is only seen whole here. Never on the wire.
+    #[serde(skip)]
+    pub whole_page: Option<std::sync::Arc<WholePage>>,
+}
+
+/// A fetched page's untrusted text, and its share of the fetch memory,
+/// held as long as the text is.
+#[derive(Debug)]
+pub struct WholePage {
+    pub text: String,
+    pub _memory: Option<streamscope_core::web::fetch_memory::Hold>,
 }
 
 /// Who produced a JSON-RPC answer: the gateway (a refusal of its own, or an
@@ -139,7 +152,7 @@ pub fn tool_failure_text(result: &serde_json::Value) -> Option<String> {
 
 impl JsonRpcResponse {
     pub fn ok(id: RpcId, result: serde_json::Value) -> Self {
-        Self { jsonrpc: "2.0".into(), id, result: Some(result), error: None, audit_error: None, by: Producer::Gateway }
+        Self { jsonrpc: "2.0".into(), id, result: Some(result), error: None, audit_error: None, by: Producer::Gateway, whole_page: None }
     }
     /// The error the audit records: the JSON-RPC error, else the failure the
     /// result reported ([`Self::audit_error`]).
@@ -174,6 +187,7 @@ impl JsonRpcResponse {
             error: Some(JsonRpcError { code, message: message.into(), data: None }),
             audit_error: None,
             by: Producer::Gateway,
+            whole_page: None,
         }
     }
     /// An error carrying the typed `data` payload a client branches on.
@@ -199,6 +213,7 @@ impl JsonRpcResponse {
             }),
             audit_error: None,
             by: Producer::Gateway,
+            whole_page: None,
         }
     }
 }

@@ -84,8 +84,9 @@ pub struct WebAuditRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
 
-    /// Orchestrating LLM `gateway_audit.request_id` when this row was produced
-    /// by the substitution agent loop. `None` for direct MCP `/mcp/web` calls.
+    /// The `gateway_audit.request_id` of the request this call was made for: the
+    /// LLM one whose substitution loop ran it, or the MCP `tools/call` to
+    /// `/mcp/web`. `None` for a call no request made (the console's own test).
     /// Matches `web_audit.parent_request_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_request_id: Option<Uuid>,

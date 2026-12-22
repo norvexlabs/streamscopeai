@@ -6,6 +6,7 @@
 //! - **edge nodes**: the edge node registry (the edge protocol itself is `edge_v2`)
 
 pub mod a2a;
+pub mod activity;
 pub mod admin_audit;
 pub mod admin_auth;
 pub mod analytics;
@@ -2766,6 +2767,7 @@ pub fn admin_router() -> Router<Arc<AdminState>> {
             get(audit::get_session_conversation),
         )
         .route("/sessions", get(audit::list_sessions))
+        .route("/activity", get(activity::activity))
         .route(
             "/sessions/{session_id}/linked",
             get(audit::get_session_linked),
@@ -3347,7 +3349,7 @@ pub fn portal_router() -> Router<Arc<AdminState>> {
 }
 
 /// The Sessions page's own reads — refused while `sessions` is hidden for the
-/// caller. Like the three routers below, it carries its fence itself, as its
+/// caller. Like the four routers below, it carries its fence itself, as its
 /// last call, so it cannot be mounted without it; the fence reads what
 /// `portal_auth` resolved, so the router is mounted inside it.
 pub fn portal_sessions_router() -> Router<Arc<AdminState>> {
@@ -3379,6 +3381,14 @@ pub fn portal_requests_router() -> Router<Arc<AdminState>> {
     Router::new()
         .route("/audit", get(portal::my_audit))
         .route_layer(axum::middleware::from_fn(portal_pages::requests_fence))
+}
+
+/// The activity explorer: refused while it, `sessions` or `requests` is hidden
+/// for the caller, since it lists requests and names their conversations.
+pub fn portal_activity_router() -> Router<Arc<AdminState>> {
+    Router::new()
+        .route("/activity", get(activity::my_activity))
+        .route_layer(axum::middleware::from_fn(portal_pages::activity_fence))
 }
 
 /// The filter options both activity pages read (configuration, no content) —

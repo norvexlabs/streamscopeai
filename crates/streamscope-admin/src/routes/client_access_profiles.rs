@@ -138,7 +138,9 @@ pub struct ClientAccessResponse {
     pub settings: SandboxSettings,
     /// What the portal hides from the members of the workspaces on this
     /// profile, `sessions` before `requests`: `sessions` is the Sessions page
-    /// and every conversation's content, `requests` the Requests page. Hidden
+    /// and every conversation's content, `requests` the Requests page,
+    /// `activity` the activity explorer (hidden, too, with either of the
+    /// others, and then not named here). Hidden
     /// for a member only when every workspace they belong to hides it.
     pub hidden_pages: Vec<PortalPage>,
     /// Whether the portal shows the experts' alerts on the sessions of the
@@ -452,16 +454,18 @@ pub async fn update_profile_client_access(
     if let Some(pages) = &body.hidden_pages {
         let hidden = HiddenPages::from_pages(pages);
         sqlx::query(
-            "INSERT INTO client_access_portal (tenant_id, profile_id, hide_sessions, hide_requests) \
-             VALUES ($1, $2, $3, $4) \
+            "INSERT INTO client_access_portal (tenant_id, profile_id, hide_sessions, hide_requests, hide_activity) \
+             VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
                hide_sessions = EXCLUDED.hide_sessions, hide_requests = EXCLUDED.hide_requests, \
+               hide_activity = EXCLUDED.hide_activity, \
                updated_at = now()",
         )
         .bind(tenant_id)
         .bind(id)
         .bind(hidden.hides(PortalPage::Sessions))
         .bind(hidden.hides(PortalPage::Requests))
+        .bind(hidden.activity_switch())
         .execute(&mut *tx)
         .await
         .map_err(write_failed("write hidden pages"))?;
@@ -653,6 +657,7 @@ const HIDDEN_PAGES_SQL: &str = concat!(
        WHERE kind = 'client_access' AND is_default AND NOT EXISTS (SELECT 1 FROM mine)) \
      SELECT COALESCE(bool_and(COALESCE(h.hide_sessions, false)), false), \
             COALESCE(bool_and(COALESCE(h.hide_requests, false)), false), \
+            COALESCE(bool_and(COALESCE(h.hide_activity, false)), false), \
             COALESCE(bool_and(COALESCE(h.allow_session_export, false)), false), \
             COALESCE(bool_and(COALESCE(h.cli_auto_update, false)), false) \
      FROM effective e \
@@ -667,12 +672,13 @@ const HIDDEN_PAGES_SQL: &str = concat!(
 /// `GET /portal/auth/me` read it there. One statement, never cached, so an
 /// administrator's change holds from the caller's next request.
 pub(crate) async fn hidden_pages(conn: &mut Scoped, user: &PortalUser) -> Result<HiddenPages, sqlx::Error> {
-    let (sessions, requests, export_allowed, cli_auto_update): (bool, bool, bool, bool) = sqlx::query_as(HIDDEN_PAGES_SQL)
+    let (sessions, requests, activity, export_allowed, cli_auto_update): (bool, bool, bool, bool, bool) = sqlx::query_as(HIDDEN_PAGES_SQL)
         .bind(user.user_id)
         .bind(user.key_workspace_id)
         .fetch_one(&mut *conn)
         .await?;
     Ok(HiddenPages::new(sessions, requests)
+        .with_activity_hidden(activity)
         .with_export_allowed(export_allowed)
         .with_cli_auto_update(cli_auto_update))
 }
@@ -1077,17 +1083,17 @@ async fn load_content(conn: &mut Scoped, id: Uuid, is_default: bool) -> Result<C
 /// whether the CLI updates itself. A profile without a row hides nothing,
 /// allows no export and leaves the update to the developer.
 async fn load_portal(conn: &mut Scoped, profile_id: Uuid) -> Result<PortalSwitches, ApiError> {
-    let row: Option<(bool, bool, bool, bool, bool)> = sqlx::query_as(
-        "SELECT hide_sessions, hide_requests, hide_alerts, allow_session_export, cli_auto_update \
+    let row: Option<(bool, bool, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT hide_sessions, hide_requests, hide_activity, hide_alerts, allow_session_export, cli_auto_update \
          FROM client_access_portal WHERE profile_id = $1",
     )
     .bind(profile_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(read_failed("load hidden portal pages"))?;
-    let (sessions, requests, hide_alerts, allow_session_export, cli_auto_update) = row.unwrap_or_default();
+    let (sessions, requests, activity, hide_alerts, allow_session_export, cli_auto_update) = row.unwrap_or_default();
     Ok(PortalSwitches {
-        hidden_pages: HiddenPages::new(sessions, requests).into_vec(),
+        hidden_pages: HiddenPages::new(sessions, requests).with_activity_hidden(activity).switches(),
         alerts_shown: !hide_alerts,
         allow_session_export,
         cli_auto_update,
@@ -1291,9 +1297,9 @@ pub(crate) async fn copy_content(
            JOIN destination_lists l ON l.tenant_id = d.tenant_id AND l.id = d.list_id AND NOT l.suppressed \
            WHERE d.tenant_id = $1 AND d.profile_id = $2), \
          hidden AS ( \
-           INSERT INTO client_access_portal (tenant_id, profile_id, hide_sessions, hide_requests, hide_alerts, \
+           INSERT INTO client_access_portal (tenant_id, profile_id, hide_sessions, hide_requests, hide_activity, hide_alerts, \
              allow_session_export, cli_auto_update) \
-           SELECT $1, $3, hide_sessions, hide_requests, hide_alerts, allow_session_export, cli_auto_update \
+           SELECT $1, $3, hide_sessions, hide_requests, hide_activity, hide_alerts, allow_session_export, cli_auto_update \
            FROM client_access_portal \
            WHERE tenant_id = $1 AND profile_id = $2), \
          presets AS ( \

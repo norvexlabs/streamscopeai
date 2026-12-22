@@ -1,7 +1,9 @@
 /**
  * What an administrator can hide in the portal for a member's workspaces
  * (Portal & clients profiles): `sessions` — the Sessions page and every
- * conversation's content — and `requests`, the Requests page.
+ * conversation's content —, `requests`, the Requests page, and `activity`, the
+ * activity explorer. The explorer shows both of the others' data, so the
+ * identity names it as hidden whenever either of them is.
  *
  * The gateway decides, per request: it refuses a hidden route with 403
  * `portal_page_hidden`, and `GET /portal/auth/me` names what is hidden. The
@@ -32,14 +34,15 @@ export function isPageHiddenAnswer(status: number, body: unknown): boolean {
  * What a refused portal route was hidden by, from its path: the Sessions
  * page's own routes and every route serving conversation content (a request's
  * detail, its web calls, its media, its tool definitions) by `sessions`; the
- * request list by `requests`; the filter options, refused only when both are
- * hidden, by both. A refusal names its own pages, so one that lands after the
- * viewer moved on says nothing about the page they are on now.
+ * activity explorer's read by `activity`; the request list by `requests`; the
+ * filter options, refused only when both are hidden, by both. A refusal names
+ * its own pages, so one that lands after the viewer moved on says nothing about
+ * the page they are on now.
  */
 export function pagesOfRoute(pathname: string): PortalPage[] {
-	const route = /\/api\/v1\/portal\/(sessions|audit)(\/.*)?$/.exec(pathname);
+	const route = /\/api\/v1\/portal\/(sessions|audit|activity)(\/.*)?$/.exec(pathname);
 	if (!route) return [];
-	if (route[1] === 'sessions') return ['sessions'];
+	if (route[1] === 'sessions' || route[1] === 'activity') return [route[1]];
 	const rest = (route[2] ?? '').replace(/\/$/, '');
 	if (rest === '') return ['requests'];
 	if (rest === '/filter-options') return ['sessions', 'requests'];

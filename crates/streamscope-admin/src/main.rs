@@ -696,6 +696,7 @@ async fn advance_cors_origins(
         routes::portal::my_sessions,
         routes::portal::my_session_conversation,
         routes::portal::my_session_linked,
+        routes::activity::my_activity,
         routes::session_export::my_session_export,
         routes::portal::my_audit,
         routes::portal::my_trace,
@@ -875,6 +876,7 @@ async fn advance_cors_origins(
         routes::audit::get_session_conversation,
         routes::audit::list_sessions,
         routes::audit::get_session_linked,
+        routes::activity::activity,
         routes::session_export::export_session,
         // Platform runtime config
         routes::runtime_config::get_runtime_config,
@@ -1706,6 +1708,7 @@ async fn advance_cors_origins(
         routes::expert_profiles::SetAnalysisStartRequest,
         routes::client_access_profiles::ClientAccessResponse,
         routes::portal_pages::PortalPage,
+        routes::activity::ActivityStart,
         routes::client_access_profiles::ClientAccessClient,
         routes::client_access_profiles::AttachedDestinationList,
         routes::client_access_profiles::DestinationAttachment,
@@ -2780,7 +2783,7 @@ fn build_app(state: Arc<AdminState>) -> Router {
     // is the inner layer (runs after `portal_auth`, so it reads `PortalUser`),
     // recording every mutating portal call to `portal_audit`.
     //
-    // The activity routes are four routers, each carrying the fence of what
+    // The activity routes are five routers, each carrying the fence of what
     // it reads (`routes::portal_pages`). A fence reads what `portal_auth`
     // resolved for the caller, so the routers are merged inside it.
     let portal_routes = routes::portal_router()
@@ -2788,6 +2791,7 @@ fn build_app(state: Arc<AdminState>) -> Router {
         .merge(routes::portal_content_router())
         .merge(routes::portal_requests_router())
         .merge(routes::portal_activity_options_router())
+        .merge(routes::portal_activity_router())
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), middleware::portal_audit_mw))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), routes::portal_auth::portal_auth))
         .route_layer(axum::middleware::from_fn_with_state(

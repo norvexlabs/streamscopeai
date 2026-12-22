@@ -2203,6 +2203,7 @@ impl ResponsePipeline {
                     &ws_guardrail_owned,
                     &guardrail_inputs,
                     crate::guardrail::GuardrailSurface::WebFetch,
+                    crate::guardrail::Reader { tenant: self.meta.tenant_id, user: self.meta.user_id },
                 )
                 .await
             } else {
@@ -2654,6 +2655,7 @@ impl ResponsePipeline {
                         &ws_guardrail_owned,
                         &guardrail_inputs,
                         crate::guardrail::GuardrailSurface::WebFetch,
+                        crate::guardrail::Reader { tenant: self.meta.tenant_id, user: self.meta.user_id },
                     )
                     .await
                 }
@@ -3393,6 +3395,7 @@ impl ResponsePipeline {
                         &ws_guardrail_owned,
                         &guardrail_inputs,
                         crate::guardrail::GuardrailSurface::WebFetch,
+                        crate::guardrail::Reader { tenant: self.meta.tenant_id, user: self.meta.user_id },
                     )
                     .await
                 } else {
@@ -3683,6 +3686,7 @@ impl ResponsePipeline {
                         &ws_guardrail_owned,
                         &guardrail_inputs,
                         crate::guardrail::GuardrailSurface::WebFetch,
+                        crate::guardrail::Reader { tenant: self.meta.tenant_id, user: self.meta.user_id },
                     )
                     .await
                     }

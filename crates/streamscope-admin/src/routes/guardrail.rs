@@ -7,7 +7,7 @@
 //!   `POST /api/v1/admin/settings/guardrail/actions/test` tests that classifier.
 //! - **Policy (per-profile)** — `GET/PATCH /api/v1/admin/profiles/{id}/guardrail`
 //!   manages a guardrail profile's [`GuardrailPolicy`] (posture: enabled, mode,
-//!   scan_inbound, threshold, fail_mode, PII). Stored one row per profile in the
+//!   scan_inbound, scan_mcp_results, threshold, fail_mode, PII). Stored one row per profile in the
 //!   `guardrail_policies` table (PK `(tenant_id, profile_id)`), so concurrent
 //!   edits to different profiles touch different rows — no shared-blob clobber.
 //!
@@ -346,6 +346,7 @@ pub struct UpdateGuardrailPolicyRequest {
     pub enabled: Option<bool>,
     pub mode: Option<GuardrailMode>,
     pub scan_inbound: Option<bool>,
+    pub scan_mcp_results: Option<bool>,
     pub threshold: Option<f32>,
     pub fail_mode: Option<GuardrailFailMode>,
     pub pii: Option<PiiSettingsUpdate>,
@@ -476,6 +477,9 @@ fn apply_policy_patch(current: &mut GuardrailPolicy, body: UpdateGuardrailPolicy
     }
     if let Some(v) = body.scan_inbound {
         current.scan_inbound = v;
+    }
+    if let Some(v) = body.scan_mcp_results {
+        current.scan_mcp_results = v;
     }
     if let Some(v) = body.threshold {
         current.threshold = v;
@@ -683,6 +687,7 @@ struct PolicyRow {
     enabled: bool,
     mode: String,
     scan_inbound: bool,
+    scan_mcp_results: bool,
     threshold: f32,
     fail_mode: String,
     pii: serde_json::Value,
@@ -694,6 +699,7 @@ impl PolicyRow {
             enabled: self.enabled,
             mode: parse_enum(&self.mode)?,
             scan_inbound: self.scan_inbound,
+            scan_mcp_results: self.scan_mcp_results,
             threshold: self.threshold,
             fail_mode: parse_enum(&self.fail_mode)?,
             pii: serde_json::from_value(self.pii)?,
@@ -730,7 +736,7 @@ async fn load_policy(
     profile_id: Uuid,
 ) -> Result<GuardrailPolicy, ApiError> {
     let row: Option<PolicyRow> = sqlx::query_as(
-        "SELECT enabled, mode, scan_inbound, threshold, fail_mode, pii \
+        "SELECT enabled, mode, scan_inbound, scan_mcp_results, threshold, fail_mode, pii \
          FROM guardrail_policies WHERE tenant_id = $1 AND profile_id = $2",
     )
     .bind(tenant_id)
@@ -752,7 +758,7 @@ async fn load_policy_for_update(
     profile_id: Uuid,
 ) -> Result<GuardrailPolicy, ApiError> {
     let row: Option<PolicyRow> = sqlx::query_as(
-        "SELECT enabled, mode, scan_inbound, threshold, fail_mode, pii \
+        "SELECT enabled, mode, scan_inbound, scan_mcp_results, threshold, fail_mode, pii \
          FROM guardrail_policies WHERE tenant_id = $1 AND profile_id = $2 FOR UPDATE",
     )
     .bind(tenant_id)
@@ -784,7 +790,7 @@ pub(crate) async fn load_all_policies(
     tenant_id: Uuid,
 ) -> Result<Vec<(Uuid, GuardrailPolicy)>, ApiError> {
     let rows: Vec<ProfilePolicyRow> = sqlx::query_as(
-        "SELECT profile_id, enabled, mode, scan_inbound, threshold, fail_mode, pii \
+        "SELECT profile_id, enabled, mode, scan_inbound, scan_mcp_results, threshold, fail_mode, pii \
          FROM guardrail_policies WHERE tenant_id = $1",
     )
     .bind(tenant_id)
@@ -822,10 +828,11 @@ pub(crate) async fn upsert_policy(
     })?;
     sqlx::query(
         "INSERT INTO guardrail_policies \
-           (tenant_id, profile_id, enabled, mode, scan_inbound, threshold, fail_mode, pii, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now()) \
+           (tenant_id, profile_id, enabled, mode, scan_inbound, scan_mcp_results, threshold, fail_mode, pii, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now()) \
          ON CONFLICT (tenant_id, profile_id) DO UPDATE SET \
            enabled = EXCLUDED.enabled, mode = EXCLUDED.mode, scan_inbound = EXCLUDED.scan_inbound, \
+           scan_mcp_results = EXCLUDED.scan_mcp_results, \
            threshold = EXCLUDED.threshold, fail_mode = EXCLUDED.fail_mode, pii = EXCLUDED.pii, \
            updated_at = now()",
     )
@@ -834,6 +841,7 @@ pub(crate) async fn upsert_policy(
     .bind(p.enabled)
     .bind(enum_str(&p.mode))
     .bind(p.scan_inbound)
+    .bind(p.scan_mcp_results)
     .bind(p.threshold)
     .bind(enum_str(&p.fail_mode))
     .bind(&pii)
@@ -877,8 +885,8 @@ pub(crate) async fn copy_policy(
 ) -> Result<(), ApiError> {
     sqlx::query(
         "INSERT INTO guardrail_policies \
-           (tenant_id, profile_id, enabled, mode, scan_inbound, threshold, fail_mode, pii) \
-         SELECT tenant_id, $3, enabled, mode, scan_inbound, threshold, fail_mode, pii \
+           (tenant_id, profile_id, enabled, mode, scan_inbound, scan_mcp_results, threshold, fail_mode, pii) \
+         SELECT tenant_id, $3, enabled, mode, scan_inbound, scan_mcp_results, threshold, fail_mode, pii \
          FROM guardrail_policies WHERE tenant_id = $1 AND profile_id = $2 \
          ON CONFLICT (tenant_id, profile_id) DO NOTHING",
     )

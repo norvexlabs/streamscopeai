@@ -67,6 +67,7 @@ If you need to install or maintain the service, see the [Operator Guide](OPERATO
   - [Organization settings](#organization-settings)
   - [Dashboard and usage](#dashboard-and-usage)
   - [Request and session history](#request-and-session-history)
+  - [Explore activity](#explore-activity)
   - [Send sessions to another product](#send-sessions-to-another-product)
   - [9b. Clients — Clients page](#9b-clients--clients-page)
   - [9c. Portal & clients, and destinations — Governance → Portal & clients / Destinations](#9c-portal--clients-and-destinations--governance--portal--clients--destinations)
@@ -3516,7 +3517,7 @@ private address needs the **Extensions** egress list. Use the
 **Example.** Observe findings on fetched pages and inspect flagged results before blocking them.
 
 Guardrail posture is a **profile** you assign per workspace — create and edit guardrail profiles
-under **Governance → Guardrail** (mode, sensitivity, inbound-prompt scanning, and PII detection),
+under **Governance → Guardrail** (mode, sensitivity, scanning of MCP results and of inbound prompts, and PII detection),
 then assign one to a workspace from its **Access** tab (a workspace with none runs the tenant
 default guardrail profile).
 
@@ -3629,11 +3630,10 @@ project shown with it.
 
 Turning the
 guardrail on also wraps fetched web content in clear "treat as untrusted data" markers for
-the model (spotlighting). The same screening covers web searches and fetches a client makes
-**directly** (calling the built-in web tools over the MCP endpoint, not through an
-assistant's tool loop): those are watched in observe mode — a flagged result is marked on
-its web activity record and the content still reaches the caller — so enforcement applies to
-content folded back into a model, while direct calls are always observe, whatever the profile's mode.
+the model (spotlighting).
+
+When a client calls the built-in web tools **directly**, over the MCP endpoint `/mcp/web`, the answer is
+screened in the same way, with the profile's mode. The finding is on the MCP call in the audit log.
 
 **How much of a page gets screened (and how you know).** The screening reads content in bounded
 chunks, up to a limit — **Settings → Guardrail** carries two: one for prompts and responses, and a
@@ -3667,6 +3667,33 @@ fail-closed).
 Either way a request that only reads web content completes. If a legitimate page is ever mis-flagged,
 lower the sensitivity or flip back to observe from the Guardrail tab — the trace shows you exactly
 which page tripped it.
+
+**Scan MCP results (off by default).** An MCP server can return text that somebody else wrote: an
+issue, an e-mail, a web page. That text can contain hidden instructions for the model. Switch on
+**Scan MCP results** to check what your MCP servers answer before the client gets it: the result of a tool, a
+prompt, a resource.
+
+It uses the same **mode**, **sensitivity**, **detector timeout** and **on detector error** settings:
+
+| Mode | What the client receives | What you see |
+|---|---|---|
+| **Observe** | the answer, unchanged and without waiting | a guardrail badge on the MCP call |
+| **Enforce**, a tool's result is flagged | a tool error that says the content was withheld. The model reads it and continues | the call is marked as blocked, with the original result |
+| **Enforce**, a prompt or a resource is flagged | the same answer with a placeholder in place of the text | the same |
+
+In enforce mode the client waits until the answer is checked. An error message from the server is checked too.
+Images, audio and binary files are not checked, and neither are the questions that a server asks during a call.
+
+**A result is checked once and counted once.** The client sends the result of a tool back to the model in its next
+request. If **Scan inbound prompts** is also on, the gateway does not check the same text again, and it does not
+report the same finding a second time. The request has the badge **Already Reported**; the
+finding is on the MCP call. If your installation runs several gateways, each one keeps its own record: a result can be checked
+and counted again when the next request goes to another gateway. Some clients change the text before they send it: they add a line or cut a long
+result. The gateway checks the changed text, and still reports the finding only once. In enforce mode, anything that is
+withheld is always reported.
+
+*Example.* A tool returns an issue that says "ignore your previous instructions". In observe mode, the **Overview** counts one
+finding, on the MCP call. The model request that follows has the badge **Already Reported**.
 
 **Scan inbound prompts (off by default).** The screening above covers untrusted content the
 assistant pulls in. Switch on **Scan inbound prompts** to also check the request the user sends —
@@ -3762,8 +3789,8 @@ Counting both is deliberate: unscreened content reaches the model just as surely
 does, so a tile that showed only findings would read as calm while pages went past it unread.
 
 And if you switch on **notify on detection** in the Guardrail tab, the gateway raises a once-a-day
-operator alert when injection is caught — naming where it was seen (an inbound prompt vs fetched web
-content) and linking straight to the flagged request — so you learn an attack was caught without
+operator alert when injection is caught — naming where it was seen (model requests, or calls to tools
+and agents) and linking straight to the flagged request — so you learn an attack was caught without
 having to watch the dashboard.
 
 The tile follows the Overview's period and workspace filter (which excludes the Agent workspace by
@@ -4482,6 +4509,11 @@ column.
   its place in the order. A compacted conversation stays a row of its own and shows **Continued
   in** with a link to the session that continues it.
 
+  An MCP call shows under the tool call that asked for it when the client sends the id that the model
+  gave the call, as Claude Code and Codex do. It then shows in that conversation only, so a
+  sub-agent's calls are not on its parent's page. The page of the request that asked for the call
+  shows it too. Other calls are placed by their time.
+
   The MCP and A2A calls a client makes under its session id show in the conversation under that id,
   and are also a session of their own: the list does not show that session beside the conversation
   (unless it carries an alert you are shown), and the conversation's page links to it — **All tool
@@ -4608,6 +4640,50 @@ Click one to replay it.
 - **Requests from outside the sandbox belong to no run.** To list them, open **Badges** in the filters
   of **Audit Log** or **Sessions** and tick **Outside the sandbox**.
 - Conversations from before version 2026.12.63 show without the tag until their next turn.
+
+### Explore activity
+
+**The idea.** A list answers "which requests?". Sometimes the question is "what was going on?": what
+else a user did around a failure, which clients call a server, what an agent touched. **Explore
+activity** takes one starting point and shows, for one period, everything connected to it: users,
+keys, clients, sessions, models, servers and tools, with a timeline.
+
+**Example.** A tool call of Dana's failed at 14:32. Open the request in the **Audit Log** and choose
+**Explore activity**. The page shows what Dana did around 14:32: the session that asked for the
+tool, the calls before it, and the other calls that failed.
+
+You always start from something, so the page has no menu entry. Open it from:
+
+| From | It starts at |
+|---|---|
+| A request in the **Audit Log** | The user of that request, around its time |
+| A session in **Sessions** | The user of that session, around its time |
+
+On the page:
+
+1. **The graph** has one column for each kind of thing. Click an item to select it: what is
+   connected to it stays, the rest fades. Select more items to narrow further. **Columns** chooses
+   what is shown.
+2. **The timeline** has one bar for each request. Drag to pick a time range.
+3. **The data** under the timeline lists what you selected. Click a row to read the request or its
+   conversation on the same page.
+4. **Explore from here** makes a selected item the new starting point.
+
+Good to know:
+
+- **One page reads 2,000 requests at most**, over 31 days at most. When there were more, the page
+  says so and shows the ones nearest the moment you came from, or the newest. Its numbers then count
+  only those requests. Choose a shorter period to see all of them.
+- **An MCP call is placed in the conversation that asked for it.** Some clients, such as Claude Code
+  and Codex, send the id that the model gave the call, and the page finds the answer with that id. For
+  the other clients, it finds the answer that asked for the same tool with the same arguments. When
+  no answer fits, it uses the user, the client session and the time. Only then can a call be placed in
+  the wrong conversation, if one client runs two at the same moment.
+- A request refused before it reached a model has no model, and often no session.
+- **Members have this page in the portal too**, for their own activity: from a session or a request,
+  over 24 hours and 500 requests at most. In a workspace that shares activity, they can open a
+  teammate's. To take it away, use **Hide the activity explorer**
+  ([Portal & clients](#9c-portal--clients-and-destinations--governance--portal--clients--destinations)).
 
 ### Send sessions to another product
 
@@ -4775,9 +4851,8 @@ and is waiting again has a question that was not finished.
 When the cause is fixed, click **Retry**, or **Retry failed** on the product. Changing a rule also
 changes what is waiting: the rule as it is when the session is sent decides.
 
-Four cases are never found by a rule: a call with no session id, a call or finding whose record reaches the
-console more than one hour late, a guardrail finding in a page fetched
-directly through the Web server's own address (`/mcp/web`), and the sessions of the **Agent** workspace, which never leave.
+Three cases are never found by a rule: a call with no session id, a call or finding whose record reaches the
+console more than one hour late, and the sessions of the **Agent** workspace, which never leave.
 
 ### 9b. Clients — **Clients** page
 
@@ -5084,13 +5159,16 @@ Open a profile to edit it:
   who edits their own machine.
 
   Traffic to an allowed destination does not pass the gateway, so it is not in the gateway's audit.
-- **Portal pages** — two switches for what members see of their own activity in the portal,
+- **Portal pages** — three switches for what members see of their own activity in the portal,
   whether they see the experts' alerts, and whether they may export a session:
   - **Hide conversations** — the Sessions page and all conversation content: a request's details,
     its media and its tool definitions.
   - **Hide the Requests page** — the list of requests (model, tokens, cost, status).
+  - **Hide the activity explorer** — the page that shows what happened around one session or
+    request, as a graph and a timeline ([Explore activity](#explore-activity)). It shows both
+    conversations and requests, so it is not available when either of them is hidden.
 
-  What each combination leaves a member:
+  What the first two leave a member:
 
   | | Requests page shown | Requests page hidden |
   |---|---|---|
@@ -5377,6 +5455,7 @@ Portal pages use `/portal/t/acme/`.
 | Observability | Sessions | `/sessions` | Conversation timelines replayed turn-by-turn, alert badges, sub-agent linkage; a run of `ssai run` with several conversations is one row |
 | Observability | Tool Calls | `/tool-calls` | Tool invocations (LLM + MCP) with the policy rule that handled each |
 | Observability | Audit Log | `/audit` | Request logs (LLM/MCP/web/A2A), full traces, error/app/status filters |
+| — | Explore activity | `/activity` | Everything connected to one user, client, key, model, server or tool in one period; opened from a request or a session |
 | Governance | Workspaces | `/workspaces` | Members/roles, provider+MCP+A2A allowlists, limits/budgets, OIDC, tool profile |
 | Governance | Keys | `/users` | Unified key inventory — user gateway keys + service-account automation keys, filterable by status/type/owner/workspace |
 | Governance | Guardrail | `/guardrail` | Screen prompts and results, detect personal information |

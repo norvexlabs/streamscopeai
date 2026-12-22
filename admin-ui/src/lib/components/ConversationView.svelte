@@ -74,6 +74,8 @@
     webSearches?: Record<string, WebAuditLogEntry[] | null | undefined>;
     /** Lazy-load web children (admin only); absent → no web-calls affordance. */
     onLoadWeb?: (requestId: string) => void;
+    /** The activity explorer around one request; absent or null → no link. */
+    exploreOf?: (requestId: string, timestamp: string | null | undefined) => string | null;
   }
 
   let {
@@ -88,6 +90,7 @@
     ondiff,
     webSearches = {},
     onLoadWeb,
+    exploreOf,
   }: Props = $props();
 
   let slug = $derived(page.params.slug ?? '');
@@ -223,6 +226,15 @@
   }
 
 </script>
+
+{#snippet exploreLink(requestId: string | null | undefined, timestamp: string | null | undefined)}
+  {const href = $derived(requestId ? (exploreOf?.(requestId, timestamp) ?? null) : null)}
+  {#if href}
+    <a {href} class="inline-flex shrink-0 items-center gap-1 text-[10px] text-(--accent) hover:underline" title={m.activity_open_hint()} data-testid="event-explore">
+      <Icon name="compass" size="sm" />{m.activity_open_short()}
+    </a>
+  {/if}
+{/snippet}
 
 <!-- Linked child-session card. Rendered either right after the exact spawn call
      (precise anchor) or at the turn boundary (fallback), from the same markup. -->
@@ -390,6 +402,7 @@
                     <span>{formatTimeGap(timeGap)}</span>
                   {/if}
                 </span>
+                {@render exploreLink(meta.request_id, event.timestamp)}
                 {#if meta.badges && meta.badges.length > 0}
                   {const td = $derived(meta.transform_diff)}
                   {const modifyingTransforms = $derived(Array.from(new Set((td?.injection_blocks ?? []).map(b => b.transform).filter(Boolean))))}
@@ -839,6 +852,7 @@
              the call did NOT come from the LLM tool catalogue. -->
         {:else if event.type === 'mcp_call'}
           <McpCallEvent {event} />
+          <div class="flex justify-end">{@render exploreLink(event.request_id, event.timestamp)}</div>
 
         <!-- A2A gateway call — one agent invoking another, interleaved by the
              same session id that ties the LLM turns and MCP calls together.
@@ -846,6 +860,7 @@
              exchange it triggered sit side by side. -->
         {:else if event.type === 'a2a_call'}
           <A2aCallEvent {event} />
+          <div class="flex justify-end">{@render exploreLink(event.request_id, event.timestamp)}</div>
 
         <!-- Web (search / fetch) call — interleaved by the canonical
              session-conversation pipeline. Surfaces direct `/mcp/web`
@@ -862,6 +877,7 @@
             <span class="font-mono">{event.operation}</span>
             <span class="text-(--text-tertiary)">·</span>
             <span class="text-(--text-tertiary)">{event.surface}</span>
+            {@render exploreLink(event.request_id, event.timestamp)}
             {#if event.query}
               <span class="text-(--text-tertiary)">·</span>
               <span class="font-mono text-(--text-primary) truncate max-w-100" title={event.query}>{event.query}</span>

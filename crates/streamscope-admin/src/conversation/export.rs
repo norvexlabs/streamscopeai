@@ -162,6 +162,7 @@ impl SessionExportHeader {
         let ConversationResponse {
             session_id,
             model,
+            user_id: _,
             user_email,
             summary,
             format: _,
@@ -660,6 +661,7 @@ impl Redactor {
                 outcome: _,
                 error: _,
                 entities: _,
+                repeat: _,
                 call_id: _,
             } = step;
         }

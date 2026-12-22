@@ -19,6 +19,7 @@
 //! - [`scan`] — the surface-agnostic verdict → audit-badge / trace-step fold
 //!   (observe + enforce) shared by both hops, parameterized by
 //!   [`scan::GuardrailSurface`].
+//! - `scores` — one reading for one text, however often it crosses the gateway.
 //!
 //! The *timing* of classification (overlap with the re-forward in observe mode,
 //! serial-before-fold in enforce) and the content mutation are each caller's
@@ -31,6 +32,7 @@ pub mod classifier;
 pub mod pii;
 pub mod pii_recognizers;
 pub mod scan;
+mod scores;
 pub mod screened;
 pub mod settings;
 pub mod vendor;
@@ -47,9 +49,10 @@ pub use pii::{
     PiiObserveOutcome,
 };
 pub use scan::{
-    run_enforce, run_enforce_by, run_observe, run_observe_by, GuardrailEnforceOutcome, GuardrailInput, GuardrailObserveOutcome,
+    unread_notice, run_enforce, run_enforce_by, run_observe, run_observe_by, GuardrailEnforceOutcome, GuardrailInput, GuardrailObserveOutcome,
     GuardrailSurface, Withheld, INCOMPLETE_SCAN_REASON,
 };
+pub use scores::{Reader, ToolReading};
 pub use vendor_credential::{CredentialMiss, VendorCredential, VendorSecret, GUARDRAIL_CREDENTIAL_KEY};
 pub use settings::{
     ClassifierProtocol, GuardrailBackendSettings, GuardrailFailMode, GuardrailMode, GuardrailPolicy,

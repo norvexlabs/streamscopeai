@@ -1183,6 +1183,13 @@ tokens, cost and status, and you cannot open a request.
   the Requests page). A conversation from a run has the tag **Sandboxed**. The gateway knows your runs
   only when your workspace asks for the sandbox. To list what you sent without one, tick **Outside the
   sandbox** in the **Badges** filter.
+- **Explore activity**, on a session and on an open request, shows what you did around it: the tools,
+  sessions, models and servers, joined in a graph, with a timeline. For example, open it from a
+  failed request to see what came just before. Click an item to select it, drag on the timeline to
+  pick a time range, and read the selected requests below. One page shows 24 hours and 500 requests
+  at most, and says when there were more. In a workspace that shares activity, it also opens from a
+  teammate's session or request. The button is not there when your administrator hides this page,
+  conversations or the Requests page.
 - **A session** opens in the same conversation viewer as the console, with its linked parent and
   child sessions, the web calls a turn made, and the before-and-after view of a changed message.
 - Every field the console shows is shown, including the provider server and address that answered a

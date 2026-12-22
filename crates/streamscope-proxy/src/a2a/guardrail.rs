@@ -30,7 +30,7 @@ use streamscope_core::a2a::domain::{self, PartsSlot, TextSlot};
 use streamscope_core::a2a::model::A2aPart;
 use streamscope_core::audit::badge::AuditBadge;
 use streamscope_core::guardrail::{
-    run_enforce, run_observe, run_pii_enforce, run_pii_observe, GuardrailInput, GuardrailSettings,
+    run_enforce, run_observe, run_pii_enforce, run_pii_observe, GuardrailInput, GuardrailSettings, Reader,
     GuardrailSurface,
 };
 use streamscope_core::proxy::content::GuardrailStepDiff;
@@ -150,6 +150,7 @@ fn apply_rewrites(
 /// forwarded body.
 pub async fn screen_request(
     settings: &GuardrailSettings,
+    reader: Reader,
     slots: &mut [PartsSlot],
     texts: &mut [TextSlot],
     agent_slug: &str,
@@ -158,6 +159,7 @@ pub async fn screen_request(
     let pii_on = settings.pii.enabled && settings.pii.scan_request;
     screen(
         settings,
+        reader,
         slots,
         texts,
         agent_slug,
@@ -175,6 +177,7 @@ pub async fn screen_request(
 /// path — the bytes are gone; the verdict can only be recorded.
 pub async fn screen_reply(
     settings: &GuardrailSettings,
+    reader: Reader,
     slots: &mut [PartsSlot],
     texts: &mut [TextSlot],
     agent_slug: &str,
@@ -184,6 +187,7 @@ pub async fn screen_reply(
     let pii_on = settings.pii.enabled && settings.pii.scan_response;
     screen(
         settings,
+        reader,
         slots,
         texts,
         agent_slug,
@@ -202,6 +206,7 @@ pub async fn screen_reply(
 #[allow(clippy::too_many_arguments)]
 async fn screen(
     settings: &GuardrailSettings,
+    reader: Reader,
     slots: &mut [PartsSlot],
     texts: &mut [TextSlot],
     agent_slug: &str,
@@ -222,12 +227,12 @@ async fn screen(
         let prose = inputs(slots, texts, agent_slug, true);
         if !prose.is_empty() {
             if injection_enforces {
-                if let Some(eo) = run_enforce(settings, &prose, injection_surface).await {
+                if let Some(eo) = run_enforce(settings, &prose, injection_surface, reader).await {
                     out.modified |= apply_rewrites(slots, texts, &eo.strips);
                     out.steps.extend(eo.steps);
                     out.badges.extend(eo.badges);
                 }
-            } else if let Some(oo) = run_observe(settings, &prose, injection_surface).await {
+            } else if let Some(oo) = run_observe(settings, &prose, injection_surface, reader).await {
                 out.steps.extend(oo.steps);
                 out.badges.extend(oo.badges);
             }
@@ -331,6 +336,7 @@ pub fn incomplete_capture(agent_slug: &str) -> GuardrailOutcome {
     GuardrailOutcome {
         badges: vec![AuditBadge::GuardrailError {
             reason: reason.to_string(),
+            withheld: false,
         }],
         steps: vec![GuardrailStepDiff {
             call_id: None,
@@ -343,6 +349,7 @@ pub fn incomplete_capture(agent_slug: &str) -> GuardrailOutcome {
             outcome: GuardrailStepOutcome::Error,
             error: Some(reason.to_string()),
             entities: None,
+            repeat: false,
         }],
         modified: false,
     }
@@ -425,7 +432,7 @@ mod tests {
         let mut t = Vec::new();
         // No classifier URL configured ⇒ `is_active()` is false; PII default-on
         // scans the request but finds nothing in this prose.
-        let out = screen_request(&settings, &mut s, &mut t, "agent-x").await;
+        let out = screen_request(&settings, Reader { tenant: uuid::Uuid::nil(), user: uuid::Uuid::nil() }, &mut s, &mut t, "agent-x").await;
         assert!(out.badges.is_empty());
         assert!(out.steps.is_empty());
         assert!(!out.modified);

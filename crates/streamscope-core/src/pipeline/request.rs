@@ -1269,7 +1269,7 @@ const PII_INLINE_BYTES: usize = 64 * 1024;
 pub async fn scan_inbound_request(
     request: &mut ApiRequest,
     guardrail: &crate::guardrail::GuardrailSettings,
-    tenant: uuid::Uuid,
+    reader: crate::guardrail::Reader,
     conversation: Option<uuid::Uuid>,
     screen_keys: Option<&[String]>,
 ) -> Result<InboundGuardrailOutcome, AppError> {
@@ -1277,6 +1277,7 @@ pub async fn scan_inbound_request(
     use crate::proxy::content::GuardrailStepOutcome;
     use futures::StreamExt;
 
+    let tenant = reader.tenant;
     let mut out = InboundGuardrailOutcome {
         badges: Vec::new(),
         messages_modified: false,
@@ -1349,7 +1350,7 @@ pub async fn scan_inbound_request(
         if injection_on && guardrail.enforces() && closed(&guardrail.fail_mode) {
             return Err(AppError::Internal("the inbound guardrail could not read the request".to_string()));
         }
-        out.badges.push(crate::audit::badge::AuditBadge::GuardrailError { reason: "unreadable".to_string() });
+        out.badges.push(crate::audit::badge::AuditBadge::GuardrailError { reason: "unreadable".to_string(), withheld: false });
         return Ok(out);
     };
     // A message of an item screened before is not screened again.
@@ -1429,7 +1430,7 @@ pub async fn scan_inbound_request(
         let earlier = out.badges.len();
         if guardrail.enforces() {
             let mut calls: Vec<_> =
-                batches.iter().map(|batch| crate::guardrail::run_enforce_by(guardrail, batch, GuardrailSurface::Inbound, deadline)).collect();
+                batches.iter().map(|batch| crate::guardrail::run_enforce_by(guardrail, batch, GuardrailSurface::Inbound, reader, deadline)).collect();
             let after = calls.split_off(first_batches);
             let mut outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
             outcomes.extend(futures::stream::iter(after).buffered(INBOUND_BATCHES_IN_FLIGHT).collect::<Vec<_>>().await);
@@ -1455,7 +1456,7 @@ pub async fn scan_inbound_request(
             }
         } else {
             let mut calls: Vec<_> =
-                batches.iter().map(|batch| crate::guardrail::run_observe_by(guardrail, batch, GuardrailSurface::Inbound, deadline)).collect();
+                batches.iter().map(|batch| crate::guardrail::run_observe_by(guardrail, batch, GuardrailSurface::Inbound, reader, deadline)).collect();
             let after = calls.split_off(first_batches);
             let mut outcomes: Vec<_> = futures::stream::iter(calls).buffered(INBOUND_BATCHES_IN_FLIGHT).collect().await;
             outcomes.extend(futures::stream::iter(after).buffered(INBOUND_BATCHES_IN_FLIGHT).collect::<Vec<_>>().await);
@@ -1482,7 +1483,7 @@ pub async fn scan_inbound_request(
         }
         if !inputs.is_empty() {
             let unread = |b: &crate::audit::badge::AuditBadge| {
-                matches!(b, crate::audit::badge::AuditBadge::GuardrailError { reason } if reason != crate::guardrail::INCOMPLETE_SCAN_REASON)
+                matches!(b, crate::audit::badge::AuditBadge::GuardrailError { reason, .. } if reason != crate::guardrail::INCOMPLETE_SCAN_REASON)
             };
             out.scan = Some((began.elapsed(), !out.badges[earlier..].iter().any(unread)));
         }
@@ -1532,7 +1533,7 @@ pub async fn scan_inbound_request(
             match outcome {
                 None => {
                     failed.extend(ids);
-                    out.badges.push(crate::audit::badge::AuditBadge::GuardrailError { reason: "pii_unfinished".to_string() });
+                    out.badges.push(crate::audit::badge::AuditBadge::GuardrailError { reason: "pii_unfinished".to_string(), withheld: false });
                 }
                 Some((Some(eo), _)) => {
                     for (id, redacted) in &eo.redactions {
@@ -1646,6 +1647,7 @@ pub async fn scan_inbound_request(
             if steps.iter().any(incomplete) {
                 badges.push(crate::audit::badge::AuditBadge::GuardrailError {
                     reason: crate::guardrail::INCOMPLETE_SCAN_REASON.to_string(),
+                    withheld: withheld_items.contains_key(&item),
                 });
             }
             let held = withheld_items.get(&item);
@@ -1670,6 +1672,10 @@ mod tests {
     use crate::config::model_map::ModelMap;
     use crate::scripting::ScriptEngine;
     use bytes::Bytes;
+
+    fn reader(tenant: uuid::Uuid) -> crate::guardrail::Reader {
+        crate::guardrail::Reader { tenant, user: uuid::Uuid::nil() }
+    }
 
     fn make_user_context_with_map(model_map: ModelMap) -> UserContext {
         UserContext {
@@ -2652,7 +2658,7 @@ def transform(ctx):
         };
         for (version, body, expected, anchor) in cases {
             let mut request = ApiRequest::parse(version, &Bytes::from(body.to_string())).unwrap();
-            let out = scan_inbound_request(&mut request, &guardrail, uuid::Uuid::nil(), None, None).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, reader(uuid::Uuid::nil()), None, None).await.unwrap();
             assert!(out.messages_modified, "{version:?}: {body}");
             let sent: serde_json::Value = serde_json::from_slice(&request.serialize().unwrap()).unwrap();
             assert_eq!(sent, wire(version, &expected), "{version:?}");
@@ -2677,7 +2683,7 @@ def transform(ctx):
         let scan = |items: serde_json::Value, guardrail: crate::guardrail::GuardrailSettings| async move {
             let mut request = ApiRequest::parse(ApiVersion::AnthropicMessages, &Bytes::from(body(items).to_string())).unwrap();
             let keys = crate::proxy::content::extract_request_content(&request, 0).screen_keys();
-            let out = scan_inbound_request(&mut request, &guardrail, tenant, Some(conversation), Some(&keys)).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(conversation), Some(&keys)).await.unwrap();
             assert_eq!(
                 out.messages_modified,
                 String::from_utf8(request.serialize().unwrap().to_vec()).unwrap().contains("REDACTED"),
@@ -2738,7 +2744,7 @@ def transform(ctx):
         )
         .unwrap();
         let keys = crate::proxy::content::extract_request_content(&request, 0).screen_keys();
-        let out = scan_inbound_request(&mut request, &guardrail, tenant, Some(uuid::Uuid::new_v4()), Some(&keys))
+        let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(uuid::Uuid::new_v4()), Some(&keys))
             .await
             .unwrap();
         let anchors: Vec<&str> = out.steps.iter().map(|s| s.tool_use_id.as_str()).collect();
@@ -2861,7 +2867,7 @@ def transform(ctx):
             guardrail.pii.enabled = false;
             let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
             let mut request = ApiRequest::parse(ApiVersion::ChatCompletions, &Bytes::from(body.to_string())).unwrap();
-            let out = scan_inbound_request(&mut request, &guardrail, uuid::Uuid::new_v4(), None, None).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, reader(uuid::Uuid::new_v4()), None, None).await.unwrap();
             assert_eq!(out.refuse, refused.then_some(Withheld::Unavailable), "{mode:?} {fail_mode:?}");
             assert_eq!(out.withheld.len(), usize::from(refused));
             assert!(!out.badges.is_empty(), "the gap is badged either way");
@@ -2901,7 +2907,7 @@ def transform(ctx):
             };
             let fingerprint = screened::fingerprint(&guardrail);
             screened::record(tenant, &fingerprint, request.api_version().as_str(), &keys[0], Some(conversation), held).await;
-            let out = scan_inbound_request(&mut request, &guardrail, tenant, Some(conversation), Some(&keys)).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(conversation), Some(&keys)).await.unwrap();
             assert_eq!(out.refuse, refuse, "own={own} {body}");
             assert_eq!(out.withheld, [Withheld::Injection], "counted once, refused or not");
         }
@@ -2929,7 +2935,7 @@ def transform(ctx):
             let content = crate::proxy::content::extract_request_content(&request, 0);
             keys_seen.push(content.link_hashes[0].clone());
             let keys = content.screen_keys();
-            let out = scan_inbound_request(&mut request, &guardrail, tenant, Some(conversation), Some(&keys)).await.unwrap();
+            let out = scan_inbound_request(&mut request, &guardrail, reader(tenant), Some(conversation), Some(&keys)).await.unwrap();
             masked.push(out.messages_modified);
         }
         assert_eq!(keys_seen[0], keys_seen[1], "one item key on both protocols — the case under test");

@@ -18,7 +18,7 @@ use streamscope_core::web::{
 };
 
 use crate::mcp::handler::AuthCtx;
-use crate::mcp::jsonrpc::{JsonRpcRequest, JsonRpcResponse, RpcId, MCP_TOOL_EXECUTION_ERROR};
+use crate::mcp::jsonrpc::{JsonRpcRequest, JsonRpcResponse, MCP_TOOL_EXECUTION_ERROR, RpcId, WholePage};
 use crate::settings::MCP_SUPPORTED_PROTOCOL_VERSIONS;
 
 
@@ -279,9 +279,17 @@ async fn handle_tools_call(
                     Err(e) => return tool_error(id, &e, op),
                 };
             // This server's `web_fetch` declares `start_index`. The client is
-            // handed the slice; the service scanned the whole page.
+            // handed the slice.
             match web::service::fetch(&ctx, req, web::Paging::Offered).await {
-                Ok(fetched) => fetch_result(id, &fetched.result),
+                Ok(fetched) => {
+                    let mut resp = fetch_result(id, &fetched.result);
+                    // A slice is judged with the page it was cut from.
+                    if fetched.page_extracted_size != fetched.result.extracted_text.len() {
+                        let page = WholePage { text: fetched.classifiable, _memory: fetched.memory };
+                        resp.whole_page = Some(std::sync::Arc::new(page));
+                    }
+                    resp
+                }
                 Err(e) => tool_error(id, &e, op),
             }
         }
@@ -331,14 +339,10 @@ fn build_ctx<'a>(
         user_agent: None,
         detection_method: Some(streamscope_core::middleware::attribution::DETECTION_DIRECT.to_string()),
         ip: None,
-        // Direct `/mcp/web` surface: result goes straight to the client, so the
-        // service runs an observe-mode scan and badges the `web_audit` row.
-        surface: web::service::WebSurface::DirectMcp {
-            guardrail: &auth.guardrail,
-        },
-        parent_request_id: None,
-        // Direct MCP traffic carries no intercepted-call id (the guardrail rides
-        // the web_audit row's badge, not the LLM turn's guardrail_steps).
+        surface: web::service::WebSurface::DirectMcp,
+        // The MCP request's own row says who asked, from what conversation.
+        parent_request_id: auth.request_id,
+        // Direct MCP traffic carries no intercepted-call id.
         tool_use_id: None,
         // MCP `tools/call` futures are dropped by the JSON-RPC layer when the
         // client disconnects, which already cancels in-flight HTTP via

@@ -1,13 +1,17 @@
 //! The guardrail predicates — the attention form (a finding or a scan that
 //! could not complete) and the per-category finding form — and the detections
-//! since a point in time, read from the `guardrail` badges on `llm_audit` (the
-//! inbound scan) and `web_audit` (the `/mcp/web` observe scan).
+//! since a point in time, read from the `guardrail` badges of model requests
+//! (`llm_audit`) and of calls to a tool or an agent (`mcp_audit`, `a2a_audit`,
+//! `web_audit`).
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::db::tenant::Scoped;
-use super::filters::{AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, WEB_AUDIT_JOIN, WEB_AUDIT_WINDOW, since_sql};
+use super::filters::{
+    A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW, WEB_AUDIT_JOIN,
+    WEB_AUDIT_WINDOW, since_sql,
+};
 
 /// Badge containment predicate for `<col>.badges`: a `guardrail` badge whose
 /// `categories` array includes one of `cats` (and, with `action`, is also of
@@ -52,49 +56,60 @@ pub(crate) fn guardrail_badge_predicate(alias: &'static str) -> String {
     )
 }
 
-/// Detections of `cats` since `since`: `(inbound, web, blocked)` — `inbound`
-/// counts `llm_audit` badges, `web` counts `web_audit` badges, `blocked` is
-/// the enforce-mode stripped subset of `inbound` (observe never strips). No
-/// categories count nothing.
+/// The rows a finding is on: the alias of its badges, the join and the window
+/// columns, model requests first.
+const ARMS: [(&str, &str, &[&str; 2]); 4] = [
+    ("a", AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW),
+    ("m", MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW),
+    ("a2", A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW),
+    ("w", WEB_AUDIT_JOIN, WEB_AUDIT_WINDOW),
+];
+
+/// How many rows carry a detection.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Detections {
+    /// Model requests.
+    pub requests: i64,
+    /// Calls to a tool or an agent.
+    pub calls: i64,
+    /// Of both, those whose content was withheld (observe withholds nothing).
+    pub blocked: i64,
+}
+
+/// Detections of `cats` since `since`. No categories count nothing.
 pub(crate) async fn detection_counts(
     conn: &mut Scoped,
     tenant_id: Uuid,
     since: DateTime<Utc>,
     cats: &[&'static str],
-) -> sqlx::Result<(i64, i64, i64)> {
+) -> sqlx::Result<Detections> {
     if cats.is_empty() {
-        return Ok((0, 0, 0));
+        return Ok(Detections::default());
     }
-    let inbound_pred = badge_pred("a", None, cats);
-    let web_pred = badge_pred("w", None, cats);
-    let blocked_pred = badge_pred("a", Some("block"), cats);
-    // One pass over the LLM rows: a blocked detection is also an inbound one,
-    // so `blocked` filters the rows `inbound` counts. `tenant_id` is bound on
-    // both subqueries per the tenant-isolation invariant.
-    let sql = format!(
-        "SELECT l.inbound, wc.web, l.blocked FROM \
-            (SELECT COUNT(*)::bigint AS inbound, \
-                    COUNT(*) FILTER (WHERE {blocked_pred})::bigint AS blocked \
-               FROM {llm_join} \
-              WHERE g.tenant_id = $1{llm_since} \
-                AND {inbound_pred}) l, \
-            (SELECT COUNT(*)::bigint AS web FROM {web_join} \
-              WHERE g.tenant_id = $1{web_since} \
-                AND {web_pred}) wc",
-        llm_join = AUDIT_LOG_JOIN,
-        web_join = WEB_AUDIT_JOIN,
-        llm_since = since_sql(AUDIT_LOG_WINDOW, 2),
-        web_since = since_sql(WEB_AUDIT_WINDOW, 2),
-    );
-    sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(tenant_id)
-        .bind(since)
-        .fetch_one(&mut *conn)
-        .await
+    // One pass over each kind of row: a blocked detection is also a detection,
+    // so `blocked` filters the rows `found` counts. `tenant_id` is bound on
+    // every arm per the tenant-isolation invariant.
+    let arms = ARMS.map(|(alias, join, window)| {
+        format!(
+            "SELECT COUNT(*)::bigint AS found, COUNT(*) FILTER (WHERE {blocked})::bigint AS blocked \
+               FROM {join} WHERE g.tenant_id = $1{since} AND {found}",
+            blocked = badge_pred(alias, Some("block"), cats),
+            found = badge_pred(alias, None, cats),
+            since = since_sql(window, 2),
+        )
+    });
+    let mut out = Detections::default();
+    for (at, sql) in arms.iter().enumerate() {
+        let (found, blocked): (i64, i64) =
+            sqlx::query_as(sqlx::AssertSqlSafe(&**sql)).bind(tenant_id).bind(since).fetch_one(&mut *conn).await?;
+        *(if at == 0 { &mut out.requests } else { &mut out.calls }) += found;
+        out.blocked += blocked;
+    }
+    Ok(out)
 }
 
-/// The most recent request carrying a detection of `cats` since `since`,
-/// across both surfaces; `None` for no categories.
+/// The most recent row carrying a detection of `cats` since `since`, of any
+/// kind; `None` for no categories.
 pub(crate) async fn latest_detection(
     conn: &mut Scoped,
     tenant_id: Uuid,
@@ -104,26 +119,14 @@ pub(crate) async fn latest_detection(
     if cats.is_empty() {
         return Ok(None);
     }
-    let inbound_pred = badge_pred("a", None, cats);
-    let web_pred = badge_pred("w", None, cats);
-    let target_sql = format!(
-        "SELECT request_id FROM ( \
-            SELECT a.request_id AS request_id, a.timestamp AS ts FROM {llm_join} \
-              WHERE g.tenant_id = $1{llm_since} \
-                AND {inbound_pred} \
-            UNION ALL \
-            SELECT w.request_id AS request_id, w.timestamp AS ts FROM {web_join} \
-              WHERE g.tenant_id = $1{web_since} \
-                AND {web_pred} \
-         ) u ORDER BY ts DESC LIMIT 1",
-        llm_join = AUDIT_LOG_JOIN,
-        web_join = WEB_AUDIT_JOIN,
-        llm_since = since_sql(AUDIT_LOG_WINDOW, 2),
-        web_since = since_sql(WEB_AUDIT_WINDOW, 2),
-    );
-    sqlx::query_scalar(sqlx::AssertSqlSafe(&*target_sql))
-        .bind(tenant_id)
-        .bind(since)
-        .fetch_optional(&mut *conn)
-        .await
+    let arms = ARMS.map(|(alias, join, window)| {
+        format!(
+            "SELECT {alias}.request_id AS request_id, {alias}.timestamp AS ts FROM {join} \
+              WHERE g.tenant_id = $1{since} AND {found}",
+            found = badge_pred(alias, None, cats),
+            since = since_sql(window, 2),
+        )
+    });
+    let sql = format!("SELECT request_id FROM ({}) u ORDER BY ts DESC LIMIT 1", arms.join(" UNION ALL "));
+    sqlx::query_scalar(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id).bind(since).fetch_optional(&mut *conn).await
 }

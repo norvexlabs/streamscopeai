@@ -26,16 +26,14 @@
   import { setPortalWorkspace, setSelfScoped } from '#lib/selfScoped.js';
   import { searchTooShort, MIN_SEARCH_CHARS } from '#lib/browse/search.js';
   import { auditFilterFields, AUDIT_CACHE_FILTERS, AUDIT_CACHE_MODES } from '#lib/browse/auditFilters.js';
+  import { activityOfRow } from '#lib/deeplinks.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
   import Page from '#lib/components/page/Page.svelte';
   import EmptyState from '#lib/components/EmptyState.svelte';
   import Skeleton from '#lib/components/Skeleton.svelte';
   import PeriodSelector from '#lib/components/PeriodSelector.svelte';
   import Pagination from '#lib/components/Pagination.svelte';
-  import McpAuditDetail from '#lib/components/McpAuditDetail.svelte';
-  import A2aAuditDetail from '#lib/components/A2aAuditDetail.svelte';
-  import WebAuditDetail from '#lib/components/WebAuditDetail.svelte';
-  import LlmAuditDetail from '#lib/components/LlmAuditDetail.svelte';
+  import AuditRowDetail from '#lib/components/audit/AuditRowDetail.svelte';
   import AuditRowCard from '#lib/components/audit/AuditRowCard.svelte';
   import Icon from '#lib/components/Icon.svelte';
   import FilterBar from '#lib/components/filter/FilterBar.svelte';
@@ -105,6 +103,13 @@
   $effect(() => {
     if (contentHidden) expandedId = null;
   });
+
+  /** The activity explorer around a row; `null` where it is hidden for the viewer. */
+  function exploreHref(row: AuditLogRow): string | null {
+    if (pageHidden('activity', page.data)) return null;
+    const href = activityOfRow(row, p.activity, filters.values.workspace_id || undefined);
+    return href && scopeHref(slug, page.url.pathname, href);
+  }
 
   const pager = usePagination({ limit: 50 });
   const shortSearch = $derived(!contentHidden && searchTooShort(filters.values.search));
@@ -372,7 +377,7 @@
         {/each}
       </SelectInput>
     </FilterField>
-    <!-- A badge on the LLM, web and A2A arms: findings and scans that could
+    <!-- A badge on every arm: findings and scans that could
          not cover the content. -->
     <FilterField label={m.browse_filter_guardrail()} class="min-w-32.5">
       <SelectInput bind:value={filters.values.has_guardrail} onchange={applyFilters}>
@@ -657,16 +662,14 @@
           filtered={badgesSent ? badgesSent.split(',') : []}
         />
         {#if expandedId === row.request_id && !contentHidden}
+          {const explore = $derived(exploreHref(row))}
           <div class="bg-(--bg-elevated) px-5 py-4">
-            {#if row.kind === 'mcp'}
-              <McpAuditDetail {row} onfilteruser={userFilter ? filterByUser : undefined} />
-            {:else if row.kind === 'a2a'}
-              <A2aAuditDetail {row} onfilteruser={userFilter ? filterByUser : undefined} />
-            {:else if row.kind === 'web'}
-              <WebAuditDetail {row} onfilteruser={userFilter ? filterByUser : undefined} />
-            {:else}
-              <LlmAuditDetail {row} appRegistry={options.apps} qosClassNames={options.qosClassNames} ondiff={(d) => (diff = d)} />
+            {#if explore}
+              <a href={explore} class="float-right ml-4 inline-flex items-center gap-1.5 rounded-lg border border-(--border) bg-(--bg-card) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) transition-colors" data-testid="audit-explore">
+                <Icon name="compass" size="sm" tone="neutral" />{m.activity_open()}
+              </a>
             {/if}
+            <AuditRowDetail {row} apps={options.apps} qosClassNames={options.qosClassNames} onfilteruser={userFilter ? filterByUser : undefined} ondiff={(d) => (diff = d)} />
           </div>
         {/if}
       {/each}

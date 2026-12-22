@@ -168,6 +168,10 @@ impl Verdict {
 pub struct ScanResult {
     pub verdict: Verdict,
     pub fully_scanned: bool,
+    /// The finding is already on the row of the tool call that brought the
+    /// text to this user (`scores`): it acts here as any other, and is not
+    /// counted again.
+    pub repeat: bool,
 }
 
 /// Failure of a classifier call. The caller maps this onto the tenant's
@@ -215,7 +219,7 @@ impl GuardrailError {
     /// Short, stable, body-free token for the `GuardrailError` badge `reason`.
     /// The Display strings carry sanitized detail for logs; the badge UI shows
     /// only this token, so it must stay identical across every surface that
-    /// emits the badge (substitution fold-back and direct `/mcp/web`).
+    /// emits the badge (substitution fold-back, MCP answers, model requests, agent replies).
     /// A cause that is no failure of the classifier — the round's budget, or
     /// a window it answered by refusing — so never a round's `failure`.
     pub fn is_soft(&self) -> bool {
@@ -545,14 +549,62 @@ pub(super) fn fold_windows(verdicts: &[Verdict]) -> Verdict {
 /// refused the endpoint, a hosted detector's credential is missing); a failure
 /// mid-round is the [`Round`]'s, its verdicts read before it standing. Either
 /// way the caller's `fail_mode` decides what was not read.
+///
+/// `reader` is whose request the texts are read for: a text read whole for the
+/// tenant before is not sent again (`scores`). `None` — a check of the
+/// detector itself, or of a stored text — always asks.
 pub async fn classify_with_shared_client(
     cfg: ClassifierConfig,
     texts: &[&str],
     surface: GuardrailSurface,
+    reader: Option<super::Reader>,
 ) -> Result<Round, GuardrailError> {
     if cfg.unreadable {
         return Err(GuardrailError::Settings);
     }
+    // The gateway's own notices are not read; a text that is nothing else is
+    // clean. (A text that was empty to begin with is unread, as ever.)
+    let bare: Vec<std::borrow::Cow<'_, str>> = texts.iter().map(|t| super::scan::without_notices(t)).collect();
+    let ours = |i: usize| bare[i].trim().is_empty() && !texts[i].trim().is_empty();
+    if (0..texts.len()).any(ours) {
+        let kept: Vec<usize> = (0..texts.len()).filter(|i| !ours(*i)).collect();
+        let others: Vec<&str> = kept.iter().map(|i| &*bare[*i]).collect();
+        let round = if others.is_empty() { Round::default() } else { read(cfg, &others, surface, reader).await? };
+        let clean = ScanResult { verdict: Verdict::clean(GuardrailCategory::PromptInjection), fully_scanned: true, repeat: false };
+        let mut out = Round { results: vec![clean; texts.len()], failure: round.failure, cut_short: vec![None; texts.len()] };
+        for (i, result) in kept.iter().zip(round.results) {
+            out.results[*i] = result;
+        }
+        for (i, cause) in kept.iter().zip(round.cut_short) {
+            out.cut_short[*i] = cause;
+        }
+        return Ok(out);
+    }
+    let bare: Vec<&str> = bare.iter().map(|t| &**t).collect();
+    read(cfg, &bare, surface, reader).await
+}
+
+/// Read `texts`, those read before from the record.
+async fn read<'a>(
+    cfg: ClassifierConfig,
+    texts: &[&'a str],
+    surface: GuardrailSurface,
+    reader: Option<super::Reader>,
+) -> Result<Round, GuardrailError> {
+    match reader {
+        Some(reader) => {
+            let ask = |texts: Vec<&'a str>| {
+                let cfg = cfg.clone();
+                async move { ask(cfg, &texts, surface).await }
+            };
+            super::scores::read_once(&cfg, texts, surface, reader, ask).await
+        }
+        None => ask(cfg, texts, surface).await,
+    }
+}
+
+/// Send `texts` to the detector `cfg` names.
+async fn ask(cfg: ClassifierConfig, texts: &[&str], surface: GuardrailSurface) -> Result<Round, GuardrailError> {
     let clients =
         crate::extension_http::classifier_clients().map_err(GuardrailError::Transport)?;
     let client = clients.for_endpoint(&cfg.url).map_err(|e| {
@@ -634,7 +686,7 @@ pub async fn probe_classifier(cfg: ClassifierConfig) -> ClassifierProbe {
     // Each scan has the whole budget, as a request's has.
     let scan = async |texts: &[&str]| {
         let cfg = ClassifierConfig { deadline: scan_deadline(cfg.timeout_ms), ..cfg.clone() };
-        classify_with_shared_client(cfg, texts, GuardrailSurface::Inbound).await
+        classify_with_shared_client(cfg, texts, GuardrailSurface::Inbound, None).await
     };
     let Some((benign, injection)) = probe.samples(scan(&[PROBE_BENIGN, PROBE_INJECTION]).await) else {
         return probe;
@@ -820,6 +872,7 @@ pub async fn classify_texts(detector: &dyn GuardrailDetector, texts: &[&str], ma
             ScanResult {
                 verdict: fold_windows(&read),
                 fully_scanned: covered && read.len() == range.len(),
+                repeat: false,
             }
         })
         .collect();

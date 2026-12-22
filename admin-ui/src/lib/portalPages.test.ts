@@ -45,6 +45,11 @@ describe('pagesOfRoute', () => {
 		expect(pagesOfRoute(under('/audit/filter-options'))).toEqual(['sessions', 'requests']);
 	});
 
+	it('names_activity_for_the_explorers_read', () => {
+		expect(pagesOfRoute(under('/activity'))).toEqual(['activity']);
+		expect(pagesOfRoute(under('/activityx'))).toEqual([]);
+	});
+
 	it('names_nothing_for_a_route_no_switch_hides', () => {
 		for (const path of ['/home', '/keys', '/stats', '/auth/me', '/auditors', '/sessionsx', '/run-keys']) {
 			expect(pagesOfRoute(under(path)), path).toEqual([]);

@@ -175,6 +175,7 @@ pub(crate) fn badges_without_content(badges: &mut [AuditBadge]) {
             | AuditBadge::WebSubstitutionWithheld
             | AuditBadge::Guardrail { .. }
             | AuditBadge::GuardrailError { .. }
+            | AuditBadge::GuardrailRepeat { .. }
             | AuditBadge::CacheHit { .. }
             | AuditBadge::CacheObserveHit { .. }
             | AuditBadge::CacheStoreSkipped { .. }

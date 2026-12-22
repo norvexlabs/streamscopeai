@@ -123,7 +123,8 @@ pub async fn run_request_phase(
             _ => crate::proxy::content::screen_keys_of(request),
         }
     });
-    let guardrail = request::scan_inbound_request(request, guardrail, user.tenant_id, conversation, screen_keys.as_deref()).await?;
+    let reader = crate::guardrail::Reader { tenant: user.tenant_id, user: user.user_id };
+    let guardrail = request::scan_inbound_request(request, guardrail, reader, conversation, screen_keys.as_deref()).await?;
 
     // Its note is written last, after the guardrail screened the client's
     // content: the gateway's own text is never screened as the user's. Where

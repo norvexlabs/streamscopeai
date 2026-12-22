@@ -472,6 +472,7 @@ pub(crate) struct ConversationSessionRow {
 /// A session's user, key and workspace, as its row names them.
 #[derive(Default, sqlx::FromRow)]
 pub(crate) struct SessionIdentity {
+    pub user_id: Option<Uuid>,
     pub user_email: Option<String>,
     pub key_name: Option<String>,
     pub key_prefix: Option<String>,
@@ -506,7 +507,7 @@ pub(crate) async fn conversation_session(
     let (_, workspaces) = scope.calls_view();
     let row = sqlx::query_as::<_, ConversationSessionColumns>(sqlx::AssertSqlSafe(&*format!(
         "SELECT {ALERT_COLUMNS}, {LINKAGE_COLUMNS}, s.app_id, \
-                s.user_email, \
+                s.user_id, s.user_email, \
                 CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN COALESCE(ak.name, ic.name) END AS key_name, \
                 CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN ak.key_prefix END AS key_prefix, \
                 CASE WHEN $4::uuid[] IS NULL OR s.workspace_id = ANY($4) THEN ws.name \

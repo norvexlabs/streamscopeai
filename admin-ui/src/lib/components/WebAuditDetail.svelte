@@ -71,7 +71,7 @@
           <a
             class="text-(--accent) hover:text-(--accent-hover) font-mono text-[11px]"
             data-sveltekit-reload
-            href={scopeHref(page.params.slug ?? '', page.url.pathname, auditHref({ kind: 'llm', request_id: row.parent_request_id, workspace_id: viewedWorkspace() }))}
+            href={scopeHref(page.params.slug ?? '', page.url.pathname, auditHref({ kind: row.surface === 'substitution' ? 'llm' : 'mcp', request_id: row.parent_request_id, workspace_id: viewedWorkspace() }))}
             title={m.browse_detail_orchestrator_title()}
           >
             {row.parent_request_id.slice(-8)}

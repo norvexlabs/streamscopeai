@@ -27,6 +27,7 @@ pub mod multiplex;
 pub mod oauth;
 pub mod policy;
 pub mod sampling;
+mod screen;
 pub mod session;
 pub mod spec_oauth;
 pub mod sse_seq;

@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.65]
+
+### Added
+
+- **Explore the activity around a session or a request.** **Explore** opens a page with everything that happened at that
+  time: users, clients, sessions, models, MCP servers and tools in one graph, with a timeline and the details of what you
+  select below it. Members have it in the portal for their own activity, over 24 hours at most. A Portal & clients
+  profile can hide it.
+- **An MCP call is shown under the answer that asked for it.** Claude Code and Codex send the id of the model's tool call
+  with the MCP call, and the gateway now records it. In a session, the call is under that tool call, also when several
+  agents work at the same time or the client names no session, and a request lists the MCP calls its answer asked for.
+  For other clients, and for calls recorded before this version, the session still places a call by its time.
+- The detail of a search or a fetch by the built-in web server links to the MCP call it was made for.
+
+### Fixed
+
+- A session's duration and the pauses between its turns counted the time of some answers twice, or not at all. They now
+  run from the first request to the end of the last answer.
+- A server's page over 7 or 30 days no longer takes many seconds to load when the server was added recently.
+
+## [2026.12.64]
+
+### Added
+
+- **The guardrail can check what your MCP servers answer.** A tool can return text that somebody else wrote, with
+  instructions hidden in it. Switch on **Scan MCP results** in a guardrail profile (it is off by default) to check the
+  results of tools, prompts and resources. In **Observe**, the answer goes to the client without waiting and a finding is a
+  badge on the MCP call. In **Enforce**, a flagged result is withheld: the model gets a tool error that says so and
+  continues, and the audit log keeps the original.
+  An error message from the server is checked too. When the guardrail could not check an answer and the profile withholds
+  in that case, the badge says that the content was withheld.
+- **A tool's result is checked once and counted once.** The client sends the result back in its next model request: the
+  gateway does not check the same text again, and marks the request **Already Reported** instead of counting a second
+  finding, also when the client added a line to the text or cut it.
+
+### Changed
+
+- **Enforce now also applies to the built-in web tools called directly** (`/mcp/web`). Before, a flagged page was
+  marked and still delivered. The finding is now on the MCP call in the audit log, not on the web record. To keep the
+  old behaviour, give the workspace a profile in **Observe**.
+- The text that replaces a withheld content is now a fixed sentence. It no longer names the page or the agent: the audit
+  log does. A client that sends it back as history is no longer flagged for it.
+- The daily guardrail alert and the **Guardrail** figure of the Overview now also count MCP calls and calls to agents.
+
 ## [2026.12.63]
 
 ### Changed

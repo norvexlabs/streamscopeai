@@ -16,8 +16,11 @@ use crate::routes::spend_total;
 pub(crate) struct McpCallRowForSession {
     pub(crate) request_id: Uuid,
     pub(crate) timestamp: chrono::DateTime<chrono::Utc>,
+    pub(crate) client_session_id: Option<Uuid>,
     pub(crate) method: String,
     pub(crate) tool_id: Option<String>,
+    /// The model's id for the call, where the client states it.
+    pub(crate) tool_use_id: Option<String>,
     pub(crate) prompt_id: Option<String>,
     pub(crate) resource_uri: Option<String>,
     pub(crate) error_code: Option<i32>,
@@ -31,6 +34,18 @@ pub(crate) struct McpCallRowForSession {
     pub(crate) result: Option<sqlx::types::Json<serde_json::Value>>,
     pub(crate) badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
 }
+
+/// The select list of an [`McpCallRowForSession`] over `MCP_AUDIT_JOIN` followed
+/// by [`MCP_CALL_JOINS`] — the one copy every read of an MCP call uses.
+pub(crate) const MCP_CALL_COLUMNS: &str = "request_id, timestamp, g.session_id AS client_session_id, m.method, m.tool_id, m.tool_use_id, m.prompt_id, \
+     m.resource_uri, m.error_code, m.error_message, \
+     g.status_code, g.latency_total_ms, m.transform_diff, \
+     vs.slug AS virtual_server_slug, up.name AS upstream_server_name, \
+     m.params, m.result, m.badges";
+
+/// The lookups [`MCP_CALL_COLUMNS`] reads beside `MCP_AUDIT_JOIN`.
+pub(crate) const MCP_CALL_JOINS: &str = "LEFT JOIN mcp_virtual_servers vs ON vs.id = m.virtual_server_id \
+     LEFT JOIN mcp_upstream_servers up ON up.id = m.upstream_server_id";
 
 /// The select list of a [`WebCallRowForSession`] over `WEB_AUDIT_JOIN` — the
 /// one copy every web-call read uses, so a field and its column cannot drift.
@@ -437,7 +452,7 @@ pub(crate) struct CallScope {
 
 /// The view condition of a correlated read on `g`, its user bound at `$u` and
 /// its workspaces at `$w`.
-fn call_view_sql(u: u32, w: u32) -> String {
+pub(crate) fn call_view_sql(u: u32, w: u32) -> String {
     format!(" AND {}", row_view_sql("g", u, w))
 }
 
@@ -450,14 +465,8 @@ pub(crate) async fn mcp_calls(
     span: &CallScope,
 ) -> sqlx::Result<Vec<McpCallRowForSession>> {
     sqlx::query_as::<_, McpCallRowForSession>(sqlx::AssertSqlSafe(&*format!(
-        "SELECT request_id, timestamp, m.method, m.tool_id, m.prompt_id, \
-                m.resource_uri, m.error_code, m.error_message, \
-                g.status_code, g.latency_total_ms, m.transform_diff, \
-                vs.slug AS virtual_server_slug, up.name AS upstream_server_name, \
-                m.params, m.result, m.badges \
-         FROM {join} \
-         LEFT JOIN mcp_virtual_servers vs ON vs.id = m.virtual_server_id \
-         LEFT JOIN mcp_upstream_servers up ON up.id = m.upstream_server_id \
+        "SELECT {MCP_CALL_COLUMNS} \
+         FROM {join} {MCP_CALL_JOINS} \
          WHERE g.session_id = ANY($1) {window} {view} \
          ORDER BY timestamp ASC",
         join = crate::audit_store::filters::MCP_AUDIT_JOIN,
@@ -473,13 +482,13 @@ pub(crate) async fn mcp_calls(
     .await
 }
 
-/// The session's web calls within `span` ([`CallScope`]): the direct ones under the client
-/// session ids its turns came under (`correlation`, as [`mcp_calls`]), and
-/// the substitution children of its turns (`turn_request_ids`), oldest first.
+/// The session's web calls within `span` ([`CallScope`]), oldest first: those under the
+/// client session ids its turns came under (`correlation`, as [`mcp_calls`]),
+/// and those made for one of `requests`, its turns, by their substitution loop.
 pub(crate) async fn web_calls(
     conn: &mut Scoped,
     correlation: &[Uuid],
-    turn_request_ids: &[Uuid],
+    requests: &[Uuid],
     span: &CallScope,
 ) -> sqlx::Result<Vec<WebCallRowForSession>> {
     sqlx::query_as::<_, WebCallRowForSession>(sqlx::AssertSqlSafe(&*format!(
@@ -493,7 +502,7 @@ pub(crate) async fn web_calls(
         view = call_view_sql(5, 6),
     )))
     .bind(correlation)
-    .bind(turn_request_ids)
+    .bind(requests)
     .bind(span.since)
     .bind(span.until)
     .bind(span.user)

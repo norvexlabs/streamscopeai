@@ -58,6 +58,7 @@
   let enabled = $state(true);
   let mode = $state<GuardrailMode>('observe');
   let scanInbound = $state(false);
+  let scanMcpResults = $state(false);
   let sensitivity = $state<Sensitivity>(thresholdToSensitivity(DEFAULT_THRESHOLD));
   let failMode = $state<GuardrailFailMode>('open');
 
@@ -112,6 +113,7 @@
     enabled = p.enabled ?? true;
     mode = p.mode ?? 'observe';
     scanInbound = p.scan_inbound ?? false;
+    scanMcpResults = p.scan_mcp_results ?? false;
     sensitivity = thresholdToSensitivity(p.threshold ?? DEFAULT_THRESHOLD);
     failMode = p.fail_mode ?? 'open';
     const pii = p.pii;
@@ -146,6 +148,7 @@
       enabled,
       mode,
       scan_inbound: scanInbound,
+      scan_mcp_results: scanMcpResults,
       threshold: SENSITIVITY_THRESHOLD[sensitivity],
       fail_mode: failMode,
       pii: {
@@ -249,9 +252,8 @@
         {#if mode === 'enforce'}
           <p class="text-xs mt-3 px-3 py-2 rounded-lg bg-(--warning-bg) text-(--warning) border border-(--warning-border)">
             Enforce strips flagged content to a visible placeholder before the model sees it, and the
-            request still completes; a request whose own latest message is withheld is refused. Calls
-            made directly to the built-in web tools are observed only. Bake in observe first to
-            validate the false-positive rate.
+            request still completes; a request whose own latest message is withheld is refused. Bake in
+            observe first to validate the false-positive rate.
           </p>
         {/if}
 
@@ -260,6 +262,14 @@
             label="Scan inbound prompts"
             description="Also screen the user's own message and any tool-result content the client folds into the request (RAG / tool output) for prompt-injection — in addition to the always-on web-content surface. Off by default; uses the mode and fail-mode above. Enforce refuses the request when the user's latest message is withheld, and replaces anything else with a placeholder."
             bind:value={scanInbound}
+          />
+        </div>
+
+        <div class="mt-4">
+          <ToggleSetting
+            label="Scan MCP results"
+            description="Also screen what MCP servers answer — a tool's result, a prompt, a resource — before the client gets it. A result that comes back in the next model request is not reported twice. Off by default; uses the mode and fail-mode above. Observe adds no wait; enforce holds the answer until it is read, and a withheld tool result becomes a tool error that says so."
+            bind:value={scanMcpResults}
           />
         </div>
 

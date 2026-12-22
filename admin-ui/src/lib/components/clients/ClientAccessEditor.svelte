@@ -49,7 +49,22 @@
       description:
         'The list of requests (model, tokens, cost, status). Conversations stay readable on the Sessions page unless they are hidden too.',
     },
+    {
+      page: 'activity',
+      label: 'Hide the activity explorer',
+      description:
+        'The page that shows what a member did around one session or request, as a graph and a timeline, and the Explore links that open it.',
+    },
   ];
+  /** Why a page is not available whatever its own switch says; `null` when its
+   *  switch decides. The explorer shows conversations and requests together. */
+  function withheld(page: PortalPage, hidden: readonly PortalPage[]): string | null {
+    if (page !== 'activity') return null;
+    const [conversations, requests] = [hidden.includes('sessions'), hidden.includes('requests')];
+    if (!conversations && !requests) return null;
+    const what = conversations && requests ? 'conversations and the Requests page are' : conversations ? 'conversations are' : 'the Requests page is';
+    return `Not available while ${what} hidden: it shows both.`;
+  }
   const tab = useTabState<AccessTab>(TABS, 'clients');
 
   // INVARIANT: `content` is the profile shown (`profileId`), or `null`. It is
@@ -112,7 +127,7 @@
     void update({ clients: ids }, on ? 'Client enabled' : 'Client disabled');
   }
 
-  /** Hide or show one of the two; the other stays as it is. */
+  /** Hide or show one page; the others stay as they are. */
   function setHidden(page: PortalPage, hide: boolean) {
     if (!content) return;
     const pages = content.hidden_pages.filter((p) => p !== page);
@@ -241,12 +256,13 @@
       </div>
       <div class="px-5 divide-y divide-(--border)">
         {#each PAGES as p (p.page)}
+          {const why = $derived(withheld(p.page, content.hidden_pages))}
           <div data-testid="client-access-page" data-page={p.page}>
             <ToggleSetting
               label={p.label}
-              description={p.description}
-              value={content.hidden_pages.includes(p.page)}
-              disabled={saving}
+              description={why ? `${p.description} ${why}` : p.description}
+              value={why !== null || content.hidden_pages.includes(p.page)}
+              disabled={saving || why !== null}
               onValueChange={(v: boolean) => setHidden(p.page, v)}
             />
           </div>

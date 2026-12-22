@@ -98,7 +98,8 @@ pub fn fingerprint(settings: &GuardrailSettings) -> String {
     inbound.notify_on_detection = false;
     inbound.timeout_ms = 0;
     inbound.pii.scan_response = false;
-    // The web surface's own knobs.
+    // The other surfaces' own knobs.
+    inbound.scan_mcp_results = false;
     inbound.spotlight = false;
     inbound.max_windows_content = 0;
     let model = model(settings);

@@ -115,6 +115,12 @@ pub struct GuardrailSettings {
     #[serde(default)]
     pub scan_inbound: bool,
 
+    /// Also screen what MCP servers answer: a tool's result, a prompt, a
+    /// resource. Opt-in. The gateway's own web tools are screened whenever the
+    /// guardrail is active, as fetched pages are everywhere.
+    #[serde(default)]
+    pub scan_mcp_results: bool,
+
     /// Classifier endpoint base URL. `None` (default) = inert.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_url: Option<String>,
@@ -369,6 +375,7 @@ impl Default for GuardrailSettings {
             enabled: true,
             mode: GuardrailMode::default(),
             scan_inbound: false,
+            scan_mcp_results: false,
             classifier_url: None,
             protocol: ClassifierProtocol::default(),
             threshold: default_threshold(),
@@ -420,6 +427,12 @@ impl GuardrailSettings {
         (self.is_active() && self.scan_inbound) || (self.pii.enabled && self.pii.scan_request)
     }
 
+    /// Whether an MCP answer is screened: a server's when the profile asks for
+    /// it, the gateway's own web tools' (`built_in`) whenever the check is on.
+    pub fn screens_mcp(&self, built_in: bool) -> bool {
+        self.is_active() && (built_in || self.scan_mcp_results)
+    }
+
     /// Whether a flagged verdict should mutate content (enforce) or only badge
     /// it (observe).
     pub fn enforces(&self) -> bool {
@@ -444,6 +457,7 @@ impl GuardrailSettings {
             enabled: policy.enabled,
             mode: policy.mode,
             scan_inbound: policy.scan_inbound,
+            scan_mcp_results: policy.scan_mcp_results,
             threshold: policy.threshold,
             fail_mode: policy.fail_mode,
             pii: policy.pii.clone(),
@@ -548,6 +562,9 @@ pub struct GuardrailPolicy {
     /// Also screen the inbound prompt (P1/P2). Opt-in.
     #[serde(default)]
     pub scan_inbound: bool,
+    /// Also screen what MCP servers answer. Opt-in.
+    #[serde(default)]
+    pub scan_mcp_results: bool,
     /// Confidence at or above which a verdict counts as flagged.
     #[serde(default = "default_threshold")]
     pub threshold: f32,
@@ -565,6 +582,7 @@ impl Default for GuardrailPolicy {
             enabled: true,
             mode: GuardrailMode::default(),
             scan_inbound: false,
+            scan_mcp_results: false,
             threshold: default_threshold(),
             fail_mode: GuardrailFailMode::default(),
             pii: PiiSettings::default(),
@@ -648,6 +666,7 @@ mod tests {
             enabled: true,
             mode: GuardrailMode::Enforce,
             scan_inbound: true,
+            scan_mcp_results: true,
             classifier_url: Some("http://c:8000".to_string()),
             protocol: ClassifierProtocol::OpenaiModerations,
             threshold: 0.75,
@@ -753,6 +772,7 @@ mod tests {
             enabled: true,
             mode: GuardrailMode::Enforce,
             scan_inbound: true,
+            scan_mcp_results: true,
             threshold: 0.42,
             fail_mode: GuardrailFailMode::Closed,
             pii: PiiSettings { scan_response: true, ..Default::default() },
@@ -768,7 +788,7 @@ mod tests {
         assert!(r.notify_on_detection);
         // policy half
         assert!(r.enforces());
-        assert!(r.scan_inbound);
+        assert!(r.scan_inbound && r.scan_mcp_results);
         assert_eq!(r.threshold, 0.42);
         assert_eq!(r.fail_mode, GuardrailFailMode::Closed);
         assert!(r.pii.scan_response);
@@ -792,19 +812,20 @@ mod tests {
             let policy = GuardrailPolicy { enabled, mode, fail_mode, ..Default::default() };
             GuardrailSettings::resolve(&backend, &policy, &VendorCredential::default())
         };
+        let reader = crate::guardrail::Reader { tenant: uuid::Uuid::nil(), user: uuid::Uuid::nil() };
         let reasons = |badges: &[crate::audit::badge::AuditBadge]| serde_json::to_string(badges).unwrap();
 
         let closed = with(GuardrailMode::Enforce, GuardrailFailMode::Closed, true);
-        let out = run_enforce(&closed, &inputs, GuardrailSurface::Inbound).await.expect("not inert");
+        let out = run_enforce(&closed, &inputs, GuardrailSurface::Inbound, reader).await.expect("not inert");
         assert!(out.strips["0"].contains("could not be screened"), "{:?}", out.strips);
         assert!(reasons(&out.badges).contains("\"settings\""), "{}", reasons(&out.badges));
         assert_eq!(crate::guardrail::Withheld::of_step(&out.steps[0]), crate::guardrail::Withheld::Unavailable);
 
         let open = with(GuardrailMode::Enforce, GuardrailFailMode::Open, true);
-        let out = run_enforce(&open, &inputs, GuardrailSurface::Inbound).await.expect("not inert");
+        let out = run_enforce(&open, &inputs, GuardrailSurface::Inbound, reader).await.expect("not inert");
         assert!(out.strips.is_empty() && reasons(&out.badges).contains("\"settings\""));
         let observe = with(GuardrailMode::Observe, GuardrailFailMode::Closed, true);
-        let out = run_observe(&observe, &inputs, GuardrailSurface::Inbound).await.expect("not inert");
+        let out = run_observe(&observe, &inputs, GuardrailSurface::Inbound, reader).await.expect("not inert");
         assert!(reasons(&out.badges).contains("\"settings\""));
 
         // A profile switched off stays off, and what parses, or is absent, is no error.

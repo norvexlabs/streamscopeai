@@ -31,6 +31,7 @@
   import GuardrailPill from '#lib/components/events/GuardrailPill.svelte';
   import FrameworkReminderEvent from '#lib/components/events/FrameworkReminderEvent.svelte';
   import MediaEvent from '#lib/components/events/MediaEvent.svelte';
+  import McpCallEvent from '#lib/components/events/McpCallEvent.svelte';
   import CitationList from '#lib/components/events/CitationList.svelte';
   import StoredMedia from '#lib/components/events/StoredMedia.svelte';
   import { guardrailsTone, dedupeBadgesByCode } from '#lib/badges.js';
@@ -626,6 +627,8 @@
                   <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-orange-text)">tool_call: {ev.name}</span>
                   <pre class="text-xs font-mono text-(--text-primary) whitespace-pre-wrap mt-1">{JSON.stringify(ev.arguments, null, 2)}</pre>
                 </div>
+              {:else if ev.type === 'mcp_call'}
+                <McpCallEvent event={ev} />
               {:else if ev.type === 'tool_result'}
                 <div class="rounded-lg px-3 py-2 border-l-2" style="background: var(--tag-cyan-bg); border-color: {tagMarkColor('cyan')}">
                   <span class="text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tag-cyan-text)">tool_result</span>

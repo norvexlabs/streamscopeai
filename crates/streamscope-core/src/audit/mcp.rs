@@ -79,6 +79,10 @@ pub struct McpAuditRecord {
     pub prompt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_uri: Option<String>,
+    /// The model's own id for the tool call this request carries out, where the
+    /// client states it ([`stated_tool_use_id`]). Written to `mcp_audit.tool_use_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
     /// The JSON-RPC `params`, as JSON text: a record waits in the audit
     /// channel and the outbox writer's batch, where a parsed tree would weigh
     /// several times its text.
@@ -109,6 +113,28 @@ pub struct McpAuditRecord {
     /// no rule fired).
     #[serde(default = "default_empty_object")]
     pub transform_diff: serde_json::Value,
+}
+
+/// Where a client's `tools/call` states the id the model gave the call, in
+/// `params._meta`: Claude Code's key, then Codex's.
+const TOOL_USE_ID_KEYS: [&str; 2] = ["claudecode/toolUseId", "callId"];
+
+/// The longest id kept. A longer one is not an id a model's answer holds.
+const TOOL_USE_ID_MAX_BYTES: usize = 256;
+
+/// The model's id for the tool call `params` carries, as the client states it.
+/// `None` where it states none, or one that is empty, too long or not storable:
+/// a cut or altered id would name another call.
+///
+/// It is the client's word, for the audit trail alone. Nothing is allowed or
+/// refused on it, and a reader joins it only to an answer of the same user.
+pub fn stated_tool_use_id(params: Option<&serde_json::Value>) -> Option<String> {
+    let meta = params?.get("_meta")?;
+    TOOL_USE_ID_KEYS
+        .iter()
+        .filter_map(|key| meta.get(*key)?.as_str())
+        .find(|id| !id.trim().is_empty() && id.len() <= TOOL_USE_ID_MAX_BYTES && !id.contains('\0'))
+        .map(str::to_string)
 }
 
 /// A JSON value held as its text. It serialises as the value itself, so the
@@ -286,6 +312,25 @@ pub async fn mcp_audit_writer_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each client's own key is read, and nothing that is not whole and
+    /// storable: an altered id would name another call.
+    #[test]
+    fn a_stated_tool_use_id_is_read_whole_or_not_at_all() {
+        let read = |meta: serde_json::Value| stated_tool_use_id(Some(&serde_json::json!({"name": "t", "_meta": meta})));
+        assert_eq!(read(serde_json::json!({"claudecode/toolUseId": "toolu_1", "progressToken": 2})).as_deref(), Some("toolu_1"));
+        assert_eq!(read(serde_json::json!({"callId": "call_1", "itemId": "fc1"})).as_deref(), Some("call_1"));
+        assert_eq!(read(serde_json::json!({"claudecode/toolUseId": "", "callId": "call_1"})).as_deref(), Some("call_1"));
+        let longest = "x".repeat(TOOL_USE_ID_MAX_BYTES);
+        assert_eq!(read(serde_json::json!({"callId": longest})), Some(longest.clone()));
+        assert_eq!(read(serde_json::json!({"callId": format!("{longest}x")})), None);
+        for none in [serde_json::json!({}), serde_json::json!({"callId": 7}), serde_json::json!({"callId": " "}),
+                     serde_json::json!({"callId": "a\0b"}), serde_json::json!("callId"), serde_json::json!({"progressToken": "p"})] {
+            assert_eq!(read(none.clone()), None, "{none}");
+        }
+        assert_eq!(stated_tool_use_id(None), None);
+        assert_eq!(stated_tool_use_id(Some(&serde_json::json!({"callId": "call_1"}))), None, "an argument is not metadata");
+    }
 
     /// A payload held as text is on the wire as the value itself, and reads
     /// back through any deserializer: a buffering one included, as a record

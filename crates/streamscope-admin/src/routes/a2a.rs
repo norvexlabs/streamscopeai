@@ -226,7 +226,7 @@ async fn screen_card(
     crate::custom_ca::refresh_from_conn(conn).await;
     // A failure mid-round is the classifier's, as one before it: the fail mode
     // decides — unless a slot read before it was flagged, which rejects anyway.
-    let outcome = classify_with_shared_client(cfg, &texts, GuardrailSurface::A2aAgent)
+    let outcome = classify_with_shared_client(cfg, &texts, GuardrailSurface::A2aAgent, None)
         .await
         .and_then(|round| card_round_outcome(round, &prose));
     match outcome {
@@ -777,6 +777,7 @@ mod tests {
                 flagged: false,
             },
             fully_scanned,
+            repeat: false,
         }
     }
 
@@ -788,6 +789,7 @@ mod tests {
                 flagged: true,
             },
             fully_scanned: true,
+            repeat: false,
         }
     }
 

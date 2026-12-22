@@ -73,7 +73,7 @@ pub(crate) async fn linked_to(conn: &mut Scoped, id: Uuid) -> sqlx::Result<Optio
 }
 
 /// The badge codes that say a session has something for [`detections`].
-pub(crate) const MARKS: [&str; 3] = ["guardrail", "tool_blocked", "tool_blocked_overflow"];
+pub(crate) const MARKS: [&str; 4] = ["guardrail", "guardrail_repeat", "tool_blocked", "tool_blocked_overflow"];
 
 /// One thing the guardrail or the tool policy did on a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +115,9 @@ impl MarkedRow {
     /// - a guardrail finding is read from its own step. The badge sums the
     ///   request up — every category beside the strongest action — and comes
     ///   back on each later request that resends an edited message; a step is
-    ///   recorded once, on the request it was found on;
+    ///   recorded once, on the request it was found on. One a tool call
+    ///   reported before (`repeat`) is a finding here too: the call may be in
+    ///   no session, or in another workspace's;
     /// - a tool is blocked when the model's call was refused. In the request
     ///   phase the policy only took a declared tool out: nobody called it.
     ///
@@ -128,6 +130,9 @@ impl MarkedRow {
                 AuditBadge::Guardrail { categories, action, .. } if call => {
                     let blocked = action == GuardrailAction::Block;
                     findings.extend(categories.into_iter().map(|category| Finding::Guardrail { category, blocked }));
+                }
+                AuditBadge::GuardrailRepeat { categories, .. } if call => {
+                    findings.extend(categories.into_iter().map(|category| Finding::Guardrail { category, blocked: false }));
                 }
                 AuditBadge::ToolBlocked { phase, .. } | AuditBadge::ToolBlockedOverflow { phase, .. }
                     if call || phase == Phase::Response =>
@@ -286,5 +291,8 @@ mod tests {
     fn a_calls_badge_is_about_the_call_and_an_unknown_one_is_passed_over() {
         let badges = json!([{ "code": "from_a_later_release" }, { "code": "guardrail", "categories": ["pii"], "max_confidence": 1.0, "action": "flag" }]);
         assert_eq!(found(true, badges, json!([])), [Finding::Guardrail { category: Pii, blocked: false }]);
+        // Reported before by a call that may be in no session.
+        let repeat = json!([{ "code": "guardrail_repeat", "categories": ["prompt_injection"], "max_confidence": 1.0 }]);
+        assert_eq!(found(true, repeat, json!([])), [Finding::Guardrail { category: PromptInjection, blocked: false }]);
     }
 }

@@ -106,7 +106,7 @@ pub(super) fn answered_with(url: &str, model: String) {
 /// answers that time ran out left those texts unread, and no other; so did one
 /// that answered a request of this scan and had no time for the next.
 pub(super) async fn check(client: &reqwest::Client, cfg: &ClassifierConfig, texts: &[&str], surface: GuardrailSurface) -> Round {
-    let unread = ScanResult { verdict: Verdict::clean(GuardrailCategory::PromptInjection), fully_scanned: false };
+    let unread = ScanResult { verdict: Verdict::clean(GuardrailCategory::PromptInjection), fully_scanned: false, repeat: false };
     let mut results = vec![unread; texts.len()];
     let mut cut_short: Vec<Option<GuardrailError>> = vec![None; texts.len()];
     let mut stopped: Option<GuardrailError> = None;
@@ -171,7 +171,7 @@ fn requests(texts: &[&str]) -> Vec<Vec<usize>> {
 fn event(surface: GuardrailSurface) -> (&'static str, &'static str) {
     let event = match surface {
         GuardrailSurface::Inbound | GuardrailSurface::Response => "llm/completion",
-        GuardrailSurface::WebFetch | GuardrailSurface::A2aAgent => "tools/call",
+        GuardrailSurface::WebFetch | GuardrailSurface::A2aAgent | GuardrailSurface::McpResult => "tools/call",
     };
     let phase = match surface.phase() {
         Phase::Request => "request",
@@ -231,7 +231,7 @@ fn read(answer: ItemAnswer, cfg: &ClassifierConfig) -> (ScanResult, Option<Guard
         (Status::Unchecked, Some(Unchecked::Error) | None) => Some(GuardrailError::Refused),
     };
     let verdicts: Vec<Verdict> = answer.findings.iter().map(|f| verdict(f, cfg.threshold)).collect();
-    (ScanResult { verdict: fold_windows(&verdicts), fully_scanned: answer.status == Status::Checked }, cut)
+    (ScanResult { verdict: fold_windows(&verdicts), fully_scanned: answer.status == Status::Checked, repeat: false }, cut)
 }
 
 /// A finding against the caller's threshold. A category this gateway does not

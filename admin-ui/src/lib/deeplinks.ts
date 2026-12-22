@@ -10,6 +10,8 @@
 // Builders return a tenant-RELATIVE path (`/audit?…`, `/sessions?…`); scope it
 // at the call site with `thref`/`pthref` or `scopeHref` exactly as before.
 
+import { fitSpan, type Span } from '#lib/activity/window.js';
+import type { ActivityStart, AuditLogRow, ConversationResponse } from '#lib/api-types.js';
 import type { components } from '#lib/generated/api-types.js';
 
 // ── /audit ──────────────────────────────────────────────────────────────────
@@ -21,7 +23,7 @@ import type { components } from '#lib/generated/api-types.js';
  *  moment a deep-link or a filter control needs it — and the matching field
  *  must exist on the backend `AuditQuery`. */
 export const AUDIT_FILTER_KEYS = [
-  // Cross-kind (applied on every arm; `has_guardrail` ignored on MCP).
+  // Cross-kind (applied on every arm).
   'user_email', 'user_id', 'workspace_ids', 'app_id', 'app', 'error_category',
   'search', 'kind', 'jti', 'has_guardrail', 'badges', 'key_id', 'run_id',
   // The page's order (`latency` under one kind; `cost` / `tokens` under `llm`).
@@ -111,6 +113,93 @@ type ToolCallsLinkKey = ToolCallsFilterKey | PeriodLinkKey | 'request_id' | 'inv
  *  are accepted (compile-checked); empty/nullish values are omitted. */
 export function toolCallsHref(params: Partial<Record<ToolCallsLinkKey, string | null>>): string {
   return buildHref('/tool-calls', params);
+}
+
+// ── /activity ───────────────────────────────────────────────────────────────
+
+/** What the activity explorer reads from its URL: where the read starts
+ *  (`by` + `id`), its window, the moment it is centred on, the session and the
+ *  request it was opened from. `workspace_id` is the portal's. */
+const ACTIVITY_KEYS = ['by', 'id', 'start', 'end', 'at', 'session', 'request', 'workspace_id'] as const;
+export type ActivityKey = (typeof ACTIVITY_KEYS)[number];
+
+/** Where a read of the explorer can start on the plane that opens it, and the
+ *  longest window it answers (`BrowsePlane.activity`). */
+export interface ActivityReach {
+  readonly starts: readonly ActivityStart[];
+  readonly maxWindow: number;
+}
+
+/** What the explorer shows before and after what it is opened from. */
+const AROUND = 15 * 60_000;
+
+interface ActivityView {
+  by: ActivityStart;
+  id: string;
+  span: Span;
+  /** The moment the read is centred on, when more requests match than it returns. */
+  at?: number | null;
+  session?: string | null;
+  request?: string | null;
+  workspaceId?: string | null;
+}
+
+/** Build a tenant-relative `/activity` link. */
+export function activityHref(v: ActivityView): string {
+  const time = (t: number | null | undefined) => (t == null ? null : new Date(t).toISOString());
+  const params: Record<ActivityKey, string | null | undefined> = {
+    by: v.by, id: v.id, start: time(v.span.start), end: time(v.span.end), at: time(v.at),
+    session: v.session, request: v.request, workspace_id: v.workspaceId,
+  };
+  return buildHref('/activity', params);
+}
+
+/** The explorer from 15 minutes before `span` to 15 minutes after it, within
+ *  what the plane answers. */
+export function activityAroundHref(v: ActivityView, reach: ActivityReach): string {
+  return activityHref({ ...v, span: fitSpan({ start: v.span.start - AROUND, end: v.span.end + AROUND }, reach.maxWindow) });
+}
+
+/** The explorer around one request of an audit list: from its user, else the
+ *  closest thing the row names; `null` for a row with nothing to start from. */
+export function activityOfRow(row: AuditLogRow, reach: ActivityReach, workspaceId?: string): string | null {
+  const model = row.kind === 'llm' ? row.model_used || row.model_requested : null;
+  const from = ([
+    ['user', row.user_id],
+    ['client', row.app_id],
+    ['model', model],
+    ['server', row.kind === 'mcp' ? row.virtual_server_id : null],
+    ['agent', row.kind === 'a2a' ? row.agent_id : null],
+  ] as const).find(([by, id]) => id && reach.starts.includes(by));
+  const at = Date.parse(row.timestamp);
+  if (!from?.[1] || !Number.isFinite(at)) return null;
+  const session = (row.kind === 'llm' ? row.conversation_session_id : null) ?? row.session_id;
+  // A long request is seen whole: it is recorded when it ends.
+  const span = { start: at - (row.latency_total_ms ?? 0), end: at };
+  return activityAroundHref({ by: from[0], id: from[1], span, at, session, request: row.request_id, workspaceId }, reach);
+}
+
+/** The explorer around a session, or around one `request` of it; `null` when
+ *  the session names no user or no time. */
+export function activityOfSession(
+  c: Pick<ConversationResponse, 'user_id' | 'session_id' | 'summary' | 'events'>,
+  reach: ActivityReach,
+  o: { workspaceId?: string; request?: { id: string; at: string | null | undefined } } = {},
+): string | null {
+  if (!c.user_id || !reach.starts.includes('user')) return null;
+  const view = { by: 'user' as const, id: c.user_id, session: c.session_id, workspaceId: o.workspaceId };
+  if (o.request) {
+    const at = Date.parse(o.request.at ?? '');
+    return Number.isFinite(at) ? activityAroundHref({ ...view, span: { start: at, end: at }, at, request: o.request.id }, reach) : null;
+  }
+  // A session of gateway calls alone has no turn, so no span: its calls say when.
+  const times = [c.summary.started_at, c.summary.ended_at, ...(c.events ?? []).map((e) => ('timestamp' in e ? e.timestamp : null))]
+    .map((t) => Date.parse(t ?? ''))
+    .filter(Number.isFinite);
+  if (times.length === 0) return null;
+  const [start, end] = times.reduce(([a, b], t) => [Math.min(a, t), Math.max(b, t)], [Infinity, -Infinity]);
+  // Centred on its last moment, so that what came after never crowds it out.
+  return activityAroundHref({ ...view, span: { start, end }, at: end }, reach);
 }
 
 // ── a dashboard figure's link ───────────────────────────────────────────────

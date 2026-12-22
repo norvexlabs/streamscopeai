@@ -773,6 +773,7 @@ mod tests {
             }),
             audit_error: None,
             by: crate::mcp::jsonrpc::Producer::Upstream,
+            whole_page: None,
         };
         assert!(rewrite_response_uris(&mut failed, "gh"));
         let uri = failed.error.as_ref().unwrap().data.as_ref().unwrap()["uri"]

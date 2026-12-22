@@ -1758,7 +1758,7 @@ fn calls_of(payload: &serde_json::Value, fresh: &[(uuid::Uuid, uuid::Uuid)]) -> 
 /// What a session says of the MCP and agent calls made under it: that the
 /// guardrail or the tool policy marked one (`sessions.badge_codes`, as a turn's
 /// own upsert says of the turn). The session export finds them by it.
-const CALL_BADGE_CODES: [&str; 3] = ["guardrail", "tool_blocked", "tool_blocked_overflow"];
+const CALL_BADGE_CODES: [&str; 4] = ["guardrail", "guardrail_repeat", "tool_blocked", "tool_blocked_overflow"];
 
 /// The `(tenant, session, code)` of every marked call of `payload`, once each.
 fn marked_calls(payload: &serde_json::Value) -> std::collections::BTreeSet<(uuid::Uuid, uuid::Uuid, &'static str)> {
@@ -1953,7 +1953,7 @@ pub async fn insert_mcp_audit_jsonb(
         INSERT INTO mcp_audit (
             request_id, timestamp, tenant_id, workspace_id,
             virtual_server_id, upstream_server_id, mcp_session_id,
-            method, tool_id, prompt_id, resource_uri,
+            method, tool_id, prompt_id, resource_uri, tool_use_id,
             params, result, error_code, error_message,
             upstream_latency_ms, request_bytes, response_bytes,
             protocol_version, badges, transform_diff
@@ -1970,6 +1970,7 @@ pub async fn insert_mcp_audit_jsonb(
             j->>'tool_id',
             j->>'prompt_id',
             j->>'resource_uri',
+            j->>'tool_use_id',
             j->'params',
             j->'result',
             (j->>'error_code')::int,
@@ -2796,6 +2797,7 @@ mod marked_calls_tests {
         assert_eq!(marked.into_iter().collect::<Vec<_>>(), [(t, s, "guardrail"), (t, s, "tool_blocked")]);
         let one = |badges| marked_calls(&json!([call(Some(s), badges)])).into_iter().map(|m| m.2).collect::<Vec<_>>();
         assert_eq!(one(json!([{ "code": "guardrail" }])), ["guardrail"]);
+        assert_eq!(one(json!([{ "code": "guardrail_repeat" }])), ["guardrail_repeat"]);
         assert!(one(json!([{ "code": "modified" }])).is_empty());
     }
 }

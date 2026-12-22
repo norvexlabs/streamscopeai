@@ -30,6 +30,14 @@ export type DownstreamRoute = components['schemas']['RouteResponse'];
 // ─── Audit ───
 export type AuditLogRow = components['schemas']['AuditLogRow'];
 export type AuditKind = components['schemas']['AuditKind'];
+
+// ─── Activity explorer ───
+export type ActivityEvent = components['schemas']['ActivityEvent'];
+export type ActivityKind = components['schemas']['ActivityKind'];
+export type ActivityResponse = components['schemas']['ActivityResponse'];
+export type ActivityStart = components['schemas']['ActivityStart'];
+
+// ─── Tool calls ───
 export type ToolCallKind = components['schemas']['ToolCallKind'];
 
 // ─── Settings ───

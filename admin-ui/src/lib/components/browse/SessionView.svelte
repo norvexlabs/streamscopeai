@@ -17,7 +17,8 @@
   import { toast } from '#lib/toast.svelte.js';
   import { onRefresh } from '#lib/hooks.svelte.js';
   import { scopeHref } from '#lib/tenant.js';
-  import { sessionsHref } from '#lib/deeplinks.js';
+  import { activityOfSession, sessionsHref } from '#lib/deeplinks.js';
+  import { pageHidden } from '#lib/portalPages.svelte.js';
   import { formatDateTime, formatDuration, formatTimeSpan, formatTokens, formatSpend, formatTimeAgo, parseAlertLines } from '#lib/formatters.js';
   import { setPortalWorkspace, setSelfScoped, sessionHref } from '#lib/selfScoped.js';
   import SegmentedControl from '#lib/components/forms/SegmentedControl.svelte';
@@ -41,9 +42,12 @@
     /** Whether the Export button shows. The API decides whether an export is
      *  allowed; this only spares a member a button that would be refused. */
     exportAllowed: boolean;
+    /** Set where the view is embedded in another page: a linked session opens
+     *  through it, and the links that leave for a page of their own are gone. */
+    onopen?: (sessionId: string) => void;
   }
 
-  let { plane, sessionId, exportAllowed }: Props = $props();
+  let { plane, sessionId, exportAllowed, onopen }: Props = $props();
 
   // svelte-ignore state_referenced_locally
   const p = plane;
@@ -93,9 +97,19 @@
 
   /** Open a linked session, optionally scrolled to a turn once it has loaded. */
   function navigateToSession(targetSessionId: string, scrollToTurn?: number | null) {
+    if (onopen) return onopen(targetSessionId);
     pendingScrollTarget = scrollToTurn != null ? `turn-${scrollToTurn}` : null;
     void goto(sessionHref(slug, page.url.pathname, targetSessionId, viewedWorkspace()));
   }
+
+  /** The activity explorer around this session, or around one request of it;
+   *  `null` where the explorer is hidden for the viewer, or shows this view. */
+  function exploreHref(request?: { id: string; at: string | null | undefined }): string | null {
+    if (!conversation || onopen || pageHidden('activity', page.data)) return null;
+    const href = activityOfSession(conversation, p.activity, { workspaceId: viewedWorkspace(), request });
+    return href && scopeHref(slug, page.url.pathname, href);
+  }
+  const exploreSession = $derived(exploreHref());
 
   /** Whether any turn carries a transform with something to compare. */
   const hasTransformData = $derived.by(() => {
@@ -210,9 +224,11 @@
   <div class="card mb-6 overflow-hidden">
     <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-5 py-3 border-b border-(--border) bg-(--bg-secondary)/50">
       <div class="flex items-center gap-3 min-w-0">
-        <a href={sessionsList} aria-label={m.browse_session_back()} class="text-(--text-secondary) hover:text-(--text-primary) transition-colors shrink-0">
-          <Icon name="arrowLeft" tone="neutral" />
-        </a>
+        {#if !onopen}
+          <a href={sessionsList} aria-label={m.browse_session_back()} class="text-(--text-secondary) hover:text-(--text-primary) transition-colors shrink-0">
+            <Icon name="arrowLeft" tone="neutral" />
+          </a>
+        {/if}
         <h2 class="text-lg font-bold shrink-0">{m.browse_session_title()}</h2>
         <span class="text-xs text-(--text-secondary)">
           <Copyable value={sessionId} label={`${sessionId.substring(0, 8)}...`} />
@@ -241,6 +257,12 @@
             { value: 'rendered', label: m.browse_session_rendered() },
             { value: 'raw', label: m.browse_session_raw() },
           ]} />
+        {#if exploreSession}
+          <a href={exploreSession} class="inline-flex items-center gap-1.5 rounded-lg border border-(--border) px-2.5 py-1 text-xs text-(--text-secondary) hover:text-(--text-primary) hover:bg-(--bg-elevated) transition-colors" data-testid="session-explore">
+            <Icon name="compass" size="sm" tone="neutral" />
+            {m.activity_open()}
+          </a>
+        {/if}
         {#if exportAllowed}
           <button
             type="button"
@@ -438,6 +460,7 @@
       ondiff={(d) => (diff = d)}
       webSearches={webSearchesByRequest}
       onLoadWeb={loadWebCalls}
+      exploreOf={(id, at) => exploreHref({ id, at })}
     />
 
     <div class="card max-w-full mt-6 px-6 py-3">

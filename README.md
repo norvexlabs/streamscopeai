@@ -21,6 +21,12 @@
 </p>
 
 <p align="center">
+  <a href="docs/img/console-activity.png"><img src="docs/img/console-activity.png" alt="Explore activity in the console: a few minutes of one developer's work as a graph, from the coding agents they used, through their sessions, to the models and the MCP servers those sessions called, with a timeline of every request below" width="100%"></a>
+  <br><sub>A few minutes of one developer's work: four coding agents, their sessions, and the models and MCP
+  tools those sessions called, on one page. Demo data.</sub>
+</p>
+
+<p align="center">
   <img src="docs/img/how-it-works.svg" alt="A coding agent in a sandbox on Linux, macOS or Windows reaches only the Streamscope AI gateway, which applies tool policy, budgets, QoS and audit, checks the request to the model for PII and the web content coming back for prompt injection, and forwards to the Anthropic API, to internal vLLM endpoints (translating between their protocols) and to the web" width="100%">
 </p>
 
@@ -64,7 +70,9 @@ catalog does not know is reported as unknown, never guessed.
 application, model, tokens, cost, latency and outcome, including refusals, rate limits and upstream
 errors, with optional full content capture and a retention you set. Agentic work is grouped into
 **sessions** and replayed turn by turn: tool calls, reasoning, sub-agents, and the MCP and A2A calls
-they made, interleaved in the order they happened. A conversation resends its whole history on
+they made, each under the answer that asked for it when the client says which. **Explore** shows what
+happened around any session or request: people, clients, models, MCP servers and tools in one graph,
+with a timeline. A conversation resends its whole history on
 every turn; each message is stored once however often it is resent, so full capture stays
 affordable on long agent sessions. A session exports as one file — in full, redacted with stable
 pseudonyms, or as metadata only — and each export is on the record. The gateway recognises which
@@ -96,14 +104,16 @@ the spellings that would bypass them.
 
 **Guardrails on what goes in and comes out.** Web pages and tool content an agent reads are screened
 for prompt injection and handed to the model as untrusted data; in enforce mode a flagged page is
-withheld. The classifier is your choice: the classifier extension, self-hosted and fully offline
+withheld. What your MCP servers answer can be checked the same way, before the client gets it. The
+classifier is your choice: the classifier extension, self-hosted and fully offline
 (Horizon-Labs prompt-injection-guard base or small, or ProtectAI deberta-v3 v2), any
 OpenAI-moderations-compatible service, or a hosted detector — Lakera Guard, Azure AI Content Safety
 Prompt Shields, Google Cloud Model Armor or AWS Bedrock Guardrails. PII — email addresses,
 cards, IBANs, phone numbers, and the national ID and tax numbers of France, Germany, Italy, Spain and
 the United Kingdom, checksums verified — is found in prompts and answers, and masked in an answer
-that is not streamed; a streamed answer's findings are recorded. Scripted request and response
-transforms sit on the same path, each change with its before/after on the record. Already inspect AI
+that is not streamed; a streamed answer's findings are recorded. Request and response transforms,
+written in Python and run in a sandbox, sit on the same path, each change with its before/after on the
+record. Already inspect AI
 traffic at your network edge? An external analyzer can send what it intercepts to the gateway's
 analyze API and enforce the verdict, under the same policy and the same audit.
 
@@ -120,7 +130,7 @@ off until enabled — and can require the sandbox, so `ssai run` will not launch
 each run gets its own short-lived key, and a request from outside the sandbox is marked, or refused.
 A tool rule can also block only what comes from outside. A web app the agent starts, or OpenCode's own
 web UI, opens in your browser while the agent stays confined.
-The console lists the runs: who ran which tool, in which sandbox, and what it cost.
+Each run is one row in the list of sessions: who ran which tool, in which sandbox, and what it cost.
 
 | Sandbox | How it confines the agent | Git hooks, git config and `.streamscopeai/` |
 |---|---|---|
@@ -155,7 +165,9 @@ console's notifications.
 **MCP and A2A, governed.** Publish Model Context Protocol servers to your users through virtual
 servers, with per-user OAuth, per-method scopes and both protocol eras served side by side. A
 catalog of 100+ remote MCP servers is a click away, and an MCP server that runs on the developer's
-own machine is defined once by the admin and written into each tool's configuration. A built-in web MCP server fetches pages
+own machine is defined once by the admin and written into each tool's configuration. A team with many
+servers can put them behind two tools, **search and call**, so their tool lists do not fill the model's
+context. A built-in web MCP server fetches pages
 behind an SSRF guard, and searches the web through the backend you choose: your own SearXNG, or
 Staan, a European web search API. Agent2Agent traffic gets the same authentication, policy and
 audit.
@@ -165,7 +177,8 @@ with its own users, sign-in (local accounts or any OIDC provider, Entra ID and A
 configuration and audit. Console accounts carry a role, read-only included, checked on every
 request, and service accounts with automation keys provision CI pipelines. With an identity
 provider, the console role follows its groups — admin or read-only, re-checked at every sign-in, so
-someone who leaves the group loses it — and members join their workspaces from a group claim.
+someone who leaves the group loses it — and members join their workspaces from a group claim. You can
+limit the addresses administrators connect from.
 Isolation is enforced by PostgreSQL row-level security on a role that cannot bypass it, so a query
 without a tenant scope reads nothing. A self-service portal serves each organisation's members.
 
@@ -217,6 +230,8 @@ Servers dashboard shows each engine's load, waits and refusals by class.
 
 ## For admins: one console for every model, tool and agent
 
+In a dark or a light theme, and every chart can also be read as a table.
+
 <table>
   <tr>
     <td width="50%"><a href="docs/img/console-dashboard.png"><img src="docs/img/console-dashboard.png" alt="Overview dashboard: upstream health, alerts, blocked tools, guardrail hits, errors and budget breaches across LLM, MCP and A2A traffic"></a></td>
@@ -230,7 +245,7 @@ Servers dashboard shows each engine's load, waits and refusals by class.
   </tr>
   <tr>
     <td><a href="docs/img/console-tool-calls.png"><img src="docs/img/console-tool-calls.png" alt="Tool calls across protocols: LLM tool calls, MCP tools/call and built-in web search and fetch, each with its user, latency and outcome"></a></td>
-    <td><a href="docs/img/console-llm.png"><img src="docs/img/console-llm.png" alt="LLM dashboard: tokens, cost by unit, latency percentiles, reliability, request volume and response-cache savings"></a></td>
+    <td><a href="docs/img/console-llm.png"><img src="docs/img/console-llm.png" alt="LLM dashboard: tokens, cost by unit, latency percentiles, reliability, cost and requests over time, and the top models, users and workspaces"></a></td>
   </tr>
   <tr>
     <td><b>Every tool call, one list.</b> LLM tool calls, MCP <code>tools/call</code> and the built-in
@@ -252,12 +267,13 @@ the configuration for their tool, MCP servers included.
 
 Or skip the copy-paste: **`ssai`** does it from the terminal. Sign in with a device code, let it
 detect your tools and write their configuration, check what it manages, then launch the agent in
-the sandbox. Here Claude Code runs with its permission prompts turned off, and still cannot reach
-the internet or touch your shell profile, while the gateway's tool policy, switched from Observe to
-Enforce, blocks its read of an SSH key:
+the sandbox. A new organization's sandbox may reach public internet sites, and nothing private;
+`--network gateway` limits a run to the gateway alone. Here Claude Code runs that way, with its
+permission prompts turned off. It cannot reach the internet or touch your shell profile, and the
+gateway's tool policy, switched from Observe to Enforce, blocks its read of an SSH key:
 
 <p align="center">
-  <img src="docs/img/ssai.gif" alt="Terminal recording: ssai login with a device code, ssai provision detecting Claude Code and wiring two MCP servers, ssai status, then ssai run claude: inside the sandbox the agent's curl to the internet and its write to ~/.bashrc are refused, and its read of the SSH key is blocked by the gateway's tool policy" width="100%">
+  <img src="docs/img/ssai.gif" alt="Terminal recording: ssai login with a device code, ssai provision detecting Claude Code and wiring two MCP servers, ssai status, then ssai run --network gateway claude: inside the sandbox, limited to the gateway, the agent's curl to the internet and its write to ~/.bashrc are refused, and its read of the SSH key is blocked by the gateway's tool policy" width="100%">
 </p>
 
 ## Built for production

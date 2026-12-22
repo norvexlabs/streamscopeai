@@ -148,6 +148,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["activity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/admin-accounts": {
         parameters: {
             query?: never;
@@ -5471,6 +5487,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portal/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["my_activity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/portal/audit": {
         parameters: {
             query?: never;
@@ -6756,6 +6788,88 @@ export interface components {
             message?: string | null;
             ok: boolean;
         };
+        /** @description One request, without its content. */
+        ActivityEvent: {
+            /**
+             * @description The client application: its own, or that of the conversation a call was
+             *     made from.
+             */
+            app_id?: string | null;
+            /** @description The program that sent the request, where the registry knows no client. */
+            client_program?: string | null;
+            /** Format: double */
+            cost: number;
+            cost_currency?: string | null;
+            error?: string | null;
+            failed: boolean;
+            finish_reason?: string | null;
+            /** Format: uuid */
+            key_id?: string | null;
+            key_name?: string | null;
+            kind: components["schemas"]["ActivityKind"];
+            /**
+             * Format: int64
+             * @description From the request's start to its end.
+             */
+            latency_ms: number;
+            /** @description The MCP or A2A method, or the web operation. */
+            operation?: string | null;
+            /** Format: uuid */
+            request_id: string;
+            /** @description The tools a model's answer asked for. */
+            requested_tools: string[];
+            /**
+             * Format: uuid
+             * @description The conversation the request belongs to. A call that no conversation of
+             *     this answer explains carries the session id its client sent.
+             */
+            session_id?: string | null;
+            /** @description The model, the MCP server or the agent; none for a web call. */
+            target?: string | null;
+            /** @description What a read by `model`, `server` or `agent` takes as its `id`. */
+            target_id?: string | null;
+            /** Format: date-time */
+            timestamp: string;
+            /** Format: int64 */
+            tokens: number;
+            /** @description The MCP tool. */
+            tool?: string | null;
+            user_email?: string | null;
+            /** Format: uuid */
+            user_id?: string | null;
+            /**
+             * @description What the call was asked: a search, an address, its arguments. Shortened,
+             *     and absent where the arguments are long.
+             */
+            what?: string | null;
+        };
+        /**
+         * @description The kind of a request.
+         * @enum {string}
+         */
+        ActivityKind: "llm" | "mcp" | "web" | "a2a" | "other";
+        ActivityResponse: {
+            /** @description Oldest first. */
+            events: components["schemas"]["ActivityEvent"][];
+            /** @description The window holds newer requests than these. */
+            more_after: boolean;
+            /** @description The window holds older requests than these. */
+            more_before: boolean;
+            /** @description The sessions of `events` the caller may read. */
+            sessions: components["schemas"]["ActivitySession"][];
+        };
+        /** @description A session the events name. */
+        ActivitySession: {
+            /** @description The beginning of its first message; none for a session of calls alone. */
+            first_user_prompt?: string | null;
+            /** Format: uuid */
+            session_id: string;
+        };
+        /**
+         * @description What an activity read starts from.
+         * @enum {string}
+         */
+        ActivityStart: "user" | "client" | "key" | "model" | "server" | "tool" | "agent";
         /** @description A learned in-flight limit across the replicas that report it. */
         AdaptiveLive: {
             /**
@@ -7632,20 +7746,16 @@ export interface components {
         AttentionGuardrail: {
             /**
              * Format: int64
-             * @description Subset of `total` whose guardrail badge carries `action: "block"` — the
-             *     enforce-mode stripped subset (observe-mode flags are excluded). Only the
-             *     substitution loop strips, so this is an LLM-side count.
+             * @description Those whose content was withheld (enforce).
              */
             blocked: number;
             /** @description The rows `total` counts, of every kind. */
             drill_down: components["schemas"]["DrillDown"];
             /**
              * Format: int64
-             * @description Rows in the window whose badges carry a `guardrail` finding — the inline
-             *     injection guardrail flagged untrusted web content. Spans both surfaces:
-             *     `llm_audit` (content folded back into a model on the substitution loop)
-             *     and `web_audit` (the direct `/mcp/web` observe scan). Counts both observe
-             *     (flag) and enforce (block) verdicts.
+             * @description Rows in the window — model requests, and calls to tools and agents —
+             *     where the injection guardrail found something or could not read all of
+             *     the content.
              */
             total: number;
         };
@@ -7907,9 +8017,17 @@ export interface components {
             /** Format: float */
             max_confidence: number;
         } | {
+            categories: components["schemas"]["GuardrailCategory"][];
+            /** @enum {string} */
+            code: "guardrail_repeat";
+            /** Format: float */
+            max_confidence: number;
+        } | {
             /** @enum {string} */
             code: "guardrail_error";
             reason: string;
+            /** @description The content was withheld for it (enforce, on a fail-closed profile). */
+            withheld?: boolean;
         } | {
             /** Format: int64 */
             age_seconds: number;
@@ -7993,7 +8111,7 @@ export interface components {
          *     (locked by `a_badge_code_spells_the_stored_tag_of_every_variant`).
          * @enum {string}
          */
-        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "mcp_tool_search" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "over_limit_admitted" | "unpriced" | "cost_estimated" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error";
+        AuditBadgeCode: "modified" | "modified_not_applied" | "compressed" | "json_healed" | "refusal" | "tool_blocked" | "tool_blocked_overflow" | "tool_block_not_applied" | "block_overflow" | "script_error" | "protocol_translated" | "capability_rerouted" | "catchall" | "sanitized_tool_names" | "response_sanitized_tool_names" | "agent_alert" | "session_alert" | "mcp_rpc_error" | "mcp_legacy_sse" | "mcp_sampling_intercepted" | "mcp_tool_search" | "llm_synthetic_sampling" | "cache_hit" | "cache_observe_hit" | "cache_store_skipped" | "cache_semantic_skipped" | "queued" | "spilled" | "over_limit_admitted" | "unpriced" | "cost_estimated" | "unattested" | "tool_loop" | "upstream_adapted" | "web_blocked" | "web_url_filtered" | "web_all_results_filtered" | "web_rate_limited" | "web_content_stripped" | "record_stripped" | "content_unavailable" | "web_ssrf_refused" | "web_scheme_refused" | "web_substituted_server" | "web_substituted_client" | "web_substitution_max_iter" | "web_substitution_tool_error" | "web_substitution_truncated_stream" | "web_substitution_mixed_pending" | "web_substitution_forward_failed" | "web_substitution_serialize_failed" | "web_substitution_non_streaming" | "web_substitution_history_cap" | "web_substitution_cancelled" | "web_substitution_mixed_pending_spliced" | "web_substitution_mixed_pending_splice_failed" | "web_replay_folded" | "web_substitution_withheld" | "guardrail" | "guardrail_error" | "guardrail_repeat";
         /**
          * @description The audit list's response-cache filter (LLM rows).
          * @enum {string}
@@ -8548,8 +8666,9 @@ export interface components {
             operation: string;
             /**
              * Format: uuid
-             * @description Orchestrating LLM `request_id` when `surface == "substitution"`;
-             *     `None` for direct MCP traffic.
+             * @description The request this call was made for: the model request whose loop ran it
+             *     when `surface` is `"substitution"`, the MCP call when it is `"mcp"`.
+             *     Absent for a call no request made.
              */
             parent_request_id?: string | null;
             /** @description Provider-side request URL+method (credentials redacted). */
@@ -9962,7 +10081,9 @@ export interface components {
             /**
              * @description What the portal hides from the members of the workspaces on this
              *     profile, `sessions` before `requests`: `sessions` is the Sessions page
-             *     and every conversation's content, `requests` the Requests page. Hidden
+             *     and every conversation's content, `requests` the Requests page,
+             *     `activity` the activity explorer (hidden, too, with either of the
+             *     others, and then not named here). Hidden
              *     for a member only when every workspace they belong to hides it.
              */
             hidden_pages: components["schemas"]["PortalPage"][];
@@ -10648,6 +10769,11 @@ export interface components {
             /** @description Canonical request-level parameters per turn. Keyed by turn number. */
             turn_params: components["schemas"]["TurnParams"][];
             user_email?: string | null;
+            /**
+             * Format: uuid
+             * @description Whose session it is.
+             */
+            user_id?: string | null;
             workspace_name?: string | null;
         };
         ConversationSummary: {
@@ -10655,8 +10781,7 @@ export interface components {
             duration_ms: number;
             /**
              * Format: date-time
-             * @description When the last LLM turn's answer ended (its send time plus its total
-             *     latency): `started_at` plus `duration_ms`.
+             * @description When the last LLM turn's answer ended: `started_at` plus `duration_ms`.
              */
             ended_at?: string | null;
             spend?: components["schemas"]["SpendTotal"] | null;
@@ -13798,6 +13923,8 @@ export interface components {
             pii?: components["schemas"]["PiiSettings"];
             /** @description Also screen the inbound prompt (P1/P2). Opt-in. */
             scan_inbound?: boolean;
+            /** @description Also screen what MCP servers answer. Opt-in. */
+            scan_mcp_results?: boolean;
             /**
              * Format: float
              * @description Confidence at or above which a verdict counts as flagged.
@@ -13860,6 +13987,11 @@ export interface components {
             outcome: components["schemas"]["GuardrailStepOutcome"];
             /** @description Pipeline phase the scan ran in (the web fold-back is `response`). */
             phase: components["schemas"]["Phase"];
+            /**
+             * @description The finding is already reported, on the tool call that brought the text
+             *     to this user; it is shown here and not counted again.
+             */
+            repeat?: boolean;
             /**
              * @description What was scanned — the fetched URL or the search query, truncated; on a
              *     response PII step, the answer it is in when not the first
@@ -16445,8 +16577,9 @@ export interface components {
                 operation: string;
                 /**
                  * Format: uuid
-                 * @description Orchestrating LLM `request_id` when `surface == "substitution"`;
-                 *     `None` for direct MCP traffic.
+                 * @description The request this call was made for: the model request whose loop ran it
+                 *     when `surface` is `"substitution"`, the MCP call when it is `"mcp"`.
+                 *     Absent for a call no request made.
                  */
                 parent_request_id?: string | null;
                 /** @description Provider-side request URL+method (credentials redacted). */
@@ -18303,8 +18436,9 @@ export interface components {
                 operation: string;
                 /**
                  * Format: uuid
-                 * @description Orchestrating LLM `request_id` when `surface == "substitution"`;
-                 *     `None` for direct MCP traffic.
+                 * @description The request this call was made for: the model request whose loop ran it
+                 *     when `surface` is `"substitution"`, the MCP call when it is `"mcp"`.
+                 *     Absent for a call no request made.
                  */
                 parent_request_id?: string | null;
                 /** @description Provider-side request URL+method (credentials redacted). */
@@ -18659,8 +18793,9 @@ export interface components {
                 operation: string;
                 /**
                  * Format: uuid
-                 * @description Orchestrating LLM `request_id` when `surface == "substitution"`;
-                 *     `None` for direct MCP traffic.
+                 * @description The request this call was made for: the model request whose loop ran it
+                 *     when `surface` is `"substitution"`, the MCP call when it is `"mcp"`.
+                 *     Absent for a call no request made.
                  */
                 parent_request_id?: string | null;
                 /** @description Provider-side request URL+method (credentials redacted). */
@@ -19910,7 +20045,7 @@ export interface components {
          *     (`hidden_pages`): append-only. Each is a column of `client_access_portal`.
          * @enum {string}
          */
-        PortalPage: "sessions" | "requests";
+        PortalPage: "sessions" | "requests" | "activity";
         PortalProviderInfo: {
             /**
              * @description `true` when this is a BYOK pass-through downstream — provision a `vk-`
@@ -23545,8 +23680,9 @@ export interface components {
             operation: string;
             /**
              * Format: uuid
-             * @description Orchestrating LLM `request_id` when `surface == "substitution"`;
-             *     `None` for direct MCP traffic.
+             * @description The request this call was made for: the model request whose loop ran it
+             *     when `surface` is `"substitution"`, the MCP call when it is `"mcp"`.
+             *     Absent for a call no request made.
              */
             parent_request_id?: string | null;
             /** @description Provider-side request URL+method (credentials redacted). */
@@ -26036,6 +26172,8 @@ export interface components {
             pii: components["schemas"]["PiiSettingsUpdate"] | null;
             /** @default null */
             scan_inbound: boolean | null;
+            /** @default null */
+            scan_mcp_results: boolean | null;
             /**
              * Format: float
              * @default null
@@ -26886,8 +27024,7 @@ export interface components {
          * @description Web audit row exposed at `/audit?kind=web`. One row per
          *     dispatched call (both direct `/mcp/web` traffic with `surface='mcp'` and
          *     substitution-loop children with `surface='substitution'`). `parent_request_id`
-         *     links substitution rows back to the orchestrating LLM `gateway_audit`
-         *     row; the dedicated `GET /api/v1/admin/audit/{request_id}/web`
+         *     names the request the call was made for; the dedicated `GET /api/v1/admin/audit/{request_id}/web`
          *     endpoint queries by it.
          */
         WebAuditLogEntry: {
@@ -26916,8 +27053,9 @@ export interface components {
             operation: string;
             /**
              * Format: uuid
-             * @description Orchestrating LLM `request_id` when `surface == "substitution"`;
-             *     `None` for direct MCP traffic.
+             * @description The request this call was made for: the model request whose loop ran it
+             *     when `surface` is `"substitution"`, the MCP call when it is `"mcp"`.
+             *     Absent for a call no request made.
              */
             parent_request_id?: string | null;
             /** @description Provider-side request URL+method (credentials redacted). */
@@ -28174,6 +28312,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["A2aDashboardSummary"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    activity: {
+        parameters: {
+            query: {
+                /** @description What `id` names. */
+                by: "user" | "client" | "key" | "model" | "server" | "tool" | "agent";
+                /**
+                 * @description The starting point: a UUID for a user, a key, a server or an agent; an
+                 *     exact name otherwise.
+                 */
+                id: string;
+                /** @description Inclusive window start (RFC3339). */
+                start: string;
+                /** @description Exclusive window end (RFC3339), at most 31 days after `start`. */
+                end: string;
+                /**
+                 * @description Keep the requests nearest this moment, on both sides of it, when the
+                 *     window holds more than `limit`. Absent: the newest.
+                 */
+                at?: string;
+                /** @description Default and maximum: 2,000. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requests of the starting point, oldest first, without content */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityResponse"];
+                };
+            };
+            /** @description `start` is not before `end`, the window is longer than 31 days, or `id` does not fit `by` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -29624,10 +29828,8 @@ export interface operations {
                 has_blocked?: boolean;
                 /**
                  * @description When true, restrict to rows whose `badges` carry a `guardrail` event —
-                 *     the inline injection guardrail flagged untrusted web content. Applies to
-                 *     the `llm` kind (content folded back into a model on the substitution
-                 *     loop) and the `web` kind (direct `/mcp/web` observe scan); ignored on
-                 *     `mcp`. Powers the Dashboard Overview's "Web guardrail" attention tile
+                 *     the injection guardrail found something or could not read all of it. Applies to
+                 *     every kind. Powers the Dashboard Overview's guardrail attention tile
                  *     click-through.
                  */
                 has_guardrail?: boolean;
@@ -49258,6 +49460,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OauthErrorResponse"];
+                };
+            };
+        };
+    };
+    my_activity: {
+        parameters: {
+            query: {
+                /**
+                 * @description Read the person's requests in this workspace. Another member's are
+                 *     answered only when the workspace shares with its members.
+                 */
+                workspace_id?: string;
+                /**
+                 * @description Whose activity. Absent: your own. It narrows what you may read, and
+                 *     never widens it.
+                 */
+                user_id?: string;
+                /** @description Inclusive window start (RFC3339). */
+                start: string;
+                /** @description Exclusive window end (RFC3339), at most 24 hours after `start`. */
+                end: string;
+                /**
+                 * @description Keep the requests nearest this moment, on both sides of it, when the
+                 *     window holds more than `limit`. Absent: the newest.
+                 */
+                at?: string;
+                /** @description Default and maximum: 500. */
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The person's requests the caller may read, oldest first, without content */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivityResponse"];
+                };
+            };
+            /** @description `start` is not before `end`, or the window is longer than 24 hours */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The activity explorer, the Sessions page or the Requests page is hidden for the caller's workspaces (`portal_page_hidden`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Internal server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
         };

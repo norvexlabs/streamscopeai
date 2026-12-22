@@ -261,6 +261,13 @@ pub fn derive_verdict(
         } => Some((categories, *max_confidence, *action)),
         _ => None,
     });
+    // One a tool call reported before is still in what this request carries.
+    let guardrail = guardrail.or_else(|| {
+        badges.iter().find_map(|b| match b {
+            AuditBadge::GuardrailRepeat { categories, max_confidence } => Some((categories, *max_confidence, GuardrailAction::Flag)),
+            _ => None,
+        })
+    });
 
     match guardrail {
         Some((categories, max_confidence, action)) => {
@@ -1133,6 +1140,7 @@ mod tests {
             confidence,
             outcome: crate::proxy::content::GuardrailStepOutcome::Flagged,
             error: None,
+            repeat: false,
             entities: None,
         }
     }

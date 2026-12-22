@@ -1920,7 +1920,11 @@ async fn class_held_history(
     let bucket = grain.bucket_sql("l.sampled_at");
     // Per window of two heartbeats, as in `load_history`: a replica's peak and
     // mean over its beats in the window, summed across replicas; a bucket's
-    // peak is its highest window, its mean the mean of its windows.
+    // peak is its highest window, its mean the mean of its windows. The beats of
+    // a window and the windows of a bucket are counted IN the pass, never joined
+    // back: with no statistics on the samples (a table just filled, a new
+    // server) the planner expects one row, and a join of two of these sets runs
+    // as a nested loop over every pair of windows.
     let sql = format!(
         "WITH beats AS ( \
              SELECT {bucket} AS bucket, {window} AS w, l.edge_instance_id, l.beat_id, \
@@ -1928,28 +1932,29 @@ async fn class_held_history(
              FROM upstream_load_samples l \
              WHERE l.tenant_id = $1 AND l.server_id = $2 AND l.sampled_at >= $3 AND l.sampled_at < $4 \
              GROUP BY 1, 2, 3, 4 \
-         ), per_replica_beats AS ( \
-             SELECT bucket, w, edge_instance_id, count(*)::float8 AS beats FROM beats GROUP BY 1, 2, 3 \
+         ), ranked AS ( \
+             SELECT bucket, w, edge_instance_id, beat_id, server_held_by_class, \
+                    count(*) OVER (PARTITION BY bucket, w, edge_instance_id) AS beats, \
+                    dense_rank() OVER (PARTITION BY bucket ORDER BY w) AS nth \
+             FROM beats \
+         ), counted AS ( \
+             SELECT ranked.*, MAX(nth) OVER (PARTITION BY bucket) AS windows FROM ranked \
          ), per_beat_class AS ( \
              SELECT b.bucket, b.w, b.edge_instance_id, b.beat_id, NULLIF(c->>'class_id', '')::uuid AS class_id, \
+                    MAX(b.beats) AS beats, MAX(b.windows) AS windows, \
                     SUM((c->>'held')::float8) AS held, SUM((c->>'held_peak')::float8) AS peak \
-             FROM beats b, jsonb_array_elements(b.server_held_by_class) c \
+             FROM counted b, jsonb_array_elements(b.server_held_by_class) c \
              GROUP BY 1, 2, 3, 4, 5 \
          ), per_replica_class AS ( \
-             SELECT bucket, w, edge_instance_id, class_id, MAX(peak) AS peak, SUM(held) AS held \
+             SELECT bucket, w, edge_instance_id, class_id, MAX(windows) AS windows, \
+                    MAX(peak) AS peak, SUM(held) / MAX(beats) AS held \
              FROM per_beat_class GROUP BY 1, 2, 3, 4 \
          ), per_window AS ( \
-             SELECT c.bucket, c.w, c.class_id, SUM(c.peak) AS peak, SUM(c.held / r.beats) AS held \
-             FROM per_replica_class c \
-             JOIN per_replica_beats r \
-               ON r.bucket = c.bucket AND r.w = c.w AND r.edge_instance_id = c.edge_instance_id \
-             GROUP BY 1, 2, 3 \
-         ), windows AS ( \
-             SELECT bucket, count(DISTINCT w)::float8 AS n FROM per_replica_beats GROUP BY 1 \
+             SELECT bucket, w, class_id, MAX(windows) AS windows, SUM(peak) AS peak, SUM(held) AS held \
+             FROM per_replica_class GROUP BY 1, 2, 3 \
          ) \
-         SELECT p.bucket, p.class_id, MAX(p.peak)::float8 AS held, \
-                (SUM(p.held) / MAX(n.n))::float8 AS held_mean \
-         FROM per_window p JOIN windows n ON n.bucket = p.bucket \
+         SELECT bucket, class_id, MAX(peak)::float8 AS held, (SUM(held) / MAX(windows))::float8 AS held_mean \
+         FROM per_window \
          GROUP BY 1, 2"
     );
     let rows = sqlx::query_as::<_, ClassHeldBucket>(sqlx::AssertSqlSafe(&*sql))

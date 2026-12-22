@@ -27,6 +27,7 @@ use crate::AdminState;
 use crate::audit_store::AuditScope;
 use crate::audit_store::scope::TurnsView;
 use crate::sql_pattern::search_text;
+use crate::audit_store::asking;
 use crate::audit_store::logs::{
     list_audit_logs_web, list_audit_rows,
 };
@@ -192,10 +193,8 @@ pub struct AuditQuery {
     /// tile click-through. Ignored on MCP / web kinds.
     pub has_blocked: Option<bool>,
     /// When true, restrict to rows whose `badges` carry a `guardrail` event —
-    /// the inline injection guardrail flagged untrusted web content. Applies to
-    /// the `llm` kind (content folded back into a model on the substitution
-    /// loop) and the `web` kind (direct `/mcp/web` observe scan); ignored on
-    /// `mcp`. Powers the Dashboard Overview's "Web guardrail" attention tile
+    /// the injection guardrail found something or could not read all of it. Applies to
+    /// every kind. Powers the Dashboard Overview's guardrail attention tile
     /// click-through.
     pub has_guardrail: Option<bool>,
     /// Web-side: filter to one dispatch surface. Whitelisted at the handler.
@@ -842,8 +841,7 @@ pub struct McpAuditLogEntry {
 /// Web audit row exposed at `/audit?kind=web`. One row per
 /// dispatched call (both direct `/mcp/web` traffic with `surface='mcp'` and
 /// substitution-loop children with `surface='substitution'`). `parent_request_id`
-/// links substitution rows back to the orchestrating LLM `gateway_audit`
-/// row; the dedicated `GET /api/v1/admin/audit/{request_id}/web`
+/// names the request the call was made for; the dedicated `GET /api/v1/admin/audit/{request_id}/web`
 /// endpoint queries by it.
 #[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct WebAuditLogEntry {
@@ -879,8 +877,9 @@ pub struct WebAuditLogEntry {
     /// `"mcp"` (direct `/mcp/web` traffic) | `"substitution"`
     /// (agent-loop dispatcher).
     pub surface: String,
-    /// Orchestrating LLM `request_id` when `surface == "substitution"`;
-    /// `None` for direct MCP traffic.
+    /// The request this call was made for: the model request whose loop ran it
+    /// when `surface` is `"substitution"`, the MCP call when it is `"mcp"`.
+    /// Absent for a call no request made.
     pub parent_request_id: Option<Uuid>,
     #[schema(value_type = Vec<streamscope_core::audit::AuditBadge>)]
     pub badges: sqlx::types::Json<Vec<streamscope_core::audit::AuditBadge>>,
@@ -1662,6 +1661,19 @@ pub async fn get_trace_impl(
             }
             evts = place_substitution_web_calls(evts, web_rows, &gmap);
         }
+
+        // The MCP calls that carried out this answer's tool calls, each under
+        // its own, where the client stated the call's id. The ids come from the
+        // answer, not from the events: those hold the history's calls too.
+        let asked = given_ids(t_response_tool_calls.as_ref());
+        if !asked.is_empty() {
+            let calls = calls_of_answer(&mut *conn, (t_request_id, t_timestamp), &asked, scope).await.unwrap_or_else(|e| {
+                tracing::warn!("get_trace mcp fetch: {e}");
+                Vec::new()
+            });
+            let calls = calls.into_iter().map(|c| (Place { id: c.tool_use_id.clone(), turn: None }, c)).collect();
+            evts = place_by_tool_call(evts, calls, mcp_call_event).0;
+        }
         Some(evts)
     } else {
         None
@@ -2387,8 +2399,7 @@ pub struct ConversationSummary {
     /// When the first LLM turn was sent; `null` for a session with no LLM
     /// turn (MCP-only, A2A-only), like every other figure here.
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// When the last LLM turn's answer ended (its send time plus its total
-    /// latency): `started_at` plus `duration_ms`.
+    /// When the last LLM turn's answer ended: `started_at` plus `duration_ms`.
     pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -2431,6 +2442,8 @@ pub struct RawTurn {
 pub struct ConversationResponse {
     pub session_id: Uuid,
     pub model: String,
+    /// Whose session it is.
+    pub user_id: Option<Uuid>,
     pub user_email: Option<String>,
     pub summary: ConversationSummary,
     pub format: String,
@@ -2790,7 +2803,7 @@ pub async fn get_session_conversation_impl(
     // calls under one header may go through keys of several workspaces.
     let span = {
         const MARGIN: chrono::Duration = chrono::Duration::minutes(30);
-        let started = rows.iter().map(|r| r.timestamp - chrono::Duration::milliseconds(r.latency_total_ms.unwrap_or(0))).min();
+        let started = rows.iter().map(|r| asking::began(r.timestamp, r.latency_total_ms.unwrap_or(0))).min();
         let ended = rows.iter().map(|r| r.timestamp).max();
         let (since, until) = match (started, ended) {
             (Some(started), Some(ended)) => (started - MARGIN, ended + MARGIN),
@@ -2961,10 +2974,8 @@ pub async fn get_session_conversation_impl(
     // of the summary is LLM-denominated, so an MCP/A2A-only timeline reports
     // zeros throughout rather than borrowing figures from a different
     // measurement.
-    let started_at = rows.first().map(|r| r.timestamp);
-    let ended_at = rows
-        .last()
-        .map(|r| r.timestamp + chrono::Duration::milliseconds(r.latency_total_ms.unwrap_or(0)));
+    let started_at = rows.first().map(|r| asking::began(r.timestamp, r.latency_total_ms.unwrap_or(0)));
+    let ended_at = rows.last().map(|r| r.timestamp);
     let duration_ms = started_at
         .zip(ended_at)
         .map(|(start, end)| (end - start).num_milliseconds())
@@ -3046,6 +3057,7 @@ pub async fn get_session_conversation_impl(
         return Ok(ConversationResponse {
             session_id,
             model,
+            user_id: session_identity.user_id,
             user_email,
             summary,
             format: format_str.to_string(),
@@ -3100,7 +3112,7 @@ pub async fn get_session_conversation_impl(
     // an echo of a prior captured response and skipped; one whose signature
     // does NOT match is client-fabricated and surfaces with `is_from_history`.
     let mut seen_assistant_signatures: HashSet<String> = HashSet::new();
-    let mut prev_timestamp: Option<(chrono::DateTime<chrono::Utc>, i64)> = None;
+    let mut prev_answered: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut prev_message_count: usize = 0;
 
     for (turn_idx, row) in rows.iter().enumerate() {
@@ -3118,10 +3130,8 @@ pub async fn get_session_conversation_impl(
         let event_type = row.event_type.as_str();
 
         // Time gap between turns
-        if let Some((prev_ts, prev_latency)) = prev_timestamp {
-            let prev_answer_ms = prev_ts.timestamp_millis() + prev_latency;
-            let curr_request_ms = timestamp.timestamp_millis();
-            let gap_ms = curr_request_ms - prev_answer_ms;
+        if let Some(answered) = prev_answered {
+            let gap_ms = (asking::began(timestamp, latency_total_ms.unwrap_or(0)) - answered).num_milliseconds();
             if gap_ms >= 1000 {
                 events.push(ConversationEvent::TimeGap {
                     gap_ms,
@@ -3444,7 +3454,7 @@ pub async fn get_session_conversation_impl(
             seen_assistant_signatures.insert(sig);
         }
         prev_message_count = usize::try_from(row.message_count).unwrap_or(0);
-        prev_timestamp = Some((timestamp, latency_total_ms.unwrap_or(0)));
+        prev_answered = Some(timestamp);
     }
 
     // Post-process: classify tool calls against risk rules.
@@ -3502,15 +3512,48 @@ pub async fn get_session_conversation_impl(
         Vec::new()
     });
 
-    // Web (search + fetch) calls — same shape: collect ordered ASC by
-    // timestamp, then splice into the event stream via the canonical
-    // turn-boundary walk. Direct `/mcp/web` calls and substitution-loop
-    // children both land here under their respective `surface` values.
-    // Direct `/mcp/web` + `admin_test` rows join by `g.session_id`; substitution
-    // children carry the LLM turn's id only in `w.parent_request_id` (their own
-    // gateway row isn't stamped with the session id), so thread those by the
-    // session's turn request ids. `w.tool_use_id` joins a substitution row to
-    // its intercepted `ToolCall` + `guardrail_steps`.
+    // A client session id can hold several conversations (a sub-agent's under
+    // its parent's), and a client may name none at all. So a call that states
+    // the id of the tool call it carries out goes by the answer that gave that
+    // id: with this conversation's, whatever client session it came under, and
+    // never with another's. A session with no turn is every call under its id,
+    // whoever asked for them.
+    let turn_of: std::collections::HashMap<Uuid, chrono::DateTime<chrono::Utc>> =
+        rows.iter().map(|r| (r.request_id, r.timestamp)).collect();
+    let mut mcp_rows: Vec<(Place, McpCallRowForSession)> = match session_identity.user_id.filter(|_| !rows.is_empty()) {
+        None => mcp_rows.into_iter().map(|m| (Place::default(), m)).collect(),
+        Some(user) => {
+            let correlated: HashSet<Uuid> = mcp_rows.iter().map(|m| m.request_id).collect();
+            let ids: Vec<String> = rows.iter().flat_map(|r| given_ids(r.response_tool_calls.as_ref())).collect();
+            let mut calls = mcp_rows;
+            let stating = asking::calls_stating(&mut *conn, user, &ids, &span).await.unwrap_or_else(|e| {
+                tracing::warn!("session conversation calls by id: {e}");
+                Vec::new()
+            });
+            calls.extend(stating.into_iter().filter(|m| !correlated.contains(&m.request_id)));
+            let answers = asking::answers_of(&mut *conn, user, &calls, rows.iter().flat_map(asking::answers_in).collect()).await.unwrap_or_else(|e| {
+                tracing::warn!("session conversation answers of calls: {e}");
+                Default::default()
+            });
+            calls
+                .into_iter()
+                .filter_map(|m| match answers.get(&m.request_id) {
+                    Some(answer) => {
+                        let turn = turn_of.get(&answer.request_id)?;
+                        Some((Place { id: m.tool_use_id.clone(), turn: Some(*turn) }, m))
+                    }
+                    None => correlated.contains(&m.request_id).then(|| (Place::default(), m)),
+                })
+                .collect()
+        }
+    };
+    mcp_rows.sort_by_key(|(_, m)| (m.timestamp, m.request_id));
+
+    // Web (search + fetch) calls. A substitution row names the turn whose answer
+    // the loop ran (`w.parent_request_id`; its own gateway row carries no
+    // session), and `w.tool_use_id` joins it to the intercepted `ToolCall` and its
+    // `guardrail_steps`. A call to the built-in web server is its MCP row, which
+    // holds the result and what the guardrail found: its web record is not read.
     let web_rows = timeline::web_calls(&mut *conn, &correlation, &turn_request_ids, &span)
     .await
     .unwrap_or_else(|e| {
@@ -3540,24 +3583,14 @@ pub async fn get_session_conversation_impl(
     });
     let events = interleave_media_calls(events, media_rows);
 
-    // A `/mcp/web` call writes BOTH an mcp_audit and a web_audit row (same
-    // request_id). Render it once — as the richer `web_call` — by dropping the
-    // duplicate `mcp_call`. Substitution children have no mcp_audit row, so this
-    // only collapses the direct virtual-web-MCP pair.
-    let web_request_ids: std::collections::HashSet<Uuid> =
-        web_rows.iter().map(|w| w.request_id).collect();
-    let mcp_rows: Vec<McpCallRowForSession> = mcp_rows
-        .into_iter()
-        .filter(|m| !web_request_ids.contains(&m.request_id))
-        .collect();
-
     if !mcp_rows.is_empty() || !web_rows.is_empty() || !a2a_rows.is_empty() {
-        // Substitution web rows are placed after their intercepted ToolCall (by
-        // tool_use_id); direct (mcp/admin_test) web + mcp + a2a rows interleave by
-        // timestamp.
+        // A row that names the tool call it carries out goes under that call: a
+        // substitution web row under its intercepted one, an MCP row under the one
+        // whose id its client states. The others interleave by timestamp.
         let (sub_web, direct_web): (Vec<_>, Vec<_>) = web_rows
             .into_iter()
             .partition(|w| w.surface == "substitution");
+        let (events, mcp_rows) = place_by_tool_call(events, mcp_rows, mcp_call_event);
         let mut merged = interleave_mcp_calls(events, mcp_rows);
         merged = place_substitution_web_calls(merged, sub_web, &guardrail_by_tool_use);
         if !direct_web.is_empty() {
@@ -3569,6 +3602,7 @@ pub async fn get_session_conversation_impl(
         return Ok(ConversationResponse {
             session_id,
             model,
+            user_id: session_identity.user_id,
             user_email,
             summary,
             format: format_str.to_string(),
@@ -3593,6 +3627,7 @@ pub async fn get_session_conversation_impl(
     Ok(ConversationResponse {
         session_id,
         model,
+        user_id: session_identity.user_id,
         user_email,
         summary,
         format: format_str.to_string(),
@@ -3759,8 +3794,7 @@ fn interleave_web_calls(
             while let Some(row) = web_iter.peek() {
                 if row.timestamp.timestamp_millis() <= ms {
                     let row = web_iter.next().unwrap();
-                    let g = badge_guardrail(&row.badges.0, &row.query);
-                    merged.push(web_event(row, current_turn, g));
+                    merged.push(direct_web_event(row, current_turn));
                 } else {
                     break;
                 }
@@ -3774,8 +3808,7 @@ fn interleave_web_calls(
     }
 
     for row in web_iter {
-        let g = badge_guardrail(&row.badges.0, &row.query);
-        merged.push(web_event(row, current_turn, g));
+        merged.push(direct_web_event(row, current_turn));
     }
 
     merged
@@ -3805,8 +3838,8 @@ fn web_event(
     }
 }
 
-/// Normalize a direct `/mcp/web` row's guardrail badges into `GuardrailStepDiff`s
-/// so the web card renders the same shields as a substitution finding. A row can
+/// Normalize an MCP, web or agent call's guardrail badges into `GuardrailStepDiff`s
+/// so its card renders the same shields as a model request's finding. A row can
 /// carry more than one guardrail badge (e.g. a detection plus a detector error),
 /// so every match is returned; empty when the row carries none.
 fn badge_guardrail(
@@ -3831,9 +3864,10 @@ fn badge_guardrail(
                 GuardrailAction::Flag => GuardrailStepOutcome::Flagged,
             },
             error: None,
+            repeat: false,
             entities: None,
         }),
-        AuditBadge::GuardrailError { reason } => Some(GuardrailStepDiff {
+        AuditBadge::GuardrailError { reason, withheld } => Some(GuardrailStepDiff {
             call_id: None,
             tool_use_id: String::new(),
             name: "guardrail:classifier".to_string(),
@@ -3842,12 +3876,108 @@ fn badge_guardrail(
             // No verdict on a detector-error step — category/confidence are None.
             category: None,
             confidence: None,
-            outcome: GuardrailStepOutcome::Error,
+            outcome: if *withheld { GuardrailStepOutcome::Blocked } else { GuardrailStepOutcome::Error },
             error: Some(reason.clone()),
+            repeat: false,
             entities: None,
         }),
         _ => None,
     }).collect()
+}
+
+/// The ids of the tool calls an answer gave.
+fn given_ids(calls: Option<&serde_json::Value>) -> Vec<String> {
+    let calls = calls.and_then(|calls| calls.as_array()).into_iter().flatten();
+    calls.filter_map(|call| call.get("id")?.as_str()).filter(|id| !id.is_empty()).map(str::to_string).collect()
+}
+
+/// The MCP calls that carried out the tool calls `answer` (its request id and
+/// time) gave under `ids`, oldest first: every one of an id, a retry included.
+async fn calls_of_answer(
+    conn: &mut Scoped,
+    answer: (Uuid, chrono::DateTime<chrono::Utc>),
+    ids: &[String],
+    scope: &AuditScope,
+) -> sqlx::Result<Vec<McpCallRowForSession>> {
+    let Some((maker, latency_ms)) = asking::maker_of(&mut *conn, answer.0, answer.1).await? else {
+        return Ok(Vec::new());
+    };
+    let (user, workspaces) = scope.calls_view();
+    let since = asking::began(answer.1, latency_ms) - asking::CLOCK_MARGIN;
+    let span = timeline::CallScope { since, until: answer.1 + asking::TOOL_RUNS, user, workspaces };
+    let mut calls = asking::calls_stating(&mut *conn, maker, ids, &span).await?;
+    let answers = asking::answers_of(&mut *conn, maker, &calls, Vec::new()).await?;
+    calls.retain(|c| answers.get(&c.request_id).is_some_and(|a| a.request_id == answer.0));
+    Ok(calls)
+}
+
+/// The tool call an MCP row carries out.
+#[derive(Debug, Clone, Default)]
+struct Place {
+    /// Its id; `None` for a row no answer is known to have asked for.
+    id: Option<String>,
+    /// The timestamp of the turn whose answer gave the id, where the events hold
+    /// several turns.
+    turn: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Place each of `rows` directly under the tool call of `events` it carries out,
+/// in its turn, and hand back the rows without one. A turn's history can repeat
+/// an id its answer gives: the answer's comes last. Rows of one call keep their
+/// order.
+fn place_by_tool_call<R>(
+    events: Vec<ConversationEvent>,
+    rows: Vec<(Place, R)>,
+    event: impl Fn(R, i32) -> ConversationEvent,
+) -> (Vec<ConversationEvent>, Vec<R>) {
+    let mut last: std::collections::HashMap<&str, (usize, i32)> = std::collections::HashMap::new();
+    let mut in_turn: std::collections::HashMap<(chrono::DateTime<chrono::Utc>, &str), (usize, i32)> = std::collections::HashMap::new();
+    let mut of_turn = None;
+    for (n, ev) in events.iter().enumerate() {
+        match ev {
+            ConversationEvent::TurnBoundary { timestamp, .. } => {
+                of_turn = timestamp
+                    .as_deref()
+                    .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                    .map(|at| at.with_timezone(&chrono::Utc));
+            }
+            ConversationEvent::ToolCall { id, turn, .. } if !id.is_empty() => {
+                last.insert(id, (n, *turn));
+                if let Some(at) = of_turn {
+                    in_turn.insert((at, id), (n, *turn));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut under: std::collections::BTreeMap<usize, Vec<(R, i32)>> = std::collections::BTreeMap::new();
+    let mut rest = Vec::new();
+    for (place, row) in rows {
+        let at = place.id.as_deref().and_then(|id| match place.turn {
+            Some(turn) => in_turn.get(&(turn, id)).copied(),
+            None => last.get(id).copied(),
+        });
+        match at {
+            Some((n, turn)) => under.entry(n).or_default().push((row, turn)),
+            None => rest.push(row),
+        }
+    }
+    if under.is_empty() {
+        return (events, rest);
+    }
+    let mut out = Vec::with_capacity(events.len() + under.len());
+    for (n, ev) in events.into_iter().enumerate() {
+        out.push(ev);
+        out.extend(under.remove(&n).into_iter().flatten().map(|(row, turn)| event(row, turn)));
+    }
+    (out, rest)
+}
+
+/// A call of the built-in web server, with what its own badges say the
+/// guardrail found.
+fn direct_web_event(row: WebCallRowForSession, turn: i32) -> ConversationEvent {
+    let found = badge_guardrail(&row.badges.0, &row.query);
+    web_event(row, turn, found)
 }
 
 /// Place substitution-loop `web_call` rows directly after their intercepted
@@ -4454,6 +4584,55 @@ pub async fn get_tool_definition_blob(
 
 #[cfg(test)]
 mod tests {
+    /// A row goes under the tool call it names, in that call's turn; where
+    /// answers repeat an id, under the last before it; a row that names none
+    /// here is handed back.
+    #[test]
+    fn a_call_is_placed_under_the_tool_call_it_names() {
+        use super::{ConversationEvent, Place, place_by_tool_call};
+        let at = |second: i64| chrono::DateTime::from_timestamp(1_700_000_000 + second, 0).unwrap();
+        let boundary = |turn, second| ConversationEvent::TurnBoundary { turn, timestamp: Some(at(second).to_rfc3339()), metadata: None };
+        let call = |id: &str, turn| ConversationEvent::ToolCall {
+            name: "t".into(),
+            arguments: serde_json::json!({}),
+            id: id.into(),
+            turn,
+            is_new: true,
+            metadata: None,
+            raw: None,
+            risk_level: None,
+            risk_description: None,
+            blocked: None,
+            intercepted: None,
+            modifications: None,
+        };
+        let events = || vec![boundary(1, 0), call("a", 1), call("b", 1), boundary(2, 100), call("a", 2)];
+        // Each placed row becomes a boundary carrying its own number, to be read back.
+        let place = |rows: Vec<(Option<&str>, Option<i64>, i64)>| {
+            let rows = rows.into_iter().map(|(id, turn, n)| (Place { id: id.map(str::to_string), turn: turn.map(at) }, n)).collect();
+            let (out, rest) = place_by_tool_call(events(), rows, |n, turn| ConversationEvent::TurnBoundary {
+                turn,
+                timestamp: Some(format!("row {n}")),
+                metadata: None,
+            });
+            let read: Vec<String> = out
+                .iter()
+                .map(|ev| match ev {
+                    ConversationEvent::ToolCall { id, turn, .. } => format!("{id}{turn}"),
+                    ConversationEvent::TurnBoundary { timestamp: Some(t), turn, .. } if t.starts_with("row") => format!("{t} in {turn}"),
+                    _ => "|".into(),
+                })
+                .collect();
+            (read, rest)
+        };
+        let of_turns = vec![(Some("a"), Some(0), 1), (Some("a"), Some(0), 2), (Some("b"), Some(0), 3), (Some("a"), Some(100), 4)];
+        assert_eq!(place(of_turns).0, ["|", "a1", "row 1 in 1", "row 2 in 1", "b1", "row 3 in 1", "|", "a2", "row 4 in 2"], "a retry follows");
+        assert_eq!(place(vec![(Some("a"), None, 1)]).0, ["|", "a1", "b1", "|", "a2", "row 1 in 2"], "the last of the id");
+        let (read, rest) = place(vec![(None, None, 1), (Some("x"), None, 2), (Some("b"), Some(100), 3)]);
+        assert_eq!(read, ["|", "a1", "b1", "|", "a2"]);
+        assert_eq!(rest, [1, 2, 3], "no id, an unknown one, another turn's");
+    }
+
     use super::*;
 
     /// A stored blob is served so that nothing in it runs on the console's

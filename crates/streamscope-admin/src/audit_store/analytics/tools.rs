@@ -15,7 +15,7 @@ use crate::audit_store::AuditScope;
 use crate::audit_store::tool_activity::ToolCallScan;
 use crate::audit_store::filters::{
     A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder,
-    WEB_AUDIT_JOIN, WEB_AUDIT_WINDOW, window_sql,
+    MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW, WEB_AUDIT_JOIN, WEB_AUDIT_WINDOW, window_sql,
 };
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::sql_pattern::contains_pattern;
@@ -955,6 +955,7 @@ pub(crate) async fn cross_attention(
     let audit_window = window_sql(AUDIT_LOG_WINDOW, 2, 3);
     let web_window = window_sql(WEB_AUDIT_WINDOW, 2, 3);
     let a2a_window = window_sql(A2A_AUDIT_WINDOW, 2, 3);
+    let mcp_window = window_sql(MCP_AUDIT_WINDOW, 2, 3);
     let turn_window = window_sql(&["ct.timestamp"], 2, 3);
     let own_window = window_sql(&["timestamp"], 2, 3);
 
@@ -1023,42 +1024,28 @@ pub(crate) async fn cross_attention(
     })?;
 
     // 2b. Guardrail — rows the inline guardrail wants an operator to look at:
-    //     a finding, or content it could not screen in full. Counts both
-    //     surfaces through the SHARED predicate so the tile matches the
-    //     `has_guardrail` audit filter it links to exactly — every arm that
-    //     filter reads: `llm_audit` rows (content folded back into a model on
-    //     the substitution loop), `web_audit` rows (the direct `/mcp/web`
-    //     observe scan) and `a2a_audit` rows (an agent's flagged reply).
-    //     `blocked` is the enforce-mode (stripped) subset — only the
-    //     substitution path strips, so it stays an LLM-side count. Honors the
-    //     workspace scope (`g`-side, identical across the two joins).
-    let llm_guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("a");
-    let web_guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("w");
-    let a2a_guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("a2");
-    let guardrail_sql = format!(
-        "SELECT \
-            ( \
-                (SELECT COUNT(*) FROM {AUDIT_LOG_JOIN} \
-                 WHERE g.tenant_id = $1 \
-                   {audit_window} \
-                   AND {llm_guardrail}{ws_blocked}) \
-                + \
-                (SELECT COUNT(*) FROM {WEB_AUDIT_JOIN} \
-                 WHERE g.tenant_id = $1 \
-                   {web_window} \
-                   AND {web_guardrail}{ws_blocked}) \
-                + \
-                (SELECT COUNT(*) FROM {A2A_AUDIT_JOIN} \
-                 WHERE g.tenant_id = $1 \
-                   {a2a_window} \
-                   AND {a2a_guardrail}{ws_blocked}) \
-            )::bigint AS total, \
-            (SELECT COUNT(*) FROM {AUDIT_LOG_JOIN} \
-             WHERE g.tenant_id = $1 \
-               {audit_window} \
-               AND a.badges @> '[{{\"code\":\"guardrail\",\"action\":\"block\"}}]'::jsonb{ws_blocked} \
-            )::bigint AS blocked"
-    );
+    //     a finding, or content it could not screen in full. Counts every kind
+    //     of row through the SHARED predicate, so the tile matches the
+    //     `has_guardrail` audit filter it links to exactly. `blocked` is the
+    //     subset whose content was withheld. Honors the workspace scope
+    //     (`g`-side, identical across the joins).
+    let arms = [
+        ("a", AUDIT_LOG_JOIN, &audit_window),
+        ("w", WEB_AUDIT_JOIN, &web_window),
+        ("a2", A2A_AUDIT_JOIN, &a2a_window),
+        ("m", MCP_AUDIT_JOIN, &mcp_window),
+    ]
+    .map(|(alias, join, window)| {
+        format!(
+            "SELECT COUNT(*) AS found, \
+                    COUNT(*) FILTER (WHERE {alias}.badges @> '[{{\"code\":\"guardrail\",\"action\":\"block\"}}]'::jsonb \
+                                        OR {alias}.badges @> '[{{\"code\":\"guardrail_error\",\"withheld\":true}}]'::jsonb) AS blocked \
+               FROM {join} WHERE g.tenant_id = $1 {window} AND {found}{ws_blocked}",
+            found = crate::audit_store::guardrail::guardrail_badge_predicate(alias),
+        )
+    });
+    let guardrail_sql =
+        format!("SELECT SUM(found)::bigint, SUM(blocked)::bigint FROM ({}) arms", arms.join(" UNION ALL "));
     let guardrail: (Option<i64>, Option<i64>) = {
         let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*guardrail_sql)).bind(tenant_id).bind(start).bind(end);
         if let Some(ref ws) = workspace_ids {

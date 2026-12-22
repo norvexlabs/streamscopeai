@@ -604,22 +604,21 @@ async fn emit_guardrail_alarm(
     }
     let noun = alarm.noun();
 
-    // Per-surface counts since the day boundary.
-    let (inbound, web, blocked) =
-        match crate::audit_store::guardrail::detection_counts(db.conn(), tenant_id, day_start, cats).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(tenant_id = %tenant_id, "alert: guardrail detection query failed: {e}");
-                return;
-            }
-        };
-    let total = inbound + web;
+    // Counts since the day boundary.
+    let found = match crate::audit_store::guardrail::detection_counts(db.conn(), tenant_id, day_start, cats).await {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(tenant_id = %tenant_id, "alert: guardrail detection query failed: {e}");
+            return;
+        }
+    };
+    let total = found.requests + found.calls;
     if total == 0 {
         return;
     }
 
-    // Deep-link target: the most-recent flagged request OF THIS CATEGORY across
-    // both surfaces, so the notification focuses the exact audit row (a
+    // Deep-link target: the most-recent flagged row OF THIS CATEGORY of any
+    // kind, so the notification focuses the exact audit row (a
     // `request_id` deep-link bypasses the /audit period window) and the row's
     // category matches the notification's title.
     let target_id: Option<Uuid> =
@@ -629,16 +628,16 @@ async fn emit_guardrail_alarm(
             .flatten();
 
     let dedup_key = format!("{}:{}", alarm.dedup_prefix(), day_start.timestamp());
-    let breakdown = match (inbound > 0, web > 0) {
+    let breakdown = match (found.requests > 0, found.calls > 0) {
         (true, true) => format!(
-            "{total} {noun} detection(s) today ({inbound} inbound prompt, {web} web content)"
+            "{total} {noun} detection(s) today ({} in model requests, {} in tool and agent calls)",
+            found.requests, found.calls
         ),
-        (true, false) => format!("{inbound} inbound {noun} detection(s) today"),
-        (false, true) => format!("{web} {noun} detection(s) in fetched web content today"),
-        (false, false) => return, // unreachable: total > 0 is guaranteed above
+        (true, false) => format!("{total} {noun} detection(s) in model requests today"),
+        (false, _) => format!("{total} {noun} detection(s) in tool and agent calls today"),
     };
-    let summary = if blocked > 0 {
-        format!("{breakdown} ({blocked} stripped). Review the guardrail audit trail.")
+    let summary = if found.blocked > 0 {
+        format!("{breakdown} ({} withheld). Review the guardrail audit trail.", found.blocked)
     } else {
         format!("{breakdown}. Review the guardrail audit trail.")
     };
@@ -651,10 +650,10 @@ async fn emit_guardrail_alarm(
         target_kind: Some("guardrail"),
         target_id,
         payload: serde_json::json!({
-            "inbound": inbound,
-            "web": web,
+            "requests": found.requests,
+            "calls": found.calls,
             "total": total,
-            "blocked": blocked,
+            "blocked": found.blocked,
             "categories": cats,
             "window": "daily",
             "window_start": day_start.to_rfc3339(),

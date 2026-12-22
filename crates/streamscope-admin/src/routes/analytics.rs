@@ -4094,15 +4094,11 @@ pub struct AttentionBlocked {
 
 #[derive(Serialize, ToSchema)]
 pub struct AttentionGuardrail {
-    /// Rows in the window whose badges carry a `guardrail` finding — the inline
-    /// injection guardrail flagged untrusted web content. Spans both surfaces:
-    /// `llm_audit` (content folded back into a model on the substitution loop)
-    /// and `web_audit` (the direct `/mcp/web` observe scan). Counts both observe
-    /// (flag) and enforce (block) verdicts.
+    /// Rows in the window — model requests, and calls to tools and agents —
+    /// where the injection guardrail found something or could not read all of
+    /// the content.
     pub total: i64,
-    /// Subset of `total` whose guardrail badge carries `action: "block"` — the
-    /// enforce-mode stripped subset (observe-mode flags are excluded). Only the
-    /// substitution loop strips, so this is an LLM-side count.
+    /// Those whose content was withheld (enforce).
     pub blocked: i64,
     /// The rows `total` counts, of every kind.
     pub drill_down: DrillDown,

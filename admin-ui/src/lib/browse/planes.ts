@@ -8,12 +8,13 @@
 // is being viewed. Nothing here can widen a member's scope.
 
 import type { paths } from '#lib/generated/api-types.js';
-import type { AuditLogRow, ConversationResponse, CrossSessionIssue, LinkedSessionsResponse, SessionSummary } from '#lib/api-types.js';
+import type { ActivityResponse, ActivityStart, AuditLogRow, ConversationResponse, CrossSessionIssue, LinkedSessionsResponse, SessionSummary } from '#lib/api-types.js';
 import type { components } from '#lib/generated/api-types.js';
 import { adminApi } from '#lib/api-client.js';
 import { portalApi } from '#lib/portal-client.js';
 import { fetchAllPages } from '#lib/api-helpers.js';
 import type { ExportLevel } from '#lib/sessionExport.js';
+import type { ActivityReach } from '#lib/deeplinks.js';
 import { AUDIT_FILTER_KEYS, CONSOLE_ONLY_AUDIT_KEYS, SESSIONS_FILTER_KEYS } from '#lib/deeplinks.js';
 import { PERIOD_FILTER_DEFAULTS, consoleScope, workspaceIdsQuery } from '#lib/scope.svelte.js';
 
@@ -88,10 +89,30 @@ export interface BrowsePlane {
    *  the read failed. They name other users' sessions, so the portal never
    *  reads them: always empty there. */
   issues(id: string): Promise<CrossSessionIssue[] | null>;
+  /** The activity explorer: where a read can start, how long a window it
+   *  answers, and the read. */
+  readonly activity: ActivityPlane;
   /** Whether a teammate filter applies in the current scope: on the portal,
    *  only in a shared-workspace view (the server ignores it on own rows). */
   filtersByUser(scope: Record<string, string>): boolean;
 }
+
+/** One read of the activity explorer. */
+interface ActivityQuery {
+  by: ActivityStart;
+  id: string;
+  start: string;
+  end: string;
+  /** Read around this moment when more requests match than one read returns;
+   *  absent, the newest are kept. */
+  at?: string;
+}
+
+interface ActivityPlane extends ActivityReach {
+  read(q: ActivityQuery, workspaceId: string | undefined): Promise<Answer<ActivityResponse>>;
+}
+
+const HOUR = 3_600_000;
 
 const blank = (v: string | undefined) => (v ? v : undefined);
 const ws = (workspaceId: string | undefined) => (workspaceId ? { workspace_id: workspaceId } : {});
@@ -126,7 +147,9 @@ export const consolePlane: BrowsePlane = {
           ...q,
           user_email: blank(scope.user_email),
           user_id: blank(scope.user_id),
-          ...workspaceIdsQuery(scope.workspace_ids ?? '', consoleScope.workspaces), // workspace-reload-ok: called only from the browse components' usePeriodicLoad loaders
+          // One request named by its id is shown whatever its workspace: the
+          // default leaves the Agent workspace out of the lists.
+          ...(q.request_id && !scope.workspace_ids ? {} : workspaceIdsQuery(scope.workspace_ids ?? '', consoleScope.workspaces)), // workspace-reload-ok: called only from the browse components' usePeriodicLoad loaders
           jti: blank(scope.jti),
           key_id: blank(scope.key_id),
         },
@@ -193,6 +216,11 @@ export const consolePlane: BrowsePlane = {
     });
     return error ? null : (data?.items ?? []);
   },
+  activity: {
+    starts: ['user', 'client', 'key', 'model', 'server', 'tool', 'agent'],
+    maxWindow: 31 * 24 * HOUR,
+    read: (q) => adminApi.GET('/api/v1/admin/activity', { params: { query: { ...q } } }),
+  },
   filtersByUser: () => true,
 };
 
@@ -241,5 +269,13 @@ export const portalPlane: BrowsePlane = {
       params: { path: { request_id: requestId }, query: ws(workspaceId) },
     }),
   issues: async () => [],
+  activity: {
+    starts: ['user'],
+    maxWindow: 24 * HOUR,
+    // The server reads the caller's own requests; it takes another user only in
+    // a workspace that shares with its members.
+    read: ({ by: _by, id, ...q }, workspaceId) =>
+      portalApi.GET('/api/v1/portal/activity', { params: { query: { ...q, ...ws(workspaceId), user_id: workspaceId ? id : undefined } } }),
+  },
   filtersByUser: (scope) => !!scope.workspace_id,
 };
