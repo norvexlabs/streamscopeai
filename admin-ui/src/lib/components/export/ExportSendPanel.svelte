@@ -2,15 +2,16 @@
   /**
    * The sends by hand a session's export profile offers: one line per
    * destination, with what is sent there and how the last send stands. The
-   * session goes as a delivery; a single request is sent in the call itself.
+   * session goes as a delivery, followed until the product took it or it failed;
+   * a single request is sent in the call itself.
    */
-  import { untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
+  import { onDestroy, untrack } from 'svelte';
   import { page } from '$app/state';
   import { thref } from '#lib/tenant.js';
   import { extractError } from '#lib/api-helpers.js';
-  import { formatTimeAgo } from '#lib/formatters.js';
   import { LEVELS } from '#lib/exportRules.js';
-  import { toast } from '#lib/toast.svelte.js';
+  import { LOOK_AGAIN_MS, lookAgain, sendStatus, type Click, type SendStatus } from '#lib/exportSend.js';
   import type { components } from '#lib/generated/api-types.js';
 
   type Offer = components['schemas']['ExportOffer'];
@@ -29,38 +30,67 @@
   let list = $state<Offer[] | null>(null);
   let error = $state('');
   let sending = $state<string | null>(null);
+  /** The sends asked for here, by product. */
+  const clicks = new SvelteMap<string, Click>();
+  /** How the send of a single request ended, by product. */
+  const ended = new SvelteMap<string, SendStatus>();
+  let now = $state(Date.now());
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
 
   async function load(id: string) {
     const { data, error: err } = await offers(id);
-    if (id !== sessionId) return;
-    if (err || !data) error = extractError(err, 'The products could not be read');
-    else list = data.destinations;
+    if (closed || id !== sessionId) return;
+    // A read that fails while a send is followed is only tried again.
+    if (data) {
+      list = data.destinations;
+      error = '';
+    } else if (!list) error = extractError(err, 'The products could not be read');
+    now = Date.now();
+    clearTimeout(timer);
+    if (lookAgain(list ?? [], clicks, now)) timer = setTimeout(() => void load(id), LOOK_AGAIN_MS);
   }
 
   $effect(() => {
     const id = sessionId;
-    untrack(() => void load(id));
+    untrack(() => {
+      list = null;
+      clicks.clear();
+      ended.clear();
+      void load(id);
+    });
+  });
+  onDestroy(() => {
+    closed = true;
+    clearTimeout(timer);
   });
 
   async function sendTo(offer: Offer) {
+    const id = sessionId;
     sending = offer.destination_id;
-    error = '';
+    ended.delete(offer.destination_id);
     const { error: err } = await send(offer.destination_id);
     sending = null;
+    if (closed || id !== sessionId) return;
     if (err) {
-      error = extractError(err, 'It could not be sent');
-      return;
+      ended.set(offer.destination_id, { tone: 'bad', text: extractError(err, 'It could not be sent') });
+    } else if (what === 'request') {
+      ended.set(offer.destination_id, { tone: 'good', text: `${offer.name} received the request` });
+    } else {
+      clicks.set(offer.destination_id, { at: Date.now(), sentBefore: offer.sent_at ?? null });
+      await load(id);
     }
-    toast.success(what === 'session' ? `The session will reach ${offer.name} within a minute` : `${offer.name} received the request`);
-    if (what === 'session') await load(sessionId);
   }
 
-  function stands(o: Offer): string {
-    if (what === 'request' || !o.state) return '';
-    if (o.state === 'waiting') return o.sent_at ? `sent ${formatTimeAgo(o.sent_at)}, and waiting to be sent again` : 'waiting to be sent';
-    if (o.state === 'failed') return 'the last send failed';
-    return `sent ${formatTimeAgo(o.sent_at)}`;
-  }
+  const status = (o: Offer): SendStatus | null =>
+    ended.get(o.destination_id) ?? (what === 'session' ? sendStatus(o, clicks.get(o.destination_id), now) : null);
+
+  const COLOUR: Record<SendStatus['tone'], string> = {
+    plain: 'text-(--text-secondary)',
+    busy: 'text-(--info-text)',
+    good: 'text-(--success)',
+    bad: 'text-(--error)',
+  };
 </script>
 
 <div class="border-t border-(--border) pt-4 space-y-2" data-testid="export-send-panel">
@@ -74,11 +104,17 @@
     </p>
   {:else}
     {#each list ?? [] as o (o.destination_id)}
+      {const s = $derived(status(o))}
       <div class="flex items-center justify-between gap-3 rounded-lg border border-(--border) px-3 py-2">
         <div class="min-w-0">
           <span class="block text-sm text-(--text-primary) truncate">{o.name}</span>
           <span class="block text-xs text-(--text-secondary)">
-            {LEVELS.find((l) => l.value === o.content_level)?.label}{#if stands(o)}&nbsp;· {stands(o)}{/if}
+            {LEVELS.find((l) => l.value === o.content_level)?.label}
+          </span>
+          <span class="block text-xs {COLOUR[s?.tone ?? 'plain']}" role="status" data-testid="export-send-status">
+            {#if s}
+              {s.text}{#if s.follow}. <a href={thref(slug, '/export?tab=deliveries')} class="text-(--accent) hover:underline">See the deliveries</a>{/if}
+            {/if}
           </span>
         </div>
         <button

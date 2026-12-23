@@ -64,6 +64,7 @@ export function latencyCard(input: LatencyInput) {
 
 export type ReliabilityInput = {
   totalRequests: number;
+  /** The requests that failed for good. */
   errorCount: number;
   /** Count of "slow" requests — typically TTFT > 10s on LLM, or any
    *  high-latency-bucketed measure on other pages. Optional. */
@@ -83,7 +84,7 @@ export function reliabilityCard(input: ReliabilityInput) {
     ? (input.errorCount / input.totalRequests) * 100
     : 0;
   const successRate = input.totalRequests > 0 ? 100 - errorRate : 100;
-  const subtitleParts = [`${formatCount(input.errorCount)} errors`];
+  const subtitleParts = [`${formatCount(input.errorCount)} failed for good`];
   if (input.slowCount != null && input.slowLabel) {
     subtitleParts.push(`${formatCount(input.slowCount)} ${input.slowLabel}`);
   }

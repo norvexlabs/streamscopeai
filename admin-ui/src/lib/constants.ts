@@ -34,18 +34,6 @@ export const FINISH_REASONS = [
   { value: 'paused', label: m.browse_finish_paused },
 ];
 
-export const ERROR_CATEGORIES = [
-  { value: 'upstream', label: m.browse_error_upstream },
-  { value: 'auth', label: m.browse_error_auth },
-  { value: 'rate_limit', label: m.browse_error_rate_limit },
-  { value: 'bad_request', label: m.browse_error_bad_request },
-  { value: 'model_not_found', label: m.browse_error_model_not_found },
-  { value: 'internal', label: m.browse_error_internal },
-  { value: 'client_disconnect', label: m.browse_error_client_disconnect },
-  { value: 'timeout', label: m.browse_error_timeout },
-  { value: 'stream_error', label: m.browse_error_stream_error },
-];
-
 /** The A2A 1.0 operations a caller addresses — the audit filter's choices. */
 export const A2A_METHODS = [
   'SendMessage', 'SendStreamingMessage', 'GetTask', 'ListTasks', 'CancelTask',

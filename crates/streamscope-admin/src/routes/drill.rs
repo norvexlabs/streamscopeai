@@ -55,16 +55,16 @@ impl DrillDown {
     pub fn portal_requests(count: i64, filters: PortalRequestsDrill) -> Self {
         DrillDown { count, target: DrillTarget::PortalRequests(filters) }
     }
-    /// The `errors` failed rows among this drill's own: the same list, narrowed
-    /// to them. `None` when there are none, or on a list without that filter.
+    /// The `errors` rows among this drill's own that failed for good
+    /// (`audit_store::failures::FINAL`): the same list, narrowed to them. `None` when there are none, or on a list without that filter.
     pub fn failed(&self, errors: i64) -> Option<Self> {
         if errors <= 0 {
             return None;
         }
-        let any = || Some("_any".to_owned());
+        let lost = || Some(crate::audit_store::failures::FINAL_FILTER.to_owned());
         let target = match self.target.clone() {
-            DrillTarget::Audit(d) => DrillTarget::Audit(Box::new(AuditDrill { error_category: any(), ..*d })),
-            DrillTarget::ToolCalls(d) => DrillTarget::ToolCalls(ToolCallsDrill { error_category: any(), ..d }),
+            DrillTarget::Audit(d) => DrillTarget::Audit(Box::new(AuditDrill { error_category: lost(), ..*d })),
+            DrillTarget::ToolCalls(d) => DrillTarget::ToolCalls(ToolCallsDrill { error_category: lost(), ..d }),
             DrillTarget::Sessions(_) | DrillTarget::PortalRequests(_) => return None,
         };
         Some(DrillDown { count: errors, target })
@@ -230,7 +230,7 @@ pub struct ToolCallsDrill {
     pub resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_id: Option<String>,
-    /// `_any`: the calls that failed.
+    /// `_final`: the calls that failed for good.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_category: Option<String>,
 }
@@ -377,7 +377,7 @@ mod tests {
             tool_id: s("t"),
             resource: s("file:///x"),
             prompt_id: s("p"),
-            error_category: s("_any"),
+            error_category: s("_final"),
             ..scope().tool_calls(ToolCallKind::Mcp)
         };
         assert_every_field_set::<ToolCallsDrill, _>(&drill);
@@ -389,11 +389,11 @@ mod tests {
         let scope = DrillScope::window(DateTime::UNIX_EPOCH, DateTime::UNIX_EPOCH);
         let calls = DrillDown::audit(9, AuditDrill { kind: Some(AuditKind::Web), ..scope.audit() });
         let failed = calls.failed(2).expect("two failed");
-        let expected = AuditDrill { kind: Some(AuditKind::Web), error_category: Some("_any".to_owned()), ..scope.audit() };
+        let expected = AuditDrill { kind: Some(AuditKind::Web), error_category: Some("_final".to_owned()), ..scope.audit() };
         assert_eq!(failed, DrillDown::audit(2, expected));
 
         let tools = DrillDown::tool_calls(9, scope.tool_calls(ToolCallKind::Mcp));
-        let expected = ToolCallsDrill { error_category: Some("_any".to_owned()), ..scope.tool_calls(ToolCallKind::Mcp) };
+        let expected = ToolCallsDrill { error_category: Some("_final".to_owned()), ..scope.tool_calls(ToolCallKind::Mcp) };
         assert_eq!(tools.failed(1), Some(DrillDown::tool_calls(1, expected)));
 
         assert_eq!(calls.failed(0), None);

@@ -149,7 +149,7 @@
   // shown for this one's, while the last minutes stay.
   const historyView = useLoadView(() => history.loading ?? false);
   const grain = $derived(hourly ? bucketHours : 'day');
-  const bucketTick = (d: Date) => formatBucketTick(d, hourly);
+  const bucketTick = (d: Date) => formatBucketTick(d, hourly, bucketHours);
   const bucketTooltip = (d: Date) => formatBucketTooltip(d, hourly, bucketHours);
 </script>
 

@@ -669,6 +669,7 @@ mod tests {
                     streamscope_core::proxy::response_cache::ResponseCache::new(1024, 4),
                 ),
                 audit_task_tracker: tokio_util::task::TaskTracker::new(),
+            late_rows: Default::default(),
                 config_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 app_door: streamscope_core::proxy::app_door::AppDoor::new(std::sync::Arc::new(crate::admission::AdminService::new())),
                 dispatch_gate: std::sync::Arc::new(

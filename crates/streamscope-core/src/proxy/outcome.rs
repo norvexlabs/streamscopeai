@@ -22,6 +22,7 @@
 //! `unclassified` from 400 up: a refusal path that reports nothing shows as a
 //! gap, not as a guess.
 
+use crate::audit::ErrorCategory;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
@@ -216,26 +217,49 @@ impl Reason {
         }
     }
 
-    /// What a finalized LLM audit record's `error_category` says the request
-    /// ended on (`assemble_audit_record`'s vocabulary for a forwarded request).
-    pub fn of_llm_category(category: Option<&str>) -> Self {
+    /// What a finalized LLM audit record's category says the request ended on.
+    pub fn of_llm_category(category: Option<ErrorCategory>) -> Self {
+        use ErrorCategory as C;
+        let Some(category) = category else { return Self::Ok };
         match category {
-            None => Self::Ok,
-            Some("client_disconnect") => Self::ClientCancelled,
+            C::ClientDisconnect | C::Cancelled => Self::ClientCancelled,
             // The upstream stopped sending mid-stream for longer than the
             // stream's idle timeout.
-            Some("timeout") => Self::UpstreamTimeout,
-            Some("upstream" | "upstream_truncated" | "stream_error") => Self::UpstreamError,
-            Some("auth") => Self::Auth,
-            Some("rate_limit") => Self::RateLimit,
-            Some("budget_exceeded") => Self::BudgetExceeded,
-            Some("bad_request") => Self::BadRequest,
-            Some("model_not_found") => Self::ModelNotFound,
-            Some("policy") => Self::PolicyBlock,
-            Some("guardrail_unavailable") => Self::GuardrailUnavailable,
-            Some("egress_refused") => Self::EgressRefused,
-            Some("internal") => Self::Internal,
-            Some(_) => Self::Unclassified,
+            C::Timeout => Self::UpstreamTimeout,
+            C::Upstream | C::UpstreamTruncated | C::StreamError => Self::UpstreamError,
+            C::Auth => Self::Auth,
+            C::RateLimit => Self::RateLimit,
+            C::BudgetExceeded => Self::BudgetExceeded,
+            // The row's `gate_refusal` says which way capacity ran out.
+            C::Capacity => Self::GatewaySaturated,
+            C::BadRequest => Self::BadRequest,
+            C::ModelNotFound => Self::ModelNotFound,
+            C::Policy => Self::PolicyBlock,
+            C::GuardrailUnavailable => Self::GuardrailUnavailable,
+            C::EgressRefused => Self::EgressRefused,
+            C::Internal => Self::Internal,
+            // Of a web, MCP or A2A row alone.
+            C::PolicyBlocked
+            | C::SsrfRefused
+            | C::SchemeRefused
+            | C::UrlFilterDenied
+            | C::MaxUsesExceeded
+            | C::FetchMemoryBusy
+            | C::FetchMemoryExceeded
+            | C::InvalidArguments
+            | C::InvalidUrl
+            | C::ToolError
+            | C::Oversized
+            | C::UnsupportedContentType
+            | C::BotChallenge
+            | C::UpstreamError
+            | C::RateLimited
+            | C::TransportError
+            | C::RpcError
+            | C::InterceptFailed
+            | C::ConfigMissing
+            | C::ConfigInvalid
+            | C::InternalError => Self::Unclassified,
         }
     }
 

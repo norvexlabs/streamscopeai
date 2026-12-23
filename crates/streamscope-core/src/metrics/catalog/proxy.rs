@@ -156,7 +156,7 @@ pub const PROXY_GUARDRAIL_SCAN_SECONDS: Family = Family {
     name: "streamscope_proxy_guardrail_scan_seconds",
     kind: Kind::Histogram,
     unit: "seconds",
-    help: "Time a model request was held while the prompt-injection classifier read its new messages, before it was forwarded, by whether the classifier read all it was sent. Not part of proxy_overhead_seconds.",
+    help: "Time the prompt-injection classifier took to read a model request's new messages, by whether it read all it was sent. Only a profile in Enforce holds the request for it. Not part of proxy_overhead_seconds.",
     labels: &[Label { name: "outcome", values: &GUARDRAIL_SCAN_OUTCOMES }],
     category: RequestLifecycle,
     canonical: "gateway-specific",

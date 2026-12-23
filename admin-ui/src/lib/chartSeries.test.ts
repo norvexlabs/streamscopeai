@@ -50,6 +50,15 @@ describe('bucketTicks', () => {
     expect(bucketTicks(hours(24), true, 8).map((d) => d.getHours())).toEqual([0, 3, 6, 9, 12, 15, 18, 21]);
     expect(bucketTicks(hours(48, 5), true, 5).map((d) => d.getHours())).toEqual([12, 0, 12, 0]);
   });
+  it('steps quarters by the hour, and wide buckets that start off the local hour by the day', () => {
+    const every = (n: number, minutes: number, from: number) =>
+      Array.from({ length: n }, (_, i) => new Date(2026, 11, 14, from, i * minutes));
+    expect(bucketTicks(every(96, 15, 0), true, 8).map((d) => [d.getHours(), d.getMinutes()])).toEqual(
+      [0, 3, 6, 9, 12, 15, 18, 21].map((h) => [h, 0]),
+    );
+    // Seven days in 2 h buckets, seen from an hour east of UTC.
+    expect(bucketTicks(every(84, 120, 1), true, 8).map((d) => d.getHours())).toEqual([1, 1, 1, 1, 1, 1, 1]);
+  });
   it('counts days back from the last one', () => {
     const days = Array.from({ length: 30 }, (_, i) => new Date(2026, 10, 1 + i));
     expect(bucketTicks(days, false, 6).map((d) => d.getDate())).toEqual([5, 10, 15, 20, 25, 30]);

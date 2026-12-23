@@ -92,6 +92,19 @@ pub enum AuditKind {
     All,
 }
 
+impl AuditKind {
+    /// The rows' `gateway_audit.kind`, `None` for every kind.
+    pub(crate) const fn gateway_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Llm => Some("llm"),
+            Self::Mcp => Some("mcp"),
+            Self::Web => Some("web"),
+            Self::A2a => Some("a2a"),
+            Self::All => None,
+        }
+    }
+}
+
 #[derive(Deserialize, IntoParams, Default)]
 #[into_params(parameter_in = Query)]
 #[allow(dead_code)] // Fields read via Deserialize + query builder
@@ -120,8 +133,10 @@ pub struct AuditQuery {
     /// is counted with them in the usage breakdown, and not listed here).
     pub app: Option<String>,
     pub finish_reason: Option<String>,
-    /// One category, `_any` (every failed request) or `_none` (every request
-    /// that did not fail).
+    /// One category, `_any` (every failed request), `_final` (those that failed for
+    /// good: not stopped by the client, and nothing served after), `_none` (every request
+    /// that did not fail), or what became of a failed request: `_failed`,
+    /// `_refused`, `_invalid`, `_tool`, `_retried`, `_stopped`.
     pub error_category: Option<String>,
     /// LLM-side media: `_any` (any media call or chat media), a category —
     /// `image`, `audio`, `video` (the endpoint's calls and the chat requests
@@ -503,6 +518,8 @@ pub struct AuditLogEntry {
     pub catchall_method: Option<String>,
     pub status_code: Option<i16>,
     pub error_category: Option<String>,
+    /// What became of the request; `null` when it did not fail.
+    pub failure_class: Option<crate::audit_store::failures::FailureClass>,
     pub error_detail: Option<String>,
     /// On a limit refusal: which limit refused it — `organisation`,
     /// `workspace`, `member` or `key`. The UI explains a refusal from this.
@@ -788,6 +805,8 @@ pub struct McpAuditLogEntry {
     pub resource_uri: Option<String>,
     /// HTTP status from `gateway_audit.status_code` (SMALLINT → `i16`).
     pub status_code: Option<i16>,
+    /// Why the call failed, from the one list every row uses.
+    pub error_category: Option<String>,
     /// JSON-RPC `-32xxx` code from `mcp_audit.error_code` (INT → `i32`).
     pub error_code: Option<i32>,
     pub error_message: Option<String>,
@@ -1663,15 +1682,15 @@ pub async fn get_trace_impl(
         }
 
         // The MCP calls that carried out this answer's tool calls, each under
-        // its own, where the client stated the call's id. The ids come from the
-        // answer, not from the events: those hold the history's calls too.
+        // its own. The ids come from the answer, not from the events: those hold
+        // the history's calls too.
         let asked = given_ids(t_response_tool_calls.as_ref());
         if !asked.is_empty() {
             let calls = calls_of_answer(&mut *conn, (t_request_id, t_timestamp), &asked, scope).await.unwrap_or_else(|e| {
                 tracing::warn!("get_trace mcp fetch: {e}");
                 Vec::new()
             });
-            let calls = calls.into_iter().map(|c| (Place { id: c.tool_use_id.clone(), turn: None }, c)).collect();
+            let calls = calls.into_iter().map(|(id, c)| (Place { id: Some(id), turn: None }, c)).collect();
             evts = place_by_tool_call(evts, calls, mcp_call_event).0;
         }
         Some(evts)
@@ -3513,11 +3532,10 @@ pub async fn get_session_conversation_impl(
     });
 
     // A client session id can hold several conversations (a sub-agent's under
-    // its parent's), and a client may name none at all. So a call that states
-    // the id of the tool call it carries out goes by the answer that gave that
-    // id: with this conversation's, whatever client session it came under, and
-    // never with another's. A session with no turn is every call under its id,
-    // whoever asked for them.
+    // its parent's), and a client may name none at all. So a call goes by the
+    // answer that asked for it (`asking::answers_of`): with this conversation's,
+    // whatever client session it came under, and never with another's. A session
+    // with no turn is every call under its id, whoever asked for them.
     let turn_of: std::collections::HashMap<Uuid, chrono::DateTime<chrono::Utc>> =
         rows.iter().map(|r| (r.request_id, r.timestamp)).collect();
     let mut mcp_rows: Vec<(Place, McpCallRowForSession)> = match session_identity.user_id.filter(|_| !rows.is_empty()) {
@@ -3525,12 +3543,17 @@ pub async fn get_session_conversation_impl(
         Some(user) => {
             let correlated: HashSet<Uuid> = mcp_rows.iter().map(|m| m.request_id).collect();
             let ids: Vec<String> = rows.iter().flat_map(|r| given_ids(r.response_tool_calls.as_ref())).collect();
-            let mut calls = mcp_rows;
-            let stating = asking::calls_stating(&mut *conn, user, &ids, &span).await.unwrap_or_else(|e| {
-                tracing::warn!("session conversation calls by id: {e}");
+            let answering: Vec<_> = rows.iter().filter(|r| r.response_tool_calls.is_some()).map(|r| (r.request_id, r.timestamp)).collect();
+            let arguments = asking::asked_calls(&mut *conn, &answering).await.map(argument_hashes).unwrap_or_else(|e| {
+                tracing::warn!("session conversation arguments asked for: {e}");
                 Vec::new()
             });
-            calls.extend(stating.into_iter().filter(|m| !correlated.contains(&m.request_id)));
+            let mut calls = mcp_rows;
+            let asked = asking::calls_asked(&mut *conn, user, &ids, &arguments, &span).await.unwrap_or_else(|e| {
+                tracing::warn!("session conversation calls asked for: {e}");
+                Vec::new()
+            });
+            calls.extend(asked.into_iter().filter(|m| !correlated.contains(&m.request_id)));
             let answers = asking::answers_of(&mut *conn, user, &calls, rows.iter().flat_map(asking::answers_in).collect()).await.unwrap_or_else(|e| {
                 tracing::warn!("session conversation answers of calls: {e}");
                 Default::default()
@@ -3540,7 +3563,7 @@ pub async fn get_session_conversation_impl(
                 .filter_map(|m| match answers.get(&m.request_id) {
                     Some(answer) => {
                         let turn = turn_of.get(&answer.request_id)?;
-                        Some((Place { id: m.tool_use_id.clone(), turn: Some(*turn) }, m))
+                        Some((Place { id: Some(answer.id.clone()).filter(|id| !id.is_empty()), turn: Some(*turn) }, m))
                     }
                     None => correlated.contains(&m.request_id).then(|| (Place::default(), m)),
                 })
@@ -3584,9 +3607,9 @@ pub async fn get_session_conversation_impl(
     let events = interleave_media_calls(events, media_rows);
 
     if !mcp_rows.is_empty() || !web_rows.is_empty() || !a2a_rows.is_empty() {
-        // A row that names the tool call it carries out goes under that call: a
-        // substitution web row under its intercepted one, an MCP row under the one
-        // whose id its client states. The others interleave by timestamp.
+        // A row whose tool call is known goes under it: a substitution web row
+        // under its intercepted one, an MCP row under the one that asked for it.
+        // The others interleave by timestamp.
         let (sub_web, direct_web): (Vec<_>, Vec<_>) = web_rows
             .into_iter()
             .partition(|w| w.surface == "substitution");
@@ -3891,24 +3914,36 @@ fn given_ids(calls: Option<&serde_json::Value>) -> Vec<String> {
     calls.filter_map(|call| call.get("id")?.as_str()).filter(|id| !id.is_empty()).map(str::to_string).collect()
 }
 
+/// The hashes of the arguments of every call in `asked`.
+fn argument_hashes(asked: std::collections::HashMap<Uuid, Vec<asking::AskedCall>>) -> Vec<String> {
+    asked.into_values().flatten().map(|call| call.arguments).collect()
+}
+
 /// The MCP calls that carried out the tool calls `answer` (its request id and
-/// time) gave under `ids`, oldest first: every one of an id, a retry included.
+/// time) gave under `ids`, oldest first, each with the id of its own: every one
+/// of an id, a retry included.
 async fn calls_of_answer(
     conn: &mut Scoped,
     answer: (Uuid, chrono::DateTime<chrono::Utc>),
     ids: &[String],
     scope: &AuditScope,
-) -> sqlx::Result<Vec<McpCallRowForSession>> {
+) -> sqlx::Result<Vec<(String, McpCallRowForSession)>> {
     let Some((maker, latency_ms)) = asking::maker_of(&mut *conn, answer.0, answer.1).await? else {
         return Ok(Vec::new());
     };
     let (user, workspaces) = scope.calls_view();
     let since = asking::began(answer.1, latency_ms) - asking::CLOCK_MARGIN;
     let span = timeline::CallScope { since, until: answer.1 + asking::TOOL_RUNS, user, workspaces };
-    let mut calls = asking::calls_stating(&mut *conn, maker, ids, &span).await?;
-    let answers = asking::answers_of(&mut *conn, maker, &calls, Vec::new()).await?;
-    calls.retain(|c| answers.get(&c.request_id).is_some_and(|a| a.request_id == answer.0));
-    Ok(calls)
+    let arguments = argument_hashes(asking::asked_calls(&mut *conn, &[answer]).await?);
+    let calls = asking::calls_asked(&mut *conn, maker, ids, &arguments, &span).await?;
+    let mut answers = asking::answers_of(&mut *conn, maker, &calls, Vec::new()).await?;
+    Ok(calls
+        .into_iter()
+        .filter_map(|c| {
+            let asked = answers.remove(&c.request_id).filter(|a| a.request_id == answer.0)?;
+            Some((asked.id, c))
+        })
+        .collect())
 }
 
 /// The tool call an MCP row carries out.

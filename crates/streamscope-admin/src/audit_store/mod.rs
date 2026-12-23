@@ -27,7 +27,9 @@ pub(crate) mod activity;
 pub(crate) mod analytics;
 pub(crate) mod asking;
 pub(crate) mod exports;
+pub(crate) mod failures;
 pub(crate) mod filters;
+pub(crate) mod grain;
 pub(crate) mod guardrail;
 pub(crate) mod logs;
 pub(crate) mod ownership;
@@ -42,3 +44,14 @@ pub(crate) mod trace;
 pub(crate) mod usage;
 
 pub(crate) use scope::AuditScope;
+
+use crate::db::tenant::{Scoped, TenantTx};
+
+/// A transaction whose statements are not compiled (`jit = off`), for a read
+/// that probes other facts once per row: the probes put its estimated cost past
+/// `jit_above_cost`, and compiling them takes longer than running them.
+pub(crate) async fn begin_without_jit(conn: &mut Scoped) -> sqlx::Result<TenantTx<'_>> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
+    Ok(tx)
+}

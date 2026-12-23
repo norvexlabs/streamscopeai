@@ -1214,7 +1214,7 @@ fn gemini_declaration(d: &Value) -> Option<DomainToolSummary> {
         name: d.get("name").and_then(|s| s.as_str())?.to_string(),
         description: d.get("description").and_then(|s| s.as_str()).map(String::from),
         server_type: None,
-        parameters: d.get("parameters").cloned(),
+        parameters: d.get("parameters").or_else(|| d.get(PARAMETERS_JSON_SCHEMA)).cloned(),
     })
 }
 
@@ -1231,8 +1231,10 @@ pub struct DomainTool {
     /// shape, so a stray value here on a tool from another protocol can never
     /// leak Responses-only fields onto a different target.
     pub original_type: Option<String>,
-    /// Original extra fields for non-function Responses API tools. Same
-    /// `source_protocol` gate as `original_type`.
+    /// Original extra fields for non-function Responses API tools, with the
+    /// same `source_protocol` gate as `original_type`; and a Gemini function's
+    /// other members ([`gemini_members`]), read through
+    /// [`Self::gemini_members`].
     pub original_extra: Option<BTreeMap<String, Value>>,
     /// Protocol the tool was lifted from. `None` for tools synthesized in
     /// tests, transforms, or other non-translator code paths. Mirrors the
@@ -1433,6 +1435,12 @@ impl DomainTool {
             (None, Some(SourceProtocol::OpenAiResponses)) => None,
             (None, _) => Some(false),
         }
+    }
+
+    /// What a Gemini client declared of this function that the domain does not
+    /// model ([`gemini_members`]).
+    fn gemini_members(&self) -> Option<&BTreeMap<String, Value>> {
+        self.original_extra.as_ref().filter(|_| self.source_protocol == Some(SourceProtocol::Gemini))
     }
 
     /// How the audit row names this tool when a target cannot declare it.
@@ -4802,6 +4810,21 @@ const GEMINI_SCHEMA_KEYS: &[&str] = &[
     "default", "items", "minimum", "maximum",
 ];
 
+/// The member a Gemini function states its parameters in as JSON Schema.
+const PARAMETERS_JSON_SCHEMA: &str = "parametersJsonSchema";
+
+/// What a Gemini function declares that [`DomainTool`] has no field for, for
+/// Gemini's own walk to state again: its other members, and
+/// [`PARAMETERS_JSON_SCHEMA`] when its schema is there — a mark alone, the
+/// schema being the tool's `parameters`.
+fn gemini_members(declared: &super::gemini::GeminiFunctionDecl) -> Option<BTreeMap<String, Value>> {
+    let mut members = declared.extra.clone();
+    if declared.parameters.is_none() && declared.parameters_json_schema.is_some() {
+        members.insert(PARAMETERS_JSON_SCHEMA.to_string(), Value::Null);
+    }
+    (!members.is_empty()).then_some(members)
+}
+
 /// Sanitize a JSON-Schema tool `parameters` blob into the restricted subset
 /// Gemini's `function_declarations` accept. Clients (and the introspection
 /// agent) author schemas in the full OpenAI/JSON-Schema dialect; Gemini's
@@ -6434,6 +6457,14 @@ impl DomainRequest {
                     .filter(|t| t.strict == Some(true))
                     .map(|t| format!("strict schema for tool {}", t.name)),
             );
+        }
+        // What a Gemini function declares beside its parameters (its answer's
+        // schema) has no place in another protocol's function.
+        if target != ApiVersion::GoogleGemini {
+            out.extend(self.offered_tools(target).flat_map(|t| {
+                let members = t.gemini_members().into_iter().flat_map(BTreeMap::keys);
+                members.filter(|m| *m != PARAMETERS_JSON_SCHEMA).map(|m| format!("{m} of tool {}", t.name))
+            }));
         }
         // The client's parameters the domain does not model reach no other
         // protocol's walk (the `gemini_*` knobs Gemini's walk restores are a
@@ -8256,11 +8287,11 @@ impl DomainRequest {
                         .map(|f| DomainTool {
                             name: f.name.clone(),
                             description: f.description.clone(),
-                            parameters: f.parameters.clone(),
+                            parameters: f.schema().cloned(),
                             cache_control: None,
                             server_type: None,
                             original_type: None,
-                            original_extra: None,
+                            original_extra: gemini_members(f),
                             source_protocol: Some(SourceProtocol::Gemini),
                             freeform: None,
                             strict: None,
@@ -8558,15 +8589,23 @@ impl DomainRequest {
                 function_declarations: Some(
                     tools
                         .into_iter()
-                        .map(|t| GeminiFunctionDecl {
-                            name: t.name.clone(),
-                            description: t.description.clone(),
+                        .map(|t| {
+                            // A Gemini client's own members come back, its JSON
+                            // Schema in the member it was in.
+                            let mut extra = t.gemini_members().cloned().unwrap_or_default();
+                            let json_schema = extra.remove(PARAMETERS_JSON_SCHEMA).is_some();
                             // Clients (and the introspection agent) author tool
                             // schemas in the full OpenAI/JSON-Schema dialect;
-                            // Gemini's `function_declarations` accept only a
-                            // restricted OpenAPI subset and 400 on anything else
-                            // ("Invalid JSON payload … Unknown name").
-                            parameters: t.parameters.as_ref().map(sanitize_gemini_schema),
+                            // `parameters` accepts only a restricted OpenAPI
+                            // subset and 400s on anything else ("Invalid JSON
+                            // payload … Unknown name").
+                            GeminiFunctionDecl {
+                                name: t.name.clone(),
+                                description: t.description.clone(),
+                                parameters: t.parameters.as_ref().filter(|_| !json_schema).map(sanitize_gemini_schema),
+                                parameters_json_schema: t.parameters.clone().filter(|_| json_schema),
+                                extra,
+                            }
                         })
                         .collect(),
                 ),
@@ -15479,6 +15518,75 @@ mod tests {
     /// A Gemini `Tool` object lists every one of its function declarations and
     /// names each hosted tool it carries — the catalog a turn's panel shows is
     /// the one the model was offered, never its first function alone.
+    /// A Gemini request declaring one function by its JSON Schema, with every
+    /// other member `FunctionDeclaration` has.
+    fn gemini_with_a_json_schema() -> (ApiRequest, Value) {
+        let declared = serde_json::json!({
+            "name": "find_order",
+            "description": "Finds an order.",
+            "parametersJsonSchema": {
+                "type": "object",
+                "properties": {"id": {"$ref": "#/$defs/id"}},
+                "required": ["id"],
+                "additionalProperties": false,
+                "$defs": {"id": {"type": ["string", "null"]}},
+            },
+            "responseJsonSchema": {"type": "object", "properties": {"total": {"type": "number"}}},
+            "behavior": "BLOCKING",
+        });
+        let body = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "where is order 7?"}]}],
+            "tools": [{"functionDeclarations": [declared.clone()]}],
+        });
+        (ApiRequest::parse(ApiVersion::GoogleGemini, &Bytes::from(serde_json::to_vec(&body).unwrap())).unwrap(), declared)
+    }
+
+    #[test]
+    fn a_gemini_functions_json_schema_reaches_gemini_as_it_was_sent() {
+        let (request, declared) = gemini_with_a_json_schema();
+        let sent = |body: Value| body["tools"][0]["functionDeclarations"][0].clone();
+        // Forwarded as parsed, and rendered from the domain. The two parameter
+        // members exclude each other: `parameters` stays away.
+        assert_eq!(sent(serde_json::from_slice(&request.serialize().unwrap()).unwrap()), declared);
+        let domain = DomainRequest::from_api_request(&request);
+        assert_eq!(sent(serde_json::to_value(domain.to_gemini()).unwrap()), declared);
+        assert!(domain.not_carried_to(ApiVersion::GoogleGemini, "m", true).is_empty());
+        // The snake_case spelling is the same member.
+        let snake: GeminiFunctionDecl =
+            serde_json::from_value(serde_json::json!({"name": "f", "parameters_json_schema": {"type": "object"}})).unwrap();
+        assert_eq!(serde_json::to_value(&snake).unwrap(), serde_json::json!({"name": "f", "parametersJsonSchema": {"type": "object"}}));
+        // Control: `parameters` stays `parameters`.
+        let plain: GeminiFunctionDecl =
+            serde_json::from_value(serde_json::json!({"name": "f", "parameters": {"type": "object"}})).unwrap();
+        assert_eq!(serde_json::to_value(&plain).unwrap(), serde_json::json!({"name": "f", "parameters": {"type": "object"}}));
+    }
+
+    #[test]
+    fn a_gemini_functions_json_schema_reaches_every_other_protocol() {
+        let (request, declared) = gemini_with_a_json_schema();
+        let domain = DomainRequest::from_api_request(&request);
+        let schema = &declared["parametersJsonSchema"];
+        let chat = serde_json::to_value(domain.to_chat_completions()).unwrap();
+        assert_eq!(&chat["tools"][0]["function"]["parameters"], schema);
+        let responses = serde_json::to_value(domain.to_responses()).unwrap();
+        assert_eq!(&responses["tools"][0]["parameters"], schema);
+        let anthropic = serde_json::to_value(domain.to_anthropic()).unwrap();
+        assert_eq!(&anthropic["tools"][0]["input_schema"], schema);
+        // What has no place there is named, and is not on the wire.
+        for (target, wire) in
+            [(ApiVersion::ChatCompletions, &chat), (ApiVersion::Responses, &responses), (ApiVersion::AnthropicMessages, &anthropic)]
+        {
+            assert_eq!(
+                domain.not_carried_to(target, "m", true),
+                ["behavior of tool find_order", "responseJsonSchema of tool find_order"],
+            );
+            let tool = wire["tools"][0].to_string();
+            assert!(!tool.contains("responseJsonSchema") && !tool.contains("parametersJsonSchema"), "{tool}");
+        }
+        // The audit row shows the same schema.
+        assert_eq!(gemini_declaration(&declared).unwrap().parameters.as_ref(), Some(schema));
+    }
+
     #[test]
     fn every_gemini_declaration_and_hosted_tool_is_listed() {
         let tools = serde_json::json!([

@@ -1530,7 +1530,7 @@ zabbix_export:
           delay: "0"
           value_type: "FLOAT"
           units: "/s"
-          description: "Time a model request was held while the prompt-injection classifier read its new messages, before it was forwarded, by whether the classifier read all it was sent. Not part of proxy_overhead_seconds."
+          description: "Time the prompt-injection classifier took to read a model request's new messages, by whether it read all it was sent. Only a profile in Enforce holds the request for it. Not part of proxy_overhead_seconds."
           preprocessing:
             - type: "PROMETHEUS_PATTERN"
               parameters:
@@ -1554,7 +1554,7 @@ zabbix_export:
           delay: "0"
           value_type: "FLOAT"
           units: "/s"
-          description: "Time a model request was held while the prompt-injection classifier read its new messages, before it was forwarded, by whether the classifier read all it was sent. Not part of proxy_overhead_seconds."
+          description: "Time the prompt-injection classifier took to read a model request's new messages, by whether it read all it was sent. Only a profile in Enforce holds the request for it. Not part of proxy_overhead_seconds."
           preprocessing:
             - type: "PROMETHEUS_PATTERN"
               parameters:
@@ -5091,7 +5091,7 @@ zabbix_export:
               value_type: "FLOAT"
               units: "s"
               params: "bucket_percentile(//streamscope.proxy.guardrail_scan_seconds.bucket[*],{$STREAMSCOPE.PERCENTILE.WINDOW},50)"
-              description: "The 50th percentile over {$STREAMSCOPE.PERCENTILE.WINDOW}. Time a model request was held while the prompt-injection classifier read its new messages, before it was forwarded, by whether the classifier read all it was sent. Not part of proxy_overhead_seconds."
+              description: "The 50th percentile over {$STREAMSCOPE.PERCENTILE.WINDOW}. Time the prompt-injection classifier took to read a model request's new messages, by whether it read all it was sent. Only a profile in Enforce holds the request for it. Not part of proxy_overhead_seconds."
               preprocessing:
                 - type: "IN_RANGE"
                   parameters:
@@ -5110,7 +5110,7 @@ zabbix_export:
               value_type: "FLOAT"
               units: "s"
               params: "bucket_percentile(//streamscope.proxy.guardrail_scan_seconds.bucket[*],{$STREAMSCOPE.PERCENTILE.WINDOW},95)"
-              description: "The 95th percentile over {$STREAMSCOPE.PERCENTILE.WINDOW}. Time a model request was held while the prompt-injection classifier read its new messages, before it was forwarded, by whether the classifier read all it was sent. Not part of proxy_overhead_seconds."
+              description: "The 95th percentile over {$STREAMSCOPE.PERCENTILE.WINDOW}. Time the prompt-injection classifier took to read a model request's new messages, by whether it read all it was sent. Only a profile in Enforce holds the request for it. Not part of proxy_overhead_seconds."
               preprocessing:
                 - type: "IN_RANGE"
                   parameters:
@@ -5129,7 +5129,7 @@ zabbix_export:
               value_type: "FLOAT"
               units: "s"
               params: "bucket_percentile(//streamscope.proxy.guardrail_scan_seconds.bucket[*],{$STREAMSCOPE.PERCENTILE.WINDOW},99)"
-              description: "The 99th percentile over {$STREAMSCOPE.PERCENTILE.WINDOW}. Time a model request was held while the prompt-injection classifier read its new messages, before it was forwarded, by whether the classifier read all it was sent. Not part of proxy_overhead_seconds."
+              description: "The 99th percentile over {$STREAMSCOPE.PERCENTILE.WINDOW}. Time the prompt-injection classifier took to read a model request's new messages, by whether it read all it was sent. Only a profile in Enforce holds the request for it. Not part of proxy_overhead_seconds."
               preprocessing:
                 - type: "IN_RANGE"
                   parameters:

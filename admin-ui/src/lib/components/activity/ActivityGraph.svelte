@@ -47,7 +47,7 @@
   const ny = (n: GraphNode) => n.row * (H + GAP) + ((graph.rows - inColumn[n.col]) * (H + GAP)) / 2;
   const byId = $derived(new Map(graph.nodes.map((n) => [n.id, n])));
   const top = $derived(Math.max(1, ...graph.links.map((l) => l.count)));
-  const thick = (n: number) => (n ? 1 + 9 * Math.sqrt(n / top) : 1);
+  const thick = (n: number) => (n ? 1 + 5 * Math.sqrt(n / top) : 1);
   const curve = linkHorizontal<{ s: [number, number]; t: [number, number] }, [number, number]>().source((d) => d.s).target((d) => d.t);
 
   const color = (n: GraphNode) => (n.folded ? 'var(--text-tertiary)' : n.kind ? kindOf(n.kind).color : n.value === null ? 'var(--text-tertiary)' : COLUMNS[n.column].color);

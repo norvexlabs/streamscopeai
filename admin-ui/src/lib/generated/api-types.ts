@@ -6610,7 +6610,7 @@ export interface components {
             contexts: number;
             /**
              * Format: int64
-             * @description Calls that failed: the rows the audit's `error_category=_any` lists.
+             * @description Calls that failed for good: the rows the audit's `error_category=_final` lists.
              */
             errors: number;
             errors_drill_down?: components["schemas"]["DrillDown"] | null;
@@ -6801,7 +6801,9 @@ export interface components {
             cost: number;
             cost_currency?: string | null;
             error?: string | null;
+            /** @description It failed for good, as the dashboards count an error. */
             failed: boolean;
+            failure_class?: components["schemas"]["FailureClass"] | null;
             finish_reason?: string | null;
             /** Format: uuid */
             key_id?: string | null;
@@ -7111,7 +7113,10 @@ export interface components {
             /** Format: int64 */
             completion_tokens: number;
             enabled: boolean;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Its calls that failed for good.
+             */
             errors: number;
             /** Format: int64 */
             interval_secs: number;
@@ -7720,7 +7725,10 @@ export interface components {
              *     when there are no errors. Surfaces as the tile's subtitle.
              */
             top_error_category?: string | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Requests that failed for good, of every kind.
+             */
             total: number;
         };
         AttentionExpiring: {
@@ -8252,6 +8260,7 @@ export interface components {
             endpoint_url?: string | null;
             error_category?: string | null;
             error_detail?: string | null;
+            failure_class?: components["schemas"]["FailureClass"] | null;
             finish_reason: string;
             /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error", "paused" */
             finish_reason_display: string;
@@ -8442,6 +8451,7 @@ export interface components {
             endpoint_url?: string | null;
             error_category?: string | null;
             error_detail?: string | null;
+            failure_class?: components["schemas"]["FailureClass"] | null;
             finish_reason: string;
             /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error", "paused" */
             finish_reason_display: string;
@@ -8559,6 +8569,8 @@ export interface components {
              *     is `NOT NULL DEFAULT '[]'` so this is always present.
              */
             badges: components["schemas"]["AuditBadge"][];
+            /** @description Why the call failed, from the one list every row uses. */
+            error_category?: string | null;
             /**
              * Format: int32
              * @description JSON-RPC `-32xxx` code from `mcp_audit.error_code` (INT → `i32`).
@@ -9305,7 +9317,10 @@ export interface components {
             /** Format: int64 */
             completion_tokens: number;
             drill_down?: components["schemas"]["DrillDown"] | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Requests that failed for good: the rows the audit's `error_category=_final` lists.
+             */
             error_count: number;
             /** Format: int64 */
             high_latency_count: number;
@@ -11618,9 +11633,16 @@ export interface components {
             active_users: number;
             /**
              * Format: int64
-             * @description Requests that failed: the rows the audit's `error_category=_any` lists.
+             * @description Requests that failed for good: the rows the audit's `error_category=_final` lists.
              */
             error_count: number;
+            /**
+             * Format: int64
+             * @description Every request that failed: `failures` add up to it.
+             */
+            failed_count: number;
+            /** @description Those requests by what became of them, one entry per class. */
+            failures: components["schemas"]["FailureShare"][];
             /** Format: double */
             p50_latency_ms: number;
             /** Format: double */
@@ -11628,6 +11650,12 @@ export interface components {
             /** Format: double */
             p99_latency_ms: number;
             previous?: components["schemas"]["PeriodTotals"] | null;
+            /**
+             * Format: int64
+             * @description Model requests answered after another server had failed or refused them:
+             *     no failure reached the client, and `failed_count` does not count them.
+             */
+            saved_by_failover: number;
             spend?: components["schemas"]["SpendTotal"] | null;
             /**
              * Format: int64
@@ -11666,8 +11694,8 @@ export interface components {
             a2a_count: number;
             /** Format: date-time */
             bucket_start: string;
-            /** Format: int64 */
-            error_count: number;
+            /** @description The requests that failed, by what became of them. */
+            failures: components["schemas"]["FailureCounts"];
             /** Format: int64 */
             llm_count: number;
             /** Format: int64 */
@@ -11676,9 +11704,12 @@ export interface components {
             web_count: number;
         };
         CrossTimeseriesResponse: {
+            /**
+             * Format: int64
+             * @description How long each bucket is, in seconds: the longer the window, the wider.
+             */
+            bucket_secs: number;
             buckets: components["schemas"]["CrossTimeseriesBucket"][];
-            /** @description Bucket interval — `"hour"` for windows ≤ 48h, `"day"` otherwise. */
-            interval: string;
         };
         /**
          * @description The figure a top-N panel of the MCP, web and A2A dashboards is ordered by,
@@ -13260,11 +13291,21 @@ export interface components {
             by_category: components["schemas"]["ErrorCategoryEntry"][];
             by_model: components["schemas"]["ModelErrorEntry"][];
             by_status_code: components["schemas"]["StatusCodeEntry"][];
-            /** @description The failed model requests `total_errors` counts. */
+            /** @description The requests `failed_count` counts. */
             drill_down: components["schemas"]["DrillDown"];
-            /** Format: int64 */
-            total_errors: number;
+            /**
+             * Format: int64
+             * @description Every model request that failed, whatever became of it.
+             */
+            failed_count: number;
+            /** @description Those requests by what became of them, one entry per class. */
+            failures: components["schemas"]["FailureShare"][];
         };
+        /**
+         * @description Why a request failed. The names are stored: append-only.
+         * @enum {string}
+         */
+        ErrorCategory: "client_disconnect" | "cancelled" | "auth" | "rate_limit" | "budget_exceeded" | "capacity" | "policy" | "egress_refused" | "policy_blocked" | "ssrf_refused" | "scheme_refused" | "url_filter_denied" | "max_uses_exceeded" | "fetch_memory_busy" | "fetch_memory_exceeded" | "bad_request" | "model_not_found" | "invalid_arguments" | "invalid_url" | "tool_error" | "oversized" | "unsupported_content_type" | "bot_challenge" | "upstream" | "upstream_truncated" | "upstream_error" | "rate_limited" | "transport_error" | "timeout" | "stream_error" | "rpc_error" | "intercept_failed" | "guardrail_unavailable" | "config_missing" | "config_invalid" | "internal" | "internal_error";
         ErrorCategoryEntry: {
             category: string;
             /** Format: int64 */
@@ -13447,6 +13488,13 @@ export interface components {
             content_level: components["schemas"]["ExportLevel"];
             /** Format: uuid */
             destination_id: string;
+            /**
+             * Format: date-time
+             * @description When it is tried next, while it waits.
+             */
+            due_at?: string | null;
+            /** @description Why the last try failed, while it waits for another or was given up. */
+            last_error?: string | null;
             name: string;
             /** Format: date-time */
             sent_at?: string | null;
@@ -13522,6 +13570,63 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "manual";
+        };
+        /**
+         * @description The categories of one [`FailureKind`], for the API's schema: the
+         *     console's own table is typed by them, so a category that moves to
+         *     another kind stops its build.
+         * @enum {string}
+         */
+        FailedCategory: "upstream" | "upstream_truncated" | "upstream_error" | "rate_limited" | "transport_error" | "timeout" | "stream_error" | "rpc_error" | "intercept_failed" | "guardrail_unavailable" | "config_missing" | "config_invalid" | "internal" | "internal_error";
+        /**
+         * @description What became of a failed request. Each is in exactly one class.
+         * @enum {string}
+         */
+        FailureClass: "stopped" | "retried" | "refused" | "invalid" | "tool" | "failed";
+        /**
+         * @description Failed requests by what became of them. The six add up to every request that
+         *     failed.
+         */
+        FailureCounts: {
+            /**
+             * Format: int64
+             * @description Failed by the provider, a server or the gateway, and not served after.
+             */
+            failed: number;
+            /**
+             * Format: int64
+             * @description Malformed, or for a model that does not exist.
+             */
+            invalid: number;
+            /**
+             * Format: int64
+             * @description Refused by the gateway: a limit, a budget, no capacity, the credential
+             *     or a policy.
+             */
+            refused: number;
+            /**
+             * Format: int64
+             * @description A later request of the same conversation was served within 15 minutes.
+             */
+            retried: number;
+            /**
+             * Format: int64
+             * @description The client closed the connection before the end of the answer.
+             */
+            stopped: number;
+            /**
+             * Format: int64
+             * @description A tool or a remote agent answered that its own work failed.
+             */
+            tool: number;
+        };
+        /** @description One class of the window's failed requests. */
+        FailureShare: {
+            class: components["schemas"]["FailureClass"];
+            /** Format: int64 */
+            count: number;
+            /** @description The requests `count` counts. */
+            drill_down: components["schemas"]["DrillDown"];
         };
         /**
          * @description Where the `web_fetch` tool extracts content from.
@@ -13752,10 +13857,13 @@ export interface components {
         };
         /** @description Response for the global per-edge stats endpoint. */
         GlobalEdgeStatsResponse: {
+            /**
+             * Format: int64
+             * @description How long each bucket is, in seconds: the longer the window, the wider.
+             */
+            bucket_secs: number;
             /** @description One series per edge node that reported samples in the window. */
             edges: components["schemas"]["EdgeStatsSeries"][];
-            /** @description Bucket granularity — `hour` or `day`. */
-            interval: string;
             overhead?: components["schemas"]["OverheadPercentiles"] | null;
             /** @description Each bucket's, every edge together, on the axis every series shares. */
             overhead_buckets: (components["schemas"]["OverheadPercentiles"] | null)[];
@@ -14240,6 +14348,13 @@ export interface components {
              */
             server_type?: string | null;
         };
+        /**
+         * @description The categories of one [`FailureKind`], for the API's schema: the
+         *     console's own table is typed by them, so a category that moves to
+         *     another kind stops its build.
+         * @enum {string}
+         */
+        InvalidCategory: "bad_request" | "model_not_found" | "invalid_arguments" | "invalid_url";
         InviteCreatedResponse: {
             email?: string | null;
             /** Format: date-time */
@@ -14827,6 +14942,8 @@ export interface components {
              *     is `NOT NULL DEFAULT '[]'` so this is always present.
              */
             badges: components["schemas"]["AuditBadge"][];
+            /** @description Why the call failed, from the one list every row uses. */
+            error_category?: string | null;
             /**
              * Format: int32
              * @description JSON-RPC `-32xxx` code from `mcp_audit.error_code` (INT → `i32`).
@@ -15084,7 +15201,10 @@ export interface components {
         };
         McpErrorsByMethodRow: {
             drill_down?: components["schemas"]["DrillDown"] | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Calls that failed for good: the rows the audit's `error_category=_final` lists.
+             */
             error_count: number;
             method: string;
             /**
@@ -15101,8 +15221,7 @@ export interface components {
             drill_down?: components["schemas"]["DrillDown"] | null;
             /**
              * Format: int64
-             * @description Calls that returned a JSON-RPC error (`mcp_audit.error_code IS NOT NULL`)
-             *     or HTTP 4xx/5xx (`gateway_audit.status_code >= 400`). Either side counts.
+             * @description Calls that failed for good: the rows the audit's `error_category=_final` lists.
              */
             error_count: number;
             errors_drill_down?: components["schemas"]["DrillDown"] | null;
@@ -15359,9 +15478,12 @@ export interface components {
             upstream_p99_ms: number;
         };
         McpTimeseriesResponse: {
+            /**
+             * Format: int64
+             * @description How long each bucket is, in seconds: the longer the window, the wider.
+             */
+            bucket_secs: number;
             buckets: components["schemas"]["McpTimeseriesBucket"][];
-            /** @description Bucket interval: `"hour"` when the window ≤ 1 day, else `"day"`. */
-            interval: string;
         };
         /**
          * @description Typed shape of `mcp_audit.transform_diff`. The MCP proxy stamps a finite
@@ -16353,6 +16475,7 @@ export interface components {
                 endpoint_url?: string | null;
                 error_category?: string | null;
                 error_detail?: string | null;
+                failure_class?: components["schemas"]["FailureClass"] | null;
                 finish_reason: string;
                 /** @description Human-readable label: "completed", "truncated", "tool_call", "filtered", "error", "paused" */
                 finish_reason_display: string;
@@ -16470,6 +16593,8 @@ export interface components {
                  *     is `NOT NULL DEFAULT '[]'` so this is always present.
                  */
                 badges: components["schemas"]["AuditBadge"][];
+                /** @description Why the call failed, from the one list every row uses. */
+                error_category?: string | null;
                 /**
                  * Format: int32
                  * @description JSON-RPC `-32xxx` code from `mcp_audit.error_code` (INT → `i32`).
@@ -18329,6 +18454,8 @@ export interface components {
                  *     is `NOT NULL DEFAULT '[]'` so this is always present.
                  */
                 badges: components["schemas"]["AuditBadge"][];
+                /** @description Why the call failed, from the one list every row uses. */
+                error_category?: string | null;
                 /**
                  * Format: int32
                  * @description JSON-RPC `-32xxx` code from `mcp_audit.error_code` (INT → `i32`).
@@ -19382,7 +19509,7 @@ export interface components {
             active_users: number;
             /**
              * Format: int64
-             * @description Requests that failed: the rows the audit's `error_category=_any` lists.
+             * @description Requests that failed for good: the rows the audit's `error_category=_final` lists.
              */
             errors: number;
             /** Format: int64 */
@@ -20598,7 +20725,10 @@ export interface components {
         ProtocolStats: {
             api_version: string;
             drill_down?: components["schemas"]["DrillDown"] | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Requests that failed for good: the rows the audit's `error_category=_final` lists.
+             */
             error_count: number;
             /**
              * Format: int64
@@ -21124,6 +21254,13 @@ export interface components {
              */
             reason: string;
         };
+        /**
+         * @description The categories of one [`FailureKind`], for the API's schema: the
+         *     console's own table is typed by them, so a category that moves to
+         *     another kind stops its build.
+         * @enum {string}
+         */
+        RefusedCategory: "auth" | "rate_limit" | "budget_exceeded" | "capacity" | "policy" | "egress_refused" | "policy_blocked" | "ssrf_refused" | "scheme_refused" | "url_filter_denied" | "max_uses_exceeded" | "fetch_memory_busy" | "fetch_memory_exceeded";
         RegisterOauthClientRequest: {
             /**
              * @description Scopes to record on the registered client (RFC 7591 `scope`, space-
@@ -22008,9 +22145,12 @@ export interface components {
             traffic: components["schemas"]["ServerTraffic"];
         };
         ServerFleetResponse: {
+            /**
+             * Format: int64
+             * @description How long each bucket is, in seconds: the longer the window, the wider.
+             */
+            bucket_secs: number;
             bucket_starts: string[];
-            /** @description `"hour"` for a window up to 48 hours, `"day"` beyond. */
-            interval: string;
             /**
              * Format: int64
              * @description How far back live load readings reach for this tenant: seven days, or
@@ -22817,6 +22957,13 @@ export interface components {
             message?: string | null;
             status: string;
         };
+        /**
+         * @description The categories of one [`FailureKind`], for the API's schema: the
+         *     console's own table is typed by them, so a category that moves to
+         *     another kind stops its build.
+         * @enum {string}
+         */
+        StoppedCategory: "client_disconnect" | "cancelled";
         StrippedProviderResponse: {
             /** @description Stable short reason — currently `"oversized"` only. */
             reason: string;
@@ -23243,7 +23390,10 @@ export interface components {
         TenantUsage: {
             /** Format: int64 */
             active_users: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Requests that failed for good: the rows the audit's `error_category=_final` lists.
+             */
             error_count: number;
             slug: string;
             spend?: components["schemas"]["SpendTotal"] | null;
@@ -23333,8 +23483,16 @@ export interface components {
             cache_read_tokens: number;
             /** Format: int64 */
             completion_tokens: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Requests that failed for good: the rows the audit's `error_category=_final` lists.
+             */
             error_count: number;
+            /**
+             * Format: int64
+             * @description Every request that failed, those a later request made up for included.
+             */
+            failed_count: number;
             /** Format: double */
             p50_latency_ms: number;
             /** Format: double */
@@ -23352,8 +23510,12 @@ export interface components {
             timestamp: string;
         };
         TimeseriesResponse: {
+            /**
+             * Format: int64
+             * @description How long each bucket is, in seconds: the longer the window, the wider.
+             */
+            bucket_secs: number;
             buckets: components["schemas"]["TimeseriesBucket"][];
-            interval: string;
         };
         /** @description One line of a token check. */
         TokenCheck: {
@@ -23573,6 +23735,8 @@ export interface components {
              *     is `NOT NULL DEFAULT '[]'` so this is always present.
              */
             badges: components["schemas"]["AuditBadge"][];
+            /** @description Why the call failed, from the one list every row uses. */
+            error_category?: string | null;
             /**
              * Format: int32
              * @description JSON-RPC `-32xxx` code from `mcp_audit.error_code` (INT → `i32`).
@@ -23748,7 +23912,7 @@ export interface components {
             app_id?: string | null;
             /** Format: date-time */
             end: string;
-            /** @description `_any`: the calls that failed. */
+            /** @description `_final`: the calls that failed for good. */
             error_category?: string | null;
             kind: components["schemas"]["ToolCallKind"];
             outcome?: components["schemas"]["ToolCallOutcome"] | null;
@@ -23764,6 +23928,13 @@ export interface components {
             /** Format: uuid */
             user_id?: string | null;
         };
+        /**
+         * @description The categories of one [`FailureKind`], for the API's schema: the
+         *     console's own table is typed by them, so a category that moves to
+         *     another kind stops its build.
+         * @enum {string}
+         */
+        ToolCategory: "tool_error" | "oversized" | "unsupported_content_type" | "bot_challenge";
         /** @description Tool definition payload carried by `Substitute`. */
         ToolDefValue: {
             description?: string | null;
@@ -26740,15 +26911,15 @@ export interface components {
         UpstreamTimeseriesKind: "llm" | "mcp" | "a2a";
         UpstreamTimeseriesResponse: {
             /**
+             * Format: int64
+             * @description How long each bucket is, in seconds, as on `/analytics/cross/timeseries`.
+             */
+            bucket_secs: number;
+            /**
              * @description Bucket-start timestamps in chronological order. Shared across every
              *     upstream so the response is compact even at top-N × ~30 buckets.
              */
             bucket_starts: string[];
-            /**
-             * @description `"hour"` when the window is ≤ 48 hours, `"day"` otherwise. Mirrors the
-             *     granularity of `/analytics/cross/timeseries`.
-             */
-            interval: string;
             /** @description Top-N upstreams by total request count, descending. */
             upstreams: components["schemas"]["UpstreamSparkline"][];
         };
@@ -26766,8 +26937,17 @@ export interface components {
             avg_latency_ms: number;
             /** Format: double */
             avg_ttft_ms: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Requests that failed for good: the rows the audit's `error_category=_final` lists.
+             */
             error_count: number;
+            errors_drill_down?: components["schemas"]["DrillDown"] | null;
+            /**
+             * Format: int64
+             * @description Every request that failed, those a later request made up for included.
+             */
+            failed_count: number;
             /** Format: int64 */
             high_latency_count: number;
             /** Format: double */
@@ -26843,7 +27023,10 @@ export interface components {
         };
         /** @description Aggregate totals across all tenants. */
         UsageTotals: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Requests that failed for good: the rows the audit's `error_category=_final` lists.
+             */
             error_count: number;
             /**
              * @description What every tenant spent, one entry per currency its rows are booked in,
@@ -27169,7 +27352,7 @@ export interface components {
             domain_filter_denies: number;
             /**
              * Format: int64
-             * @description Calls that failed: the rows the audit's `error_category=_any` lists.
+             * @description Calls that failed for good: the rows the audit's `error_category=_final` lists.
              */
             errors: number;
             errors_drill_down?: components["schemas"]["DrillDown"] | null;
@@ -29060,7 +29243,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Cross-protocol stacked timeseries — request volume bucketed by hour or day with LLM, MCP and A2A counts side by side. Used by the Dashboard Overview's main chart. */
+            /** @description Cross-protocol stacked timeseries — request volume per bucket with LLM, MCP and A2A counts side by side. Used by the Dashboard Overview's main chart. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -29729,8 +29912,10 @@ export interface operations {
                 app?: string;
                 finish_reason?: string;
                 /**
-                 * @description One category, `_any` (every failed request) or `_none` (every request
-                 *     that did not fail).
+                 * @description One category, `_any` (every failed request), `_final` (those that failed for
+                 *     good: not stopped by the client, and nothing served after), `_none` (every request
+                 *     that did not fail), or what became of a failed request: `_failed`,
+                 *     `_refused`, `_invalid`, `_tool`, `_retried`, `_stopped`.
                  */
                 error_category?: string;
                 /**

@@ -11,7 +11,8 @@
   // button.
 
   import type { AuditLogRow } from '#lib/api-types.js';
-  import { formatDuration, formatTokens, formatCost, formatDateTime, formatFinishReason, finishReasonColor, formatErrorCategory, errorCategoryColor, formatTaskState } from '#lib/formatters.js';
+  import { formatDuration, formatTokens, formatCost, formatDateTime, formatFinishReason, finishReasonColor, formatTaskState } from '#lib/formatters.js';
+  import { errorCategoryColor, failureColor, failureHint, failureLabel, formatErrorCategory } from '#lib/failures.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
   import Badge from '#lib/components/Badge.svelte';
   import { m } from '#lib/paraglide/messages.js';
@@ -52,7 +53,28 @@
   const attentionBadges = $derived(
     dedupeBadgesByCode((row.badges ?? []).filter((b) => needsAttention(b) || filtered.includes(b.code)))
   );
+
+  /** Why the request failed: its category and the code it ended on. Empty for
+   *  one that did not. */
+  const causeText = $derived.by(() => {
+    const status = row.status_code != null && row.status_code >= 400 ? row.status_code : null;
+    const rpc = (row.kind === 'mcp' || row.kind === 'a2a') && row.error_code ? `rpc ${row.error_code}` : null;
+    if (row.error_category) return [formatErrorCategory(row.error_category), rpc ?? status].filter(Boolean).join(' · ');
+    return rpc ?? (status ? `HTTP ${status}` : '');
+  });
 </script>
+
+<!-- Why the request failed, in the colour of its class: one chip for every kind. -->
+{#snippet cause(color: string, detail: string | null | undefined)}
+  <span
+    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border whitespace-nowrap"
+    style="color: {color}; border-color: color-mix(in srgb, {color} 19%, transparent); background-color: color-mix(in srgb, {color} 6%, transparent)"
+    title={detail || ''}
+  >
+    <span class="w-1.5 h-1.5 rounded-full" style="background-color: {color}"></span>
+    {causeText}
+  </span>
+{/snippet}
 
 {#snippet line()}
   <!-- Header strip: chevron + kind chip + time + user + latency + status -->
@@ -105,33 +127,16 @@
           {row.finish_reason_display || formatFinishReason(row.finish_reason)}
         </span>
         {#if row.error_category}
-          {const errColor = $derived(errorCategoryColor(row.error_category))}
-          <span
-            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border"
-            style="color: {errColor}; border-color: color-mix(in srgb, {errColor} 19%, transparent); background-color: color-mix(in srgb, {errColor} 6%, transparent)"
-            title={row.error_detail || ''}
-          >
-            <span class="w-1.5 h-1.5 rounded-full" style="background-color: {errColor}"></span>
-            {formatErrorCategory(row.error_category)}{#if row.status_code} {row.status_code}{/if}
-          </span>
+          {@render cause(row.failure_class ? failureColor(row.failure_class) : errorCategoryColor(row.error_category), row.error_detail)}
+          {#if row.failure_class === 'retried'}
+            <span class="text-[10px]" style="color: {failureColor('retried')}" title={failureHint('retried')}>{failureLabel('retried')}</span>
+          {/if}
         {/if}
       </div>
-    {:else if row.kind === 'mcp' || row.kind === 'a2a'}
-      {#if row.error_code != null || (row.status_code != null && row.status_code >= 400)}
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--error) bg-(--error)/10 text-(--error)" title={row.error_message || ''}>
-          {#if row.error_code}rpc {row.error_code}{:else}HTTP {row.status_code}{/if}
-        </span>
-      {:else}
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success) bg-(--success)/10 text-(--success)">ok</span>
-      {/if}
+    {:else if causeText}
+      {@render cause(row.error_category ? errorCategoryColor(row.error_category) : 'var(--error)', row.kind === 'web' ? row.error_detail : row.error_message)}
     {:else}
-      {#if row.error_category != null || (row.status_code != null && row.status_code >= 400)}
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--error) bg-(--error)/10 text-(--error)" title={row.error_detail || ''}>
-          {row.error_category ?? `HTTP ${row.status_code}`}
-        </span>
-      {:else}
-        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success) bg-(--success)/10 text-(--success)">ok</span>
-      {/if}
+      <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success) bg-(--success)/10 text-(--success)">ok</span>
     {/if}
   </div>
   <!-- Body line: kind-specific summary -->

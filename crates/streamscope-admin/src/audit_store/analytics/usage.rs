@@ -13,6 +13,9 @@ use crate::audit_store::filters::{
     A2A_AUDIT_JOIN, A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder,
     FAILED, MCP_AUDIT_JOIN, MCP_AUDIT_WINDOW, window_sql,
 };
+use crate::audit_store::begin_without_jit;
+use crate::audit_store::failures::{self, final_in};
+use crate::audit_store::grain::Grain;
 use crate::db::tenant::{Scoped, TenantConn};
 use crate::routes::audit::{AuditCacheFilter, AuditCacheMode, AuditKind};
 use crate::routes::drill::{AuditDrill, DrillDown, DrillScope};
@@ -30,7 +33,7 @@ use crate::routes::analytics::{
     TimeseriesBucket, TimeseriesResponse, TopKeyEntry, TopUserEntry, TranslationPair,
     TranslationStats, UpstreamSparkline, UpstreamTimeseriesKind, UpstreamTimeseriesQuery,
     UpstreamTimeseriesResponse, UsageBreakdown, UsageSummary, UserKeysSummary,
-    UsersKeysDashboard, bucket_interval, build_bucket_axis,
+    UsersKeysDashboard,
 };
 
 /// The usage overview of the window: totals, latency percentiles, the SSE
@@ -42,6 +45,15 @@ pub(crate) async fn usage_summary(
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
 ) -> Result<UsageSummary, ApiError> {
+    let mut filters = AnalyticsFilterBuilder::new(2);
+    if let Some(uid) = scope.user_id {
+        filters.push_eq_uuid("user_id", uid);
+    }
+    let window = filters.push_time_window(AUDIT_LOG_WINDOW, (start_ts, end_ts));
+    if let Some(ws) = &scope.workspace_ids {
+        filters.push_workspaces("g.workspace_id", ws);
+    }
+
     let summary_sql_base = format!(r#"SELECT
         COUNT(*)::bigint as total_requests,
         COALESCE(SUM(prompt_tokens), 0)::bigint as total_prompt_tokens,
@@ -58,7 +70,8 @@ pub(crate) async fn usage_summary(
         COALESCE(AVG(NULLIF(latency_ttft_ms, 0)), 0.0)::double precision as avg_ttft_ms,
         COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY NULLIF(latency_ttft_ms, 0)), 0)::double precision as p50_ttft_ms,
         COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY NULLIF(latency_ttft_ms, 0)), 0)::double precision as p95_ttft_ms,
-        COUNT(*) FILTER (WHERE {FAILED})::bigint as error_count,
+        COUNT(*) FILTER (WHERE {FAILED})::bigint as failed_count,
+        COUNT(*) FILTER (WHERE {final})::bigint as error_count,
         COALESCE(SUM(CASE WHEN NULLIF(latency_ttft_ms, 0) > 10000 THEN 1 ELSE 0 END), 0)::bigint as high_latency_count, -- HIGH_LATENCY_THRESHOLD_MS
         COALESCE(SUM(CASE WHEN (media_call->>'endpoint') = 'embeddings' THEN 1 ELSE 0 END), 0)::bigint as total_embedding_requests,
         COALESCE(SUM(CASE WHEN (media_call->>'endpoint') IN ('audio_speech','audio_transcription','audio_translation') THEN 1 ELSE 0 END), 0)::bigint as total_audio_requests,
@@ -69,16 +82,7 @@ pub(crate) async fn usage_summary(
         -- these columns cost about a tenth of it. They answer the window
         -- outright unless it holds more than one currency.
         {}
-    FROM {AUDIT_LOG_JOIN}"#, crate::routes::spend_breakdown_columns_ungrouped());
-
-    let mut filters = AnalyticsFilterBuilder::new(2);
-    if let Some(uid) = scope.user_id {
-        filters.push_eq_uuid("user_id", uid);
-    }
-    filters.push_time_window(AUDIT_LOG_WINDOW, (start_ts, end_ts));
-    if let Some(ws) = &scope.workspace_ids {
-        filters.push_workspaces("g.workspace_id", ws);
-    }
+    FROM {AUDIT_LOG_JOIN}"#, crate::routes::spend_breakdown_columns_ungrouped(), final = final_in(window));
 
     let summary_sql = format!("{summary_sql_base} WHERE tenant_id = $1{}", filters.where_sql());
     let summary_query =
@@ -87,13 +91,21 @@ pub(crate) async fn usage_summary(
     // Fetched as a raw row because the per-unit spend columns are generated
     // from the `Unit` vocabulary and cannot be named by a derive; the scalar
     // half still maps through `SummaryRow`.
+    let mut tx = begin_without_jit(conn).await.map_err(|e| {
+        tracing::error!("usage summary: {e}");
+        ApiError::internal("database query failed")
+    })?;
     let summary_row = summary_query
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| {
             tracing::error!("usage summary: {e}");
             ApiError::internal("database query failed")
         })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("usage summary: {e}");
+        ApiError::internal("database query failed")
+    })?;
     // A decode failure is an error, not an absent row. Swallowing it would
     // serve a 200 with every metric zeroed — which is exactly how drift
     // between this hand-assembled select list and the struct would present,
@@ -204,6 +216,15 @@ pub(crate) async fn usage_summary(
             p50_ttft_ms: r.p50_ttft_ms.unwrap_or(0.0),
             p95_ttft_ms: r.p95_ttft_ms.unwrap_or(0.0),
             error_count: r.error_count.unwrap_or(0),
+            errors_drill_down: DrillDown::audit(
+                r.total_requests.unwrap_or(0),
+                AuditDrill {
+                    kind: Some(AuditKind::Llm),
+                    ..DrillScope { user_id: scope.user_id, ..DrillScope::window(start_ts, end_ts) }.audit()
+                },
+            )
+            .failed(r.error_count.unwrap_or(0)),
+            failed_count: r.failed_count.unwrap_or(0),
             high_latency_count: r.high_latency_count.unwrap_or(0),
             streaming_requests,
             response_fastpath,
@@ -241,7 +262,7 @@ async fn period_totals(
     Ok(PeriodTotals { requests, errors, active_users, ..spent })
 }
 
-/// `(requests, failed, distinct users)` of every protocol, or of one `kind`,
+/// `(requests, failed for good, distinct users)` of every protocol, or of one `kind`,
 /// from the gateway rows alone.
 async fn gateway_counts(
     conn: &mut Scoped,
@@ -251,7 +272,7 @@ async fn gateway_counts(
     kind: Option<&'static str>,
 ) -> sqlx::Result<(i64, i64, i64)> {
     let mut filters = AnalyticsFilterBuilder::new(2);
-    filters.push_time_window(&["g.timestamp"], window);
+    let bound = filters.push_time_window(&["g.timestamp"], window);
     if let Some(kind) = kind {
         filters.push_eq_str("g.kind", kind);
     }
@@ -263,16 +284,20 @@ async fn gateway_counts(
     }
     let sql = format!(
         "SELECT COALESCE(SUM(u.requests), 0)::bigint, COALESCE(SUM(u.errors), 0)::bigint, COUNT(u.user_id)::bigint \
-         FROM (SELECT g.user_id, COUNT(*) AS requests, COUNT(*) FILTER (WHERE {FAILED}) AS errors \
+         FROM (SELECT g.user_id, COUNT(*) AS requests, COUNT(*) FILTER (WHERE {}) AS errors \
                FROM gateway_audit g WHERE g.tenant_id = $1{} GROUP BY g.user_id) u",
+        final_in(bound),
         filters.where_sql()
     );
+    let mut tx = begin_without_jit(conn).await?;
     // Grouped by user, then added up: a hash of the users, where
     // `COUNT(DISTINCT user_id)` beside the counts would sort every request.
-    filters
+    let counts = filters
         .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id))
-        .fetch_one(&mut *conn)
-        .await
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(counts)
 }
 
 /// The tokens and the spend of the window's model requests; the counts are
@@ -342,6 +367,8 @@ pub(crate) async fn usage_breakdown(
     group_by: BreakdownBy,
     sort: BreakdownSort,
 ) -> Result<UsageBreakdown, ApiError> {
+    let mut filters = AnalyticsFilterBuilder::new(2);
+    let window = filters.push_time_window(AUDIT_LOG_WINDOW, (start_ts, end_ts));
     // Shared aggregate columns used by all branches. The money columns carry
     // the currency each group was written in — one distinct value is the
     // ordinary case, more than one is a group straddling a currency change and
@@ -361,9 +388,10 @@ pub(crate) async fn usage_breakdown(
                 COALESCE(SUM(CASE WHEN a.stream = true THEN 1 ELSE 0 END), 0)::bigint as streaming_count,
                 COALESCE(AVG(g.latency_total_ms) FILTER (WHERE g.error_category IS NULL), 0.0)::double precision as avg_latency_ms,
                 COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) FILTER (WHERE g.error_category IS NULL), 0)::double precision as p95_latency_ms,
-                COUNT(*) FILTER (WHERE {FAILED})::bigint as error_count,
+                COUNT(*) FILTER (WHERE {final})::bigint as error_count,
                 COALESCE(SUM(CASE WHEN NULLIF(a.latency_ttft_ms, 0) > 10000 THEN 1 ELSE 0 END), 0)::bigint as high_latency_count"#,
-        spend_units = billed_unit_columns()
+        spend_units = billed_unit_columns(),
+        final = final_in(window),
     );
     // Every branch below aggregates inside a LIMITed subquery and forwards the
     // result, so the money columns are forwarded by name too.
@@ -372,8 +400,6 @@ pub(crate) async fn usage_breakdown(
         billed_unit_columns_forwarded()
     );
 
-    let mut filters = AnalyticsFilterBuilder::new(2);
-    filters.push_time_window(AUDIT_LOG_WINDOW, (start_ts, end_ts));
     if let Some(uid) = scope.user_id {
         filters.push_eq_uuid("g.user_id", uid);
     }
@@ -554,11 +580,19 @@ pub(crate) async fn usage_breakdown(
     if let Some(currency) = current {
         sqlx_query = sqlx_query.bind(currency.as_str().to_owned());
     }
-    let rows = sqlx_query.fetch_all(&mut *conn).await
+    let mut tx = begin_without_jit(conn).await.map_err(|e| {
+        tracing::error!("usage breakdown: {e}");
+        ApiError::internal("database query failed")
+    })?;
+    let rows = sqlx_query.fetch_all(&mut *tx).await
         .map_err(|e| {
             tracing::error!("usage breakdown: {e}");
             ApiError::internal("database query failed")
         })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("usage breakdown: {e}");
+        ApiError::internal("database query failed")
+    })?;
 
     let drill = DrillScope { user_id: scope.user_id, ..DrillScope::window(start_ts, end_ts) };
     let entries = rows
@@ -605,7 +639,7 @@ fn breakdown_drill(
     Some(DrillDown::audit(entry.requests, filters))
 }
 
-/// Usage of the window per hour (a window of a day or less) or per day.
+/// Usage of the window per bucket ([`Grain::of`]).
 pub(crate) async fn usage_timeseries(
     conn: &mut Scoped,
     tenant_id: Uuid,
@@ -613,12 +647,8 @@ pub(crate) async fn usage_timeseries(
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
 ) -> Result<TimeseriesResponse, ApiError> {
-    // Bucket size: hourly when the window is ≤ 1 day, otherwise daily. The
-    // boundary is timestamp-based (24 h), so an absolute window picks its
-    // resolution from its own length, whatever `days` said.
-    let bucket_hourly = (end_ts - start_ts) <= chrono::Duration::days(1);
-    let trunc = if bucket_hourly { "hour" } else { "day" };
-    let interval_str = if bucket_hourly { "1 hour" } else { "1 day" };
+    let grain = Grain::of(start_ts, end_ts);
+    let width = grain.secs();
 
     // tenant_id at $1; push_time_window emits $2/$3 for [start, end).
     let mut filters = AnalyticsFilterBuilder::new(2);
@@ -632,16 +662,17 @@ pub(crate) async fn usage_timeseries(
     let sql = format!(
         r#"WITH buckets AS (
             SELECT generate_series(
-                date_trunc('{trunc}', $2::timestamptz),
-                date_trunc('{trunc}', $3::timestamptz),
-                '{interval_str}'::interval
+                {first},
+                $3::timestamptz - INTERVAL '1 microsecond',
+                INTERVAL '{width} seconds'
             ) AS bucket_ts
         ),
         agg AS (
             SELECT
-                date_trunc('{trunc}', a.timestamp) AS bucket_ts,
+                {bucket} AS bucket_ts,
                 COUNT(*)::bigint AS request_count,
-                COUNT(*) FILTER (WHERE {FAILED})::bigint AS error_count,
+                COUNT(*) FILTER (WHERE {FAILED})::bigint AS failed_count,
+                COUNT(*) FILTER (WHERE {final})::bigint AS error_count,
                 COALESCE(SUM(a.prompt_tokens), 0)::bigint AS prompt_tokens,
                 COALESCE(SUM(a.completion_tokens), 0)::bigint AS completion_tokens,
                 COALESCE(SUM(a.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
@@ -654,11 +685,12 @@ pub(crate) async fn usage_timeseries(
             FROM {AUDIT_LOG_JOIN}
             WHERE a.tenant_id = $1
               {where_extra}
-            GROUP BY date_trunc('{trunc}', a.timestamp)
+            GROUP BY {bucket}
         )
         SELECT
             b.bucket_ts AS timestamp,
             COALESCE(a.request_count, 0)::bigint AS request_count,
+            COALESCE(a.failed_count, 0)::bigint AS failed_count,
             COALESCE(a.error_count, 0)::bigint AS error_count,
             COALESCE(a.prompt_tokens, 0)::bigint AS prompt_tokens,
             COALESCE(a.completion_tokens, 0)::bigint AS completion_tokens,
@@ -673,19 +705,30 @@ pub(crate) async fn usage_timeseries(
             COALESCE(a.p99_latency_ms, 0.0)::double precision AS p99_latency_ms
         FROM buckets b
         LEFT JOIN agg a ON a.bucket_ts = b.bucket_ts
-        ORDER BY b.bucket_ts"#
+        ORDER BY b.bucket_ts"#,
+        first = grain.sql("$2::timestamptz"),
+        bucket = grain.sql("a.timestamp"),
+        final = final_in((2, 3)),
     );
 
     let sqlx_query =
         filters.apply_query(sqlx::query(sqlx::AssertSqlSafe(&*sql)).bind(tenant_id));
 
+    let mut tx = begin_without_jit(conn).await.map_err(|e| {
+        tracing::error!("timeseries query: {e}");
+        ApiError::internal("database query failed")
+    })?;
     let rows = sqlx_query
-        .fetch_all(&mut *conn)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| {
             tracing::error!("timeseries query: {e}");
             ApiError::internal("database query failed")
         })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("timeseries query: {e}");
+        ApiError::internal("database query failed")
+    })?;
 
     // A bucket with no traffic still reports a zero, and needs a denomination
     // to report it in. Read the tenant's current currency once, and only when
@@ -717,6 +760,7 @@ pub(crate) async fn usage_timeseries(
                 timestamp,
                 request_count: row.try_get("request_count").unwrap_or(0),
                 error_count: row.try_get("error_count").unwrap_or(0),
+                failed_count: row.try_get("failed_count").unwrap_or(0),
                 prompt_tokens: row.try_get("prompt_tokens").unwrap_or(0),
                 completion_tokens: row.try_get("completion_tokens").unwrap_or(0),
                 cache_creation_tokens: row.try_get("cache_creation_tokens").unwrap_or(0),
@@ -736,9 +780,8 @@ pub(crate) async fn usage_timeseries(
             .collect::<Result<Vec<_>, ApiError>>()?
     };
 
-    let interval = if bucket_hourly { "hourly" } else { "daily" };
     Ok(TimeseriesResponse {
-        interval: interval.to_string(),
+        bucket_secs: width,
         buckets,
     })
 }
@@ -1135,12 +1178,13 @@ pub(crate) async fn proxy_dashboard(
         "SELECT api_version, \
                 COUNT(*) as request_count, \
                 SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)) as total_tokens, \
-                COUNT(*) FILTER (WHERE {FAILED}) as error_count, \
+                COUNT(*) FILTER (WHERE {final}) as error_count, \
                 {SPEND_TOTAL_COLUMNS} \
          FROM {AUDIT_LOG_JOIN} \
          WHERE tenant_id = $1{llm_window}{ws_filter} \
          GROUP BY api_version \
-         ORDER BY request_count DESC"
+         ORDER BY request_count DESC",
+        final = final_in((2, 3)),
     );
     let mut proto_query = sqlx::query_as::<_, ProtocolRow>(sqlx::AssertSqlSafe(&*protocol_sql))
         .bind(tenant_id)
@@ -1149,8 +1193,16 @@ pub(crate) async fn proxy_dashboard(
     if let Some(ref ws) = workspace_ids {
         proto_query = proto_query.bind(ws.clone());
     }
-    let protocol_rows = proto_query.fetch_all(&mut *conn).await.map_err(|e| {
+    let mut tx = begin_without_jit(conn).await.map_err(|e| {
+        tracing::error!("proxy dashboard: {e}");
+        ApiError::internal("database query failed")
+    })?;
+    let protocol_rows = proto_query.fetch_all(&mut *tx).await.map_err(|e| {
         tracing::error!(tenant_id = %tenant_id, error = %e, "proxy dashboard: protocol stats query failed");
+        ApiError::internal("database query failed")
+    })?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!("proxy dashboard: {e}");
         ApiError::internal("database query failed")
     })?;
 
@@ -1285,7 +1337,8 @@ pub(crate) async fn error_analytics(
     if let Some(ws) = &scope.workspace_ids {
         filters.push_workspaces("g.workspace_id", ws);
     }
-    // The LLM page's errors: the failed requests its reliability figure counts.
+    // Every failed request of the LLM page, whatever became of it: by cause here,
+    // by what became of it in `failures`, which adds up to the same.
     filters.push_eq_str("g.kind", "llm");
     let where_extra = filters.where_sql().to_string();
 
@@ -1317,7 +1370,7 @@ pub(crate) async fn error_analytics(
     for entry in &mut by_category {
         entry.drill_down = Some(DrillDown::audit(entry.count, failed(&entry.category)));
     }
-    let total_errors: i64 = by_category.iter().map(|e| e.count).sum();
+    let failed_count: i64 = by_category.iter().map(|e| e.count).sum();
 
     let status_sql = format!(
         "SELECT status_code, COUNT(*)::bigint as count \
@@ -1360,9 +1413,15 @@ pub(crate) async fn error_analytics(
             ApiError::internal("database query failed")
         })?;
 
+    let failures = failures::shares(&mut *conn, tenant_id, (start_ts, end_ts), &scope, AuditKind::Llm).await.map_err(|e| {
+        tracing::error!("error analytics failures: {e}");
+        ApiError::internal("database query failed")
+    })?;
+
     Ok(ErrorAnalytics {
-        drill_down: DrillDown::audit(total_errors, failed("_any")),
-        total_errors,
+        failures,
+        drill_down: DrillDown::audit(failed_count, failed("_any")),
+        failed_count,
         by_category,
         by_status_code,
         by_model,
@@ -1919,11 +1978,21 @@ pub(crate) async fn cross_overview(
     // counting distinct users beside them would sort them a second time.
     let totals = period_totals(&mut *conn, tenant_id, (start_ts, end_ts), &scope, None).await?;
     let previous = previous_totals(&mut *conn, tenant_id, (start_ts, end_ts), &scope, None).await?;
+    let failed_read = |e: sqlx::Error| {
+        tracing::error!("cross overview failures: {e}");
+        ApiError::internal("database query failed")
+    };
+    let failures = failures::shares(&mut *conn, tenant_id, (start_ts, end_ts), &scope, AuditKind::All).await.map_err(failed_read)?;
+    let saved_by_failover =
+        failures::saved_by_failover(&mut *conn, tenant_id, (start_ts, end_ts), &scope).await.map_err(failed_read)?;
 
     Ok(CrossOverview {
         total_requests: totals.requests,
         total_sessions,
         error_count: totals.errors,
+        failed_count: failures.iter().map(|f| f.count).sum(),
+        failures,
+        saved_by_failover,
         active_users: totals.active_users,
         total_tokens: totals.tokens,
         spend: totals.spend,
@@ -1942,8 +2011,8 @@ pub(crate) async fn cross_timeseries(
     end_ts: DateTime<Utc>,
     scope: AnalyticsScope,
 ) -> Result<CrossTimeseriesResponse, ApiError> {
-    // Bucket granularity tracks the window: hourly for short, daily for long.
-    let interval = bucket_interval(start_ts, end_ts);
+    let grain = Grain::of(start_ts, end_ts);
+    let bucket_of = grain.sql("timestamp");
 
     let mut filters = AnalyticsFilterBuilder::new(2);
     if let Some(uid) = scope.user_id {
@@ -1956,12 +2025,11 @@ pub(crate) async fn cross_timeseries(
 
     let sql = format!(
         "SELECT \
-            date_trunc('{interval}', timestamp) AS bucket, \
+            {bucket_of} AS bucket, \
             SUM(CASE WHEN kind = 'llm' THEN 1 ELSE 0 END)::bigint AS llm_count, \
             SUM(CASE WHEN kind = 'mcp' THEN 1 ELSE 0 END)::bigint AS mcp_count, \
             SUM(CASE WHEN kind = 'a2a' THEN 1 ELSE 0 END)::bigint AS a2a_count, \
-            SUM(CASE WHEN kind = 'web' THEN 1 ELSE 0 END)::bigint AS web_count, \
-            SUM(CASE WHEN error_category IS NOT NULL THEN 1 ELSE 0 END)::bigint AS error_count \
+            SUM(CASE WHEN kind = 'web' THEN 1 ELSE 0 END)::bigint AS web_count \
          FROM gateway_audit WHERE tenant_id = $1{} \
          GROUP BY bucket ORDER BY bucket",
         filters.where_sql()
@@ -1973,8 +2041,12 @@ pub(crate) async fn cross_timeseries(
         tracing::error!("cross timeseries: {e}");
         ApiError::internal("database query failed")
     })?;
+    let failures = failures::by_bucket(&mut *conn, tenant_id, (start_ts, end_ts), &scope, None, grain).await.map_err(|e| {
+        tracing::error!("cross timeseries failures: {e}");
+        ApiError::internal("database query failed")
+    })?;
 
-    let by_bucket: std::collections::HashMap<DateTime<Utc>, (i64, i64, i64, i64, i64)> = rows
+    let by_bucket: std::collections::HashMap<DateTime<Utc>, (i64, i64, i64, i64)> = rows
         .into_iter()
         .filter_map(|r| {
             r.bucket.map(|b| {
@@ -1985,29 +2057,28 @@ pub(crate) async fn cross_timeseries(
                         r.mcp_count.unwrap_or(0),
                         r.a2a_count.unwrap_or(0),
                         r.web_count.unwrap_or(0),
-                        r.error_count.unwrap_or(0),
                     ),
                 )
             })
         })
         .collect();
-    let buckets: Vec<CrossTimeseriesBucket> = build_bucket_axis(start_ts, end_ts, interval)
+    let buckets: Vec<CrossTimeseriesBucket> = grain.axis(start_ts, end_ts)
         .into_iter()
         .map(|ts| {
-            let (llm, mcp, a2a, web, err) = by_bucket.get(&ts).copied().unwrap_or_default();
+            let (llm, mcp, a2a, web) = by_bucket.get(&ts).copied().unwrap_or_default();
             CrossTimeseriesBucket {
                 bucket_start: ts,
                 llm_count: llm,
                 mcp_count: mcp,
                 a2a_count: a2a,
                 web_count: web,
-                error_count: err,
+                failures: failures.get(&ts).copied().unwrap_or_default(),
             }
         })
         .collect();
 
     Ok(CrossTimeseriesResponse {
-        interval: interval.to_string(),
+        bucket_secs: grain.secs(),
         buckets,
     })
 }
@@ -2022,7 +2093,8 @@ pub(crate) async fn cross_upstream_timeseries(
     limit: i64,
     query: &UpstreamTimeseriesQuery,
 ) -> Result<UpstreamTimeseriesResponse, ApiError> {
-    let interval = bucket_interval(start_ts, end_ts);
+    let grain = Grain::of(start_ts, end_ts);
+    let bucket_of = grain.sql("g.timestamp");
 
     // Build the filter clause. `$1` = tenant_id, `$2` / `$3` = window bounds,
     // `$4` = limit. Optional `user_id` takes 5+ as added.
@@ -2040,7 +2112,7 @@ pub(crate) async fn cross_upstream_timeseries(
             "WITH filtered AS ( \
                  SELECT \
                      a.upstream_server_id, \
-                     date_trunc('{interval}', g.timestamp) AS bucket \
+                     {bucket_of} AS bucket \
                  FROM {AUDIT_LOG_JOIN} \
                  WHERE g.tenant_id = $1 \
                    AND g.kind = 'llm' \
@@ -2071,7 +2143,7 @@ pub(crate) async fn cross_upstream_timeseries(
             "WITH filtered AS ( \
                  SELECT \
                      m.upstream_server_id, \
-                     date_trunc('{interval}', g.timestamp) AS bucket \
+                     {bucket_of} AS bucket \
                  FROM {MCP_AUDIT_JOIN} \
                  WHERE g.tenant_id = $1 \
                    AND g.kind = 'mcp' \
@@ -2102,7 +2174,7 @@ pub(crate) async fn cross_upstream_timeseries(
             "WITH filtered AS ( \
                  SELECT \
                      a2.agent_id, \
-                     date_trunc('{interval}', g.timestamp) AS bucket \
+                     {bucket_of} AS bucket \
                  FROM {A2A_AUDIT_JOIN} \
                  WHERE g.tenant_id = $1 \
                    AND g.kind = 'a2a' \
@@ -2146,7 +2218,7 @@ pub(crate) async fn cross_upstream_timeseries(
     // Materialise shared bucket axis covering the full window so empty buckets
     // render as zero on the sparkline (otherwise the line collapses to whatever
     // buckets had traffic).
-    let bucket_starts = build_bucket_axis(start_ts, end_ts, interval);
+    let bucket_starts = grain.axis(start_ts, end_ts);
     let bucket_index: std::collections::HashMap<DateTime<Utc>, usize> = bucket_starts
         .iter()
         .enumerate()
@@ -2176,7 +2248,7 @@ pub(crate) async fn cross_upstream_timeseries(
         .collect();
 
     Ok(UpstreamTimeseriesResponse {
-        interval: interval.to_string(),
+        bucket_secs: grain.secs(),
         bucket_starts,
         upstreams,
     })
@@ -2240,7 +2312,7 @@ pub(crate) async fn tenant_usage_totals(
     const NOT_AGENT: &str = "NOT COALESCE(g.workspace_id = \
              (SELECT id FROM workspaces WHERE role = 'agent' LIMIT 1), false)";
     let mut filters = AnalyticsFilterBuilder::new(1);
-    filters.push_time_window(AUDIT_LOG_WINDOW, (start_ts, end_ts));
+    let window = filters.push_time_window(AUDIT_LOG_WINDOW, (start_ts, end_ts));
     let select_clause = format!(
         "SELECT \
             COUNT(*)::bigint AS requests, \
@@ -2250,18 +2322,21 @@ pub(crate) async fn tenant_usage_totals(
             COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens, \
             COALESCE(SUM(reasoning_tokens), 0)::bigint AS reasoning_tokens, \
             {SPEND_TOTAL_COLUMNS}, \
-            COUNT(*) FILTER (WHERE error_category IS NOT NULL)::bigint AS errors, \
+            COUNT(*) FILTER (WHERE {final})::bigint AS errors, \
             COUNT(DISTINCT user_id)::bigint AS active_users \
          FROM {AUDIT_LOG_JOIN} \
          WHERE {NOT_AGENT}{}",
-        filters.where_sql()
+        filters.where_sql(),
+        final = final_in(window),
     );
 
     // An aggregate with no GROUP BY answers exactly one row.
+    let mut tx = begin_without_jit(conn).await?;
     let mut totals: TenantUsageTotals = filters
         .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*select_clause)))
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *tx)
         .await?;
+    tx.commit().await?;
 
     totals.spend_parts = match totals.currency_count {
         0 => Vec::new(),
@@ -2381,6 +2456,7 @@ struct SummaryRow {
     p50_ttft_ms: Option<f64>,
     p95_ttft_ms: Option<f64>,
     error_count: Option<i64>,
+    failed_count: Option<i64>,
     high_latency_count: Option<i64>,
     total_embedding_requests: Option<i64>,
     total_audio_requests: Option<i64>,
@@ -2514,7 +2590,6 @@ struct CrossTimeseriesRow {
     mcp_count: Option<i64>,
     a2a_count: Option<i64>,
     web_count: Option<i64>,
-    error_count: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]

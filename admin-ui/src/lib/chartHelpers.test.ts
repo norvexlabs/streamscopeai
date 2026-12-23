@@ -6,6 +6,7 @@ import {
   paneTops,
   durationLabels,
   fewTicks,
+  formatBucketTick,
   formatBucketTooltip,
   niceMax,
   niceStep,
@@ -167,6 +168,16 @@ describe('wider buckets', () => {
     expect(formatBucketTooltip(new Date(2026, 11, 14, 6), true, 6)).toMatch(/06:00–12:00$/);
     expect(formatBucketTooltip(new Date(2026, 11, 14, 18), true, 6)).toMatch(/18:00–00:00$/);
     expect(formatBucketTooltip(new Date(2026, 11, 14, 6), true)).toMatch(/· 06:00$/);
+  });
+  it('say when a bucket shorter than an hour ends', () => {
+    expect(formatBucketTooltip(new Date(2026, 11, 14, 6, 45), true, 0.25)).toMatch(/06:45–07:00$/);
+  });
+  it('read as the date on the first bucket to start in a day, wherever it starts', () => {
+    const tick = (h: number, min: number, hours: number) => formatBucketTick(new Date(2026, 11, 14, h, min), true, hours);
+    expect(tick(1, 0, 2)).not.toContain(':');
+    expect(tick(3, 0, 2)).toMatch(/^03:00$/);
+    expect(tick(0, 15, 0.25)).toMatch(/^00:15$/);
+    expect(tick(0, 0, 0.25)).not.toContain(':');
   });
   it('are filling until their last hour has passed', () => {
     const start = new Date(2026, 11, 14, 6);

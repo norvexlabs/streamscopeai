@@ -261,6 +261,7 @@ impl WithoutContent for AuditLogEntry {
             catchall_method: _,
             status_code: _,
             error_category: _,
+            failure_class: _,
             limit_bucket: _,
             user_email: _,
             upstream_server_name: _,
@@ -287,7 +288,7 @@ impl WithoutContent for McpAuditLogEntry {
             // The resource asked for: a path, a URL or a query the caller
             // wrote.
             resource_uri,
-            // The upstream's own words about the failure. `error_code` and
+            // The upstream's own words about the failure. `error_category`, `error_code` and
             // `status_code` stay.
             error_message,
             // What a rule or the stream pump recorded about the call's body.
@@ -317,6 +318,7 @@ impl WithoutContent for McpAuditLogEntry {
             tool_id: _,
             prompt_id: _,
             status_code: _,
+            error_category: _,
             error_code: _,
             latency_total_ms: _,
             upstream_latency_ms: _,
@@ -591,6 +593,7 @@ mod tests {
             catchall_method: None,
             status_code: Some(502),
             error_category: Some("upstream".into()),
+            failure_class: Some(crate::audit_store::failures::FailureClass::Failed),
             error_detail: Some(SECRET.into()),
             limit_bucket: None,
             media_call: Some(sqlx::types::Json(media_call)),
@@ -623,6 +626,7 @@ mod tests {
         assert_eq!(json["latency_total_ms"], 9);
         assert_eq!(json["status_code"], 502);
         assert_eq!(json["error_category"], "upstream");
+        assert_eq!(json["failure_class"], "failed");
         assert_eq!(json["finish_reason"], "stop");
         assert_eq!(json["workspace_name"], "Team");
         assert_eq!(json["key_prefix"], "sk-abc");
@@ -652,6 +656,7 @@ mod tests {
             prompt_id: Some("summarise".into()),
             resource_uri: Some(format!("file:///{SECRET}")),
             status_code: Some(200),
+            error_category: Some("rpc_error".into()),
             error_code: Some(-32000),
             error_message: Some(SECRET.into()),
             latency_total_ms: Some(12),
@@ -676,6 +681,7 @@ mod tests {
         assert_eq!(json["prompt_id"], "summarise");
         assert_eq!(json["virtual_server_slug"], "tools");
         assert_eq!(json["error_code"], -32000);
+        assert_eq!(json["error_category"], "rpc_error");
         assert_eq!(json["status_code"], 200);
         assert_eq!(json["upstream_latency_ms"], 11);
         assert_eq!(json["response_bytes"], 200);

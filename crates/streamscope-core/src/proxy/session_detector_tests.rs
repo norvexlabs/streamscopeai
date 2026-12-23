@@ -1113,3 +1113,157 @@ fn a_cut_history_is_found_across_the_parts_a_chain_shares() {
     let cut = detector.detect(user, key, Uuid::nil(), &h(&["b", "c", "e"]), root(&["b"]), Some("s"));
     assert_eq!((cut.session_id, cut.is_baseline, cut.parent_request_id), (one.session_id, true, None));
 }
+
+/// The session named for a request refused before it was served.
+fn refuse(d: &SessionDetector, user: Uuid, key: Uuid, names: &[&str], csid: Option<&str>) -> Uuid {
+    d.conversation_of_refused(user, key, Uuid::nil(), &h(names), root(names), csid, key_of(user, key, names, csid))
+}
+
+#[test]
+fn a_refused_first_turn_and_its_retry_are_one_session_and_turn_zero() {
+    for csid in [None, Some("cs")] {
+        let d = SessionDetector::new(20, HOUR);
+        let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+        let refused = refuse(&d, user, key, &["a"], csid);
+        assert_eq!(refuse(&d, user, key, &["a"], csid), refused, "each attempt names the same session");
+        let (served, held) = arrive(&d, user, key, &["a"], csid);
+        assert_eq!((served.session_id, served.turn_number), (refused, 0), "{csid:?}");
+        assert_eq!((served.parent_request_id, served.is_baseline), (None, true));
+        drop(held);
+        let (next, _g) = arrive(&d, user, key, &["a", "b", "c"], csid);
+        assert_eq!((next.session_id, next.turn_number), (refused, 1));
+        // The control: another opening is another session.
+        assert_ne!(refuse(&d, user, key, &["z"], csid), refused);
+    }
+}
+
+#[test]
+fn a_refused_later_turn_leaves_its_number_and_parent_to_the_retry() {
+    for csid in [None, Some("cs")] {
+        let d = SessionDetector::new(20, HOUR);
+        let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = d.detect(user, key, Uuid::nil(), &h(&["a"]), root(&["a"]), csid);
+        let first_request = Uuid::new_v4();
+        d.record(user, key, first_request, &first, &h(&["a"]), csid);
+        for _ in 0..3 {
+            assert_eq!(refuse(&d, user, key, &["a", "b", "c"], csid), first.session_id);
+        }
+        let (served, _g) = arrive(&d, user, key, &["a", "b", "c"], csid);
+        assert_eq!((served.session_id, served.turn_number), (first.session_id, 1), "{csid:?}");
+        assert_eq!((served.parent_request_id, served.is_baseline), (Some(first_request), false));
+    }
+}
+
+#[test]
+fn a_refused_copy_of_a_request_being_served_names_its_session() {
+    let d = SessionDetector::new(20, HOUR);
+    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (serving, _held) = arrive(&d, user, key, &["a"], None);
+    assert_eq!(refuse(&d, user, key, &["a"], None), serving.session_id);
+}
+
+#[test]
+fn a_remembered_refusal_opens_one_session_for_its_own_request_only() {
+    let d = SessionDetector::new(20, HOUR);
+    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let refused = refuse(&d, user, key, &["a"], None);
+    // Another key's same body, and another user's, are other requests.
+    assert_ne!(arrive(&d, user, Uuid::new_v4(), &["a"], None).0.session_id, refused);
+    assert_ne!(arrive(&d, Uuid::new_v4(), key, &["a"], None).0.session_id, refused);
+    let (retry, held) = arrive(&d, user, key, &["a"], None);
+    assert_eq!(retry.session_id, refused);
+    drop(held);
+    // Served once: the same request again is the conversation asking again.
+    assert_ne!(arrive(&d, user, key, &["a"], None).0.session_id, refused);
+}
+
+#[test]
+fn a_request_that_failed_after_its_detection_hands_its_session_to_its_retry() {
+    let d = SessionDetector::new(20, HOUR);
+    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let request = key_of(user, key, &["a"], None);
+    let (failed, held) = d.detect_serving(user, key, Uuid::nil(), &h(&["a"]), root(&["a"]), None, request);
+    assert!(failed.opens_unnamed(None) && !failed.opens_unnamed(Some("cs")));
+    d.not_served(request, failed.session_id);
+    drop(held);
+    let (retry, _g) = arrive(&d, user, key, &["a"], None);
+    assert_eq!((retry.session_id, retry.turn_number), (failed.session_id, 0));
+}
+
+#[test]
+fn a_request_that_got_no_answer_hands_its_session_on_by_its_guard() {
+    let d = SessionDetector::new(20, HOUR);
+    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let (failed, held) = arrive(&d, user, key, &["a"], None);
+    // It was recorded as a turn, as a request that was sent is.
+    d.record(user, key, Uuid::new_v4(), &failed, &h(&["a"]), None);
+    held.not_served(&d);
+    drop(held);
+    let (retry, held) = arrive(&d, user, key, &["a"], None);
+    assert_eq!((retry.session_id, retry.turn_number), (failed.session_id, 0));
+    // Released already, with a copy still being served: that one has the session.
+    let (_, copy) = arrive(&d, user, key, &["a"], None);
+    held.release();
+    held.not_served(&d);
+    drop((held, copy));
+    assert_ne!(arrive(&d, user, key, &["a"], None).0.session_id, failed.session_id);
+}
+
+/// The first copy is replaced by a second one, which is served: the same request
+/// later opens a conversation of its own.
+#[test]
+fn a_request_served_by_another_copy_is_not_remembered() {
+    let d = SessionDetector::new(20, HOUR);
+    let (user, key) = (Uuid::new_v4(), Uuid::new_v4());
+    let request = key_of(user, key, &["a"], None);
+    let (first, first_held) = arrive(&d, user, key, &["a"], None);
+    let (copy, copy_held) = arrive(&d, user, key, &["a"], None);
+    assert_eq!(copy.session_id, first.session_id);
+    d.not_served(request, first.session_id);
+    drop((first_held, copy_held));
+    assert_ne!(arrive(&d, user, key, &["a"], None).0.session_id, first.session_id);
+
+    // The copy arrives after the first one failed, before it is over.
+    let (first, first_held) = arrive(&d, user, key, &["a"], None);
+    d.not_served(request, first.session_id);
+    let (copy, copy_held) = arrive(&d, user, key, &["a"], None);
+    assert_eq!(copy.session_id, first.session_id);
+    drop((first_held, copy_held));
+    assert_ne!(arrive(&d, user, key, &["a"], None).0.session_id, first.session_id);
+}
+
+#[test]
+fn remembered_refusals_are_bounded_and_expire() {
+    let d = SessionDetector::new(20, HOUR);
+    let key_at = |i: usize| {
+        let mut key = [0u8; 32];
+        key[..8].copy_from_slice(&i.to_le_bytes());
+        key
+    };
+    for i in 0..UNSERVED_KEPT - 1 {
+        d.not_served(key_at(i), Uuid::nil());
+    }
+    d.not_served(key_at(UNSERVED_KEPT), Uuid::nil());
+    assert_eq!(d.unserved.len(), UNSERVED_KEPT, "the last place is used");
+    d.not_served(key_at(UNSERVED_KEPT + 1), Uuid::nil());
+    assert_eq!(d.unserved.len(), UNSERVED_KEPT, "and none past it");
+    // One already remembered is still refreshed.
+    d.not_served(key_at(0), Uuid::max());
+    assert_eq!(d.unserved.get(&key_at(0)).unwrap().0, Uuid::max());
+    let Some(past) = Instant::now().checked_sub(UNSERVED_TTL) else { return };
+    d.unserved.get_mut(&key_at(1)).unwrap().1 = past;
+    // Refused while full just now, which put no clean-up off: one is due a second
+    // after the last, however many are refused meanwhile.
+    let last = epoch_millis() - 999;
+    d.unserved_swept_ms.store(last, Ordering::Release);
+    d.not_served(key_at(UNSERVED_KEPT + 2), Uuid::nil());
+    if d.unserved.len() == UNSERVED_KEPT && !d.unserved.contains_key(&key_at(UNSERVED_KEPT + 2)) {
+        assert_eq!(d.unserved_swept_ms.load(Ordering::Acquire), last, "not swept, so not counted as a sweep");
+    }
+    d.unserved_swept_ms.store(0, Ordering::Release);
+    d.not_served(key_at(UNSERVED_KEPT + 2), Uuid::nil());
+    assert!(d.unserved.contains_key(&key_at(UNSERVED_KEPT + 2)) && !d.unserved.contains_key(&key_at(1)), "the expired one's place");
+    d.unserved.get_mut(&key_at(2)).unwrap().1 = past;
+    d.prune_expired_users();
+    assert_eq!(d.unserved.len(), UNSERVED_KEPT - 1, "only the expired one goes");
+}

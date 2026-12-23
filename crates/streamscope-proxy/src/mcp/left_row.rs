@@ -20,6 +20,7 @@
 //!   is written on a task of its own;
 //! - outside a scope (a detached task) every call here does nothing.
 
+use streamscope_core::audit::ErrorCategory;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
@@ -75,7 +76,7 @@ pub(crate) fn abandoned(request_id: uuid::Uuid, method: String) -> McpAuditRecor
         detection_method: None,
         latency_total_ms: 0,
         status_code: Some(499),
-        error_category: Some("client_disconnect".to_string()),
+        error_category: Some(ErrorCategory::ClientDisconnect),
         error_detail: None,
         limit_bucket: None,
         virtual_server_id: uuid::Uuid::nil(),
@@ -140,7 +141,7 @@ impl Drop for Mark {
             // left: the row says the gateway failed.
             tracing::error!(request_id = %record.request_id, method = %record.method, "an MCP call's handler panicked");
             record.status_code = Some(500);
-            record.error_category = Some("internal".to_string());
+            record.error_category = Some(ErrorCategory::Internal);
             record.error_detail = Some("the gateway failed while the call was with the upstream".to_string());
         } else {
             tracing::warn!(request_id = %record.request_id, method = %record.method, "client disconnected before the MCP answer");
@@ -230,7 +231,7 @@ mod tests {
         assert!(unwound.is_err());
         let row = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.expect("a row").expect("open");
         assert_eq!(row.status_code, Some(500));
-        assert_eq!(row.error_category.as_deref(), Some("internal"));
+        assert_eq!(row.error_category.map(streamscope_core::audit::ErrorCategory::as_str), Some("internal"));
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err(), "a second row");
     }

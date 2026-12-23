@@ -3,8 +3,11 @@
 //! that share its session id. The caller builds the timeline's events from
 //! these rows through the canonical `build_events` pipeline.
 
+use std::sync::LazyLock;
+
 use uuid::Uuid;
 
+use super::asking::ARGUMENTS_HASH;
 use super::scope::TurnsView;
 use crate::db::tenant::Scoped;
 use crate::routes::audit::{A2aTransformDiff, McpTransformDiff, SessionTurnSummary};
@@ -21,6 +24,8 @@ pub(crate) struct McpCallRowForSession {
     pub(crate) tool_id: Option<String>,
     /// The model's id for the call, where the client states it.
     pub(crate) tool_use_id: Option<String>,
+    /// [`ARGUMENTS_HASH`](super::asking::ARGUMENTS_HASH).
+    pub(crate) arguments_hash: Option<String>,
     pub(crate) prompt_id: Option<String>,
     pub(crate) resource_uri: Option<String>,
     pub(crate) error_code: Option<i32>,
@@ -37,11 +42,11 @@ pub(crate) struct McpCallRowForSession {
 
 /// The select list of an [`McpCallRowForSession`] over `MCP_AUDIT_JOIN` followed
 /// by [`MCP_CALL_JOINS`] — the one copy every read of an MCP call uses.
-pub(crate) const MCP_CALL_COLUMNS: &str = "request_id, timestamp, g.session_id AS client_session_id, m.method, m.tool_id, m.tool_use_id, m.prompt_id, \
+pub(crate) static MCP_CALL_COLUMNS: LazyLock<String> = LazyLock::new(|| format!("request_id, timestamp, g.session_id AS client_session_id, m.method, m.tool_id, m.tool_use_id, {ARGUMENTS_HASH} AS arguments_hash, m.prompt_id, \
      m.resource_uri, m.error_code, m.error_message, \
      g.status_code, g.latency_total_ms, m.transform_diff, \
      vs.slug AS virtual_server_slug, up.name AS upstream_server_name, \
-     m.params, m.result, m.badges";
+     m.params, m.result, m.badges"));
 
 /// The lookups [`MCP_CALL_COLUMNS`] reads beside `MCP_AUDIT_JOIN`.
 pub(crate) const MCP_CALL_JOINS: &str = "LEFT JOIN mcp_virtual_servers vs ON vs.id = m.virtual_server_id \
@@ -465,10 +470,11 @@ pub(crate) async fn mcp_calls(
     span: &CallScope,
 ) -> sqlx::Result<Vec<McpCallRowForSession>> {
     sqlx::query_as::<_, McpCallRowForSession>(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {MCP_CALL_COLUMNS} \
+        "SELECT {columns} \
          FROM {join} {MCP_CALL_JOINS} \
          WHERE g.session_id = ANY($1) {window} {view} \
          ORDER BY timestamp ASC",
+        columns = *MCP_CALL_COLUMNS,
         join = crate::audit_store::filters::MCP_AUDIT_JOIN,
         window = crate::audit_store::filters::window_sql(crate::audit_store::filters::MCP_AUDIT_WINDOW, 2, 3),
         view = call_view_sql(4, 5),

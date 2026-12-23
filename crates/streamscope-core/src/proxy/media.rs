@@ -8,6 +8,7 @@
 //! forward the original Content-Type header so the upstream receives the correct
 //! boundary string.
 
+use crate::audit::ErrorCategory;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -1154,11 +1155,8 @@ struct MediaErrorAuditCtx<'a> {
     model_requested: &'a str,
     model_used: Option<&'a str>,
     provider: Option<&'a str>,
-    app_id: Option<&'a str>,
-    /// How `app_id` was recognised.
-    detection_method: Option<&'a str>,
-    /// The client's User-Agent as stored.
-    user_agent: Option<&'a str>,
+    /// Who sent it, once authenticated.
+    sent_by: Option<&'a attribution::Attribution>,
     endpoint: Option<MediaEndpoint>,
     /// The upstream the request was last sent to.
     attempted: super::AttemptedUpstream,
@@ -1198,9 +1196,11 @@ impl MediaErrorAuditCtx<'_> {
         // another's model.
         ctx.attempted.stamp(record);
         record.moved_on_from = ctx.attempts.moved_on_from().to_vec();
-        record.app_id = ctx.app_id.map(|s| s.to_string());
-        record.detection_method = ctx.detection_method.map(|s| s.to_string());
-        record.user_agent = ctx.user_agent.map(|s| s.to_string());
+        if let Some(sent_by) = ctx.sent_by {
+            sent_by.stamp(record);
+            // A media call is a turn of the session its client names.
+            record.conversation_id = record.session_id;
+        }
         if let Some(ep) = ctx.endpoint {
             // Even on pre-request errors we tag the canonical endpoint so analytics
             // can classify the failure; input/output are empty because the body was
@@ -1260,7 +1260,7 @@ fn abandoned_status(panicked: bool) -> AuditRecord {
         tracing::error!("the handler of a forwarded request panicked");
         AuditRecord {
             status_code: Some(500),
-            error_category: Some("internal".to_string()),
+            error_category: Some(ErrorCategory::Internal),
             error_detail: Some("the gateway failed while the request was with the provider".to_string()),
             ..Default::default()
         }
@@ -1268,7 +1268,7 @@ fn abandoned_status(panicked: bool) -> AuditRecord {
         tracing::warn!("client disconnected before the answer was read");
         AuditRecord {
             status_code: Some(499),
-            error_category: Some("client_disconnect".to_string()),
+            error_category: Some(ErrorCategory::ClientDisconnect),
             ..Default::default()
         }
     }
@@ -1421,9 +1421,7 @@ async fn media_handler_inner(
         model_requested: "",
         model_used: None,
         provider: None,
-        app_id: None,
-        detection_method: None,
-        user_agent: None,
+        sent_by: None,
         endpoint: Some(endpoint),
         attempted: super::AttemptedUpstream::default(),
         attempts: super::AttemptLog::default(),
@@ -1459,6 +1457,8 @@ async fn media_handler_inner(
     err_ctx.key_id = ctx.user.key_id;
     err_ctx.provenance = ctx.user.provenance;
     err_ctx.currency = ctx.config.pricing.accounting_currency;
+    let attr = attribution::extract_attribution(&headers, ctx.user.user_id, &ctx.config.app_patterns, ctx.user.inline_ai);
+    err_ctx.sent_by = Some(&attr);
 
     // --- Rate limit (RPM only for media) — no-op unless a cap is configured ---
     if let Err(e) = crate::middleware::rate_limit::check_rate_limit(&ctx.user, &state.usage, crate::middleware::rate_limit::RateSurface::Llm) {
@@ -1552,12 +1552,7 @@ async fn media_handler_inner(
         return Err(err);
     }
 
-    // --- Attribution ---
-    let attr = attribution::extract_attribution(&headers, ctx.user.user_id, &ctx.config.app_patterns, ctx.user.inline_ai);
     err_ctx.model_requested = &model_requested;
-    err_ctx.app_id = attr.app_id.as_deref();
-    err_ctx.detection_method = attr.detection_method.as_deref();
-    err_ctx.user_agent = attr.user_agent.as_deref();
 
     // --- Resolve upstream target ---
     // Session-pin upstream selection (preserves the provider prompt cache across
@@ -1984,7 +1979,7 @@ async fn media_handler_inner(
             None
         },
         error_category: if !upstream_status.is_success() {
-            Some("upstream".to_string())
+            Some(ErrorCategory::Upstream)
         } else {
             None
         },
@@ -2213,6 +2208,8 @@ struct CatchallErrorAuditCtx {
     currency: crate::pricing::Currency,
     path: String,
     method: String,
+    /// Who sent it, once authenticated.
+    sent_by: Option<attribution::Attribution>,
     /// The upstream the request was sent to, once it was.
     attempted: super::AttemptedUpstream,
 }
@@ -2237,6 +2234,9 @@ impl CatchallErrorAuditCtx {
     fn describe(&self, record: &mut AuditRecord) {
         record.provenance = self.provenance.record().or(record.provenance);
         self.attempted.stamp(record);
+        if let Some(sent_by) = &self.sent_by {
+            sent_by.stamp(record);
+        }
         record.badges = vec![crate::audit::AuditBadge::Catchall];
         record.catchall_path = Some(self.path.clone());
         record.catchall_method = Some(self.method.clone());
@@ -2365,6 +2365,7 @@ async fn catchall_handler_inner(
         currency: crate::pricing::Currency::USD,
         path: canonical_path.clone(),
         method: method.to_string(),
+        sent_by: None,
         attempted: super::AttemptedUpstream::default(),
     };
 
@@ -2398,6 +2399,10 @@ async fn catchall_handler_inner(
     err_ctx.key_id = ctx.user.key_id;
     err_ctx.provenance = ctx.user.provenance;
     err_ctx.currency = ctx.config.pricing.accounting_currency;
+    // The end client's identity is honored only from an inline key (the /fwd
+    // BYOK path), never a normal key.
+    let attr = attribution::extract_attribution(&headers, ctx.user.user_id, &ctx.config.app_patterns, ctx.user.inline_ai);
+    err_ctx.sent_by = Some(attr.clone());
 
     // A path the provider could read as another one is refused before any rule
     // sees it.
@@ -2675,9 +2680,6 @@ async fn catchall_handler_inner(
     };
 
     // --- Build audit record (minimal — path, status, latency, body size) ---
-    // Forwarded end-client identity is honored only from an inline key (the
-    // /fwd BYOK path), never a normal key.
-    let attr = attribution::extract_attribution(&headers, ctx.user.user_id, &ctx.config.app_patterns, ctx.user.inline_ai);
     let mut record = AuditRecord {
         request_id,
         timestamp: chrono::Utc::now(),
@@ -2687,13 +2689,6 @@ async fn catchall_handler_inner(
         key_id: ctx.user.key_id,
         provenance: ctx.user.provenance.record(),
         cost_currency: ctx.config.pricing.accounting_currency,
-        app_id: attr.app_id,
-        // How the app was named and the evidence it was named from.
-        detection_method: attr.detection_method,
-        user_agent: attr.user_agent,
-        client_ip: attr.client_ip,
-        end_user: attr.end_user,
-        end_user_groups: attr.end_user_groups,
         latency_total_ms,
         latency_ttft_ms: latency_total_ms,
         badges: vec![crate::audit::AuditBadge::Catchall],
@@ -2711,7 +2706,7 @@ async fn catchall_handler_inner(
             None
         },
         error_category: if !upstream_status.is_success() {
-            Some("upstream".to_string())
+            Some(ErrorCategory::Upstream)
         } else {
             None
         },
@@ -2727,6 +2722,7 @@ async fn catchall_handler_inner(
         },
         ..Default::default()
     };
+    attr.stamp(&mut record);
     if let Some(diff) = forward_diff {
         record.transform_diff = Some(diff);
         record.badges.push(crate::audit::AuditBadge::Modified);
@@ -3325,9 +3321,9 @@ data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3}}\n\n",
     #[test]
     fn a_guard_row_says_whether_the_client_left_or_the_gateway_failed() {
         let failed = abandoned_status(true);
-        assert_eq!((failed.status_code, failed.error_category.as_deref()), (Some(500), Some("internal")));
+        assert_eq!((failed.status_code, failed.error_category.map(crate::audit::ErrorCategory::as_str)), (Some(500), Some("internal")));
         let left = abandoned_status(false);
-        assert_eq!((left.status_code, left.error_category.as_deref()), (Some(499), Some("client_disconnect")));
+        assert_eq!((left.status_code, left.error_category.map(crate::audit::ErrorCategory::as_str)), (Some(499), Some("client_disconnect")));
     }
 
     /// Video generation is priced per second of the video asked for, and the

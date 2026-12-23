@@ -17,6 +17,7 @@
 //! Enforcement rewrites the payload; the audit row keeps the original prose plus
 //! a diff of what fired, so an operator always sees what was really said.
 
+use streamscope_core::audit::ErrorCategory;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -1040,10 +1041,10 @@ fn service_headers(headers: &HeaderMap) -> Vec<(&'static str, String)> {
 /// or the byte cap.
 ///
 /// `gateway_audit.error_category` values the pump writes. The dashboards
-/// aggregate on these strings, so a client hanging up must not land in the
+/// aggregate on these, so a client hanging up must not land in the
 /// upstream bucket — that would blame the agent for a well-behaved client.
-const UPSTREAM_ERROR: &str = "upstream";
-const CANCELLED: &str = "cancelled";
+const UPSTREAM_ERROR: ErrorCategory = ErrorCategory::Upstream;
+const CANCELLED: ErrorCategory = ErrorCategory::Cancelled;
 
 /// How the error of a stream that could not be decoded begins.
 const MALFORMED_SSE: &str = "malformed upstream SSE";
@@ -1052,9 +1053,9 @@ const MALFORMED_SSE: &str = "malformed upstream SSE";
 /// error (`rpc_error`, with a code or without), else an HTTP refusal the agent
 /// gave without one (an expired token's bare 401). Every failing row names a
 /// category: the dashboards count failures by it alone.
-fn failure_category(status: u16, rpc_error: bool) -> Option<&'static str> {
+fn failure_category(status: u16, rpc_error: bool) -> Option<ErrorCategory> {
     if rpc_error {
-        return Some("rpc_error");
+        return Some(ErrorCategory::RpcError);
     }
     (status >= 400).then_some(UPSTREAM_ERROR)
 }
@@ -1247,7 +1248,7 @@ async fn stream_response(
 
         let mut total_bytes: usize = 0;
         let mut capture = StreamCapture::new(audit_byte_cap);
-        let mut failure: Option<(&'static str, String)> = None;
+        let mut failure: Option<(ErrorCategory, String)> = None;
         let mut client_connected = true;
 
         'pump: loop {
@@ -1398,7 +1399,7 @@ async fn stream_response(
         record.latency_total_ms = started.elapsed().as_millis() as u64;
         record.upstream_latency_ms = record.latency_total_ms;
         if let Some((category, detail)) = failure {
-            record.error_category = Some(category.to_string());
+            record.error_category = Some(category);
             record.error_detail = Some(detail.clone());
             record.error_message = Some(detail);
         }
@@ -1458,7 +1459,7 @@ impl AuditDraft<'_> {
             detection_method: self.identity.detection_method.clone(),
             latency_total_ms: self.started.elapsed().as_millis() as u64,
             status_code: Some(status),
-            error_category: failure_category(status, false).map(str::to_string),
+            error_category: failure_category(status, false),
             error_detail: None,
             limit_bucket: None,
             agent_id: self.identity.agent.id,
@@ -1492,7 +1493,7 @@ impl AuditDraft<'_> {
     async fn record_rejection(&self, err: &AppError) {
         let (status, category, detail) = err.audit_error_info();
         let mut record = self.base_record(status);
-        record.error_category = Some(category.to_string());
+        record.error_category = Some(category);
         record.error_detail = Some(detail);
         record.limit_bucket = err.limit_bucket().map(|b| b.as_str().to_string());
         self.emit(record).await;
@@ -1584,7 +1585,7 @@ impl AuditDraft<'_> {
         // same value the MCP path stamps, so the dashboard's error breakdown
         // buckets both protocols together instead of growing a per-protocol
         // bucket the UI has no arm for.
-        record.error_category = failure_category(status.as_u16(), agent_error.is_some()).map(str::to_string);
+        record.error_category = failure_category(status.as_u16(), agent_error.is_some());
         record.error_detail = error_message;
         record.upstream_latency_ms = upstream_ms;
         record.response_bytes = Some(body.len() as i32);
@@ -1642,7 +1643,7 @@ fn json_response(status: StatusCode, body: Value) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
-    use super::{UPSTREAM_ERROR, failure_category, rpc_error};
+    use super::{ErrorCategory, UPSTREAM_ERROR, failure_category, rpc_error};
 
     #[test]
     fn a_null_error_member_is_no_error() {
@@ -1657,7 +1658,7 @@ mod tests {
         assert_eq!(failure_category(399, false), None);
         assert_eq!(failure_category(400, false), Some(UPSTREAM_ERROR));
         assert_eq!(failure_category(401, false), Some(UPSTREAM_ERROR));
-        assert_eq!(failure_category(200, true), Some("rpc_error"));
-        assert_eq!(failure_category(502, true), Some("rpc_error"));
+        assert_eq!(failure_category(200, true), Some(ErrorCategory::RpcError));
+        assert_eq!(failure_category(502, true), Some(ErrorCategory::RpcError));
     }
 }

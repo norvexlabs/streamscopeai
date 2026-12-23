@@ -450,14 +450,42 @@ pub fn builtin_name(member: &str) -> String {
 }
 
 /// A single function declaration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeminiFunctionDecl {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The parameters as Gemini's own `Schema`, an OpenAPI subset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
+    /// The parameters as JSON Schema: "mutually exclusive with `parameters`"
+    /// (`FunctionDeclaration`, Gemini API definition). It holds keywords
+    /// `Schema` has no field for, so it is never moved to `parameters`.
+    #[serde(skip_serializing_if = "Option::is_none", alias = "parameters_json_schema")]
+    pub parameters_json_schema: Option<Value>,
+    /// Every other member (`response`, `responseJsonSchema`, `behavior`), kept
+    /// so a same-protocol forward, which re-serializes this struct, sends it.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, Value>,
+}
+
+impl GeminiFunctionDecl {
+    /// The parameters' schema, in whichever of the two members holds it.
+    pub fn schema(&self) -> Option<&Value> {
+        self.parameters.as_ref().or(self.parameters_json_schema.as_ref())
+    }
+
+    /// Writes the parameters' schema to the member the declaration uses, and
+    /// to that one alone.
+    pub fn set_schema(&mut self, schema: Option<Value>) {
+        if self.parameters.is_none() && self.parameters_json_schema.is_some() {
+            self.parameters_json_schema = schema;
+        } else {
+            self.parameters = schema;
+            self.parameters_json_schema = None;
+        }
+    }
 }
 
 /// Tool configuration (function calling mode).
@@ -1049,6 +1077,7 @@ mod tests {
                     name: "search".to_string(),
                     description: Some("Search the web".to_string()),
                     parameters: Some(serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}})),
+                    ..Default::default()
                 }]),
             }]),
             tool_config: None,

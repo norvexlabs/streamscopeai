@@ -13,6 +13,7 @@ use super::filters::{
     A2A_AUDIT_WINDOW, AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, MCP_AUDIT_WINDOW, WEB_AUDIT_WINDOW, since_sql, until_sql, app_is_sql, app_matches_sql, upstream_matches_sql, text_match_binds, TEXT_MATCH_BINDS,
 };
 use super::scope::AuditScope;
+use crate::audit_store::failures::{bound_category, class_column, push_failure_filter};
 use crate::routes::client_access_profiles::AUDIT_SESSION_ALERTS_SHOWN;
 use super::search::{SearchRows, SearchWalk};
 use crate::sql_pattern::{contains_pattern, search_pattern};
@@ -166,7 +167,10 @@ fn finish_reason_display(raw: &str) -> &'static str {
     }
 }
 
-const ALL_COLUMNS: &str = "\
+/// The whole row of a model request.
+static ALL_COLUMNS: LazyLock<String> = LazyLock::new(|| format!("{STORED_COLUMNS}, {}", class_column()));
+
+const STORED_COLUMNS: &str = "\
     g.request_id, g.timestamp, g.user_id, g.tenant_id, g.app_id, g.session_id, g.run_id, g.attestation, \
     ct.session_id AS conversation_session_id, \
     g.user_agent, g.detection_method, \
@@ -233,7 +237,7 @@ pub(crate) enum ArmRead<'k> {
 impl ArmRead<'_> {
     /// The select list, the FROM and the first free bind of an arm whose whole
     /// row is `columns` over `join`.
-    fn shape(self, columns: &'static str, join: &'static str) -> (&'static str, String, u32) {
+    fn shape<'c>(self, columns: &'c str, join: &'static str) -> (&'c str, String, u32) {
         match self {
             ArmRead::Keys => (KEY_COLUMNS, join.to_string(), 1),
             ArmRead::RowsOf(_) => (columns, keys_driven(join), 3),
@@ -371,7 +375,7 @@ async fn read_llm<T: ArmRow>(
         return Ok(SearchRows { rows: Vec::new(), scan_cut: false });
     }
 
-    let (columns, _, _) = read.shape(ALL_COLUMNS, AUDIT_LOG_JOIN);
+    let (columns, _, _) = read.shape(&ALL_COLUMNS, AUDIT_LOG_JOIN);
 
     if let ArmRead::RowsOf(keys) = read {
         let (mut sql, filters) = llm_list_sql(query, scope, columns, &SEARCH_KEYS_JOIN, 3);
@@ -617,16 +621,7 @@ fn llm_filters(query: &AuditQuery, scope: &AuditScope, mut bind_idx: u32) -> Llm
         sql.push_str(&format!(" AND {}", app_is_sql("g.app_id", bind_idx)));
         bind_idx += 1;
     }
-    if let Some(ec) = &query.error_category {
-        if ec == "_any" {
-            sql.push_str(" AND g.error_category IS NOT NULL");
-        } else if ec == "_none" {
-            sql.push_str(" AND g.error_category IS NULL");
-        } else {
-            sql.push_str(&format!(" AND g.error_category = ${bind_idx}"));
-            bind_idx += 1;
-        }
-    }
+    push_failure_filter(&mut sql, query.error_category.as_deref(), &mut bind_idx);
     if let Some(mt) = &query.media_type {
         if let Some(clause) = media_category_filter_sql(mt) {
             sql.push_str(clause);
@@ -722,10 +717,9 @@ fn bind_llm_filters<'q, T>(
     if let Some(app) = &query.app {
         q = q.bind(streamscope_core::pg_text::storable_str(app).into_owned());
     }
-    if let Some(error_category) = &query.error_category
-        && !matches!(error_category.as_str(), "_any" | "_none") {
-            q = q.bind(error_category.clone());
-        }
+    if let Some(category) = bound_category(query.error_category.as_deref()) {
+        q = q.bind(category.to_owned());
+    }
     // `media_type` carries no bind: `media_category_filter_sql` renders it as an
     // inline IN clause over literal endpoint names.
     if let Some(user_email) = &query.user_email {
@@ -775,7 +769,7 @@ const MCP_COLUMNS: &str = "\
     m.mcp_session_id, m.virtual_server_id, vs.slug AS virtual_server_slug, \
     m.upstream_server_id, up.name AS upstream_server_name, \
     m.method, m.tool_id, m.prompt_id, m.resource_uri, \
-    g.status_code, m.error_code, m.error_message, \
+    g.status_code, g.error_category, m.error_code, m.error_message, \
     g.latency_total_ms, m.upstream_latency_ms, \
     m.request_bytes, m.response_bytes, \
     m.protocol_version, m.badges, m.transform_diff, \
@@ -887,16 +881,7 @@ fn mcp_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> St
     // "Errors" tile links to `?error_category=_any&kind=all`, so an arm that
     // left it off would list non-error rows beside the filtered ones. The MCP
     // filter toolbar hides it from the operator.
-    if let Some(ec) = &query.error_category {
-        if ec == "_any" {
-            sql.push_str(" AND g.error_category IS NOT NULL");
-        } else if ec == "_none" {
-            sql.push_str(" AND g.error_category IS NULL");
-        } else {
-            sql.push_str(&format!(" AND g.error_category = ${bind_idx}"));
-            bind_idx += 1;
-        }
-    }
+    push_failure_filter(&mut sql, query.error_category.as_deref(), &mut bind_idx);
     push_shared_filters(&mut sql, query, "m.badges", &mut bind_idx);
     let figure = figure_order(query.sort, ArmFigures::GATEWAY);
     sql.push_str(&format!(
@@ -976,10 +961,8 @@ pub(crate) async fn read_mcp<T: ArmRow>(
     if let Some(us_id) = query.upstream_server_id {
         q = q.bind(us_id);
     }
-    if let Some(ec) = &query.error_category
-        && !matches!(ec.as_str(), "_any" | "_none")
-    {
-        q = q.bind(ec);
+    if let Some(category) = bound_category(query.error_category.as_deref()) {
+        q = q.bind(category.to_owned());
     }
     q = bind_shared_filters(q, query);
     q = q.bind(limit + 1).bind(offset);
@@ -1110,16 +1093,7 @@ fn web_list_sql(
         ));
         bind_idx += 1;
     }
-    if let Some(ec) = &query.error_category {
-        if ec == "_any" {
-            sql.push_str(" AND g.error_category IS NOT NULL");
-        } else if ec == "_none" {
-            sql.push_str(" AND g.error_category IS NULL");
-        } else {
-            sql.push_str(&format!(" AND g.error_category = ${bind_idx}"));
-            bind_idx += 1;
-        }
-    }
+    push_failure_filter(&mut sql, query.error_category.as_deref(), &mut bind_idx);
     if query.request_id.is_some() {
         sql.push_str(&format!(" AND g.request_id = ${bind_idx}"));
         bind_idx += 1;
@@ -1199,10 +1173,8 @@ pub(crate) async fn read_web<T: ArmRow>(
     if let Some(pattern) = search {
         q = q.bind(pattern);
     }
-    if let Some(error_category) = &query.error_category
-        && !matches!(error_category.as_str(), "_any" | "_none")
-    {
-        q = q.bind(error_category);
+    if let Some(category) = bound_category(query.error_category.as_deref()) {
+        q = q.bind(category.to_owned());
     }
     if let Some(rid) = query.request_id {
         q = q.bind(rid);
@@ -1378,16 +1350,7 @@ fn a2a_list_sql(query: &AuditQuery, scope: &AuditScope, read: ArmRead<'_>) -> Re
     }
     // Gateway-level error filter — keeps the Dashboard "Errors" click-through
     // (`?error_category=_any&kind=all`) consistent across every arm.
-    if let Some(ec) = &query.error_category {
-        if ec == "_any" {
-            sql.push_str(" AND g.error_category IS NOT NULL");
-        } else if ec == "_none" {
-            sql.push_str(" AND g.error_category IS NULL");
-        } else {
-            sql.push_str(&format!(" AND g.error_category = ${bind_idx}"));
-            bind_idx += 1;
-        }
-    }
+    push_failure_filter(&mut sql, query.error_category.as_deref(), &mut bind_idx);
     push_shared_filters(&mut sql, query, "a2.badges", &mut bind_idx);
     let figure = figure_order(query.sort, ArmFigures::GATEWAY);
     sql.push_str(&format!(
@@ -1454,10 +1417,8 @@ pub(crate) async fn read_a2a<T: ArmRow>(
     if let Some(rid) = query.request_id {
         q = q.bind(rid);
     }
-    if let Some(ec) = &query.error_category
-        && !matches!(ec.as_str(), "_any" | "_none")
-    {
-        q = q.bind(ec);
+    if let Some(category) = bound_category(query.error_category.as_deref()) {
+        q = q.bind(category.to_owned());
     }
     q = bind_shared_filters(q, query);
     q = q.bind(limit + 1).bind(offset);
@@ -1481,6 +1442,23 @@ pub(crate) async fn list_audit_rows(
 ) -> Result<OffsetPage<AuditLogRow>, ApiError> {
     // Both planes reach the list here: the order is checked once, for both.
     AuditSort::check(query.sort, query.kind, query.search.as_deref(), (query.start, query.end))?;
+    let failed = |e: sqlx::Error| {
+        tracing::error!("audit list transaction: {e}");
+        ApiError::internal("database query failed")
+    };
+    let mut tx = super::begin_without_jit(conn).await.map_err(failed)?;
+    let page = rows_of_kind(&mut tx, query, scope, limit, offset).await?;
+    tx.commit().await.map_err(failed)?;
+    Ok(page)
+}
+
+async fn rows_of_kind(
+    conn: &mut Scoped,
+    query: &AuditQuery,
+    scope: &AuditScope,
+    limit: i64,
+    offset: i64,
+) -> Result<OffsetPage<AuditLogRow>, ApiError> {
     Ok(match query.kind.unwrap_or_default() {
         AuditKind::Llm => list_audit_logs_llm(conn, query, scope, limit, offset)
             .await?
@@ -1719,23 +1697,26 @@ mod tests {
         }
     }
 
-    /// The select list of a statement: what stands between its SELECT and FROM.
+    /// The select list of a statement: what stands between its SELECT and its own
+    /// FROM, which is outside every parenthesis (a column may be a sub-query).
     fn select_list(sql: &str) -> &str {
         let body = sql.strip_prefix("SELECT ").expect("a SELECT");
-        body.split(" FROM ").next().expect("a FROM").trim()
+        let own = |at: usize| body[..at].matches('(').count() == body[..at].matches(')').count();
+        let (end, _) = body.match_indices(" FROM ").find(|(at, _)| own(*at)).expect("a FROM");
+        body[..end].trim()
     }
 
     /// Every arm's statement for `read`, as its read builds it, with the
     /// arm's whole row.
     fn arm_statements(read: ArmRead<'_>, query: &AuditQuery) -> Vec<(&'static str, String, &'static str)> {
         let scope = AuditScope::tenant(None, None);
-        let (llm_columns, llm_from, llm_first) = read.shape(ALL_COLUMNS, AUDIT_LOG_JOIN);
+        let (llm_columns, llm_from, llm_first) = read.shape(&ALL_COLUMNS, AUDIT_LOG_JOIN);
         let llm_from = match read {
             ArmRead::RowsOf(_) => SEARCH_KEYS_JOIN.clone(),
             ArmRead::Keys => llm_from,
         };
         vec![
-            ("llm", llm_list_sql(query, &scope, llm_columns, &llm_from, llm_first).0, ALL_COLUMNS),
+            ("llm", llm_list_sql(query, &scope, llm_columns, &llm_from, llm_first).0, ALL_COLUMNS.as_str()),
             ("mcp", mcp_list_sql(query, &scope, read), MCP_COLUMNS),
             ("web", web_list_sql(query, &scope, read, None).expect("a web statement"), WEB_COLUMNS),
             ("a2a", a2a_list_sql(query, &scope, read).expect("an A2A statement"), A2A_COLUMNS),

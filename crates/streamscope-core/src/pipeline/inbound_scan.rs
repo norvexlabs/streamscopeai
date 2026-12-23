@@ -1,0 +1,320 @@
+//! The part of the inbound guardrail nobody waits for.
+//!
+//! In observe the injection check changes nothing in a request, so the request
+//! leaves while its texts are read: [`scan_inbound_request`] returns an
+//! [`InboundScan`], the request's meta carries it, and whoever writes the
+//! request's row takes it and has the finished row wait for it
+//! ([`Scan::write_on`], on a task of its own: `proxy::late_row`).
+//!
+//! Invariants to preserve:
+//! - a scan is on one row: [`InboundScan::take`] gives it once;
+//! - an item is recorded as screened only when a row carries its verdict: a
+//!   scan dropped before that gives up its [`Claim`]s;
+//! - the texts are read as the client sent them, copied before any edit.
+//!
+//! [`scan_inbound_request`]: super::request::scan_inbound_request
+
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::audit::badge::{AuditBadge, BadgeBuilder, GuardrailAction};
+use crate::audit::AuditRecord;
+use crate::guardrail::screened::{Claim, Screened};
+use crate::guardrail::{Withheld, INCOMPLETE_SCAN_REASON};
+use crate::memory_budget::{Hold, MemoryBudget};
+use crate::proxy::ProxyStatsTrait;
+use crate::proxy::content::{GuardrailStepDiff, GuardrailStepOutcome};
+
+/// Whether the request waits for what an observing check reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observing {
+    /// It waits: its answer is the verdict (`/v1/analyze`).
+    Waits,
+    /// It leaves, and its row waits. Its texts are held in the request memory,
+    /// in the share of requests over their rate limit when it is one.
+    Beside { over_limit: bool },
+}
+
+/// What checks said of one conversation item, and did to it.
+#[derive(Debug, Default)]
+pub struct Findings {
+    pub steps: Vec<GuardrailStepDiff>,
+    /// A detector failed on it, alone or with its batch.
+    pub failed: bool,
+    /// Its texts as an enforce check wrote them, by their place in the item.
+    pub texts: Vec<(usize, String)>,
+    /// Why one of its texts was withheld, and whether it is the user's own.
+    pub withheld: Option<(Withheld, bool)>,
+}
+
+impl Findings {
+    /// The item's record: clean, or what every later request carrying it does
+    /// again. `None` when it was not read, and is to be read next time.
+    ///
+    /// A step with no verdict — an error, or a closed-mode withhold of what
+    /// the detector could not read — is a failure, not an edit to keep; but an
+    /// incomplete scan (a text past the window cap, empty, a window no cut can
+    /// fit, a count refused for its text) is the same every time, and is
+    /// recorded as it came out. What a transient cause left unread (the
+    /// classifier failing or timing out, a refusal, the round's time or token
+    /// budget) carries that cause's reason, never `incomplete_scan`, so it is
+    /// screened again next time.
+    pub fn verdict(&self) -> Option<Screened> {
+        let incomplete = |s: &&GuardrailStepDiff| s.error.as_deref() == Some(INCOMPLETE_SCAN_REASON);
+        let unread = |s: &GuardrailStepDiff| {
+            !incomplete(&s) && (matches!(s.outcome, GuardrailStepOutcome::Error) || s.category.is_none())
+        };
+        if self.failed || self.steps.iter().any(unread) {
+            return None;
+        }
+        // The badges every later request carrying the item carries again: the
+        // edits' finding, and an incomplete scan's — what was not read stays
+        // visible. An observe finding was recorded once, on the request it was
+        // first seen in.
+        let edits: Vec<_> = self.steps.iter().filter(|s| matches!(s.outcome, GuardrailStepOutcome::Blocked)).collect();
+        let mut categories: Vec<crate::guardrail::GuardrailCategory> = Vec::new();
+        for c in edits.iter().filter_map(|s| s.category) {
+            if !categories.contains(&c) {
+                categories.push(c);
+            }
+        }
+        let max_confidence = edits.iter().filter_map(|s| s.confidence).fold(0.0f32, f32::max);
+        let mut badges = Vec::new();
+        if !self.texts.is_empty() && !categories.is_empty() {
+            badges.push(AuditBadge::Guardrail { categories, max_confidence, action: GuardrailAction::Block });
+        }
+        if self.steps.iter().any(|s| incomplete(&s)) {
+            badges.push(AuditBadge::GuardrailError {
+                reason: INCOMPLETE_SCAN_REASON.to_string(),
+                withheld: self.withheld.is_some(),
+            });
+        }
+        Some(Screened {
+            texts: self.texts.clone(),
+            badges,
+            found: !self.steps.is_empty(),
+            withheld: self.withheld.map(|(why, _)| why),
+            own: self.withheld.is_some_and(|(_, own)| own),
+        })
+    }
+}
+
+/// What a scan found, for the row.
+#[derive(Default)]
+pub struct Outcome {
+    pub badges: Vec<AuditBadge>,
+    pub steps: Vec<GuardrailStepDiff>,
+    /// How long the texts were read for, and whether all of them were; `None`
+    /// when the reading did not finish.
+    pub scan: Option<(Duration, bool)>,
+    /// The items read, each with its verdict, and the settings they were read
+    /// under (`screened::fingerprint`).
+    pub items: Vec<(Arc<Claim>, Option<Screened>)>,
+    pub fingerprint: String,
+}
+
+/// A scan under way beside its request.
+pub struct InboundScan(Mutex<Option<Scan>>);
+
+/// A scan taken by the row it goes on.
+pub struct Scan {
+    began: std::time::Instant,
+    work: Work,
+    /// The items it reads, given up with it.
+    claims: Claims,
+    /// Whether the row is a turn of its conversation ([`Self::of_a_failed_request`]).
+    of_a_turn: bool,
+}
+
+/// Claims released when dropped, whatever the task reading for them still holds.
+struct Claims(Vec<Arc<Claim>>);
+
+impl Drop for Claims {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|claim| claim.release());
+    }
+}
+
+enum Work {
+    Underway(AbortOnDropHandle<Outcome>),
+    Done(Box<Outcome>),
+}
+
+impl std::fmt::Debug for InboundScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboundScan").finish_non_exhaustive()
+    }
+}
+
+impl InboundScan {
+    /// Run `work` beside the request, its texts' `bytes` held in each of
+    /// `budgets` until it ends. Without room for them the request waits for it
+    /// here, and nothing is held beside it.
+    pub async fn start(
+        budgets: &[&MemoryBudget],
+        bytes: u64,
+        claims: Vec<Arc<Claim>>,
+        work: impl Future<Output = Outcome> + Send + 'static,
+    ) -> Self {
+        let claims = Claims(claims);
+        let began = std::time::Instant::now();
+        let mut holds: Vec<Hold> = budgets.iter().map(|budget| budget.hold()).collect();
+        let work = if holds.iter_mut().all(|hold| hold.grow_if_free(bytes)) {
+            Work::Underway(AbortOnDropHandle::new(tokio::spawn(async move {
+                let _until_read = holds;
+                work.await
+            })))
+        } else {
+            drop(holds);
+            Work::Done(Box::new(work.await))
+        };
+        Self(Mutex::new(Some(Scan { began, work, claims, of_a_turn: true })))
+    }
+
+    /// The scan, to whoever asks first.
+    pub fn take(&self) -> Option<Scan> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Whether its reading ended, its row still to come.
+    #[cfg(test)]
+    pub(crate) fn has_read(&self) -> bool {
+        matches!(&self.0.lock().unwrap().as_ref().unwrap().work, Work::Underway(task) if task.is_finished())
+    }
+}
+
+/// The task's outcome; one that did not finish is said to be one.
+async fn finished(task: AbortOnDropHandle<Outcome>) -> Outcome {
+    task.await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "the guardrail's reading of a request did not finish");
+        Outcome::unread("transport")
+    })
+}
+
+impl Outcome {
+    fn unread(reason: &str) -> Self {
+        Self { badges: vec![AuditBadge::GuardrailError { reason: reason.to_string(), withheld: false }], ..Default::default() }
+    }
+}
+
+impl Scan {
+    /// For the row of a request that failed: it says what was found but is no
+    /// turn, so the client's next try, which may be one, reports it again. Its
+    /// items are given up now, for a try that comes before the verdict: the two
+    /// share the reading.
+    pub fn of_a_failed_request(mut self) -> Self {
+        self.of_a_turn = false;
+        self.claims.0.iter().for_each(|claim| claim.release());
+        self
+    }
+
+    /// Whether [`Self::write_on`] ends without waiting, not even for a task
+    /// that has finished: a caller dropped at that wait would lose its row.
+    pub fn is_done(&self) -> bool {
+        matches!(self.work, Work::Done(_))
+    }
+
+    /// Put what the scan found on its request's finished row, waiting for it
+    /// until `due`, and record its items. The caller sends the row.
+    pub async fn write_on(self, record: &mut AuditRecord, stats: &dyn ProxyStatsTrait, due: &CancellationToken) {
+        let found = match self.work {
+            Work::Done(found) => *found,
+            Work::Underway(task) => tokio::select! {
+                biased;
+                found = finished(task) => found,
+                () = due.cancelled() => Outcome::unread("timeout"),
+            },
+        };
+        add_badges(record, found.badges);
+        // The steps quote the request, so they are on a row that logs it.
+        if record.conversation_session_id.is_some()
+            && !found.steps.is_empty()
+            && let Some(diff) = record.transform_diff.get_or_insert_with(|| serde_json::json!({})).as_object_mut()
+            && let Ok(serde_json::Value::Array(mut steps)) = serde_json::to_value(&found.steps)
+        {
+            if let Some(serde_json::Value::Array(inline)) = diff.remove("inbound_guardrail_steps") {
+                steps.extend(inline);
+            }
+            diff.insert("inbound_guardrail_steps".to_string(), serde_json::Value::Array(steps));
+        }
+        // One that did not finish is a check that read nothing.
+        let (took, read) = found.scan.unwrap_or_else(|| (self.began.elapsed(), false));
+        stats.record_guardrail_scan(took, read);
+        for (claim, verdict) in found.items {
+            let verdict = verdict.filter(|v| self.of_a_turn || !v.found);
+            claim.settle(&found.fingerprint, verdict);
+        }
+    }
+}
+
+/// Add the guardrail's `badges` to a finished row, one of each kind in all.
+pub fn add_badges(record: &mut AuditRecord, badges: Vec<AuditBadge>) {
+    if badges.is_empty() {
+        return;
+    }
+    let guardrails = |b: &mut AuditBadge| {
+        matches!(b, AuditBadge::Guardrail { .. } | AuditBadge::GuardrailError { .. } | AuditBadge::GuardrailRepeat { .. })
+    };
+    let mut merged = BadgeBuilder::new();
+    record.badges.extract_if(.., guardrails).chain(badges).for_each(|b| merged.add(b));
+    record.badges.extend(merged.finish());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(outcome: GuardrailStepOutcome, category: bool, error: Option<&str>) -> GuardrailStepDiff {
+        serde_json::from_value(serde_json::json!({
+            "tool_use_id": "0", "name": "guardrail:classifier", "phase": "request", "target": "", "outcome": outcome,
+            "category": category.then_some(crate::guardrail::GuardrailCategory::PromptInjection),
+            "confidence": 0.9, "error": error,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_item_is_recorded_only_when_all_that_read_it_did() {
+        use GuardrailStepOutcome::{Blocked, Error, Flagged};
+        let of = |steps: Vec<GuardrailStepDiff>| Findings { steps, ..Default::default() };
+        assert_eq!(of(vec![]).verdict(), Some(Screened::default()), "clean");
+        assert!(of(vec![step(Flagged, true, None)]).verdict().is_some_and(|v| v.found && v.badges.is_empty()));
+        assert!(Findings { failed: true, ..Default::default() }.verdict().is_none());
+        assert!(of(vec![step(Flagged, true, None), step(Error, false, Some("timeout"))]).verdict().is_none());
+        let incomplete = of(vec![step(Error, false, Some(INCOMPLETE_SCAN_REASON))]).verdict().expect("the same every time");
+        assert!(matches!(&incomplete.badges[..], [AuditBadge::GuardrailError { withheld: false, .. }]));
+        let edited = Findings { texts: vec![(0, "[x]".into())], ..of(vec![step(Blocked, true, None)]) }.verdict().unwrap();
+        assert!(matches!(&edited.badges[..], [AuditBadge::Guardrail { action: GuardrailAction::Block, .. }]));
+        assert_eq!(edited.texts, [(0, "[x]".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn a_scan_holds_its_own_memory_until_it_has_read_or_is_waited_for() {
+        let (all, over_limit) = (MemoryBudget::exactly(20 << 10), MemoryBudget::exactly(10 << 10));
+        let (tell, told) = tokio::sync::oneshot::channel::<()>();
+        let slow = async move {
+            let _ = told.await;
+            Outcome::default()
+        };
+        let slow = InboundScan::start(&[&all, &over_limit], 8 << 10, Vec::new(), slow).await;
+        tokio::task::yield_now().await;
+        assert!(!over_limit.hold().grow_if_free(4 << 10) && !all.hold().grow_if_free(16 << 10), "its share is taken of both");
+        let scan = slow.take().unwrap();
+        assert!(!scan.is_done() && slow.take().is_none(), "it is on one row");
+        // No room in one of them: the second is waited for, and holds nothing.
+        let second = InboundScan::start(&[&all, &over_limit], 8 << 10, Vec::new(), async { Outcome::default() }).await;
+        assert!(second.take().unwrap().is_done());
+        assert!(all.hold().grow_if_free(12 << 10));
+        assert_eq!((all.refusals(), over_limit.refusals()), ((0, 0), (0, 0)));
+        // Given back once it has read, its row still to come.
+        tell.send(()).unwrap();
+        while !over_limit.hold().grow_if_free(10 << 10) {
+            tokio::task::yield_now().await;
+        }
+        assert!(!scan.is_done());
+    }
+}

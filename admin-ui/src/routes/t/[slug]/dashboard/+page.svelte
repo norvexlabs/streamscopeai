@@ -12,7 +12,7 @@
 	import { consoleScope, currentPeriodQuery, currentWorkspaceQuery, dashboardWorkspaceParam } from '#lib/scope.svelte.js';
 	import { usePeriodicLoad } from '#lib/hooks.svelte.js';
 	import { LatestRead, readFailure } from '#lib/latestRead.js';
-	import { formatCount, formatCost, formatErrorCategory, formatShare, formatSpend, formatTokens } from '#lib/formatters.js';
+	import { formatCount, formatCost, formatShare, formatSpend, formatTokens } from '#lib/formatters.js';
 	import { amountBeside } from '#lib/spend.js';
 	import { periodChange, rateChange } from '#lib/periodChange.js';
 	import { callRow } from '#lib/callList.js';
@@ -22,10 +22,12 @@
 	import AttentionCard from '#lib/components/dashboard/AttentionCard.svelte';
 	import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
 	import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
+	import FailurePanel from '#lib/components/dashboard/FailurePanel.svelte';
 	import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
 	import TimeSeriesChart from '#lib/components/charts/TimeSeriesChart.svelte';
 	import type { ChartRow, ChartSeries } from '#lib/chartSeries.js';
 	import { trailingIncomplete } from '#lib/chartHelpers.js';
+	import { FAILURE_CLASSES, failureColor, failureLabel, type FailureClass } from '#lib/failures.js';
 	import { upstreamAttention } from '#lib/endpoints.js';
 	import { KEY_EXPIRY_WINDOW_DAYS } from '#lib/constants.js';
 
@@ -59,9 +61,9 @@
 	let llmBucketStarts = $state<string[]>([]);
 	let mcpBucketStarts = $state<string[]>([]);
 	let a2aBucketStarts = $state<string[]>([]);
-	let llmInterval = $state<string>('day');
-	let mcpInterval = $state<string>('day');
-	let a2aInterval = $state<string>('day');
+	let llmBucketSecs = $state(86_400);
+	let mcpBucketSecs = $state(86_400);
+	let a2aBucketSecs = $state(86_400);
 	let timeseriesError = $state('');
 	let notificationsError = $state('');
 	let llmError = $state('');
@@ -151,13 +153,13 @@
 		const byKey = (rows: UpstreamSparkline[] | undefined) => rows && Object.fromEntries(rows.map((r) => [r.key, r.buckets]));
 		llmSparklines = read.settle(byKey(llmSpark.data?.upstreams), llmSparklines, {});
 		llmBucketStarts = read.settle(llmSpark.data?.bucket_starts, llmBucketStarts, []);
-		llmInterval = read.settle(llmSpark.data?.interval, llmInterval, 'day');
+		llmBucketSecs = read.settle(llmSpark.data?.bucket_secs, llmBucketSecs, 86_400);
 		mcpSparklines = read.settle(byKey(mcpSpark.data?.upstreams), mcpSparklines, {});
 		mcpBucketStarts = read.settle(mcpSpark.data?.bucket_starts, mcpBucketStarts, []);
-		mcpInterval = read.settle(mcpSpark.data?.interval, mcpInterval, 'day');
+		mcpBucketSecs = read.settle(mcpSpark.data?.bucket_secs, mcpBucketSecs, 86_400);
 		a2aSparklines = read.settle(byKey(a2aSpark.data?.upstreams), a2aSparklines, {});
 		a2aBucketStarts = read.settle(a2aSpark.data?.bucket_starts, a2aBucketStarts, []);
-		a2aInterval = read.settle(a2aSpark.data?.interval, a2aInterval, 'day');
+		a2aBucketSecs = read.settle(a2aSpark.data?.bucket_secs, a2aBucketSecs, 86_400);
 		cache = read.settle(cacheRes.data, cache, null);
 		loading = false;
 	}
@@ -276,6 +278,11 @@
 	// The headline figures of the period, each against the one before it.
 	const before = $derived(overview?.previous);
 	const period = $derived(`${consoleScope.periodDays}d`);
+	const failed = $derived(
+		Object.fromEntries(FAILURE_CLASSES.map((c) => [c, overview?.failures.find((f) => f.class === c)?.count ?? 0])) as Record<FailureClass, number>,
+	);
+	/** The requests whose work was not done, and not because the client left. */
+	const lost = $derived(overview?.error_count ?? 0);
 	const headline = $derived([
 		{
 			label: 'Spend',
@@ -298,17 +305,21 @@
 			change: periodChange(overview?.total_requests, before?.requests),
 		},
 		{
-			label: 'Error rate',
-			value: overview ? formatShare(overview.error_count, overview.total_requests) : '--',
+			label: 'Failed for good',
+			value: overview ? formatShare(lost, overview.total_requests) : '--',
 			subtitle: overview
-				? `${formatCount(overview.error_count)} failed${attention?.errors.top_error_category ? ` · mostly ${formatErrorCategory(attention.errors.top_error_category).toLowerCase()}` : ''}`
+				? `${formatCount(lost)} of ${formatCount(overview.failed_count)} failed · ${formatCount(failed.retried)} served on a retry`
 				: undefined,
 			icon: 'errorCircle' as const,
-			valueColor: overview && overview.total_requests > 0 && overview.error_count / overview.total_requests > 0.05 ? 'var(--error)' : undefined,
-			trendValue: overview && overview.total_requests > 0 ? overview.error_count / overview.total_requests : undefined,
-			change: overview
-				? rateChange({ part: overview.error_count, whole: overview.total_requests }, before && { part: before.errors, whole: before.requests })
-				: null,
+			valueColor: overview && overview.total_requests > 0 && lost / overview.total_requests > 0.05 ? 'var(--error)' : undefined,
+			trendValue: overview && overview.total_requests > 0 ? lost / overview.total_requests : undefined,
+			change:
+				overview && before
+					? rateChange(
+							{ part: lost, whole: overview.total_requests },
+							{ part: before.errors, whole: before.requests },
+						)
+					: null,
 			href: attention ? drillHref(attention.errors.drill_down) : undefined,
 		},
 		{
@@ -331,7 +342,7 @@
 			web: b.web_count,
 			a2a: b.a2a_count,
 			total: b.llm_count + b.mcp_count + b.web_count + b.a2a_count,
-			errors: b.error_count,
+			...b.failures,
 		})),
 	);
 	const VOLUME_SERIES: ChartSeries[] = [
@@ -344,12 +355,12 @@
 	// On a scale of their own: beside the volume, a few failures in a hundred
 	// requests are a flat line.
 	const FAILED_SERIES: ChartSeries[] = [
-		{ key: 'errors', label: 'Failed', color: 'var(--error)', mark: 'column' },
+		...FAILURE_CLASSES.map((c): ChartSeries => ({ key: c, label: failureLabel(c), color: failureColor(c), mark: 'column' })),
 		{ key: 'total', label: 'Of all requests', color: 'var(--text-secondary)', tooltipOnly: true },
 	];
-	const partialLastLlm = $derived(trailingIncomplete(llmBucketStarts, llmInterval));
-	const partialLastMcp = $derived(trailingIncomplete(mcpBucketStarts, mcpInterval));
-	const partialLastA2a = $derived(trailingIncomplete(a2aBucketStarts, a2aInterval));
+	const partialLastLlm = $derived(trailingIncomplete(llmBucketStarts, llmBucketSecs / 3600));
+	const partialLastMcp = $derived(trailingIncomplete(mcpBucketStarts, mcpBucketSecs / 3600));
+	const partialLastA2a = $derived(trailingIncomplete(a2aBucketStarts, a2aBucketSecs / 3600));
 	/** A list row's trend, when the sparkline read carried it. */
 	const spark = (values: number[] | undefined, partialLast: boolean, name: string) =>
 		values ? { values, partialLast, title: `${name}: requests over the period` } : undefined;
@@ -536,7 +547,7 @@
 						rows={volumeRows}
 						series={VOLUME_SERIES}
 						formatY={formatCount}
-						hourly={timeseries?.interval === 'hour'}
+						bucketSecs={timeseries?.bucket_secs}
 						unit="count"
 					/>
 				</div>
@@ -546,9 +557,20 @@
 					rows={volumeRows}
 					series={FAILED_SERIES}
 					formatY={formatCount}
-					hourly={timeseries?.interval === 'hour'}
+					bucketSecs={timeseries?.bucket_secs}
 					emptyText="Nothing failed in this period"
 					unit="count"
+				/>
+			</div>
+		{/if}
+		{#if overview && overview.failed_count > 0}
+			<div class="mt-6">
+				<FailurePanel
+					shares={overview.failures}
+					saved={overview.saved_by_failover}
+					{loading}
+					period={consoleScope.periodDays}
+					href={(d) => drillLink(d)}
 				/>
 			</div>
 		{/if}
@@ -584,7 +606,7 @@
 			getRow={(u) => ({
 				label: u.key,
 				value: formatSpend(u.spend),
-				meta: [{ text: `${formatCount(u.requests)} req` }, { text: u.error_count > 0 ? `${formatShare(u.error_count, u.requests)} errors` : '', accent: 'var(--error)' }],
+				meta: [{ text: `${formatCount(u.requests)} req` }, { text: u.error_count > 0 ? `${formatShare(u.error_count, u.requests)} failed for good` : '', accent: 'var(--error)' }],
 				spark: spark(llmSparklines[u.key], partialLastLlm, u.key),
 				href: u.server_id ? `/dashboard/servers/${u.server_id}` : undefined,
 				mono: true,

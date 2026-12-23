@@ -2787,10 +2787,7 @@ fn apply_gemini_tool_changes(
                 .map(|d| ScriptTool {
                     name: d.name.clone(),
                     description: d.description.clone(),
-                    parameters_json: d
-                        .parameters
-                        .as_ref()
-                        .and_then(|p| serde_json::to_string(p).ok()),
+                    parameters_json: d.schema().and_then(|p| serde_json::to_string(p).ok()),
                     is_gateway_substituted: false, kind: None, config_json: None, origin: None,
                 })
                 .collect()
@@ -2803,16 +2800,36 @@ fn apply_gemini_tool_changes(
 
     // The built-ins (`googleSearch`, `codeExecution`, …) a script does not
     // see stay where the client put them; the declarations are rebuilt into
-    // the first entry that held any.
+    // the first entry that held any. A function the client declared keeps the
+    // members the script's view does not carry, and the member its schema is in.
+    let declared: Vec<crate::api::gemini::GeminiFunctionDecl> =
+        original_tools.iter().flatten().filter_map(|t| t.function_declarations.as_ref()).flatten().cloned().collect();
+    // One declaration's members go back on one function only: of those read
+    // from it, the one that kept its name, else the first; when none is, one the
+    // script wrote anew under its name. A copy is a new function.
+    let owner: Vec<Option<usize>> = declared
+        .iter()
+        .enumerate()
+        .map(|(o, d)| {
+            let named = |t: &ScriptTool| t.name == d.name;
+            let read = |t: &ScriptTool| t.origin == Some(o);
+            script_tools
+                .iter()
+                .position(|t| read(t) && named(t))
+                .or_else(|| script_tools.iter().position(read))
+                .or_else(|| script_tools.iter().position(|t| t.origin.is_none() && named(t)))
+        })
+        .collect();
     let decls: Vec<crate::api::gemini::GeminiFunctionDecl> = script_tools
         .iter()
-        .map(|t| crate::api::gemini::GeminiFunctionDecl {
-            name: t.name.clone(),
-            description: t.description.clone(),
-            parameters: t
-                .parameters_json
-                .as_ref()
-                .and_then(|p| serde_json::from_str(p).ok()),
+        .enumerate()
+        .map(|(i, t)| {
+            let own = owner.iter().position(|o| *o == Some(i)).and_then(|o| declared.get(o));
+            let mut decl = own.cloned().unwrap_or_default();
+            decl.name.clone_from(&t.name);
+            decl.description.clone_from(&t.description);
+            decl.set_schema(t.parameters_json.as_ref().and_then(|p| serde_json::from_str(p).ok()));
+            decl
         })
         .collect();
     let mut decls = (!decls.is_empty()).then_some(decls);
@@ -5596,6 +5613,72 @@ def transform(ctx):
     }
 
     #[test]
+    fn a_script_reads_and_keeps_a_gemini_functions_json_schema() {
+        let declared: crate::api::gemini::GeminiFunctionDecl = serde_json::from_value(serde_json::json!({
+            "name": "f", "description": "orig",
+            "parametersJsonSchema": {"type": "object", "additionalProperties": false},
+            "response": {"type": "STRING"},
+        }))
+        .unwrap();
+        let mut tools = Some(vec![crate::api::gemini::GeminiTool {
+            extra: Default::default(),
+            function_declarations: Some(vec![declared.clone()]),
+        }]);
+        let mut seen = ScriptTool {
+            name: "f".to_string(),
+            description: Some("orig".to_string()),
+            parameters_json: Some(serde_json::to_string(declared.schema().unwrap()).unwrap()),
+            is_gateway_substituted: false, kind: None, config_json: None, origin: None,
+        };
+        let mut changes = Vec::new();
+        apply_gemini_tool_changes(&[seen.clone()], &mut tools, &mut changes);
+        assert!(changes.is_empty(), "a script that changes nothing rebuilds nothing");
+        let view = seen.clone();
+        // It changes the description and the schema: each lands in the member
+        // it came from, and what the script does not see stays.
+        seen.description = Some("new".to_string());
+        seen.parameters_json = Some(r#"{"type":"object"}"#.to_string());
+        // Renamed, it is still the one it was read from.
+        seen.name = "renamed".to_string();
+        seen.origin = Some(0);
+        let copy = ScriptTool { name: "copy".to_string(), ..seen.clone() };
+        apply_gemini_tool_changes(&[seen, copy], &mut tools, &mut changes);
+        assert_eq!(changes, vec!["tools"]);
+        let decls = tools.unwrap()[0].function_declarations.clone().unwrap();
+        assert_eq!(
+            serde_json::to_value(&decls[1]).unwrap(),
+            serde_json::json!({ "name": "copy", "description": "new", "parameters": {"type": "object"} }),
+            "a copy is a function of the script's own",
+        );
+        // A name another function had gives it none of that one's members.
+        let other = crate::api::gemini::GeminiFunctionDecl { name: "renamed".to_string(), ..Default::default() };
+        let mut two = Some(vec![crate::api::gemini::GeminiTool {
+            extra: Default::default(),
+            function_declarations: Some(vec![other, declared.clone()]),
+        }]);
+        let taken = ScriptTool { name: "renamed".to_string(), origin: Some(1), ..view.clone() };
+        apply_gemini_tool_changes(&[taken], &mut two, &mut Vec::new());
+        let taken = two.unwrap()[0].function_declarations.clone().unwrap();
+        assert_eq!(
+            serde_json::to_value(&taken[0]).unwrap(),
+            serde_json::json!({
+                "name": "renamed", "description": "orig",
+                "parametersJsonSchema": {"type": "object", "additionalProperties": false},
+                "response": {"type": "STRING"},
+            }),
+        );
+        let decl = &decls[0];
+        assert_eq!(
+            serde_json::to_value(decl).unwrap(),
+            serde_json::json!({
+                "name": "renamed", "description": "new",
+                "parametersJsonSchema": {"type": "object"},
+                "response": {"type": "STRING"},
+            }),
+        );
+    }
+
+    #[test]
     fn gemini_tool_remove_all() {
         let mut tools: Option<Vec<crate::api::gemini::GeminiTool>> = Some(vec![crate::api::gemini::GeminiTool {
             extra: Default::default(),
@@ -5603,7 +5686,7 @@ def transform(ctx):
                 crate::api::gemini::GeminiFunctionDecl {
                     name: "f1".to_string(),
                     description: None,
-                    parameters: None,
+                    ..Default::default()
                 },
             ]),
         }]);
@@ -5622,7 +5705,7 @@ def transform(ctx):
                 crate::api::gemini::GeminiFunctionDecl {
                     name: "f1".to_string(),
                     description: None,
-                    parameters: None,
+                    ..Default::default()
                 },
             ]),
         }]);
@@ -5782,7 +5865,7 @@ def transform(ctx):
                 crate::api::gemini::GeminiFunctionDecl {
                     name: "f1".to_string(),
                     description: None,
-                    parameters: None,
+                    ..Default::default()
                 },
             ]),
         }]);
@@ -5805,7 +5888,7 @@ def transform(ctx):
                 crate::api::gemini::GeminiFunctionDecl {
                     name: "f1".to_string(),
                     description: Some("orig".to_string()),
-                    parameters: None,
+                    ..Default::default()
                 },
             ]),
         }]);

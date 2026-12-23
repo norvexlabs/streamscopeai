@@ -4,6 +4,7 @@
 //! Provider modules translate to/from upstream wire formats; the MCP virtual
 //! server translates from these to MCP `tools/call` content blocks.
 
+use crate::audit::ErrorCategory;
 use crate::config::tool_rules::WebInterceptKind;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -586,33 +587,32 @@ impl BotWall {
 }
 
 impl WebError {
-    /// Stable string for `web_audit.error_category`. Append-only —
-    /// never rename existing values; the admin UI joins on these.
-    pub fn category(&self) -> &'static str {
+    /// The category its audit row records.
+    pub fn category(&self) -> ErrorCategory {
         match self {
-            Self::NoBackend => "config_missing",
-            Self::MissingCredential { .. } => "config_missing",
-            Self::InvalidConfig(_) => "config_invalid",
+            Self::NoBackend => ErrorCategory::ConfigMissing,
+            Self::MissingCredential { .. } => ErrorCategory::ConfigMissing,
+            Self::InvalidConfig(_) => ErrorCategory::ConfigInvalid,
             // The caller's own arguments, never the administrator's
             // configuration: a count of misconfigurations must not count a
             // model's typo.
-            Self::InvalidArguments(_) => "invalid_arguments",
-            Self::InvalidUrl(_) => "invalid_url",
-            Self::SsrfRefused(_) => "ssrf_refused",
-            Self::SchemeRefused(_) => "scheme_refused",
-            Self::UrlFilterDenied { .. } => "url_filter_denied",
-            Self::UpstreamError { .. } => "upstream_error",
-            Self::RateLimited { .. } => "rate_limited",
-            Self::Oversized { .. } => "oversized",
-            Self::Transport(_) => "transport_error",
-            Self::Internal(_) => "internal_error",
-            Self::Cancelled => "cancelled",
-            Self::PolicyBlocked(_) => "policy_blocked",
-            Self::UnsupportedContentType { .. } => "unsupported_content_type",
-            Self::BotChallenge { .. } => "bot_challenge",
-            Self::MaxUsesExceeded => "max_uses_exceeded",
-            Self::FetchMemoryBusy => "fetch_memory_busy",
-            Self::FetchMemoryExceeded { .. } => "fetch_memory_exceeded",
+            Self::InvalidArguments(_) => ErrorCategory::InvalidArguments,
+            Self::InvalidUrl(_) => ErrorCategory::InvalidUrl,
+            Self::SsrfRefused(_) => ErrorCategory::SsrfRefused,
+            Self::SchemeRefused(_) => ErrorCategory::SchemeRefused,
+            Self::UrlFilterDenied { .. } => ErrorCategory::UrlFilterDenied,
+            Self::UpstreamError { .. } => ErrorCategory::UpstreamError,
+            Self::RateLimited { .. } => ErrorCategory::RateLimited,
+            Self::Oversized { .. } => ErrorCategory::Oversized,
+            Self::Transport(_) => ErrorCategory::TransportError,
+            Self::Internal(_) => ErrorCategory::InternalError,
+            Self::Cancelled => ErrorCategory::Cancelled,
+            Self::PolicyBlocked(_) => ErrorCategory::PolicyBlocked,
+            Self::UnsupportedContentType { .. } => ErrorCategory::UnsupportedContentType,
+            Self::BotChallenge { .. } => ErrorCategory::BotChallenge,
+            Self::MaxUsesExceeded => ErrorCategory::MaxUsesExceeded,
+            Self::FetchMemoryBusy => ErrorCategory::FetchMemoryBusy,
+            Self::FetchMemoryExceeded { .. } => ErrorCategory::FetchMemoryExceeded,
         }
     }
 
@@ -887,7 +887,7 @@ mod tests {
         // a page to fetch elsewhere — each under its own audit category.
         assert_eq!((code(&all[20], Fetch), code(&all[20], Search)), (TooManyRequests, TooManyRequests));
         assert_eq!((code(&all[21], Fetch), code(&all[21], Search)), (ContentTooLarge, Unavailable));
-        assert_eq!((all[20].category(), all[21].category()), ("fetch_memory_busy", "fetch_memory_exceeded"));
+        assert_eq!((all[20].category(), all[21].category()), (ErrorCategory::FetchMemoryBusy, ErrorCategory::FetchMemoryExceeded));
         assert_eq!(code(&all[18], Search), MaxUsesExceeded);
         assert_eq!(code(&all[18], Fetch), MaxUsesExceeded);
         // A client's own domain list is named as the tool's, an operator's
@@ -900,9 +900,9 @@ mod tests {
         assert!(all[14].model_text(Fetch, DeclaredArgs::ALL).contains("missing field `url`"), "bad arguments say which");
         // The audit category names the caller's arguments, not the
         // administrator's configuration (positive control beside it).
-        assert_eq!(all[14].category(), "invalid_arguments");
-        assert_eq!(WebError::InvalidConfig("x".into()).category(), "config_invalid");
-        assert_eq!(all[4].category(), "ssrf_refused");
+        assert_eq!(all[14].category(), ErrorCategory::InvalidArguments);
+        assert_eq!(WebError::InvalidConfig("x".into()).category(), ErrorCategory::ConfigInvalid);
+        assert_eq!(all[4].category(), ErrorCategory::SsrfRefused);
         // A page the site answers with an error status: the status, never its body.
         assert_eq!(
             all[7].model_text(Fetch, DeclaredArgs::ALL),
@@ -910,14 +910,14 @@ mod tests {
         );
         assert_eq!(code(&all[15], Fetch), UnsupportedContentType);
         assert_eq!(code(&all[15], Search), Unavailable);
-        assert_eq!(all[15].category(), "unsupported_content_type");
+        assert_eq!(all[15].category(), ErrorCategory::UnsupportedContentType);
         assert!(all[15].model_text(Fetch, DeclaredArgs::ALL).contains("(its kind: pdf)"));
         // No status: the generic words (positive control for the status arm).
         assert!(all[16].model_text(Fetch, DeclaredArgs::ALL).starts_with("url_not_accessible: the page could not be reached"));
         // A bot wall: named, with its status.
         assert_eq!(code(&all[17], Fetch), UrlNotAccessible);
         assert_eq!(code(&all[17], Search), Unavailable);
-        assert_eq!(all[17].category(), "bot_challenge");
+        assert_eq!(all[17].category(), ErrorCategory::BotChallenge);
         assert_eq!(
             all[17].model_text(Fetch, DeclaredArgs::ALL),
             "url_not_accessible: the site's bot protection (AWS WAF) answered HTTP 202 in place of the page: it lets browsers through, not automated fetches; try another source."
@@ -1089,7 +1089,7 @@ mod tests {
     #[test]
     fn error_categories_are_stable() {
         let e = WebError::SsrfRefused("loopback".into());
-        assert_eq!(e.category(), "ssrf_refused");
+        assert_eq!(e.category(), ErrorCategory::SsrfRefused);
     }
 
     /// The guardrail can only withhold what it scanned, so every

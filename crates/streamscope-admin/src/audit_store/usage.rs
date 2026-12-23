@@ -327,17 +327,21 @@ pub(crate) async fn agent_usage(
          COALESCE(SUM(prompt_tokens),0)::bigint AS prompt_tokens, \
          COALESCE(SUM(completion_tokens),0)::bigint AS completion_tokens, \
          {SPEND_TOTAL_COLUMNS}, \
-         COUNT(*) FILTER (WHERE error_category IS NOT NULL)::bigint AS errors \
+         COUNT(*) FILTER (WHERE {final})::bigint AS errors \
          FROM {AUDIT_LOG_JOIN} \
          WHERE tenant_id = $1 AND source = 'agent'{window}",
         window = window_sql(AUDIT_LOG_WINDOW, 2, 3),
+        final = super::failures::final_in((2, 3)),
     );
-    sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-    .bind(tenant_id)
-    .bind(start_ts)
-    .bind(end_ts)
-    .fetch_one(&mut *conn)
-    .await
+    let mut tx = super::begin_without_jit(conn).await?;
+    let usage = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        .bind(tenant_id)
+        .bind(start_ts)
+        .bind(end_ts)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(usage)
 }
 
 /// Whose spend [`budget_window_spend`] sums: the members of one workspace

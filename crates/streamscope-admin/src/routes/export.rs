@@ -189,6 +189,10 @@ pub struct ExportOffer {
     /// Its last delivery there, if any.
     pub state: Option<ExportState>,
     pub sent_at: Option<DateTime<Utc>>,
+    /// When it is tried next, while it waits.
+    pub due_at: Option<DateTime<Utc>>,
+    /// Why the last try failed, while it waits for another or was given up.
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -945,9 +949,24 @@ pub async fn session_destinations(
         Some(request) => session_to_send(db.conn(), request).await?.ok_or_else(no_session)?,
     };
     let rules = rules(db.conn()).await?;
-    type Row = (Uuid, String, Option<String>, Option<DateTime<Utc>>);
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: Uuid,
+        name: String,
+        state: Option<String>,
+        sent_at: Option<DateTime<Utc>>,
+        due_at: Option<DateTime<Utc>>,
+        last_error: Option<String>,
+    }
+    // A product that failed is left alone for a while: what waits for it is not
+    // tried before that, and only the product's own row says why. A delivery asked
+    // for again keeps the error of the round before, which is not this one's.
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT t.id, t.name, d.state, d.sent_at FROM export_destinations t \
+        "SELECT t.id, t.name, d.state, d.sent_at, \
+                CASE WHEN d.state = 'waiting' THEN GREATEST(d.due_at, t.retry_at) END AS due_at, \
+                CASE WHEN d.state = 'waiting' THEN COALESCE(CASE WHEN d.attempts > 0 THEN d.last_error END, CASE WHEN t.retry_at > now() THEN t.last_error END) \
+                     WHEN d.state = 'failed' THEN d.last_error END AS last_error \
+         FROM export_destinations t \
          LEFT JOIN export_deliveries d ON d.tenant_id = t.tenant_id AND d.destination_id = t.id AND d.session_id = $1 AND d.event_key = '' \
          WHERE t.enabled ORDER BY t.name, t.id",
     )
@@ -957,9 +976,17 @@ pub async fn session_destinations(
     .map_err(failed(what))?;
     let destinations = rows
         .into_iter()
-        .filter_map(|(destination_id, name, state, sent_at)| {
-            let (content_level, _) = by_hand(&rules, &session, destination_id).ok()?;
-            Some(ExportOffer { destination_id, name, content_level, state: state.as_deref().and_then(ExportState::parse), sent_at })
+        .filter_map(|r| {
+            let (content_level, _) = by_hand(&rules, &session, r.id).ok()?;
+            Some(ExportOffer {
+                destination_id: r.id,
+                name: r.name,
+                content_level,
+                state: r.state.as_deref().and_then(ExportState::parse),
+                sent_at: r.sent_at,
+                due_at: r.due_at,
+                last_error: r.last_error,
+            })
         })
         .collect();
     Ok(Json(ExportOffers { destinations }))

@@ -17,6 +17,7 @@
 //! Audit emission is best-effort: a closed channel logs a warning but does
 //! not fail the call.
 
+use crate::audit::ErrorCategory;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -484,7 +485,7 @@ pub async fn fetch(
         };
         let mut record =
             base_record(ctx, "fetch", &backend_code, &req.url, started.elapsed().as_millis() as u64);
-        record.error_category = Some(err.category().to_string());
+        record.error_category = Some(err.category());
         record.error_detail = Some(err.to_string());
         record.url_results = serde_json::to_value(&url_results).ok();
         record.filter_chain = serde_json::to_value(&chain_ids).ok();
@@ -533,7 +534,7 @@ pub async fn fetch(
             let mut record =
                 base_record(ctx, "fetch", &backend_code, &req.url, started.elapsed().as_millis() as u64);
             record.request_args = request_args;
-            record.error_category = Some(e.category().to_string());
+            record.error_category = Some(e.category());
             record.error_detail = Some(e.to_string());
             // The URL a filter refused — a redirect hop, never followed — or
             // else the URL asked for and its allow verdict (a deny would have
@@ -581,7 +582,7 @@ pub async fn fetch(
         let mut record =
             base_record(ctx, "fetch", &backend_code, &req.url, started.elapsed().as_millis() as u64);
         record.request_args = request_args;
-        record.error_category = Some(err.category().to_string());
+        record.error_category = Some(err.category());
         record.error_detail = Some(err.to_string());
         record.upstream_status = Some(i32::from(result.status));
         // Where the fetch landed, as on a delivered page's row.
@@ -721,7 +722,7 @@ async fn emit_error(
 ) {
     let backend_code = audit_backend(ctx, operation);
     let mut record = base_record(ctx, operation, &backend_code, query, latency_ms);
-    record.error_category = Some(err.category().to_string());
+    record.error_category = Some(err.category());
     record.error_detail = Some(err.to_string());
     record.request_args = request_args;
     emit(ctx, record).await;
@@ -758,7 +759,7 @@ pub fn operation_counts() -> [[u64; c::WEB_OPERATION_RESULTS.len()]; c::WEB_OPER
 /// closed sets the catalog lists (`every_web_error_category_is_a_catalog_result`).
 fn count_operation(record: &WebAuditRecord) {
     let operation = c::WEB_OPERATIONS.iter().position(|o| *o == record.operation);
-    let result = c::WEB_OPERATION_RESULTS.iter().position(|r| *r == record.error_category.as_deref().unwrap_or("ok"));
+    let result = c::WEB_OPERATION_RESULTS.iter().position(|r| *r == record.error_category.map_or("ok", ErrorCategory::as_str));
     debug_assert!(operation.is_some() && result.is_some(), "a web record outside the catalog: {} {:?}", record.operation, record.error_category);
     if let (Some(operation), Some(result)) = (operation, result) {
         OPERATIONS[operation][result].fetch_add(1, Ordering::Relaxed);
@@ -1141,7 +1142,7 @@ mod tests {
     #[test]
     fn parse_args_surfaces_invalid_json() {
         let err = parse_args::<SearchRequest>("not json").unwrap_err();
-        assert_eq!(err.category(), "invalid_arguments");
+        assert_eq!(err.category(), ErrorCategory::InvalidArguments);
     }
 
     /// A search client on the `extensions` list (empty in this crate's tests
@@ -1234,13 +1235,13 @@ mod tests {
         let err = dispatch_intercept(&binding, r#"{"query":"x"}"#, &ctx)
             .await
             .unwrap_err();
-        assert_eq!(err.category(), "config_missing");
+        assert_eq!(err.category(), ErrorCategory::ConfigMissing);
 
         // Audit row carries our caller-set surface + parent_request_id.
         let rec = rx.try_recv().expect("audit row emitted");
         assert_eq!(rec.surface, "substitution");
         assert_eq!(rec.parent_request_id, ctx.parent_request_id);
-        assert_eq!(rec.error_category.as_deref(), Some("config_missing"));
+        assert_eq!(rec.error_category.map(crate::audit::ErrorCategory::as_str), Some("config_missing"));
         // A row rejected before any backend exists still names what was asked.
         assert_eq!(rec.query.as_deref(), Some("x"));
 
@@ -1264,7 +1265,7 @@ mod tests {
             .unwrap_err();
         std::assert_matches!(err, WebError::InvalidUrl(_));
         let rec = rx.try_recv().expect("audit row emitted");
-        assert_ne!(rec.error_category.as_deref(), Some("config_missing"));
+        assert_ne!(rec.error_category.map(crate::audit::ErrorCategory::as_str), Some("config_missing"));
         assert_eq!(rec.backend, FETCH_BACKEND_BUILTIN, "a fetch row names the fetcher it used");
     }
 
@@ -1324,9 +1325,9 @@ mod tests {
         let err = dispatch_intercept(&binding, r#"{"url":"http://x.test/","max_length":"lots"}"#, &ctx)
             .await
             .unwrap_err();
-        assert_eq!(err.category(), "invalid_arguments");
+        assert_eq!(err.category(), ErrorCategory::InvalidArguments);
         let rec = rx.try_recv().expect("audit row emitted for unparseable args");
-        assert_eq!(rec.error_category.as_deref(), Some("invalid_arguments"));
+        assert_eq!(rec.error_category.map(crate::audit::ErrorCategory::as_str), Some("invalid_arguments"));
         assert_eq!(rec.operation, "fetch");
         assert_eq!(rec.query.as_deref(), Some("http://x.test/"));
         assert!(rec.request_args.is_some(), "raw arguments retained on the row");
@@ -1334,7 +1335,7 @@ mod tests {
         // Not JSON at all — no typed field to recover, so the row falls back to
         // the raw text. It must still name something.
         let err = dispatch_intercept(&binding, "not json", &ctx).await.unwrap_err();
-        assert_eq!(err.category(), "invalid_arguments");
+        assert_eq!(err.category(), ErrorCategory::InvalidArguments);
         let rec = rx.try_recv().expect("audit row emitted for non-JSON args");
         assert_eq!(rec.query.as_deref(), Some("not json"));
 
@@ -1393,10 +1394,10 @@ mod tests {
             language: None,
         };
         let err = search(&ctx, req).await.unwrap_err();
-        assert_eq!(err.category(), "cancelled");
+        assert_eq!(err.category(), ErrorCategory::Cancelled);
 
         let rec = rx.try_recv().expect("audit row emitted on cancelled call");
-        assert_eq!(rec.error_category.as_deref(), Some("cancelled"));
+        assert_eq!(rec.error_category.map(crate::audit::ErrorCategory::as_str), Some("cancelled"));
         // An error row carries the query like any other row — a blank `query`
         // would leave the operator unable to tell what the failed call was for.
         assert_eq!(rec.query.as_deref(), Some("x"));
@@ -1446,10 +1447,10 @@ mod tests {
             start_index: None,
         };
         let err = fetch(&ctx, req, super::super::types::Paging::Offered).await.unwrap_err();
-        assert_eq!(err.category(), "cancelled");
+        assert_eq!(err.category(), ErrorCategory::Cancelled);
 
         let rec = rx.try_recv().expect("audit row emitted on cancelled fetch");
-        assert_eq!(rec.error_category.as_deref(), Some("cancelled"));
+        assert_eq!(rec.error_category.map(crate::audit::ErrorCategory::as_str), Some("cancelled"));
         // For a fetch the `query` column holds the target URL — present even
         // when the call never left the gateway.
         assert_eq!(rec.query.as_deref(), Some("http://example.test/page"));
@@ -1495,16 +1496,16 @@ mod tests {
             .model_text(crate::config::tool_rules::WebInterceptKind::Fetch, super::super::types::DeclaredArgs::ALL)
             .starts_with("invalid_tool_input: "));
         let rec = rx.try_recv().expect("one audited row");
-        assert_eq!(rec.error_category.as_deref(), Some("invalid_arguments"));
+        assert_eq!(rec.error_category.map(crate::audit::ErrorCategory::as_str), Some("invalid_arguments"));
         assert!(rx.try_recv().is_err());
 
         let err = fetch(&ctx, ask(Some(1)), super::super::types::Paging::Offered).await.unwrap_err();
-        assert_eq!(err.category(), "invalid_url", "one character is a valid ask");
+        assert_eq!(err.category(), ErrorCategory::InvalidUrl, "one character is a valid ask");
     }
 
     #[test]
     fn a_cancelled_call_has_its_own_audit_category() {
-        assert_eq!(WebError::Cancelled.category(), "cancelled");
+        assert_eq!(WebError::Cancelled.category(), ErrorCategory::Cancelled);
     }
 
     /// Architecture test: every code path that runs a web search or fetch
@@ -1725,7 +1726,7 @@ mod tests {
     /// catalog result but `ok` is one a failure records.
     #[test]
     fn every_web_error_category_is_a_catalog_result() {
-        let categories: std::collections::BTreeSet<&str> = every_web_error().iter().map(WebError::category).collect();
+        let categories: std::collections::BTreeSet<&str> = every_web_error().iter().map(|e| e.category().as_str()).collect();
         let listed: std::collections::BTreeSet<&str> = c::WEB_OPERATION_RESULTS.iter().copied().filter(|r| *r != "ok").collect();
         assert_eq!(categories, listed);
         assert!(!categories.contains("ok"), "ok is no failure's category");

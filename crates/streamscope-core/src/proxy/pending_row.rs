@@ -257,7 +257,7 @@ impl Drop for PendingRow {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::audit::{AuditBadge, AuditRecord, AuditReceiver};
     use crate::pricing::{Currency, Rate, Rates, Unit};
@@ -269,7 +269,7 @@ mod tests {
         }
     }
 
-    fn state(audit_capacity: usize) -> (Arc<AppState>, AuditReceiver<AuditRecord>) {
+    pub(crate) fn state(audit_capacity: usize) -> (Arc<AppState>, AuditReceiver<AuditRecord>) {
         let (audit_tx, audit_rx) = crate::audit::counted_channel(audit_capacity);
         let state = AppState {
             usage: Arc::new(crate::usage::UsageTracker::new()),
@@ -293,6 +293,7 @@ mod tests {
             web_audit_tx: None,
             response_cache: Arc::new(super::super::response_cache::ResponseCache::new(1024, 4)),
             audit_task_tracker: tokio_util::task::TaskTracker::new(),
+            late_rows: Default::default(),
             config_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dispatch_gate: Arc::new(super::super::dispatch_gate::DispatchGate::new(Default::default())),
             app_door: super::super::app_door::AppDoor::new(Arc::new(NoAdmission)),
@@ -338,12 +339,78 @@ mod tests {
         drop(pending);
         let record = written(&state, &mut rx).await.expect("the abandoned request's row");
         assert_eq!(record.status_code, Some(499));
-        assert_eq!(record.error_category.as_deref(), Some("client_disconnect"));
+        assert_eq!(record.error_category.map(crate::audit::ErrorCategory::as_str), Some("client_disconnect"));
         assert!((record.cost - 2.0).abs() < 1e-9, "charged {}", record.cost);
         assert_eq!((record.prompt_tokens, record.completion_tokens), (0, 0));
         assert!(record.billed_units.is_empty(), "{:?}", record.billed_units);
         assert!(record.badges.contains(&AuditBadge::CostEstimated), "{:?}", record.badges);
         assert!(!record.badges.contains(&AuditBadge::Unpriced), "{:?}", record.badges);
+        assert!(rx.try_recv().is_err(), "a second row");
+    }
+
+    /// A first request that got no answer and its retry are one conversation; one
+    /// that was answered, though its row says it failed (the provider counted
+    /// nothing), and the same request later are two.
+    #[tokio::test]
+    async fn the_retry_of_a_request_without_an_answer_has_its_session() {
+        use crate::pipeline::response_pipeline::{finalize_audit, finalize_refused_request};
+        let (state, mut rx) = state(8);
+        let config = crate::config::TenantConfig::default();
+        let arrive = |body: &str| {
+            let hashes = [crate::proxy::session_detector::LinkHash::of(body)];
+            let nil = uuid::Uuid::nil();
+            let key = crate::proxy::session_detector::request_key(nil, nil, None, "chat_completions", "m", false, body.as_bytes());
+            let (info, held) = state.session_detector.detect_serving(nil, nil, nil, &hashes, Some(hashes[0]), None, key);
+            (info.session_id, Arc::new(held))
+        };
+        for (body, answer, same) in [("refused", "", true), ("answered", "hi", false)] {
+            let (first, held) = arrive(body);
+            let mut meta = RequestMeta { serving: Some(held), ..priced_meta() };
+            if answer.is_empty() {
+                let refusal = crate::error::AppError::upstream(503, "down".to_string());
+                finalize_refused_request(&mut meta, &refusal, &state, &config).await;
+            } else {
+                let mut ts = TransformState::new_with_start(meta.api_version, meta.request_started_at);
+                ts.accumulated_text = answer.to_string();
+                finalize_audit(&mut ts, &mut meta, false, &state, &config, false).await;
+            }
+            drop(meta);
+            let record = rx.recv().await.expect("its row");
+            assert!(record.status_code >= Some(400) && record.error_category.is_some(), "{body}: {:?}", record.status_code);
+            assert_eq!(arrive(body).0 == first, same, "{body}");
+        }
+    }
+
+    /// Its row waits for what the guardrail still reads; its charge and the
+    /// time it states do not.
+    #[tokio::test]
+    async fn an_abandoned_row_waits_for_its_verdict_alone() {
+        use crate::pipeline::inbound_scan::{InboundScan, Outcome};
+        let (state, mut rx) = state(8);
+        let (tell, told) = tokio::sync::oneshot::channel::<()>();
+        let scan = InboundScan::start(&[&crate::memory_budget::MemoryBudget::exactly(1 << 20)], 1, Vec::new(), async move {
+            let _ = told.await;
+            let badge = AuditBadge::GuardrailError { reason: "found".to_string(), withheld: false };
+            Outcome { badges: vec![badge], ..Default::default() }
+        })
+        .await;
+        let mut pending = row(&state, RequestMeta { inbound_scan: Some(Arc::new(scan)), ..priced_meta() });
+        let config = Arc::downgrade(&pending.config);
+        sent(&mut pending);
+        drop(pending);
+        while config.strong_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(rx.try_recv().is_err(), "written before its verdict");
+        assert_eq!(state.audit_task_tracker.len(), 1, "the waiting row is counted");
+        let before = chrono::Utc::now();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tell.send(()).unwrap();
+        let record = written(&state, &mut rx).await.expect("the row");
+        assert!(record.timestamp <= before, "the row states when the request ended");
+        assert!((record.cost - 2.0).abs() < 1e-9);
+        let found = record.badges.iter().filter(|b| matches!(b, AuditBadge::GuardrailError { .. })).count();
+        assert_eq!(found, 1, "{:?}", record.badges);
         assert!(rx.try_recv().is_err(), "a second row");
     }
 
@@ -494,7 +561,7 @@ mod tests {
         assert!(unwound.is_err());
         let record = written(&state, &mut rx).await.expect("the row");
         assert_eq!(record.status_code, Some(500));
-        assert_eq!(record.error_category.as_deref(), Some("internal"));
+        assert_eq!(record.error_category.map(crate::audit::ErrorCategory::as_str), Some("internal"));
         assert_eq!(record.cost, 0.0);
         assert!(!record.badges.contains(&AuditBadge::CostEstimated), "{:?}", record.badges);
         assert!(rx.try_recv().is_err(), "a second row");

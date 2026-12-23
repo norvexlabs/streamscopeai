@@ -32,6 +32,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use streamscope_core::audit::{AuditBadge, BadgeBuilder};
 use streamscope_core::guardrail::{GuardrailFailMode, GuardrailInput, GuardrailSettings, GuardrailSurface, INCOMPLETE_SCAN_REASON, Reader, ToolReading, run_enforce, run_observe, unread_notice};
+use tokio_util::sync::CancellationToken;
 
 use super::jsonrpc::{McpScope, UPSTREAM_ERROR, WholePage};
 
@@ -64,6 +65,16 @@ impl Screening {
                 tracing::error!(error = %e, "the guardrail's reading of an MCP answer did not finish");
                 vec![AuditBadge::GuardrailError { reason: "transport".to_string(), withheld: false }]
             }),
+        }
+    }
+
+    /// [`Self::badges`], waited for until `due`: a process that stops writes
+    /// its rows with what is known.
+    pub(super) async fn badges_by(self, due: &CancellationToken) -> Vec<AuditBadge> {
+        tokio::select! {
+            biased;
+            badges = self.badges() => badges,
+            () = due.cancelled() => vec![AuditBadge::GuardrailError { reason: "timeout".to_string(), withheld: false }],
         }
     }
 }
@@ -287,10 +298,11 @@ impl StreamScreen {
         self.underway.iter().any(Screening::is_underway)
     }
 
-    /// The badges of the whole stream, one of each kind, once all is read.
-    pub(super) async fn badges(mut self) -> Vec<AuditBadge> {
+    /// The badges of the whole stream, one of each kind, once all is read or
+    /// `due` came.
+    pub(super) async fn badges_by(mut self, due: &CancellationToken) -> Vec<AuditBadge> {
         for screening in self.underway {
-            screening.badges().await.into_iter().for_each(|b| self.badges.add(b));
+            screening.badges_by(due).await.into_iter().for_each(|b| self.badges.add(b));
         }
         self.badges.finish()
     }
@@ -585,14 +597,14 @@ mod tests {
         assert_eq!(closed.event("", Some(&mut batch)).await, Event::Changed);
         assert!(!batch.to_string().contains("rows") && !batch.to_string().contains("\"no\""), "{batch}");
         assert_eq!(closed.withheld.as_ref().unwrap()["content"], "rows");
-        assert_eq!(closed.badges().await.len(), 1, "one badge of a kind, however many events");
+        assert_eq!(closed.badges_by(&CancellationToken::new()).await.len(), 1, "one badge of a kind, however many events");
 
         let mut observe = stream(&GuardrailSettings { mode: Default::default(), ..withholding() });
         for _ in 0..3 * MOST_UNDERWAY {
             observe.event("", Some(&mut json!({ "id": 1, "result": { "content": "rows" } }))).await;
             assert!(observe.underway.len() <= MOST_UNDERWAY);
         }
-        assert_eq!(observe.badges().await.len(), 1);
+        assert_eq!(observe.badges_by(&CancellationToken::new()).await.len(), 1);
     }
 
     #[test]

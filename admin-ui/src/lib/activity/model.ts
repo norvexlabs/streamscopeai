@@ -4,6 +4,7 @@
 
 import type { ActivityEvent, ActivityResponse } from '#lib/api-types.js';
 import { formatClockTick } from '#lib/chartHelpers.js';
+import type { FailureClass } from '#lib/failures.js';
 import { m } from '#lib/paraglide/messages.js';
 import { COLUMN_IDS, COLUMNS, type ColumnContext, type ColumnId } from './columns.js';
 import { kindOf } from './kinds.js';
@@ -20,7 +21,10 @@ export interface Ev {
   title: string;
   /** What it did, in a few words; empty when nothing says. */
   what: string;
+  /** It failed for good, as the dashboards count an error. */
   failed: boolean;
+  /** What became of a request that failed; null for one that did not. */
+  failure: FailureClass | null;
   error: string | null;
   latency: number;
   tokens: number;
@@ -90,6 +94,7 @@ function toEvent(r: ActivityEvent, ctx: ColumnContext, nodes: Map<string, NodeIn
     title: [spec.target(r).label, spec.tool?.(r).label].filter(Boolean).join(' · '),
     what: spec.what(r),
     failed: r.failed,
+    failure: r.failure_class ?? null,
     error: r.error ?? null,
     latency: r.latency_ms,
     tokens: r.tokens,

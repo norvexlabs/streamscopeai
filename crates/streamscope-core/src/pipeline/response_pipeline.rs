@@ -4,6 +4,7 @@
 //! single `ResponsePipeline` that handles all streaming/non-streaming paths
 //! across the full protocol translation matrix.
 
+use crate::audit::ErrorCategory;
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -26,7 +27,7 @@ use super::response_blocks::{self, BlockAccumulator};
 use super::translate;
 
 // Re-use proxy-level types.
-use crate::proxy::{AppState, ContentMeta, ForwardAuthContext, RequestMeta, send_audit};
+use crate::proxy::{AppState, ContentMeta, ForwardAuthContext, RequestMeta};
 use crate::proxy::fingerprint::TurnFingerprints;
 use crate::proxy::client::UpstreamClient;
 
@@ -5549,6 +5550,17 @@ pub async fn finalize_audit(
 
     let mut audit = assemble_audit_record(transform_state, meta, healing_applied, cost);
 
+    // Refused or failed with nothing of an answer delivered: the same request sent
+    // again is the same conversation, so the retry is recognised as one. After an
+    // answer, even one the row counts as failed, it is another conversation.
+    if let Some(serving) = &meta.serving
+        && transform_state.gave_nothing()
+        && audit.status_code.is_some_and(|status| status >= 400)
+        && audit.error_category.is_some_and(|c| c.kind() != crate::audit::FailureKind::Stopped)
+    {
+        serving.not_served(&state.session_detector);
+    }
+
     // Charge what this request actually generated to its user's fairness
     // counter, now that the answer exists. The slot itself is released when the
     // permit goes, at the end of this request by whatever path.
@@ -5648,7 +5660,7 @@ pub async fn finalize_audit(
     };
     state.proxy_stats.record_completion(&completion);
     if let Some(outcome) = &meta.outcome {
-        outcome.report(crate::proxy::outcome::Reason::of_llm_category(audit.error_category.as_deref()));
+        outcome.report(crate::proxy::outcome::Reason::of_llm_category(audit.error_category));
     }
 
     // Read off the record before it moves into the audit channel. The budget
@@ -5697,7 +5709,9 @@ pub async fn finalize_audit(
             &state.usage,
         );
     }
-    send_audit(&state.audit_tx, audit, &meta.request_id.to_string()).await;
+    // Last: the row may still wait for the guardrail, on a task of its own.
+    let scan = meta.inbound_scan.as_ref().and_then(|scan| scan.take());
+    crate::proxy::late_row::send(state, audit, scan).await;
 }
 
 /// The input a client that left before the provider counted anything is
@@ -9847,6 +9861,7 @@ pub fn assemble_audit_record(
             serde_json::to_value(&state.accumulated_tool_calls).ok()
         },
         conversation_session_id: meta.content.as_ref().map(|c| c.session_info.session_id),
+        conversation_id: None,
         turn_number: meta.content.as_ref().map(|c| c.session_info.turn_number),
         parent_request_id: meta
             .content
@@ -9899,21 +9914,21 @@ pub fn assemble_audit_record(
             Some(200)
         },
         error_category: if state.handler_panicked {
-            Some("internal".to_string())
+            Some(ErrorCategory::Internal)
         } else if let Some(category) = state.refused {
-            Some(category.to_string())
+            Some(category)
         } else if state.client_disconnected {
-            Some("client_disconnect".to_string())
+            Some(ErrorCategory::ClientDisconnect)
         } else if state.stream_timed_out {
-            Some("timeout".to_string())
+            Some(ErrorCategory::Timeout)
         } else if state.upstream_status_code.is_some() || state.error_message.is_some() {
-            Some("upstream".to_string())
+            Some(ErrorCategory::Upstream)
         } else if upstream_truncated {
-            Some("upstream_truncated".to_string())
+            Some(ErrorCategory::UpstreamTruncated)
         } else if matches!(state.finish_reason, Some(FinishReason::Error))
             || (no_completion && !analyze_replay)
         {
-            Some("stream_error".to_string())
+            Some(ErrorCategory::StreamError)
         } else {
             None
         },

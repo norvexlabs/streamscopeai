@@ -6,6 +6,7 @@
   import { untrack } from 'svelte';
   import type { BrowsePlane } from '#lib/browse/planes.js';
   import { formatClockTooltip } from '#lib/chartHelpers.js';
+  import { failureLabel } from '#lib/failures.js';
   import { formatCost, formatDuration, formatSpendList, formatTokens } from '#lib/formatters.js';
   import { usePagination } from '#lib/hooks.svelte.js';
   import { COLUMNS, type ColumnId } from '#lib/activity/columns.js';
@@ -167,6 +168,7 @@
           <tbody>
             {#each shown as e (e.id)}
               {const failure = $derived(e.error || m.activity_failed())}
+              {const result = $derived(!e.failure ? m.activity_ok() : e.failed ? failure : failureLabel(e.failure))}
               <tr
                 data-id={e.id}
                 data-testid="activity-row"
@@ -190,7 +192,7 @@
                   <td class="px-2 py-1 text-right font-mono">{e.tokens ? formatTokens(e.tokens) : '--'}</td>
                   <td class="px-2 py-1 text-right font-mono">{e.cost ? formatCost(e.cost, e.currency) : '--'}</td>
                   <td class="px-2 py-1 text-right font-mono">{formatDuration(e.latency)}</td>
-                  <td class="truncate px-2 py-1 pr-4 {e.failed ? 'text-(--error)' : 'text-(--text-secondary)'}" title={e.failed ? failure : undefined}>{e.failed ? failure : m.activity_ok()}</td>
+                  <td class="truncate px-2 py-1 pr-4 {e.failed ? 'text-(--error)' : 'text-(--text-secondary)'}" title={e.failure ? failure : undefined}>{result}</td>
                 {/if}
               </tr>
             {:else}

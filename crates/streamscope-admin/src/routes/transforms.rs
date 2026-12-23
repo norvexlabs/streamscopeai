@@ -454,6 +454,7 @@ pub struct AgentMetrics {
     /// `null` when the window straddles a change of the tenant's accounting
     /// currency.
     pub spend: Option<super::SpendTotal>,
+    /// Its calls that failed for good.
     pub errors: i64,
 }
 

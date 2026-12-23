@@ -548,7 +548,7 @@ pub async fn test_web(
             // message + the audit-categorised discriminator so operators can
             // cross-reference the audit row without leaking transport / URL
             // / upstream-body detail to the wire.
-            let category = e.category();
+            let category = e.category().as_str();
             tracing::warn!(
                 tenant_id = %tenant_id,
                 request_id = %request_id,

@@ -53,6 +53,8 @@ pub use scan::{
     GuardrailSurface, Withheld, INCOMPLETE_SCAN_REASON,
 };
 pub use scores::{Reader, ToolReading};
+#[cfg(test)]
+pub(crate) use scores::HeldReading;
 pub use vendor_credential::{CredentialMiss, VendorCredential, VendorSecret, GUARDRAIL_CREDENTIAL_KEY};
 pub use settings::{
     ClassifierProtocol, GuardrailBackendSettings, GuardrailFailMode, GuardrailMode, GuardrailPolicy,

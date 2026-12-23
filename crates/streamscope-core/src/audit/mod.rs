@@ -390,11 +390,15 @@ pub static EMISSION_STATS: EmissionStats = EmissionStats {
 pub mod a2a;
 pub mod badge;
 pub mod blob_type;
+pub mod category;
 pub mod mcp;
 pub use badge::{
     AlertLevel, AuditBadge, AuditBadgeCode, BadgeBuilder, BlockKind, GuardrailAction, Phase, ToolLoopAction,
 };
 pub use blob_type::{BlobRef, BlobType};
+pub use category::{
+    ErrorCategory, FailedCategory, FailureKind, InvalidCategory, RefusedCategory, StoppedCategory, ToolCategory,
+};
 pub use mcp::McpAuditRecord;
 
 /// Audit record — written asynchronously via MPSC channel after each request.
@@ -643,6 +647,13 @@ pub struct AuditRecord {
     // Session detection (optional — populated when content_logging_enabled)
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub conversation_session_id: Option<uuid::Uuid>,
+    /// The conversation a failed request belongs to, on a row that records no
+    /// turn of it: the session its next turn, or the same request sent again,
+    /// is recorded under. Written to `llm_audit.conversation_id`. `None` on a
+    /// row with a turn (`conversation_session_id` names it), and where the
+    /// request was refused unread.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub conversation_id: Option<uuid::Uuid>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub turn_number: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -690,7 +701,7 @@ pub struct AuditRecord {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub status_code: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub error_category: Option<String>,
+    pub error_category: Option<ErrorCategory>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error_detail: Option<String>,
     /// On a limit refusal: which limit refused the request — `organisation`,
@@ -872,6 +883,7 @@ impl Default for AuditRecord {
             request_size_bytes: None,
             response_size_bytes: None,
             conversation_session_id: None,
+            conversation_id: None,
             turn_number: None,
             parent_request_id: None,
             is_baseline: None,
@@ -929,7 +941,7 @@ impl AuditRecord {
             cost_currency: currency,
             finish_reason: "error".to_string(),
             status_code: Some(status),
-            error_category: Some(category.to_string()),
+            error_category: Some(category),
             error_detail: Some(detail),
             limit_bucket: error.limit_bucket().map(|b| b.as_str().to_string()),
             gate_refusal: error.gate_refusal().map(str::to_string),
@@ -1393,7 +1405,7 @@ mod tests {
         );
         assert_eq!(row.workspace_id, workspace);
         assert_eq!(row.cost_currency, eur);
-        assert_eq!(row.error_category.as_deref(), Some("capacity"));
+        assert_eq!(row.error_category.map(crate::audit::ErrorCategory::as_str), Some("capacity"));
         assert_eq!(row.gate_refusal.as_deref(), Some("shed"));
         // The reason travels to admin on the wire.
         assert_eq!(serde_json::to_value(&row).expect("json")["gate_refusal"], "shed");

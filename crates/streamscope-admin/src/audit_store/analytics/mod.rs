@@ -9,7 +9,8 @@ pub(crate) mod web;
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::audit_store::filters::{AnalyticsFilterBuilder, FAILED, window_sql};
+use crate::audit_store::failures::FINAL_CALL;
+use crate::audit_store::filters::{AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
 use crate::routes::analytics::PreviousCalls;
 
@@ -48,12 +49,13 @@ async fn previous_calls(
     let Some((start, end)) = previous_window(&mut *conn, window).await else { return Ok(None) };
     filters.push_eq_str("g.kind", kind);
     let sql = format!(
-        "SELECT COUNT(*)::bigint AS calls, COUNT(*) FILTER (WHERE {FAILED})::bigint AS errors, \
+        "SELECT COUNT(*)::bigint AS calls, COUNT(*) FILTER (WHERE {final_call})::bigint AS errors, \
             COUNT(DISTINCT g.user_id)::bigint AS unique_users \
          FROM gateway_audit g LEFT JOIN users u ON u.id = g.user_id \
          WHERE TRUE{}{}",
         window_sql(&["g.timestamp"], 1, 2),
-        filters.where_sql()
+        filters.where_sql(),
+        final_call = *FINAL_CALL,
     );
     filters
         .apply_query_as(sqlx::query_as(sqlx::AssertSqlSafe(&*sql)).bind(start).bind(end))

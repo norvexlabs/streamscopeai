@@ -381,45 +381,6 @@ export function finishReasonColor(reason: string): string {
   }
 }
 
-/** Human-readable labels for error_category values */
-const ERROR_CATEGORY_LABELS: Record<string, string> = {
-  'upstream': 'Upstream Error',
-  'auth': 'Authentication',
-  'rate_limit': 'Rate Limit',
-  'bad_request': 'Bad Request',
-  'model_not_found': 'Model Not Found',
-  'internal': 'Internal Error',
-  'client_disconnect': 'Client Disconnect',
-  'timeout': 'Stream Timeout',
-  'stream_error': 'Stream Error',
-};
-
-/** Map raw error_category to human-readable display label */
-export function formatErrorCategory(category: string | null | undefined): string {
-  if (!category) return '--';
-  return ERROR_CATEGORY_LABELS[category] || category.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-}
-
-/** CSS color for error_category status indicators */
-export function errorCategoryColor(category: string): string {
-  switch (category) {
-    case 'upstream':
-    case 'internal':
-    case 'timeout':
-    case 'stream_error':
-      return 'var(--error)';
-    case 'rate_limit':
-    case 'auth':
-      return 'var(--warning)';
-    case 'bad_request':
-    case 'client_disconnect':
-    case 'model_not_found':
-      return 'var(--text-secondary)';
-    default:
-      return 'var(--text-secondary)';
-  }
-}
-
 /** Convert period days to ISO date range. Output uses the canonical
  * `start`/`end` field names that every analytics-shaped endpoint accepts. */
 export function daysToDateRange(days: number, now: Date = new Date()): { start: string; end: string } {

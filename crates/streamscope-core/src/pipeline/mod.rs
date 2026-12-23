@@ -11,6 +11,7 @@
 
 pub mod capabilities;
 pub mod healing;
+pub mod inbound_scan;
 pub mod loop_guard;
 pub mod web_replay;
 pub mod request;
@@ -85,6 +86,7 @@ pub async fn run_request_phase(
     request_content: Option<&crate::proxy::content::RequestContent>,
     conversation: Option<uuid::Uuid>,
     loop_guard: &crate::config::loop_guard::LoopGuardSettings,
+    observing: inbound_scan::Observing,
 ) -> Result<RequestPhaseOutcome, AppError> {
     // The loop guard reads the history as the client sent it, before any
     // transform edits it.
@@ -124,7 +126,7 @@ pub async fn run_request_phase(
         }
     });
     let reader = crate::guardrail::Reader { tenant: user.tenant_id, user: user.user_id };
-    let guardrail = request::scan_inbound_request(request, guardrail, reader, conversation, screen_keys.as_deref()).await?;
+    let guardrail = request::scan_inbound_request(request, guardrail, reader, conversation, screen_keys.as_deref(), observing).await?;
 
     // Its note is written last, after the guardrail screened the client's
     // content: the gateway's own text is never screened as the user's. Where

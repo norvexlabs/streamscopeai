@@ -62,7 +62,6 @@
 
   const series = $derived<EdgeStatsSeries[]>(edgeStats?.edges ?? []);
   const period = $derived(`${consoleScope.periodDays}d`);
-  const isHourly = $derived(edgeStats?.interval === 'hour');
   const chartSeries = $derived<ChartSeries[]>(
     series.map((e, i) => ({ key: e.edge_name, label: e.edge_name, color: seriesColor(i), dashArray: seriesDash(i) })),
   );
@@ -514,7 +513,7 @@
       rows={requestChart.rows}
       series={requestChart.series}
       formatY={formatCount}
-      hourly={isHourly}
+      bucketSecs={edgeStats?.bucket_secs}
       unit="count"
     />
     <TimeSeriesChart
@@ -524,7 +523,7 @@
       series={LATENCY_SERIES}
       formatY={formatLatency}
       unit="duration"
-      hourly={isHourly}
+      bucketSecs={edgeStats?.bucket_secs}
     />
     <TimeSeriesChart
       title="CPU"
@@ -532,7 +531,7 @@
       rows={chartData('avg_cpu_percent')}
       series={chartSeries}
       formatY={formatPct}
-      hourly={isHourly}
+      bucketSecs={edgeStats?.bucket_secs}
     />
     <TimeSeriesChart
       title="Memory"
@@ -540,7 +539,7 @@
       rows={memoryChart.rows}
       series={chartSeries}
       formatY={memoryChart.format}
-      hourly={isHourly}
+      bucketSecs={edgeStats?.bucket_secs}
       yFloor={memoryChart.limit ?? 0}
       references={memoryChart.limit == null ? [] : [{ value: memoryChart.limit, label: `Limit ${memoryChart.format(memoryChart.limit)}`, color: 'var(--warning-mark)' }]}
     />

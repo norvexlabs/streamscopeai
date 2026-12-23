@@ -439,13 +439,13 @@ mod tests {
     #[tokio::test]
     async fn a_scan_ends_at_its_deadline() {
         let (cfg_, seen) = detector(Duration::from_secs(30), canary).await;
-        let cfg = cfg(cfg_.url, 400);
+        let cfg = cfg(cfg_.url, 2_000);
         let began = std::time::Instant::now();
         let round = run(&cfg, &["a"]).await;
-        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
-        assert_matches!(round.failure, Some(GuardrailError::Timeout(400)));
+        assert!(began.elapsed() < Duration::from_secs(15), "{:?}", began.elapsed());
+        assert_matches!(round.failure, Some(GuardrailError::Timeout(2_000)));
         // Past it, nothing more is sent.
-        assert_matches!(run(&cfg, &["a"]).await.failure, Some(GuardrailError::Timeout(400)));
+        assert_matches!(run(&cfg, &["a"]).await.failure, Some(GuardrailError::Timeout(2_000)));
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
@@ -522,7 +522,7 @@ mod tests {
     async fn time_spent_after_an_answer_is_no_outage() {
         let big = "x".repeat(MAX_TEXT_BYTES);
         // Each answer takes `delay`: the second would come after the deadline.
-        for (delay, timeout_ms, second, cause, outage) in [(1500, 2500, 200, "round_budget", false), (0, 30_000, 503, "transport", true)] {
+        for (delay, timeout_ms, second, cause, outage) in [(3000, 5500, 200, "round_budget", false), (0, 30_000, 503, "transport", true)] {
             let answer = move |body: &Value| {
                 let sent = body["items"].as_array().unwrap().len();
                 (if sent == 3 { 200 } else { second }, json!({ "model": "m", "items": vec![json!({ "status": "checked", "findings": [] }); sent] }))

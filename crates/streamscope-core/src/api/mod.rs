@@ -1473,12 +1473,16 @@ impl ApiRequest {
                         for decl in decls.iter_mut() {
                             let original = decl.name.clone();
                             if let Some(replacement) = lookup(&original) {
-                                // A declaration's own members are replaced,
-                                // none is dropped.
-                                let not_honoured = Vec::new();
-                                decl.name = replacement.name.clone();
-                                decl.description = replacement.description.clone();
-                                decl.parameters = Some(replacement.parameters.clone());
+                                let not_honoured = substitution_not_honoured(None, &decl.extra);
+                                // The substitute's schema is the only one: the
+                                // two parameter members exclude each other, and
+                                // the others describe the replaced function.
+                                *decl = gemini::GeminiFunctionDecl {
+                                    name: replacement.name.clone(),
+                                    description: replacement.description.clone(),
+                                    parameters: Some(replacement.parameters.clone()),
+                                    ..Default::default()
+                                };
                                 out.push(ToolSubstitution { original, replaced: replacement.name, not_honoured, limits: Ok(Default::default()) });
                             }
                         }
@@ -2929,6 +2933,33 @@ mod tests {
         // Elsewhere it has no counterpart, and the row says so.
         assert_eq!(domain.not_carried_to(ApiVersion::ChatCompletions, "m", true), ["built-in tool googleSearch"]);
         assert!(domain.not_carried_to(ApiVersion::GoogleGemini, "m", true).is_empty());
+    }
+
+    #[test]
+    fn a_substituted_gemini_function_states_one_schema() {
+        let mut gemini = parsed(ApiVersion::GoogleGemini, serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{
+                "name": "search", "description": "theirs",
+                "parametersJsonSchema": {"type": "object", "properties": {"theirs": {}}},
+                "responseJsonSchema": {"type": "string"},
+            }]}],
+        }));
+        let ours = serde_json::json!({"type": "object", "properties": {"ours": {"type": "string"}}});
+        let done = gemini.substitute_tools_noting(|n| {
+            (n == "search").then(|| crate::config::tool_rules::ToolDefValue {
+                name: "web_search".to_string(),
+                description: Some("ours".to_string()),
+                parameters: ours.clone(),
+            })
+        });
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].not_honoured, [SUBSTITUTION_OTHER_MEMBER], "the answer's schema is named as not honoured");
+        let body: serde_json::Value = serde_json::from_slice(&gemini.serialize().unwrap()).unwrap();
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"],
+            serde_json::json!([{"name": "web_search", "description": "ours", "parameters": ours}]),
+        );
     }
 
     #[test]

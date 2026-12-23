@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::audit_store::filters::{FAILED, MCP_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
+use crate::audit_store::failures::FINAL_CALL;
+use crate::audit_store::filters::{MCP_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
+use crate::audit_store::grain::Grain;
 use crate::db::tenant::Scoped;
 use crate::routes::analytics::ToolCallKind;
 use crate::routes::audit::AuditKind;
@@ -42,7 +44,7 @@ pub(crate) async fn mcp_dashboard_summary(
             )::BIGINT AS tool_calls, \
             COUNT(*) FILTER ( \
                 WHERE timestamp >= $1 AND timestamp < $2 \
-                  AND {FAILED} \
+                  AND {final_call} \
             )::BIGINT AS errors, \
             PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY g.latency_total_ms) \
                 FILTER (WHERE timestamp >= $1 AND timestamp < $2) AS p50_latency_ms, \
@@ -62,13 +64,14 @@ pub(crate) async fn mcp_dashboard_summary(
             )::BIGINT AS prev_tool_calls, \
             COUNT(*) FILTER ( \
                 WHERE timestamp >= $3 AND timestamp < $4 \
-                  AND {FAILED} \
+                  AND {final_call} \
             )::BIGINT AS prev_errors, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) \
                 FILTER (WHERE timestamp >= $3 AND timestamp < $4) AS prev_p95_latency_ms \
          FROM {join} \
          WHERE TRUE{window}",
         join = crate::audit_store::filters::MCP_AUDIT_JOIN,
+        final_call = *FINAL_CALL,
         window = window_sql(MCP_AUDIT_WINDOW, 3, 2),
     );
     let filters = scope_filters(query, 5);
@@ -128,56 +131,24 @@ pub(crate) async fn mcp_dashboard_summary(
     })
 }
 
-/// MCP calls of the window per hour (a window of a day or less) or per day.
+/// MCP calls of the window per bucket ([`Grain::of`]).
 pub(crate) async fn mcp_dashboard_timeseries(
     conn: &mut Scoped,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     query: &McpDashboardQuery,
 ) -> Result<McpTimeseriesResponse, ApiError> {
-    let bucket_hourly = (end - start) <= chrono::Duration::days(1);
-    let trunc = if bucket_hourly { "hour" } else { "day" };
+    let grain = Grain::of(start, end);
+    let bucket = grain.sql("timestamp");
 
     // The shared filter clause, built once. RLS scopes the tenant; the window
     // is $1/$2, the scope filters follow.
     let filters = scope_filters(query, 3);
     let filter = filters.where_sql();
 
-    // Step 0: zero-fill the bucket axis so a tenant with one or two calls in
-    // a wide window still produces a renderable chart. We pre-compute the
-    // full set of `bucket_ts` covering [start, end), then merge in the per-
-    // bucket aggregates client-side. (Same pattern the LLM `usage_timeseries`
-    // endpoint uses — but here we keep it in Rust so we don't have to thread
-    // the `bind`s through a CTE.)
-    let mut all_buckets: Vec<chrono::DateTime<chrono::Utc>> = Vec::new();
-    let mut t = match if bucket_hourly {
-        start
-            .with_minute(0)
-            .and_then(|d| d.with_second(0))
-            .and_then(|d| d.with_nanosecond(0))
-    } else {
-        start
-            .with_hour(0)
-            .and_then(|d| d.with_minute(0))
-            .and_then(|d| d.with_second(0))
-            .and_then(|d| d.with_nanosecond(0))
-    } {
-        Some(d) => d,
-        None => start,
-    };
-    let step = if bucket_hourly {
-        chrono::Duration::hours(1)
-    } else {
-        chrono::Duration::days(1)
-    };
-    while t < end {
-        all_buckets.push(t);
-        t += step;
-    }
-
     // Q1: counts per (bucket, method).
     let counts_sql = format!(
-        "SELECT date_trunc('{trunc}', timestamp) AS bucket_ts, \
+        "SELECT {bucket} AS bucket_ts, \
                 m.method AS method, \
                 COUNT(*)::BIGINT AS method_count \
          FROM {join} \
@@ -197,7 +168,7 @@ pub(crate) async fn mcp_dashboard_timeseries(
 
     // Q2: per-bucket latency percentiles for both gateway and upstream.
     let latency_sql = format!(
-        "SELECT date_trunc('{trunc}', timestamp) AS bucket_ts, \
+        "SELECT {bucket} AS bucket_ts, \
                 PERCENTILE_CONT(0.5)  WITHIN GROUP (ORDER BY g.latency_total_ms)    AS g_p50, \
                 PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms)    AS g_p95, \
                 PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY g.latency_total_ms)    AS g_p99, \
@@ -223,7 +194,7 @@ pub(crate) async fn mcp_dashboard_timeseries(
     // — the LEFT-JOIN-style merge below fills in real values where present.
     let mut by_bucket: std::collections::BTreeMap<chrono::DateTime<chrono::Utc>, McpTimeseriesBucket> =
         std::collections::BTreeMap::new();
-    for ts in all_buckets {
+    for ts in grain.axis(start, end) {
         by_bucket.insert(
             ts,
             McpTimeseriesBucket {
@@ -279,7 +250,7 @@ pub(crate) async fn mcp_dashboard_timeseries(
     }
 
     Ok(McpTimeseriesResponse {
-        interval: if bucket_hourly { "hour".to_string() } else { "day".to_string() },
+        bucket_secs: grain.secs(),
         buckets: by_bucket.into_values().collect(),
     })
 }
@@ -303,8 +274,9 @@ pub(crate) async fn mcp_dashboard_errors_by_method(
                 (SUM(COUNT(*)) OVER ())::BIGINT AS panel_total \
          FROM {join} \
          WHERE TRUE{window} \
-           AND {FAILED}",
+           AND {final_call}",
         join = crate::audit_store::filters::MCP_AUDIT_JOIN,
+        final_call = *FINAL_CALL,
         window = window_sql(MCP_AUDIT_WINDOW, 1, 2),
     );
     let filters = scope_filters(query, 3);
@@ -335,7 +307,7 @@ pub(crate) async fn mcp_dashboard_errors_by_method(
                     AuditDrill {
                         kind: Some(AuditKind::Mcp),
                         methods: Some(method),
-                        error_category: Some("_any".to_owned()),
+                        error_category: Some(crate::audit_store::failures::FINAL_FILTER.to_owned()),
                         ..drill.audit()
                     },
                 )
@@ -486,7 +458,7 @@ pub(crate) async fn mcp_dashboard_panel(
             COUNT(DISTINCT g.user_id)::BIGINT AS user_count, \
             MAX(timestamp) AS last_used, \
             COUNT(*) FILTER ( \
-                WHERE {FAILED} \
+                WHERE {final_call} \
             )::BIGINT AS error_count, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
             (SUM(COUNT(*)) OVER ())::BIGINT AS panel_total \
@@ -494,6 +466,7 @@ pub(crate) async fn mcp_dashboard_panel(
          WHERE TRUE{window} \
            AND {pivot_column} IS NOT NULL",
         join = crate::audit_store::filters::MCP_AUDIT_JOIN,
+        final_call = *FINAL_CALL,
         window = window_sql(MCP_AUDIT_WINDOW, 1, 2),
     );
     let mut filters = scope_filters(query, 3);

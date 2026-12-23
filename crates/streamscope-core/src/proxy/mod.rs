@@ -23,6 +23,7 @@ pub mod health;
 pub mod inline_exchange;
 pub mod preset;
 pub mod known_bodies;
+pub mod late_row;
 pub mod qos_dialect;
 pub mod qos_metrics;
 pub mod request_memory;
@@ -294,6 +295,8 @@ pub struct AppState {
     /// `wait()`s for it before cancelling the audit writer tasks — otherwise a
     /// late send races a drained writer and the record is lost.
     pub audit_task_tracker: tokio_util::task::TaskTracker,
+    /// The rows waiting for what the guardrail reads beside their request.
+    pub late_rows: Arc<late_row::LateRows>,
     /// Readiness signal for the `/ready` probe: flipped `true` the first time
     /// the proxy holds its whole config (a complete snapshot restored at
     /// startup, or a sync answer that left nothing unsent). Liveness (`/health`)
@@ -516,6 +519,8 @@ pub struct RequestMeta {
     /// (`TransformResult::withheld_tools`): a call to one of them is refused in
     /// the answer.
     pub withheld_tools: Vec<crate::proxy::content::BlockedToolInfo>,
+    /// The guardrail's check still reading the request, for its row to wait for.
+    pub inbound_scan: Option<Arc<crate::pipeline::inbound_scan::InboundScan>>,
 }
 
 /// Context available at the point of failure, used to enrich error audit records.
@@ -537,11 +542,13 @@ struct ErrorAuditContext<'a> {
     model_requested: &'a str,
     model_used: Option<&'a str>,
     provider: Option<&'a str>,
-    app_id: Option<&'a str>,
-    /// How `app_id` was recognised.
-    detection_method: Option<&'a str>,
-    /// The client's User-Agent as stored.
-    user_agent: Option<&'a str>,
+    /// Who sent it, once authenticated.
+    sent_by: Option<&'a attribution::Attribution>,
+    /// The conversation it belongs to, once its body was read.
+    conversation: Option<uuid::Uuid>,
+    /// The request's key, where only the detector can give its retry the same
+    /// conversation ([`session_detector::SessionInfo::opens_unnamed`]).
+    resend_key: Option<[u8; 32]>,
     api_version: ApiVersion,
     /// Response-cache work already paid for when the request failed. A request
     /// can reach the cache stage, buy an embedding, and only then fail to reach
@@ -581,6 +588,12 @@ struct ErrorAuditContext<'a> {
     over_limit_admitted: Option<crate::middleware::rate_limit::LimitBucket>,
     /// The upstream the request was last sent to, or whose pool refused it.
     attempted: AttemptedUpstream,
+    /// What the guardrail found in the request before it was sent, and its
+    /// check still reading it: a finding is not lost with the answer.
+    guardrail_badges: Vec<crate::audit::AuditBadge>,
+    /// What the guardrail recorded as reported by this request.
+    guardrail_reported: Vec<crate::guardrail::screened::Reported>,
+    inbound_scan: Option<Arc<crate::pipeline::inbound_scan::InboundScan>>,
 }
 
 /// The upstream a failed request was last sent to, so its error row counts
@@ -655,6 +668,13 @@ impl AttemptedUpstream {
 
 /// Send an error audit record with whatever context is available at the failure point.
 async fn send_error_audit(state: &AppState, ctx: &ErrorAuditContext<'_>, error: &AppError) {
+    let scan = ctx.inbound_scan.as_ref().and_then(|scan| scan.take());
+    let scan = scan.map(crate::pipeline::inbound_scan::Scan::of_a_failed_request);
+    late_row::send(state, error_row(state, ctx, error), scan).await;
+}
+
+/// The row of a request that failed with `error`, from what is known of it.
+fn error_row(state: &AppState, ctx: &ErrorAuditContext<'_>, error: &AppError) -> AuditRecord {
     let mut record = AuditRecord::error_record(
         ctx.request_id,
         ctx.user_id,
@@ -672,9 +692,13 @@ async fn send_error_audit(state: &AppState, ctx: &ErrorAuditContext<'_>, error: 
     if let Some(p) = ctx.provider {
         record.provider = p.to_string();
     }
-    record.app_id = ctx.app_id.map(|s| s.to_string());
-    record.detection_method = ctx.detection_method.map(|s| s.to_string());
-    record.user_agent = ctx.user_agent.map(|s| s.to_string());
+    if let Some(sent_by) = ctx.sent_by {
+        sent_by.stamp(&mut record);
+    }
+    record.conversation_id = ctx.conversation;
+    if let (Some(key), Some(session)) = (ctx.resend_key, ctx.conversation) {
+        state.session_detector.not_served(key, session);
+    }
     record.api_version = ctx.api_version;
     // A failed request bills nothing for a completion it never received, but the
     // embedding it already bought is not refunded by the failure. Budget accrual
@@ -705,7 +729,11 @@ async fn send_error_audit(state: &AppState, ctx: &ErrorAuditContext<'_>, error: 
     record.badges.extend(ctx.cache_badges.iter().cloned());
     ctx.attempted.stamp(&mut record);
     record.moved_on_from = ctx.attempts.moved_on_from().to_vec();
-    send_audit(&state.audit_tx, record, &ctx.request_id.to_string()).await;
+    crate::pipeline::inbound_scan::add_badges(&mut record, ctx.guardrail_badges.clone());
+    // This row is no turn: the client's next try, which may be one, reports
+    // what was found again, on the message it is about.
+    ctx.guardrail_reported.iter().for_each(crate::guardrail::screened::Reported::forget);
+    record
 }
 
 /// The attempts a request moved on from, built as a forward loop runs. An
@@ -743,7 +771,7 @@ impl AttemptLog {
     pub(crate) fn failed(&mut self, target: &routing::UpstreamTarget, error: &AppError, waited: std::time::Duration) {
         let (status, category, _) = error.audit_error_info();
         let endpoint_id = AttemptedUpstream::failed_at(target, error).endpoint_id;
-        self.current = self.at(target, endpoint_id, crate::audit::EarlierAttempt::FAILED, category, Some(status), waited);
+        self.current = self.at(target, endpoint_id, crate::audit::EarlierAttempt::FAILED, category.as_str(), Some(status), waited);
     }
 
     /// A target naming no server (a pass-through) is recorded too: no page
@@ -1198,6 +1226,162 @@ fn withheld_header(withheld: &[crate::guardrail::Withheld]) -> Option<axum::http
         .flatten()
 }
 
+/// The model a Gemini request names, which its path holds:
+/// `…/models/{model}:generateContent`.
+fn gemini_path_model(version: ApiVersion, path: &str) -> Option<&str> {
+    if version != ApiVersion::GoogleGemini {
+        return None;
+    }
+    let (_, after) = path.split_once("/models/")?;
+    after.split(':').next()
+}
+
+/// A model request as sent: its body, and for Gemini the model and the
+/// streaming mode its path names.
+fn parse_request(version: ApiVersion, body: &bytes::Bytes, path: &str) -> Result<ApiRequest, AppError> {
+    let mut request = ApiRequest::parse(version, body)?;
+    if let ApiRequest::GoogleGemini(gemini) = &mut request {
+        if let Some(model) = gemini_path_model(version, path) {
+            gemini.model = model.to_string();
+        }
+        gemini.stream = Some(path.contains("streamGenerateContent"));
+    }
+    Ok(request)
+}
+
+/// Why the gateway does not serve a request it can read, if so.
+fn unsupported(request: &ApiRequest) -> Option<AppError> {
+    match request {
+        ApiRequest::AnthropicMessages(m) => m.unsupported(),
+        ApiRequest::Responses(m) => m.unsupported(),
+        ApiRequest::GoogleGemini(m) => m.unsupported(),
+        ApiRequest::ChatCompletions(_) => None,
+    }
+}
+
+/// The largest body read of a request its limit or budget refuses, only to say
+/// on its row what it was: past it the row has what the headers say.
+const REFUSED_BODY_MAX: usize = 4 * 1024 * 1024;
+
+/// How long such a body may take to arrive: its refusal waits for it.
+const REFUSED_BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Write the row of a request its limit or budget refuses, and count it.
+/// `refusal` stays the caller's answer whatever reading the body gives: the body
+/// only adds to the row the model, the conversation and the client its system
+/// prompt names. It is read in a room of its own
+/// ([`request_memory::read_refused_body_held`]), given back before the row is
+/// sent.
+///
+/// The read and the row are a tracked task's: a client that leaves meanwhile
+/// drops the handler, and its refusal is recorded all the same.
+#[allow(clippy::too_many_arguments)]
+async fn record_over_limit(
+    state: &Arc<AppState>,
+    ctx: &TenantRequestCtx,
+    headers: &axum::http::HeaderMap,
+    body: Body,
+    path: &str,
+    sent_by: &attribution::Attribution,
+    err_ctx: ErrorAuditContext<'_>,
+    refusal: &AppError,
+) {
+    state.proxy_stats.inc_errors();
+    let mut record = error_row(state, &err_ctx, refusal);
+    let (state, headers, path, sent_by) = (state.clone(), headers.clone(), path.to_string(), sent_by.clone());
+    let (user, config) = (ctx.user.clone(), ctx.config.clone());
+    let recorded = state.audit_task_tracker.clone().spawn(async move {
+        if let Some(read) = read_refused(&state, &user, &config.app_patterns, &headers, body, &path, &sent_by).await {
+            read.stamp(&mut record);
+        }
+        let request_id = record.request_id.to_string();
+        send_audit(&state.audit_tx, record, &request_id).await;
+    });
+    if recorded.await.is_err() {
+        tracing::error!("the row of a refused request was not written: its task failed");
+    }
+}
+
+/// What a refused request's body says of it.
+struct RefusedRequest {
+    model: String,
+    sent_by: attribution::Attribution,
+    conversation: uuid::Uuid,
+}
+
+impl RefusedRequest {
+    fn stamp(&self, record: &mut AuditRecord) {
+        record.model_requested.clone_from(&self.model);
+        self.sent_by.stamp(record);
+        record.conversation_id = Some(self.conversation);
+    }
+}
+
+/// Read a refused request for its row; `None` where there is no room for it, or
+/// it cannot be read.
+async fn read_refused(
+    state: &AppState,
+    user: &crate::auth::UserContext,
+    app_patterns: &[crate::config::AppPattern],
+    headers: &axum::http::HeaderMap,
+    body: Body,
+    path: &str,
+    sent_by: &attribution::Attribution,
+) -> Option<RefusedRequest> {
+    let (bytes, _hold) = read_refused_body(headers, body).await?;
+    let request = parse_request(ApiVersion::from_path(path), &bytes, path).ok()?;
+    describe_refused(&state.session_detector, user, app_patterns, &request, &bytes, sent_by)
+}
+
+/// A refused request's body and its share of the memory; `None` where it is too
+/// large, too slow, or there is no room for it.
+async fn read_refused_body(
+    headers: &axum::http::HeaderMap,
+    body: Body,
+) -> Option<(bytes::Bytes, crate::memory_budget::Hold)> {
+    let limit = request_memory::body_limit(core_settings().max_body_size).min(REFUSED_BODY_MAX);
+    let read = request_memory::read_refused_body_held(headers, body, limit);
+    tokio::time::timeout(REFUSED_BODY_WAIT, read).await.ok()?.ok()
+}
+
+/// What a request says of itself; `None` for a model name too long to store.
+fn describe_refused(
+    detector: &session_detector::SessionDetector,
+    user: &crate::auth::UserContext,
+    app_patterns: &[crate::config::AppPattern],
+    request: &ApiRequest,
+    bytes: &[u8],
+    sent_by: &attribution::Attribution,
+) -> Option<RefusedRequest> {
+    let model = request.model().to_string();
+    if model.len() > MAX_MODEL_NAME_LEN {
+        return None;
+    }
+    let content = content::extract_request_content(request, bytes.len());
+    let mut sent_by = sent_by.clone();
+    sent_by.classify_by_system_prompt(content.detection_prompt(), app_patterns);
+    let key_id = user.key_id.unwrap_or(uuid::Uuid::nil());
+    let session = sent_by.session_id.as_deref();
+    let conversation = detector.conversation_of_refused(
+        user.user_id,
+        key_id,
+        user.tenant_id,
+        &content.session_hashes,
+        content.thread_root.filter(|_| !sent_by.mcp_sampling),
+        session,
+        session_detector::request_key(
+            user.user_id,
+            key_id,
+            session,
+            request.api_version().as_str(),
+            &model,
+            request.is_streaming(),
+            bytes,
+        ),
+    );
+    Some(RefusedRequest { model, sent_by, conversation })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn proxy_request(
     state: Arc<AppState>,
@@ -1248,9 +1432,9 @@ async fn proxy_request(
         model_requested: "",
         model_used: None,
         provider: None,
-        app_id: None,
-        detection_method: None,
-        user_agent: None,
+        sent_by: None,
+        conversation: None,
+        resend_key: None,
         api_version: client_api_version,
         embedding_cost: 0.0,
         embedding_tokens: 0,
@@ -1258,6 +1442,9 @@ async fn proxy_request(
         cache_audit: None,
         cache_badges: Vec::new(),
         attempted: AttemptedUpstream::default(),
+        guardrail_badges: Vec::new(),
+        guardrail_reported: Vec::new(),
+        inbound_scan: None,
         pool_wait_ms: 0,
         attempts: AttemptLog::default(),
     };
@@ -1297,6 +1484,14 @@ async fn proxy_request(
     err_ctx.provenance = ctx.user.provenance;
     err_ctx.currency = ctx.config.pricing.accounting_currency;
 
+    // Who sent it, by its headers alone: on the row of every refusal from here.
+    let sent_by = attribution::extract_attribution(&headers, ctx.user.user_id, &ctx.config.app_patterns, ctx.user.inline_ai);
+    err_ctx.sent_by = Some(&sent_by);
+    // Gemini names the model in the path.
+    if let Some(model) = gemini_path_model(client_api_version, &path).filter(|m| m.len() <= MAX_MODEL_NAME_LEN) {
+        err_ctx.model_requested = model;
+    }
+
     // 2. Rate limit check (RPM + TPM). A bucket with no configured cap (the
     // unlimited default) short-circuits inside the check, so these run for every
     // request — enforcement happens iff a workspace/user cap is set.
@@ -1309,8 +1504,7 @@ async fn proxy_request(
     ) {
         Ok(over) => over,
         Err(e) => {
-            send_error_audit(&state, &err_ctx, &e).await;
-            state.proxy_stats.inc_errors();
+            record_over_limit(&state, &ctx, &headers, body, &path, &sent_by, err_ctx, &e).await;
             return Err(e);
         }
     };
@@ -1321,8 +1515,7 @@ async fn proxy_request(
             &state.usage,
             ctx.config.pricing.accounting_currency,
         ) {
-            send_error_audit(&state, &err_ctx, &e).await;
-            state.proxy_stats.inc_errors();
+            record_over_limit(&state, &ctx, &headers, body, &path, &sent_by, err_ctx, &e).await;
             return Err(e);
         }
     }
@@ -1349,13 +1542,7 @@ async fn proxy_request(
         }
     };
 
-    let parsed = ApiRequest::parse(client_api_version, &body_bytes).and_then(|r| match &r {
-        ApiRequest::AnthropicMessages(m) => m.unsupported().map_or(Ok(r), Err),
-        ApiRequest::Responses(m) => m.unsupported().map_or(Ok(r), Err),
-        ApiRequest::GoogleGemini(m) => m.unsupported().map_or(Ok(r), Err),
-        ApiRequest::ChatCompletions(_) => Ok(r),
-    });
-    let mut api_request = match parsed {
+    let mut api_request = match parse_request(client_api_version, &body_bytes, &path) {
         Ok(r) => r,
         Err(e) => {
             send_error_audit(&state, &err_ctx, &e).await;
@@ -1364,19 +1551,15 @@ async fn proxy_request(
         }
     };
 
-    // Gemini: extract model from URL path and streaming from path suffix.
-    // Path format: /v1beta/models/{model}:generateContent or :streamGenerateContent
-    // BYOK: /fwd/{key}/v1beta/models/{model}:generateContent
-    if let ApiRequest::GoogleGemini(ref mut gemini_req) = api_request {
-        if let Some(models_idx) = path.find("/models/") {
-            let after_models = &path[models_idx + 8..];
-            let model_name = after_models
-                .split(':')
-                .next()
-                .unwrap_or("gemini-2.5-flash");
-            gemini_req.model = model_name.to_string();
+    if let Some(e) = unsupported(&api_request) {
+        let read = describe_refused(&state.session_detector, &ctx.user, &ctx.config.app_patterns, &api_request, &body_bytes, &sent_by);
+        let mut record = error_row(&state, &err_ctx, &e);
+        if let Some(read) = &read {
+            read.stamp(&mut record);
         }
-        gemini_req.stream = Some(path.contains("streamGenerateContent"));
+        send_audit(&state.audit_tx, record, &request_id.to_string()).await;
+        state.proxy_stats.inc_errors();
+        return Err(e);
     }
 
     let model_requested = api_request.model().to_string();
@@ -1406,14 +1589,12 @@ async fn proxy_request(
     // 6. Extract attribution (needs config for app_patterns). A request no header
     //    named is named by its system prompt's opening — before anything reads the
     //    app, so the audit row and an app-scoped tool rule agree.
-    let mut attr = attribution::extract_attribution(&headers, ctx.user.user_id, &ctx.config.app_patterns, ctx.user.inline_ai);
+    let mut attr = sent_by.clone();
     attr.classify_by_system_prompt(pre_content.detection_prompt(), &ctx.config.app_patterns);
 
     // Enrich error context with model + app info now available.
     err_ctx.model_requested = &model_requested;
-    err_ctx.app_id = attr.app_id.as_deref();
-    err_ctx.detection_method = attr.detection_method.as_deref();
-    err_ctx.user_agent = attr.user_agent.as_deref();
+    err_ctx.sent_by = Some(&attr);
 
     // 7. Determine the conversation session up front so it can pin upstream
     //    selection — ALWAYS, regardless of content logging, since routing affinity
@@ -1453,6 +1634,8 @@ async fn proxy_request(
         attr.session_id.as_deref(),
         request_key,
     );
+    err_ctx.conversation = Some(session_info.session_id);
+    err_ctx.resend_key = session_info.opens_unnamed(attr.session_id.as_deref()).then_some(request_key);
     // Every request is routed with its session as the affinity key, so each
     // route's replicas come out in that session's rendezvous order (the
     // breaker moves an unhealthy one behind the rest). The dispatch gate relies
@@ -1648,6 +1831,7 @@ async fn proxy_request(
         Some(&pre_content),
         Some(session_info.session_id),
         &ctx.config.loop_guard_for(Some(ctx.user.workspace_id)),
+        crate::pipeline::inbound_scan::Observing::Beside { over_limit: over_limit.is_some() },
     )
     .await
     {
@@ -1658,11 +1842,14 @@ async fn proxy_request(
             return Err(e);
         }
     };
+    err_ctx.guardrail_badges.clone_from(&phase.guardrail.badges);
+    err_ctx.guardrail_reported = std::mem::take(&mut phase.guardrail.reported);
+    err_ctx.inbound_scan = phase.guardrail.beside.take().map(Arc::new);
     let mut badges = phase.merged_badges();
     if let Some((took, read)) = phase.guardrail.scan {
         state.proxy_stats.record_guardrail_scan(took, read);
     }
-    let scan_elapsed = phase.guardrail.scan.map(|(took, _)| took).unwrap_or_default();
+    let scan_elapsed = phase.guardrail.scan.map(|(took, _)| took).unwrap_or_default() + phase.guardrail.waited;
     // Refused once the request's row is built, below: what was withheld is on
     // it as on any other.
     let refused = phase.guardrail.refuse.map(|reason| AppError::GuardrailRefused { reason });
@@ -2006,9 +2193,9 @@ async fn proxy_request(
                 .map(|sid| content::session_id_from_client(sid, ctx.user.tenant_id, ctx.user.user_id)),
             user_agent: attr.user_agent.clone(),
             detection_method: attr.detection_method.clone(),
-            client_ip: attr.client_ip.take(),
-            end_user: attr.end_user.take(),
-            end_user_groups: std::mem::take(&mut attr.end_user_groups),
+            client_ip: attr.client_ip.clone(),
+            end_user: attr.end_user.clone(),
+            end_user_groups: attr.end_user_groups.clone(),
             model_requested: model_requested.clone(),
             // The target's own, from the attempt that is sent (or the primary,
             // on a cache hit).
@@ -2049,6 +2236,7 @@ async fn proxy_request(
             outcome: outcome::OutcomeCell::current(),
             intercept_bindings,
             withheld_tools,
+            inbound_scan: err_ctx.inbound_scan.clone(),
         },
         state.clone(),
         ctx.config.clone(),
@@ -3485,6 +3673,9 @@ pub async fn readiness_check(State(state): State<Arc<AppState>>) -> impl IntoRes
 }
 
 #[cfg(test)]
+mod refused_request_tests;
+
+#[cfg(test)]
 mod model_list_tests {
     use super::*;
     use crate::config::model_map::{test_upstream_model, Provider, UpstreamModel};
@@ -3952,6 +4143,7 @@ pub(crate) mod tests {
             cache_audit: None,
             intercept_bindings: Vec::new(),
             withheld_tools: Vec::new(),
+            inbound_scan: None,
         }
     }
 

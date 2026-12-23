@@ -6,6 +6,7 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::audit_store::grain::Grain;
 use crate::db::tenant::Scoped;
 use crate::routes::server_analytics::ServerTraffic;
 use crate::audit_store::filters::{AUDIT_LOG_JOIN, AUDIT_LOG_WINDOW, AnalyticsFilterBuilder};
@@ -148,12 +149,12 @@ pub(crate) struct GrainRow {
 }
 
 /// Every server's totals over the window and its attempts per bucket of
-/// `interval` (`date_trunc` unit), in one pass.
+/// `grain`, in one pass.
 pub(crate) async fn fleet_rows(
     conn: &mut Scoped,
     tenant_id: Uuid,
     window: (DateTime<Utc>, DateTime<Utc>),
-    interval: &'static str,
+    grain: Grain,
     scope_filter: &AnalyticsScope,
 ) -> sqlx::Result<Vec<FleetRow>> {
     let (start, end) = window;
@@ -177,7 +178,7 @@ pub(crate) async fn fleet_rows(
          SELECT {MOVED_ATTEMPT} FROM {AUDIT_LOG_JOIN} {MOVED_ON_FROM} \
          WHERE a.tenant_id = $1 AND a.moved_on_from IS NOT NULL AND m.server_id IS NOT NULL{extra}"
     );
-    let bucket_expr = format!("date_trunc('{interval}', t.timestamp)");
+    let bucket_expr = grain.sql("t.timestamp");
     let fleet_sql = format!(
         "SELECT GROUPING({bucket_expr})::int AS by_bucket, t.server_id, \
                 {bucket_expr} AS bucket, {TRAFFIC_COLUMNS} \
@@ -197,7 +198,7 @@ pub(crate) async fn grain_rows(
     tenant_id: Uuid,
     server_id: Uuid,
     window: (DateTime<Utc>, DateTime<Utc>),
-    interval: &'static str,
+    grain: Grain,
     scope_filter: &AnalyticsScope,
 ) -> sqlx::Result<Vec<GrainRow>> {
     let (start, end) = window;
@@ -227,7 +228,7 @@ pub(crate) async fn grain_rows(
     // 16, endpoint 8, class 4, refusal 2, user 1), so a NULL key inside its own
     // set is a real NULL ("no class", "no endpoint") and never confused with
     // "all".
-    let bucket_expr = format!("date_trunc('{interval}', t.timestamp)");
+    let bucket_expr = grain.sql("t.timestamp");
     let grains_sql = format!(
         "SELECT GROUPING({bucket_expr}, t.endpoint_id, t.qos_class_id, t.refusal, t.user_id)::int AS grain, \
                 {bucket_expr} AS bucket, t.endpoint_id, t.qos_class_id, t.refusal, t.user_id, \
@@ -262,6 +263,10 @@ mod tests {
             )
         };
         assert!(ENDED_ATTEMPT.contains(&rule("g.error_category", "g.status_code")), "{ENDED_ATTEMPT}");
+        assert!(ENDED_ATTEMPT.contains(crate::audit_store::failures::SERVERS_OWN), "the dashboards' split");
+        for named in ["timeout", "stream_error", "upstream", "upstream_truncated"] {
+            assert!(streamscope_core::audit::ErrorCategory::parse(named).is_some(), "{named}");
+        }
         assert!(MOVED_ATTEMPT.contains(&rule("m.reason", "m.status")), "{MOVED_ATTEMPT}");
     }
 }

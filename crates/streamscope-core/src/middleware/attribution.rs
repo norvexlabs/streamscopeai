@@ -173,6 +173,25 @@ pub fn extract_attribution(
     }
 }
 
+impl Attribution {
+    /// Put who sent the request on its row, whatever became of it: the client,
+    /// how it was recognised, the session it named and the end client an inline
+    /// gateway relayed. The row's tenant and user must be set: the session's id
+    /// is hashed with them.
+    pub fn stamp(&self, record: &mut crate::audit::AuditRecord) {
+        record.app_id.clone_from(&self.app_id);
+        record.detection_method.clone_from(&self.detection_method);
+        record.user_agent.clone_from(&self.user_agent);
+        record.client_ip.clone_from(&self.client_ip);
+        record.end_user.clone_from(&self.end_user);
+        record.end_user_groups.clone_from(&self.end_user_groups);
+        record.session_id = self
+            .session_id
+            .as_deref()
+            .map(|sid| crate::proxy::content::session_id_from_client(sid, record.tenant_id, record.user_id));
+    }
+}
+
 /// Infer app_id from HTTP-Referer header using app registry patterns.
 fn infer_app_from_referer(headers: &HeaderMap, app_patterns: &[AppPattern]) -> Option<String> {
     let referer = headers

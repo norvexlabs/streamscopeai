@@ -7,6 +7,7 @@
   // Expansion is owned by the parent — this card signals via onToggle and
   // the page mounts the matching detail component below.
 
+  import { formatErrorCategory } from '#lib/failures.js';
   import type { ToolCallRow } from '#lib/api-types.js';
   import { formatDuration, formatDateTime } from '#lib/formatters.js';
   import TagBadge from '#lib/components/TagBadge.svelte';
@@ -154,7 +155,7 @@
     {:else}
       {#if row.error_category != null || (row.status_code != null && row.status_code >= 400)}
         <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--error-border) bg-(--error-bg) text-(--error-text)" title={row.error_detail || ''}>
-          {row.error_category ?? `HTTP ${row.status_code}`}
+          {row.error_category ? formatErrorCategory(row.error_category) : `HTTP ${row.status_code}`}
         </span>
       {:else}
         <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border border-(--success-border) bg-(--success-bg) text-(--success-text)">ok</span>

@@ -19,7 +19,8 @@
   import { toast } from '#lib/toast.svelte.js';
   import { scopeHref } from '#lib/tenant.js';
   import { daysToDateRange } from '#lib/formatters.js';
-  import { FINISH_REASONS, ERROR_CATEGORIES, A2A_METHODS, A2A_TASK_STATES } from '#lib/constants.js';
+  import { FINISH_REASONS, A2A_METHODS, A2A_TASK_STATES } from '#lib/constants.js';
+  import { ERROR_CATEGORIES, FAILURE_CLASSES, FINAL_FAILURES, failureFilter, failureLabel, formatErrorCategory } from '#lib/failures.js';
   import { PERIOD_FILTER_KEYS, portalWorkspaceName } from '#lib/scope.svelte.js';
   import { usePeriodicLoad, usePagination, UrlFilters, useAuditPeriod } from '#lib/hooks.svelte.js';
   import { useRefreshView } from '#lib/loadView.svelte.js';
@@ -371,10 +372,18 @@
       <SelectInput bind:value={filters.values.error_category} onchange={applyFilters}>
         <option value="">{m.browse_filter_error_none()}</option>
         <option value="_any">{m.browse_filter_error_any()}</option>
+        <option value={FINAL_FAILURES}>{m.browse_filter_error_final()}</option>
         <option value="_none">{m.browse_filter_error_succeeded()}</option>
-        {#each ERROR_CATEGORIES as cat (cat.value)}
-          <option value={cat.value}>{cat.label()}</option>
-        {/each}
+        <optgroup label={m.browse_filter_error_outcome()}>
+          {#each FAILURE_CLASSES as c (c)}
+            <option value={failureFilter(c)}>{failureLabel(c)}</option>
+          {/each}
+        </optgroup>
+        <optgroup label={m.browse_filter_error_cause()}>
+          {#each ERROR_CATEGORIES as c (c)}
+            <option value={c}>{formatErrorCategory(c)}</option>
+          {/each}
+        </optgroup>
       </SelectInput>
     </FilterField>
     <!-- A badge on every arm: findings and scans that could

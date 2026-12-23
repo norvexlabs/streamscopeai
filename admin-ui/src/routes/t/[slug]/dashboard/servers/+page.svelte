@@ -77,7 +77,7 @@
       }),
     ),
   );
-  const partialLast = $derived(trailingIncomplete(fleet?.bucket_starts ?? [], fleet?.interval));
+  const partialLast = $derived(trailingIncomplete(fleet?.bucket_starts ?? [], (fleet?.bucket_secs ?? 86_400) / 3600));
 
   const count = (h: Server['health']) => servers.filter((s) => s.health === h).length;
   const totals = $derived.by(() => {

@@ -30,7 +30,8 @@ use streamscope_core::proxy::adaptive_concurrency::AdaptiveState;
 use streamscope_core::proxy::dispatch_gate::max_opt;
 use uuid::Uuid;
 
-use super::analytics::{bucket_interval, build_bucket_axis, UsageQuery, DEFAULT_USAGE_DAYS};
+use super::analytics::{UsageQuery, DEFAULT_USAGE_DAYS};
+use crate::audit_store::grain::Grain;
 use super::{ApiError, ApiErrorCode, ApiErrorResponse};
 use crate::audit_store::analytics::servers as servers_store;
 use crate::db::tenant::TenantConn;
@@ -210,8 +211,8 @@ pub struct ServerFleetEntry {
 
 #[derive(Serialize, ToSchema)]
 pub struct ServerFleetResponse {
-    /// `"hour"` for a window up to 48 hours, `"day"` beyond.
-    pub interval: String,
+    /// How long each bucket is, in seconds: the longer the window, the wider.
+    pub bucket_secs: i64,
     pub bucket_starts: Vec<DateTime<Utc>>,
     /// Every existing server with traffic in the window or a live reading now.
     /// A server absent here had neither, or has been deleted.
@@ -789,15 +790,15 @@ pub async fn server_fleet(
 ) -> Result<Json<ServerFleetResponse>, ApiError> {
     let (start, end) = query.time_window().resolve(DEFAULT_USAGE_DAYS)?;
     let scope_filter = query.scope();
-    let interval = bucket_interval(start, end);
+    let grain = Grain::of(start, end);
     let tenant_id = db.tenant_uuid();
-    let fleet_rows = servers_store::fleet_rows(db.conn(), tenant_id, (start, end), interval, &scope_filter)
+    let fleet_rows = servers_store::fleet_rows(db.conn(), tenant_id, (start, end), grain, &scope_filter)
         .await
         .map_err(db_error("fleet figures"))?;
 
     let (live, _) = summarize_live(&latest_load(&mut db, None).await?);
 
-    let bucket_starts = build_bucket_axis(start, end, interval);
+    let bucket_starts = grain.axis(start, end);
     let index = axis_index(&bucket_starts);
     let mut servers: HashMap<Uuid, ServerFleetEntry> = HashMap::new();
     let blank = |server_id: Uuid| ServerFleetEntry {
@@ -833,7 +834,7 @@ pub async fn server_fleet(
     servers.sort_by(|a, b| b.traffic.requests.cmp(&a.traffic.requests).then(a.server_id.cmp(&b.server_id)));
 
     Ok(Json(ServerFleetResponse {
-        interval: interval.to_string(),
+        bucket_secs: grain.secs(),
         bucket_starts,
         servers,
         live_history_days: load_sample_horizon_days(db.conn()).await,
@@ -935,12 +936,13 @@ pub async fn server_dashboard(
     ensure_server(&mut db, server_id).await?;
 
     let interval = server_bucket_interval(start, end);
+    let width = if interval == "hour" { Grain::HOUR } else { Grain::DAY };
     let tenant_id = db.tenant_uuid();
-    let grain_rows = servers_store::grain_rows(db.conn(), tenant_id, server_id, (start, end), interval, &scope_filter)
+    let grain_rows = servers_store::grain_rows(db.conn(), tenant_id, server_id, (start, end), width, &scope_filter)
         .await
         .map_err(db_error("server figures"))?;
 
-    let bucket_starts = build_bucket_axis(start, end, interval);
+    let bucket_starts = width.axis(start, end);
     let index = axis_index(&bucket_starts);
     let mut traffic = ServerTraffic::default();
     let mut series = vec![ServerTraffic::default(); bucket_starts.len()];

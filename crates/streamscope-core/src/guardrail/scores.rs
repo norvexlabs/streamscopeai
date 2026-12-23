@@ -379,6 +379,36 @@ fn unread() -> ScanResult {
     ScanResult { verdict: Verdict::clean(GuardrailCategory::PromptInjection), fully_scanned: false, repeat: false }
 }
 
+/// A reading a test holds, and answers when it wants: a scan of the same text
+/// under the same settings waits for it, and nothing is sent.
+#[cfg(test)]
+pub(crate) struct HeldReading(Slot);
+
+#[cfg(test)]
+impl HeldReading {
+    pub(crate) fn of(tenant: Uuid, settings: &super::settings::GuardrailSettings, text: &str) -> Self {
+        let cfg = ClassifierConfig::from_settings(settings).expect("a detector");
+        let slot: Slot = Arc::new(watch::Sender::new(Reading::Underway));
+        READINGS.insert(key(&detector(tenant, &cfg), text), slot.clone());
+        Self(slot)
+    }
+
+    /// The detector at `url` answers, naming its model.
+    pub(crate) fn names_its_model(url: &str, model: &str) {
+        super::check::answered_with(url, model.to_string());
+    }
+
+    /// How many scans wait for it.
+    pub(crate) fn waited_for(&self) -> usize {
+        self.0.receiver_count()
+    }
+
+    pub(crate) fn answer(&self, flagged: bool) {
+        let confidence = if flagged { 0.99 } else { 0.01 };
+        self.0.send_replace(Reading::Whole(Verdict { category: GuardrailCategory::PromptInjection, confidence, flagged }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};

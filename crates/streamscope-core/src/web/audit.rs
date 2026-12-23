@@ -7,6 +7,7 @@
 //! operation-specific payload. Admin-api inserts both in one transaction
 //! per the `mcp_audit_batch` envelope pattern.
 
+use crate::audit::ErrorCategory;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -80,7 +81,7 @@ pub struct WebAuditRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_category: Option<String>,
+    pub error_category: Option<ErrorCategory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
 

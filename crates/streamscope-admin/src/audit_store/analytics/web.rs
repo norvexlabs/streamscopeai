@@ -4,7 +4,8 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::audit_store::filters::{FAILED, WEB_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
+use crate::audit_store::failures::FINAL_CALL;
+use crate::audit_store::filters::{WEB_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
 use crate::sql_pattern::contains_pattern;
 use crate::routes::audit::AuditKind;
@@ -34,7 +35,7 @@ pub(crate) async fn web_dashboard_summary(
                       AND split_part(split_part(w.query, '://', 2), '/', 1) != '' \
                 )::BIGINT AS unique_hosts, \
             COUNT(*) FILTER ( \
-                WHERE {FAILED} \
+                WHERE {final_call} \
             )::BIGINT AS errors, \
             COUNT(*) FILTER (WHERE {blocked_any})::BIGINT AS blocked, \
             COUNT(*) FILTER (WHERE {ssrf})::BIGINT AS ssrf_blocks, \
@@ -47,6 +48,7 @@ pub(crate) async fn web_dashboard_summary(
          LEFT JOIN users u ON u.id = g.user_id \
          WHERE TRUE{window}",
         join = crate::audit_store::filters::WEB_AUDIT_JOIN,
+        final_call = *FINAL_CALL,
         window = window_sql(WEB_AUDIT_WINDOW, 1, 2),
         blocked_any = BADGE_BLOCKED_ANY,
         ssrf = BADGE_SSRF,
@@ -105,7 +107,7 @@ pub(crate) async fn web_dashboard_by_host(
             {host_expr} AS key, \
             COUNT(*)::BIGINT AS requests, \
             COUNT(*) FILTER ( \
-                WHERE {FAILED} \
+                WHERE {final_call} \
             )::BIGINT AS errors, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
             MAX(timestamp) AS last_used, \
@@ -118,6 +120,7 @@ pub(crate) async fn web_dashboard_by_host(
            AND w.query IS NOT NULL \
            AND {host_expr} != ''",
         join = crate::audit_store::filters::WEB_AUDIT_JOIN,
+        final_call = *FINAL_CALL,
         window = window_sql(WEB_AUDIT_WINDOW, 1, 2),
     );
     let filters = scope_filters(query, 3);
@@ -179,7 +182,7 @@ pub(crate) async fn web_dashboard_by_query(
             {query_key} AS key, \
             COUNT(*)::BIGINT AS requests, \
             COUNT(*) FILTER ( \
-                WHERE {FAILED} \
+                WHERE {final_call} \
             )::BIGINT AS errors, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
             MAX(timestamp) AS last_used, \
@@ -192,6 +195,7 @@ pub(crate) async fn web_dashboard_by_query(
            AND w.query IS NOT NULL \
            AND trim(w.query) != ''",
         join = crate::audit_store::filters::WEB_AUDIT_JOIN,
+        final_call = *FINAL_CALL,
         window = window_sql(WEB_AUDIT_WINDOW, 1, 2),
         query_key = crate::audit_store::filters::WEB_QUERY_KEY_SQL,
     );
@@ -257,7 +261,7 @@ pub(crate) async fn web_dashboard_by_user(
             g.user_id AS user_id, \
             COUNT(*)::BIGINT AS requests, \
             COUNT(*) FILTER ( \
-                WHERE {FAILED} \
+                WHERE {final_call} \
             )::BIGINT AS errors, \
             PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY g.latency_total_ms) AS p95_latency_ms, \
             MAX(timestamp) AS last_used, \
@@ -267,6 +271,7 @@ pub(crate) async fn web_dashboard_by_user(
          WHERE TRUE{window} \
            AND g.user_id IS NOT NULL",
         join = crate::audit_store::filters::WEB_AUDIT_JOIN,
+        final_call = *FINAL_CALL,
         window = window_sql(WEB_AUDIT_WINDOW, 1, 2),
     );
     let filters = scope_filters(query, 3);

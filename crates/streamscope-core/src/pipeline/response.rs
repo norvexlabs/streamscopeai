@@ -5,6 +5,7 @@
 //! as streaming events arrive. This state feeds the [`AuditRecord`](crate::audit::AuditRecord)
 //! after the stream completes. Text accumulation is capped at 256 KB to bound memory.
 
+use crate::audit::ErrorCategory;
 use serde::{Deserialize, Serialize};
 
 use crate::api::domain::{DomainEvent, FinishReason, Usage};
@@ -304,7 +305,7 @@ pub struct TransformState {
     pub handler_panicked: bool,
     /// The gateway refused the request before forwarding it: the refusal's
     /// `error_category`.
-    pub refused: Option<&'static str>,
+    pub refused: Option<ErrorCategory>,
     /// True when the stream timed out due to idle timeout.
     pub stream_timed_out: bool,
     /// HTTP status code from upstream (for non-streaming error paths).
@@ -693,6 +694,17 @@ impl TransformState {
                 self.answer_citations.remove(at);
             }
         }
+    }
+
+    /// Whether nothing of an answer was read: no event, text, reasoning, tool
+    /// call or refusal.
+    pub fn gave_nothing(&self) -> bool {
+        self.event_count == 0
+            && self.accumulated_text.is_empty()
+            && self.other_answers.is_empty()
+            && self.answer_refusal.is_empty()
+            && self.accumulated_reasoning.is_empty()
+            && self.accumulated_tool_calls.is_empty()
     }
 
     /// Whether the answer is the model's refusal.

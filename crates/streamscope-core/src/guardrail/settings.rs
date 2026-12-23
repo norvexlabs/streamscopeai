@@ -177,7 +177,7 @@ pub struct GuardrailSettings {
 
     /// In-process PII detection / redaction (independent of the injection
     /// classifier above — no `classifier_url` required, the detector is always
-    /// in-process). Inert by default ([`PiiSettings::enabled`] is `false`).
+    /// in-process). By default it observes requests ([`PiiSettings::default`]).
     #[serde(default)]
     pub pii: PiiSettings,
 

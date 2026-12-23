@@ -5,6 +5,60 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Calendar Versioning](https://calver.org/) (`YYYY.M.MICRO`).
 
+## [2026.12.67]
+
+### Added
+
+- **The dashboards tell a lost request from one that was served on a retry.** Coding agents send a failed request again by
+  themselves, so many failures cost nobody anything. **What became of failed requests**, on the overview and on the LLM
+  page, puts each failed request in one of six rows: failed, refused by the gateway, invalid, tool error, served on a
+  retry, stopped by the client. Each row opens its requests, and the audit log has the same six as filters.
+- The overview says how many requests another server answered after the first one had failed.
+- An audit row says when its request was served on a retry.
+
+### Changed
+
+- **BREAKING: an error is a request that failed for good, on every dashboard.** Every error figure, `error_count` and
+  `errors` in the API, leaves out what a later request of the same conversation made up for and what the client stopped,
+  and opens exactly the requests it counts (`error_category=_final`). `failed_count` is every failure. A server's own
+  page still counts each time that the server failed.
+- **BREAKING: charts show more detail over a long period.** A chart of 7 days has a point every 2 hours, of 30 days every
+  12 hours. In the API, the time series answer with `bucket_secs` in place of `interval`, and
+  `/analytics/cross/timeseries` with `failures` in place of `error_count`.
+- **BREAKING: `/analytics/errors` answers `failed_count` in place of `total_errors`.** It counts every failed model
+  request, by cause, status and model. On the LLM page the list is now **Causes of failed requests**.
+- **An MCP call the gateway refuses says why.** A policy, a limit, a missing sign-in, a refused address and an invalid
+  request each have their own cause. All were recorded as `rpc_error`, which is now only for a failure of the server.
+- The audit log's error filter lists every cause the gateway records. Budget, capacity and policy refusals, among others,
+  were missing.
+
+### Fixed
+
+- **A request refused by a limit or a budget now says who sent it.** Its audit record has the client, the model and the
+  conversation, so the retry that follows is recognised. They were empty.
+- An MCP call whose client does not send the id of the model's tool call is linked to the answer that asked for the same
+  tool with the same arguments.
+- **Send** in a session's export shows the result: waiting, sent, or failed with the reason.
+- Lines on the MCP charts and links in the activity graph were too thick.
+
+## [2026.12.66]
+
+### Changed
+
+- **In Observe, the check of prompts no longer delays a model request.** With **Scan inbound prompts** on, each request
+  waited for the classifier, also when the guardrail only observed. It now leaves at once, and the finding is added to its
+  entry in the audit log when the check ends. **Enforce** still waits, because it decides what the model may read.
+- The metric `streamscope_proxy_guardrail_scan_seconds` still measures these checks. In Observe, it is no longer a time
+  that requests waited.
+
+### Fixed
+
+- **A finding is no longer lost when the request fails.** When the provider refused a request or did not answer, its audit
+  entry did not show what the guardrail had found, and the client's next try did not show it either. Both now do.
+- **A Gemini function that describes its parameters with `parametersJsonSchema` lost them.** The model saw a function
+  with no parameters. The description now reaches Gemini as the client wrote it, and other providers in their own form.
+  The function's other settings, such as `responseJsonSchema`, are kept too.
+
 ## [2026.12.65]
 
 ### Added

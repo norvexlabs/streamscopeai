@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::audit_store::failures::FINAL_CALL;
 use crate::audit_store::filters::{A2A_AUDIT_WINDOW, AnalyticsFilterBuilder, window_sql};
 use crate::db::tenant::Scoped;
 use crate::routes::audit::AuditKind;
@@ -40,7 +41,7 @@ pub(crate) async fn a2a_dashboard_summary(
          WHERE TRUE{window}",
         join = crate::audit_store::filters::A2A_AUDIT_JOIN,
         window = window_sql(A2A_AUDIT_WINDOW, 1, 2),
-        errors = crate::audit_store::filters::FAILED,
+        errors = *FINAL_CALL,
         blocked = A2A_BLOCKED_PREDICATE,
         guardrail = crate::audit_store::guardrail::guardrail_badge_predicate("a2"),
     );
@@ -180,7 +181,7 @@ pub(crate) async fn a2a_dashboard_panel(
            AND {pivot_column} IS NOT NULL",
         join = crate::audit_store::filters::A2A_AUDIT_JOIN,
         window = window_sql(A2A_AUDIT_WINDOW, 1, 2),
-        errors = crate::audit_store::filters::FAILED,
+        errors = *FINAL_CALL,
     );
     let filters = scope_filters(query, 3);
     sql.push_str(filters.where_sql());

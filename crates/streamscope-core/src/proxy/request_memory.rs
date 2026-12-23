@@ -42,7 +42,8 @@
 //! flight, and one the budget could never admit is a 413 — never a 429 a
 //! client would retry for ever. Requests over
 //! their rate limit that use spare capacity hold at most half the budget
-//! together ([`read_over_limit_body_held`]). The [`Hold`] drops with what it accounts for —
+//! together ([`read_over_limit_body_held`]). A request already refused is read for
+//! its row in a small budget of its own ([`read_refused_body_held`]). The [`Hold`] drops with what it accounts for —
 //! the request's audit record once stored or lost, a token count's answer —
 //! on every path, a client gone included. Content no request charged stays
 //! outside it: a buffered upstream answer, an out-of-band analysis record. Every read is after authentication and the per-key
@@ -121,6 +122,12 @@ static READING: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(
 /// Half admits one body of any size the gateway reads ([`body_limit`]).
 static OVER_LIMIT: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(GLOBAL.limit_bytes() / 2));
 
+/// What the guardrail reads beside requests that wait for nothing may hold
+/// together: a quarter of the budget, so a detector that does not answer never
+/// takes the room of new requests. The rows that wait for it have as much
+/// (`late_row`).
+static BESIDE: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(GLOBAL.limit_bytes() / 4));
+
 fn advertised_length(headers: &axum::http::HeaderMap) -> Option<u64> {
     headers
         .get(axum::http::header::CONTENT_LENGTH)
@@ -134,10 +141,19 @@ fn advertised_length(headers: &axum::http::HeaderMap) -> Option<u64> {
 /// them can always be admitted too.
 static READING_OVER_LIMIT: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(OVER_LIMIT.limit_bytes() / 2));
 
+/// What requests already refused may hold together while their bodies are read
+/// for their rows, beside the whole budget: an eighth of its size.
+static REFUSED: LazyLock<MemoryBudget> = LazyLock::new(|| MemoryBudget::exactly(GLOBAL.limit_bytes() / 8));
+
 impl RequestMemory {
     /// The process's budget.
     pub fn global() -> &'static MemoryBudget {
         &GLOBAL
+    }
+
+    /// The budgets that what is read beside a request is counted in.
+    pub(crate) fn beside(over_limit: bool) -> Vec<&'static MemoryBudget> {
+        if over_limit { vec![&GLOBAL, &BESIDE, &OVER_LIMIT] } else { vec![&GLOBAL, &BESIDE] }
     }
 }
 
@@ -200,6 +216,18 @@ pub async fn read_over_limit_body_held(
     let mut beside = OVER_LIMIT.hold();
     let (bytes, hold) = read_held(headers, body, limit, RequestMemory::global(), &READING_OVER_LIMIT, Some(&mut beside)).await?;
     Ok((bytes, hold, beside))
+}
+
+/// [`read_request_body_held`] for a request already refused, read only for what
+/// its row says: held in [`REFUSED`] alone, so refusals take no room from a
+/// request that can be served. With no room there it is not read, which is no
+/// refusal for memory and counts as none.
+pub async fn read_refused_body_held(
+    headers: &axum::http::HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<(Bytes, Hold), AppError> {
+    read_held(headers, body, limit, &REFUSED, &REFUSED, None).await
 }
 
 /// The request was forwarded and nothing will re-encode its body again: its

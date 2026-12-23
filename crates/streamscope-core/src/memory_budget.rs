@@ -129,6 +129,11 @@ impl Hold {
         self.permit.num_permits() as u32
     }
 
+    /// The bytes held.
+    pub fn held_bytes(&self) -> u64 {
+        u64::from(self.held()) * UNIT
+    }
+
     /// Grow the share to `bytes`, from what is free, without waiting.
     pub fn grow_to(&mut self, bytes: u64) -> Result<(), Refused> {
         let want = units_for(bytes);
@@ -150,6 +155,14 @@ impl Hold {
                 Err(Refused::Busy)
             }
         }
+    }
+
+    /// [`Self::grow_to`] for a holder that does without when there is no room:
+    /// whether it grew. Nothing is refused, so nothing is counted.
+    pub fn grow_if_free(&mut self, bytes: u64) -> bool {
+        let more = units_for(bytes).saturating_sub(u64::from(self.held()));
+        let Ok(more) = u32::try_from(more) else { return false };
+        self.units.clone().try_acquire_many_owned(more).map(|more| self.permit.merge(more)).is_ok()
     }
 
     /// Shrink the share to `bytes` kept, releasing the rest; it never grows.
@@ -205,6 +218,19 @@ mod tests {
         assert_eq!(pool.held_bytes(), pool.limit_bytes(), "a holds the whole budget");
         drop(a);
         assert_eq!(pool.held_bytes(), 0, "a share given back is no longer held");
+    }
+
+    #[test]
+    fn a_share_that_can_do_without_is_not_counted_refused() {
+        let pool = MemoryBudget::exactly(10 * KIB);
+        let mut a = pool.hold();
+        assert!(a.grow_if_free(4 * KIB));
+        assert!(a.grow_if_free(10 * KIB), "up to the last unit");
+        assert_eq!(a.held(), 10);
+        let mut b = pool.hold();
+        assert!(!b.grow_if_free(1), "nothing is free");
+        assert!(!b.grow_if_free(u64::MAX));
+        assert_eq!((b.held(), pool.refusals()), (0, (0, 0)));
     }
 
     #[test]

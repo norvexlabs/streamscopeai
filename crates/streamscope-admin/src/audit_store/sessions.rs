@@ -786,8 +786,7 @@ pub(crate) async fn list_sessions_landed(
 /// the fold here would not know whether the other row matches the search) with a
 /// search term.
 ///
-/// It reads without JIT: the per-row probes put the statement's estimated cost
-/// past `jit_above_cost`, and compiling costs more than any page here takes.
+/// It reads without JIT ([`super::begin_without_jit`]).
 ///
 /// A search walks `search_sessions` (001_init.sql) with [`SearchWalk`]: the
 /// function answers the text match — the session's model and first prompt, a
@@ -799,8 +798,7 @@ pub(crate) async fn list_sessions_impl(
     query: SessionListQuery,
     scope: &AuditScope,
 ) -> anyhow::Result<SearchRows<SessionSummary>> {
-    let mut tx = conn.begin().await?;
-    sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
+    let mut tx = super::begin_without_jit(conn).await?;
     let found = list_sessions_page(&mut tx, query, scope).await?;
     tx.commit().await?;
     Ok(found)

@@ -18,6 +18,13 @@
 //! one an observe check only recorded) goes out as sent. An item a detector
 //! failed on is not recorded.
 //!
+//! An item read beside its request (observe holds no request) is a [`Claim`]
+//! until its verdict is on the request's row: to every other request it is an
+//! item screened, so none reads or reports it again. A claim whose row never
+//! came, or whose reading failed, is forgotten, and the next request reads the
+//! item; one that came meanwhile says nothing of it. INVARIANT: an item
+//! so read is recorded only when a row carries what was found in it.
+//!
 //! The record is this process's own, bounded in bytes of memory — each entry
 //! weighed with what it costs in the cache, not only its text — (the least
 //! recently used entry goes first) and forgotten after a day: what it does not
@@ -75,10 +82,10 @@ pub struct Screened {
     pub own: bool,
 }
 
-static SCREENED: LazyLock<moka::future::Cache<String, Arc<Screened>>> = LazyLock::new(|| {
+static SCREENED: LazyLock<moka::sync::Cache<String, Arc<Screened>>> = LazyLock::new(|| {
     // Least recently used goes first: a new conversation's items are always
     // taken in, never refused for being seen once.
-    moka::future::Cache::builder()
+    moka::sync::Cache::builder()
         .eviction_policy(moka::policy::EvictionPolicy::lru())
         .max_capacity(CAPACITY_BYTES)
         .weigher(|key: &String, screened: &Arc<Screened>| weight(key, screened))
@@ -94,6 +101,17 @@ static SCREENED: LazyLock<moka::future::Cache<String, Arc<Screened>>> = LazyLock
 /// The model the endpoint last answered with is: another model behind the same
 /// URL reads everything again.
 pub fn fingerprint(settings: &GuardrailSettings) -> String {
+    digest(&("read", deciding(settings), model(settings)))
+}
+
+/// The same settings without the model: what a [`Claim`] is held under. The
+/// first answer anyone gets names the model, or changes it, and an item being
+/// read meanwhile stays claimed.
+pub fn claims(settings: &GuardrailSettings) -> String {
+    digest(&("claim", deciding(settings)))
+}
+
+fn deciding(settings: &GuardrailSettings) -> GuardrailSettings {
     let mut inbound = settings.clone();
     inbound.notify_on_detection = false;
     inbound.timeout_ms = 0;
@@ -102,8 +120,11 @@ pub fn fingerprint(settings: &GuardrailSettings) -> String {
     inbound.scan_mcp_results = false;
     inbound.spotlight = false;
     inbound.max_windows_content = 0;
-    let model = model(settings);
-    let json = serde_json::to_vec(&(&inbound, &model)).unwrap_or_default();
+    inbound
+}
+
+fn digest(parts: &impl serde::Serialize) -> String {
+    let json = serde_json::to_vec(parts).unwrap_or_default();
     hex::encode(&Sha256::digest(&json)[..16])
 }
 
@@ -136,7 +157,7 @@ fn held_entry(tenant: uuid::Uuid, fingerprint: &str, protocol: &str, item_key: &
 
 /// What was done to this item, screened under these settings for this tenant
 /// on this client protocol: in this conversation, or as a fact of its text.
-pub async fn get(
+pub fn get(
     tenant: uuid::Uuid,
     fingerprint: &str,
     protocol: &str,
@@ -144,31 +165,110 @@ pub async fn get(
     conversation: Option<uuid::Uuid>,
 ) -> Option<Arc<Screened>> {
     if conversation.is_some()
-        && let Some(found) = SCREENED.get(&entry(tenant, fingerprint, protocol, item_key, conversation)).await
+        && let Some(found) = SCREENED.get(&entry(tenant, fingerprint, protocol, item_key, conversation))
     {
         return Some(found);
     }
-    SCREENED.get(&entry(tenant, fingerprint, protocol, item_key, None)).await
+    SCREENED.get(&entry(tenant, fingerprint, protocol, item_key, None))
 }
 
 /// Records what was done to an item: as a fact of its text when nothing was
 /// found in it, else for this conversation — not at all without one.
-pub async fn record(
+/// Answers the entry when what was found is only told: what was written in its
+/// place is written again, with its badge, on every later request.
+pub fn record(
     tenant: uuid::Uuid,
     fingerprint: &str,
     protocol: &str,
     item_key: &str,
     conversation: Option<uuid::Uuid>,
     screened: Screened,
-) {
-    let held_for = if screened == Screened::default() {
-        None
-    } else if conversation.is_some() {
-        conversation
-    } else {
-        return;
-    };
-    SCREENED.insert(held_entry(tenant, fingerprint, protocol, item_key, held_for), Arc::new(screened)).await;
+) -> Option<Reported> {
+    let found = screened != Screened::default();
+    let held_for = if found { Some(conversation?) } else { None };
+    let key = held_entry(tenant, fingerprint, protocol, item_key, held_for);
+    let reported = (found && screened.texts.is_empty() && screened.withheld.is_none()).then(|| Reported(key.clone()));
+    SCREENED.insert(key, Arc::new(screened));
+    reported
+}
+
+/// An item recorded with its finding, which changed nothing in it, on the word
+/// of the request that is to report it.
+#[derive(Debug)]
+pub struct Reported(String);
+
+impl Reported {
+    /// Its request left no turn to show the finding on: the item is screened,
+    /// and reported, again.
+    pub fn forget(&self) {
+        SCREENED.invalidate(&self.0);
+    }
+}
+
+/// An item one request is reading, held as screened for its conversation until
+/// [`Self::settle`] records its verdict, or until it is released
+/// ([`Self::release`], a drop) and the item is read again.
+#[derive(Debug)]
+pub struct Claim {
+    tenant: uuid::Uuid,
+    protocol: &'static str,
+    item_key: String,
+    conversation: uuid::Uuid,
+    /// The entry, and what this claim put there.
+    key: String,
+    held: Arc<Screened>,
+}
+
+/// Claims an item for the request about to read it, under its settings'
+/// [`claims`]; `so_far` is what the request already did to it, for the next one
+/// to do again. `None` when another request has it. A verdict is recorded
+/// before its claim goes, so a request that claims an item looks for one again.
+pub fn claim(
+    tenant: uuid::Uuid,
+    claims: &str,
+    protocol: &'static str,
+    item_key: &str,
+    conversation: uuid::Uuid,
+    so_far: Screened,
+) -> Option<Claim> {
+    let key = held_entry(tenant, claims, protocol, item_key, Some(conversation));
+    let held = Arc::new(so_far);
+    SCREENED.entry_by_ref(&key).or_insert(held.clone()).is_fresh().then(|| Claim {
+        tenant,
+        protocol,
+        item_key: item_key.to_string(),
+        conversation,
+        key,
+        held,
+    })
+}
+
+impl Claim {
+    /// Records the item's verdict, under the settings' `fingerprint` once it
+    /// was read. `None`: it was not read, and is forgotten.
+    pub fn settle(&self, fingerprint: &str, verdict: Option<Screened>) {
+        if let Some(verdict) = verdict {
+            // Before the claim goes: no request finds the item unread between.
+            record(self.tenant, fingerprint, self.protocol, &self.item_key, Some(self.conversation), verdict);
+        }
+        self.release();
+    }
+
+    /// Gives the item up: the next request reads it.
+    pub fn release(&self) {
+        use moka::ops::compute::Op;
+        // Only what this claim put there: the item may be another's by now.
+        SCREENED.entry_by_ref(&self.key).and_compute_with(|entry| match entry {
+            Some(entry) if Arc::ptr_eq(entry.value(), &self.held) => Op::Remove,
+            _ => Op::Nop,
+        });
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 #[cfg(test)]
@@ -176,17 +276,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_claim_is_screened_to_others_and_gone_with_its_request() {
+        let (tenant, conversation) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let claimed = |masked: &Screened| claim(tenant, "c", "anthropic", "k", conversation, masked.clone());
+        let held = || get(tenant, "c", "anthropic", "k", Some(conversation));
+        let read = || get(tenant, "f", "anthropic", "k", Some(conversation));
+        let masked = Screened { texts: vec![(0, "[REDACTED]".into())], ..Default::default() };
+
+        let first = claimed(&masked).expect("free");
+        assert!(claimed(&masked).is_none(), "one request reads it");
+        assert_eq!(held().as_deref(), Some(&masked), "the next request writes the mask again");
+        assert!(get(tenant, "c", "anthropic", "k", Some(uuid::Uuid::new_v4())).is_none(), "another conversation reads it");
+        drop(first);
+        assert!(held().is_none(), "no row came: it is read again");
+
+        // Its verdict takes its place.
+        let found = Screened { found: true, ..masked.clone() };
+        claimed(&masked).expect("free").settle("f", Some(found.clone()));
+        assert!(held().is_none());
+        assert_eq!(read().as_deref(), Some(&found));
+        SCREENED.invalidate(&held_entry(tenant, "f", "anthropic", "k", Some(conversation)));
+
+        // Clean text is a fact for the whole tenant; what was not read is not.
+        claimed(&Screened::default()).expect("free").settle("f", Some(Screened::default()));
+        assert_eq!(get(tenant, "f", "anthropic", "k", None).as_deref(), Some(&Screened::default()));
+        SCREENED.invalidate(&held_entry(tenant, "f", "anthropic", "k", None));
+        claimed(&masked).expect("free").settle("f", None);
+        assert!(held().is_none() && read().is_none());
+
+        // What a failed request reported is reported again.
+        assert!(record(tenant, "f4", "anthropic", "k", Some(conversation), found.clone()).is_none(), "a mask is kept");
+        let told = Screened { found: true, ..Default::default() };
+        let reported = record(tenant, "f4", "anthropic", "k", Some(conversation), told).expect("a finding");
+        let under = |f: &str| get(tenant, f, "anthropic", "k", Some(conversation)).is_some();
+        assert!(under("f4"));
+        reported.forget();
+        assert!(!under("f4"));
+        assert!(record(tenant, "f4", "anthropic", "k", Some(conversation), Screened::default()).is_none());
+
+        // An old claim leaves a newer one alone.
+        let old = claimed(&masked).expect("free");
+        SCREENED.invalidate(&old.key);
+        let new = claimed(&masked).expect("free");
+        drop(old);
+        assert!(held().is_some());
+        drop(new);
+        assert!(held().is_none());
+    }
+
+    #[test]
     fn another_model_behind_the_same_url_is_another_check() {
         let url = "http://fingerprint-model.test:8000";
         let settings = GuardrailSettings { classifier_url: Some(format!("{url}/")), ..Default::default() };
         let serve = |model: &str| {
             crate::guardrail::check::answered_with(url, model.to_string());
-            fingerprint(&settings)
+            (fingerprint(&settings), claims(&settings))
         };
-        let small = serve("small@1");
-        assert_eq!(small, serve("small@1"), "the same model keeps what was read");
-        assert_ne!(small, serve("small@2"), "a new revision reads again");
-        assert_ne!(small, serve("base@1"));
+        let (small, claims) = serve("small@1");
+        assert_eq!(small, serve("small@1").0, "the same model keeps what was read");
+        assert_ne!(small, serve("small@2").0, "a new revision reads again");
+        assert_ne!(small, serve("base@1").0);
+        assert_eq!(claims, serve("base@1").1, "what is being read stays claimed");
     }
 
     #[test]

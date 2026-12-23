@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::Json;
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::drill::DrillDown;
@@ -26,6 +26,8 @@ use crate::sql_pattern::{contains_pattern, prefix_pattern, search_text};
 use super::{ApiError, ApiErrorResponse};
 use crate::AdminState;
 use crate::audit_store::AuditScope;
+use crate::audit_store::failures::{FailureCounts, FailureShare};
+use crate::audit_store::grain::Grain;
 use crate::audit_store::analytics::{
     a2a as a2a_store, mcp as mcp_store, tools as tools_store, usage, web as web_store,
 };
@@ -113,7 +115,7 @@ impl UsageQuery {
 #[derive(Debug, Clone, Default, Serialize, ToSchema)]
 pub struct PeriodTotals {
     pub requests: i64,
-    /// Requests that failed: the rows the audit's `error_category=_any` lists.
+    /// Requests that failed for good: the rows the audit's `error_category=_final` lists.
     pub errors: i64,
     /// Distinct users with a request in the window.
     pub active_users: i64,
@@ -152,7 +154,12 @@ pub struct UsageSummary {
     pub avg_ttft_ms: f64,
     pub p50_ttft_ms: f64,
     pub p95_ttft_ms: f64,
+    /// Requests that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
+    /// The requests `error_count` counts; absent when none failed for good.
+    pub errors_drill_down: Option<DrillDown>,
+    /// Every request that failed, those a later request made up for included.
+    pub failed_count: i64,
     pub high_latency_count: i64,
     // SSE response processing stats
     pub streaming_requests: i64,
@@ -281,6 +288,7 @@ pub struct BreakdownEntry {
     pub streaming_count: i64,
     pub avg_latency_ms: f64,
     pub p95_latency_ms: f64,
+    /// Requests that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
     pub high_latency_count: i64,
     /// User email when `by=user` and the user has one on file. Lets the UI
@@ -2038,7 +2046,10 @@ impl TimeseriesQuery {
 pub struct TimeseriesBucket {
     pub timestamp: chrono::DateTime<chrono::Utc>,
     pub request_count: i64,
+    /// Requests that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
+    /// Every request that failed, those a later request made up for included.
+    pub failed_count: i64,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub cache_creation_tokens: i64,
@@ -2055,7 +2066,8 @@ pub struct TimeseriesBucket {
 
 #[derive(Serialize, ToSchema)]
 pub struct TimeseriesResponse {
-    pub interval: String,
+    /// How long each bucket is, in seconds: the longer the window, the wider.
+    pub bucket_secs: i64,
     pub buckets: Vec<TimeseriesBucket>,
 }
 
@@ -2231,6 +2243,7 @@ pub struct ProtocolStats {
     /// Requests sent upstream in this protocol, after any protocol translation.
     pub outbound_count: i64,
     pub total_tokens: i64,
+    /// Requests that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
     /// What this protocol's requests cost, and in which currency. `null` when
     /// the window straddles a change of the tenant's accounting currency.
@@ -2323,9 +2336,12 @@ pub struct ModelErrorEntry {
 
 #[derive(Serialize, ToSchema)]
 pub struct ErrorAnalytics {
-    pub total_errors: i64,
-    /// The failed model requests `total_errors` counts.
+    /// Every model request that failed, whatever became of it.
+    pub failed_count: i64,
+    /// The requests `failed_count` counts.
     pub drill_down: DrillDown,
+    /// Those requests by what became of them, one entry per class.
+    pub failures: Vec<FailureShare>,
     pub by_category: Vec<ErrorCategoryEntry>,
     pub by_status_code: Vec<StatusCodeEntry>,
     pub by_model: Vec<ModelErrorEntry>,
@@ -2372,6 +2388,7 @@ pub struct TenantUsage {
     /// What the tenant spent, in its accounting currency. `null` when the
     /// window straddles a change of that currency.
     pub spend: Option<SpendTotal>,
+    /// Requests that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
     pub active_users: i64,
 }
@@ -2391,6 +2408,7 @@ pub struct UsageTotals {
     /// whose traffic priced nothing still lists its currency, with a zero;
     /// the list is empty only when no tenant had traffic.
     pub spend: Vec<SpendTotal>,
+    /// Requests that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
 }
 
@@ -2585,8 +2603,8 @@ pub struct GlobalEdgeStatsResponse {
     pub overhead: Option<OverheadPercentiles>,
     /// Each bucket's, every edge together, on the axis every series shares.
     pub overhead_buckets: Vec<Option<OverheadPercentiles>>,
-    /// Bucket granularity — `hour` or `day`.
-    pub interval: String,
+    /// How long each bucket is, in seconds: the longer the window, the wider.
+    pub bucket_secs: i64,
     /// One series per edge node that reported samples in the window.
     pub edges: Vec<EdgeStatsSeries>,
 }
@@ -2729,7 +2747,9 @@ pub async fn global_edge_stats(
     Query(query): Query<EdgeStatsQuery>,
 ) -> Result<Json<GlobalEdgeStatsResponse>, ApiError> {
     let (start_ts, end_ts) = query.time_window().resolve(1)?;
-    let interval = bucket_interval(start_ts, end_ts);
+    let grain = Grain::of(start_ts, end_ts);
+    let bucket_of = grain.sql("s.sampled_at");
+    let first_bucket = grain.sql("$1::timestamptz");
 
     let names: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM edge_nodes")
         .fetch_all(state.db.global(Global::Infra))
@@ -2764,7 +2784,7 @@ pub async fn global_edge_stats(
     let sql = format!(
         "WITH lagged AS ( \
             SELECT i.edge_node_id AS edge_node_id, \
-                date_trunc('{interval}', s.sampled_at) AS bucket, \
+                {bucket_of} AS bucket, \
                 s.requests_total, LAG(s.requests_total) OVER w AS prev_req, \
                 s.errors_total,   LAG(s.errors_total)   OVER w AS prev_err, \
                 s.cpu_percent, s.memory_rss_bytes, s.memory_limit_bytes, s.active_streams, \
@@ -2806,14 +2826,14 @@ pub async fn global_edge_stats(
                 COALESCE(SUM(d_dropped), 0)::bigint AS audit_dropped, \
                 COALESCE(SUM(d_evicted), 0)::bigint AS outbox_evicted \
             FROM deltas \
-            WHERE bucket >= date_trunc('{interval}', $1) \
+            WHERE bucket >= {first_bucket} \
             GROUP BY edge_node_id, bucket \
          ), hist AS ( \
             SELECT edge_node_id, bucket, array_agg(cnt ORDER BY ord) AS hist_buckets \
             FROM ( \
                 SELECT d.edge_node_id, d.bucket, u.ord, SUM(u.v)::bigint AS cnt \
                 FROM deltas d, unnest(d.d_buckets) WITH ORDINALITY AS u(v, ord) \
-                WHERE d.bucket >= date_trunc('{interval}', $1) \
+                WHERE d.bucket >= {first_bucket} \
                 GROUP BY d.edge_node_id, d.bucket, u.ord \
             ) per_slot \
             GROUP BY edge_node_id, bucket \
@@ -2874,7 +2894,7 @@ pub async fn global_edge_stats(
     }
 
     // Fill the bucket axis so every edge series has the same x-axis.
-    let axis = build_bucket_axis(start_ts, end_ts, interval);
+    let axis = grain.axis(start_ts, end_ts);
     let mut edges: Vec<EdgeStatsSeries> = by_edge
         .into_iter()
         .map(|(edge_node_id, mut buckets)| {
@@ -2912,7 +2932,7 @@ pub async fn global_edge_stats(
     Ok(Json(GlobalEdgeStatsResponse {
         overhead: overhead_of(window_hist),
         overhead_buckets,
-        interval: interval.to_string(),
+        bucket_secs: grain.secs(),
         edges,
     }))
 }
@@ -3195,11 +3215,14 @@ pub enum DashboardSortBy {
 impl DashboardSortBy {
     /// The leading `ORDER BY` keys over a panel's groups, which name their P95
     /// `p95_latency_ms`; the caller adds its tiebreaks.
-    pub(crate) fn order_sql(self) -> &'static str {
+    pub(crate) fn order_sql(self) -> String {
         match self {
-            Self::Count => "COUNT(*) DESC",
-            Self::P95 => "p95_latency_ms DESC NULLS LAST",
-            Self::Errors => "COUNT(*) FILTER (WHERE g.error_category IS NOT NULL) DESC, COUNT(*) DESC",
+            Self::Count => "COUNT(*) DESC".to_owned(),
+            Self::P95 => "p95_latency_ms DESC NULLS LAST".to_owned(),
+            Self::Errors => format!(
+                "COUNT(*) FILTER (WHERE {}) DESC, COUNT(*) DESC",
+                *crate::audit_store::failures::FINAL_CALL
+            ),
         }
     }
 }
@@ -3218,8 +3241,7 @@ pub struct McpInvocationCount {
     /// Distinct users who invoked it. Always 1 when pivot is `g.user_id`.
     pub user_count: i64,
     pub last_used: chrono::DateTime<chrono::Utc>,
-    /// Calls that returned a JSON-RPC error (`mcp_audit.error_code IS NOT NULL`)
-    /// or HTTP 4xx/5xx (`gateway_audit.status_code >= 400`). Either side counts.
+    /// Calls that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
     /// P95 of `gateway_audit.latency_total_ms` for this group. Null when the
     /// group has no rows with non-null latency.
@@ -3535,8 +3557,8 @@ pub struct McpTimeseriesBucket {
 
 #[derive(Serialize, ToSchema)]
 pub struct McpTimeseriesResponse {
-    /// Bucket interval: `"hour"` when the window ≤ 1 day, else `"day"`.
-    pub interval: String,
+    /// How long each bucket is, in seconds: the longer the window, the wider.
+    pub bucket_secs: i64,
     pub buckets: Vec<McpTimeseriesBucket>,
 }
 
@@ -3565,6 +3587,7 @@ pub async fn mcp_dashboard_timeseries(
 #[derive(Serialize, sqlx::FromRow, ToSchema)]
 pub struct McpErrorsByMethodRow {
     pub method: String,
+    /// Calls that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
     /// Most common JSON-RPC `error_code` for this method, when one exists.
     /// Null when every failure was an HTTP one, without a JSON-RPC error code.
@@ -3649,7 +3672,7 @@ pub struct WebDashboardSummary {
     pub unique_users: i64,
     /// Distinct hostnames seen across `operation='fetch'` rows.
     pub unique_hosts: i64,
-    /// Calls that failed: the rows the audit's `error_category=_any` lists.
+    /// Calls that failed for good: the rows the audit's `error_category=_final` lists.
     pub errors: i64,
     /// The failed calls `errors` counts; absent when none failed.
     pub errors_drill_down: Option<DrillDown>,
@@ -3835,9 +3858,16 @@ impl CrossQuery {
 pub struct CrossOverview {
     /// The window's requests of every protocol.
     pub total_requests: i64,
+    /// Every request that failed: `failures` add up to it.
+    pub failed_count: i64,
     pub total_sessions: i64,
-    /// Requests that failed: the rows the audit's `error_category=_any` lists.
+    /// Requests that failed for good: the rows the audit's `error_category=_final` lists.
     pub error_count: i64,
+    /// Those requests by what became of them, one entry per class.
+    pub failures: Vec<FailureShare>,
+    /// Model requests answered after another server had failed or refused them:
+    /// no failure reached the client, and `failed_count` does not count them.
+    pub saved_by_failover: i64,
     /// Distinct users with a request in the window.
     pub active_users: i64,
     /// Prompt and completion tokens of the window's model requests.
@@ -3882,13 +3912,14 @@ pub struct CrossTimeseriesBucket {
     pub mcp_count: i64,
     pub a2a_count: i64,
     pub web_count: i64,
-    pub error_count: i64,
+    /// The requests that failed, by what became of them.
+    pub failures: FailureCounts,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct CrossTimeseriesResponse {
-    /// Bucket interval — `"hour"` for windows ≤ 48h, `"day"` otherwise.
-    pub interval: String,
+    /// How long each bucket is, in seconds: the longer the window, the wider.
+    pub bucket_secs: i64,
     pub buckets: Vec<CrossTimeseriesBucket>,
 }
 
@@ -3898,7 +3929,7 @@ pub struct CrossTimeseriesResponse {
     tag = "Analytics",
     params(CrossQuery),
     responses(
-        (status = 200, description = "Cross-protocol stacked timeseries — request volume bucketed by hour or day with LLM, MCP and A2A counts side by side. Used by the Dashboard Overview's main chart.", body = CrossTimeseriesResponse),
+        (status = 200, description = "Cross-protocol stacked timeseries — request volume per bucket with LLM, MCP and A2A counts side by side. Used by the Dashboard Overview's main chart.", body = CrossTimeseriesResponse),
         (status = 401, description = "Unauthorized", body = ApiErrorResponse),
         (status = 500, description = "Internal server error", body = ApiErrorResponse),
     ),
@@ -3983,9 +4014,8 @@ pub struct UpstreamSparkline {
 
 #[derive(Serialize, ToSchema)]
 pub struct UpstreamTimeseriesResponse {
-    /// `"hour"` when the window is ≤ 48 hours, `"day"` otherwise. Mirrors the
-    /// granularity of `/analytics/cross/timeseries`.
-    pub interval: String,
+    /// How long each bucket is, in seconds, as on `/analytics/cross/timeseries`.
+    pub bucket_secs: i64,
     /// Bucket-start timestamps in chronological order. Shared across every
     /// upstream so the response is compact even at top-N × ~30 buckets.
     pub bucket_starts: Vec<DateTime<Utc>>,
@@ -4014,40 +4044,6 @@ pub async fn cross_upstream_timeseries(
     let tenant_id = db.tenant_uuid();
     let limit = query.resolved_limit();
     usage::cross_upstream_timeseries(db.conn(), tenant_id, start_ts, end_ts, scope, limit, &query).await.map(Json)
-}
-
-/// The bucket size for a window: `"hour"` up to 48 hours, `"day"` beyond.
-pub(crate) fn bucket_interval(start: DateTime<Utc>, end: DateTime<Utc>) -> &'static str {
-    if (end - start).num_hours() <= 48 { "hour" } else { "day" }
-}
-
-/// Build a chronological bucket axis between `start` and `end` aligned to
-/// `interval` ("hour" or "day"), so the sparkline has a fixed denominator
-/// regardless of traffic gaps.
-pub(crate) fn build_bucket_axis(start: DateTime<Utc>, end: DateTime<Utc>, interval: &str) -> Vec<DateTime<Utc>> {
-    let step = match interval {
-        "hour" => chrono::Duration::hours(1),
-        _ => chrono::Duration::days(1),
-    };
-    let truncated = match interval {
-        "hour" => start
-            .date_naive()
-            .and_hms_opt(start.hour(), 0, 0)
-            .map(|n| DateTime::<Utc>::from_naive_utc_and_offset(n, Utc))
-            .unwrap_or(start),
-        _ => start
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .map(|n| DateTime::<Utc>::from_naive_utc_and_offset(n, Utc))
-            .unwrap_or(start),
-    };
-    let mut cursor = truncated;
-    let mut out = Vec::new();
-    while cursor < end {
-        out.push(cursor);
-        cursor += step;
-    }
-    out
 }
 
 // /analytics/cross/attention — actionable counts for the Dashboard Overview's
@@ -4118,6 +4114,7 @@ pub struct AttentionExpiring {
 
 #[derive(Serialize, ToSchema)]
 pub struct AttentionErrors {
+    /// Requests that failed for good, of every kind.
     pub total: i64,
     /// Most-frequent `gateway_audit.error_category` value in the window
     /// (e.g. `"auth"`, `"upstream"`, `"timeout"`, `"rate_limit"`). `None`
@@ -4765,7 +4762,7 @@ pub struct A2aDashboardSummary {
     /// Distinct A2A conversations (`contextId`).
     pub contexts: i64,
     pub unique_users: i64,
-    /// Calls that failed: the rows the audit's `error_category=_any` lists.
+    /// Calls that failed for good: the rows the audit's `error_category=_final` lists.
     pub errors: i64,
     /// The failed calls `errors` counts; absent when none failed.
     pub errors_drill_down: Option<DrillDown>,

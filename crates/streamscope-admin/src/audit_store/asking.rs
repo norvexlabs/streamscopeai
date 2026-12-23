@@ -28,6 +28,20 @@ pub(crate) const TOOL_RUNS: TimeDelta = TimeDelta::hours(1);
 /// the tool that ran.
 pub(crate) const MERGED_CALL: &str = "call";
 
+/// How long after an answer a call can still be recognised by its arguments
+/// alone: the same call is made again later for another reason.
+pub(crate) const SAME_ARGUMENTS_WINDOW: TimeDelta = TimeDelta::minutes(15);
+
+/// The stored size, in bytes, up to which a call's arguments or an answer's
+/// tool calls are read to match one with the other.
+pub(crate) const SMALL_VALUE: i32 = 16 * 1024;
+
+/// The hash of the arguments of an MCP call `m`, NULL past [`SMALL_VALUE`]: over
+/// the JSON value, as [`asked_calls`] makes the one of each call an answer asked
+/// for, so two spellings of one value are equal.
+pub(crate) const ARGUMENTS_HASH: &str =
+    "CASE WHEN pg_column_size(m.params) <= 16384 THEN md5((m.params -> 'arguments')::text) END";
+
 /// The name a stored tool call `c` was made by, whatever protocol it came from.
 pub(crate) const CALLED_NAME: &str =
     "COALESCE(c ->> 'function_name', c ->> 'name', c #>> '{function,name}', c #>> '{functionCall,name}')";
@@ -52,6 +66,12 @@ pub(crate) fn may_run(asked: &str, tool: &str) -> bool {
     names_tool(asked, tool) || names_tool(asked, MERGED_CALL)
 }
 
+/// Whether an answer begun at `asked` can be the one a call begun at `called`,
+/// recognised by its arguments, was made for.
+pub(crate) fn asked_shortly_before(asked: DateTime<Utc>, called: DateTime<Utc>) -> bool {
+    asked <= called + CLOCK_MARGIN && asked >= called - SAME_ARGUMENTS_WINDOW
+}
+
 /// What tells one answer that fits a call from another.
 pub(crate) struct Fit {
     /// The answer asked for a tool the call can be of.
@@ -64,7 +84,8 @@ pub(crate) struct Fit {
 /// The one of `answers` that asked for a call begun at `called`. Some models give
 /// the same ids in every answer, so several can hold a call's id: the one that
 /// names its tool, then the one of its client session, then the last begun
-/// before it — else, within [`CLOCK_MARGIN`], the first begun after it.
+/// before it — else, within [`CLOCK_MARGIN`], the first begun after it. The choice
+/// reads no other call: which are at hand depends on the page and on who looks.
 pub(crate) fn asking<T>(called: DateTime<Utc>, answers: impl Iterator<Item = (T, Fit)>) -> Option<T> {
     answers
         .filter(|(_, fit)| fit.began <= called + CLOCK_MARGIN)
@@ -74,10 +95,11 @@ pub(crate) fn asking<T>(called: DateTime<Utc>, answers: impl Iterator<Item = (T,
         .map(|(answer, _)| answer)
 }
 
-/// An answer that gave the id of a tool call.
+/// An answer that asked for a tool call.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct Answer {
-    id: String,
+    /// The id it gave the call; empty where it gave none.
+    pub(crate) id: String,
     name: Option<String>,
     pub(crate) request_id: Uuid,
     pub(crate) timestamp: DateTime<Utc>,
@@ -105,14 +127,84 @@ pub(crate) fn answers_in(turn: &TimelineTurn) -> impl Iterator<Item = Answer> {
     })
 }
 
+/// One tool call an answer asked for, by what a request that states no id can be
+/// recognised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AskedCall {
+    /// The id the answer gave it; empty where it gave none.
+    pub(crate) id: String,
+    /// The tool, read inside a merged connection's `call`.
+    pub(crate) name: String,
+    /// The hash of the arguments ([`ARGUMENTS_HASH`]).
+    pub(crate) arguments: String,
+}
+
+/// What each of `answers` (its request id and time) asked for, in its order. An
+/// answer whose calls are stored in more than [`SMALL_VALUE`] is left out, and
+/// so is a call without readable arguments.
+pub(crate) async fn asked_calls(
+    conn: &mut Scoped,
+    answers: &[(Uuid, DateTime<Utc>)],
+) -> sqlx::Result<HashMap<Uuid, Vec<AskedCall>>> {
+    let (Some(first), Some(last)) = (answers.iter().map(|k| k.1).min(), answers.iter().map(|k| k.1).max()) else {
+        return Ok(HashMap::new());
+    };
+    let sql = format!(
+        "SELECT k.rid, COALESCE(c ->> 'id', ''), CASE WHEN wrapped THEN given ->> 'name' ELSE called END, \
+                md5((CASE WHEN wrapped THEN given -> 'arguments' ELSE given END)::text) \
+         FROM unnest($1::uuid[], $2::timestamptz[]) AS k(rid, ts) \
+         JOIN conversation_turns t ON t.request_id = k.rid AND t.timestamp = k.ts AND t.timestamp >= $3 AND t.timestamp <= $4 \
+         CROSS JOIN LATERAL jsonb_path_query( \
+           CASE WHEN pg_column_size(t.response_tool_calls) <= {SMALL_VALUE} THEN t.response_tool_calls END, '$[*]') \
+           WITH ORDINALITY AS asked(c, place) \
+         CROSS JOIN LATERAL (SELECT \
+           {CALLED_NAME} AS called, \
+           CASE WHEN jsonb_typeof(c -> 'arguments') <> 'string' THEN c -> 'arguments' \
+                WHEN pg_input_is_valid(c ->> 'arguments', 'jsonb') THEN (c ->> 'arguments')::jsonb END AS given) AS read \
+         CROSS JOIN LATERAL (SELECT COALESCE(called ~ '(^|[^A-Za-z0-9]){MERGED_CALL}$' AND jsonb_typeof(given -> 'name') = 'string' \
+           AND jsonb_typeof(given -> 'arguments') = 'object', false) AS wrapped) AS kind \
+         WHERE called IS NOT NULL AND given IS NOT NULL \
+         ORDER BY k.rid, place"
+    );
+    let found: Vec<(Uuid, String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+        .bind(answers.iter().map(|k| k.0).collect::<Vec<_>>())
+        .bind(answers.iter().map(|k| k.1).collect::<Vec<_>>())
+        .bind(first)
+        .bind(last)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut asked: HashMap<Uuid, Vec<AskedCall>> = HashMap::new();
+    for (request, id, name, arguments) in found {
+        asked.entry(request).or_default().push(AskedCall { id, name, arguments });
+    }
+    Ok(asked)
+}
+
 /// The answer that asked for each of `calls`, all of `user`'s, by the call's
-/// request id. A call that states no id, or one no answer gave, has none.
-/// `known` are answers in hand, which count however long before their call: a
-/// call can wait for its approval.
+/// request id: the one that gave the id the call states, else the one that asked
+/// for the same tool with the same arguments shortly before. A call neither finds
+/// has none. `known` are answers in hand, which count however long before a call
+/// that states their id: it can wait for its approval.
 ///
 /// Read outside the reader's view too: which answer asked for a call does not
 /// depend on who looks. The caller shows none of it.
 pub(crate) async fn answers_of(
+    conn: &mut Scoped,
+    user: Uuid,
+    calls: &[McpCallRowForSession],
+    known: Vec<Answer>,
+) -> sqlx::Result<HashMap<Uuid, Answer>> {
+    let mut found = answers_by_id(conn, user, calls, known).await?;
+    let unmatched: Vec<Called<'_>> =
+        calls.iter().filter(|c| !found.contains_key(&c.request_id)).filter_map(Called::of).collect();
+    let answers = answers_before(conn, user, &unmatched).await?;
+    let stated = found.values().map(|a| (a.request_id, a.id.clone())).collect();
+    found.extend(by_arguments(unmatched, &answers, &stated));
+    Ok(found)
+}
+
+/// The answers of [`answers_of`] that gave the id a call states.
+async fn answers_by_id(
     conn: &mut Scoped,
     user: Uuid,
     calls: &[McpCallRowForSession],
@@ -161,22 +253,171 @@ pub(crate) async fn answers_of(
         .collect())
 }
 
-/// The MCP calls of `user` within `span` that state one of `ids`, oldest first,
-/// whatever client session they came under.
-pub(crate) async fn calls_stating(
+/// An MCP call by what its answer can be recognised by.
+#[derive(Debug, Clone)]
+pub(crate) struct Called<'a> {
+    pub(crate) request_id: Uuid,
+    pub(crate) tool: &'a str,
+    pub(crate) arguments: &'a str,
+    pub(crate) client_session_id: Option<Uuid>,
+    pub(crate) began: DateTime<Utc>,
+}
+
+impl<'a> Called<'a> {
+    /// `None` for a request that calls no tool, or whose arguments are not read.
+    fn of(call: &'a McpCallRowForSession) -> Option<Self> {
+        Some(Called {
+            request_id: call.request_id,
+            tool: call.tool_id.as_deref()?,
+            arguments: call.arguments_hash.as_deref()?,
+            client_session_id: call.client_session_id,
+            began: began(call.timestamp, call.latency_total_ms.unwrap_or(0)),
+        })
+    }
+}
+
+/// An answer with the calls it asked for.
+#[derive(Debug, Clone)]
+pub(crate) struct Asking {
+    pub(crate) request_id: Uuid,
+    pub(crate) timestamp: DateTime<Utc>,
+    pub(crate) latency_ms: i64,
+    pub(crate) client_session_id: Option<Uuid>,
+    pub(crate) calls: Vec<AskedCall>,
+}
+
+/// The spans `user`'s answers that can have asked for one of `calls` ended in,
+/// oldest first, those that meet joined.
+fn spans_before(calls: &[Called<'_>]) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut spans: Vec<_> =
+        calls.iter().map(|c| (c.began - SAME_ARGUMENTS_WINDOW, c.began + CLOCK_MARGIN + TOOL_RUNS)).collect();
+    spans.sort_unstable();
+    spans.dedup_by(|next, kept| {
+        let meet = next.0 <= kept.1;
+        if meet {
+            kept.1 = kept.1.max(next.1);
+        }
+        meet
+    });
+    spans
+}
+
+/// The most answers read to recognise calls that state no id. An agent makes a few
+/// hundred an hour; past this many, the later calls keep their place in time.
+const ANSWERS_READ: usize = 2_000;
+
+/// `user`'s answers begun shortly before one of `calls`, with what each asked for:
+/// the first [`ANSWERS_READ`] in time.
+async fn answers_before(conn: &mut Scoped, user: Uuid, calls: &[Called<'_>]) -> sqlx::Result<Vec<Asking>> {
+    let spans = spans_before(calls);
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+        return Ok(Vec::new());
+    };
+    // The bounds are bound, never computed in the statement: under row-level
+    // security an index condition takes only leakproof operators.
+    let answers: Vec<(Uuid, DateTime<Utc>, i64, Option<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        "SELECT g.request_id, g.timestamp, COALESCE(g.latency_total_ms, 0)::bigint, g.session_id \
+         FROM unnest($2::timestamptz[], $3::timestamptz[]) AS s(since, until) \
+         JOIN gateway_audit g ON g.user_id = $1 AND g.kind = 'llm' AND g.timestamp >= s.since AND g.timestamp <= s.until \
+         WHERE true {window} ORDER BY g.timestamp LIMIT {ANSWERS_READ}",
+        window = window_sql(&["g.timestamp"], 4, 5),
+    )))
+    .bind(user)
+    .bind(spans.iter().map(|s| s.0).collect::<Vec<_>>())
+    .bind(spans.iter().map(|s| s.1).collect::<Vec<_>>())
+    .bind(first.0)
+    .bind(last.1 + TimeDelta::microseconds(1))
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut answers: Vec<Asking> = answers
+        .into_iter()
+        .map(|(request_id, timestamp, latency_ms, client_session_id)| Asking {
+            request_id,
+            timestamp,
+            latency_ms,
+            client_session_id,
+            calls: Vec::new(),
+        })
+        .filter(|a| calls.iter().any(|c| asked_shortly_before(began(a.timestamp, a.latency_ms), c.began)))
+        .collect();
+    let keys: Vec<_> = answers.iter().map(|a| (a.request_id, a.timestamp)).collect();
+    let mut asked = asked_calls(conn, &keys).await?;
+    for answer in &mut answers {
+        answer.calls = asked.remove(&answer.request_id).unwrap_or_default();
+    }
+    answers.retain(|a| !a.calls.is_empty());
+    Ok(answers)
+}
+
+/// The answer that asked for each of `calls` with its tool and its arguments, by
+/// the call's request id. An answer can ask for one call several times: each is
+/// given to one of `calls` in the order they began, those of `stated` (an answer
+/// and an id it gave) to none, until all are; a call after that is a retry of the
+/// last.
+pub(crate) fn by_arguments(mut calls: Vec<Called<'_>>, answers: &[Asking], stated: &HashSet<(Uuid, String)>) -> HashMap<Uuid, Answer> {
+    // By place in the answer: a model can give its calls no id.
+    let mut taken: HashSet<(Uuid, usize)> = HashSet::new();
+    for answer in answers {
+        let of_a_request = |c: &AskedCall| !c.id.is_empty() && stated.contains(&(answer.request_id, c.id.clone()));
+        taken.extend(answer.calls.iter().enumerate().filter(|(_, c)| of_a_request(c)).map(|(at, _)| (answer.request_id, at)));
+    }
+    calls.sort_by_key(|c| (c.began, c.request_id));
+    let mut by_hash: HashMap<&str, Vec<&Asking>> = HashMap::new();
+    for answer in answers {
+        let hashes: HashSet<&str> = answer.calls.iter().map(|c| c.arguments.as_str()).collect();
+        for hash in hashes {
+            by_hash.entry(hash).or_default().push(answer);
+        }
+    }
+    let mut found = HashMap::new();
+    for call in calls {
+        let same = |asked: &&AskedCall| asked.arguments == call.arguments && names_tool(&asked.name, call.tool);
+        let fitting = by_hash.get(call.arguments).into_iter().flatten().filter_map(|answer| {
+            let start = began(answer.timestamp, answer.latency_ms);
+            let fits = asked_shortly_before(start, call.began) && answer.calls.iter().any(|c| same(&c));
+            let same_client_session = answer.client_session_id.is_some() && answer.client_session_id == call.client_session_id;
+            fits.then_some((*answer, Fit { names_it: true, same_client_session, began: start }))
+        });
+        let Some(answer) = asking(call.began, fitting) else { continue };
+        let alike = || answer.calls.iter().enumerate().filter(|(_, c)| same(c));
+        let free = alike().find(|(at, _)| !taken.contains(&(answer.request_id, *at)));
+        let Some((at, asked)) = free.or_else(|| alike().next_back()) else { continue };
+        taken.insert((answer.request_id, at));
+        found.insert(
+            call.request_id,
+            Answer {
+                id: asked.id.clone(),
+                name: Some(asked.name.clone()),
+                request_id: answer.request_id,
+                timestamp: answer.timestamp,
+                latency_ms: answer.latency_ms,
+                client_session_id: answer.client_session_id,
+            },
+        );
+    }
+    found
+}
+
+/// The MCP calls of `user` within `span` that may carry out one of the tool calls
+/// `ids` or `arguments` (their hashes) stand for, oldest first, whatever client
+/// session they came under. Which of them do is [`answers_of`]'s to say.
+pub(crate) async fn calls_asked(
     conn: &mut Scoped,
     user: Uuid,
     ids: &[String],
+    arguments: &[String],
     span: &CallScope,
 ) -> sqlx::Result<Vec<McpCallRowForSession>> {
-    if ids.is_empty() {
+    if ids.is_empty() && arguments.is_empty() {
         return Ok(Vec::new());
     }
     sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {MCP_CALL_COLUMNS} \
+        "SELECT {columns} \
          FROM {MCP_AUDIT_JOIN} {MCP_CALL_JOINS} \
-         WHERE g.user_id = $1 AND g.kind = 'mcp' AND m.tool_use_id = ANY($2) {window} {view} \
+         WHERE g.user_id = $1 AND g.kind = 'mcp' \
+           AND (m.tool_use_id = ANY($2) OR (m.tool_id IS NOT NULL AND {ARGUMENTS_HASH} = ANY($7))) {window} {view} \
          ORDER BY timestamp, request_id",
+        columns = *MCP_CALL_COLUMNS,
         window = window_sql(MCP_AUDIT_WINDOW, 3, 4),
         view = call_view_sql(5, 6),
     )))
@@ -186,6 +427,7 @@ pub(crate) async fn calls_stating(
     .bind(span.until)
     .bind(span.user)
     .bind(&span.workspaces)
+    .bind(arguments)
     .fetch_all(&mut *conn)
     .await
 }
@@ -252,6 +494,100 @@ mod tests {
                 Some(n) => prop_assert!(times.iter().all(|t| *t >= times[n])),
             }
         }
+    }
+
+    fn answer(n: u128, began: i64, calls: &[(&str, &str, &str)]) -> Asking {
+        Asking {
+            request_id: Uuid::from_u128(n),
+            timestamp: at(began + 1_000),
+            latency_ms: 1_000,
+            client_session_id: None,
+            calls: calls.iter().map(|(id, name, arguments)| AskedCall { id: (*id).into(), name: (*name).into(), arguments: (*arguments).into() }).collect(),
+        }
+    }
+
+    /// The answer and the id each of `calls` (its tool, its arguments, its start)
+    /// goes to.
+    fn given(calls: &[(&str, &str, i64)], answers: &[Asking], taken: &[(u128, &str)]) -> Vec<Option<(u128, String)>> {
+        let called = calls.iter().enumerate().map(|(n, (tool, arguments, began))| Called {
+            request_id: Uuid::from_u128(1_000 + n as u128),
+            tool,
+            arguments,
+            client_session_id: None,
+            began: at(*began),
+        });
+        let taken = taken.iter().map(|(n, id)| (Uuid::from_u128(*n), (*id).to_string())).collect();
+        let found = by_arguments(called.collect(), answers, &taken);
+        (0..calls.len())
+            .map(|n| found.get(&Uuid::from_u128(1_000 + n as u128)).map(|a| (a.request_id.as_u128(), a.id.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn a_call_without_an_id_goes_to_the_answer_with_its_tool_and_arguments() {
+        let one = |id: &str| Some((1, id.to_string()));
+        let asked = [answer(1, 0, &[("a", "mcp__gh__search", "h1"), ("b", "mcp__gh__search", "h2")])];
+        assert_eq!(given(&[("search", "h2", 2_000)], &asked, &[]), [one("b")]);
+        assert_eq!(given(&[("search", "h3", 2_000)], &asked, &[]), [None], "other arguments");
+        assert_eq!(given(&[("read", "h1", 2_000)], &asked, &[]), [None], "another tool");
+        assert_eq!(given(&[("search", "h1", 2_000)], &[answer(1, 0, &[("", "search", "h1")])], &[]), [one("")], "it gave no id");
+    }
+
+    #[test]
+    fn a_call_is_recognised_by_its_arguments_for_a_quarter_of_an_hour() {
+        let asked = [answer(1, 0, &[("a", "search", "h")])];
+        let after = |ms| given(&[("search", "h", ms)], &asked, &[])[0].is_some();
+        assert!(after(15 * 60_000));
+        assert!(!after(15 * 60_000 + 1));
+        assert!(after(-5_000), "another gateway's clock");
+        assert!(!after(-5_001));
+    }
+
+    /// Each of an answer's equal calls gets one, a call past them follows the last,
+    /// and one whose id was stated is left to the request that stated it.
+    #[test]
+    fn equal_calls_of_one_answer_are_each_given_one() {
+        let one = |id: &str| Some((1, id.to_string()));
+        let asked = [answer(1, 0, &[("a", "search", "h"), ("b", "search", "h")])];
+        let calls = [("search", "h", 3_000), ("search", "h", 2_000), ("search", "h", 4_000)];
+        assert_eq!(given(&calls, &asked, &[]), [one("b"), one("a"), one("b")]);
+        assert_eq!(given(&calls[..1], &asked, &[(1, "a")]), [one("b")]);
+        let again = [answer(1, 0, &[("a", "search", "h")]), answer(2, 5_000, &[("c", "search", "h")])];
+        assert_eq!(given(&[("search", "h", 3_000), ("search", "h", 6_000)], &again, &[]), [one("a"), Some((2, "c".into()))], "asked again");
+    }
+
+    /// Without ids, a call of an answer takes no other call of it.
+    #[test]
+    fn calls_without_an_id_are_told_apart_by_their_place() {
+        let asked = [answer(1, 0, &[("", "read", "x"), ("a", "search", "h"), ("", "search", "h")])];
+        let calls = [("read", "x", 1_500), ("search", "h", 2_000), ("search", "h", 3_000)];
+        assert_eq!(given(&calls, &asked, &[]), [Some((1, String::new())), Some((1, "a".into())), Some((1, String::new()))]);
+    }
+
+    /// The answer of a call is the same whatever other calls are read beside it.
+    #[test]
+    fn the_answer_of_a_call_depends_on_no_other_call() {
+        let asked = [answer(1, 0, &[("a", "search", "h")]), answer(2, 10_000, &[("b", "search", "h")])];
+        let calls = [("search", "h", 3_000), ("search", "h", 12_000), ("search", "h", 13_000)];
+        let two = Some((2, "b".to_string()));
+        assert_eq!(given(&calls, &asked, &[]), [Some((1, "a".into())), two.clone(), two.clone()]);
+        assert_eq!(given(&calls[1..], &asked, &[]), [two.clone(), two]);
+    }
+
+    #[test]
+    fn the_spans_read_hold_each_answer_that_can_fit_and_meet_nowhere() {
+        let called = |ms| Called { request_id: Uuid::nil(), tool: "t", arguments: "h", client_session_id: None, began: at(ms) };
+        let day = 86_400_000;
+        let spans = spans_before(&[called(day), called(0), called(60_000)]);
+        let until = CLOCK_MARGIN + TOOL_RUNS;
+        assert_eq!(spans, [(at(0) - SAME_ARGUMENTS_WINDOW, at(60_000) + until), (at(day) - SAME_ARGUMENTS_WINDOW, at(day) + until)]);
+        assert!(spans_before(&[]).is_empty());
+    }
+
+    /// The statement spells the limit out: a constant cannot be formatted into one.
+    #[test]
+    fn both_hashes_are_read_up_to_one_size() {
+        assert!(ARGUMENTS_HASH.contains(&format!("<= {SMALL_VALUE} ")));
     }
 
     #[test]

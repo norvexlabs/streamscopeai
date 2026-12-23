@@ -1112,41 +1112,29 @@ pub(crate) async fn cross_attention(
         ApiError::internal("database query failed")
     })?;
 
-    // 4. Errors — any gateway_audit row with a populated error_category in
-    //    the window, regardless of HTTP status. Covers upstream errors, auth
-    //    failures (MCP-side only — LLM 401s bypass audit pre-tenant-context),
-    //    rate limits, timeouts, internal failures, etc. Broader than the
-    //    Recent Errors feed below (which lists only the last 8 by time):
-    //    this tile is the operator's "is anything wrong right now" counter
-    //    with a click-through to the filtered audit list.
+    // 4. Errors — the requests of every kind that failed for good: the
+    //    operator's "is anything wrong right now" counter, with a click-through
+    //    to the same rows.
     let errors_sql = format!(
-        "SELECT \
-            COUNT(*)::bigint AS total, \
-            ( \
-                SELECT error_category FROM gateway_audit \
-                WHERE tenant_id = $1 \
-                  AND error_category IS NOT NULL \
-                  {own_window}{ws_errors} \
-                GROUP BY error_category \
-                ORDER BY COUNT(*) DESC, error_category \
-                LIMIT 1 \
-            ) AS top_error_category \
-         FROM gateway_audit \
-         WHERE tenant_id = $1 \
-           AND error_category IS NOT NULL \
-           {own_window}{ws_errors}"
+        "SELECT g.error_category, COUNT(*)::bigint FROM gateway_audit g \
+         WHERE g.tenant_id = $1 {own_window}{ws_errors} AND {} \
+         GROUP BY g.error_category ORDER BY COUNT(*) DESC, g.error_category",
+        *crate::audit_store::failures::FINAL
     );
-    let errors: (Option<i64>, Option<String>) = {
+    let failed_read = |e: sqlx::Error| {
+        tracing::error!("cross attention errors: {e}");
+        ApiError::internal("database query failed")
+    };
+    let mut tx = crate::audit_store::begin_without_jit(db.conn()).await.map_err(failed_read)?;
+    let errors: Vec<(String, i64)> = {
         let mut q = sqlx::query_as(sqlx::AssertSqlSafe(&*errors_sql)).bind(tenant_id).bind(start).bind(end);
         if let Some(ref ws) = workspace_ids {
             q = q.bind(ws.clone());
         }
-        q.fetch_one(db.conn()).await
+        q.fetch_all(&mut *tx).await
     }
-    .map_err(|e| {
-        tracing::error!("cross attention errors: {e}");
-        ApiError::internal("database query failed")
-    })?;
+    .map_err(failed_read)?;
+    tx.commit().await.map_err(failed_read)?;
 
     // 5. Budget — scopes at/over (or approaching) their cap in the *current*
     //    daily/monthly window, via the shared evaluator (same query that backs
@@ -1252,7 +1240,7 @@ pub(crate) async fn cross_attention(
     let alerts_total = alerts.0.unwrap_or(0);
     let blocked_total = blocked.0.unwrap_or(0);
     let guardrail_total = guardrail.0.unwrap_or(0);
-    let errors_total = errors.0.unwrap_or(0);
+    let errors_total = errors.iter().map(|(_, n)| n).sum();
     Ok(AttentionResponse {
         alerts: AttentionAlerts {
             total: alerts_total,
@@ -1289,11 +1277,11 @@ pub(crate) async fn cross_attention(
         keys_of_left_makers,
         errors: AttentionErrors {
             total: errors_total,
-            top_error_category: errors.1,
+            top_error_category: errors.into_iter().next().map(|(category, _)| category),
             // Every kind's failures: the statement reads `gateway_audit` alone.
             drill_down: DrillDown::audit(
                 errors_total,
-                AuditDrill { kind: Some(AuditKind::All), error_category: Some("_any".to_owned()), ..drill.audit() },
+                AuditDrill { kind: Some(AuditKind::All), error_category: Some(crate::audit_store::failures::FINAL_FILTER.to_owned()), ..drill.audit() },
             ),
         },
         budget,

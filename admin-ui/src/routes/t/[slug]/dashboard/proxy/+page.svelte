@@ -91,7 +91,7 @@
           outbound={formatCount(proto.outbound_count)}
           period={`${consoleScope.periodDays}d`}
           subtitle={`${formatSpend(proto.spend)} · ${formatTokens(proto.total_tokens)} tok`}
-          subtitle2={proto.inbound_count > 0 ? `${formatShare(proto.error_count, proto.inbound_count)} errors` : 'No requests'}
+          subtitle2={proto.inbound_count > 0 ? `${formatShare(proto.error_count, proto.inbound_count)} failed for good` : 'No requests'}
           icon={protocolIcon(proto.api_version)}
           iconTone={protocolTone(proto.api_version)}
           href={drillLink(proto.drill_down)}

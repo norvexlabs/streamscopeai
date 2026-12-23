@@ -518,6 +518,7 @@ fn passthrough_meta_base(
         intercept_bindings: Vec::new(),
         // Set from the request phase; an orphaned response half has none.
         withheld_tools: Vec::new(),
+        inbound_scan: None,
         // `/v1/analyze` forwards nothing, so it is never gated and waits for no
         // capacity.
         queue_wait_ms: 0,
@@ -648,6 +649,7 @@ async fn analyze_request(
         Some(&pre_content),
         Some(session_info.session_id),
         &ctx.config.loop_guard_for(Some(ctx.user.workspace_id)),
+        crate::pipeline::inbound_scan::Observing::Waits,
     )
     .await;
     let mut phase = match phase {
@@ -669,6 +671,16 @@ async fn analyze_request(
             record.app_id = client_app.app_id.clone();
             record.detection_method = client_app.detection_method.clone();
             record.user_agent = envelope.client.user_agent.clone();
+            record.client_ip = envelope.client.ip.clone();
+            record.end_user = envelope.client.user.clone();
+            record.end_user_groups = envelope.client.groups.clone();
+            let client_session = envelope.client.session_id.as_deref();
+            record.session_id = client_session
+                .map(|sid| content::session_id_from_client(sid, ctx.user.tenant_id, ctx.user.user_id));
+            record.conversation_id = Some(session_info.session_id);
+            if session_info.opens_unnamed(client_session) {
+                state.session_detector.not_served(request_key, session_info.session_id);
+            }
             record.model_requested = analysis.model.clone();
             record.provider = "inline-ai".to_string();
             record.api_version = envelope.protocol;

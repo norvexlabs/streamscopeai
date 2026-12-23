@@ -2286,7 +2286,8 @@ async fn insert_llm_audit_jsonb(
             upstream_server_id, upstream_model_id,
             media_call, chat_media_summary,
             endpoint_id, endpoint_url,
-            queue_wait_ms, qos_class_id, gate_refusal, pool_wait_ms, moved_on_from
+            queue_wait_ms, qos_class_id, gate_refusal, pool_wait_ms, moved_on_from,
+            conversation_id
         )
         SELECT
             (j->>'request_id')::uuid,
@@ -2359,7 +2360,8 @@ async fn insert_llm_audit_jsonb(
                     && @.wait_ms.type() == \"number\" && @.wait_ms >= 0
                     && @.wait_ms == @.wait_ms.floor() && @.wait_ms < 1e15
                     && @.elapsed_ms.type() == \"number\" && @.elapsed_ms >= 0
-                    && @.elapsed_ms == @.elapsed_ms.floor() && @.elapsed_ms < 1e15)'), '[]'::jsonb) END
+                    && @.elapsed_ms == @.elapsed_ms.floor() && @.elapsed_ms < 1e15)'), '[]'::jsonb) END,
+            (j->>'conversation_id')::uuid
         FROM jsonb_array_elements($1) AS j
         ON CONFLICT (tenant_id, request_id, timestamp) DO NOTHING",
     )

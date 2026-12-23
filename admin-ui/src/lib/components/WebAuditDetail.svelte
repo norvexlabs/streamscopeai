@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatErrorCategory } from '#lib/failures.js';
   import type { components } from '#lib/generated/api-types.js';
   import { formatBytes, formatDateTime, formatDuration } from '#lib/formatters.js';
   import Badge from '#lib/components/Badge.svelte';
@@ -101,7 +102,7 @@
     {/if}
     {#if row.error_category}
       <StatusPill tone="error" bordered={false} title={row.error_detail ?? ''}>
-        {row.error_category}
+        {formatErrorCategory(row.error_category)}
       </StatusPill>
     {/if}
   </div>

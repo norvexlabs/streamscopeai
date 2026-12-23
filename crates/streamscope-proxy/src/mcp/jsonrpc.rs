@@ -6,6 +6,8 @@
 //! preserved so server-initiated `tools/list_changed` and friends round-trip
 //! correctly in later phases.
 
+use streamscope_core::audit::ErrorCategory;
+use streamscope_core::proxy::outcome::Reason;
 use serde::{Deserialize, Serialize};
 
 /// JSON-RPC 2.0 request id. The spec allows string, number, or null. We
@@ -111,11 +113,20 @@ impl AnsweredCode {
     }
 }
 
-/// The audit category of a recorded error: a tool's own reported failure
-/// ([`MCP_TOOL_EXECUTION_ERROR`]) is `tool_error`, so a dashboard can tell it
-/// from a call that failed in the protocol (`rpc_error`). Append-only.
-pub fn audit_error_category(code: i32) -> &'static str {
-    if code == MCP_TOOL_EXECUTION_ERROR { "tool_error" } else { "rpc_error" }
+/// The audit category of a recorded error, read from what the request ended on
+/// ([`answer_reason`](super::handler::answer_reason)): the metrics and the audit
+/// say one thing of a code. A failure of a server's is `rpc_error`.
+pub fn audit_error_category(error: AnsweredCode) -> ErrorCategory {
+    match super::handler::answer_reason(Some(error)) {
+        Reason::ToolError => ErrorCategory::ToolError,
+        Reason::Auth => ErrorCategory::Auth,
+        Reason::RateLimit => ErrorCategory::RateLimit,
+        Reason::PolicyBlock => ErrorCategory::Policy,
+        Reason::EgressRefused => ErrorCategory::SsrfRefused,
+        Reason::NoRoute | Reason::BadRequest => ErrorCategory::BadRequest,
+        Reason::Internal => ErrorCategory::Internal,
+        _ => ErrorCategory::RpcError,
+    }
 }
 
 /// A `tools/call` result's own failure (`isError: true`), as the audit
@@ -600,8 +611,34 @@ mod tests {
         let text = tool_failure_text(&huge).expect("a failure");
         assert!(text.len() <= bound && text.len() >= bound - 1, "{}", text.len());
         assert!(text.starts_with("head\né") && !text.contains("tail"));
-        assert_eq!(audit_error_category(MCP_TOOL_EXECUTION_ERROR), "tool_error");
-        assert_eq!(audit_error_category(MCP_BLOCKED_BY_POLICY), "rpc_error");
+    }
+
+    /// What the gateway refused is not a failure of the server's, and a server's
+    /// own error is one whatever its number.
+    #[test]
+    fn a_refusal_of_the_gateway_has_its_own_category() {
+        use super::super::modern::UNSUPPORTED_PROTOCOL_VERSION;
+        use streamscope_core::audit::FailureKind::{self, Failed, Invalid, Refused, Tool};
+        let kind = |error| -> FailureKind { audit_error_category(error).kind() };
+        for (code, of_gateway) in [
+            (AUTH_REQUIRED, Refused),
+            (INSUFFICIENT_SCOPE, Refused),
+            (MCP_USER_CREDENTIAL_MISSING, Refused),
+            (RATE_LIMITED, Refused),
+            (MCP_BLOCKED_BY_POLICY, Refused),
+            (MCP_UPSTREAM_SSRF_REFUSED, Refused),
+            (INVALID_PARAMS, Invalid),
+            (METHOD_NOT_FOUND, Invalid),
+            (ROUTE_NOT_FOUND, Invalid),
+            (UNSUPPORTED_PROTOCOL_VERSION, Invalid),
+            (INTERNAL_ERROR, Failed),
+            (UPSTREAM_ERROR, Failed),
+            (MCP_UPSTREAM_SESSION_LOST, Failed),
+        ] {
+            assert_eq!(kind(AnsweredCode::gateway(code)), of_gateway, "{code}");
+            assert_eq!(audit_error_category(AnsweredCode::upstream(code)), ErrorCategory::RpcError, "{code}");
+        }
+        assert_eq!(kind(AnsweredCode::upstream(MCP_TOOL_EXECUTION_ERROR)), Tool);
     }
 
     /// A tool execution error is a result — `isError`, the model's text —

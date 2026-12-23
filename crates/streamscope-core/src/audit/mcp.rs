@@ -14,6 +14,7 @@
 //! ingest share. Admin-api fans the JSONB array into both tables in a single
 //! round-trip.
 
+use crate::audit::ErrorCategory;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::badge::AuditBadge;
@@ -56,7 +57,7 @@ pub struct McpAuditRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_category: Option<String>,
+    pub error_category: Option<ErrorCategory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
     /// The limit bucket that refused the call (`organisation` | `workspace` |

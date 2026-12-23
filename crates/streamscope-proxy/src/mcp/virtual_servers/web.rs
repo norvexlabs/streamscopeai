@@ -559,7 +559,7 @@ pub(crate) mod tests {
         assert!(text.starts_with("invalid_tool_input: ") && text.contains("missing field `url`"), "{text}");
         let audited = resp.audited_error().expect("the audit records the failure");
         assert_eq!((audited.code, audited.message.as_str()), (MCP_TOOL_EXECUTION_ERROR, "invalid arguments: missing field `url`"));
-        assert_eq!(crate::mcp::jsonrpc::audit_error_category(audited.code), "tool_error");
+        assert_eq!(crate::mcp::jsonrpc::audit_error_category(crate::mcp::jsonrpc::AnsweredCode::gateway(audited.code)), streamscope_core::audit::ErrorCategory::ToolError);
         let wire = serde_json::to_value(&resp).unwrap();
         assert!(wire.get("audit_error").is_none(), "never on the wire: {wire}");
 

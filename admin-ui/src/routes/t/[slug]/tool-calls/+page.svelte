@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { FINAL_FAILURES } from '#lib/failures.js';
   import { oneOf, TOOL_CALL_OUTCOMES, TOOL_RISKS } from '#lib/filter-values.js';
   import { toast } from '#lib/toast.svelte.js';
   import { extractError } from '#lib/api-helpers.js';
@@ -347,6 +348,7 @@
           <SelectInput bind:value={filters.values.error_category} onchange={applyFilters} data-testid="filter-failed">
             <option value="">All calls</option>
             <option value="_any">Failed</option>
+            <option value={FINAL_FAILURES}>Failed for good</option>
             <option value="_none">Succeeded</option>
           </SelectInput>
         </FilterField>

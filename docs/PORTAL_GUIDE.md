@@ -1186,7 +1186,8 @@ tokens, cost and status, and you cannot open a request.
 - **Explore activity**, on a session and on an open request, shows what you did around it: the tools,
   sessions, models and servers, joined in a graph, with a timeline. For example, open it from a
   failed request to see what came just before. Click an item to select it, drag on the timeline to
-  pick a time range, and read the selected requests below. One page shows 24 hours and 500 requests
+  pick a time range, and read the selected requests below. Red is a request that failed for good, not
+  one that was served on a retry. One page shows 24 hours and 500 requests
   at most, and says when there were more. In a workspace that shares activity, it also opens from a
   teammate's session or request. The button is not there when your administrator hides this page,
   conversations or the Requests page.

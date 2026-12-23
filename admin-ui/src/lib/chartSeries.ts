@@ -110,16 +110,23 @@ const HOUR_STRIDES = [1, 2, 3, 6, 12, 24, 48, 72, 168];
 
 /**
  * The buckets that get a label on the time axis: at most `max`, always a bucket
- * that exists. Hours step so that midnight is among them (3 h: 00, 03, 06…),
+ * that exists. Hours step so that a day's first bucket is among them (3 h: 00,
+ * 03, 06…): of each step, the first bucket to start in it, since buckets aligned
+ * to UTC do not all start on a local hour of the step. A step the first bucket
+ * starts late in gets none.
  * days count back from the last one, which is the one a reader looks for.
  */
 export function bucketTicks(starts: ReadonlyArray<Date>, hourly: boolean, max: number): Date[] {
   const room = Math.max(1, Math.floor(max));
-  if (hourly) {
+  if (hourly && starts.length > 0) {
+    // Local hours since a fixed day, so a stride longer than a day keeps its pace.
+    const hours = starts.map(
+      (d) => Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000) * 24 + d.getHours() + d.getMinutes() / 60,
+    );
+    const width = starts.length > 1 ? (starts[1].getTime() - starts[0].getTime()) / 3_600_000 : 1;
     for (const stride of HOUR_STRIDES) {
-      // Whole days since a fixed one, so a stride longer than a day keeps its pace.
-      const day = (d: Date) => Math.round(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86_400_000);
-      const ticks = starts.filter((d) => (day(d) * 24 + d.getHours()) % stride === 0);
+      const step = (h: number) => Math.floor(h / stride);
+      const ticks = starts.filter((_, i) => (i === 0 ? hours[0] % stride < width : step(hours[i]) !== step(hours[i - 1])));
       if (ticks.length > 0 && ticks.length <= room) return ticks;
     }
   }

@@ -142,4 +142,15 @@ describe('totalsOf', () => {
     ]);
     expect(totalsOf(a.events)).toEqual({ requests: 4, failed: 1, tokens: 40, spend: [{ currency: 'USD', amount: 4 }, { currency: 'EUR', amount: 2 }] });
   });
+  it('counts as failed only what failed for good', () => {
+    const a = activity([
+      event('1', { failed: true, failure_class: 'failed' }),
+      event('2', { failed: false, failure_class: 'retried', error: 'overloaded' }),
+      event('3', { failed: false, failure_class: 'stopped' }),
+      event('4'),
+    ]);
+    expect(totalsOf(a.events).failed).toBe(1);
+    expect(a.events.map((e) => e.failure)).toEqual(['failed', 'retried', 'stopped', null]);
+  });
+
 });

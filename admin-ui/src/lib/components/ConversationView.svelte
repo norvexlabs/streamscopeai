@@ -15,7 +15,8 @@
   import { eventMetadata, eventRaw, eventTurn, assertNever } from '#lib/api-types.js';
   import type { LinkedSession } from '#lib/api-types.js';
   import type { components } from '#lib/generated/api-types.js';
-  import { formatDuration, formatTokens, formatSpend, finishReasonColor, formatFinishReason, formatErrorCategory, errorCategoryColor } from '#lib/formatters.js';
+  import { formatDuration, formatTokens, formatSpend, finishReasonColor, formatFinishReason } from '#lib/formatters.js';
+  import { errorCategoryColor, formatErrorCategory } from '#lib/failures.js';
   import { summarizeTransforms, formatTelemetryDropped, type InjectionBlock } from '#lib/diff-utils.js';
   import { guardrailsTone } from '#lib/badges.js';
   import { m } from '#lib/paraglide/messages.js';
@@ -895,7 +896,7 @@
             {/each}
             {#if event.error_category}
               <span class="ml-1 px-1.5 py-0.5 rounded-sm text-[10px] border border-(--error) bg-(--error)/10 text-(--error)" title={event.error_detail || ''}>
-                {event.error_category}
+                {formatErrorCategory(event.error_category)}
               </span>
             {/if}
             <a

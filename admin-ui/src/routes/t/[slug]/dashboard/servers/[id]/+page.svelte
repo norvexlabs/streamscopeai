@@ -383,6 +383,8 @@
   // room on the axis.
   const hoursShown = $derived(hourly ? bucketHours(dash?.bucket_starts.length ?? 0) : 1);
   const liveSince = $derived(dash ? Date.now() - dash.live_history_days * 86_400_000 : 0);
+  const bucketSecs = $derived(hourly ? 3600 : 86_400);
+  const countSecs = $derived(hoursShown * bucketSecs);
   const inLiveHistory = (row: ChartRow) => row.timestamp.getTime() + (hourly ? 3_600_000 : 86_400_000) > liveSince;
   const cropped = $derived(dash != null && dash.bucket_starts.some((ts) => !inLiveHistory({ timestamp: new Date(ts) })));
   /** The period's rows of a load card; `rules` for one whose figures merge. */
@@ -912,10 +914,9 @@
         unit="count"
         {loading}
         rows={trafficCounts}
-        bucketHours={hoursShown}
         series={TRAFFIC_SERIES}
         formatY={formatCount}
-        {hourly}
+        bucketSecs={countSecs}
       />
       <TimeSeriesChart
         title="Latency"
@@ -925,7 +926,7 @@
         series={LATENCY_SERIES}
         formatY={formatDuration}
         unit="duration"
-        {hourly}
+        bucketSecs={bucketSecs}
       />
     </div>
 
@@ -1194,8 +1195,7 @@
           rows={classCounts}
           series={classCountSeries}
           formatY={formatCount}
-          {hourly}
-          bucketHours={hoursShown}
+          bucketSecs={countSecs}
         />
         <LiveHistoryChart
           title="Wait P95 per class"

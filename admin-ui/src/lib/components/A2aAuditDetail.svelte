@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatErrorCategory } from '#lib/failures.js';
   import { isSelfScoped, portalWorkspace, sessionHref, workspaceQuery } from '#lib/selfScoped.js';
   import { pageHidden } from '#lib/portalPages.svelte.js';
   // Expanded drawer for an A2A audit row. The call's structured content — the
@@ -173,7 +174,7 @@
       <StatusPill tone="error">HTTP {row.status_code}</StatusPill>
     {/if}
     {#if row.error_category}
-      <StatusPill tone="error">{row.error_category}</StatusPill>
+      <StatusPill tone="error">{formatErrorCategory(row.error_category)}</StatusPill>
     {/if}
     {#if row.error_message || row.error_detail}
       {const detail = $derived(row.error_message || row.error_detail || '')}

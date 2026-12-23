@@ -253,10 +253,22 @@ type InFlight = dashmap::DashMap<[u8; 32], (SessionInfo, usize)>;
 pub struct ServingGuard {
     in_flight: Arc<InFlight>,
     key: [u8; 32],
+    /// The session the request opened with nothing to name it
+    /// ([`SessionInfo::opens_unnamed`]), if it did.
+    unnamed: Option<Uuid>,
     released: AtomicBool,
 }
 
 impl ServingGuard {
+    /// The request ended without an answer: sent again, it is the same
+    /// conversation ([`SessionDetector::not_served`]).
+    pub fn not_served(&self, detector: &SessionDetector) {
+        if let Some(session) = self.unnamed {
+            let own = usize::from(!self.released.load(Ordering::Acquire));
+            detector.remember_unserved(self.key, session, own);
+        }
+    }
+
     /// The client has the whole answer: from now on the same request is the
     /// conversation asking again, though the audit of this one may still be
     /// running (it holds the guard until it ends). Idempotent, and the drop
@@ -283,6 +295,15 @@ impl Drop for ServingGuard {
 impl std::fmt::Debug for ServingGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServingGuard").finish_non_exhaustive()
+    }
+}
+
+impl SessionInfo {
+    /// Whether this opens a session nothing names: no turn is continued and the
+    /// client gave no session id, so the id is random and only the detector can
+    /// give it to the same request sent again.
+    pub fn opens_unnamed(&self, client_session_id: Option<&str>) -> bool {
+        client_session_id.is_none() && self.parent_request_id.is_none() && self.is_baseline
     }
 }
 
@@ -383,7 +404,23 @@ pub struct SessionDetector {
     /// identical one arriving meanwhile is a re-send. Never persisted — a
     /// restart ends every request it was serving.
     in_flight: Arc<InFlight>,
+    /// The session named for a request that was not served and has no client
+    /// session id, by [`request_key`]: the same request sent again opens that
+    /// one ([`Self::conversation_of_refused`]). At most [`UNSERVED_KEPT`], each
+    /// for [`UNSERVED_TTL`]. Never persisted.
+    unserved: dashmap::DashMap<[u8; 32], (Uuid, Instant)>,
+    /// When a full `unserved` was last cleared of what expired, in epoch
+    /// milliseconds.
+    unserved_swept_ms: AtomicU64,
 }
+
+/// How many requests not served are remembered for their retry. Past it the
+/// retry of a conversation's first request, from a client that names no session,
+/// opens another session than the one its refusal names.
+const UNSERVED_KEPT: usize = 10_000;
+
+/// How long one is: past what a client's own retries wait.
+const UNSERVED_TTL: Duration = Duration::from_secs(600);
 
 impl SessionDetector {
     pub fn new(max_entries_per_user: usize, entry_ttl: Duration) -> Self {
@@ -408,6 +445,8 @@ impl SessionDetector {
             next_turn: dashmap::DashMap::new(),
             forgetting_counters: AtomicBool::new(false),
             in_flight: Arc::default(),
+            unserved: dashmap::DashMap::new(),
+            unserved_swept_ms: AtomicU64::new(0),
         }
     }
 
@@ -454,6 +493,9 @@ impl SessionDetector {
         client_session_id: Option<&str>,
         request_key: [u8; 32],
     ) -> (SessionInfo, ServingGuard) {
+        // Whatever becomes of this copy, what is remembered of an earlier one ends:
+        // once it is served, the same request again is another conversation.
+        let named = self.unserved.remove(&request_key);
         let original = self.in_flight.get_mut(&request_key).map(|mut entry| {
             entry.1 += 1;
             entry.0.clone()
@@ -461,7 +503,13 @@ impl SessionDetector {
         let info = match original {
             Some(info) => info,
             None => {
-                let found = self.find(user_id, key_id, tenant_id, current_hashes, thread_root, client_session_id);
+                let mut found = self.find(user_id, key_id, tenant_id, current_hashes, thread_root, client_session_id);
+                if found.opens_unnamed(client_session_id)
+                    && let Some((_, (session, at))) = named
+                    && at.elapsed() < UNSERVED_TTL
+                {
+                    found.session_id = session;
+                }
                 match self.in_flight.entry(request_key) {
                     dashmap::mapref::entry::Entry::Occupied(mut first) => {
                         first.get_mut().1 += 1;
@@ -476,7 +524,65 @@ impl SessionDetector {
                 }
             }
         };
-        (info, ServingGuard { in_flight: self.in_flight.clone(), key: request_key, released: Default::default() })
+        let unnamed = info.opens_unnamed(client_session_id).then_some(info.session_id);
+        (info, ServingGuard { in_flight: self.in_flight.clone(), key: request_key, unnamed, released: Default::default() })
+    }
+
+    /// The session a request refused before it was served belongs to: the one
+    /// the same request sent again, or the conversation's next turn, will have.
+    /// Takes no turn number and registers no turn: the retry is numbered as if
+    /// this one never came.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conversation_of_refused(
+        &self,
+        user_id: Uuid,
+        key_id: Uuid,
+        tenant_id: Uuid,
+        current_hashes: &[LinkHash],
+        thread_root: Option<LinkHash>,
+        client_session_id: Option<&str>,
+        request_key: [u8; 32],
+    ) -> Uuid {
+        if let Some(serving) = self.in_flight.get(&request_key) {
+            return serving.0.session_id;
+        }
+        let mut found = self.find(user_id, key_id, tenant_id, current_hashes, thread_root, client_session_id);
+        if found.opens_unnamed(client_session_id) {
+            if let Some(named) = self.unserved.get(&request_key).filter(|named| named.1.elapsed() < UNSERVED_TTL) {
+                found.session_id = named.0;
+            }
+            self.not_served(request_key, found.session_id);
+        }
+        found.session_id
+    }
+
+    /// The request of `request_key`, whose detection opened `session` with nothing to
+    /// name it ([`SessionInfo::opens_unnamed`]), was not served: sent again, it
+    /// opens that session. Nothing is remembered while another copy of it is
+    /// being served: that one has the session, and says what became of it.
+    pub fn not_served(&self, request_key: [u8; 32], session: Uuid) {
+        self.remember_unserved(request_key, session, 1);
+    }
+
+    /// [`Self::not_served`], for a request that holds `own` places among those
+    /// being served.
+    fn remember_unserved(&self, request_key: [u8; 32], session: Uuid, own: usize) {
+        if self.in_flight.get(&request_key).is_some_and(|serving| serving.1 > own) {
+            return;
+        }
+        if self.unserved.len() >= UNSERVED_KEPT {
+            // At most one walk a second, however many are refused.
+            let (now, last) = (epoch_millis(), self.unserved_swept_ms.load(Ordering::Acquire));
+            if now.saturating_sub(last) >= 1000
+                && self.unserved_swept_ms.compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+            {
+                self.unserved.retain(|_, named| named.1.elapsed() < UNSERVED_TTL);
+            }
+            if self.unserved.len() >= UNSERVED_KEPT && !self.unserved.contains_key(&request_key) {
+                return;
+            }
+        }
+        self.unserved.insert(request_key, (session, Instant::now()));
     }
 
     /// Drop every expired turn, and every session counter not used for the
@@ -495,6 +601,7 @@ impl SessionDetector {
             }
         }
         self.retain_counters(|&(_, last)| now.duration_since(last) < ttl);
+        self.unserved.retain(|_, named| named.1.elapsed() < UNSERVED_TTL);
     }
 
     /// Keep the session counters `keep` holds to, taking the others' weight

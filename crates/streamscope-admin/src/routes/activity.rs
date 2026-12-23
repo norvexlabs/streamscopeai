@@ -127,7 +127,10 @@ pub struct ActivityEvent {
     pub kind: ActivityKind,
     /// From the request's start to its end.
     pub latency_ms: i64,
+    /// It failed for good, as the dashboards count an error.
     pub failed: bool,
+    /// What became of the request; `null` when it did not fail.
+    pub failure_class: Option<crate::audit_store::failures::FailureClass>,
     pub error: Option<String>,
     pub user_id: Option<Uuid>,
     pub user_email: Option<String>,
@@ -168,6 +171,10 @@ pub struct ActivityEvent {
     /// client states it.
     #[serde(skip)]
     pub(crate) tool_use_id: Option<String>,
+    /// A model request that is a turn of its session: calls are tied to those alone,
+    /// never to a request that failed before it was one.
+    #[serde(skip)]
+    pub(crate) is_turn: bool,
     /// The hash of an MCP call's arguments.
     #[serde(skip)]
     pub(crate) arguments_hash: Option<String>,
@@ -177,7 +184,7 @@ pub struct ActivityEvent {
     /// The tool calls a model's answer asked for, where a call is compared with
     /// them.
     #[serde(skip)]
-    pub(crate) asked: Vec<crate::audit_store::activity::AskedCall>,
+    pub(crate) asked: Vec<crate::audit_store::asking::AskedCall>,
 }
 
 #[cfg(test)]
@@ -189,6 +196,7 @@ impl ActivityEvent {
             kind: ActivityKind::Llm,
             latency_ms: 0,
             failed: false,
+            failure_class: None,
             error: None,
             user_id: None,
             user_email: None,
@@ -210,6 +218,7 @@ impl ActivityEvent {
             client_session_id: None,
             parent_request_id: None,
             tool_use_id: None,
+            is_turn: false,
             arguments_hash: None,
             asked_ids: Vec::new(),
             asked: Vec::new(),

@@ -11,6 +11,7 @@
 
 pub mod envelope;
 
+use crate::audit::ErrorCategory;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
@@ -620,7 +621,7 @@ impl AppError {
     }
 
     /// Extract error metadata for audit recording: (status_code, category, detail).
-    pub fn audit_error_info(&self) -> (u16, &'static str, String) {
+    pub fn audit_error_info(&self) -> (u16, ErrorCategory, String) {
         match self {
             AppError::Auth(e) => (
                 if matches!(e, AuthError::Cache(_)) { 503 }
@@ -632,21 +633,21 @@ impl AppError {
                         | AuthError::WorkspaceA2aAccessDenied { .. }
                 ) { 403 }
                 else { 401 },
-                "auth",
+                ErrorCategory::Auth,
                 e.to_string(),
             ),
-            AppError::RateLimited { message, .. } => (429, "rate_limit", message.clone()),
-            AppError::BudgetExceeded { message, .. } => (429, "budget_exceeded", message.clone()),
+            AppError::RateLimited { message, .. } => (429, ErrorCategory::RateLimit, message.clone()),
+            AppError::BudgetExceeded { message, .. } => (429, ErrorCategory::BudgetExceeded, message.clone()),
             AppError::Saturated { message, reason, .. } => {
-                (429, "capacity", format!("{reason}: {message}"))
+                (429, ErrorCategory::Capacity, format!("{reason}: {message}"))
             }
-            AppError::RequestMemoryBusy { .. } => (429, "capacity", format!("request_memory: {self}")),
-            AppError::BadRequest(msg) => (400, "bad_request", truncate_error_detail(msg, 500)),
-            AppError::PayloadTooLarge { .. } => (413, "bad_request", self.to_string()),
-            AppError::UnsupportedFeature { .. } => (400, "bad_request", self.to_string()),
+            AppError::RequestMemoryBusy { .. } => (429, ErrorCategory::Capacity, format!("request_memory: {self}")),
+            AppError::BadRequest(msg) => (400, ErrorCategory::BadRequest, truncate_error_detail(msg, 500)),
+            AppError::PayloadTooLarge { .. } => (413, ErrorCategory::BadRequest, self.to_string()),
+            AppError::UnsupportedFeature { .. } => (400, ErrorCategory::BadRequest, self.to_string()),
             AppError::GuardrailRefused { reason } => (
                 self.client_error().status.as_u16(),
-                if *reason == crate::guardrail::Withheld::Unavailable { "guardrail_unavailable" } else { "policy" },
+                if *reason == crate::guardrail::Withheld::Unavailable { ErrorCategory::GuardrailUnavailable } else { ErrorCategory::Policy },
                 format!("guardrail: {}", reason.token()),
             ),
             AppError::Upstream { status, body, .. } => {
@@ -661,7 +662,7 @@ impl AppError {
                 // every other category.
                 (
                     Self::upstream_client_status(*status).as_u16(),
-                    "upstream",
+                    ErrorCategory::Upstream,
                     truncate_error_detail(&detail, 500),
                 )
             }
@@ -671,23 +672,23 @@ impl AppError {
                 } else {
                     format!("upstream returned {status} with a body that is not JSON: {excerpt}")
                 };
-                (502, "upstream", truncate_error_detail(&detail, 500))
+                (502, ErrorCategory::Upstream, truncate_error_detail(&detail, 500))
             }
             AppError::UpstreamUnreachable { kind, detail, .. } => (
                 self.unreachable_status().as_u16(),
-                "upstream",
+                ErrorCategory::Upstream,
                 truncate_error_detail(&format!("upstream unreachable ({kind}): {detail}"), 500),
             ),
-            AppError::Unroutable { reason, .. } => (502, "upstream", (*reason).to_string()),
-            AppError::ModelNotFound(msg) => (404, "model_not_found", msg.clone()),
-            AppError::Internal(msg) => (500, "internal", truncate_error_detail(msg, 500)),
+            AppError::Unroutable { reason, .. } => (502, ErrorCategory::Upstream, (*reason).to_string()),
+            AppError::ModelNotFound(msg) => (404, ErrorCategory::ModelNotFound, msg.clone()),
+            AppError::Internal(msg) => (500, ErrorCategory::Internal, truncate_error_detail(msg, 500)),
             AppError::UpstreamUnbuildable(msg) => (
                 500,
-                "internal",
+                ErrorCategory::Internal,
                 truncate_error_detail(&format!("upstream request could not be built: {msg}"), 500),
             ),
-            AppError::EgressRefused(msg) => (502, "egress_refused", truncate_error_detail(msg, 500)),
-            AppError::Anyhow(e) => (500, "internal", truncate_error_detail(&e.to_string(), 500)),
+            AppError::EgressRefused(msg) => (502, ErrorCategory::EgressRefused, truncate_error_detail(msg, 500)),
+            AppError::Anyhow(e) => (500, ErrorCategory::Internal, truncate_error_detail(&e.to_string(), 500)),
         }
     }
 }
@@ -724,7 +725,7 @@ mod tests {
         let refused = busy.client_error();
         assert_eq!((refused.status, refused.kind), (StatusCode::TOO_MANY_REQUESTS, "capacity_exceeded"));
         let (status, category, detail) = busy.audit_error_info();
-        assert_eq!((status, category), (429, "capacity"));
+        assert_eq!((status, category), (429, ErrorCategory::Capacity));
         assert!(detail.starts_with("request_memory: "), "{detail}");
         assert_eq!(busy.gate_refusal(), None);
         let response = AppError::RequestMemoryBusy { retry_after_secs: 1 }.into_response();
@@ -796,9 +797,9 @@ mod tests {
         use crate::guardrail::Withheld;
         use crate::proxy::outcome::{Origin, Reason};
         for (reason, status, kind, category, detail, origin) in [
-            (Withheld::Injection, 400, "guardrail_blocked", "policy", "guardrail: injection", Origin::Gateway),
-            (Withheld::Incomplete, 400, "guardrail_blocked", "policy", "guardrail: incomplete_scan", Origin::Gateway),
-            (Withheld::Unavailable, 503, "guardrail_unavailable", "guardrail_unavailable", "guardrail: classifier_unavailable", Origin::Upstream),
+            (Withheld::Injection, 400, "guardrail_blocked", ErrorCategory::Policy, "guardrail: injection", Origin::Gateway),
+            (Withheld::Incomplete, 400, "guardrail_blocked", ErrorCategory::Policy, "guardrail: incomplete_scan", Origin::Gateway),
+            (Withheld::Unavailable, 503, "guardrail_unavailable", ErrorCategory::GuardrailUnavailable, "guardrail: classifier_unavailable", Origin::Upstream),
         ] {
             let e = AppError::GuardrailRefused { reason };
             let told = e.client_error();
@@ -912,7 +913,7 @@ mod tests {
         assert_eq!(client.message, "m: upstream provider could not be reached");
         // The transport detail is the operator's, never the client's.
         let (status, category, detail) = e.audit_error_info();
-        assert_eq!((status, category), (502, "upstream"));
+        assert_eq!((status, category), (502, ErrorCategory::Upstream));
         assert!(detail.starts_with("upstream unreachable (connection): "), "{detail}");
         assert!(e.gate_refusal().is_none());
     }
@@ -931,7 +932,7 @@ mod tests {
         let e = AppError::upstream_send_error(&unbuildable);
         assert!(matches!(e, AppError::UpstreamUnbuildable(_)), "{e:?}");
         let (status, category, detail) = e.audit_error_info();
-        assert_eq!((status, category), (500, "internal"));
+        assert_eq!((status, category), (500, ErrorCategory::Internal));
         assert!(detail.starts_with("upstream request could not be built: "), "{detail}");
         assert_eq!(e.client_error().status, StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -996,7 +997,7 @@ mod tests {
         // The body is the operator's to read, never the client's.
         assert!(!client.message.contains("maintenance"));
         let (status, category, detail) = e.audit_error_info();
-        assert_eq!((status, category), (502, "upstream"));
+        assert_eq!((status, category), (502, ErrorCategory::Upstream));
         assert!(detail.contains(page), "{detail}");
         // An empty body says so rather than quoting nothing.
         let (_, _, empty) = AppError::upstream_unreadable(200, b"").audit_error_info();
@@ -1037,7 +1038,7 @@ mod tests {
         let err = AppError::Auth(AuthError::InvalidKey("sk-abc12345".into()));
         let (status, cat, detail) = err.audit_error_info();
         assert_eq!(status, 401);
-        assert_eq!(cat, "auth");
+        assert_eq!(cat.as_str(), "auth");
         assert!(detail.contains("invalid"));
         assert!(detail.contains("sk-abc12345"));
     }
@@ -1047,7 +1048,7 @@ mod tests {
         let err = AppError::Auth(AuthError::Cache("lookup failed".into()));
         let (status, cat, _) = err.audit_error_info();
         assert_eq!(status, 503);
-        assert_eq!(cat, "auth");
+        assert_eq!(cat.as_str(), "auth");
     }
 
     #[test]
@@ -1058,7 +1059,7 @@ mod tests {
         };
         let (status, cat, detail) = err.audit_error_info();
         assert_eq!(status, 429);
-        assert_eq!(cat, "budget_exceeded");
+        assert_eq!(cat.as_str(), "budget_exceeded");
         assert_eq!(detail, "daily budget exceeded");
     }
 
@@ -1067,7 +1068,7 @@ mod tests {
         let err = AppError::rate_limited("RPM exceeded");
         let (status, cat, detail) = err.audit_error_info();
         assert_eq!(status, 429);
-        assert_eq!(cat, "rate_limit");
+        assert_eq!(cat.as_str(), "rate_limit");
         assert_eq!(detail, "RPM exceeded");
     }
 
@@ -1076,7 +1077,7 @@ mod tests {
         let err = AppError::upstream(429, r#"{"error":{"message":"rate limit exceeded"}}"#);
         let (status, cat, detail) = err.audit_error_info();
         assert_eq!(status, 429);
-        assert_eq!(cat, "upstream");
+        assert_eq!(cat.as_str(), "upstream");
         assert_eq!(detail, "rate limit exceeded");
     }
 
@@ -1085,7 +1086,7 @@ mod tests {
         let err = AppError::ModelNotFound("gpt-5".into());
         let (status, cat, _) = err.audit_error_info();
         assert_eq!(status, 404);
-        assert_eq!(cat, "model_not_found");
+        assert_eq!(cat.as_str(), "model_not_found");
     }
 
     #[test]

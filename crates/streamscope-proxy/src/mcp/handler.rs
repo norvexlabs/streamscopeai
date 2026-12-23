@@ -33,6 +33,7 @@
 //! when a routed upstream takes the client's own `Authorization` header, which
 //! on `/mcp/<slug>` carries the gateway credential.
 
+use streamscope_core::audit::ErrorCategory;
 use std::debug_assert_matches;
 use std::sync::Arc;
 use std::time::Instant;
@@ -2809,7 +2810,7 @@ async fn handle_authenticated_request(
     let tracker = state.app.audit_task_tracker.clone();
     let method = request.method.clone();
     let ended = Instant::now();
-    write_screened_row(&tracker, screening, &method.clone(), rpc_err_code, move |badges| async move {
+    write_screened_row(&tracker, state.app.late_rows.clone(), screening, &method.clone(), rpc_err_code, move |badges| async move {
         emit_screened_audit(
             badges,
             ended,
@@ -3329,7 +3330,7 @@ async fn handle_method_streaming(
             let (tid, pid, rid) = make_audit_ids(&name);
             let sent = Instant::now();
             let outcome = err_tuple.as_ref().map(|(c, _)| *c);
-            write_screened_row(&state.app.audit_task_tracker.clone(), screening, &method.clone(), outcome, move |badges| async move {
+            write_screened_row(&state.app.audit_task_tracker.clone(), state.app.late_rows.clone(), screening, &method.clone(), outcome, move |badges| async move {
                 emit_screened_audit(
                     badges, sent,
                     &state, &identity, request_id, &slug,
@@ -4772,7 +4773,11 @@ fn stream_method_response(
             detection_method: policy_detection_method.clone(),
             latency_total_ms: total_ms,
             status_code: Some(200),
-            error_category: rpc_err_code.map(|c| super::jsonrpc::audit_error_category(c).to_string()),
+            error_category: if client_left {
+                Some(ErrorCategory::ClientDisconnect)
+            } else {
+                rpc_err.map(super::jsonrpc::audit_error_category)
+            },
             error_detail: rpc_err_msg.clone(),
             limit_bucket: None,
             virtual_server_id,
@@ -4822,7 +4827,7 @@ fn stream_method_response(
                 drop(tx);
                 drop(request_end);
             }
-            record.badges.extend(screen.badges().await);
+            record.badges.extend(screen.badges_by(&state_for_task.app.late_rows.due).await);
         }
         if let Err(e) = state_for_task.mcp.mcp_audit_tx.deliver(record).await {
             tracing::error!("mcp audit channel send failed (stream): {e}");
@@ -5108,7 +5113,7 @@ async fn emit_sampling_intercept_audit(
             _ => 0,
         },
         status_code: Some(if outcome.rpc_error_code.is_some() { 502 } else { 200 }),
-        error_category: outcome.rpc_error_code.is_some().then(|| "intercept_failed".to_string()),
+        error_category: outcome.rpc_error_code.is_some().then_some(ErrorCategory::InterceptFailed),
         error_detail: match &outcome.audit_outcome {
             streamscope_core::audit::mcp::SamplingInterceptOutcome::Failed { reason } => {
                 Some(reason.clone())
@@ -9786,7 +9791,7 @@ fn auth_error_for_response(e: &AppError) -> (StatusCode, &'static str, String) {
 /// failure of the server the gateway relays, not a malformed request to the
 /// gateway — and a tool's own reported failure is a tool error. A code the
 /// gateway sent is read by what the gateway means by it.
-fn answer_reason(error: Option<AnsweredCode>) -> Reason {
+pub(super) fn answer_reason(error: Option<AnsweredCode>) -> Reason {
     use super::jsonrpc::*;
     let Some(AnsweredCode { code, by }) = error else { return Reason::Ok };
     if code == MCP_TOOL_EXECUTION_ERROR {
@@ -9870,7 +9875,7 @@ async fn emit_unauthenticated_audit(
         detection_method: None,
         latency_total_ms: total_ms,
         status_code: Some(status.as_u16()),
-        error_category: Some("auth".to_string()),
+        error_category: Some(ErrorCategory::Auth),
         error_detail: error_message.clone(),
         limit_bucket: None,
         virtual_server_id: Uuid::nil(),
@@ -10289,6 +10294,7 @@ fn guardrail_reader(identity: &Identity) -> streamscope_core::guardrail::Reader 
 /// does not wait for a verdict that changes nothing in it.
 async fn write_screened_row<Row>(
     tracker: &tokio_util::task::TaskTracker,
+    late_rows: Arc<streamscope_core::proxy::late_row::LateRows>,
     screening: Screening,
     method: &str,
     outcome: Option<AnsweredCode>,
@@ -10304,7 +10310,7 @@ async fn write_screened_row<Row>(
     // and it is this task's, which graceful shutdown waits for.
     super::left_row::written();
     observe_answer(OutcomeCell::current().as_ref(), method, answer_reason(outcome));
-    tracker.spawn(async move { write(screening.badges().await).await });
+    tracker.spawn(async move { write(screening.badges_by(&late_rows.due).await).await });
 }
 
 /// [`emit_audit_with_policy`] for an answer the guardrail read: `screened`
@@ -10389,10 +10395,9 @@ async fn emit_screened_audit(
         status_code: Some(status.as_u16()),
         // An upstream that refused over HTTP with no JSON-RPC error still failed:
         // every failing row names a category, which is what the dashboards count.
-        error_category: error_code
+        error_category: error
             .map(super::jsonrpc::audit_error_category)
-            .or_else(|| (status.is_client_error() || status.is_server_error()).then_some("upstream"))
-            .map(str::to_string),
+            .or_else(|| (status.is_client_error() || status.is_server_error()).then_some(ErrorCategory::Upstream)),
         error_detail: error_message.clone(),
         virtual_server_id: vs_id,
         upstream_server_id,

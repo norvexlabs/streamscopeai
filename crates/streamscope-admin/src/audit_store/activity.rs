@@ -16,19 +16,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::audit_store::AuditScope;
-use crate::audit_store::asking::{self, CALLED_NAME, CLOCK_MARGIN, Fit, MERGED_CALL, may_run, names_tool};
-use crate::audit_store::filters::FAILED;
+use crate::audit_store::asking::{self, ARGUMENTS_HASH, AskedCall, Asking, CALLED_NAME, Called, Fit, SMALL_VALUE, asked_shortly_before, may_run};
+use crate::audit_store::failures::{FailureClass, class_column};
 use crate::db::tenant::Scoped;
 use crate::routes::activity::{ActivityEvent, ActivityKind, ActivitySession};
-
-/// The stored size, in bytes, up to which a call's arguments or an answer's
-/// tool calls are read for the row.
-const SMALL_VALUE: i32 = 16 * 1024;
 
 /// The longest argument text a row carries, in characters.
 const WHAT_CHARS: usize = 240;
@@ -270,7 +266,7 @@ struct Row {
     timestamp: DateTime<Utc>,
     kind: String,
     latency_ms: i64,
-    failed: bool,
+    failure_class: Option<FailureClass>,
     error: Option<String>,
     user_id: Option<Uuid>,
     user_email: Option<String>,
@@ -280,6 +276,8 @@ struct Row {
     user_agent: Option<String>,
     client_session_id: Option<Uuid>,
     turn_session_id: Option<Uuid>,
+    /// The conversation of a request that failed before it was a turn.
+    named_session_id: Option<Uuid>,
     parent_request_id: Option<Uuid>,
     target_id: Option<String>,
     target: Option<String>,
@@ -305,22 +303,23 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
         return Ok(Vec::new());
     };
     // The keys' own span is the window every fact is read in.
+    let class = class_column();
     let sql = format!(
         "SELECT g.request_id, g.timestamp, g.kind, COALESCE(g.latency_total_ms, 0)::bigint AS latency_ms, \
-                {FAILED} AS failed, \
+                {class}, \
                 left(COALESCE(m.error_message, x.error_message, g.error_detail, w.error_detail, g.error_category), 300) AS error, \
                 g.user_id, u.email AS user_email, g.key_id, COALESCE(ak.name, ic.name) AS key_name, \
                 g.app_id, left(g.user_agent, 80) AS user_agent, \
-                g.session_id AS client_session_id, ct.session_id AS turn_session_id, w.parent_request_id, \
+                g.session_id AS client_session_id, ct.session_id AS turn_session_id, a.conversation_id AS named_session_id, w.parent_request_id, \
                 COALESCE(NULLIF(a.model_used, ''), m.virtual_server_id::text, x.agent_id::text) AS target_id, \
                 COALESCE(NULLIF(a.model_used, ''), NULLIF(a.model_requested, ''), vs.slug, ag.name) AS target, \
                 m.tool_id AS tool, COALESCE(m.method, x.method, w.operation) AS operation, \
-                COALESCE(m.arguments, w.arguments) AS arguments, md5(m.arguments::text) AS arguments_hash, m.tool_use_id, COALESCE(w.query, m.subject) AS query, \
+                COALESCE(m.arguments, w.arguments) AS arguments, m.arguments_hash, m.tool_use_id, COALESCE(w.query, m.subject) AS query, \
                 ct.asked_calls, a.finish_reason, a.tokens, a.cost, a.cost_currency \
          FROM unnest($1::uuid[], $2::timestamptz[]) AS k(rid, ts) \
          JOIN gateway_audit g ON g.request_id = k.rid AND g.timestamp = k.ts AND g.timestamp >= $3 AND g.timestamp <= $4 \
          LEFT JOIN LATERAL ( \
-           SELECT a.model_used, a.model_requested, a.finish_reason, a.cost, a.cost_currency, \
+           SELECT a.model_used, a.model_requested, a.conversation_id, a.finish_reason, a.cost, a.cost_currency, \
                   (a.prompt_tokens + a.completion_tokens)::bigint AS tokens \
            FROM llm_audit a \
            WHERE g.kind = 'llm' AND a.request_id = k.rid AND a.timestamp = k.ts \
@@ -334,7 +333,7 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
              AND t.timestamp >= $3 AND t.timestamp <= $4 LIMIT 1) ct ON true \
          LEFT JOIN LATERAL ( \
            SELECT m.virtual_server_id, m.method, m.tool_id, m.tool_use_id, m.error_message, COALESCE(m.resource_uri, m.prompt_id) AS subject, \
-                  CASE WHEN pg_column_size(m.params) <= {SMALL_VALUE} THEN m.params -> 'arguments' END AS arguments \
+                  CASE WHEN pg_column_size(m.params) <= {SMALL_VALUE} THEN m.params -> 'arguments' END AS arguments, {ARGUMENTS_HASH} AS arguments_hash \
            FROM mcp_audit m \
            WHERE g.kind = 'mcp' AND m.request_id = k.rid AND m.timestamp = k.ts \
              AND m.timestamp >= $3 AND m.timestamp <= $4 LIMIT 1) m ON true \
@@ -355,19 +354,26 @@ async fn rows(conn: &mut Scoped, keys: &[Key]) -> sqlx::Result<Vec<ActivityEvent
          LEFT JOIN a2a_upstream_agents ag ON ag.id = x.agent_id \
          ORDER BY g.timestamp, g.request_id"
     );
+    // The class probes other facts for each failure.
+    let mut tx = super::begin_without_jit(conn).await?;
     let found = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(&*sql))
         .bind(keys.iter().map(|k| k.0).collect::<Vec<_>>())
         .bind(keys.iter().map(|k| k.1).collect::<Vec<_>>())
         .bind(first.1)
         .bind(last.1)
-        .fetch_all(&mut *conn)
+        .fetch_all(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(found.into_iter().map(event).collect())
 }
 
 fn event(r: Row) -> ActivityEvent {
     let what = r.query.filter(|q| !q.trim().is_empty()).map(|q| one_line(&q, WHAT_CHARS)).or_else(|| r.arguments.as_ref().and_then(arguments_text));
     let asked_ids = r.asked_calls.map(|calls| calls.0).unwrap_or_default();
+    let kind = ActivityKind::of(&r.kind);
+    // A model request without a turn is one that failed, or one served while
+    // content was not recorded.
+    let is_turn = kind == ActivityKind::Llm && (r.turn_session_id.is_some() || r.failure_class.is_none());
     let mut requested_tools: Vec<String> = Vec::new();
     for name in asked_ids.iter().map(|(_, name)| one_line(name, 120)).filter(|name| !name.is_empty()) {
         if !requested_tools.contains(&name) {
@@ -377,9 +383,11 @@ fn event(r: Row) -> ActivityEvent {
     ActivityEvent {
         request_id: r.request_id,
         timestamp: r.timestamp,
-        kind: ActivityKind::of(&r.kind),
+        kind,
+        is_turn,
         latency_ms: r.latency_ms,
-        failed: r.failed,
+        failed: r.failure_class.is_some_and(FailureClass::is_final),
+        failure_class: r.failure_class,
         error: r.error,
         user_id: r.user_id,
         user_email: r.user_email,
@@ -387,7 +395,7 @@ fn event(r: Row) -> ActivityEvent {
         key_name: r.key_name,
         client_program: if r.app_id.is_none() { r.user_agent.as_deref().and_then(program) } else { None },
         app_id: r.app_id,
-        session_id: r.turn_session_id.or(r.client_session_id),
+        session_id: r.turn_session_id.or(r.named_session_id).or(r.client_session_id),
         target_id: r.target_id,
         target: r.target,
         tool: r.tool,
@@ -454,15 +462,6 @@ fn program(user_agent: &str) -> Option<String> {
     (name.len() >= 2).then_some(name)
 }
 
-/// One tool call a model's answer asked for, by what a request that states no
-/// id can be recognised.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AskedCall {
-    name: String,
-    /// The hash of the arguments ([`Row::arguments_hash`]).
-    arguments: String,
-}
-
 /// The answers whose arguments must be read to place the calls that state no id
 /// an answer here holds: those that asked for the tool, by the same user,
 /// shortly before.
@@ -491,37 +490,7 @@ fn answers_to_compare(events: &[ActivityEvent]) -> Vec<Key> {
 
 /// Read what the answers of [`answers_to_compare`] asked for into their events.
 async fn read_asked(conn: &mut Scoped, events: &mut [ActivityEvent]) -> sqlx::Result<()> {
-    let answers = answers_to_compare(events);
-    // The events are the rows shown, then the answers around them: not in order.
-    let (Some(first), Some(last)) = (answers.iter().map(|k| k.1).min(), answers.iter().map(|k| k.1).max()) else {
-        return Ok(());
-    };
-    let sql = format!(
-        "SELECT k.rid, CASE WHEN wrapped THEN given ->> 'name' ELSE called END, \
-                md5((CASE WHEN wrapped THEN given -> 'arguments' ELSE given END)::text) \
-         FROM unnest($1::uuid[], $2::timestamptz[]) AS k(rid, ts) \
-         JOIN conversation_turns t ON t.request_id = k.rid AND t.timestamp = k.ts AND t.timestamp >= $3 AND t.timestamp <= $4 \
-         CROSS JOIN LATERAL jsonb_path_query( \
-           CASE WHEN pg_column_size(t.response_tool_calls) <= {SMALL_VALUE} THEN t.response_tool_calls END, '$[*]') AS c \
-         CROSS JOIN LATERAL (SELECT \
-           {CALLED_NAME} AS called, \
-           CASE WHEN jsonb_typeof(c -> 'arguments') <> 'string' THEN c -> 'arguments' \
-                WHEN pg_input_is_valid(c ->> 'arguments', 'jsonb') THEN (c ->> 'arguments')::jsonb END AS given) AS read \
-         CROSS JOIN LATERAL (SELECT COALESCE(called ~ '(^|[^A-Za-z0-9]){MERGED_CALL}$' AND jsonb_typeof(given -> 'name') = 'string' \
-           AND jsonb_typeof(given -> 'arguments') = 'object', false) AS wrapped) AS kind \
-         WHERE called IS NOT NULL AND given IS NOT NULL"
-    );
-    let found: Vec<(Uuid, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
-        .bind(answers.iter().map(|k| k.0).collect::<Vec<_>>())
-        .bind(answers.iter().map(|k| k.1).collect::<Vec<_>>())
-        .bind(first)
-        .bind(last)
-        .fetch_all(&mut *conn)
-        .await?;
-    let mut asked: HashMap<Uuid, Vec<AskedCall>> = HashMap::new();
-    for (request, name, arguments) in found {
-        asked.entry(request).or_default().push(AskedCall { name, arguments });
-    }
+    let mut asked = asking::asked_calls(conn, &answers_to_compare(events)).await?;
     for e in events.iter_mut().filter(|e| e.kind == ActivityKind::Llm) {
         if let Some(calls) = asked.remove(&e.request_id) {
             e.asked = calls;
@@ -534,16 +503,6 @@ async fn read_asked(conn: &mut Scoped, events: &mut [ActivityEvent]) -> sqlx::Re
 fn began(e: &ActivityEvent) -> DateTime<Utc> {
     asking::began(e.timestamp, e.latency_ms)
 }
-
-/// Whether an answer begun at `asked` can be the one a call begun at `called`,
-/// that states no id, was made for.
-fn asked_shortly_before(asked: DateTime<Utc>, called: DateTime<Utc>) -> bool {
-    asked <= called + CLOCK_MARGIN && asked >= called - SAME_ARGUMENTS_WINDOW
-}
-
-/// How long after an answer a call can still be recognised by its arguments
-/// alone: the same call is made again later for another reason.
-const SAME_ARGUMENTS_WINDOW: TimeDelta = TimeDelta::minutes(15);
 
 /// Give each call without a turn of its own the conversation it was made from,
 /// and that conversation's client where it names none.
@@ -562,6 +521,9 @@ const SAME_ARGUMENTS_WINDOW: TimeDelta = TimeDelta::minutes(15);
 /// here answers for keeps the client's session id.
 fn tie_calls(events: &mut [ActivityEvent]) {
     struct Turn {
+        request: Uuid,
+        ended: DateTime<Utc>,
+        latency_ms: i64,
         began: DateTime<Utc>,
         user: Option<Uuid>,
         client_session: Option<Uuid>,
@@ -572,10 +534,13 @@ fn tie_calls(events: &mut [ActivityEvent]) {
     }
     let mut turns: Vec<Turn> = Vec::new();
     let mut requests: HashMap<Uuid, usize> = HashMap::new();
-    for e in events.iter_mut().filter(|e| e.kind == ActivityKind::Llm) {
+    for e in events.iter_mut().filter(|e| e.is_turn) {
         let Some(session) = e.session_id else { continue };
         requests.insert(e.request_id, turns.len());
         turns.push(Turn {
+            request: e.request_id,
+            ended: e.timestamp,
+            latency_ms: e.latency_ms,
             began: began(e),
             user: e.user_id,
             client_session: e.client_session_id,
@@ -590,16 +555,12 @@ fn tie_calls(events: &mut [ActivityEvent]) {
     /// By user and text: a call's id, or its arguments' hash.
     type ByUser<'a, T> = HashMap<(Option<Uuid>, &'a str), Vec<T>>;
     let mut by_id: ByUser<'_, (usize, &str)> = HashMap::new();
-    let mut by_arguments: ByUser<'_, (usize, &str)> = HashMap::new();
     for (n, turn) in turns.iter().enumerate() {
         if let Some(client_session) = turn.client_session {
             by_session.entry((turn.user, client_session)).or_default().push(n);
         }
         for (id, name) in turn.asked_ids.iter().filter(|(id, _)| !id.is_empty()) {
             by_id.entry((turn.user, id)).or_default().push((n, name));
-        }
-        for call in &turn.asked {
-            by_arguments.entry((turn.user, &call.arguments)).or_default().push((n, &call.name));
         }
     }
     for own in by_session.values_mut() {
@@ -614,29 +575,52 @@ fn tie_calls(events: &mut [ActivityEvent]) {
         };
         (n, fit)
     };
-    let find = |e: &ActivityEvent| -> Option<usize> {
-        let called = began(e);
+    // The turn a request states: the one it was made for, or the one that gave its id.
+    let stated = |e: &ActivityEvent| -> Option<usize> {
         if let Some(turn) = e.parent_request_id.and_then(|parent| requests.get(&parent)) {
             return Some(*turn);
         }
-        if let Some(holding) = e.tool_use_id.as_deref().and_then(|id| by_id.get(&(e.user_id, id)))
-            && let Some(turn) = asking::asking(called, holding.iter().map(|(n, asked)| fit(e, *n, asked)))
-        {
-            return Some(turn);
+        let holding = by_id.get(&(e.user_id, e.tool_use_id.as_deref()?))?;
+        asking::asking(began(e), holding.iter().map(|(n, asked)| fit(e, *n, asked)))
+    };
+    let mut found: HashMap<Uuid, usize> = HashMap::new();
+    let mut unmatched: HashMap<Option<Uuid>, Vec<Called<'_>>> = HashMap::new();
+    let mut taken: HashSet<(Uuid, String)> = HashSet::new();
+    for e in events.iter().filter(|e| e.kind != ActivityKind::Llm) {
+        if let Some(n) = stated(e) {
+            found.insert(e.request_id, n);
+            taken.extend(e.tool_use_id.clone().map(|id| (turns[n].request, id)));
+        } else if let (Some(tool), Some(arguments)) = (&e.tool, &e.arguments_hash) {
+            unmatched.entry(e.user_id).or_default().push(Called {
+                request_id: e.request_id,
+                tool,
+                arguments,
+                client_session_id: e.client_session_id,
+                began: began(e),
+            });
         }
-        if let (Some(tool), Some(arguments)) = (&e.tool, &e.arguments_hash)
-            && let Some(same) = by_arguments.get(&(e.user_id, arguments.as_str()))
-            && let Some(turn) = asking::asking(
-                called,
-                same.iter()
-                    .filter(|(n, name)| asked_shortly_before(turns[*n].began, called) && names_tool(name, tool))
-                    .map(|(n, asked)| fit(e, *n, asked)),
-            )
-        {
-            return Some(turn);
+    }
+    for (user, calls) in unmatched {
+        let answers: Vec<Asking> = turns
+            .iter()
+            .filter(|t| t.user == user && !t.asked.is_empty())
+            .map(|t| Asking {
+                request_id: t.request,
+                timestamp: t.ended,
+                latency_ms: t.latency_ms,
+                client_session_id: t.client_session,
+                calls: t.asked.clone(),
+            })
+            .collect();
+        let asked = asking::by_arguments(calls, &answers, &taken);
+        found.extend(asked.into_iter().filter_map(|(call, answer)| Some((call, *requests.get(&answer.request_id)?))));
+    }
+    let find = |e: &ActivityEvent| -> Option<usize> {
+        if let Some(turn) = found.get(&e.request_id) {
+            return Some(*turn);
         }
         let own = by_session.get(&(e.user_id, e.client_session_id?))?;
-        let after = own.partition_point(|n| turns[*n].began <= called);
+        let after = own.partition_point(|n| turns[*n].began <= began(e));
         own.get(after.saturating_sub(1)).copied()
     };
     for e in events.iter_mut().filter(|e| e.kind != ActivityKind::Llm) {
@@ -704,6 +688,7 @@ mod tests {
             request_id: Uuid::from_u128(1000 + second as u128),
             timestamp: at(second),
             kind,
+            is_turn: kind == ActivityKind::Llm,
             user_id: Some(Uuid::from_u128(user)),
             client_session_id: client_session.map(Uuid::from_u128),
             session_id: session.or(client_session).map(Uuid::from_u128),
@@ -761,7 +746,7 @@ mod tests {
     }
 
     fn asks(name: &str, arguments: &str) -> AskedCall {
-        AskedCall { name: name.into(), arguments: arguments.into() }
+        AskedCall { id: String::new(), name: name.into(), arguments: arguments.into() }
     }
 
     /// The arguments are read of the answers that asked for the tool of a call no
@@ -855,13 +840,23 @@ mod tests {
             arguments_hash: Some("h1".into()),
             ..made(ActivityKind::Mcp, second, 1, Some(9), None)
         };
-        let window = SAME_ARGUMENTS_WINDOW.num_seconds();
+        let window = asking::SAME_ARGUMENTS_WINDOW.num_seconds();
         let fits = |first: ActivityEvent, second: i64| sessions(vec![first, turn(second - 1, 2, "read", "h2"), call(second)])[2];
         assert_eq!(fits(turn(0, 1, "gh_create_issue", "h1"), 10), Some(1));
         assert_eq!(fits(turn(0, 1, "gh_create_issue", "h1"), window), Some(1));
         assert_eq!(fits(turn(0, 1, "gh_create_issue", "h1"), window + 1), Some(2), "too long ago");
         assert_eq!(fits(turn(0, 1, "gh_create_issue", "h3"), 10), Some(2), "other arguments");
         assert_eq!(fits(turn(0, 1, "gh_close_issue", "h1"), 10), Some(2), "another tool");
+    }
+
+    /// A request refused before it was a turn asked for nothing: the calls after it
+    /// stay with the conversation that made them.
+    #[test]
+    fn no_call_joins_a_request_that_was_no_turn() {
+        let turn = made(ActivityKind::Llm, 1, 1, Some(9), Some(1));
+        let refused = ActivityEvent { is_turn: false, ..made(ActivityKind::Llm, 2, 1, Some(9), Some(7)) };
+        let call = made(ActivityKind::Mcp, 3, 1, Some(9), None);
+        assert_eq!(sessions(vec![turn, refused, call])[1..], [Some(7), Some(1)]);
     }
 
     /// The built-in web server's record of a call goes where the MCP call it was

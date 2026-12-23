@@ -329,6 +329,7 @@ async fn run() -> anyhow::Result<()> {
         },
     ));
 
+    let late_rows = Arc::new(streamscope_core::proxy::late_row::LateRows::default());
     let state = Arc::new(AppState {
         usage: usage.clone(),
         http_client,
@@ -360,6 +361,7 @@ async fn run() -> anyhow::Result<()> {
             )
         }),
         audit_task_tracker: audit_task_tracker.clone(),
+        late_rows: late_rows.clone(),
         config_ready: config_ready.clone(),
         dispatch_gate: dispatch_gate.clone(),
         app_door: streamscope_core::proxy::app_door::AppDoor::new(Arc::new(admission::AdminService::new())),
@@ -667,8 +669,13 @@ async fn run() -> anyhow::Result<()> {
         // connection future. Wait for them to finish FIRST — the writer tasks
         // must still be alive to absorb those sends; only then are they
         // cancelled for the exhaustive drain.
+        // A row waiting for the guardrail gets half the time, then leaves with
+        // what is known: a slow detector must not cost the outbox its records.
         audit_task_tracker.close();
-        audit_task_tracker.wait().await;
+        if tokio::time::timeout(drain_deadline / 2, audit_task_tracker.wait()).await.is_err() {
+            late_rows.due.cancel();
+            audit_task_tracker.wait().await;
+        }
         tracing::info!("detached audit tasks finished");
 
         writers_shutdown_token.cancel();

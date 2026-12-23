@@ -210,19 +210,16 @@
       up_p95: measuredOver(b.call_count, b.upstream_p95_ms),
     })),
   );
-  const isHourly = $derived(timeseries?.interval === 'hour');
 
   const CALL_SERIES: ChartSeries[] = [
     { key: 'call_count', label: 'Calls', color: 'var(--chart-1)', mark: 'column' },
   ];
   const LATENCY_SERIES: ChartSeries[] = [
-    // The colour says whose time it is, the dash which percentile. The gateway's
-    // time holds the upstream's and is often close to it: the wider line, drawn
-    // first, still shows around the other.
-    { key: 'gw_p95', label: 'Gateway P95', color: 'var(--chart-1)', width: 5 },
-    { key: 'gw_p50', label: 'Gateway P50', color: 'var(--chart-1)', width: 4.5, dashArray: '4 3' },
+    // The colour says whose time it is, the dash which percentile.
+    { key: 'gw_p95', label: 'Gateway P95', color: 'var(--chart-1)' },
+    { key: 'gw_p50', label: 'Gateway P50', color: 'var(--chart-1)', dashArray: '4 3' },
     { key: 'up_p95', label: 'Upstream P95', color: 'var(--chart-8)' },
-    { key: 'up_p50', label: 'Upstream P50', color: 'var(--chart-8)', width: 1.5, dashArray: '4 3' },
+    { key: 'up_p50', label: 'Upstream P50', color: 'var(--chart-8)', dashArray: '4 3' },
   ];
 </script>
 
@@ -246,7 +243,7 @@
     series={CALL_SERIES}
     formatY={formatCount}
     unit="count"
-    hourly={isHourly}
+    bucketSecs={timeseries?.bucket_secs}
   />
   <TimeSeriesChart
     title="Latency: gateway and upstream"
@@ -256,7 +253,7 @@
     series={LATENCY_SERIES}
     formatY={formatDuration}
     unit="duration"
-    hourly={isHourly}
+    bucketSecs={timeseries?.bucket_secs}
   />
 </div>
 

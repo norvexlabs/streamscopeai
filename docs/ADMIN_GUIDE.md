@@ -3706,7 +3706,13 @@ using the same classifier.
 It is independent of the web-content screening (turning it on never changes how web content is
 handled) and uses the same **mode**, **sensitivity**, **detector timeout**, and **on detector
 error** settings: in observe it badges a flagged prompt and leaves it untouched; in enforce it
-withholds the flagged text before the model sees it. What the user gets depends on what was withheld:
+withholds the flagged text before the model sees it.
+
+In observe, the request does not wait for the check: the model answers as fast as without it. The request appears in the
+audit log when the check ends, at the latest after the **detector timeout**. In enforce, the request waits for the check.
+PII detection (below) is always done before the request leaves; it runs inside the gateway and takes very little time.
+
+In enforce, what the user gets depends on what was withheld:
 
 | What was withheld | What the client receives |
 |---|---|
@@ -4250,16 +4256,35 @@ Two protections can still change the result and cause the provider to refuse the
 - Point at the chart to read one moment. With the keyboard, select the chart and press the left and right arrow keys.
 - Select a name in the key to hide that line or column. Select it again to show it.
 - Select the table icon at the top of a chart to read its figures as a table.
-- On **Overview**, failed requests have their own chart, **Failed requests**, so a few failures stay visible beside many requests.
+- On **Overview**, failed requests have their own chart, **Failed requests**, so a few failures stay visible beside many requests. Each colour is one answer to "what became of it?" (see below).
+- One point is a longer time on a longer period: 15 minutes for the last 24 hours, 2 hours for 7 days, 12 hours for 30 days. Point at it to read when it starts and ends.
 
 **How to read a dashboard.** The same rules hold on every page:
 - **One count.** The lists of a page count the same requests as its cards. A list that leaves some
   out says which under its title.
-- **One meaning of "error".** A request failed when the audit log gives it an error category. A
-  model answer that was cut short counts as failed, and it is still billed. So does a call that the
-  client ended early. To open exactly the
-  failed requests, select the **Reliability** card, or order the lists by **Errors** and select
-  a row.
+- **One meaning of "error".** An error is a request that **failed for good**: the client did not
+  stop it, and no later request of the same conversation was served. A model answer that was cut
+  short is an error too, and it is still billed. Every page counts errors in this way. To open
+  exactly these requests, select the **Reliability** card, or order the lists by **Errors** and
+  select a row. The page of a server is different: it counts each time that the server failed, also
+  when another server then answered.
+- **Not every failed request is lost work.** Coding agents send a failed request again by
+  themselves. The list **What became of failed requests**, on **Overview** and on **LLM**, tells the
+  difference. Each failed request is in one row. Select a row to open its requests.
+
+  | Row | What it means | What to do |
+  |---|---|---|
+  | **Failed** | The provider, a server or the gateway failed, and nothing was served after | Look here first. An expired provider key is here too |
+  | **Refused by the gateway** | A limit, a budget, no capacity, a wrong key or a policy | Check the limit or the key |
+  | **Invalid request** | The request is malformed, or its model does not exist | Fix the client's settings |
+  | **Tool error** | A tool or a web page answered that it could not do it | Often normal: the agent tries another way |
+  | **Served on a retry** | A later request of the same conversation was served within 15 minutes | Nothing, unless there are many |
+  | **Stopped by the client** | The user or the client closed the connection before the end | Nothing |
+
+  Every error figure counts the first four rows only. In the audit log, the filter **Failed for
+  good** lists them. On the LLM page, **Causes of failed requests** shows all six rows by cause
+  instead: a limit, a timeout, an error of the provider. When a server fails and another one
+  answers in its place, the request did not fail: the list says how many there were under its title.
 - **Bars compare with the first row.** In a ranked list, the top row fills its bar and the others
   are measured against it. They are not shares of a total.
 - **You choose the order.** One switch above the lists, **Order by**, reorders them all: **Cost** or **Requests** on the LLM page; **Calls**, **Errors** or **P95** on the MCP, Web
@@ -4509,10 +4534,11 @@ column.
   its place in the order. A compacted conversation stays a row of its own and shows **Continued
   in** with a link to the session that continues it.
 
-  An MCP call shows under the tool call that asked for it when the client sends the id that the model
-  gave the call, as Claude Code and Codex do. It then shows in that conversation only, so a
-  sub-agent's calls are not on its parent's page. The page of the request that asked for the call
-  shows it too. Other calls are placed by their time.
+  An MCP call shows under the tool call that asked for it. Some clients, such as Claude Code and
+  Codex, send the id that the model gave the call. For the other clients, the page looks for the same
+  tool with the same arguments in the answers of the 15 minutes before. The call then shows in that
+  conversation only, so a sub-agent's calls are not on its parent's page. The page of the request that
+  asked for the call shows it too. When no answer fits, the call is placed by its time.
 
   The MCP and A2A calls a client makes under its session id show in the conversation under that id,
   and are also a session of their own: the list does not show that session beside the conversation
@@ -4664,7 +4690,9 @@ On the page:
 1. **The graph** has one column for each kind of thing. Click an item to select it: what is
    connected to it stays, the rest fades. Select more items to narrow further. **Columns** chooses
    what is shown.
-2. **The timeline** has one bar for each request. Drag to pick a time range.
+2. **The timeline** has one bar for each request. Drag to pick a time range. A red bar is a request
+   that failed for good. One that was served on a retry, or that the client stopped, keeps its own
+   colour, and the list says which it was.
 3. **The data** under the timeline lists what you selected. Click a row to read the request or its
    conversation on the same page.
 4. **Explore from here** makes a selected item the new starting point.
@@ -4765,6 +4793,18 @@ Add a rule **An administrator sends it by hand** for the product. Then:
 
 - On a session's page, click **Export**. Under **Send to a product**, click **Send**.
 - In **Audit Log**, open a request and click **Send…** to send only that request.
+
+The line of the product then tells you what happened:
+
+| What you see | What it means |
+|---|---|
+| **Queued** | The gateway sends the session within a minute. The line changes by itself. |
+| **Sent**, with the time | The product accepted the session. |
+| **Not sent yet**, with the reason | The product did not accept it. The gateway tries again at the time shown. |
+| **Not sent**, with the reason | The gateway stopped trying. Correct the cause, then click **Send** again. |
+
+**See the deliveries** opens the list of everything sent. A single request is sent at once: the line says
+that the product received it, or why not.
 
 This sends the session once, as it is now. Later turns do not follow. If the agent is still working on a
 question, wait until it has answered: a question sent too early stays without its answer in the other product. Read-only accounts can download a session but cannot send it.

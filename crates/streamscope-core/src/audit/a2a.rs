@@ -4,6 +4,7 @@
 //! envelopes, landing one `gateway_audit` parent + one `a2a_audit` child row
 //! per record in a single transaction.
 
+use crate::audit::ErrorCategory;
 use serde::{Deserialize, Serialize};
 
 use super::badge::AuditBadge;
@@ -42,7 +43,7 @@ pub struct A2aAuditRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_code: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_category: Option<String>,
+    pub error_category: Option<ErrorCategory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
     /// The limit bucket that refused the call — written to

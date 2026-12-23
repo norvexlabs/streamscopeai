@@ -22,8 +22,7 @@
     rows,
     series,
     formatY,
-    hourly,
-    bucketHours = 1,
+    bucketSecs,
     loading = false,
     empty,
     emptyText,
@@ -36,10 +35,9 @@
     rows: ChartRow[];
     series: ChartSeries[];
     formatY: (v: number) => string;
-    /** Hourly buckets (else daily) — decides the tick and tooltip labels. */
-    hourly: boolean;
-    /** How many hours one of them spans. */
-    bucketHours?: number;
+    /** How long a bucket is, as the API says: decides the tick and tooltip
+     *  labels. Unknown while nothing is loaded. */
+    bucketSecs: number | undefined;
     loading?: boolean;
     /** Override the default emptiness (no plotted value above zero). */
     empty?: boolean;
@@ -53,6 +51,9 @@
      *  (milliseconds). */
     unit?: AxisUnit;
   } = $props();
+
+  const bucketHours = $derived((bucketSecs ?? 86_400) / 3600);
+  const hourly = $derived(bucketHours < 24);
 
   let switchedOff = $state.raw<ReadonlySet<string>>(new Set());
   let active = $state<string | null>(null);
@@ -98,7 +99,7 @@
       {references}
       {unit}
       {active}
-      formatTick={(d: Date) => formatBucketTick(d, hourly)}
+      formatTick={(d: Date) => formatBucketTick(d, hourly, bucketHours)}
       {formatTooltip}
     />
   {/if}

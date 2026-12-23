@@ -4,6 +4,7 @@
   // receives an `ondiff` callback when the operator clicks "Show diff",
   // since the diff side-sheet is a viewport-scoped overlay anchored to the
   // page.
+  import { formatErrorCategory } from '#lib/failures.js';
   import type { components } from '#lib/generated/api-types.js';
   import { adminApi } from '#lib/api-client.js';
   import { portalApi } from '#lib/portal-client.js';
@@ -498,7 +499,7 @@
                 <span class="px-1.5 py-0.5 text-[10px] font-mono rounded-sm bg-(--error)/15 text-(--error-text)">HTTP {trace.status_code}</span>
               {/if}
               {#if trace.error_category}
-                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--error)/10 text-(--error-text)">{trace.error_category}</span>
+                <span class="px-1.5 py-0.5 text-[10px] rounded-sm bg-(--error)/10 text-(--error-text)">{formatErrorCategory(trace.error_category)}</span>
               {/if}
               {#if trace.model_used}
                 <span class="text-[10px] font-mono text-(--text-secondary)">{trace.model_used}</span>

@@ -21,12 +21,6 @@
 </p>
 
 <p align="center">
-  <a href="docs/img/console-activity.png"><img src="docs/img/console-activity.png" alt="Explore activity in the console: a few minutes of one developer's work as a graph, from the coding agents they used, through their sessions, to the models and the MCP servers those sessions called, with a timeline of every request below" width="100%"></a>
-  <br><sub>A few minutes of one developer's work: four coding agents, their sessions, and the models and MCP
-  tools those sessions called, on one page. Demo data.</sub>
-</p>
-
-<p align="center">
   <img src="docs/img/how-it-works.svg" alt="A coding agent in a sandbox on Linux, macOS or Windows reaches only the Streamscope AI gateway, which applies tool policy, budgets, QoS and audit, checks the request to the model for PII and the web content coming back for prompt injection, and forwards to the Anthropic API, to internal vLLM endpoints (translating between their protocols) and to the web" width="100%">
 </p>
 
@@ -45,9 +39,9 @@ else changes.
 > workloads; see [Disclaimer](#disclaimer).
 
 <p align="center">
-  <a href="docs/img/console-session-blocked.png"><img src="docs/img/console-session-blocked.png" alt="A coding-agent session replayed in the console: the agent's attempts to read /etc/passwd and /etc/shadow are blocked by the tool policy, with the rule that fired" width="100%"></a>
-  <br><sub>A coding agent's session, replayed: it asked for <code>/etc/passwd</code>, then tried the shell.
-  Each call was blocked by the tool policy before it ran, and the rule that fired is on the record.</sub>
+  <a href="docs/img/console-activity.png"><img src="docs/img/console-activity.png" alt="Explore activity in the console: a few minutes of one developer's work as a graph, from the coding agents they used, through their sessions, to the models and the MCP servers those sessions called, with a timeline of every request below" width="100%"></a>
+  <br><sub>A few minutes of one developer's work: four coding agents, their sessions, and the models and MCP
+  tools those sessions called, on one page. Demo data.</sub>
 </p>
 
 ## Why Streamscope
@@ -101,6 +95,12 @@ credential in the arguments, a container escape, a package install, downloaded o
 run, lookalike characters and more, and over fifty ready-made rules put them to work. Its matchers
 normalise the many ways a shell command or a path can be written, and are property-tested against
 the spellings that would bypass them.
+
+<p align="center">
+  <a href="docs/img/console-session-blocked.png"><img src="docs/img/console-session-blocked.png" alt="A coding-agent session replayed in the console: the agent's attempts to read /etc/passwd and /etc/shadow are blocked by the tool policy, with the rule that fired" width="100%"></a>
+  <br><sub>A coding agent's session, replayed: it asked for <code>/etc/passwd</code>, then tried the shell.
+  Each call was blocked by the tool policy before it ran, and the rule that fired is on the record.</sub>
+</p>
 
 **Guardrails on what goes in and comes out.** Web pages and tool content an agent reads are screened
 for prompt injection and handed to the model as untrusted data; in enforce mode a flagged page is

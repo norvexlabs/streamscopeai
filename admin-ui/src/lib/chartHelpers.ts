@@ -1,9 +1,7 @@
 /**
- * Shared time-bucket helpers for analytics charts. Every dashboard chart
- * resolves its period via the same `interval` discriminator ("hour" / "day")
- * the backend emits on timeseries responses; this module turns that into
- * concrete millisecond widths and a bucket-state classifier so chart code
- * doesn't reinvent the wheel.
+ * Shared time-bucket helpers for analytics charts. The API says how long each
+ * bucket of a series is (`bucket_secs`); this module turns that into axis
+ * labels and tells a bucket that is still filling.
  */
 
 type BucketState = 'settled' | 'partial' | 'future';
@@ -206,24 +204,24 @@ export function formatClockTooltip(d: Date): string {
   return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
-/** An x-axis tick for a bucket start. Hourly buckets read as a time, except
- *  the first bucket of a day, which reads as the date — otherwise two ticks
- *  24 h apart on a multi-day hourly window both read "09:00". */
-export function formatBucketTick(d: Date, hourly: boolean): string {
-  if (hourly && !(d.getHours() === 0 && d.getMinutes() === 0)) {
+/** An x-axis tick for a bucket start. Buckets shorter than a day read as a
+ *  time, except the first one to start in a day, which reads as the date —
+ *  otherwise two ticks 24 h apart both read "09:00". It is not always midnight's:
+ *  the API aligns buckets to UTC. */
+export function formatBucketTick(d: Date, hourly: boolean, hours = 1): string {
+  if (hourly && d.getHours() + d.getMinutes() / 60 >= hours) {
     return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
   }
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-/** The full bucket label a chart tooltip leads with; a bucket of several
- *  `hours` (`mergeHours`) says when it ends. */
+/** The full bucket label a chart tooltip leads with; a bucket that is not one
+ *  hour says when it ends. */
 export function formatBucketTooltip(d: Date, hourly: boolean, hours = 1): string {
   if (hourly) {
     const date = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
     const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
-    const end = ((Math.floor(d.getHours() / hours) + 1) * hours) % 24;
-    return `${date} · ${time}${hours > 1 ? `–${String(end).padStart(2, '0')}:00` : ''}`;
+    return `${date} · ${time}${hours === 1 ? '' : `–${formatClockTick(new Date(d.getTime() + hours * HOUR))}`}`;
   }
   return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }

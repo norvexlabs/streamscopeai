@@ -20,10 +20,9 @@
     formatSpendList,
     formatCount,
     appName,
-    formatErrorCategory,
     formatShare,
-    errorCategoryColor,
   } from '#lib/formatters.js';
+  import { errorCategoryColor, formatErrorCategory } from '#lib/failures.js';
   import { spendUnitSummary } from '#lib/spend.js';
   import * as m from '#lib/paraglide/messages.js';
   import { consoleScope, currentWorkspaceQuery, currentPeriodQuery } from '#lib/scope.svelte.js';
@@ -38,6 +37,7 @@
   import DashboardScaffold from '#lib/components/dashboard/DashboardScaffold.svelte';
   import MetricCard from '#lib/components/dashboard/MetricCard.svelte';
   import MetricGrid from '#lib/components/dashboard/MetricGrid.svelte';
+  import FailurePanel from '#lib/components/dashboard/FailurePanel.svelte';
   import BreakdownPanel from '#lib/components/dashboard/BreakdownPanel.svelte';
   import RankedLists from '#lib/components/dashboard/RankedLists.svelte';
   import type { RowMeta } from '#lib/components/dashboard/BreakdownRow.svelte';
@@ -60,6 +60,7 @@
     p50_ttft_ms: 0,
     p95_ttft_ms: 0,
     error_count: 0,
+    failed_count: 0,
     high_latency_count: 0,
     streaming_requests: 0,
     response_fastpath: 0,
@@ -80,7 +81,7 @@
   let serverBreakdown = $state<BreakdownEntry[]>([]);
   let appRegistry = $state<Map<string, AppInfo>>(new Map());
   let timeseriesBuckets = $state<TimeseriesBucket[]>([]);
-  let timeseriesInterval = $state('daily');
+  let timeseriesBucketSecs = $state<number>();
   let errorAnalytics = $state<ErrorAnalytics | null>(null);
   let cache = $state<components['schemas']['CacheAnalyticsResponse'] | null>(null);
   let loading = $state(true);
@@ -165,7 +166,7 @@
     },
     latencyCard({
       // A failed request records no latency.
-      measured: stats.total_requests - stats.error_count,
+      measured: stats.total_requests - stats.failed_count,
       p50_ms: stats.p50_latency_ms,
       p95_ms: stats.p95_latency_ms,
       p99_ms: stats.p99_latency_ms,
@@ -176,7 +177,7 @@
       periodDays: consoleScope.periodDays,
     }),
     reliabilityCard({
-      href: stats.error_count > 0 ? drillLink(errorAnalytics?.drill_down) : undefined,
+      href: stats.error_count > 0 ? drillLink(stats.errors_drill_down) : undefined,
       totalRequests: stats.total_requests,
       errorCount: stats.error_count,
       slowCount: stats.high_latency_count,
@@ -194,17 +195,17 @@
       timestamp: new Date(b.timestamp),
       request_count: b.request_count,
       error_count: b.error_count,
-      answered: Math.max(0, b.request_count - b.error_count),
+      passed: Math.max(0, b.failed_count - b.error_count),
+      answered: Math.max(0, b.request_count - b.failed_count),
       // One axis is in one currency: a bucket booked in another, or in two, is a
       // gap. An idle one is a zero in any.
       cost: b.spend && (b.spend.amount === 0 || b.spend.currency === chartCurrency) ? b.spend.amount : null,
       // Measured over the requests that did not fail.
-      p50_latency_ms: measuredOver(b.request_count - b.error_count, b.p50_latency_ms),
-      p95_latency_ms: measuredOver(b.request_count - b.error_count, b.p95_latency_ms),
-      p99_latency_ms: measuredOver(b.request_count - b.error_count, b.p99_latency_ms),
+      p50_latency_ms: measuredOver(b.request_count - b.failed_count, b.p50_latency_ms),
+      p95_latency_ms: measuredOver(b.request_count - b.failed_count, b.p95_latency_ms),
+      p99_latency_ms: measuredOver(b.request_count - b.failed_count, b.p99_latency_ms),
     })),
   );
-  const isHourly = $derived(timeseriesInterval === 'hourly');
 
   /** The figure the API orders the aliases by, in the list's one currency. An
    *  observing alias saved nothing: what it would have is no bar beside a saving. */
@@ -216,7 +217,8 @@
 
   const REQUEST_SERIES: ChartSeries[] = [
     // At the bottom: on the axis itself, few failures stay readable.
-    { key: 'error_count', label: 'Failed', color: 'var(--error)', mark: 'column' },
+    { key: 'error_count', label: 'Failed for good', color: 'var(--error)', mark: 'column' },
+    { key: 'passed', label: 'Retried or stopped', color: 'var(--chart-3)', mark: 'column' },
     { key: 'answered', label: 'Answered', color: 'var(--chart-1)', mark: 'column' },
     { key: 'request_count', label: 'All requests', color: 'var(--text-secondary)', tooltipOnly: true },
   ];
@@ -239,7 +241,7 @@
       { text: `${formatTokens(e.prompt_tokens + e.completion_tokens)} tok` },
       { text: e.prompt_tokens > 0 ? `${formatShare(e.cache_read_tokens, e.prompt_tokens)} from cache` : '' },
       { text: `P95 ${formatDuration(e.p95_latency_ms)}` },
-      { text: e.error_count > 0 ? `${formatShare(e.error_count, e.requests)} errors` : '', accent: 'var(--error)' },
+      { text: e.error_count > 0 ? `${formatShare(e.error_count, e.requests)} failed for good` : '', accent: 'var(--error)' },
     ];
     return { value: sortBy === 'cost' ? spend : requests, meta, mono: true };
   }
@@ -398,7 +400,7 @@
     const [usageRes, tsRes, errRes, cacheRes] = results;
     usage = read.settle(usageRes.data, usage, null);
     timeseriesBuckets = read.settle(tsRes.data?.buckets, timeseriesBuckets, []);
-    timeseriesInterval = tsRes.data?.interval ?? timeseriesInterval;
+    timeseriesBucketSecs = tsRes.data?.bucket_secs ?? timeseriesBucketSecs;
     errorAnalytics = read.settle(errRes.data, errorAnalytics, null);
     cache = read.settle(cacheRes.data, cache, null);
     figuresError = readFailure(results, read.kept);
@@ -445,7 +447,7 @@
       rows={chartRows}
       series={COST_SERIES}
       formatY={(v) => formatCost(v, chartCurrency)}
-      hourly={isHourly}
+      bucketSecs={timeseriesBucketSecs}
     />
     <TimeSeriesChart
       title="Requests and Errors"
@@ -455,7 +457,7 @@
       series={REQUEST_SERIES}
       formatY={formatCount}
       unit="count"
-      hourly={isHourly}
+      bucketSecs={timeseriesBucketSecs}
     />
     <TimeSeriesChart
       title="Latency"
@@ -465,7 +467,7 @@
       series={LATENCY_SERIES}
       formatY={formatDuration}
       unit="duration"
-      hourly={isHourly}
+      bucketSecs={timeseriesBucketSecs}
     />
   </div>
 
@@ -577,13 +579,19 @@
       })}
     />
 
-    <!-- Why requests fail: the errors the Reliability card counts. -->
+    <!-- Every failed request, by what became of it and by its cause. -->
+    <FailurePanel
+      shares={errorAnalytics?.failures ?? []}
+      {loading}
+      period={consoleScope.periodDays}
+      href={(d) => drillLink(d)}
+    />
     <BreakdownPanel
-      title="Errors by Category"
-      action="All errors"
+      title="Causes of failed requests"
+      action="All failed"
       actionHref={errorAnalytics ? drillLink(errorAnalytics.drill_down) : undefined}
       {loading}
-      emptyMessage="No errors in this period"
+      emptyMessage="No failed requests in this period"
       items={errorAnalytics?.by_category ?? []}
       limit={5}
       period={consoleScope.periodDays}
